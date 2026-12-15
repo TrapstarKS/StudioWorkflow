@@ -1,0 +1,13 @@
+# One-step setup: .\setup.ps1 "$env:USERPROFILE\Roblox\MyGame" --place lobby=123456 --agent both --startup
+$ErrorActionPreference = "Stop"
+# Without arguments it is guided: asks the folder, places, agent, startup and API key.
+$Folder = if ($args) { $args[0] } else { Read-Host "Game folder [$env:USERPROFILE\Roblox\MyGame]" }
+if (-not $Folder) { $Folder = "$env:USERPROFILE\Roblox\MyGame" }
+$Root = (New-Item -ItemType Directory -Force $Folder).FullName
+$Rest = @($args | Select-Object -Skip 1)
+Set-Location $PSScriptRoot
+if (-not (Test-Path .venv\Scripts\python.exe)) { py -3 -m venv .venv }
+.\.venv\Scripts\python.exe -m pip install --quiet --upgrade .
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+.\.venv\Scripts\python.exe -m studioworkflow --root $Root init @Rest
+exit $LASTEXITCODE

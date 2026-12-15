@@ -1,0 +1,217 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from studioworkflow import __main__ as cli, mcp, rbxl
+
+MODEL = """<roblox version="4">
+  <Item class="Model" referent="RBX0">
+    <Properties><string name="Name">Map</string></Properties>
+    <Item class="Part" referent="RBX1">
+      <Properties>
+        <string name="Name">Door</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>4</X><Y>7</Y><Z>0.5</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX2"><Properties><string name="Name">Door</string></Properties></Item>
+    <Item class="Script" referent="RBX3">
+      <Properties><string name="Name">Logic</string><ProtectedString name="Source">print("hi")</ProtectedString></Properties>
+    </Item>
+  </Item>
+</roblox>
+"""
+
+
+def completed(payload, returncode=0, stderr=""):
+    return SimpleNamespace(returncode=returncode, stdout=json.dumps(payload), stderr=stderr)
+
+
+class RbxlQueryTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_sends_the_request_as_json_and_drops_empty_fields(self):
+        with mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=completed({"nodes": []})) as run:
+            result = rbxl.rbxl_query({"file": "map.rbxl", "action": "find", "name": "door", "class": None})
+        self.assertEqual(result, {"nodes": []})
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"file": "map.rbxl", "action": "find", "name": "door"})
+        self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
+    def test_binary_errors_become_value_errors(self):
+        with mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=completed({"error": "no instance named \"X\""}, 1)):
+            with self.assertRaisesRegex(ValueError, "no instance"):
+                rbxl.rbxl_query({"file": "map.rbxl", "action": "get", "path": "X"})
+        with mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=SimpleNamespace(returncode=101, stdout="", stderr="panic")):
+            with self.assertRaisesRegex(RuntimeError, "panic"):
+                rbxl.rbxl_query({"file": "map.rbxl"})
+        with self.assertRaises(ValueError):
+            rbxl.rbxl_query({"file": "map.rbxl", "action": "delete"})
+
+    def test_binary_lookup_honours_the_override_and_reports_a_build_hint(self):
+        with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "C:/x/rbx_query.exe"}):
+            self.assertEqual(rbxl.query_binary(), Path("C:/x/rbx_query.exe"))
+        with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "", "CARGO_TARGET_DIR": str(self.root)}), \
+                mock.patch.object(rbxl, "REPOSITORY", self.root), mock.patch.object(rbxl, "on_path", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "cargo build"):
+                rbxl.query_binary()
+
+    def test_cli_maps_arguments_without_a_workspace(self):
+        args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "map.rbxl", "--action", "get",
+                                        "--path", "Workspace.Map", "--property", "Size", "--property", "Color"])
+        with mock.patch.object(rbxl, "rbxl_query", return_value={"ok": True}) as query:
+            self.assertEqual(cli.execute(args), {"ok": True})
+        request = query.call_args.args[0]
+        self.assertEqual(request["action"], "get")
+        self.assertEqual(request["properties"], ["Size", "Color"])
+        self.assertTrue(Path(request["file"]).is_absolute())
+        args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "m.rbxl", "--action", "export"])
+        with self.assertRaisesRegex(ValueError, "--out"):
+            cli.execute(args)
+
+    def test_mcp_tool_resolves_paths_against_the_game_root(self):
+        game = SimpleNamespace(root=self.root, calls=[])
+        game.cli = lambda *arguments: game.calls.append(arguments) or {"ok": True}
+        mcp.tool_rbxl_query(game, {"file": "maps/city.rbxl", "action": "find", "name": "-door", "class": "Part",
+                                   "limit": 5})
+        self.assertEqual(game.calls[-1], ("rbxl", "--file", str(self.root / "maps/city.rbxl"), "--action", "find",
+                                          "--name=-door", "--class=Part", "--limit", 5))
+        absolute = str(self.root / "abs.rbxm")
+        mcp.tool_rbxl_query(game, {"file": absolute, "action": "export", "path": "Workspace.Map", "out": "out/map.rbxm"})
+        self.assertEqual(game.calls[-1], ("rbxl", "--file", absolute, "--action", "export", "--path=Workspace.Map",
+                                          "--out", str(self.root / "out/map.rbxm")))
+        with self.assertRaises(mcp.ToolError):
+            mcp.tool_rbxl_query(game, {})
+        with self.assertRaisesRegex(mcp.ToolError, "inside the game folder"):
+            mcp.tool_rbxl_query(game, {"file": absolute, "action": "export", "path": "A", "out": "../escape.rbxm"})
+        (self.root / "taken.rbxm").write_bytes(b"x")
+        with self.assertRaisesRegex(mcp.ToolError, "overwrite"):
+            mcp.tool_rbxl_query(game, {"file": absolute, "action": "export", "path": "A", "out": "taken.rbxm"})
+        mcp.tool_rbxl_query(game, {"file": absolute, "action": "export", "path": "A", "out": "taken.rbxm", "overwrite": True})
+        self.assertIn("rbxl_query", mcp.TOOLS)
+
+    def test_mcp_tool_runs_through_the_cli_parser(self):
+        game = SimpleNamespace(root=self.root, cli=lambda *arguments: mcp.run_cli(self.root, *arguments))
+        with mock.patch.object(rbxl, "rbxl_query", return_value={"nodes": []}) as query:
+            self.assertEqual(mcp.tool_rbxl_query(game, {"file": "a.rbxm", "depth": 3, "properties": ["Size"]}),
+                             {"nodes": []})
+        request = query.call_args.args[0]
+        self.assertEqual((request["action"], request["depth"], request["properties"]), ("tree", 3, ["Size"]))
+
+    def test_real_binary_when_built(self):
+        try:
+            rbxl.query_binary()
+        except RuntimeError:
+            self.skipTest("rbx_query is not built")
+        model = self.root / "map.rbxmx"
+        model.write_text(MODEL, encoding="utf-8")
+        tree = rbxl.rbxl_query({"file": str(model), "action": "tree", "depth": 2})
+        self.assertEqual([n["path"] for n in tree["nodes"]], ["Map", "Map.Door", "Map.Door", "Map.Logic"])
+        found = rbxl.rbxl_query({"file": str(model), "action": "find", "name": "DOOR"})
+        self.assertEqual(found["total"], 2)
+        door = rbxl.rbxl_query({"file": str(model), "action": "get", "path": "Map.Door"})
+        self.assertTrue(door["ambiguous"])
+        self.assertEqual(door["properties"]["Size"], [4, 7, 0.5])
+        self.assertIs(door["properties"]["Anchored"], True)
+        script = rbxl.rbxl_query({"file": str(model), "action": "get", "path": "Map.Logic", "properties": ["Source"]})
+        self.assertEqual(script["properties"]["Source"], 'print("hi")')
+        self.assertEqual(script["source_length"], 11)
+        out = self.root / "door.rbxm"
+        exported = rbxl.rbxl_query({"file": str(model), "action": "export", "path": "Map", "out": str(out)})
+        self.assertEqual(exported["instances"], 4)
+        self.assertEqual(rbxl.rbxl_query({"file": str(out), "action": "find", "class": "Script"})["matches"][0]["path"],
+                         "Map.Logic")
+        with self.assertRaisesRegex(ValueError, "Nope"):
+            rbxl.rbxl_query({"file": str(model), "action": "get", "path": "Map.Nope"})
+
+
+class KeptOpenTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(rbxl.SERVER, {"running": None, "without": None}))
+        self.enterContext(mock.patch.object(rbxl, "KEEP_OPEN", True))
+        self.addCleanup(rbxl.close_server)
+
+    def test_one_process_answers_query_after_query(self):
+        try:
+            rbxl.query_binary()
+        except RuntimeError:
+            self.skipTest("rbx_query is not built")
+        model = self.root / "map.rbxmx"
+        model.write_text(MODEL, encoding="utf-8")
+        request = {"file": str(model), "action": "tree", "depth": 2}
+        tree = rbxl.rbxl_query(request)
+        server = rbxl.SERVER["running"]
+        if server is None:
+            self.skipTest("this rbx_query is from before --serve")
+        self.assertEqual([n["path"] for n in tree["nodes"]], ["Map", "Map.Door", "Map.Door", "Map.Logic"])
+        self.assertEqual(rbxl.rbxl_query({"file": str(model), "action": "find", "name": "DOOR"})["total"], 2)
+        with self.assertRaisesRegex(ValueError, "Nope"):
+            rbxl.rbxl_query({"file": str(model), "action": "get", "path": "Map.Nope"})
+        self.assertIs(rbxl.SERVER["running"], server, "a query that finds nothing does not cost the decoded place")
+        self.assertIsNone(server.process.poll())
+        with mock.patch.object(rbxl, "KEEP_OPEN", False):
+            self.assertEqual(rbxl.rbxl_query(request), tree, "the same answer as a run of its own")
+
+        model.write_text(MODEL.replace("Logic", "Brain"), encoding="utf-8")  # same size, so only the mtime shows the change
+        moment = model.stat().st_mtime + 10
+        os.utime(model, (moment, moment))
+        found = rbxl.rbxl_query({"file": str(model), "action": "find", "class": "Script"})
+        self.assertEqual(found["matches"][0]["path"], "Map.Brain", "a file saved again is read again")
+
+        server.process.kill()
+        server.process.wait(10)
+        self.assertEqual([n["path"] for n in rbxl.rbxl_query(request)["nodes"]][-1], "Map.Brain")
+        replaced = rbxl.SERVER["running"]
+        self.assertIsNot(replaced, server, "a server that went away is started again")
+        rbxl.expire(replaced)  # as the idle timer would
+        self.assertIsNone(rbxl.SERVER["running"])
+        self.assertIsNotNone(replaced.process.wait(10))
+
+    def test_a_binary_from_before_serve_is_run_once_per_query(self):
+        old = Path(sys.executable)  # has no --serve and never reports ready
+        with mock.patch.object(rbxl, "query_binary", return_value=old), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=completed({"nodes": []})) as run:
+            self.assertEqual(rbxl.rbxl_query({"file": "map.rbxl"}), {"nodes": []})
+            self.assertEqual(rbxl.SERVER, {"running": None, "without": rbxl.identity_of(old)})
+            with mock.patch.object(rbxl, "Server") as server:
+                self.assertEqual(rbxl.rbxl_query({"file": "map.rbxl"}), {"nodes": []})
+            server.assert_not_called()
+        self.assertEqual(run.call_count, 2)
+
+    def test_a_server_that_stops_answering_is_closed(self):
+        binary, closed = self.root / "rbx_query", []
+
+        class Silent:
+            identity = rbxl.identity_of(binary)
+            process = mock.Mock(poll=mock.Mock(return_value=None))
+
+            def ask(self, request):
+                raise TimeoutError
+
+            def close(self):
+                closed.append(True)
+
+        rbxl.SERVER["running"] = Silent()
+        with self.assertRaisesRegex(RuntimeError, "rbx_query did not answer within 120 s"):
+            rbxl.served(binary, {"file": "map.rbxl"})
+        self.assertEqual((rbxl.SERVER["running"], closed), (None, [True]))
+
+    def test_outside_the_server_nothing_stays_running(self):
+        with mock.patch.object(rbxl, "KEEP_OPEN", False), mock.patch.object(rbxl, "served") as served, \
+                mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=completed({"nodes": []})):
+            rbxl.rbxl_query({"file": "map.rbxl"})
+        served.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

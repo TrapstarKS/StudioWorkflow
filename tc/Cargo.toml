@@ -1,0 +1,40 @@
+[package]
+name = "studioworkflow-tc"
+version = "0.1.0"
+edition = "2024"
+description = "StudioWorkflow observer that joins Team Create directly, without Roblox Studio"
+license = "MIT"
+publish = false
+
+# kiu-net speaks the Team Create protocol (see https://github.com/kiuindu/kiustudio).
+# The pinned revision is the one tested live; bump it deliberately.
+[dependencies]
+kiu-net = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+kiu-core = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+# The Roblox-compatible Luau engine: Edit-context `run` on the live DataModel and the headless
+# Play of `studioworkflow-play`.
+kiu-engine = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+# Only for the default player identity of a play_test profile (the Studio sign-in's name and UserId).
+kiu-avatar = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+serde_json = "1"
+ureq = "3.5"
+log = "0.4"
+mlua = { version = "0.12", features = ["luau", "vendored"] }
+rbx_types = "3.1"
+rbx_reflection = "7"
+
+# kiustudio vendors patched crates; the Team Create transport needs its rustls patch.
+[patch.crates-io]
+rustls = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+rbx_dom_weak = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+luau0-src = { git = "https://github.com/kiuindu/kiustudio", rev = "e279e5f52d7b73e085c01d892cb3958b8bf9d6f1" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 3

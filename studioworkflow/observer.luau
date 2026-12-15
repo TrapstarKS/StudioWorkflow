@@ -1,0 +1,1353 @@
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local ScriptEditorService = game:GetService("ScriptEditorService")
+local StudioTestService = game:GetService("StudioTestService")
+
+local configuration = __WORKFLOW_CONFIGURATION__
+
+local placeName = configuration.places[tostring(game.PlaceId)]
+
+local CONSOLE_BATCH = 200
+local CONSOLE_BUFFER = 2000
+local CONSOLE_TEXT_LIMIT = 4000
+local INVENTORY_SLICE_SECONDS = 0.005
+-- After this long an inventory stops yielding and finishes at once: at a very low frame rate the slices
+-- would otherwise delay the next heartbeat toward the bridge's stale-observer timeout.
+local INVENTORY_YIELD_LIMIT_SECONDS = 3
+
+local function consoleLevel(messageType)
+    if messageType == Enum.MessageType.MessageError then
+        return "error"
+    elseif messageType == Enum.MessageType.MessageWarning then
+        return "warning"
+    elseif messageType == Enum.MessageType.MessageInfo then
+        return "info"
+    end
+
+    return "output"
+end
+
+-- Forwards this DataModel's Output to the bridge (the console tool). It never prints or warns itself, so a
+-- failing request cannot feed its own error back into the Output; lines wait in a bounded buffer instead.
+local function startConsoleForwarder()
+    local isServer = RunService.IsServer ~= nil and RunService:IsServer()
+    local source = if RunService:IsEdit() then "edit" elseif isServer then "server" else "client"
+    local LogService = game:GetService("LogService")
+    local pending = {}
+    local dropped = 0
+    local flushing = false
+    local forwarding = true
+
+    local function flush()
+        while forwarding and #pending > 0 do
+            local count = math.min(#pending, CONSOLE_BATCH)
+            local lines = table.move(pending, 1, count, 1, {})
+            local success, response = pcall(function()
+                return HttpService:RequestAsync({
+                    Url = configuration.endpoint .. "/console",
+                    Method = "POST",
+                    Headers = {
+                        ["Content-Type"] = "application/json",
+                        ["X-Studio-Workflow-Key"] = configuration.key,
+                    },
+                    Body = HttpService:JSONEncode({
+                        place_id = game.PlaceId,
+                        source = source,
+                        lines = lines,
+                        dropped = dropped,
+                    }),
+                })
+            end)
+
+            if not success or not response.Success then
+                -- Bridge down or restarting: keep the lines and retry later.
+                task.wait(5)
+                return
+            end
+
+            dropped = 0
+            pending = table.move(pending, count + 1, #pending, 1, {})
+        end
+    end
+
+    local connection = LogService.MessageOut:Connect(function(message, messageType)
+        if not forwarding then
+            return
+        end
+
+        if #pending >= CONSOLE_BUFFER then
+            dropped += 1
+            return
+        end
+
+        table.insert(pending, {
+            at = DateTime.now().UnixTimestampMillis / 1000,
+            level = consoleLevel(messageType),
+            text = string.sub(message, 1, CONSOLE_TEXT_LIMIT),
+        })
+
+        if flushing then
+            return
+        end
+
+        flushing = true
+        task.spawn(function()
+            repeat
+                task.wait(0.5)
+                flush()
+            until not forwarding or #pending == 0
+
+            flushing = false
+        end)
+    end)
+
+    return function()
+        forwarding = false
+        connection:Disconnect()
+    end
+end
+
+if not placeName then
+    return
+end
+
+if not RunService:IsEdit() then
+    -- Play server and client DataModels only forward their Output; syncing runs in the Edit DataModel.
+    local stopConsole = startConsoleForwarder()
+
+    if plugin then
+        plugin.Unloading:Connect(stopConsole)
+    end
+
+    return
+end
+
+local stopConsole = startConsoleForwarder()
+
+local session = HttpService:GenerateGUID(false)
+local connections = {}
+local watched = {}
+local identities = {}
+local instancesById = {}
+local sent = {}
+local dirty = {}
+local deleted = {}
+local knownPaths = {}
+local running = true
+local initialized = false
+local epoch = 0
+local changeVersion = 0
+local operationResults = {}
+local pendingResults = {}
+local attemptedOperations = {}
+local outboundPaused = false
+local serverPaused = false
+local pauseUntil = 0
+local failures = 0
+local obsoleteWork = {}
+local pausedWork = {}
+local incompleteSnapshot = {}
+local lastHeartbeat = 0
+local lastSyncWarning = ""
+local lastInventory = 0
+local wakeSignal = Instance.new("BindableEvent")
+local wakePending = false
+local wakeWaiting = false
+
+local function signalWake()
+    wakePending = true
+
+    if wakeWaiting then
+        wakeSignal:Fire()
+    end
+end
+
+local allowedRoots = {
+    Workspace = true,
+    ReplicatedFirst = true,
+    ReplicatedStorage = true,
+    ServerScriptService = true,
+    ServerStorage = true,
+    StarterPlayer = true,
+    StarterGui = true,
+    StarterPack = true,
+    Lighting = true,
+    SoundService = true,
+}
+
+local function canEdit()
+    return RunService:IsEdit() and StudioTestService.EditModeActive
+end
+
+local lastEditing = canEdit()
+
+local function invalidate()
+    epoch += 1
+    initialized = false
+    lastHeartbeat = 0
+    signalWake()
+end
+
+local function refreshMode()
+    local editing = canEdit()
+
+    if editing ~= lastEditing then
+        lastEditing = editing
+        serverPaused = false
+        pauseUntil = 0
+        invalidate()
+    end
+
+    return editing
+end
+
+local function checkEpoch(expectedEpoch, requireEdit)
+    local editing = refreshMode()
+
+    if not running or expectedEpoch ~= epoch or (requireEdit and not editing) then
+        error(obsoleteWork, 0)
+    end
+end
+
+local function markDirty(instance)
+    changeVersion += 1
+    dirty[instance] = changeVersion
+end
+
+local function markDeleted(path)
+    changeVersion += 1
+    deleted[path] = changeVersion
+end
+
+local function post(endpoint, payload, expectedEpoch, requireEdit)
+    checkEpoch(expectedEpoch, requireEdit)
+    payload.place_id = game.PlaceId
+    payload.session = session
+    payload.protocol_version = 3
+    payload.request_id = HttpService:GenerateGUID(false)
+    payload.epoch = expectedEpoch
+    payload.mode = if canEdit() then "Edit" else "Play"
+
+    local requestTimeout = if endpoint == "/snapshot/finish" then 55 else 8
+    local requestDeadline = if endpoint == "/snapshot/finish" then 120 else 55
+    local request = {
+        Url = configuration.endpoint .. endpoint,
+        Method = "POST",
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["X-Studio-Workflow-Key"] = configuration.key,
+        },
+        Body = HttpService:JSONEncode(payload),
+    }
+    local deadline = os.clock() + requestDeadline
+    local decoded
+    local lastTransportError
+
+    while true do
+        checkEpoch(expectedEpoch, requireEdit)
+        local remaining = math.floor(deadline - os.clock())
+
+        if remaining < 1 then
+            if lastTransportError then
+                error("Studio workflow: request retry deadline exceeded: " .. lastTransportError)
+            end
+
+            error("Studio workflow: server busy retry deadline exceeded")
+        end
+
+        request.Timeout = math.min(requestTimeout, remaining)
+        local requestSucceeded, response = pcall(function()
+            return HttpService:RequestAsync(request)
+        end)
+        checkEpoch(expectedEpoch, requireEdit)
+
+        if not requestSucceeded then
+            lastTransportError = tostring(response)
+            task.wait(math.min(0.2, math.max(0, deadline - os.clock())))
+            continue
+        end
+
+        lastTransportError = nil
+
+        if not response.Success then
+            error("Studio workflow: " .. tostring(response.StatusCode) .. " " .. response.Body)
+        end
+
+        decoded = HttpService:JSONDecode(response.Body)
+
+        if typeof(decoded) ~= "table" then
+            error("Studio workflow: invalid server response")
+        end
+
+        if decoded.retry ~= true then
+            break
+        end
+
+        if decoded.ok ~= true then
+            error("Studio workflow: invalid server retry response")
+        end
+
+        local retryAfter = tonumber(decoded.retry_after_seconds) or 0.2
+
+        if retryAfter ~= retryAfter then
+            retryAfter = 0.2
+        end
+
+        task.wait(math.min(math.clamp(retryAfter, 0.1, 1), math.max(0, deadline - os.clock())))
+        checkEpoch(expectedEpoch, requireEdit)
+    end
+
+    if decoded.epoch ~= nil and decoded.epoch ~= expectedEpoch then
+        invalidate()
+        error(obsoleteWork, 0)
+    end
+
+    if payload.snapshot_id and decoded.snapshot_id ~= nil and decoded.snapshot_id ~= payload.snapshot_id then
+        invalidate()
+        error(obsoleteWork, 0)
+    end
+
+    if decoded.outbound_paused ~= nil then
+        outboundPaused = decoded.outbound_paused == true
+    end
+
+    if endpoint == "/operation/result" and decoded.terminal == true and decoded.ok == true then
+        if decoded.snapshot_required == true or decoded.complete == false then
+            initialized = false
+        end
+
+        return decoded
+    end
+
+    if decoded.paused or decoded.pause then
+        initialized = false
+        serverPaused = true
+        pauseUntil = os.clock() + math.clamp(tonumber(decoded.retry_after_seconds or decoded.retry_after) or 1, 1, 15)
+        error(pausedWork, 0)
+    end
+
+    if endpoint == "/heartbeat" then
+        serverPaused = false
+    end
+
+    if decoded.snapshot_required == true or (decoded.complete == false
+        and (endpoint == "/heartbeat" or endpoint == "/changes" or endpoint == "/snapshot/finish")) then
+        initialized = false
+        error(incompleteSnapshot, 0)
+    end
+
+    if decoded.ok == false then
+        error("Studio workflow: server rejected " .. endpoint)
+    end
+
+    return decoded
+end
+
+local function supported(instance)
+    if not instance:IsA("LuaSourceContainer") then
+        return false
+    end
+
+    local ancestor = instance
+    local parent = instance.Parent
+
+    while parent and parent ~= game do
+        ancestor = parent
+        parent = ancestor.Parent
+    end
+
+    return parent == game and allowedRoots[ancestor.Name] == true
+end
+
+-- Supported scripts only live under the allowed roots, so the rest of the DataModel is never walked.
+local function observedInstances()
+    local instances = {}
+
+    for _, root in game:GetChildren() do
+        if allowedRoots[root.Name] then
+            local descendants = root:GetDescendants()
+            table.insert(instances, root)
+            table.move(descendants, 1, #descendants, #instances + 1, instances)
+        end
+    end
+
+    return instances
+end
+
+local function encodeSegment(name)
+    if name == "" then
+        return "%00"
+    end
+
+    local encoded = name:gsub("[^%w_ %-]", function(character)
+        return string.format("%%%02X", string.byte(character))
+    end)
+    encoded = encoded:gsub(" +$", function(spaces)
+        return string.rep("%20", #spaces)
+    end)
+    local base = string.lower(encoded:match("^[^%.]+") or encoded)
+
+    if base == "con" or base == "prn" or base == "aux" or base == "nul"
+        or base:match("^com[1-9]$") or base:match("^lpt[1-9]$") then
+        encoded = string.format("%%%02X", string.byte(encoded, 1)) .. string.sub(encoded, 2)
+    end
+
+    return encoded
+end
+
+local function filename(instance)
+    if instance:IsA("ModuleScript") then
+        return ".luau"
+    end
+
+    if instance:IsA("LocalScript") then
+        return ".local.luau"
+    end
+
+    local context = instance.RunContext.Name
+
+    if context == "Legacy" then
+        return ".legacy.luau"
+    end
+
+    return "." .. string.lower(context) .. ".luau"
+end
+
+-- Lookups shared by every script read in one pass, so each parent's children are scanned once instead of
+-- once per script below it. A pass whose results are sent must not span a yield: the tree may change meanwhile.
+local function newPass()
+    return { paths = {}, ambiguous = {}, siblings = {}, links = {} }
+end
+
+local function siblingOrdinals(parent, pass)
+    local siblings = pass.siblings[parent]
+
+    if siblings then
+        return siblings
+    end
+
+    siblings = { counts = {}, ordinals = {} }
+
+    for _, sibling in parent:GetChildren() do
+        local name = sibling.Name
+        local count = (siblings.counts[name] or 0) + 1
+        siblings.counts[name] = count
+        siblings.ordinals[sibling] = count
+    end
+
+    pass.siblings[parent] = siblings
+    return siblings
+end
+
+local function instancePath(instance, pass)
+    if instance == game then
+        return "", false
+    end
+
+    pass = pass or newPass()
+    local cached = pass.paths[instance]
+
+    if cached then
+        return cached, pass.ambiguous[instance]
+    end
+
+    local name = instance.Name
+    local parent = instance.Parent
+    local path = encodeSegment(name)
+    local ambiguous = false
+
+    if parent then
+        local siblings = siblingOrdinals(parent, pass)
+
+        if (siblings.counts[name] or 0) > 1 then
+            path ..= "~" .. tostring(siblings.ordinals[instance] or 0)
+            ambiguous = true
+        end
+
+        if parent ~= game then
+            local parentPath, parentAmbiguous = instancePath(parent, pass)
+            path = parentPath .. "/" .. path
+            ambiguous = ambiguous or parentAmbiguous
+        end
+    end
+
+    pass.paths[instance] = path
+    pass.ambiguous[instance] = ambiguous
+    return path, ambiguous
+end
+
+local function paths(instance, pass)
+    local base, ambiguous = instancePath(instance, pass)
+    return base .. filename(instance), ambiguous
+end
+
+local function packageOf(instance, pass)
+    local ancestor = instance
+
+    while ancestor and ancestor ~= game do
+        local link = pass.links[ancestor]
+
+        if link == nil then
+            link = ancestor:FindFirstChildOfClass("PackageLink") or false
+            pass.links[ancestor] = link
+        end
+
+        if link then
+            return ancestor, link
+        end
+
+        ancestor = ancestor.Parent
+    end
+
+    return nil, nil
+end
+
+-- JSONEncode rejects invalid UTF-8 and would stall the whole snapshot. Names from old free models
+-- sometimes carry raw binary bytes, so metadata text is escaped instead of failing.
+local function safeText(text)
+    if utf8.len(text) then
+        return text
+    end
+
+    return (string.gsub(text, "[\128-\255]", function(character)
+        return string.format("\\x%02X", string.byte(character))
+    end))
+end
+
+local skippedSources = {}
+
+-- Everything the bridge stores about a script except its source. The inventory compares a fresh copy with
+-- what was last sent, so a field added here is also checked there.
+local function describe(instance, pass)
+    pass = pass or newPass()
+    local path, ambiguous = paths(instance, pass)
+    local attributes = {}
+
+    for name, value in instance:GetAttributes() do
+        attributes[safeText(name)] = { kind = typeof(value), value = safeText(tostring(value)) }
+    end
+
+    local tags = {}
+
+    for _, tag in instance:GetTags() do
+        table.insert(tags, safeText(tag))
+    end
+
+    local metadata = {
+        class = instance.ClassName,
+        instance_id = identities[instance],
+        attributes = attributes,
+        tags = tags,
+        ambiguous = ambiguous,
+        non_script_children = {},
+    }
+
+    if instance:IsA("BaseScript") then
+        metadata.enabled = instance.Enabled
+        metadata.run_context = instance.RunContext.Name
+    end
+
+    local packageRoot, packageLink = packageOf(instance, pass)
+
+    if packageRoot then
+        metadata.package = {
+            root = (instancePath(packageRoot, pass)),
+            id = string.match(tostring(packageLink.PackageId), "%d+$"),
+        }
+    end
+
+    for _, child in instance:GetChildren() do
+        if not child:IsA("LuaSourceContainer") and not child:IsA("Folder") then
+            table.insert(metadata.non_script_children, { name = safeText(child.Name), class = child.ClassName })
+        end
+    end
+
+    return path, metadata
+end
+
+local function capture(instance, pass)
+    if not supported(instance) then
+        if knownPaths[instance] then
+            markDeleted(knownPaths[instance])
+            knownPaths[instance] = nil
+            sent[instance] = nil
+        end
+
+        return nil
+    end
+
+    local path, metadata = describe(instance, pass)
+    local previous = knownPaths[instance]
+
+    if previous and previous ~= path then
+        markDeleted(previous)
+    end
+
+    knownPaths[instance] = path
+
+    local source = ScriptEditorService:GetEditorSource(instance)
+
+    if not utf8.len(source) then
+        -- Escaping would corrupt the script on the way back, so only this script stays out of sync.
+        if not skippedSources[instance] then
+            skippedSources[instance] = true
+            warn("StudioWorkflow: skipping " .. safeText(instance:GetFullName()) .. " because its source is not valid UTF-8")
+        end
+
+        return nil
+    end
+
+    skippedSources[instance] = nil
+
+    return {
+        path = path,
+        instance_path = safeText(instance:GetFullName()),
+        source = source,
+        sync_status = "Bridge",
+        metadata = metadata,
+    }
+end
+
+-- Structural equality of captured metadata (strings, booleans and nested tables), so an unchanged script is
+-- recognised without encoding it.
+local function sameValue(left, right)
+    if type(left) ~= "table" or type(right) ~= "table" then
+        return left == right
+    end
+
+    for key, value in left do
+        if not sameValue(value, right[key]) then
+            return false
+        end
+    end
+
+    for key in right do
+        if left[key] == nil then
+            return false
+        end
+    end
+
+    return true
+end
+
+local function matchesSent(instance, pass)
+    local previous = sent[instance]
+
+    if not previous or not supported(instance) then
+        return false
+    end
+
+    local path, metadata = describe(instance, pass)
+
+    return path == previous.path and path == knownPaths[instance]
+        and ScriptEditorService:GetEditorSource(instance) == previous.source
+        and sameValue(metadata, previous.metadata)
+end
+
+local function watch(instance)
+    if watched[instance] or not supported(instance) then
+        return
+    end
+
+    local identity = identities[instance] or HttpService:GenerateGUID(false)
+    identities[instance] = identity
+    instancesById[identity] = instance
+    markDirty(instance)
+
+    watched[instance] = {
+        instance.Changed:Connect(function(property)
+            if property == "Source" or property == "Name" or property == "Parent"
+                or property == "Enabled" or property == "RunContext" then
+                markDirty(instance)
+            end
+        end),
+        instance.AttributeChanged:Connect(function()
+            markDirty(instance)
+        end),
+    }
+end
+
+local function sendBatches(endpoint, records, expectedEpoch, snapshotId)
+    local batch = {}
+    local bytes = 0
+
+    for _, record in records do
+        checkEpoch(expectedEpoch, true)
+        local serialized = HttpService:JSONEncode(record)
+        local length = #serialized
+
+        if length > 16000000 then
+            error("StudioWorkflow: script record exceeds the 16 MB bridge limit; split it in Studio")
+        end
+
+        if bytes + length > 450000 and #batch > 0 then
+            post(endpoint, { scripts = batch, snapshot_id = snapshotId }, expectedEpoch, true)
+            batch = {}
+            bytes = 0
+        end
+
+        if length > 700000 then
+            local chunks = {}
+            local offset = 1
+
+            while offset <= length do
+                local ending = math.min(offset + 199999, length)
+
+                while ending < length do
+                    local nextByte = string.byte(serialized, ending + 1)
+
+                    if nextByte < 128 or nextByte >= 192 then
+                        break
+                    end
+
+                    ending -= 1
+                end
+
+                table.insert(chunks, string.sub(serialized, offset, ending))
+                offset = ending + 1
+            end
+
+            local transfer = HttpService:GenerateGUID(false)
+
+            for position, text in chunks do
+                post("/record/chunk", {
+                    endpoint = endpoint,
+                    transfer = transfer,
+                    position = position,
+                    total = #chunks,
+                    text = text,
+                    snapshot_id = snapshotId,
+                }, expectedEpoch, true)
+            end
+
+            continue
+        end
+
+        table.insert(batch, record)
+        bytes += length
+    end
+
+    if #batch > 0 then
+        post(endpoint, { scripts = batch, snapshot_id = snapshotId }, expectedEpoch, true)
+    end
+end
+
+local function fullSnapshot(expectedEpoch)
+    checkEpoch(expectedEpoch, true)
+    local records = {}
+    local snapshotSent = {}
+    local snapshotDirty = {}
+    local snapshotDeleted = table.clone(deleted)
+    local snapshotId = HttpService:GenerateGUID(false)
+    local pass = newPass()
+
+    for _, instance in observedInstances() do
+        if not supported(instance) then
+            continue
+        end
+
+        watch(instance)
+        snapshotDirty[instance] = dirty[instance]
+        local record = capture(instance, pass)
+
+        if record then
+            table.insert(records, record)
+            snapshotSent[instance] = { path = record.path, source = record.source, metadata = record.metadata }
+        end
+    end
+
+    post("/snapshot/start", { count = #records, snapshot_id = snapshotId }, expectedEpoch, true)
+    sendBatches("/snapshot/batch", records, expectedEpoch, snapshotId)
+    post("/snapshot/finish", { snapshot_id = snapshotId }, expectedEpoch, true)
+
+    for instance, version in snapshotDirty do
+        if dirty[instance] == version then
+            dirty[instance] = nil
+        end
+    end
+
+    for path, version in snapshotDeleted do
+        if deleted[path] == version then
+            deleted[path] = nil
+        end
+    end
+
+    sent = {}
+
+    for instance, record in snapshotSent do
+        if watched[instance] then
+            sent[instance] = record
+        end
+    end
+
+    initialized = true
+    lastInventory = os.clock()
+end
+
+local function flush(expectedEpoch)
+    checkEpoch(expectedEpoch, true)
+    local pending = table.clone(dirty)
+    local acknowledged = {}
+    local records = {}
+    local pass = newPass()
+
+    for instance in pending do
+        local record = capture(instance, pass)
+
+        if record then
+            local previous = sent[instance]
+
+            if not previous or previous.path ~= record.path or previous.source ~= record.source
+                or not sameValue(record.metadata, previous.metadata) then
+                table.insert(records, record)
+                acknowledged[instance] = { path = record.path, source = record.source, metadata = record.metadata }
+            end
+        end
+    end
+
+    local removed = {}
+    local pendingDeleted = table.clone(deleted)
+
+    if next(pendingDeleted) then
+        local livePaths = {}
+
+        for _, path in knownPaths do
+            livePaths[path] = true
+        end
+
+        for path in pendingDeleted do
+            if not livePaths[path] then
+                table.insert(removed, path)
+            end
+        end
+    end
+
+    if #removed > 0 then
+        post("/changes", { deleted = removed }, expectedEpoch, true)
+    end
+
+    sendBatches("/changes", records, expectedEpoch)
+
+    for instance, record in acknowledged do
+        if watched[instance] then
+            sent[instance] = record
+        end
+    end
+
+    for instance, version in pending do
+        if dirty[instance] == version then
+            dirty[instance] = nil
+        end
+    end
+
+    for path, version in pendingDeleted do
+        if deleted[path] == version then
+            deleted[path] = nil
+        end
+    end
+end
+
+-- The periodic safety net for changes that raise no event: an ancestor renamed, a source replaced without
+-- Changed, tags or children edited, or a script moved in from an unobserved service. Only scripts whose fresh
+-- read differs from what the bridge acknowledged are marked dirty, and the work is spread across frames. Its
+-- single pass may go stale across those yields, which can only defer a change made meanwhile to the next
+-- inventory: flush reads every dirty script again with a fresh pass before anything is sent.
+local function inventory(expectedEpoch)
+    local inventoryStarted = os.clock()
+    local sliceStarted = inventoryStarted
+
+    local function yieldWhenBusy()
+        local now = os.clock()
+
+        if now - sliceStarted >= INVENTORY_SLICE_SECONDS and now - inventoryStarted < INVENTORY_YIELD_LIMIT_SECONDS then
+            task.wait()
+            checkEpoch(expectedEpoch, true)
+            sliceStarted = os.clock()
+        end
+    end
+
+    for index, instance in observedInstances() do
+        watch(instance)
+
+        if index % 100 == 0 then
+            yieldWhenBusy()
+        end
+    end
+
+    local scripts = {}
+
+    for instance in watched do
+        table.insert(scripts, instance)
+    end
+
+    local pass = newPass()
+
+    for _, instance in scripts do
+        if watched[instance] and not dirty[instance] and not matchesSent(instance, pass) then
+            markDirty(instance)
+        end
+
+        yieldWhenBusy()
+    end
+
+    lastInventory = os.clock()
+end
+
+local function sendPendingResults(expectedEpoch)
+    for operationId, result in pendingResults do
+        post("/operation/result", result, expectedEpoch, true)
+        pendingResults[operationId] = nil
+    end
+end
+
+local function performOperation(operation, expectedEpoch, attempt)
+    checkEpoch(expectedEpoch, true)
+
+    if not initialized then
+        error(incompleteSnapshot, 0)
+    end
+
+    if typeof(operation.id) ~= "string" or typeof(operation.instance_id) ~= "string" or typeof(operation.path) ~= "string" then
+        error("Studio workflow: invalid operation identity")
+    end
+
+    if operationResults[operation.id] then
+        pendingResults[operation.id] = operationResults[operation.id]
+        sendPendingResults(expectedEpoch)
+        return
+    end
+
+    if outboundPaused then
+        error(pausedWork, 0)
+    end
+
+    if operation.chunks then
+        if typeof(operation.chunks) ~= "number" or operation.chunks % 1 ~= 0 or operation.chunks < 1 or operation.chunks > 1000 then
+            error("Studio workflow: invalid operation chunk count")
+        end
+
+        local chunks = {}
+
+        for position = 1, operation.chunks do
+            local chunk = post("/operation/chunk", { id = operation.id, position = position }, expectedEpoch, true)
+
+            if chunk.id ~= operation.id or chunk.position ~= position or chunk.total ~= operation.chunks or typeof(chunk.text) ~= "string" then
+                error("Studio workflow: inconsistent operation chunk")
+            end
+
+            table.insert(chunks, chunk.text)
+        end
+
+        local content = HttpService:JSONDecode(table.concat(chunks))
+
+        if typeof(content) ~= "table" or typeof(content.baseline) ~= "string" or typeof(content.source) ~= "string" then
+            error("Studio workflow: invalid operation content")
+        end
+
+        operation.baseline = content.baseline
+        operation.source = content.source
+    end
+
+    if typeof(operation.baseline) ~= "string" or typeof(operation.source) ~= "string" then
+        error("Studio workflow: invalid operation source")
+    end
+
+    checkEpoch(expectedEpoch, true)
+    local instance = instancesById[operation.instance_id]
+    local outcome = "rejected"
+    local reason = "Script identity or path changed"
+
+    if instance and supported(instance) and identities[instance] == operation.instance_id and paths(instance) == operation.path then
+        reason = "Studio source changed after the local edit began"
+
+        ScriptEditorService:UpdateSourceAsync(instance, function(current)
+            if not running or expectedEpoch ~= epoch or not canEdit() or outboundPaused or not supported(instance)
+                or identities[instance] ~= operation.instance_id or instancesById[operation.instance_id] ~= instance
+                or paths(instance) ~= operation.path or current ~= operation.baseline then
+                return nil
+            end
+
+            attempt.writeAttempted = true
+            return operation.source
+        end)
+
+        checkEpoch(expectedEpoch, true)
+
+        if identities[instance] == operation.instance_id and supported(instance)
+            and paths(instance) == operation.path and ScriptEditorService:GetEditorSource(instance) == operation.source then
+            outcome = "applied"
+            reason = "Source verified in the Studio editor"
+        end
+
+        markDirty(instance)
+    end
+
+    local result = { id = operation.id, outcome = outcome, details = { message = reason } }
+    operationResults[operation.id] = result
+    pendingResults[operation.id] = result
+    flush(expectedEpoch)
+    sendPendingResults(expectedEpoch)
+end
+
+local function applyOperation(operation, expectedEpoch)
+    if typeof(operation) ~= "table" or typeof(operation.id) ~= "string" then
+        error("Studio workflow: invalid operation")
+    end
+
+    local attempt = attemptedOperations[operation.id]
+
+    if attempt and attempt.writeAttempted and not operationResults[operation.id] then
+        error("Studio workflow: previous source update has an uncertain outcome")
+    end
+
+    attempt = { writeAttempted = false }
+    attemptedOperations[operation.id] = attempt
+    local success, message = pcall(performOperation, operation, expectedEpoch, attempt)
+
+    if success then
+        attemptedOperations[operation.id] = nil
+        return
+    end
+
+    if running and not attempt.writeAttempted and not operationResults[operation.id] then
+        local code = "transfer_interrupted"
+
+        if not canEdit() then
+            code = "play_mode"
+        elseif expectedEpoch ~= epoch then
+            code = "session_changed"
+        elseif message == incompleteSnapshot then
+            code = "snapshot_incomplete"
+        end
+
+        local result = {
+            id = operation.id,
+            outcome = "rejected",
+            details = { message = "Operation interrupted before a source write", code = code, write_attempted = false },
+        }
+        operationResults[operation.id] = result
+        pendingResults[operation.id] = result
+    end
+
+    if operationResults[operation.id] then
+        attemptedOperations[operation.id] = nil
+    end
+
+    error(message, 0)
+end
+
+local function exportPackage(request, expectedEpoch)
+    if typeof(request) ~= "table" or typeof(request.id) ~= "string" or typeof(request.package_id) ~= "string" then
+        error("Studio workflow: invalid package export")
+    end
+
+    checkEpoch(expectedEpoch, true)
+    local roots = {}
+    local source = if request.source == "published" then "published" else "place"
+    local loadedModel = nil
+
+    local function fail(message)
+        post("/package/chunk", { id = request.id, source = source, error = message }, expectedEpoch, true)
+    end
+
+    if source == "published" then
+        local loaded, model = pcall(function()
+            return game:GetService("InsertService"):LoadAsset(tonumber(request.package_id))
+        end)
+
+        if not loaded or not model or #model:GetChildren() ~= 1 then
+            fail("Could not load the published package: " .. tostring(model))
+            return
+        end
+
+        loadedModel = model
+        table.insert(roots, model:GetChildren()[1])
+    end
+
+    for _, descendant in (if source == "place" then game:GetDescendants() else {}) do
+        if descendant:IsA("PackageLink") and descendant.Parent
+            and string.match(tostring(descendant.PackageId), "%d+$") == request.package_id then
+            table.insert(roots, descendant.Parent)
+        end
+    end
+
+    if #roots ~= 1 then
+        fail("Expected one copy of package " .. request.package_id .. " in this place, found " .. tostring(#roots))
+        return
+    end
+
+    local baseVersion = nil
+
+    if source == "place" then
+        local link = roots[1]:FindFirstChildOfClass("PackageLink")
+        local versionRead, version = pcall(function()
+            return link and link.VersionNumber
+        end)
+
+        if not versionRead or typeof(version) ~= "number" then
+            fail("Could not read the package version in Studio")
+            return
+        end
+
+        baseVersion = version
+    end
+
+    local copy = roots[1]:Clone()
+
+    if loadedModel then
+        loadedModel:Destroy()
+    end
+
+    if not copy then
+        fail("Package root is not Archivable")
+        return
+    end
+
+    local links = 0
+
+    for _, descendant in copy:GetDescendants() do
+        if descendant:IsA("PackageLink") then
+            links += 1
+            descendant:Destroy()
+        end
+    end
+
+    if links ~= (if source == "place" then 1 else 0) then
+        copy:Destroy()
+        fail("Nested packages are not supported; publish them from Studio")
+        return
+    end
+
+    local serialized, encoded
+    local serializeSucceeded, serializeError = pcall(function()
+        serialized = game:GetService("SerializationService"):SerializeInstancesAsync({ copy })
+        encoded = buffer.tostring(game:GetService("EncodingService"):Base64Encode(serialized))
+    end)
+    copy:Destroy()
+    checkEpoch(expectedEpoch, true)
+
+    if not serializeSucceeded then
+        fail("Package serialization failed: " .. tostring(serializeError))
+        return
+    end
+
+    local chunkSize = 500000
+    local total = math.max(1, math.ceil(#encoded / chunkSize))
+
+    for position = 1, total do
+        post("/package/chunk", {
+            id = request.id,
+            position = position,
+            total = total,
+            base_version = baseVersion,
+            source = source,
+            text = string.sub(encoded, (position - 1) * chunkSize + 1, position * chunkSize),
+        }, expectedEpoch, true)
+    end
+end
+
+table.insert(connections, game.DescendantAdded:Connect(function(instance)
+    watch(instance)
+end))
+
+table.insert(connections, game.DescendantRemoving:Connect(function(instance)
+    if not watched[instance] then
+        return
+    end
+
+    if knownPaths[instance] then
+        markDeleted(knownPaths[instance])
+        knownPaths[instance] = nil
+    end
+
+    for _, connection in watched[instance] do
+        connection:Disconnect()
+    end
+
+    instancesById[identities[instance]] = nil
+    identities[instance] = nil
+    watched[instance] = nil
+    sent[instance] = nil
+    dirty[instance] = nil
+end))
+
+table.insert(connections, ScriptEditorService.TextDocumentDidChange:Connect(function(document)
+    local instance = document:GetScript()
+
+    if instance and watched[instance] then
+        markDirty(instance)
+    end
+end))
+
+table.insert(connections, StudioTestService:GetPropertyChangedSignal("EditModeActive"):Connect(function()
+    lastEditing = canEdit()
+    serverPaused = false
+    pauseUntil = 0
+    invalidate()
+end))
+
+local function stop()
+    if not running then
+        return
+    end
+
+    running = false
+    invalidate()
+    stopConsole()
+
+    for _, connection in connections do
+        connection:Disconnect()
+    end
+
+    table.clear(connections)
+
+    for _, instanceConnections in watched do
+        for _, connection in instanceConnections do
+            connection:Disconnect()
+        end
+    end
+
+    table.clear(watched)
+end
+
+if plugin then
+    table.insert(connections, plugin.Unloading:Connect(stop))
+end
+
+local controller = {
+    session = session,
+    place = placeName,
+    stop = stop,
+    transportStatus = function()
+        return {
+            transport = "http",
+            heartbeatInterval = 1,
+            retryFailures = failures,
+        }
+    end,
+}
+local controllerKey = configuration.controller_key or "StudioWorkflow"
+
+if _G[controllerKey] then
+    _G[controllerKey].stop()
+end
+
+_G[controllerKey] = controller
+
+task.spawn(function()
+    while running do
+        refreshMode()
+        local expectedEpoch = epoch
+        wakePending = false
+
+        local success, message = pcall(function()
+            if not canEdit() then
+                post("/heartbeat", {}, expectedEpoch, false)
+                return
+            end
+
+            if serverPaused then
+                if os.clock() < pauseUntil then
+                    return
+                end
+
+                post("/heartbeat", {}, expectedEpoch, true)
+                return
+            end
+
+            sendPendingResults(expectedEpoch)
+
+            if not initialized then
+                fullSnapshot(expectedEpoch)
+            end
+
+            if os.clock() - lastInventory > 15 then
+                inventory(expectedEpoch)
+            end
+
+            if next(dirty) or next(deleted) then
+                flush(expectedEpoch)
+            end
+
+            if os.clock() - lastHeartbeat >= 1 then
+                local response = post("/heartbeat", { operation_chunks = true, package_exports = true }, expectedEpoch, true)
+                local syncWarning = table.concat(response.sync_issues or {}, "\n")
+
+                if syncWarning ~= lastSyncWarning then
+                    if syncWarning ~= "" then
+                        warn("StudioWorkflow needs attention:\n" .. syncWarning)
+                    end
+
+                    lastSyncWarning = syncWarning
+                end
+
+                local handled = 0
+
+                if not outboundPaused then
+                    for _, operation in response.operations or {} do
+                        applyOperation(operation, expectedEpoch)
+                        handled += 1
+                    end
+                end
+
+                for _, request in response.package_exports or {} do
+                    exportPackage(request, expectedEpoch)
+                    handled += 1
+                end
+
+                if handled > 0 then
+                    -- The bridge hands out one job per heartbeat: while a queue drains, ask for the next one at
+                    -- once instead of a full interval later. An idle bridge still sees one heartbeat per second.
+                    lastHeartbeat = 0
+                    signalWake()
+                else
+                    lastHeartbeat = os.clock()
+                end
+            end
+        end)
+
+        local failed = not success and message ~= obsoleteWork and message ~= pausedWork and message ~= incompleteSnapshot
+
+        if failed and running and expectedEpoch == epoch then
+            invalidate()
+            failures += 1
+
+            if failures == 1 or failures % 12 == 0 then
+                warn(tostring(message))
+            end
+        elseif success then
+            failures = 0
+        end
+
+        if not running then
+            break
+        end
+
+        if wakePending and not failed then
+            continue
+        end
+
+        wakePending = false
+        wakeWaiting = true
+
+        local timeout
+
+        timeout = task.delay(if failed then math.min(2 ^ math.min(failures, 3), 8) else 1, function()
+            timeout = nil
+
+            if wakeWaiting then
+                wakeSignal:Fire()
+            end
+        end)
+
+        wakeSignal.Event:Wait()
+        wakeWaiting = false
+        if timeout then
+            task.cancel(timeout)
+        end
+    end
+
+    wakeSignal:Destroy()
+end)
+
+return controller

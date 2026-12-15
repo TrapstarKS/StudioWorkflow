@@ -1,0 +1,2782 @@
+//! Scripted headless Play: a `play_test` request with any of the fields in `FIELDS`.
+//!
+//! The Play starts paused and is stepped at a fixed 60 Hz, with the game's clocks on stepped time.
+//! Steps act like a player: a click is a real pointer press at the button's screen position (the
+//! engine's layout and hit test decide what it hits), a key is a real key event.
+//!
+//! The Luau helpers run in the game's VMs, keep no global state, and are sent on one line ahead of
+//! the caller's code so its line numbers stay right.
+
+use crate::engine::{self, Finished};
+use kiu_core::{Doc, LogKind, LogLine, Model};
+use kiu_engine::Emulation;
+use kiu_engine::PlayIdentity;
+use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const FRAME: f64 = 1.0 / 60.0;
+// frames between output reads (0.1 s)
+const CHUNK: u32 = 6;
+// game time for handlers and remotes to run before the next action
+const SETTLE: f64 = 0.5;
+// for scripts, character and GUI to come up before the first step
+const WARM_UP: f64 = 0.5;
+const STEP_TIMEOUT: f64 = 5.0;
+const WAIT_TIMEOUT: f64 = 60.0;
+pub const MAX_SECONDS: f64 = 3600.0;
+const FREE_SECONDS: f64 = 10.0;
+const SCRIPTED_SECONDS: f64 = 300.0;
+// callers stop waiting at about a minute, so stay under it
+const REAL_SECONDS: f64 = 45.0;
+pub const MAX_REAL_SECONDS: f64 = 600.0;
+pub const MAX_PLAYERS: usize = 8;
+// chunk name for the caller's Luau (run, conditions, watch, probe)
+const CHUNK_NAME: &str = "step";
+// chunk name for our own lookups, so engine gaps only they touch are not blamed on the game
+const HELPER: &str = "play_test";
+const REPLY: Duration = Duration::from_secs(60);
+// text fit needs the fonts from a Roblox Studio install
+const UNMEASURED: &str = "not measured (see not_covered)";
+
+/// Any of these makes a play_test request scripted.
+pub const FIELDS: &[&str] = &[
+    "steps",
+    "watch",
+    "report",
+    "until",
+    "speed",
+    "real_seconds",
+    "device",
+    "players",
+];
+
+pub fn wanted(request: &Value) -> bool {
+    FIELDS.iter().any(|field| !request[*field].is_null())
+}
+
+/// Real-time cap for a plain run of `seconds` game time: as long again (at least a minute) for
+/// startup and slow frames. playtest.py gives the process the same allowance.
+pub fn plain_real_cap(seconds: f64) -> f64 {
+    seconds + seconds.max(60.0)
+}
+
+// --- plan ---
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Server,
+    Client,
+}
+
+#[derive(Clone, Debug)]
+enum Wait {
+    Seconds(f64),
+    Until(String),
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    Click(String),
+    Prompt(String),
+    Fire { remote: String, args: String },
+    Key { key: String, hold: f64 },
+    Bound { name: String, hold: f64 },
+    Text { text: String, into: String },
+    Wait(Wait),
+    Run(String),
+    Layout(String),
+}
+
+impl Action {
+    fn field(&self) -> &'static str {
+        match self {
+            Action::Click(_) => "click",
+            Action::Prompt(_) => "prompt",
+            Action::Fire { .. } => "fire",
+            Action::Key { .. } => "key",
+            Action::Bound { .. } => "action",
+            Action::Text { .. } => "text",
+            Action::Wait(_) => "wait",
+            Action::Run(_) => "run",
+            Action::Layout(_) => "layout",
+        }
+    }
+
+    fn label(&self) -> Value {
+        match self {
+            Action::Click(text) | Action::Prompt(text) | Action::Run(text) => json!(clip(text, 80)),
+            Action::Fire { remote, .. } => json!(remote),
+            Action::Key { key, .. } => json!(key),
+            Action::Bound { name, .. } => json!(name),
+            Action::Text { text, .. } => json!(clip(text, 80)),
+            Action::Wait(Wait::Seconds(seconds)) => json!(seconds),
+            Action::Wait(Wait::Until(code)) => json!(clip(code, 80)),
+            Action::Layout(root) => if root.is_empty() { json!(true) } else { json!(root) },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Step {
+    action: Action,
+    after: Option<Wait>,
+    player: usize,
+    times: u32,
+    every: Option<f64>,
+    expect: Option<String>,
+    timeout: Option<f64>,
+    side: Side,
+    optional: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub label: String,
+    pub view: [f32; 2],
+    pub emulation: Emulation,
+}
+
+pub struct Plan {
+    steps: Vec<Step>,
+    until: Option<String>,
+    // game seconds per real second; None is as fast as possible
+    speed: Option<f64>,
+    seconds: f64,
+    real: f64,
+    watch: Vec<(String, String)>,
+    devices: Vec<Option<Device>>,
+    side: Side,
+    pub full: bool,
+    limit: usize,
+    limit_given: bool,
+    probe: Option<(String, Side)>,
+}
+
+const ACTIONS: &[&str] = &[
+    "click",
+    "prompt",
+    "fire",
+    "key",
+    "action",
+    "text",
+    "wait",
+    "run",
+    "layout",
+];
+const MODIFIERS: &[&str] = &[
+    "as",
+    "times",
+    "every",
+    "expect",
+    "timeout",
+    "on",
+    "optional",
+    "args",
+    "hold",
+    "into",
+];
+
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { previous } else { 1 + previous.min(row[j]).min(row[j + 1]) };
+            previous = row[j + 1];
+            row[j + 1] = cost;
+        }
+    }
+    row[b.len()]
+}
+
+fn meant(name: &str, options: &[&str]) -> String {
+    let name = name.to_ascii_lowercase();
+    options.iter().map(|o| (distance(&name, o), *o)).filter(|(d, o)| *d <= 2.max(o.len() / 3)).min().map(|(_, o)| format!(" (did you mean {o:?}?)")).unwrap_or_default()
+}
+
+fn side_of(value: &Value, what: &str) -> Result<Option<Side>, String> {
+    match value.as_str() {
+        None if value.is_null() => Ok(None),
+        Some("server") => Ok(Some(Side::Server)),
+        Some("client") => Ok(Some(Side::Client)),
+        _ => Err(format!("{what} is \"server\" or \"client\", not {value}")),
+    }
+}
+
+fn number_of(value: &Value, what: &str, min: f64, max: f64) -> Result<f64, String> {
+    match value.as_f64() {
+        Some(number) if number.is_finite() && number >= min && number <= max => Ok(number),
+        _ => Err(format!("{what} is a number from {min} to {max}, not {value}")),
+    }
+}
+
+fn code_of(value: &Value, what: &str) -> Result<String, String> {
+    let code = value.as_str().filter(|c| !c.trim().is_empty()).ok_or_else(|| format!("{what} is Luau (a string), not {value}"))?;
+    match engine::syntax_error(code) {
+        Some(error) => Err(format!("{what} does not compile: {}", error.lines().next().unwrap_or("syntax error"))),
+        None => Ok(code.to_string()),
+    }
+}
+
+fn name_of(value: &Value, what: &str, example: &str) -> Result<String, String> {
+    value.as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| format!("{what} is {example}, not {value}"))
+}
+
+impl Step {
+    fn parse(index: usize, item: &Value, default_side: Side) -> Result<Step, String> {
+        let at = |message: String| format!("step {}: {message}", index + 1);
+        let Some(map) = item.as_object() else {
+            return Err(at(format!("a step is an object with one action, like {{\"click\": \"Play\"}}, not {item}")));
+        };
+        let known: Vec<&str> = ACTIONS.iter().chain(MODIFIERS.iter()).copied().collect();
+        for key in map.keys() {
+            if !known.contains(&key.as_str()) {
+                return Err(at(format!("{key:?} is not a step field{}; actions: {}; other fields: {}", meant(key, &known), ACTIONS.join(", "), MODIFIERS.join(", "))));
+            }
+        }
+        let mut present: Vec<&str> = ACTIONS.iter().copied().filter(|a| map.contains_key(*a)).collect();
+        // `wait` beside another action runs after it
+        let mut after = None;
+        if present.len() == 2 && present.contains(&"wait") {
+            present.retain(|a| *a != "wait");
+            after = Some(Self::wait(&item["wait"]).map_err(&at)?);
+        }
+        let [action] = present.as_slice() else {
+            let message = if present.is_empty() { format!("no action; use one of {}", ACTIONS.join(", ")) } else { format!("{} actions ({}); use one per step", present.len(), present.join(", ")) };
+            return Err(at(message));
+        };
+        for (field, owners) in [("args", &["fire"][..]), ("hold", &["key", "action"][..]), ("into", &["text"][..])] {
+            if map.contains_key(field) && !owners.contains(action) {
+                return Err(at(format!("{field:?} goes with {}, not with {action:?}", owners.join(" or "))));
+            }
+        }
+        let value = &item[*action];
+        let hold = || if item["hold"].is_null() { Ok(0.0) } else { number_of(&item["hold"], "hold (seconds)", 0.0, 60.0) };
+        let action = match *action {
+            "click" => Action::Click(name_of(value, "click", "a button's name, path or text, like \"Reroll\"").map_err(&at)?),
+            "prompt" => Action::Prompt(name_of(value, "prompt", "a ProximityPrompt's ActionText, ObjectText, name or path").map_err(&at)?),
+            "fire" => {
+                let remote = name_of(value, "fire", "a RemoteEvent's or RemoteFunction's name or path").map_err(&at)?;
+                let args = match &item["args"] {
+                    Value::Null => String::new(),
+                    Value::Array(items) => items.iter().map(luau_value).collect::<Vec<_>>().join(", "),
+                    Value::String(code) => {
+                        if let Some(error) = engine::syntax_error(&format!("local swArgs = table.pack({code})")) {
+                            return Err(at(format!("args does not compile as a Luau argument list: {}", error.lines().next().unwrap_or("syntax error"))));
+                        }
+                        code.clone()
+                    }
+                    other => return Err(at(format!("args is a JSON list ([5, \"sword\"]) or a Luau argument list (\"player, 5\"), not {other}"))),
+                };
+                Action::Fire { remote, args }
+            }
+            "key" => Action::Key { key: name_of(value, "key", "a KeyCode name like \"E\" or \"Space\"").map_err(&at)?, hold: hold().map_err(&at)? },
+            "action" => Action::Bound { name: name_of(value, "action", "the name of a ContextActionService action or an InputAction").map_err(&at)?, hold: hold().map_err(&at)? },
+            "text" => {
+                let text = value.as_str().ok_or_else(|| at(format!("text is the text to type, not {value}")))?.to_string();
+                let into = if item["into"].is_null() { String::new() } else { name_of(&item["into"], "into", "a TextBox's name, path or placeholder").map_err(&at)? };
+                Action::Text { text, into }
+            }
+            "wait" => Action::Wait(Self::wait(value).map_err(&at)?),
+            "run" => Action::Run(code_of(value, "run").map_err(&at)?),
+            _ => match value {
+                Value::Bool(true) => Action::Layout(String::new()),
+                Value::String(root) if !root.trim().is_empty() => Action::Layout(root.trim().to_string()),
+                other => return Err(at(format!("layout is true (every visible GUI) or the name of one GUI, not {other}"))),
+            },
+        };
+        let player = match &item["as"] {
+            Value::Null => 0,
+            value => match value.as_u64() {
+                Some(n) if n >= 1 && n as usize <= MAX_PLAYERS => n as usize - 1,
+                _ => return Err(at(format!("as is a player number from 1 to {MAX_PLAYERS}, not {value}"))),
+            },
+        };
+        let times = if item["times"].is_null() { 1 } else { number_of(&item["times"], "times", 1.0, 1000.0).map_err(&at)? as u32 };
+        let every = if item["every"].is_null() { None } else { Some(number_of(&item["every"], "every (seconds between repetitions)", 0.0, 600.0).map_err(&at)?) };
+        let expect = if item["expect"].is_null() { None } else { Some(code_of(&item["expect"], "expect").map_err(&at)?) };
+        let timeout = if item["timeout"].is_null() { None } else { Some(number_of(&item["timeout"], "timeout (seconds of game time)", 0.1, MAX_SECONDS).map_err(&at)?) };
+        let side = side_of(&item["on"], "on").map_err(&at)?.unwrap_or(default_side);
+        let optional = match &item["optional"] {
+            Value::Null => false,
+            Value::Bool(flag) => *flag,
+            other => return Err(at(format!("optional is true or false, not {other}"))),
+        };
+        Ok(Step { action, after, player, times, every, expect, timeout, side, optional })
+    }
+
+    fn wait(value: &Value) -> Result<Wait, String> {
+        match value {
+            Value::Number(_) => Ok(Wait::Seconds(number_of(value, "wait (seconds of game time)", 0.0, MAX_SECONDS)?)),
+            Value::String(_) => Ok(Wait::Until(code_of(value, "wait")?)),
+            other => Err(format!("wait is seconds of game time (2) or a Luau condition (\"workspace.Wave.Value >= 5\"), not {other}")),
+        }
+    }
+}
+
+/// Accepts "phone", "tablet", "pc", "laptop", "console" or "1280x720", optionally followed by
+/// portrait, touch or small ("phone portrait", "800x600 touch").
+pub fn device(spec: &str) -> Result<Device, String> {
+    let lower = spec.trim().to_ascii_lowercase();
+    let mut words = lower.split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == ',').filter(|w| !w.is_empty());
+    let help = "a device is phone, tablet, pc, laptop, console or WIDTHxHEIGHT, optionally followed by portrait, touch or small";
+    let base = words.next().ok_or_else(|| format!("{help}; got an empty one"))?;
+    let (mut portrait, mut touch, mut small) = (false, false, false);
+    for word in words {
+        match word {
+            "portrait" => portrait = true,
+            "landscape" => portrait = false,
+            "touch" => touch = true,
+            "small" => small = true,
+            other => return Err(format!("{help}; {other:?} in {spec:?} is none of those{}", meant(other, &["portrait", "landscape", "touch", "small"]))),
+        }
+    }
+    // sizes from Studio's emulator list: iPhone 14 (iPhone 7 for small), iPad 10th Gen, HD 1080,
+    // Average Laptop, Xbox One. Insets are [left, top, right, bottom]; a landscape iPhone has no bottom one.
+    let (mut insets, mut ten_foot, mut name) = ([0.0f32; 4], false, "");
+    let mut screen: [f32; 2] = match base {
+        "phone" | "mobile" | "iphone" => {
+            (touch, name) = (true, "phone");
+            if small {
+                [667.0, 375.0]
+            } else {
+                insets = if portrait { [0.0, 47.0, 0.0, 34.0] } else { [47.0, 0.0, 47.0, 0.0] };
+                [844.0, 390.0]
+            }
+        }
+        "tablet" | "ipad" => {
+            (touch, name) = (true, "tablet");
+            [1180.0, 820.0]
+        }
+        "pc" | "desktop" | "computer" => {
+            name = "pc";
+            [1920.0, 1080.0]
+        }
+        "laptop" => {
+            name = "laptop";
+            [1366.0, 768.0]
+        }
+        "console" | "xbox" | "tv" | "playstation" => {
+            (ten_foot, name) = (true, "console");
+            [1920.0, 1080.0]
+        }
+        size => {
+            let parsed = size.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
+            match parsed {
+                Some((w, h)) if (100.0..=8192.0).contains(&w) && (100.0..=8192.0).contains(&h) => [w, h],
+                _ => return Err(format!("{help}; {size:?} is none of those{}", meant(size, &["phone", "tablet", "pc", "laptop", "console"]))),
+            }
+        }
+    };
+    if portrait && screen[0] > screen[1] {
+        screen.swap(0, 1);
+    }
+    let view = [screen[0] - insets[0] - insets[2], screen[1] - insets[1] - insets[3]];
+    let orientation = if view[1] > view[0] { 3 } else { 1 };
+    // e.g. "phone portrait 390x763 touch", "pc 1920x1080", "800x600 touch"
+    let mut label = String::new();
+    for word in [name, if portrait { "portrait" } else { "" }, if small && name == "phone" { "small" } else { "" }] {
+        if !word.is_empty() {
+            label.push_str(word);
+            label.push(' ');
+        }
+    }
+    label.push_str(&format!("{}x{}{}", view[0], view[1], if touch { " touch" } else if ten_foot { " gamepad" } else { "" }));
+    // consoles: gamepad only
+    Ok(Device { label, view, emulation: Emulation { touch, ten_foot, gamepad: ten_foot, orientation, insets } })
+}
+
+impl Plan {
+    pub fn parse(request: &Value, players: usize) -> Result<Plan, String> {
+        let side = side_of(&request["on"], "on")?.unwrap_or(Side::Server);
+        let steps = match &request["steps"] {
+            Value::Null => Vec::new(),
+            Value::Array(items) if items.len() <= 200 => items.iter().enumerate().map(|(i, item)| Step::parse(i, item, side)).collect::<Result<_, _>>()?,
+            Value::Array(items) => return Err(format!("steps has {} steps; the most is 200 (use times to repeat one)", items.len())),
+            other => return Err(format!("steps is a list of actions, like [{{\"click\": \"Play\"}}], not {other}")),
+        };
+        for (index, step) in steps.iter().enumerate() {
+            if step.player >= players {
+                let number = step.player + 1;
+                return Err(format!("step {}: as is player {number} but this run has {players}; add \"players\": {number} to the request", index + 1));
+            }
+        }
+        let until = if request["until"].is_null() { None } else { Some(code_of(&request["until"], "until")?) };
+        let speed = match &request["speed"] {
+            Value::Null => None,
+            Value::String(text) if text == "max" => None,
+            value => Some(number_of(value, "speed (game seconds per real second, or \"max\")", 0.05, 1000.0)?),
+        };
+        let scripted = !steps.is_empty() || until.is_some();
+        let seconds = if request["seconds"].is_null() { if scripted { SCRIPTED_SECONDS } else { FREE_SECONDS } } else { number_of(&request["seconds"], "seconds (the most game time the run takes)", 0.5, MAX_SECONDS)? };
+        let real = if request["real_seconds"].is_null() { REAL_SECONDS } else { number_of(&request["real_seconds"], "real_seconds (the most real time the run takes)", 1.0, MAX_REAL_SECONDS)? };
+        let watch: Vec<(String, String)> = match &request["watch"] {
+            Value::Null => Vec::new(),
+            Value::String(_) => vec![(request["watch"].as_str().unwrap_or("").to_string(), code_of(&request["watch"], "watch")?)],
+            Value::Array(items) => items.iter().enumerate().map(|(i, item)| Ok((item.as_str().unwrap_or("").to_string(), code_of(item, &format!("watch[{}]", i + 1))?))).collect::<Result<_, String>>()?,
+            Value::Object(map) => map.iter().map(|(name, item)| Ok((name.clone(), code_of(item, &format!("watch.{name}"))?))).collect::<Result<_, String>>()?,
+            other => return Err(format!("watch is {{\"name\": \"Luau expression\"}}, a list of expressions or one expression, not {other}")),
+        };
+        if watch.len() > 20 {
+            return Err(format!("watch has {} expressions; the most is 20", watch.len()));
+        }
+        let devices = match &request["device"] {
+            Value::Null => vec![None],
+            Value::String(spec) => vec![Some(device(spec)?)],
+            Value::Array(items) if !items.is_empty() && items.len() <= 6 => items.iter().map(|item| item.as_str().ok_or_else(|| format!("a device is a name like \"phone\", not {item}")).and_then(device).map(Some)).collect::<Result<_, _>>()?,
+            other => return Err(format!("device is a name like \"phone\" or a list of up to 6 of them, not {other}")),
+        };
+        let full = match request["report"].as_str() {
+            None if request["report"].is_null() => false,
+            Some("short") => false,
+            Some("full") => true,
+            _ => return Err(format!("report is \"short\" or \"full\", not {}", request["report"])),
+        };
+        let probe = match request["probe"].as_str().filter(|p| !p.trim().is_empty()) {
+            Some(code) => Some((code.to_string(), side_of(&request["probe_target"], "probe_target")?.unwrap_or(Side::Server))),
+            None => None,
+        };
+        let limit = request["limit"].as_u64().unwrap_or(30).clamp(1, 500) as usize;
+        Ok(Plan {
+            steps,
+            until,
+            speed,
+            seconds,
+            real,
+            watch,
+            devices,
+            limit_given: !request["limit"].is_null(),
+            side,
+            full,
+            limit,
+            probe,
+        })
+    }
+
+    fn shown(&self, short: usize) -> usize {
+        if self.full || self.limit_given { self.limit } else { short }
+    }
+}
+
+// --- luau helpers ---
+
+fn luau_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 32 || c as u32 == 127 => out.push_str(&format!("\\{:03}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn luau_value(value: &Value) -> String {
+    match value {
+        Value::Null => "nil".into(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => luau_string(text),
+        Value::Array(items) => format!("{{{}}}", items.iter().map(luau_value).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => format!("{{{}}}", map.iter().map(|(key, item)| format!("[{}] = {}", luau_string(key), luau_value(item))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+// swScore: 3 equal, 2 one contains the other, else the share of the wanted name's letter pairs found
+const NAMES_LIB: &str = r#"
+local function swTrim(text)
+    return (string.gsub(string.gsub(text, "^%s+", ""), "%s+$", ""))
+end
+local function swScore(wanted, name)
+    name = string.lower(name)
+    if name == "" or wanted == "" then
+        return 0
+    end
+    if name == wanted then
+        return 3
+    end
+    if string.find(name, wanted, 1, true) or string.find(wanted, name, 1, true) then
+        return 2
+    end
+    local found = 0
+    for index = 1, #wanted - 1 do
+        if string.find(name, string.sub(wanted, index, index + 1), 1, true) then
+            found += 1
+        end
+    end
+    return found / math.max(#wanted - 1, 1)
+end
+local function swBest(scored)
+    table.sort(scored, function(a, b)
+        if a.score ~= b.score then
+            return a.score > b.score
+        end
+        return a.name < b.name
+    end)
+    local names, seen = {}, {}
+    for _, item in scored do
+        if not seen[item.name] and #names < 6 then
+            seen[item.name] = true
+            table.insert(names, item.name)
+        end
+    end
+    return names
+end
+local function swSuffix(inst, parts, top)
+    local node = inst
+    for index = #parts, 1, -1 do
+        if not node or node == top or string.lower(node.Name) ~= parts[index] then
+            return false
+        end
+        node = node.Parent
+    end
+    return true
+end
+"#;
+
+// Coordinates are AbsolutePosition, as scripts read them; the screen spans x 0..swWidth and
+// y -swTop..swHeight-swTop.
+const GUI_LIB: &str = r#"
+local swTop, swWidth, swHeight = @TOP@, @WIDTH@, @HEIGHT@
+local function swPath(inst)
+    local names = {}
+    local node = inst
+    while node and node ~= gui and node ~= game do
+        table.insert(names, 1, node.Name)
+        node = node.Parent
+    end
+    return table.concat(names, ".")
+end
+local function swText(inst)
+    if not (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then
+        return nil
+    end
+    local ok, content = pcall(function()
+        return inst.ContentText
+    end)
+    local text = swTrim(if ok and typeof(content) == "string" and content ~= "" then content else inst.Text)
+    return if text ~= "" then text else nil
+end
+local function swLabel(inst)
+    local text = swText(inst)
+    if text then
+        return text
+    end
+    for _, child in inst:GetDescendants() do
+        local inner = swText(child)
+        if inner then
+            return inner
+        end
+    end
+    return nil
+end
+local function swHidden(inst)
+    local node = inst
+    while node and node ~= gui do
+        if node:IsA("GuiObject") and not node.Visible then
+            return if node == inst then "its Visible is false" else "its ancestor " .. swPath(node) .. " has Visible false"
+        end
+        if node:IsA("LayerCollector") and not node.Enabled then
+            return node.ClassName .. " " .. swPath(node) .. " has Enabled false"
+        end
+        node = node.Parent
+    end
+    if not node then
+        return "it left the PlayerGui"
+    end
+    local size = inst.AbsoluteSize
+    if size.X < 1 or size.Y < 1 then
+        return "its size on screen is 0"
+    end
+    return nil
+end
+local function swShift(low, high, from, to)
+    if high - low > to - from then
+        return if high <= from or low >= to then low - from else 0
+    end
+    return if low < from then low - from elseif high > to then high - to else 0
+end
+local function swPoint(inst)
+    local corner, size = inst.AbsolutePosition, inst.AbsoluteSize
+    local left, up, right, down = corner.X, corner.Y, corner.X + size.X, corner.Y + size.Y
+    local node = inst.Parent
+    while node and node ~= gui do
+        if node:IsA("GuiObject") and node.ClipsDescendants then
+            local from, extent = node.AbsolutePosition, node.AbsoluteSize
+            if node:IsA("ScrollingFrame") and node.ScrollingEnabled then
+                local moveX, moveY = swShift(left, right, from.X, from.X + extent.X), swShift(up, down, from.Y, from.Y + extent.Y)
+                if moveX ~= 0 or moveY ~= 0 then
+                    node.CanvasPosition += Vector2.new(moveX, moveY)
+                    return nil, "it is scrolled out of view in " .. swPath(node)
+                end
+            end
+            left, up, right, down = math.max(left, from.X), math.max(up, from.Y), math.min(right, from.X + extent.X), math.min(down, from.Y + extent.Y)
+            if right - left < 1 or down - up < 1 then
+                return nil, "it is clipped out of " .. swPath(node)
+            end
+        end
+        node = node.Parent
+    end
+    left, up, right, down = math.max(left, 0), math.max(up, -swTop), math.min(right, swWidth), math.min(down, swHeight - swTop)
+    if right - left < 1 or down - up < 1 then
+        return nil, string.format("it is off screen (at %d,%d with size %dx%d; the screen is %dx%d)", corner.X, corner.Y, size.X, size.Y, swWidth, swHeight)
+    end
+    return Vector2.new((left + right) / 2, (up + down) / 2), nil
+end
+local function swCover(inst, point)
+    local ok, hits = pcall(function()
+        return gui:GetGuiObjectsAtPosition(point.X, point.Y)
+    end)
+    if not ok or typeof(hits) ~= "table" or #hits == 0 then
+        return nil
+    end
+    local taker, drawn = nil, false
+    for _, hit in hits do
+        drawn = drawn or hit == inst
+        if not taker and (hit:IsA("GuiButton") or hit:IsA("TextBox")) then
+            taker = hit
+        end
+    end
+    if not drawn then
+        return "it is not drawn there yet"
+    end
+    if (inst:IsA("GuiButton") or inst:IsA("TextBox")) and taker ~= inst then
+        return "it is covered by " .. taker.ClassName .. " " .. swPath(taker) .. ", which takes the press"
+    end
+    return nil
+end
+local function swSimilar(wanted, kind)
+    local scored, visible = {}, 0
+    for _, inst in gui:GetDescendants() do
+        local fits = if kind == "text" then inst:IsA("TextBox") else inst:IsA("GuiButton")
+        if fits and not swHidden(inst) then
+            visible += 1
+            local label = if kind == "text" then swTrim(inst.PlaceholderText) else swLabel(inst)
+            label = if label ~= "" then label else nil
+            local path = swPath(inst)
+            local score = math.max(swScore(wanted, inst.Name), if label then swScore(wanted, label) else 0)
+            table.insert(scored, { score = score, name = if label and string.lower(label) ~= string.lower(inst.Name) then label .. " [" .. path .. "]" else path })
+        end
+    end
+    return swBest(scored), visible
+end
+local function swResolve(query, kind)
+    local wanted = string.lower(swTrim(query))
+    local parts = string.split((string.gsub(wanted, "/", ".")), ".")
+    local exact, partial = {}, {}
+    local function goalOf(inst)
+        if kind == "text" then
+            return if inst:IsA("TextBox") then inst else nil
+        end
+        local node = inst
+        while node and node ~= gui do
+            if node:IsA("GuiButton") then
+                return node
+            end
+            node = node.Parent
+        end
+        return inst
+    end
+    for _, inst in gui:GetDescendants() do
+        if inst:IsA("GuiObject") then
+            local name = string.lower(inst.Name)
+            local text = swText(inst)
+            text = text and string.lower(text)
+            local hint = if kind == "text" and inst:IsA("TextBox") then string.lower(swTrim(inst.PlaceholderText)) else nil
+            local found = nil
+            if wanted == "" then
+                found = if kind == "text" then exact else nil
+            elseif name == wanted or text == wanted or hint == wanted or (#parts > 1 and swSuffix(inst, parts, gui)) then
+                found = exact
+            elseif string.find(name, wanted, 1, true) or (text and string.find(text, wanted, 1, true)) or (hint and string.find(hint, wanted, 1, true)) then
+                found = partial
+            end
+            local goal = found and goalOf(inst)
+            if goal then
+                found[goal] = true
+            end
+        end
+    end
+    local ready, waiting = {}, {}
+    for goal in if next(exact) then exact else partial do
+        local why = swHidden(goal)
+        local point = nil
+        if not why then
+            point, why = swPoint(goal)
+        end
+        if not why and kind == "text" and not goal.TextEditable then
+            why = "its TextEditable is false"
+        end
+        if not why then
+            local ok, interactable = pcall(function()
+                return goal.Interactable
+            end)
+            if ok and interactable == false then
+                why = "its Interactable is false"
+            end
+        end
+        if not why then
+            why = swCover(goal, point)
+        end
+        local path = swPath(goal)
+        if why then
+            table.insert(waiting, { path = path, why = why })
+        else
+            table.insert(ready, { goal = goal, point = point, path = path })
+        end
+    end
+    local function byPath(a, b)
+        return a.path < b.path
+    end
+    table.sort(ready, byPath)
+    table.sort(waiting, byPath)
+    if #ready > 1 and kind ~= "text" then
+        local buttons = {}
+        for _, item in ready do
+            if item.goal:IsA("GuiButton") then
+                table.insert(buttons, item)
+            end
+        end
+        if #buttons > 0 then
+            ready = buttons
+        end
+    end
+    if #ready == 1 then
+        return { state = "ready", path = ready[1].path, x = ready[1].point.X, y = ready[1].point.Y }, ready[1].goal
+    end
+    if #ready > 1 then
+        local options = {}
+        for index = 1, math.min(#ready, 6) do
+            table.insert(options, ready[index].path)
+        end
+        return { state = "ambiguous", options = options, count = #ready }, nil
+    end
+    if #waiting > 0 then
+        return { state = "wait", path = waiting[1].path, why = waiting[1].why }, nil
+    end
+    local similar, visible = swSimilar(wanted, kind)
+    return { state = "none", similar = similar, visible = visible }, nil
+end
+"#;
+
+// prints the token when the press lands; buttons listen on MouseButton1Click (touch fires it too),
+// anything else on InputBegan
+const CLICK: &str = r#"
+local swResult, swGoal = swResolve(@QUERY@, "click")
+if swGoal then
+    local swButton = swGoal:IsA("GuiButton")
+    local swSignal = if swButton then swGoal.MouseButton1Click else swGoal.InputBegan
+    local swConnection
+    swConnection = swSignal:Connect(function(input)
+        if not swButton and input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        swConnection:Disconnect()
+        print(@TOKEN@)
+    end)
+    task.delay(5, function()
+        swConnection:Disconnect()
+    end)
+    swResult.signal = if swButton then "MouseButton1Click" else "InputBegan"
+    if swButton and not swGoal.Active then
+        swResult.note = "its Active is false: Activated does not fire for it (MouseButton1Click does)"
+    end
+end
+return swResult
+"#;
+
+const TEXT: &str = r#"
+local swResult, swBox = swResolve(@QUERY@, "text")
+if swBox then
+    local swTyped = nil
+    local swFocused, swChanged, swLost
+    local function swStop()
+        swFocused:Disconnect()
+        swChanged:Disconnect()
+        swLost:Disconnect()
+    end
+    swFocused = swBox.Focused:Connect(function()
+        swBox.Text = ""
+        swTyped = ""
+    end)
+    swChanged = swBox:GetPropertyChangedSignal("Text"):Connect(function()
+        if swTyped and swBox.Text ~= "" then
+            swTyped = swBox.Text
+        end
+    end)
+    swLost = swBox.FocusLost:Connect(function(enter)
+        swStop()
+        print(@TOKEN@ .. swEncode({ enter = enter, text = swTyped }, 0, {}))
+    end)
+    task.delay(5, swStop)
+end
+return swResult
+"#;
+
+const KEY: &str = r#"
+local swWanted = string.lower(@KEY@)
+local swScored = {}
+for _, item in Enum.KeyCode:GetEnumItems() do
+    if string.lower(item.Name) == swWanted then
+        return { state = "ready", code = item.Name }
+    end
+    local score = swScore(swWanted, item.Name)
+    if score >= 0.5 then
+        table.insert(swScored, { score = score, name = item.Name })
+    end
+end
+return { state = "none", similar = swBest(swScored) }
+"#;
+
+// A ContextActionService action returns its inputs for the caller to press; a Bool InputAction
+// is fired here directly, down now and up after the hold.
+const BOUND: &str = r#"
+local swWanted = string.lower(swTrim(@NAME@))
+local swScored = {}
+local swBound = game:GetService("ContextActionService"):GetAllBoundActionInfo()
+for name, info in swBound do
+    if string.lower(name) == swWanted then
+        local inputs = {}
+        for _, input in info.inputTypes or {} do
+            table.insert(inputs, tostring(input))
+        end
+        -- The actions that get an input before this one: a higher priority, or the same and bound later.
+        local first = {}
+        for other, otherInfo in swBound do
+            local ahead = (otherInfo.priorityLevel or 0) > (info.priorityLevel or 0) or ((otherInfo.priorityLevel or 0) == (info.priorityLevel or 0) and (otherInfo.stackOrder or 0) > (info.stackOrder or 0))
+            if other ~= name and ahead then
+                for _, input in otherInfo.inputTypes or {} do
+                    local key = tostring(input)
+                    first[key] = first[key] or {}
+                    table.insert(first[key], other)
+                end
+            end
+        end
+        return { state = "bound", name = name, inputs = inputs, first = first }
+    end
+    table.insert(swScored, { score = swScore(swWanted, name), name = name })
+end
+for _, root in { player, game:GetService("ReplicatedStorage"), workspace } do
+    for _, inst in if root then root:GetDescendants() else {} do
+        if inst:IsA("InputAction") then
+            if string.lower(inst.Name) == swWanted then
+                local ok, bool = pcall(function()
+                    return inst.Type == Enum.InputActionType.Bool
+                end)
+                if not ok or not bool then
+                    return { state = "none", why = "InputAction " .. inst:GetFullName() .. " is not a Bool action; fire it from a run step with the value it takes" }
+                end
+                inst:Fire(true)
+                task.delay(@HOLD@, function()
+                    inst:Fire(false)
+                end)
+                return { state = "fired", path = inst:GetFullName() }
+            end
+            table.insert(swScored, { score = swScore(swWanted, inst.Name), name = inst.Name })
+        end
+    end
+end
+return { state = "none", similar = swBest(swScored), count = #swScored }
+"#;
+
+const FIRE: &str = r#"
+local swWanted = string.lower(swTrim(@NAME@))
+local swParts = string.split((string.gsub(swWanted, "/", ".")), ".")
+local swFound, swScored = {}, {}
+for _, root in { game:GetService("ReplicatedStorage"), workspace, player, game:GetService("ReplicatedFirst") } do
+    for _, inst in if root then root:GetDescendants() else {} do
+        if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") or inst:IsA("RemoteFunction") then
+            if string.lower(inst.Name) == swWanted or (#swParts > 1 and swSuffix(inst, swParts, game)) then
+                table.insert(swFound, inst)
+            else
+                table.insert(swScored, { score = swScore(swWanted, inst.Name), name = inst.Name })
+            end
+        end
+    end
+end
+if #swFound == 0 then
+    return { state = "none", similar = swBest(swScored), count = #swScored }
+end
+if #swFound > 1 then
+    local options = {}
+    for index = 1, math.min(#swFound, 6) do
+        table.insert(options, swFound[index]:GetFullName())
+    end
+    return { state = "ambiguous", options = options, count = #swFound }
+end
+local swRemote = swFound[1]
+if swRemote:IsA("RemoteFunction") then
+    local swAnswer = table.pack(swRemote:InvokeServer(@ARGS@))
+    return { state = "ready", path = swRemote:GetFullName(), invoked = true, value = if swAnswer.n <= 1 then swAnswer[1] else { table.unpack(swAnswer, 1, swAnswer.n) } }
+end
+swRemote:FireServer(@ARGS@)
+return { state = "ready", path = swRemote:GetFullName() }
+"#;
+
+// Moves the character within reach and turns the camera to the prompt, then holds once the engine
+// shows it. A prompt that is not shown cannot be held, in Studio either.
+const PROMPT: &str = r#"
+local swWanted = string.lower(swTrim(@QUERY@))
+local swParts = string.split((string.gsub(swWanted, "/", ".")), ".")
+local function swHolder(prompt)
+    local parent = prompt.Parent
+    if not parent then
+        return nil
+    end
+    if parent:IsA("BasePart") then
+        return parent.Position
+    end
+    if parent:IsA("Attachment") then
+        return parent.WorldPosition
+    end
+    if parent:IsA("Model") and parent.PrimaryPart then
+        return parent.PrimaryPart.Position
+    end
+    return nil
+end
+local function swRootOf()
+    local model = player and player.Character
+    return model and (model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")), model
+end
+local swRoot = swRootOf()
+local swPrompt, swNear, swScored = nil, math.huge, {}
+for _, inst in workspace:GetDescendants() do
+    if inst:IsA("ProximityPrompt") then
+        local names = { inst.Name, inst.ActionText, inst.ObjectText, if inst.Parent then inst.Parent.Name else "" }
+        local matches = #swParts > 1 and swSuffix(inst, swParts, game)
+        for _, name in names do
+            matches = matches or string.lower(swTrim(name)) == swWanted
+        end
+        if matches then
+            local position = swHolder(inst)
+            local far = if position and swRoot then (position - swRoot.Position).Magnitude else math.huge
+            if not swPrompt or (inst.Enabled and not swPrompt.Enabled) or (inst.Enabled == swPrompt.Enabled and far < swNear) then
+                swPrompt, swNear = inst, far
+            end
+        else
+            local best, label = 0, inst.Name
+            for _, name in names do
+                local score = swScore(swWanted, name)
+                if score > best then
+                    best, label = score, name
+                end
+            end
+            table.insert(swScored, { score = best, name = if inst.ActionText ~= "" then inst.ActionText .. " [" .. inst:GetFullName() .. "]" else inst:GetFullName() })
+        end
+    end
+end
+if not swPrompt then
+    return { state = "none", similar = swBest(swScored), count = #swScored }
+end
+local swPath = swPrompt:GetFullName()
+local swPosition = swHolder(swPrompt)
+if not swPrompt.Enabled then
+    return { state = "wait", path = swPath, why = "its Enabled is false" }
+end
+if not swPosition then
+    local parent = swPrompt.Parent
+    return { state = "wait", path = swPath, why = "its parent " .. parent:GetFullName() .. " (" .. parent.ClassName .. ") cannot show a prompt: it has to be a BasePart, an Attachment or a Model with a PrimaryPart" }
+end
+if not swRoot then
+    return { state = "wait", path = swPath, why = "the player has no character" }
+end
+if not game:GetService("ProximityPromptService").Enabled then
+    return { state = "wait", path = swPath, why = "ProximityPromptService.Enabled is false" }
+end
+local swReach = swPrompt.MaxActivationDistance
+if (swPosition - swRoot.Position).Magnitude >= swReach * 0.9 then
+    local away = (swRoot.Position - swPosition) * Vector3.new(1, 0, 1)
+    away = if away.Magnitude > 0.1 then away.Unit else Vector3.new(0, 0, 1)
+    player.Character:PivotTo(CFrame.new(swPosition + away * math.clamp(swReach * 0.4, 0.5, 5) + Vector3.new(0, 2.5, 0)))
+    swRoot.AssemblyLinearVelocity = Vector3.zero
+end
+local swRunService = game:GetService("RunService")
+local swLimit = time() + @TIMEOUT@ + swPrompt.HoldDuration
+local swDone, swBegan = false, false
+local swAim, swPress, swFired, swHeld
+local function swEye(root)
+    return root.Position + Vector3.new(0, 2, 0)
+end
+local function swWhy()
+    local root = swRootOf()
+    local position = swHolder(swPrompt)
+    if not swPrompt:IsDescendantOf(workspace) then
+        return "it left the Workspace"
+    end
+    if not swPrompt.Enabled then
+        return "its Enabled became false"
+    end
+    if not root or not position then
+        return "the character or the prompt's parent is gone"
+    end
+    local far = (position - root.Position).Magnitude
+    if far >= swPrompt.MaxActivationDistance then
+        return string.format("the character does not stay in reach: it is %.1f studs away and MaxActivationDistance is %.1f", far, swPrompt.MaxActivationDistance)
+    end
+    if swBegan then
+        return "the hold began but the prompt was hidden or released before HoldDuration ended"
+    end
+    if swPrompt.RequiresLineOfSight then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { player.Character, swPrompt.Parent }
+        local hit = workspace:Raycast(swEye(root), position - swEye(root), params)
+        if hit then
+            return "RequiresLineOfSight is on and " .. hit.Instance:GetFullName() .. " is between the camera and the prompt"
+        end
+    end
+    return "it is enabled and in reach but was never shown (another prompt with the same key may take its place)"
+end
+local function swEnd(result)
+    if swDone then
+        return
+    end
+    swDone = true
+    swAim:Disconnect()
+    swPress:Disconnect()
+    swFired:Disconnect()
+    swHeld:Disconnect()
+    pcall(function()
+        swPrompt:InputHoldEnd()
+    end)
+    print(@TOKEN@ .. swEncode(result, 0, {}))
+end
+swFired = swPrompt.Triggered:Connect(function()
+    swEnd({ ok = true })
+end)
+swHeld = swPrompt.PromptButtonHoldBegan:Connect(function()
+    swBegan = true
+end)
+swAim = swRunService.Stepped:Connect(function()
+    local root = swRootOf()
+    local position = swHolder(swPrompt)
+    local camera = workspace.CurrentCamera
+    if root and position and camera and (position - swEye(root)).Magnitude > 0.05 then
+        camera.CFrame = CFrame.lookAt(swEye(root), position)
+    end
+end)
+swPress = swRunService.Heartbeat:Connect(function()
+    if time() >= swLimit then
+        swEnd({ ok = false, why = swWhy() })
+        return
+    end
+    pcall(function()
+        swPrompt:InputHoldBegin()
+    end)
+end)
+return { state = "ready", path = swPath, hold = swPrompt.HoldDuration }
+"#;
+
+// Reports once, from Heartbeat unless already true. An error counts as not yet; on timeout it
+// reports the last value.
+const WATCHER: &str = r#"
+local swOk, swValue = pcall(swCheck)
+if swOk and swValue then
+    return true
+end
+local swLimit = time() + @TIMEOUT@
+local swConnection
+swConnection = game:GetService("RunService").Heartbeat:Connect(function()
+    local ok, value = pcall(swCheck)
+    if ok and value then
+        swConnection:Disconnect()
+        print(@TOKEN@ .. "true")
+    elseif time() >= swLimit then
+        swConnection:Disconnect()
+        print(@TOKEN@ .. swEncode({ value = if ok then value else nil, error = if ok then nil else tostring(value) }, 0, {}))
+    end
+end)
+return false
+"#;
+
+// GUI cut by the screen edge, text that does not fit, overlapping buttons or texts. Only what the
+// player can see counts (not clipped, not under an opaque panel); panels parked fully off screen
+// are counted, not reported.
+const AUDIT: &str = r#"
+local swLeft, swUp, swRight, swDown = -@LEFT@, -swTop - @UP@, swWidth + @RIGHT@, swHeight - swTop + @DOWN@
+local swIssues, swChecked, swParked = {}, 0, 0
+local swButtons, swTexts, swImages = {}, {}, {}
+local swMeasuredOk, swSample = pcall(function()
+    return game:GetService("TextService"):GetTextSize("Wg", 20, Enum.Font.SourceSans, Vector2.new(1000, 1000))
+end)
+local swMeasured = swMeasuredOk and swSample.X > 0
+local function swSolid(inst)
+    if inst:IsA("GuiButton") or inst:IsA("TextBox") or inst:IsA("ViewportFrame") or inst:IsA("VideoFrame") then
+        return true
+    end
+    if inst:IsA("TextLabel") and swText(inst) and inst.TextTransparency < 1 then
+        return true
+    end
+    if inst:IsA("ImageLabel") and inst.Image ~= "" and inst.ImageTransparency < 1 then
+        return true
+    end
+    return inst.BackgroundTransparency < 1
+end
+local function swShort(text)
+    return if #text > 28 then string.sub(text, 1, 27) .. "..." else text
+end
+-- An image with no text and nothing to press inside it is art: it may run past the edge on purpose.
+local function swDecoration(inst)
+    if not inst:IsA("ImageLabel") then
+        return false
+    end
+    for _, inner in inst:GetDescendants() do
+        if inner:IsA("GuiButton") or inner:IsA("TextBox") or swText(inner) then
+            return false
+        end
+    end
+    return true
+end
+-- What Roblox's own scripts put in the PlayerGui (the touch controls, the developer's free camera):
+-- the game did not lay it out, so it is not cut by the game's doing.
+local function swRobloxMade(layer)
+    return layer.Name == "Freecam" or (layer.Name == "TouchGui" and layer:FindFirstChild("TouchControlFrame") ~= nil)
+end
+local swWalk
+local function swVisit(child, clipLeft, clipUp, clipRight, clipDown, cut)
+    if child:IsA("GuiObject") and child.Visible then
+        swChecked += 1
+        local corner, size = child.AbsolutePosition, child.AbsoluteSize
+        local left, up, right, down = corner.X, corner.Y, corner.X + size.X, corner.Y + size.Y
+        local seenLeft, seenUp, seenRight, seenDown = math.max(left, clipLeft), math.max(up, clipUp), math.min(right, clipRight), math.min(down, clipDown)
+        local shown = size.X >= 1 and size.Y >= 1 and seenRight - seenLeft >= 1 and seenDown - seenUp >= 1
+        local inner = cut
+        if shown and swSolid(child) then
+            if seenRight <= swLeft or seenLeft >= swRight or seenDown <= swUp or seenUp >= swDown then
+                swParked += 1
+                shown = false
+            else
+                local sides, worst = {}, 0
+                for _, side in { { "left", swLeft - seenLeft }, { "top", swUp - seenUp }, { "right", seenRight - swRight }, { "bottom", seenDown - swDown } } do
+                    if side[2] > 2 then
+                        table.insert(sides, string.format("%s %d px", side[1], side[2]))
+                        worst = math.max(worst, side[2])
+                    end
+                end
+                if #sides > 0 and #sides < 4 then
+                    if cut then
+                        cut.also = (cut.also or 0) + 1
+                    elseif swDecoration(child) then
+                        inner = { gui = swPath(child) }
+                        table.insert(swImages, inner.gui)
+                    else
+                        inner = { kind = "cut", gui = swPath(child), by = table.concat(sides, ", "), weight = worst }
+                        table.insert(swIssues, inner)
+                    end
+                end
+            end
+        end
+        if shown then
+            local text = swMeasured and swText(child)
+            if text and child.TextTransparency < 1 then
+                local bounds = child.TextBounds
+                if not child.TextFits then
+                    table.insert(swIssues, { kind = "text", gui = swPath(child), text = swShort(text), needs = string.format("%dx%d", bounds.X, bounds.Y), has = string.format("%dx%d", size.X, size.Y), weight = math.max(bounds.X - size.X, bounds.Y - size.Y, 1) })
+                end
+                local width, height = math.min(bounds.X, size.X), math.min(bounds.Y, size.Y)
+                local alignX, alignY = child.TextXAlignment.Name, child.TextYAlignment.Name
+                local textLeft = if alignX == "Left" then left elseif alignX == "Right" then right - width else (left + right - width) / 2
+                local textUp = if alignY == "Top" then up elseif alignY == "Bottom" then down - height else (up + down - height) / 2
+                table.insert(swTexts, { inst = child, left = math.max(textLeft, seenLeft), up = math.max(textUp, seenUp), right = math.min(textLeft + width, seenRight), down = math.min(textUp + height, seenDown) })
+            end
+            if child:IsA("GuiButton") or child:IsA("TextBox") then
+                table.insert(swButtons, { inst = child, left = seenLeft, up = seenUp, right = seenRight, down = seenDown })
+            end
+        end
+        if child.ClipsDescendants then
+            swWalk(child, seenLeft, seenUp, seenRight, seenDown, inner)
+        else
+            swWalk(child, clipLeft, clipUp, clipRight, clipDown, inner)
+        end
+    elseif child:IsA("Folder") then
+        swWalk(child, clipLeft, clipUp, clipRight, clipDown, cut)
+    end
+end
+function swWalk(node, clipLeft, clipUp, clipRight, clipDown, cut)
+    for _, child in node:GetChildren() do
+        swVisit(child, clipLeft, clipUp, clipRight, clipDown, cut)
+    end
+end
+local function swOpaque(inst)
+    if inst.BackgroundTransparency < 0.5 then
+        return true
+    end
+    return (inst:IsA("ImageLabel") or inst:IsA("ImageButton")) and inst.Image ~= "" and inst.ImageTransparency < 0.5
+end
+-- What hides an item at its middle: the first opaque thing drawn over it, or nil when it is seen.
+local function swCoverOf(item)
+    local ok, hits = pcall(function()
+        return gui:GetGuiObjectsAtPosition((item.left + item.right) / 2, (item.up + item.down) / 2)
+    end)
+    if not ok or typeof(hits) ~= "table" then
+        return nil
+    end
+    for _, hit in hits do
+        if hit == item.inst or hit:IsDescendantOf(item.inst) or item.inst:IsDescendantOf(hit) then
+            return nil
+        end
+        if swOpaque(hit) then
+            return hit
+        end
+    end
+    return nil
+end
+-- Two items meet on screen unless one of them is hidden under something else (a HUD under a panel).
+local function swUnder(item, other)
+    return item.cover ~= nil and item.cover ~= other.inst and not item.cover:IsDescendantOf(other.inst)
+end
+local function swOverlaps(list, what, nested)
+    local seen = {}
+    for index = 1, math.min(#list, 250) do
+        local item = list[index]
+        if item.right - item.left >= 1 and item.down - item.up >= 1 then
+            item.cover = swCoverOf(item)
+            table.insert(seen, item)
+        end
+    end
+    for first = 1, #seen do
+        local a = seen[first]
+        for second = first + 1, #seen do
+            local b = seen[second]
+            local width, height = math.min(a.right, b.right) - math.max(a.left, b.left), math.min(a.down, b.down) - math.max(a.up, b.up)
+            if width > 2 and height > 2 and not swUnder(a, b) and not swUnder(b, a) and not a.inst:IsDescendantOf(b.inst) and not b.inst:IsDescendantOf(a.inst) then
+                local smaller = math.min((a.right - a.left) * (a.down - a.up), (b.right - b.left) * (b.down - b.up))
+                local shared = width * height
+                if smaller > 0 and shared >= smaller * 0.25 and (nested or shared < smaller * 0.95) then
+                    table.insert(swIssues, { kind = "overlap", what = what, a = swPath(a.inst), b = swPath(b.inst), px = string.format("%dx%d", width, height), weight = shared })
+                end
+            end
+        end
+    end
+end
+local swRoots = {}
+local swWantedRoot = string.lower(swTrim(@ROOT@))
+if swWantedRoot == "" then
+    swRoots = { gui }
+else
+    local parts = string.split((string.gsub(swWantedRoot, "/", ".")), ".")
+    local scored, layers = {}, {}
+    for _, inst in gui:GetDescendants() do
+        if inst:IsA("GuiObject") or inst:IsA("LayerCollector") then
+            if string.lower(inst.Name) == swWantedRoot or (#parts > 1 and swSuffix(inst, parts, gui)) then
+                table.insert(swRoots, inst)
+            else
+                local score = swScore(swWantedRoot, inst.Name)
+                if score >= 0.5 then
+                    table.insert(scored, { score = score, name = swPath(inst) })
+                end
+                if inst:IsA("LayerCollector") then
+                    table.insert(layers, { score = 0, name = inst.Name })
+                end
+            end
+        end
+    end
+    if #swRoots == 0 then
+        return { state = "none", similar = swBest(if #scored > 0 then scored else layers) }
+    end
+end
+local swHuge = math.huge
+for _, root in swRoots do
+    if root == gui then
+        for _, layer in gui:GetDescendants() do
+            if layer:IsA("ScreenGui") and layer.Enabled then
+                -- Roblox's own controls still count for what lies over what, not for what is cut.
+                swWalk(layer, -swHuge, -swHuge, swHuge, swHuge, if swRobloxMade(layer) then {} else nil)
+            end
+        end
+    elseif root:IsA("LayerCollector") then
+        if root.Enabled then
+            swWalk(root, -swHuge, -swHuge, swHuge, swHuge, nil)
+        end
+    elseif not swHidden(root) then
+        swVisit(root, -swHuge, -swHuge, swHuge, swHuge, nil)
+    end
+end
+swOverlaps(swButtons, "buttons", false)
+swOverlaps(swTexts, "texts", true)
+-- The slots of a list share one name: one line says it for all of them, with how many they are.
+local swCounts, swGroups, swGroupOf = { cut = 0, text = 0, overlap = 0 }, {}, {}
+for _, issue in swIssues do
+    swCounts[issue.kind] += 1
+    local key = issue.kind .. "|" .. (issue.gui or (issue.a .. "|" .. issue.b))
+    local group = swGroupOf[key]
+    if group then
+        group.count = (group.count or 1) + 1
+        group.weight = math.max(group.weight, issue.weight)
+    else
+        swGroupOf[key] = issue
+        table.insert(swGroups, issue)
+    end
+end
+local swOrder = { cut = 1, text = 2, overlap = 3 }
+table.sort(swGroups, function(a, b)
+    if a.kind ~= b.kind then
+        return swOrder[a.kind] < swOrder[b.kind]
+    end
+    return a.weight > b.weight
+end)
+local swList, swImageList = {}, {}
+for _, group in swGroups do
+    group.weight = nil
+    if #swList < @LIMIT@ then
+        table.insert(swList, group)
+    end
+end
+for _, path in swImages do
+    if #swImageList < @LIMIT@ then
+        table.insert(swImageList, path)
+    end
+end
+return { state = "ready", issues = swList, counts = swCounts, total = #swIssues, groups = #swGroups, images = #swImages, image_list = swImageList, checked = swChecked, parked = swParked, measured = swMeasured }
+"#;
+
+// --- run ---
+
+pub struct Player {
+    pub name: String,
+    pub user_id: i64,
+}
+
+/// The first run plays on `data_dir`; other devices play on copies of it taken before that run,
+/// under `temp`.
+pub struct Stage {
+    pub data_dir: PathBuf,
+    pub temp: PathBuf,
+    pub players: Vec<Player>,
+    pub allow_http: bool,
+}
+
+#[derive(Debug)]
+enum Stop {
+    // `seconds`
+    Cap,
+    // `real_seconds`
+    Budget,
+    Engine(String),
+}
+
+#[derive(Default)]
+struct Outcome {
+    ok: bool,
+    why: Option<String>,
+    similar: Vec<String>,
+    target: Option<String>,
+    value: Option<Value>,
+    layout: Option<Value>,
+    note: Option<String>,
+}
+
+impl Outcome {
+    fn done() -> Outcome {
+        Outcome { ok: true, ..Default::default() }
+    }
+
+    fn fail(why: impl Into<String>) -> Outcome {
+        Outcome { ok: false, why: Some(why.into()), ..Default::default() }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Watched {
+    from: Option<Value>,
+    to: Option<Value>,
+    changes: u32,
+    values: Vec<Value>,
+}
+
+struct Run<'a> {
+    plan: &'a Plan,
+    players: &'a [Player],
+    shared: Arc<Shared>,
+    engine: Engine,
+    started: Instant,
+    frames: u64,
+    // plan's `seconds`, raised slightly for the final reads
+    cap: f64,
+    cursor: u64,
+    // marker lines not yet claimed by a waiting step
+    signals: Vec<LogLine>,
+    // each line stamped with the game time it was read at
+    log: Vec<LogLine>,
+    prints_dropped: usize,
+    stop: Option<Stop>,
+    watched: Vec<Watched>,
+    // `watch` values right before the current step acted, after it found its target
+    base: Option<Vec<Watched>>,
+    kicked: Vec<Kick>,
+}
+
+// On Roblox a kicked player is gone; the engine keeps playing, so the run has to report it.
+#[derive(Clone)]
+struct Kick {
+    // known when the engine names them or the run has one player
+    player: Option<usize>,
+    name: Option<String>,
+    // "Player1", "Player2 (p2)" with several players, or "a player"
+    who: String,
+    message: String,
+    time: f64,
+}
+
+impl Kick {
+    fn text(&self) -> String {
+        format!("the game kicked {}: {}", self.who, clip(&self.message, 200))
+    }
+
+    // an unnamed kick stops every player
+    fn stops(&self, player: usize) -> bool {
+        self.player.is_none_or(|kicked| kicked == player)
+    }
+}
+
+/// Parses the engine's `Player:Kick` warning; only newer engines name the player.
+pub fn kick_of(text: &str) -> Option<(Option<String>, String)> {
+    let rest = text.strip_prefix("[kiustudio] Player:Kick(\"")?;
+    if let Some(end) = rest.rfind("\") on ") {
+        let after = &rest[end + 6..];
+        let name = after.split_once(": ").map_or(after, |(name, _)| name).trim();
+        return Some(((!name.is_empty()).then(|| name.to_string()), rest[..end].to_string()));
+    }
+    let end = rest.rfind("\")")?;
+    Some((None, rest[..end].to_string()))
+}
+
+/// Asset download failures (403, 404, no network) come from the sandbox, not the game.
+pub fn asset_failure(line: &LogLine) -> bool {
+    line.source == "kiustudio" && line.text.contains("\" failed to load in \"")
+}
+
+/// What the game logs when a web call is refused with HTTP off.
+pub fn http_refused(line: &LogLine) -> bool {
+    line.kind != LogKind::Print && line.source != "kiustudio" && line.text.contains("HttpError: Aborted")
+}
+
+// the line ends with e.g. "HTTP 403 (Forbidden)" or "Request failed"
+fn asset_reason(text: &str) -> &str {
+    text.rsplit_once("\": ").map_or("failed", |(_, reason)| reason.trim())
+}
+
+// counted separately, kept out of errors and warnings
+fn noise(line: &LogLine) -> bool {
+    asset_failure(line) || http_refused(line) || (line.source == "kiustudio" && line.text.contains("engine gaps touched")) || kick_of(&line.text).is_some()
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+// drops our chunk's "step:1: " prefix, keeping the line number past line 1
+fn plain(message: &str) -> String {
+    let first = message.lines().next().unwrap_or("").trim();
+    match engine::split_place(first) {
+        (Some(script), Some(line), text) if [CHUNK_NAME, HELPER].iter().any(|name| script == *name || script.ends_with(&format!("\"{name}\"]"))) => {
+            if line > 1 { format!("line {line}: {text}") } else { text }
+        }
+        _ => first.to_string(),
+    }
+}
+
+// unimplemented APIs the game touched; gaps only our own lookups touched are left out
+fn game_gaps(shared: &Shared, limit: usize) -> Value {
+    let mut items = touched_gaps(shared);
+    let total = items.len();
+    items.truncate(limit);
+    let mut result = json!({ "total": total, "items": items });
+    if total > limit {
+        result["more"] = json!(total - limit);
+    }
+    result
+}
+
+fn touched_gaps(shared: &Shared) -> Vec<Value> {
+    let mut snapshot = kiu_engine::gaps::snapshot(shared);
+    let mut items = snapshot["gaps"].take().as_array().cloned().unwrap_or_default();
+    let own = format!("{HELPER}:");
+    items.retain(|gap| gap["scripts"].as_object().is_none_or(|places| places.is_empty() || places.keys().any(|place| !place.starts_with(&own))));
+    items
+}
+
+/// Whether reading this unimplemented member can change the GUI layout from Roblox's, e.g. a UI
+/// scaled from `GuiService.ViewportDisplaySize`, which only has its default here.
+pub fn layout_gap(class: &str, member: &str) -> bool {
+    let has = |words: &[&str]| words.iter().any(|word| member.contains(word));
+    match class {
+        "GuiService" => has(&["Viewport", "Display", "Inset", "SafeZone"]),
+        "TextService" => true,
+        "Camera" => member.starts_with("Viewport"),
+        "ScreenGui" | "LayerCollector" | "GuiBase2d" | "GuiObject" | "Frame" | "ScrollingFrame" | "CanvasGroup" | "TextLabel" | "TextButton" | "TextBox" | "ImageLabel" | "ImageButton" => {
+            has(&["Size", "Position", "Anchor", "Inset", "SafeArea", "Bounds", "Fits", "Scaled", "Wrap", "Truncate", "Canvas", "Clip", "LineHeight", "Font"])
+        }
+        _ => class.starts_with("UI"),
+    }
+}
+
+// e.g. "GuiService.ViewportDisplaySize (Ui.State:16)", with the first place that touched it
+fn layout_gaps(shared: &Shared) -> Vec<String> {
+    let own = format!("{HELPER}:");
+    touched_gaps(shared)
+        .iter()
+        .filter(|gap| layout_gap(gap["class"].as_str().unwrap_or(""), gap["member"].as_str().unwrap_or("")))
+        .take(4)
+        .map(|gap| {
+            let name = format!("{}.{}", gap["class"].as_str().unwrap_or("?"), gap["member"].as_str().unwrap_or("?"));
+            match gap["scripts"].as_object().and_then(|places| places.keys().find(|place| !place.starts_with(&own))) {
+                Some(place) => format!("{name} ({place})"),
+                None => name,
+            }
+        })
+        .collect()
+}
+
+fn round(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value.as_array().map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+impl<'a> Run<'a> {
+    fn now(&self) -> f64 {
+        self.frames as f64 * FRAME
+    }
+
+    fn touch(&self) -> bool {
+        self.shared.emulation.lock().touch
+    }
+
+    fn drain(&mut self) {
+        let lines = self.shared.output.lock().since(self.cursor);
+        let now = self.now();
+        for mut line in lines {
+            self.cursor = line.seq;
+            if engine::any_marker(&line) {
+                self.signals.push(line);
+                continue;
+            }
+            line.time = now;
+            if let Some((name, message)) = kick_of(&line.text) {
+                let player = match &name {
+                    Some(name) => self.players.iter().position(|p| &p.name == name),
+                    None => (self.players.len() == 1).then_some(0),
+                };
+                let name = name.or_else(|| player.map(|index| self.players[index].name.clone()));
+                // games often kick again on every retry; keep one entry per player
+                if !self.kicked.iter().any(|kick| kick.player == player && kick.name == name) {
+                    let who = match (&name, player) {
+                        (Some(name), Some(index)) if self.players.len() > 1 => format!("{name} (p{})", index + 1),
+                        (Some(name), _) => name.clone(),
+                        _ => "a player".to_string(),
+                    };
+                    self.kicked.push(Kick { player, name, who, message, time: now });
+                }
+            }
+            self.log.push(line);
+        }
+        // a game printing every frame of a long run; keep the newest prints and all errors and warnings
+        if self.log.len() > 40_000 {
+            let before = self.log.len();
+            let mut prints = self.log.iter().filter(|l| l.kind == LogKind::Print).count();
+            self.log.retain(|line| {
+                if line.kind != LogKind::Print || prints <= 2_000 {
+                    return true;
+                }
+                prints -= 1;
+                false
+            });
+            self.prints_dropped += before - self.log.len();
+        }
+    }
+
+    // false once the run cannot go on
+    fn advance(&mut self, frames: u32) -> bool {
+        if self.stop.is_some() {
+            return false;
+        }
+        let left = ((self.cap - self.now()) / FRAME).round() as i64;
+        if left <= 0 {
+            self.stop = Some(Stop::Cap);
+            return false;
+        }
+        if self.started.elapsed().as_secs_f64() >= self.plan.real {
+            self.stop = Some(Stop::Budget);
+            return false;
+        }
+        match self.engine.step(frames.clamp(1, left.min(600) as u32)) {
+            Ok(done) => self.frames += done as u64,
+            Err(error) => {
+                self.stop = Some(Stop::Engine(error));
+                return false;
+            }
+        }
+        self.drain();
+        if let Some(speed) = self.plan.speed {
+            let ahead = self.now() / speed - self.started.elapsed().as_secs_f64();
+            if ahead > 0.0 {
+                std::thread::sleep(Duration::from_secs_f64(ahead.min(1.0)));
+            }
+        }
+        true
+    }
+
+    fn pass(&mut self, seconds: f64) -> bool {
+        let until = self.now() + seconds;
+        let mut sampled = self.now();
+        while until - self.now() > FRAME / 2.0 {
+            let frames = ((until - self.now()) / FRAME).round().clamp(1.0, 60.0) as u32;
+            if !self.advance(frames) {
+                return false;
+            }
+            if self.now() - sampled >= 1.0 {
+                sampled = self.now();
+                self.sample();
+            }
+        }
+        true
+    }
+
+    fn take(&mut self, token: &str) -> Option<String> {
+        let index = self.signals.iter().position(|line| line.text.starts_with(token))?;
+        Some(self.signals.remove(index).text[token.len()..].to_string())
+    }
+
+    fn stopped(&self) -> Option<String> {
+        Some(match self.stop.as_ref()? {
+            Stop::Cap => format!("the run reached its cap of {} s of game time (seconds)", self.plan.seconds),
+            Stop::Budget => format!("the run used its {} s of real time (real_seconds) after {:.1} s of game time", self.plan.real, self.now()),
+            Stop::Engine(error) => format!("the engine stopped: {error}"),
+        })
+    }
+
+    // defines p1..pN, player, gui and character for user code
+    fn env(&self, player: usize) -> String {
+        let mut out = String::from("local swPlayers = game:GetService(\"Players\") ");
+        for (index, who) in self.players.iter().enumerate() {
+            out.push_str(&format!("local p{} = swPlayers:GetPlayerByUserId({}) ", index + 1, who.user_id));
+        }
+        out.push_str(&format!("local player = p{} local gui = player and player:FindFirstChildOfClass(\"PlayerGui\") local character = player and player.Character ", player + 1));
+        out
+    }
+
+    fn gui_lib(&self, player: usize) -> String {
+        let [width, height] = *self.shared.viewport.lock();
+        let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
+        let lib = GUI_LIB.replace("@TOP@", &top.to_string()).replace("@WIDTH@", &width.to_string()).replace("@HEIGHT@", &height.to_string());
+        format!("{} {} {}", self.env(player), engine::one_line(NAMES_LIB), engine::one_line(&lib))
+    }
+
+    fn names_lib(&self, player: usize) -> String {
+        format!("{} {}", self.env(player), engine::one_line(NAMES_LIB))
+    }
+
+    // `patience` is game seconds for code that yields
+    fn eval(&mut self, side: Side, player: usize, setup: &str, code: &str, patience: f64) -> Result<Value, String> {
+        self.eval_as(CHUNK_NAME, side, player, setup, code, patience)
+    }
+
+    fn ask(&mut self, side: Side, player: usize, setup: &str, code: &str, patience: f64) -> Result<Value, String> {
+        self.eval_as(HELPER, side, player, setup, code, patience)
+    }
+
+    fn eval_as(&mut self, chunk: &str, side: Side, player: usize, setup: &str, code: &str, patience: f64) -> Result<Value, String> {
+        let wrapped = engine::wrap_with(setup, code);
+        let first = match side {
+            Side::Server => self.engine.run(&wrapped.code, RunTarget::Server, chunk, REPLY),
+            Side::Client => self.engine.run_client(player, &wrapped.code, chunk, REPLY),
+        };
+        self.drain();
+        let limit = self.now() + patience;
+        loop {
+            if let Some(index) = self.signals.iter().position(|line| wrapped.is_marker(line)) {
+                let line = self.signals.remove(index);
+                return match wrapped.finished(std::slice::from_ref(&line)) {
+                    Some(Finished::Returned(value)) => Ok(value),
+                    Some(Finished::Failed { message, .. }) => Err(plain(&message)),
+                    None => Err("the result could not be read".into()),
+                };
+            }
+            if let Err(message) = &first {
+                return Err(plain(message));
+            }
+            if self.now() >= limit {
+                return Err(format!("it was still running after {patience} s of game time"));
+            }
+            if !self.advance(1) {
+                return Err(self.stopped().unwrap_or_else(|| "the run stopped".into()));
+            }
+        }
+    }
+
+    // retried until ready or timed out, since a button may not exist yet or a prompt be disabled
+    fn lookup(&mut self, step: &Step, side: Side, setup: &str, code: impl Fn() -> String) -> Result<Value, Outcome> {
+        let limit = self.now() + step.timeout.unwrap_or(STEP_TIMEOUT);
+        loop {
+            let found = self.ask(side, step.player, setup, &code(), 2.0).map_err(|error| Outcome::fail(format!("the lookup failed: {error}")))?;
+            match found["state"].as_str() {
+                Some("wait") | Some("none") if self.now() < limit && self.advance(CHUNK) => {}
+                _ => return Ok(found),
+            }
+        }
+    }
+
+    fn missing(&self, found: &Value, what: &str, query: &str, listed: &str) -> Outcome {
+        let mut outcome = match found["state"].as_str() {
+            Some("ambiguous") => Outcome::fail(format!("{} {what}s match {query:?}; name one by a longer path", found["count"].as_u64().unwrap_or(2))),
+            Some("wait") => Outcome::fail(format!("{}: {}", found["path"].as_str().unwrap_or(query), found["why"].as_str().unwrap_or("it is not ready"))),
+            _ => match found["why"].as_str() {
+                Some(why) => Outcome::fail(why),
+                None => Outcome::fail(format!("no {what} matches {query:?}")),
+            },
+        };
+        outcome.similar = strings(&found["options"]);
+        if outcome.similar.is_empty() {
+            outcome.similar = strings(&found["similar"]);
+        }
+        if found["state"] == "none" && found["why"].is_null() {
+            let why = outcome.why.take().unwrap_or_default();
+            outcome.why = Some(if outcome.similar.is_empty() { format!("{why}; {listed}") } else { why });
+        }
+        if let Some(stopped) = self.stopped() {
+            outcome.why = Some(format!("{}; {stopped}", outcome.why.take().unwrap_or_default()));
+        }
+        outcome.target = found["path"].as_str().map(str::to_string);
+        outcome
+    }
+
+    fn send(&self, player: usize, event: UiInput) {
+        if player > 0 {
+            self.shared.client_events.lock().push((player, event));
+            return;
+        }
+        self.shared.ui_events.lock().push(event);
+    }
+
+    // x, y as scripts read them (AbsolutePosition); a finger on touch devices, else left mouse
+    fn press(&mut self, player: usize, x: f64, y: f64) {
+        let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
+        let (x, y) = (x as f32, y as f32 + top);
+        if self.touch() {
+            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::Begin, x, y, processed: false });
+            self.advance(1);
+            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::End, x, y, processed: false });
+        } else {
+            self.send(player, UiInput::MouseMove { x, y, dx: 0.0, dy: 0.0 });
+            self.send(player, UiInput::MouseButton { button: 1, down: true, x, y, processed: false });
+            self.advance(1);
+            self.send(player, UiInput::MouseButton { button: 1, down: false, x, y, processed: false });
+        }
+        self.advance(2);
+    }
+
+    fn fired(&mut self, token: &str, frames: u32) -> Option<String> {
+        for _ in 0..frames {
+            if let Some(rest) = self.take(token) {
+                return Some(rest);
+            }
+            if !self.advance(1) {
+                break;
+            }
+        }
+        self.take(token)
+    }
+
+    fn click(&mut self, step: &Step, query: &str) -> Outcome {
+        let token = engine::token();
+        let setup = self.gui_lib(step.player);
+        let code = CLICK.replace("@QUERY@", &luau_string(query)).replace("@TOKEN@", &luau_string(&token));
+        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+            Ok(found) => found,
+            Err(outcome) => return outcome,
+        };
+        if found["state"] != "ready" {
+            let listed = if found["visible"].as_u64() == Some(0) { "no button is visible in the PlayerGui" } else { "see similar for the visible buttons" };
+            return self.missing(&found, "GUI object", query, listed);
+        }
+        let (x, y) = (found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
+        let path = found["path"].as_str().unwrap_or(query).to_string();
+        self.mark();
+        self.press(step.player, x, y);
+        let mut outcome = match self.fired(&token, 10) {
+            Some(_) => Outcome::done(),
+            None => Outcome::fail(format!("the press reached the screen at ({x:.0}, {y:.0}) but {path}.{} did not fire", found["signal"].as_str().unwrap_or("MouseButton1Click"))),
+        };
+        outcome.target = Some(path);
+        outcome.note = found["note"].as_str().map(str::to_string);
+        outcome
+    }
+
+    fn text(&mut self, step: &Step, text: &str, into: &str) -> Outcome {
+        let token = engine::token();
+        let setup = self.gui_lib(step.player);
+        let code = TEXT.replace("@QUERY@", &luau_string(into)).replace("@TOKEN@", &luau_string(&token));
+        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+            Ok(found) => found,
+            Err(outcome) => return outcome,
+        };
+        if found["state"] != "ready" {
+            let listed = if found["visible"].as_u64() == Some(0) { "no TextBox is visible in the PlayerGui" } else { "see similar for the visible TextBoxes" };
+            return self.missing(&found, "TextBox", into, listed);
+        }
+        let path = found["path"].as_str().unwrap_or(into).to_string();
+        self.mark();
+        self.press(step.player, found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
+        self.send(step.player, UiInput::Text(text.to_string()));
+        self.advance(1);
+        self.send(step.player, UiInput::Key { code: "Return".into(), down: true, processed: false });
+        self.advance(1);
+        self.send(step.player, UiInput::Key { code: "Return".into(), down: false, processed: false });
+        let mut outcome = match self.fired(&token, 10).and_then(|rest| serde_json::from_str::<Value>(&rest).ok()) {
+            Some(lost) if lost["text"].as_str() == Some(text) || (text.is_empty() && lost["text"].as_str().is_none_or(str::is_empty)) => Outcome::done(),
+            Some(lost) if lost["text"].is_null() => Outcome::fail(format!("{path} never took the focus (FocusLost fired without Focused)")),
+            Some(lost) => Outcome::fail(format!("{path} held {} instead of {text:?} when it lost the focus", lost["text"])),
+            None => Outcome::fail(format!("{path} was pressed but it did not take the focus and lose it with Enter")),
+        };
+        outcome.target = Some(path);
+        outcome
+    }
+
+    fn key_name(key: &str) -> String {
+        let lower = key.trim().to_ascii_lowercase();
+        let named = match lower.as_str() {
+            "0" => "Zero",
+            "1" => "One",
+            "2" => "Two",
+            "3" => "Three",
+            "4" => "Four",
+            "5" => "Five",
+            "6" => "Six",
+            "7" => "Seven",
+            "8" => "Eight",
+            "9" => "Nine",
+            "enter" => "Return",
+            "esc" => "Escape",
+            "shift" => "LeftShift",
+            "ctrl" | "control" => "LeftControl",
+            "alt" => "LeftAlt",
+            "spacebar" | " " => "Space",
+            "del" => "Delete",
+            _ => return key.trim().to_string(),
+        };
+        named.to_string()
+    }
+
+    // mouse buttons and fingers press at the middle of the screen
+    fn hold(&mut self, player: usize, input: &str, hold: f64) -> Result<(), String> {
+        let [width, height] = *self.shared.viewport.lock();
+        let (x, y) = (width / 2.0, height / 2.0);
+        let frames = (hold / FRAME).round().clamp(1.0, 3600.0) as u32;
+        let button = match input.to_ascii_lowercase().as_str() {
+            "mousebutton1" | "mouse1" => Some(1),
+            "mousebutton2" | "mouse2" => Some(2),
+            "mousebutton3" | "mouse3" => Some(3),
+            _ => None,
+        };
+        if let Some(button) = button {
+            self.send(player, UiInput::MouseMove { x, y, dx: 0.0, dy: 0.0 });
+            self.send(player, UiInput::MouseButton { button, down: true, x, y, processed: false });
+            self.advance(frames);
+            self.send(player, UiInput::MouseButton { button, down: false, x, y, processed: false });
+        } else if input.eq_ignore_ascii_case("touch") {
+            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::Begin, x, y, processed: false });
+            self.advance(frames);
+            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::End, x, y, processed: false });
+        } else {
+            let setup = self.names_lib(player);
+            let found = self.ask(Side::Client, player, &setup, &KEY.replace("@KEY@", &luau_string(&Self::key_name(input))), 2.0)?;
+            let Some(code) = found["code"].as_str().filter(|c| *c != "Unknown") else {
+                let similar = strings(&found["similar"]);
+                return Err(format!("{input:?} is not a KeyCode{}", if similar.is_empty() { String::new() } else { format!("; close names: {}", similar.join(", ")) }));
+            };
+            self.send(player, UiInput::Key { code: code.to_string(), down: true, processed: false });
+            self.advance(frames);
+            self.send(player, UiInput::Key { code: code.to_string(), down: false, processed: false });
+        }
+        self.advance(1);
+        Ok(())
+    }
+
+    fn bound(&mut self, step: &Step, name: &str, hold: f64) -> Outcome {
+        let setup = self.names_lib(step.player);
+        let code = BOUND.replace("@NAME@", &luau_string(name)).replace("@HOLD@", &hold.max(FRAME).to_string());
+        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+            Ok(found) => found,
+            Err(outcome) => return outcome,
+        };
+        match found["state"].as_str() {
+            Some("fired") => {
+                self.pass(hold.max(FRAME) + FRAME);
+                Outcome { ok: true, target: found["path"].as_str().map(str::to_string), ..Default::default() }
+            }
+            Some("bound") => {
+                let inputs = strings(&found["inputs"]);
+                // inputs look like "Enum.KeyCode.E" or "Enum.UserInputType.MouseButton1"; take the first we can send
+                let sendable = inputs.iter().find_map(|input| {
+                    let name = input.rsplit('.').next()?;
+                    let pad = ["Button", "Thumbstick", "DPad", "Gamepad", "Mouse", "Accelerometer", "Gyro", "Focus", "TextInput", "InputMethod", "None", "Keyboard"].iter().any(|p| name.starts_with(p));
+                    (!pad || name.starts_with("MouseButton")).then(|| name.to_string())
+                });
+                let Some(input) = sendable else {
+                    return Outcome::fail(format!("{name} is bound to {} only, which this run cannot press", if inputs.is_empty() { "no input".into() } else { inputs.join(", ") }));
+                };
+                let ahead: Vec<String> = found["first"].as_object().into_iter().flatten().filter(|(key, _)| key.rsplit('.').next() == Some(input.as_str())).flat_map(|(_, names)| strings(names)).collect();
+                let note = (!ahead.is_empty()).then(|| format!("{} is bound to {input} too and gets the press first; this action only runs if that handler returns Enum.ContextActionResult.Pass", ahead.join(", ")));
+                match self.hold(step.player, &input, hold) {
+                    Ok(()) => Outcome { ok: true, target: Some(format!("{input} ({})", found["name"].as_str().unwrap_or(name))), note, ..Default::default() },
+                    Err(error) => Outcome::fail(error),
+                }
+            }
+            _ => {
+                let listed = if found["count"].as_u64() == Some(0) { "no ContextActionService action is bound and no InputAction exists on this client" } else { "see similar for the bound actions" };
+                self.missing(&found, "bound action or InputAction", name, listed)
+            }
+        }
+    }
+
+    fn fire(&mut self, step: &Step, remote: &str, args: &str) -> Outcome {
+        let setup = self.names_lib(step.player);
+        let code = FIRE.replace("@NAME@", &luau_string(remote)).replace("@ARGS@", args);
+        let limit = self.now() + step.timeout.unwrap_or(STEP_TIMEOUT);
+        loop {
+            // an InvokeServer the server never answers blocks until the step's timeout
+            let found = match self.ask(Side::Client, step.player, &setup, &code, step.timeout.unwrap_or(STEP_TIMEOUT)) {
+                Ok(found) => found,
+                Err(error) if error.contains("still running") => return Outcome::fail(format!("{remote}:InvokeServer got no answer ({error}); is OnServerInvoke set on the server?")),
+                Err(error) => return Outcome::fail(error),
+            };
+            match found["state"].as_str() {
+                Some("ready") => {
+                    let value = if found["invoked"] == true { Some(found["value"].clone()) } else { None };
+                    return Outcome { ok: true, target: found["path"].as_str().map(str::to_string), value, ..Default::default() };
+                }
+                Some("none") if self.now() < limit && self.advance(CHUNK) => {}
+                _ => {
+                    let listed = if found["count"].as_u64() == Some(0) { "the client sees no RemoteEvent or RemoteFunction" } else { "see similar" };
+                    return self.missing(&found, "remote", remote, listed);
+                }
+            }
+        }
+    }
+
+    fn prompt(&mut self, step: &Step, query: &str) -> Outcome {
+        let token = engine::token();
+        let timeout = step.timeout.unwrap_or(STEP_TIMEOUT);
+        let setup = self.names_lib(step.player);
+        let code = PROMPT.replace("@QUERY@", &luau_string(query)).replace("@TOKEN@", &luau_string(&token)).replace("@TIMEOUT@", &timeout.to_string());
+        let found = match self.lookup(step, Side::Client, &setup, || code.clone()) {
+            Ok(found) => found,
+            Err(outcome) => return outcome,
+        };
+        if found["state"] != "ready" {
+            let listed = if found["count"].as_u64() == Some(0) { "the Workspace has no ProximityPrompt" } else { "see similar" };
+            return self.missing(&found, "ProximityPrompt", query, listed);
+        }
+        self.mark();
+        let path = found["path"].as_str().unwrap_or(query).to_string();
+        let limit = self.now() + timeout + found["hold"].as_f64().unwrap_or(0.0) + 1.0;
+        let mut result = None;
+        while result.is_none() && self.now() < limit {
+            result = self.take(&token);
+            if result.is_none() && !self.advance(2) {
+                break;
+            }
+        }
+        let mut outcome = match result.or_else(|| self.take(&token)).and_then(|rest| serde_json::from_str::<Value>(&rest).ok()) {
+            Some(ended) if ended["ok"] == true => Outcome::done(),
+            Some(ended) => Outcome::fail(format!("{path}: {}", ended["why"].as_str().unwrap_or("it was not triggered"))),
+            None => Outcome::fail(format!("{path} was not triggered{}", self.stopped().map(|s| format!("; {s}")).unwrap_or_default())),
+        };
+        outcome.target = Some(path);
+        outcome
+    }
+
+    // the error carries the condition's last value
+    fn until(&mut self, code: &str, side: Side, player: usize, timeout: f64) -> Result<f64, String> {
+        let token = engine::token();
+        let chunk = format!("local function swCheck() {}{}\nend\n{}", self.env(player), engine::body(code), WATCHER.replace("@TOKEN@", &luau_string(&token)).replace("@TIMEOUT@", &timeout.to_string()));
+        if self.eval(side, player, "", &chunk, 2.0)? == true {
+            return Ok(self.now());
+        }
+        let limit = self.now() + timeout + 1.0;
+        let mut sampled = self.now();
+        let kicks = self.kicked.len();
+        loop {
+            if let Some(rest) = self.take(&token) {
+                if rest == "true" {
+                    return Ok(self.now());
+                }
+                let last: Value = serde_json::from_str(&rest).unwrap_or(Value::Null);
+                return Err(match last["error"].as_str() {
+                    Some(error) => format!("not true after {timeout} s of game time; it last failed with: {}", plain(error)),
+                    None => format!("not true after {timeout} s of game time; it was {}", if last["value"].is_null() { "nil".to_string() } else { last["value"].to_string() }),
+                });
+            }
+            if self.now() >= limit {
+                return Err(format!("not true after {timeout} s of game time"));
+            }
+            if !self.advance(CHUNK) {
+                return Err(format!("not true when {}", self.stopped().unwrap_or_else(|| "the run stopped".into())));
+            }
+            // a kicked player is gone on Roblox, so their wait can never be met
+            if let Some(kick) = self.kicked[kicks..].iter().find(|kick| kick.stops(player)) {
+                return Err(format!("not true when {}", kick.text()));
+            }
+            if self.now() - sampled >= 1.0 {
+                sampled = self.now();
+                self.sample();
+            }
+        }
+    }
+
+    fn wait(&mut self, wait: &Wait, step: &Step, default_timeout: f64) -> Outcome {
+        match wait {
+            Wait::Seconds(seconds) => {
+                if self.pass(*seconds) {
+                    Outcome::done()
+                } else {
+                    Outcome::fail(self.stopped().unwrap_or_else(|| "the run stopped".into()))
+                }
+            }
+            Wait::Until(code) => match self.until(code, step.side, step.player, step.timeout.unwrap_or(default_timeout)) {
+                Ok(_) => Outcome::done(),
+                Err(why) => Outcome::fail(format!("wait: {why}")),
+            },
+        }
+    }
+
+    fn audit(&mut self, player: usize, root: &str) -> Result<Value, String> {
+        let setup = self.gui_lib(player);
+        let [left, up, right, down] = self.shared.emulation.lock().insets;
+        let code = AUDIT
+            .replace("@LEFT@", &left.to_string())
+            .replace("@UP@", &up.to_string())
+            .replace("@RIGHT@", &right.to_string())
+            .replace("@DOWN@", &down.to_string())
+            .replace("@ROOT@", &luau_string(root))
+            .replace("@LIMIT@", &self.plan.shown(10).to_string());
+        let found = self.ask(Side::Client, player, &setup, &code, 2.0)?;
+        if found["state"] != "ready" {
+            let similar = strings(&found["similar"]);
+            return Err(format!("no GUI named {root:?} in the PlayerGui{}", if similar.is_empty() { String::new() } else { format!("; it has: {}", similar.join(", ")) }));
+        }
+        let mut report = json!({ "issues": found["total"], "checked": found["checked"] });
+        let total = found["total"].as_u64().unwrap_or(0);
+        if total > 0 {
+            // per-kind counts only matter when the list was cut
+            if found["groups"].as_u64().unwrap_or(total) as usize > found["issues"].as_array().map_or(0, Vec::len) {
+                report["counts"] = found["counts"].clone();
+            }
+            report["list"] = found["issues"].clone();
+        }
+        // images often run past the edge on purpose; report a count, not issues
+        let images = found["images"].as_u64().unwrap_or(0);
+        if images > 0 {
+            report["images_cut"] = json!(images);
+            if self.plan.full {
+                report["images_cut_list"] = found["image_list"].clone();
+            }
+        }
+        if found["parked"].as_u64().unwrap_or(0) > 0 && self.plan.full {
+            report["off_screen"] = found["parked"].clone();
+        }
+        if found["checked"].as_u64() == Some(0) {
+            report["note"] = json!(if root.is_empty() { "no GUI is visible on this player's screen" } else { "it is hidden (Visible or Enabled false): nothing was checked" });
+        }
+        if found["measured"] == false && found["checked"].as_u64() != Some(0) {
+            report["text"] = json!(UNMEASURED);
+        }
+        Ok(report)
+    }
+
+    fn act(&mut self, step: &Step) -> Outcome {
+        match &step.action {
+            Action::Click(query) => self.click(step, query),
+            Action::Prompt(query) => self.prompt(step, query),
+            Action::Fire { remote, args } => self.fire(step, remote, args),
+            Action::Key { key, hold } => match self.hold(step.player, key, *hold) {
+                Ok(()) => Outcome::done(),
+                Err(error) => Outcome::fail(error),
+            },
+            Action::Bound { name, hold } => self.bound(step, name, *hold),
+            Action::Text { text, into } => self.text(step, text, into),
+            Action::Wait(wait) => self.wait(wait, step, WAIT_TIMEOUT),
+            Action::Run(code) => {
+                let setup = self.env(step.player);
+                match self.eval(step.side, step.player, &setup, code, step.timeout.unwrap_or(STEP_TIMEOUT)) {
+                    Ok(value) => Outcome { ok: true, value: (!value.is_null()).then_some(value), ..Default::default() },
+                    Err(error) => Outcome::fail(error),
+                }
+            }
+            Action::Layout(root) => match self.audit(step.player, root) {
+                Ok(report) => Outcome { ok: true, layout: Some(report), ..Default::default() },
+                Err(error) => Outcome::fail(error),
+            },
+        }
+    }
+
+    fn sample(&mut self) {
+        // expressions do not yield, so they still answer at the cap; a stopped engine does not
+        if self.plan.watch.is_empty() || matches!(self.stop, Some(Stop::Engine(_))) {
+            return;
+        }
+        let mut chunk = String::from("local swOut = {} local function swTake(index, check) local ok, value = pcall(check) swOut[index] = if ok then { v = value } else { e = tostring(value) } end\n");
+        let env = self.env(0);
+        for (index, (_, code)) in self.plan.watch.iter().enumerate() {
+            chunk.push_str(&format!("swTake({}, function() {env}{}\nend)\n", index + 1, engine::body(code)));
+        }
+        chunk.push_str("return swOut");
+        let Ok(values) = self.eval(self.plan.side, 0, "", &chunk, 2.0) else { return };
+        for (index, watched) in self.watched.iter_mut().enumerate() {
+            let item = &values[index];
+            let failed = item["e"].is_string();
+            let value = if failed { json!({ "error": plain(item["e"].as_str().unwrap_or("")) }) } else { item.get("v").cloned().unwrap_or(Value::Null) };
+            // the first value that evaluates is the baseline; before that the game is still loading
+            if watched.from.is_none() {
+                if failed {
+                    watched.to = Some(value);
+                    continue;
+                }
+                watched.from = Some(value.clone());
+                watched.values.push(value.clone());
+            } else if watched.to.as_ref() != Some(&value) {
+                watched.changes += 1;
+                if watched.values.len() < 12 {
+                    watched.values.push(value.clone());
+                }
+            }
+            watched.to = Some(value);
+        }
+    }
+
+    // taken after the target is found, so waiting for it is not counted as the step's effect
+    fn mark(&mut self) {
+        if self.base.is_none() && !self.plan.watch.is_empty() {
+            self.sample();
+            self.base = Some(self.watched.clone());
+        }
+    }
+
+    fn errors(&self) -> usize {
+        self.log.iter().filter(|line| line.kind == LogKind::Error && !noise(line)).count()
+    }
+
+    fn step(&mut self, index: usize, step: &Step) -> (bool, Value) {
+        let errors = self.errors();
+        self.sample();
+        let started = self.watched.clone();
+        self.base = None;
+        let quiet = matches!(step.action, Action::Wait(_) | Action::Layout(_));
+        let every = step.every.unwrap_or(if quiet { 0.0 } else { SETTLE });
+        let mut outcome = Outcome::done();
+        let mut done = 0;
+        for round in 0..step.times {
+            if round > 0 {
+                self.sample();
+            }
+            outcome = self.act(step);
+            if outcome.ok {
+                if let Some(after) = &step.after {
+                    outcome = Outcome { target: outcome.target.take(), value: outcome.value.take(), note: outcome.note.take(), ..self.wait(after, step, WAIT_TIMEOUT) };
+                }
+            }
+            if outcome.ok {
+                if let Some(expect) = &step.expect {
+                    if let Err(why) = self.until(expect, step.side, step.player, step.timeout.unwrap_or(STEP_TIMEOUT)) {
+                        outcome.ok = false;
+                        outcome.why = Some(format!("expect: {why}"));
+                    }
+                } else if step.after.is_none() || round + 1 < step.times {
+                    self.pass(every);
+                }
+            }
+            if !outcome.ok {
+                break;
+            }
+            done += 1;
+            if self.stop.is_some() && round + 1 < step.times {
+                outcome.ok = false;
+                outcome.why = self.stopped();
+                break;
+            }
+        }
+        self.sample();
+        let before = self.base.take().unwrap_or(started);
+        let mut entry = Map::new();
+        entry.insert("i".into(), json!(index + 1));
+        entry.insert(step.action.field().into(), step.action.label());
+        entry.insert("ok".into(), json!(outcome.ok));
+        if step.player > 0 {
+            entry.insert("as".into(), json!(step.player + 1));
+        }
+        if step.times > 1 {
+            entry.insert("times".into(), json!(step.times));
+            if done < step.times {
+                entry.insert("done".into(), json!(done));
+            }
+        }
+        if step.optional && !outcome.ok {
+            entry.insert("optional".into(), json!(true));
+        }
+        if let Some(why) = &outcome.why {
+            entry.insert("why".into(), json!(clip(why, 400)));
+        }
+        if !outcome.similar.is_empty() {
+            entry.insert("similar".into(), json!(outcome.similar));
+        }
+        if let Some(note) = &outcome.note {
+            entry.insert("note".into(), json!(note));
+        }
+        // the real target when the step matched it by text or a partial name
+        let named = match &step.action {
+            Action::Click(query) | Action::Prompt(query) | Action::Fire { remote: query, .. } | Action::Text { into: query, .. } => Some(query.to_ascii_lowercase()),
+            _ => None,
+        };
+        if let Some(target) = &outcome.target {
+            let lower = target.to_ascii_lowercase();
+            if self.plan.full || named.is_none_or(|n| !(lower == n || lower.ends_with(&format!(".{n}")))) {
+                entry.insert("target".into(), json!(target));
+            }
+        }
+        if let Some(value) = &outcome.value {
+            entry.insert("value".into(), self.shorten(value));
+        }
+        if let Some(layout) = outcome.layout {
+            entry.insert("layout".into(), layout);
+        }
+        let mut changed = Map::new();
+        for ((name, _), (now, was)) in self.plan.watch.iter().zip(self.watched.iter().zip(&before)) {
+            if now.changes > was.changes {
+                changed.insert(name.clone(), if step.times > 1 { json!(now.changes - was.changes) } else { json!([was.to, now.to]) });
+            } else if was.from.is_none() && now.from.is_some() {
+                changed.insert(name.clone(), json!([Value::Null, now.to]));
+            }
+        }
+        if !changed.is_empty() {
+            entry.insert("changed".into(), Value::Object(changed));
+        }
+        let new_errors = self.errors().saturating_sub(errors);
+        if new_errors > 0 {
+            entry.insert("errors".into(), json!(new_errors));
+        }
+        if self.plan.full {
+            entry.insert("t".into(), json!(round(self.now())));
+        }
+        (outcome.ok, Value::Object(entry))
+    }
+
+    fn shorten(&self, value: &Value) -> Value {
+        if self.plan.full {
+            return value.clone();
+        }
+        // say how much was cut, or a partial value reads as the whole one
+        let cut = |text: &str, max: usize| {
+            let length = text.chars().count();
+            if length <= max {
+                return None;
+            }
+            let kept: String = text.chars().take(max).collect();
+            Some(json!(format!("{kept}… [{} more characters: report=\"full\" shows all]", length - max)))
+        };
+        match value {
+            Value::String(text) => cut(text, 300).unwrap_or_else(|| value.clone()),
+            Value::Array(_) | Value::Object(_) => cut(&value.to_string(), 600).unwrap_or_else(|| value.clone()),
+            other => other.clone(),
+        }
+    }
+}
+
+struct Played {
+    device: Option<String>,
+    ok: bool,
+    steps: Vec<Value>,
+    failed: Option<(usize, String)>,
+    skipped: usize,
+    until: Option<Result<f64, String>>,
+    watched: Vec<Watched>,
+    stopped: String,
+    played: f64,
+    real: f64,
+    log: Vec<LogLine>,
+    prints_dropped: usize,
+    gaps: Value,
+    layout: Option<Value>,
+    probe: Option<Value>,
+    kicked: Vec<Kick>,
+    layout_gaps: Vec<String>,
+}
+
+fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage) -> Result<Played, String> {
+    let shared = Shared::new(Model::new(doc, None));
+    {
+        let mut settings = shared.settings.lock();
+        settings.data_dir = data_dir.to_path_buf();
+        settings.script_timeout = 10.0;
+        settings.player_name = stage.players[0].name.clone();
+        settings.user_id = stage.players[0].user_id;
+        // new-player default; with Shift Lock on the default scripts take LeftShift
+        settings.game.shift_lock = false;
+    }
+    if let Some(device) = device {
+        shared.set_viewport_size(device.view);
+        shared.set_emulation(device.emulation);
+    }
+    let engine = Engine::start(shared.clone());
+    let extra_players = stage.players[1..].iter().map(|p| PlayIdentity { user_id: p.user_id, name: p.name.clone(), display_name: p.name.clone(), avatar: None }).collect();
+    engine.play_with(PlayOptions {
+        local_data: true,
+        datastore_dir: Some(data_dir.join("datastores")),
+        simulated_clock: true,
+        paused: true,
+        extra_players,
+        ..Default::default()
+    })?;
+    let mut run = Run {
+        plan,
+        players: &stage.players,
+        shared: shared.clone(),
+        engine,
+        started: Instant::now(),
+        frames: 0,
+        cap: plan.seconds,
+        cursor: 0,
+        signals: Vec::new(),
+        log: Vec::new(),
+        prints_dropped: 0,
+        stop: None,
+        watched: vec![Watched::default(); plan.watch.len()],
+        base: None,
+        kicked: Vec::new(),
+    };
+    run.drain();
+    run.pass(WARM_UP);
+
+    let mut steps = Vec::new();
+    let mut failed = None;
+    for (index, step) in plan.steps.iter().enumerate() {
+        // skip steps of a kicked player; on Roblox they are gone
+        if run.kicked.iter().any(|kick| kick.stops(step.player)) {
+            break;
+        }
+        let (ok, entry) = run.step(index, step);
+        let why = entry["why"].as_str().unwrap_or("it failed").to_string();
+        steps.push(entry);
+        if !ok && !step.optional {
+            failed = Some((index + 1, why));
+            break;
+        }
+    }
+    let skipped = plan.steps.len() - steps.len();
+    let mut until = None;
+    if let (None, Some(code), true) = (&failed, &plan.until, run.kicked.is_empty()) {
+        let left = (plan.seconds - run.now()).max(0.0);
+        until = Some(run.until(code, plan.side, 0, left));
+    }
+    let idle = plan.steps.is_empty() && plan.until.is_none();
+    if idle {
+        run.pass(plan.seconds);
+    }
+    run.sample();
+    let stopped = match (&failed, &until, &run.stop) {
+        (Some((index, _)), _, _) => format!("step {index} failed"),
+        _ if !run.kicked.is_empty() && (skipped > 0 || plan.until.is_some()) => run.kicked[0].text(),
+        (_, Some(Ok(at)), _) => format!("until was true at {at:.1} s"),
+        (_, _, Some(Stop::Budget)) => format!("real-time budget ({} s)", plan.real),
+        (_, _, Some(Stop::Engine(error))) => format!("engine stopped: {error}"),
+        (_, Some(Err(_)), _) => format!("until was not true in {} s", plan.seconds),
+        (_, _, Some(Stop::Cap)) if plan.steps.is_empty() => format!("ran its {} s", plan.seconds),
+        (_, _, Some(Stop::Cap)) => format!("time cap ({} s)", plan.seconds),
+        _ => "steps done".to_string(),
+    };
+    let played = run.now();
+    // final reads happen past the cap, in the small extra game time `cap` allows
+    let finished = matches!(run.stop, None | Some(Stop::Cap));
+    if finished {
+        run.stop = None;
+        run.cap = run.now() + 60.0;
+    }
+    let probe = match (&plan.probe, finished) {
+        (Some((code, side)), true) => {
+            let setup = run.env(0);
+            let result = run.eval(*side, 0, &setup, code, 30.0);
+            Some(match result {
+                Ok(value) => json!({ "finished": true, "value": value }),
+                Err(error) if error.contains("still running") => json!({ "finished": false, "note": error }),
+                Err(error) => json!({ "finished": true, "error": { "message": error } }),
+            })
+        }
+        (Some(_), false) => Some(json!({ "finished": false, "note": "the run stopped before the probe" })),
+        _ => None,
+    };
+    let layout = match device {
+        Some(_) if run.stop.is_none() => Some(run.audit(0, "").unwrap_or_else(|error| json!({ "error": error }))),
+        _ => None,
+    };
+    // if a layout step already listed the same issues, point at it instead of repeating them
+    let layout = layout.map(|report| match steps.iter().find(|step| report["list"].is_array() && step["layout"]["list"] == report["list"] && step["layout"]["issues"] == report["issues"]) {
+        Some(step) => json!({ "issues": report["issues"], "checked": report["checked"], "same_as_step": step["i"] }),
+        None => report,
+    });
+    let audited = layout.is_some() || steps.iter().any(|step| step.get("layout").is_some());
+    let real = run.started.elapsed().as_secs_f64();
+    let _ = run.engine.stop();
+    run.drain();
+    let gaps = game_gaps(&shared, plan.limit);
+    let layout_gaps = if audited { layout_gaps(&shared) } else { Vec::new() };
+    let ok = failed.is_none() && run.kicked.is_empty() && !matches!(until, Some(Err(_))) && !matches!(run.stop, Some(Stop::Budget) | Some(Stop::Engine(_)));
+    Ok(Played {
+        device: device.map(|d| d.label.clone()),
+        ok,
+        steps,
+        failed,
+        skipped,
+        until,
+        watched: run.watched,
+        stopped,
+        played,
+        real,
+        log: run.log,
+        prints_dropped: run.prints_dropped,
+        gaps,
+        layout,
+        probe,
+        kicked: run.kicked,
+        layout_gaps,
+    })
+}
+
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else if entry.path().extension().is_none_or(|e| e != "lock" && e != "tmp") {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+// --- report ---
+
+fn watch_json(plan: &Plan, played: &Played) -> Option<Value> {
+    if plan.watch.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    for ((name, _), watched) in plan.watch.iter().zip(&played.watched) {
+        let mut item = json!({ "from": watched.from, "to": watched.to, "changes": watched.changes });
+        if plan.full {
+            item["values"] = json!(watched.values);
+        } else if watched.changes > 1 {
+            let mut seen: Vec<&Value> = Vec::new();
+            for value in &watched.values {
+                if !seen.contains(&value) {
+                    seen.push(value);
+                }
+            }
+            if seen.len() > 2 && seen.len() <= 8 {
+                item["seen"] = json!(seen);
+            }
+        }
+        out.insert(name.clone(), item);
+    }
+    Some(Value::Object(out))
+}
+
+fn show(value: &Option<Value>) -> String {
+    match value {
+        Some(Value::String(text)) => clip(text, 40),
+        Some(other) => clip(&other.to_string(), 40),
+        None => "nil".into(),
+    }
+}
+
+fn summary(plan: &Plan, played: &Played, errors: u64) -> String {
+    let mut parts = Vec::new();
+    if !plan.steps.is_empty() {
+        let passed = played.steps.iter().filter(|s| s["ok"] == true).count();
+        parts.push(format!("{passed}/{} steps ok", plan.steps.len()));
+        if let Some((index, why)) = &played.failed {
+            parts.push(format!("step {index} failed: {}", clip(why, 160)));
+        }
+    }
+    for kick in &played.kicked {
+        parts.push(format!("{} (on Roblox they are disconnected)", kick.text()));
+    }
+    match &played.until {
+        Some(Ok(at)) => parts.push(format!("until was true at {at:.1} s")),
+        Some(Err(why)) => parts.push(format!("until was {}", clip(why, 160))),
+        None => {}
+    }
+    if plan.steps.is_empty() && played.until.is_none() {
+        parts.push(format!("played {:.1} s", played.played));
+    }
+    for ((name, _), watched) in plan.watch.iter().zip(&played.watched).take(4) {
+        parts.push(match watched.changes {
+            0 => format!("{name} stayed {}", show(&watched.to)),
+            1 => format!("{name}: {} -> {}", show(&watched.from), show(&watched.to)),
+            n => format!("{name}: {} -> {} ({n} changes)", show(&watched.from), show(&watched.to)),
+        });
+    }
+    if let Some(layout) = &played.layout {
+        parts.push(match layout["issues"].as_u64() {
+            Some(0) => "no layout issue".to_string(),
+            Some(n) => format!("{n} layout issue{}", if n == 1 { "" } else { "s" }),
+            None => "layout not checked".to_string(),
+        });
+    }
+    if errors > 0 {
+        parts.push(format!("{errors} error{} in the output", if errors == 1 { "" } else { "s" }));
+    }
+    parts.join("; ")
+}
+
+fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
+    // sandbox failures (assets, HTTP off) are counted apart so errors and warnings are the game's own
+    let assets: Vec<&LogLine> = played.log.iter().filter(|l| asset_failure(l)).collect();
+    let refused = played.log.iter().filter(|l| http_refused(l)).count();
+    let http_field = if stage.allow_http { "http_refused" } else { "http_off" };
+    let lines: Vec<&LogLine> = played.log.iter().filter(|l| !noise(l)).collect();
+    let problems = engine::group_errors(&lines, plan.limit);
+    let errors = problems["errors"].as_u64().unwrap_or(0);
+    let mut out = Map::new();
+    if let Some(device) = &played.device {
+        out.insert("device".into(), json!(device));
+    }
+    out.insert("ok".into(), json!(played.ok));
+    out.insert("summary".into(), json!(summary(plan, played, errors)));
+    if !played.kicked.is_empty() {
+        let kicked: Vec<Value> = played
+            .kicked
+            .iter()
+            .map(|kick| {
+                let mut item = Map::new();
+                if let Some(name) = &kick.name {
+                    item.insert("player".into(), json!(name));
+                }
+                if let (Some(index), true) = (kick.player, stage.players.len() > 1) {
+                    item.insert("as".into(), json!(index + 1));
+                }
+                item.insert("message".into(), json!(clip(&kick.message, 300)));
+                item.insert("t".into(), json!(round(kick.time)));
+                Value::Object(item)
+            })
+            .collect();
+        out.insert("kicked".into(), json!(kicked));
+    }
+    if !played.steps.is_empty() {
+        out.insert("steps".into(), json!(played.steps));
+    }
+    if played.skipped > 0 {
+        out.insert("steps_skipped".into(), json!(played.skipped));
+    }
+    if let Some(watch) = watch_json(plan, played) {
+        out.insert("watch".into(), watch);
+    }
+    out.insert("stopped".into(), json!(played.stopped));
+    let mut time = json!({ "played": round(played.played), "real": round(played.real) });
+    if let Some(speed) = plan.speed {
+        time["speed"] = json!(speed);
+    }
+    // effective speed including load time, i.e. what "max" came to
+    if played.real >= 0.05 {
+        time["speed_achieved"] = json!((played.played / played.real * 10.0).round() / 10.0);
+    }
+    out.insert("time".into(), time);
+    if let Some(layout) = &played.layout {
+        out.insert("layout".into(), layout.clone());
+    }
+    if let Some(probe) = &played.probe {
+        out.insert("probe".into(), probe.clone());
+    }
+    if plan.full {
+        let printed: Vec<&LogLine> = lines.iter().copied().filter(|l| (l.kind == LogKind::Print || (l.kind == LogKind::Info && !l.text.starts_with("Stack: "))) && l.source != "kiustudio").collect();
+        let (shown, dropped) = engine::lines_json(&printed, 100);
+        out.insert("played_seconds".into(), json!(round(played.played)));
+        out.insert("assets_failed".into(), json!(assets.len()));
+        if !assets.is_empty() {
+            let mut why: Vec<(String, usize)> = Vec::new();
+            for line in &assets {
+                let reason = asset_reason(&line.text);
+                match why.iter_mut().find(|(known, _)| known == reason) {
+                    Some((_, count)) => *count += 1,
+                    None => why.push((reason.to_string(), 1)),
+                }
+            }
+            out.insert("assets_failed_why".into(), Value::Object(why.into_iter().map(|(reason, count)| (reason, json!(count))).collect()));
+        }
+        if refused > 0 {
+            out.insert(http_field.into(), json!(refused));
+        }
+        out.insert("problems".into(), problems);
+        out.insert("output".into(), json!(shown));
+        if dropped + played.prints_dropped > 0 {
+            out.insert("output_dropped".into(), json!(dropped + played.prints_dropped));
+        }
+        out.insert("engine_gaps".into(), played.gaps.clone());
+    } else {
+        if !assets.is_empty() {
+            out.insert("assets_failed".into(), json!(assets.len()));
+        }
+        if refused > 0 {
+            out.insert(http_field.into(), json!(refused));
+        }
+        let shown = plan.shown(5);
+        let groups = problems["groups"].as_array().cloned().unwrap_or_default();
+        let list: Vec<Value> = groups
+            .iter()
+            .filter(|g| g["level"] == "error")
+            .take(shown)
+            .map(|g| {
+                let mut item = json!({ "count": g["count"], "message": clip(g["message"].as_str().unwrap_or(""), 240), "t": g["first_t"] });
+                for key in ["script", "line"] {
+                    if !g[key].is_null() {
+                        item[key] = g[key].clone();
+                    }
+                }
+                item
+            })
+            .collect();
+        let distinct = groups.iter().filter(|g| g["level"] == "error").count() as u64 + problems["more"].as_u64().unwrap_or(0);
+        if errors > 0 {
+            out.insert("errors".into(), json!(list));
+            if distinct > list.len() as u64 {
+                out.insert("errors_more".into(), json!(distinct - list.len() as u64));
+            }
+        }
+        // skip the engine's own notice that the stores are local
+        let warned: Vec<String> = groups
+            .iter()
+            .filter(|g| g["level"] == "warning")
+            .filter_map(|g| {
+                let message = g["message"].as_str().unwrap_or("");
+                let notice = message.starts_with("[kiustudio] ") && message.contains("using local ");
+                let count = g["count"].as_u64().unwrap_or(1);
+                (!notice).then(|| if count > 1 { format!("{} (x{count})", clip(message, 200)) } else { clip(message, 200) })
+            })
+            .collect();
+        if !warned.is_empty() {
+            let kept = shown.min(3).min(warned.len());
+            out.insert("warnings".into(), json!(warned[..kept]));
+            if warned.len() > kept {
+                out.insert("warnings_more".into(), json!(warned.len() - kept));
+            }
+        }
+        let gap_total = played.gaps["total"].as_u64().unwrap_or(0);
+        if gap_total > 0 {
+            let top: Vec<String> = played.gaps["items"].as_array().map(|items| items.iter().take(shown).map(|g| format!("{}.{} x{}", g["class"].as_str().unwrap_or("?"), g["member"].as_str().unwrap_or("?"), g["count"])).collect()).unwrap_or_default();
+            out.insert("engine_gaps".into(), json!({ "total": gap_total, "top": top }));
+        }
+    }
+    Value::Object(out)
+}
+
+// what still needs a real Studio test
+fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
+    let mut out = vec![
+        "visuals, sounds, animations: nothing is drawn or played".to_string(),
+        "replication: server and clients share one DataModel (what a client must not see or change, lag, network ownership)".to_string(),
+        "Roblox services: real DataStores (local here), purchases, badges, teleports, chat filter".to_string(),
+    ];
+    let assets: usize = runs.iter().map(|r| r.log.iter().filter(|l| asset_failure(l)).count()).sum();
+    if assets > 0 {
+        out.push(format!("assets: {assets} did not load (see assets_failed): code that reads a mesh's size or a sound's length may act differently"));
+    }
+    let refused: usize = runs.iter().map(|r| r.log.iter().filter(|l| http_refused(l)).count()).sum();
+    if refused > 0 && !stage.allow_http {
+        out.push(format!("web: {refused} calls were refused because HTTP is off (http_off); allow_http: true lets the public ones out"));
+    }
+    if runs.iter().any(|r| r.gaps["total"].as_u64().unwrap_or(0) > 0) {
+        out.push("engine gaps: the APIs in engine_gaps are not implemented here; code using them may act differently in Studio".to_string());
+    }
+    if plan.speed != Some(1.0) {
+        let http = if stage.allow_http { "; HTTP still answers in real time (use speed 1 for flows that wait on it)" } else { "" };
+        out.push(format!("timing: simulated in fixed 60 Hz frames, not real time{http}"));
+    }
+    let stepped = |field: &str| runs.iter().any(|r| r.steps.iter().any(|s| s.get(field).is_some()));
+    if stepped("prompt") {
+        out.push("prompts: the character was put next to the prompt and the camera turned to it; walking there was not tested".to_string());
+    }
+    if plan.devices.iter().any(Option::is_some) || stepped("layout") {
+        out.push("layout: measured by the engine's own layout, not Roblox's renderer; confirm what it flags in Studio's device emulator".to_string());
+    }
+    let unmeasured = |layout: &Value| layout["text"] == UNMEASURED;
+    if runs.iter().any(|r| r.layout.as_ref().is_some_and(unmeasured) || r.steps.iter().any(|s| unmeasured(&s["layout"]))) {
+        out.push("text sizes: no Roblox Studio install was found for its fonts, so text that does not fit was not looked for".to_string());
+    }
+    if stage.players.len() > 1 {
+        out.push("several players: they share the first player's camera, screen and device".to_string());
+    }
+    if plan.devices.iter().flatten().any(|device| device.emulation.gamepad) {
+        out.push("console: gamepad buttons and GUI selection are not emulated; clicks used the pointer".to_string());
+    }
+    out
+}
+
+/// `load` must return a fresh copy of the place on each call.
+pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage) -> Result<Value, String> {
+    if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
+        return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
+    }
+    let plan = Plan::parse(request, stage.players.len())?;
+    // one run per device, all from the same saves: the first on the data folder, the rest on copies
+    // taken before it
+    let base = stage.temp.join("device-base");
+    if plan.devices.len() > 1 && stage.data_dir.is_dir() {
+        copy_folder(&stage.data_dir, &base).map_err(|e| format!("cannot copy the play data for the other devices: {e}"))?;
+    }
+    let mut runs = Vec::new();
+    for (index, device) in plan.devices.iter().enumerate() {
+        let data_dir = if index == 0 { stage.data_dir.clone() } else { stage.temp.join(format!("device-{index}")) };
+        if index > 0 && base.is_dir() {
+            copy_folder(&base, &data_dir).map_err(|e| format!("cannot copy the play data for {}: {e}", device.as_ref().map_or("a device", |d| d.label.as_str())))?;
+        }
+        runs.push(play_once(&plan, device.as_ref(), load()?, &data_dir, stage)?);
+    }
+    let mut report = if let [only] = runs.as_slice() {
+        run_json(&plan, only, stage)
+    } else {
+        let mut list: Vec<Value> = runs.iter().map(|run| run_json(&plan, run, stage)).collect();
+        let mut all = Map::new();
+        all.insert("ok".into(), json!(runs.iter().all(|run| run.ok)));
+        let mut lines = Vec::new();
+        for (run, item) in runs.iter().zip(list.iter_mut()) {
+            let line = item.as_object_mut().and_then(|map| map.remove("summary"));
+            lines.push(format!("{}: {}", run.device.as_deref().unwrap_or("default"), line.as_ref().and_then(Value::as_str).unwrap_or("")));
+        }
+        all.insert("summary".into(), json!(lines.join(" | ")));
+        all.insert("runs".into(), json!(list));
+        Value::Object(all)
+    };
+    let mut layout_gaps: Vec<&String> = Vec::new();
+    for gap in runs.iter().flat_map(|run| &run.layout_gaps) {
+        if !layout_gaps.contains(&gap) {
+            layout_gaps.push(gap);
+        }
+    }
+    if !layout_gaps.is_empty() {
+        let names: Vec<&str> = layout_gaps.iter().map(|gap| gap.as_str()).collect();
+        report["layout_caution"] = json!(format!(
+            "the game read {}, which this engine does not emulate (it only has a default): a UI sized from it is laid out differently on Roblox, so confirm cut items and text that does not fit in Studio",
+            names.join(", ")
+        ));
+    }
+    report["not_covered"] = json!(not_covered(&plan, &runs, stage));
+    Ok(report)
+}

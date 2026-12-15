@@ -1,0 +1,2380 @@
+#!/usr/bin/env python3
+"""Exact Studio source files, local search and conflict-checked script updates."""
+
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import base64
+import binascii
+import bisect
+import errno
+import functools
+import hashlib
+import hmac
+from itertools import islice
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
+from urllib.parse import urlparse
+
+from .websocket_wakeup import Wakeups
+from .config import read_config
+from .config import RESERVED_NAMES
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+
+PROJECT = Path.cwd()
+MAX_BODY = 768 * 1024
+REFUSED_BODY_SECONDS = 1.0  # time a refused request gets to send the body it announced
+OPERATION_CHUNK_CHARACTERS = 32000
+MAINTENANCE_BATCH_SIZE = 16
+SNAPSHOT_WRITERS = 8
+OPERATION_TIMEOUT_SECONDS = 30
+MAX_RECORD_BYTES = 16_000_000
+MAX_RECORD_CHUNKS = 100
+RECORD_CHUNK_BYTES = 200_000
+MAX_OPERATION_CHUNKS = 1000
+MAX_PACKAGE_CHUNKS = 64
+PACKAGE_CHUNK_CHARACTERS = 600_000
+PACKAGE_EXPORT_TIMEOUT_SECONDS = 120
+
+
+class WorkspaceUnavailable(ValueError):
+    """A temporary delivery gate, not a source conflict."""
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
+
+
+class ApplyConflict(ValueError):
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
+
+
+class DeliveryNeedsSync(Exception):
+    """Handing out a queued operation or export must commit durably; receive() retries."""
+
+
+def source_diagnostic(base, local, studio, *, identity_changed=False):
+    """Compare content to the recorded edit base; identity alone cannot date it."""
+    if None in (base, local, studio):
+        direction = "unknown"
+        detail = "A source version is missing; inspect Studio and the local file before continuing"
+    elif local == studio:
+        direction = "same_source"
+        detail = "The local and Studio sources match"
+    elif local == base:
+        direction = "place_ahead"
+        detail = "The place is ahead of the local copy; run rebase before applying"
+    elif studio == base:
+        direction = "local_ahead"
+        detail = "Only the local source differs from the recorded base"
+    else:
+        direction = "diverged"
+        detail = "The place and local copy both differ from the recorded base; run rebase and review the merge"
+    if identity_changed:
+        detail = "Studio script identity changed. " + detail
+        if direction in ("same_source", "local_ahead"):
+            detail += "; identity alone does not establish which version is newer; run rebase to bind the current instance"
+    return {"direction": direction, "identity_changed": identity_changed,
+            "base_sha256": digest(base) if base is not None else None,
+            "local_sha256": digest(local) if local is not None else None,
+            "studio_sha256": digest(studio) if studio is not None else None,
+            "detail": detail}
+
+
+def lock_file(stream, *, blocking=True):
+    if fcntl is not None:
+        operation = fcntl.LOCK_EX
+        if not blocking:
+            operation |= fcntl.LOCK_NB
+        fcntl.flock(stream, operation)
+        return
+
+    if msvcrt is None:
+        raise RuntimeError("No supported file-lock implementation")
+
+    # Windows can lock byte 0 even past the end of an empty file; writing a placeholder byte
+    # first races another handle's lock (PermissionError). LK_LOCK gives up after ten 1 s
+    # retries, so a blocking lock polls instead.
+    stream.seek(0)
+    delay = 0.001
+    while True:
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as error:
+            if not blocking:
+                raise BlockingIOError(str(error)) from error
+            if error.errno != errno.EACCES:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
+
+
+def digest(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+NONPORTABLE_CHARACTER = re.compile(r'[\x00-\x1f:<>"|?*]')
+
+
+def safe_relative(value: str) -> str:
+    if not isinstance(value, str) or not value or "\\" in value or "\x00" in value:
+        raise ValueError("Invalid relative path")
+    segments = value.split("/")
+    # A leading "/" leaves an empty first segment, so accepted values are already normal POSIX paths.
+    if any(part in ("", ".", "..") for part in segments):
+        raise ValueError("Path must stay inside its configured directory")
+    for segment in segments:
+        if segment.endswith((" ", ".")) or segment.split(".")[0].lower() in RESERVED_NAMES:
+            raise ValueError("Path contains a Windows reserved or aliased filename")
+        if NONPORTABLE_CHARACTER.search(segment):
+            raise ValueError("Path contains a nonportable filename character")
+    return value
+
+
+def inside(root: Path, relative: str, directories: dict | None = None) -> Path:
+    """Refused when a symlink or junction resolves it outside root.
+
+    `directories` caches, per batch, whether a directory resolves inside root and holds any
+    link; a file in a directory with links is still resolved on its own.
+    """
+    relative = safe_relative(relative)
+    path = root / relative
+    if directories is None:
+        contained = path.resolve().is_relative_to(root.resolve())
+    else:
+        base = directories.get(str(root))
+        if base is None:
+            base = directories[str(root)] = root.resolve()
+        key = (str(root), relative.rpartition("/")[0])
+        state = directories.get(key)
+        if state is None:
+            state = directories[key] = (path.parent.resolve().is_relative_to(base), contains_link(path.parent))
+        contained, linked = state
+        if linked and is_link(path):
+            contained = path.resolve().is_relative_to(base)
+    if not contained:
+        raise ValueError("Symlink escapes configured directory")
+    return path
+
+
+def contains_link(directory: Path) -> bool:
+    """Junctions and other reparse points count; unknown counts as yes."""
+    try:
+        with os.scandir(directory) as entries:
+            return any(entry.is_symlink() or (os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
+                                              & stat.FILE_ATTRIBUTE_REPARSE_POINT) for entry in entries)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def is_link(path: Path) -> bool:
+    """Junctions and other reparse points count; unknown counts as a link."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+class FileChanged(OSError):
+    """The file changed after it was read, so the write was abandoned."""
+
+
+UNREAD = object()
+
+
+def atomic_write(path: Path, content: str, mode: int = 0o600, *, durable: bool = True, previous=UNREAD) -> None:
+    """durable=False skips fsync; use it only for copies the next refresh compares and rewrites
+    (the Source mirror). `previous` is the content the caller decided on, None for no file;
+    if the file differs by then, FileChanged is raised instead.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".workflow-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.chmod(temporary, mode if os.name != "nt" else 0o600)
+        if previous is not UNREAD and read_text(path) != previous:
+            raise FileChanged(f"{path} changed while it was being refreshed")
+        if os.name == "nt" and path.exists():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        os.replace(temporary, path)
+        os.chmod(path, mode)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def prune_empty_directories(directory: Path, stop: Path) -> None:
+    """Stops below `stop`, which is never removed."""
+    try:
+        stop = stop.resolve()
+        current = directory.resolve()
+    except OSError:
+        return
+    while current != stop and current.is_relative_to(stop):
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            return stream.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def read_mirror(path: Path) -> str | None:
+    """None when missing or torn into invalid UTF-8; either way it counts as different."""
+    try:
+        return read_text(path)
+    except UnicodeDecodeError:
+        return None
+
+
+def read_ahead(pool, reads, window=64):
+    """Results in input order, with at most `window` reads in flight."""
+    reads = iter(reads)
+    pending = deque(pool.submit(*read) for read in islice(reads, window))
+    while pending:
+        content = pending.popleft().result()
+        pending.extend(pool.submit(*read) for read in islice(reads, 1))
+        yield content
+
+
+def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
+    if local == remote:
+        return {"action": "equal", "content": local}
+    if local == base:
+        return {"action": "take_studio", "content": remote}
+    if remote == base:
+        return {"action": "keep_local", "content": local}
+    if None in (base, local, remote):
+        return {"action": "conflict", "reason": "Concurrent creation, deletion or edit"}
+    with tempfile.TemporaryDirectory(prefix="studioworkflow-merge-") as directory:
+        paths = [Path(directory) / name for name in ("local", "base", "studio")]
+        for path, content in zip(paths, (local, base, remote)):
+            path.write_text(content, encoding="utf-8", newline="")
+        process = subprocess.run(
+            ["git", "merge-file", "-p", "-L", "local", "-L", "baseline", "-L", "Studio",
+             *(str(path) for path in paths)], capture_output=True, timeout=10,
+        )
+    if process.returncode == 0:
+        return {"action": "merge", "content": process.stdout.decode("utf-8")}
+    if 0 < process.returncode < 128:
+        return {"action": "conflict", "reason": "Overlapping edits", "proposal": process.stdout.decode("utf-8")}
+    raise RuntimeError(process.stderr.decode("utf-8").strip() or "Three-way merge failed")
+
+
+def batch_paths(method):
+    @functools.wraps(method)
+    def batched(self, *arguments, **keywords):
+        with self.path_batch():
+            return method(self, *arguments, **keywords)
+    return batched
+
+
+class Workspace:
+    def __init__(self, root: Path = PROJECT, *, read_only: bool = False):
+        self.root = root.resolve()
+        self.config = read_config(self.root)
+        self.state = self.root / ".studio-workflow"
+        self.lock = threading.RLock()
+        self.busy_activity_lock = threading.Lock()
+        self.busy_activity = {}
+        self.wakeup_generation = 0
+        self.operation_hashes = {}
+        self.operation_columns = None
+        self.read_only = read_only
+        self.database = self.state / "index.sqlite3"
+        self.key_path = self.state / "key"
+        self.pool_lock = threading.Lock()
+        self.pool_size = 0
+        self.idle_connections = []
+        self.batch = threading.local()
+
+        if self.read_only:
+            if not self.state.is_dir() or not self.database.is_file():
+                raise WorkspaceUnavailable("Studio workflow index is unavailable; start or repair the local service")
+            self.key = ""
+            return
+
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        self.state.chmod(0o700)
+        if not self.key_path.exists():
+            atomic_write(self.key_path, secrets.token_urlsafe(32))
+        self.key = self.key_path.read_text().strip()
+        self.ensure_schema()
+
+    def ensure_schema(self):
+        with self.connect() as connection:
+            connection.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS sessions (
+                    place TEXT PRIMARY KEY, session TEXT NOT NULL, heartbeat REAL NOT NULL,
+                    complete INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT 'Edit',
+                    expected INTEGER NOT NULL DEFAULT 0, last_snapshot REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS scripts (
+                    place TEXT NOT NULL, path TEXT NOT NULL, instance_path TEXT NOT NULL,
+                    source TEXT NOT NULL, hash TEXT NOT NULL, metadata TEXT NOT NULL,
+                    native_path TEXT, sync_status TEXT NOT NULL, updated REAL NOT NULL,
+                    PRIMARY KEY (place, path)
+                );
+                CREATE TABLE IF NOT EXISTS staging (
+                    place TEXT NOT NULL, session TEXT NOT NULL, path TEXT NOT NULL,
+                    record TEXT NOT NULL, PRIMARY KEY(place, session, path)
+                );
+                CREATE TABLE IF NOT EXISTS chunks (
+                    place TEXT NOT NULL, session TEXT NOT NULL, transfer TEXT NOT NULL,
+                    position INTEGER NOT NULL, total INTEGER NOT NULL, endpoint TEXT NOT NULL,
+                    text TEXT NOT NULL, PRIMARY KEY(place,session,transfer,position)
+                );
+                CREATE TABLE IF NOT EXISTS baselines (
+                    place TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL,
+                    source TEXT NOT NULL, native_path TEXT NOT NULL, verified REAL NOT NULL,
+                    PRIMARY KEY(place, path)
+                );
+                CREATE TABLE IF NOT EXISTS history (
+                    hash TEXT PRIMARY KEY, source TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY, place TEXT NOT NULL, path TEXT,
+                    kind TEXT NOT NULL, at REAL NOT NULL, details TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS file_bases (
+                    place TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL,
+                    PRIMARY KEY(place,path)
+                );
+                CREATE TABLE IF NOT EXISTS leases (
+                    place TEXT NOT NULL, path TEXT NOT NULL, created REAL NOT NULL,
+                    PRIMARY KEY(place,path)
+                );
+                CREATE TABLE IF NOT EXISTS operations (
+                    id TEXT PRIMARY KEY, place TEXT NOT NULL, session TEXT NOT NULL,
+                    path TEXT NOT NULL, instance_id TEXT NOT NULL, baseline TEXT NOT NULL,
+                    source TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL,
+                    result TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS autosync (
+                    place TEXT NOT NULL, path TEXT NOT NULL, observed_hash TEXT,
+                    changed_at REAL NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+                    operation_id TEXT, PRIMARY KEY(place,path)
+                );
+                CREATE TABLE IF NOT EXISTS outbound_control (
+                    scope TEXT PRIMARY KEY, paused INTEGER NOT NULL,
+                    reason TEXT NOT NULL, updated REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS file_identities (
+                    place TEXT NOT NULL, path TEXT NOT NULL, session TEXT NOT NULL,
+                    instance_id TEXT NOT NULL, PRIMARY KEY(place,path)
+                );
+                CREATE TABLE IF NOT EXISTS request_results (
+                    place TEXT NOT NULL, session TEXT NOT NULL, epoch INTEGER NOT NULL,
+                    request_id TEXT NOT NULL, endpoint TEXT NOT NULL, request_hash TEXT NOT NULL,
+                    response TEXT NOT NULL, created REAL NOT NULL,
+                    PRIMARY KEY(place,session,epoch,request_id)
+                );
+                CREATE TABLE IF NOT EXISTS package_exports (
+                    id TEXT PRIMARY KEY, place TEXT NOT NULL, package_id TEXT NOT NULL,
+                    state TEXT NOT NULL, created REAL NOT NULL, completed REAL,
+                    detail TEXT NOT NULL DEFAULT '', file TEXT, sha256 TEXT
+                );
+                CREATE TABLE IF NOT EXISTS package_chunks (
+                    id TEXT NOT NULL, position INTEGER NOT NULL, total INTEGER NOT NULL,
+                    text TEXT NOT NULL, PRIMARY KEY(id, position)
+                );
+                CREATE TABLE IF NOT EXISTS package_publishes (
+                    package_id TEXT NOT NULL, revision INTEGER NOT NULL, place TEXT NOT NULL,
+                    sha256 TEXT NOT NULL, manifest TEXT NOT NULL, at REAL NOT NULL,
+                    PRIMARY KEY(package_id, revision)
+                );
+                CREATE TABLE IF NOT EXISTS console (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, place TEXT NOT NULL, at REAL NOT NULL,
+                    source TEXT NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
+                    place UNINDEXED, path, source, tokenize='unicode61'
+                );
+            """)
+            connection.execute("BEGIN IMMEDIATE")
+            for table, additions in {
+                "sessions": {"protocol_version": "INTEGER NOT NULL DEFAULT 1", "epoch": "INTEGER NOT NULL DEFAULT 0",
+                             "snapshot_id": "TEXT NOT NULL DEFAULT ''"},
+                "operations": {"delivered_at": "REAL", "activity_at": "REAL", "completed_at": "REAL",
+                               "observed": "INTEGER NOT NULL DEFAULT 0", "epoch": "INTEGER NOT NULL DEFAULT 0",
+                               "local_base_hash": "TEXT", "source_hash": "TEXT"},
+                "package_exports": {"base_version": "INTEGER", "source": "TEXT NOT NULL DEFAULT 'place'"},
+            }.items():
+                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                for name, definition in additions.items():
+                    if name not in columns:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            connection.execute("CREATE INDEX IF NOT EXISTS operations_pending ON operations(place,state,path)")
+            # apply_record checks every incoming path for a case-insensitive collision.
+            connection.execute("CREATE INDEX IF NOT EXISTS scripts_path_nocase ON scripts(place,path COLLATE NOCASE)")
+            connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
+
+    @contextmanager
+    def connect(self, *, durable=True):
+        """durable=False commits without syncing the WAL (synchronous=NORMAL). A crash loses
+        nothing, a power loss can drop the latest commits, so use it only for observations the
+        next full snapshot re-establishes. Files are still synced before their transaction commits.
+        """
+        with self.pool_lock:
+            connection = self.idle_connections.pop() if self.idle_connections else None
+        if connection is None:
+            if self.read_only:
+                connection = sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True, timeout=10,
+                                             check_same_thread=False)
+            else:
+                connection = sqlite3.connect(self.database, timeout=10, check_same_thread=False)
+                # Pooled connections keep the WAL open, so it is never deleted. Truncate it after a
+                # checkpoint, or it stays at the size of the largest transaction.
+                connection.execute("PRAGMA journal_size_limit=16777216")
+            connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA synchronous=" + ("FULL" if durable else "NORMAL"))
+            with connection:
+                yield connection
+        finally:
+            with self.pool_lock:
+                # A connection still inside a transaction (failed rollback) is never reused.
+                pooled = not connection.in_transaction and len(self.idle_connections) < self.pool_size
+                if pooled:
+                    self.idle_connections.append(connection)
+            if not pooled:
+                connection.close()
+
+    def pool_connections(self, size=4):
+        """For long-lived processes such as serve(); a new connection reparses the index.
+
+        Pooled connections keep index.sqlite3 open, so close() before removing the workspace
+        (Windows cannot delete an open file). Fetch rows inside the connect() block, or an
+        unfinished statement keeps an old read snapshot alive in the pool.
+        """
+        with self.pool_lock:
+            self.pool_size = size
+
+    def close(self):
+        """Stops pooling. A connection in use closes when released."""
+        with self.pool_lock:
+            idle, self.idle_connections, self.pool_size = self.idle_connections, [], 0
+        for connection in idle:
+            connection.close()
+
+    @contextmanager
+    def path_batch(self):
+        """Resolves each directory once per batch on this thread. Linked directories and files are
+        still refused. A batch spans one request or maintenance pass; nested batches share the outer one.
+        """
+        if getattr(self.batch, "directories", None) is not None:
+            yield
+            return
+        self.batch.directories = {}
+        try:
+            yield
+        finally:
+            self.batch.directories = None
+
+    def place_name(self, place_id: int) -> str:
+        for name, config in self.config["places"].items():
+            if config["place_id"] == place_id:
+                return name
+        raise ValueError("Place is not allowlisted")
+
+    def work_file(self, place: str, relative: str) -> Path:
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place")
+        return inside(self.root.joinpath("studio", place, "Files"), relative, getattr(self.batch, "directories", None))
+
+    def source_file(self, place: str, relative: str) -> Path:
+        return inside(self.root.joinpath("studio", place, "Source"), relative, getattr(self.batch, "directories", None))
+
+    def package_owner_conflict(self, place, metadata):
+        owner = self.config.get("package_owner")
+        package = metadata.get("package")
+        if owner and owner != place and isinstance(package, dict):
+            return f"Packaged script ({package.get('root')}); edit it in place '{owner}' and publish the package"
+        return None
+
+    def package_delivery_block(self, place, metadata):
+        package = metadata.get("package")
+        if isinstance(package, dict) and self.config.get("package_mode") == "offline":
+            return (f"Packaged script ({package.get('root')}); offline package mode publishes it with "
+                    "package-publish --offline and Studio receives it through PackageLink auto-update")
+        return self.package_owner_conflict(place, metadata)
+
+    def outbound_pause(self, connection, place):
+        rows = connection.execute(
+            "SELECT scope,reason FROM outbound_control WHERE scope IN ('',?) AND paused=1 ORDER BY scope",
+            (place,),
+        ).fetchall()
+        return {"paused": bool(rows), "reason": "; ".join(row["reason"] for row in rows if row["reason"])}
+
+    def set_outbound_paused(self, paused: bool, reason: str = "", place: str | None = None):
+        """Global or per-place send barrier; inbound snapshots still work.
+
+        The SQLite write lock orders it against queueing, heartbeat delivery and chunk reads,
+        in any process. Bytes already handed out cannot be recalled. Clearing the global pause
+        leaves per-place pauses in place.
+        """
+        if type(paused) is not bool or not isinstance(reason, str):
+            raise ValueError("Pause requires a boolean and a text reason")
+        if place is not None and place not in self.config["places"]:
+            raise ValueError("Unknown place")
+        with self.lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT OR REPLACE INTO outbound_control VALUES(?,?,?,?)",
+                               (place or "", int(paused), reason, time.time()))
+            self.wakeup_generation += 1
+        return {"scope": place, "outbound_paused": paused, "reason": reason}
+
+    def invalidate_sessions(self, place: str | None = None, reason: str = "Fresh snapshot required"):
+        """Call set_outbound_paused(True) first. The next /snapshot/start, batch and finish build a
+        new inventory while delivery stays paused. Source files are not touched. Operations already
+        delivered stay uncertain until an exact source and identity observation or a result arrives.
+        """
+        places = [place] if place is not None else list(self.config["places"])
+        if any(name not in self.config["places"] for name in places):
+            raise ValueError("Unknown place")
+        with self.lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if any(not self.outbound_pause(connection, name)["paused"] for name in places):
+                raise ValueError("Pause outbound delivery before invalidating sessions")
+            for name in places:
+                self.invalidate_inventory(connection, name, reason)
+                connection.execute("UPDATE sessions SET heartbeat=0 WHERE place=?", (name,))
+        return {"invalidated": places, "outbound_paused": True}
+
+    def invalidate_inventory(self, connection, place, reason):
+        connection.execute("UPDATE sessions SET complete=0,expected=-1,snapshot_id='' WHERE place=?", (place,))
+        connection.execute("DELETE FROM staging WHERE place=?", (place,))
+        connection.execute("DELETE FROM chunks WHERE place=?", (place,))
+        connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE place=? AND state='queued'",
+                           (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place))
+        connection.execute("UPDATE operations SET state='uncertain',result=? WHERE place=? AND state='delivered'",
+                           (json.dumps({"error": reason, "delivery": "uncertain"}), place))
+
+    def maintain_operations(self, connection, now, place=None):
+        connection.execute("""UPDATE operations SET state='uncertain',result=?
+            WHERE state='delivered' AND COALESCE(activity_at,delivered_at,created) < ?
+            AND (? IS NULL OR place=?)""",
+            (json.dumps({"error": "Delivery has no confirmation; waiting for a fresh observation or result",
+                         "delivery": "uncertain"}), now - OPERATION_TIMEOUT_SECONDS, place, place))
+
+    def observe_liveness(self, endpoint, payload):
+        place = self.place_name(payload["place_id"])
+        mode = payload.get("mode", "Edit")
+        epoch = payload.get("epoch", 0)
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError("Invalid observer epoch")
+        # Liveness is only an observation; after a power loss the observer is gone and sends a fresh snapshot.
+        with self.lock, self.connect(durable=False) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute("SELECT * FROM sessions WHERE place=? AND session=?",
+                                         (place, payload["session"])).fetchone()
+            if not current:
+                return
+            if epoch < current["epoch"]:
+                raise ValueError("Stale observer epoch; start a fresh snapshot")
+            if epoch > current["epoch"]:
+                self.invalidate_inventory(connection, place, "Observer epoch advanced")
+                connection.execute("UPDATE sessions SET epoch=? WHERE place=?", (epoch, place))
+            now = time.time()
+            self.maintain_operations(connection, now, place)
+            expired = now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
+            if expired and self.busy_request_keeps_session_alive(place, current, payload, now):
+                expired = False
+            incomplete_hint = payload.get("snapshot_incomplete") is True
+            if endpoint != "/snapshot/start" and (
+                expired or (mode != "Edit" and (current["complete"] or current["expected"] >= 0))
+                or (incomplete_hint and current["complete"])
+            ):
+                self.invalidate_inventory(connection, place, "Observer went offline, entered Play or requested a fresh snapshot")
+            connection.execute("UPDATE sessions SET heartbeat=?,mode=? WHERE place=?",
+                               (now, mode, place))
+
+    def note_busy_request(self, endpoint, payload):
+        identity = self.request_identity(endpoint, payload)
+        if not identity:
+            return
+        now = time.time()
+        key = (identity["place"], identity["session"], identity["epoch"])
+        with self.busy_activity_lock:
+            previous = self.busy_activity.get(key)
+            timeout = self.config["heartbeat_timeout_seconds"]
+            continuous = previous and now - previous["last"] < timeout
+            self.busy_activity[key] = {
+                "first": previous["first"] if continuous else now,
+                "last": now,
+            }
+            cutoff = now - 300
+            self.busy_activity = {
+                activity_key: activity
+                for activity_key, activity in self.busy_activity.items()
+                if activity["last"] >= cutoff
+            }
+
+    def busy_request_keeps_session_alive(self, place, current, payload, now):
+        key = (place, current["session"], current["epoch"])
+        with self.busy_activity_lock:
+            activity = self.busy_activity.get(key)
+        if not activity:
+            return False
+        timeout = self.config["heartbeat_timeout_seconds"]
+        return activity["first"] <= current["heartbeat"] + timeout and now - activity["last"] < timeout
+
+    def busy_heartbeat_response(self, endpoint, payload):
+        if endpoint != "/heartbeat" or payload.get("protocol_version") != 3:
+            return None
+        self.note_busy_request(endpoint, payload)
+        place = self.place_name(payload["place_id"])
+        session_id = payload.get("session")
+        epoch = payload.get("epoch", 0)
+        mode = payload.get("mode", "Edit")
+        if mode != "Edit" or payload.get("snapshot_incomplete") is True:
+            return None
+        now = time.time()
+        with self.connect() as connection:
+            current = connection.execute("SELECT * FROM sessions WHERE place=? AND session=?", (place, session_id)).fetchone()
+            if not current or current["epoch"] != epoch or not current["complete"]:
+                return None
+            expired = now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
+            if expired and not self.busy_request_keeps_session_alive(place, current, payload, now):
+                return None
+            pause = self.outbound_pause(connection, place)
+            restart_required = current["protocol_version"] < self.config.get("minimum_observer_protocol", 1)
+            issues = [row["path"] + ": " + row["detail"] for row in connection.execute(
+                "SELECT path,detail FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT 3", (place,))]
+        return {
+            "ok": True,
+            "complete": True,
+            "operations": [],
+            "snapshot_required": False,
+            "restart_required": restart_required,
+            "outbound_paused": pause["paused"],
+            "pause_reason": pause["reason"],
+            "sync_issues": issues,
+            "epoch": epoch,
+        }
+
+    def request_identity(self, endpoint, payload):
+        protocol_version = payload.get("protocol_version", 1)
+        request_id = payload.get("request_id")
+        if request_id in (None, ""):
+            if type(protocol_version) is int and protocol_version >= 3:
+                raise ValueError("Observer protocol requires a request identity")
+            return None
+        if not isinstance(request_id, str) or len(request_id) > 100:
+            raise ValueError("Invalid request identity")
+        session_id = payload.get("session")
+        epoch = payload.get("epoch", 0)
+        if not isinstance(session_id, str) or not 1 <= len(session_id) <= 100:
+            raise ValueError("Invalid observer session")
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError("Invalid observer epoch")
+        serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return {
+            "place": self.place_name(payload["place_id"]),
+            "session": session_id,
+            "epoch": epoch,
+            "request_id": request_id,
+            "endpoint": endpoint,
+            "request_hash": digest(endpoint + "\n" + serialized),
+        }
+
+    def cached_response(self, endpoint, payload):
+        identity = self.request_identity(endpoint, payload)
+        if not identity:
+            return None
+        with self.connect() as connection:
+            row = connection.execute("""SELECT endpoint,request_hash,response FROM request_results
+                WHERE place=? AND session=? AND epoch=? AND request_id=?""", (
+                    identity["place"], identity["session"], identity["epoch"], identity["request_id"],
+                )).fetchone()
+        if not row:
+            return None
+        if row["endpoint"] != identity["endpoint"] or row["request_hash"] != identity["request_hash"]:
+            raise ValueError("Request identity was reused with different content")
+        response = json.loads(row["response"])
+        if not isinstance(response, dict):
+            raise RuntimeError("Cached workflow response is invalid")
+        return response
+
+    def set_file_base(self, connection, place, path, source, session, instance_id, *, current=(None, None)):
+        """`current` holds the base and identity rows already read, so an unchanged one is not
+        rewritten (a base row holds a full source)."""
+        base, identity = current
+        if not base or base["source"] != source:
+            connection.execute("INSERT OR REPLACE INTO file_bases VALUES(?,?,?)", (place, path, source))
+        if not identity or (identity["session"], identity["instance_id"]) != (session, instance_id or ""):
+            connection.execute("INSERT OR REPLACE INTO file_identities VALUES(?,?,?,?)",
+                               (place, path, session, instance_id or ""))
+
+    def advance_operation_base(self, connection, operation, *, observed=False):
+        try:
+            local = read_text(self.work_file(operation["place"], operation["path"]))
+        except (OSError, UnicodeError, ValueError):
+            local = None
+        # Shared-source delivery leaves Files alone until the echo arrives. apply_record needs the
+        # unchanged local base to install that echo; newer local saves keep their own contents.
+        external_unchanged = (operation["local_base_hash"] is not None and local is not None
+                              and digest(local) == operation["local_base_hash"] and local != operation["source"])
+        base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?",
+                                  (operation["place"], operation["path"])).fetchone()
+        identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?",
+                                      (operation["place"], operation["path"])).fetchone()
+        same_identity = not identity or (identity["session"] == operation["session"] and identity["instance_id"] == operation["instance_id"])
+        if not external_unchanged and same_identity and base and base["source"] in (operation["baseline"], operation["source"]):
+            self.set_file_base(connection, operation["place"], operation["path"], operation["source"],
+                               operation["session"], operation["instance_id"])
+        if local == operation["source"] or (external_unchanged and observed):
+            connection.execute("DELETE FROM leases WHERE place=? AND path=? AND created<=?",
+                               (operation["place"], operation["path"], operation["created"]))
+
+    def observe_operations(self, connection, place, record, snapshot=False):
+        session = connection.execute("SELECT session,epoch,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
+        if not session or record["metadata"].get("ambiguous"):
+            return
+        if snapshot and session["protocol_version"] >= 2:
+            obsolete = connection.execute("""SELECT id FROM operations WHERE place=? AND path=? AND session<>?
+                AND (state='uncertain' OR (state='applied' AND observed=0))""",
+                (place, record["path"], session["session"])).fetchall()
+            if obsolete and read_text(self.work_file(place, record["path"])) == record["source"]:
+                for operation in obsolete:
+                    connection.execute("""UPDATE operations SET state=CASE WHEN state='applied' THEN state ELSE 'superseded' END,
+                        observed=1,completed_at=COALESCE(completed_at,?),result=? WHERE id=?""",
+                        (time.time(), json.dumps({"reconciled_by": "new_session_matching_local_and_studio"}), operation["id"]))
+        operations = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND session=?
+            AND instance_id=? AND (state IN ('delivered','uncertain','expired') OR (state='applied' AND observed=0)) ORDER BY created""",
+            (place, record["path"], session["session"], record["metadata"].get("instance_id", ""))).fetchall()
+        for operation in operations:
+            if operation["state"] == "expired" and json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced"):
+                continue
+            if record["source"] == operation["source"]:
+                self.advance_operation_base(connection, operation, observed=True)
+                result = json.loads(operation["result"]) if operation["state"] == "applied" else {"confirmed_by": "source_and_identity"}
+                result.update({"observed_sha256": operation["source_hash"] or digest(record["source"]),
+                               "observed_at": time.time()})
+                connection.execute("UPDATE operations SET state='applied',observed=1,completed_at=COALESCE(completed_at,?),result=? WHERE id=?",
+                                   (time.time(), json.dumps(result), operation["id"]))
+            elif (snapshot and operation["state"] == "uncertain" and session["protocol_version"] >= 2
+                  and session["epoch"] > operation["epoch"] and record["source"] == operation["baseline"]):
+                # After a complete inventory a v2 observer cannot run an earlier epoch. The exact
+                # baseline and identity allow a new CAS attempt, but the abandoned operation
+                # must never be delivered again.
+                connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE id=?",
+                                   (time.time(), json.dumps({"delivery": "epoch_fenced", "verified_epoch": session["epoch"]}), operation["id"]))
+            elif snapshot and operation["state"] == "applied":
+                # The acknowledgment fixes the base. The fresh inventory may already hold a later
+                # Team Create edit, which must still conflict.
+                connection.execute("UPDATE operations SET observed=1 WHERE id=?", (operation["id"],))
+
+    def event(self, connection, place: str, path: str | None, kind: str, details: dict):
+        connection.execute("INSERT INTO events(place,path,kind,at,details) VALUES(?,?,?,?,?)",
+                           (place, path, kind, time.time(), json.dumps(details)))
+
+    def archive(self, connection, source: str):
+        connection.execute("INSERT OR IGNORE INTO history VALUES(?,?,?)",
+                           (digest(source), source, time.time()))
+
+    def normalize(self, record: dict) -> dict:
+        if not isinstance(record, dict) or not isinstance(record.get("metadata", {}), dict):
+            raise ValueError("Expected a script record with object metadata")
+        if len(json.dumps(record, ensure_ascii=False).encode("utf-8")) > MAX_RECORD_BYTES:
+            raise ValueError("Script record exceeds the 16 MB bridge limit; edit or split it in Studio")
+        if not isinstance(record.get("instance_path"), str):
+            raise ValueError("Expected an instance path")
+        path = safe_relative(record["path"])
+        if not path.endswith(".luau") or not isinstance(record["source"], str):
+            raise ValueError("Expected a Luau source record")
+        native = record.get("native_path")
+        return {
+            "path": path, "source": record["source"],
+            "instance_path": record["instance_path"],
+            "metadata": record.get("metadata", {}),
+            "native_path": safe_relative(native) if native else None,
+            "sync_status": str(record.get("sync_status", "NotSynced")),
+        }
+
+    def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True,
+                     write=atomic_write, local=UNREAD, mirrored=UNREAD):
+        """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
+        contents it has already read."""
+        record = self.normalize(record)
+        collision = connection.execute("SELECT path FROM scripts WHERE place=? AND path=? COLLATE NOCASE", (place, record["path"])).fetchone()
+        if collision and collision["path"] != record["path"]:
+            raise ValueError("Case-insensitive file collision; change blocked")
+        old = connection.execute("SELECT * FROM scripts WHERE place=? AND path=?",
+                                 (place, record["path"])).fetchone()
+        source_hash = digest(record["source"])
+        self.archive(connection, record["source"])
+        work_file = self.work_file(place, record["path"])
+        if observed:
+            self.observe_operations(connection, place, record, snapshot)
+        base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?",
+                                  (place, record["path"])).fetchone()
+        session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+        identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?",
+                                      (place, record["path"])).fetchone()
+        if local is UNREAD:
+            local = read_text(work_file)
+        held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, record["path"])).fetchone()
+        replaced_identity = bool(identity and session and identity["session"] == session["session"]
+                                 and identity["instance_id"] != record["metadata"].get("instance_id", "")
+                                 and (held or (base and local != base["source"])))
+        if local is not None and local != record["source"]:
+            self.archive(connection, local)
+        if not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
+            if local != record["source"]:
+                write(work_file, record["source"], 0o644, previous=local)
+            self.set_file_base(connection, place, record["path"], record["source"],
+                               session["session"] if session else "", record["metadata"].get("instance_id"),
+                               current=(base, identity))
+        elif not replaced_identity and base and base["source"] == record["source"] and session:
+            # Instance IDs are local to an observer session. On an unchanged full reconnect the
+            # preserved source base can be bound to the new identity.
+            self.set_file_base(connection, place, record["path"], base["source"],
+                               session["session"], record["metadata"].get("instance_id"), current=(base, identity))
+        source_file = self.source_file(place, record["path"])
+        if not old or old["hash"] != source_hash or (read_mirror(source_file) if mirrored is UNREAD else mirrored) != record["source"]:
+            if old:  # search rows match scripts rows one to one; an FTS5 delete scans the whole table
+                connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, record["path"]))
+            connection.execute("INSERT INTO search VALUES(?,?,?)", (place, record["path"], record["source"]))
+            # A mirror copy torn by a power loss differs, so it gets rewritten here.
+            write(source_file, record["source"], 0o444, durable=False)
+            self.event(connection, place, record["path"], "changed" if old else "added", {"hash": source_hash})
+        metadata = json.dumps(record["metadata"], sort_keys=True)
+        if old and (old["instance_path"], old["hash"], old["metadata"], old["native_path"], old["sync_status"]) == (
+                record["instance_path"], source_hash, metadata, record["native_path"], record["sync_status"]):
+            connection.execute("UPDATE scripts SET updated=? WHERE place=? AND path=?", (time.time(), place, record["path"]))
+        else:
+            connection.execute("INSERT OR REPLACE INTO scripts VALUES(?,?,?,?,?,?,?,?,?)", (
+                place, record["path"], record["instance_path"], record["source"], source_hash,
+                metadata, record["native_path"], record["sync_status"], time.time(),
+            ))
+
+    def apply_snapshot(self, connection, place, records):
+        """Overlaps file reads and synced writes on a thread pool. Each record reads its own files before
+        writing them, so no two paths may name the same file. All writes finish before the transaction commits."""
+        with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
+            writes = []
+
+            def write(*arguments, **options):
+                writes.append(pool.submit(atomic_write, *arguments, **options))
+
+            reads = [read for record in records for read in (
+                (read_text, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
+            contents = read_ahead(pool, reads)
+            for record in records:
+                local, mirrored = next(contents), next(contents)
+                self.apply_record(connection, place, record, snapshot=True, write=write, local=local, mirrored=mirrored)
+            for pending in writes:
+                pending.result()
+
+    def remove_record(self, connection, place, path):
+        old = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+        if not old:
+            return
+        self.archive(connection, old["source"])
+        work_file = self.work_file(place, path)
+        local = read_text(work_file)
+        base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
+        held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
+        if local is not None:
+            self.archive(connection, local)
+        if not held and base and local == base["source"]:
+            work_file.unlink(missing_ok=True)
+            prune_empty_directories(work_file.parent, self.root / "studio" / place / "Files")
+            connection.execute("DELETE FROM file_bases WHERE place=? AND path=?", (place, path))
+            connection.execute("DELETE FROM file_identities WHERE place=? AND path=?", (place, path))
+            connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
+        connection.execute("DELETE FROM scripts WHERE place=? AND path=?", (place, path))
+        connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, path))
+        snapshot = self.source_file(place, path)
+        if os.name == "nt" and snapshot.exists():
+            snapshot.chmod(stat.S_IWRITE | stat.S_IREAD)
+        snapshot.unlink(missing_ok=True)
+        prune_empty_directories(snapshot.parent, self.root / "studio" / place / "Source")
+        self.event(connection, place, path, "removed", {})
+
+    def receive_console(self, payload: dict) -> dict:
+        """Lines from the Edit, Play server and Play client DataModels. Kept outside the sync transaction
+        and its lock so logging never delays a script write."""
+        place = self.place_name(payload.get("place_id"))
+        source = payload.get("source")
+        lines = payload.get("lines")
+        if source not in CONSOLE_SOURCES or not isinstance(lines, list) or len(lines) > CONSOLE_BATCH_LIMIT:
+            raise ValueError("Invalid console batch")
+        rows = []
+        for line in lines:
+            if not isinstance(line, dict) or not isinstance(line.get("text"), str):
+                raise ValueError("Invalid console line")
+            at = line.get("at")
+            level = line.get("level") if line.get("level") in CONSOLE_LEVELS else "output"
+            rows.append((place, float(at) if isinstance(at, (int, float)) else time.time(), source, level,
+                         line["text"][:CONSOLE_TEXT_LIMIT]))
+        dropped = payload.get("dropped")
+        if isinstance(dropped, int) and dropped > 0:
+            rows.append((place, time.time(), source, "warning",
+                         f"[StudioWorkflow] {dropped} console lines were dropped (Studio printed faster than they could be sent)"))
+        with self.connect(durable=False) as connection:
+            connection.executemany("INSERT INTO console(place,at,source,level,text) VALUES(?,?,?,?,?)", rows)
+            last = connection.execute("SELECT MAX(seq) FROM console").fetchone()[0] or 0
+            connection.execute("DELETE FROM console WHERE place=? AND seq <= (SELECT seq FROM console WHERE place=? "
+                               "ORDER BY seq DESC LIMIT 1 OFFSET ?)", (place, place, CONSOLE_KEEP))
+        return {"ok": True, "seq": last}
+
+    def console(self, place: str, since: int | None = None, levels=None, source: str | None = None,
+                contains: str | None = None, limit: int = 100) -> dict:
+        """`since` is a previous answer's `next`. Repeated lines are folded into one with a count."""
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place")
+        query = "SELECT seq,at,source,level,text FROM console WHERE place=? AND seq>?"
+        arguments = [place, since or 0]
+        if levels:
+            query += f" AND level IN ({','.join('?' * len(levels))})"
+            arguments += list(levels)
+        if source:
+            query += " AND source=?"
+            arguments.append(source)
+        if contains:
+            query += " AND instr(lower(text), lower(?)) > 0"
+            arguments.append(contains)
+        try:
+            with self.connect() as connection:
+                rows = connection.execute(query + " ORDER BY seq", arguments).fetchall()
+                last = connection.execute("SELECT MAX(seq) FROM console WHERE place=?", (place,)).fetchone()[0] or 0
+                edit = [row["at"] for row in rows if row["source"] == "edit"]
+                played = connection.execute(
+                    "SELECT at,level,text FROM console WHERE place=? AND source IN ('server','client') AND at>=? AND at<=?",
+                    (place, min(edit) - CONSOLE_ECHO_SECONDS, max(edit) + CONSOLE_ECHO_SECONDS)).fetchall() if edit else []
+        except sqlite3.OperationalError as error:  # read-only open of a database not yet migrated
+            if "no such table" not in str(error):
+                raise
+            rows, last, played = [], 0, []
+        if played:
+            # During Play the Edit Output also shows Play lines, so the Edit side forwards each one again.
+            # Keep the line under the DataModel that printed it.
+            moments = {}
+            for row in played:
+                moments.setdefault((row["level"], row["text"]), []).append(row["at"])
+            for times in moments.values():
+                times.sort()
+
+            def echo(row):
+                times = moments.get((row["level"], row["text"]))
+                if row["source"] != "edit" or not times:
+                    return False
+                index = bisect.bisect_left(times, row["at"] - CONSOLE_ECHO_SECONDS)
+                return index < len(times) and times[index] <= row["at"] + CONSOLE_ECHO_SECONDS
+
+            rows = [row for row in rows if not echo(row)]
+        folded, index = [], {}
+        for row in rows:
+            key = (row["source"], row["level"], row["text"])
+            if key in index:
+                index[key]["count"] += 1
+                index[key]["last_at"] = row["at"]
+                continue
+            entry = {"seq": row["seq"], "at": row["at"], "source": row["source"], "level": row["level"],
+                     "text": row["text"], "count": 1}
+            index[key] = entry
+            folded.append(entry)
+        result = {"place": place, "lines": folded[-limit:] if limit else folded, "total": len(rows),
+                  "next": max(last, since or 0)}
+        if limit and len(folded) > limit:
+            result["omitted"] = len(folded) - limit
+            result["note"] = f"{len(folded) - limit} older distinct lines omitted; filter by level or contains"
+        if not rows and not last:
+            result["note"] = ("No console output recorded yet. Output is forwarded by the StudioWorkflow plugin "
+                              "while Studio has the place open (Edit and Play).")
+        for entry in folded:
+            if entry["count"] == 1:
+                del entry["count"]
+        return result
+
+    def receive(self, endpoint: str, payload: dict) -> dict:
+        with self.lock:
+            cached = self.cached_response(endpoint, payload)
+            if cached is not None:
+                return cached
+            # Committed on its own, so rejecting a stale request cannot roll back the fact that the
+            # previous inventory is no longer usable.
+            self.observe_liveness(endpoint, payload)
+            try:
+                try:
+                    return self.receive_transaction(endpoint, payload, durable=False)
+                except DeliveryNeedsSync:
+                    return self.receive_transaction(endpoint, payload)
+            except (OSError, sqlite3.Error):
+                if endpoint in ("/changes", "/record/chunk", "/snapshot/finish"):
+                    place = self.place_name(payload["place_id"])
+                    with self.connect() as connection:
+                        current = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+                        if current and current["session"] == payload["session"]:
+                            self.invalidate_inventory(connection, place, "Inbound update failed; full snapshot required")
+                raise
+
+    def validate_records(self, connection, place, records, deleted=(), snapshot=False):
+        normalized = [self.normalize(record) for record in records]
+        existing = {} if snapshot else {
+            row["path"].casefold(): row["path"]
+            for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))
+        }
+        for record in normalized:
+            path = record["path"]
+            folded = path.casefold()
+            if folded in existing and existing[folded] != path:
+                raise ValueError("Case-insensitive file collision; batch not activated")
+            existing[folded] = path
+        for path in [*(record["path"] for record in normalized), *deleted]:
+            self.work_file(place, path)
+            self.source_file(place, path)
+        return normalized
+
+    def receive_transaction(self, endpoint: str, payload: dict, *, durable=True) -> dict:
+        """durable=False is fine for observations, since a power loss also ends the observer and its next
+        snapshot rebuilds the inventory. Handing out an operation or package export raises DeliveryNeedsSync
+        instead, so the delivery record survives a power loss and is never replayed.
+        """
+        place = self.place_name(payload["place_id"])
+        request_identity = self.request_identity(endpoint, payload)
+        session_id = payload["session"]
+        if not isinstance(session_id, str) or not 1 <= len(session_id) <= 100:
+            raise ValueError("Invalid observer session")
+        with self.lock, self.connect(durable=durable) as connection, self.path_batch():
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
+            mode = payload.get("mode", "Edit")
+            protocol_version = payload.get("protocol_version", 1)
+            epoch = payload.get("epoch", 0)
+            snapshot_id = payload.get("snapshot_id", "")
+            if not isinstance(snapshot_id, str) or len(snapshot_id) > 100:
+                raise ValueError("Invalid snapshot identity")
+            if current and current["session"] == session_id and epoch != current["epoch"]:
+                raise ValueError("Stale observer epoch; start a fresh snapshot")
+
+            def reply(body):
+                now = time.time()
+                if endpoint != "/disconnect":
+                    connection.execute("UPDATE sessions SET heartbeat=? WHERE place=? AND session=? AND epoch=?", (
+                        now, place, session_id, epoch,
+                    ))
+                body["epoch"] = epoch
+                if endpoint.startswith("/snapshot/") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch"):
+                    body["snapshot_id"] = snapshot_id
+                if request_identity:
+                    connection.execute("DELETE FROM request_results WHERE created<?", (now - 120,))
+                    connection.execute("INSERT OR REPLACE INTO request_results VALUES(?,?,?,?,?,?,?,?)", (
+                        request_identity["place"], request_identity["session"], request_identity["epoch"],
+                        request_identity["request_id"], request_identity["endpoint"], request_identity["request_hash"],
+                        json.dumps(body, ensure_ascii=False, sort_keys=True), now,
+                    ))
+                return body
+
+            if type(protocol_version) is not int or protocol_version < 1:
+                raise ValueError("Invalid observer protocol version")
+            if mode != "Edit" and endpoint in ("/snapshot/start", "/snapshot/batch", "/snapshot/finish", "/changes", "/record/chunk"):
+                raise ValueError("Source inventory requires Edit mode")
+            if endpoint == "/snapshot/start":
+                if current and current["session"] != session_id and time.time() - current["heartbeat"] < self.config["heartbeat_timeout_seconds"]:
+                    raise ValueError("Another observer session is already active for this place")
+                count = payload["count"]
+                if type(count) is not int or count < 0:
+                    raise ValueError("Invalid snapshot count")
+                if snapshot_id and current and current["session"] == session_id and current["snapshot_id"] == snapshot_id:
+                    if count != current["expected"]:
+                        raise ValueError("Snapshot identity already has a different count")
+                    return reply({"ok": True, "place": place, "complete": bool(current["complete"])})
+                self.invalidate_inventory(connection, place, "Observer started a fresh snapshot")
+                connection.execute("INSERT OR REPLACE INTO sessions(place,session,heartbeat,complete,mode,expected,last_snapshot,protocol_version,epoch,snapshot_id) VALUES(?,?,?,0,?,?,0,?,?,?)", (
+                    place, session_id, time.time(), mode, count, protocol_version, epoch, snapshot_id,
+                ))
+                return reply({"ok": True, "place": place})
+            if not current or current["session"] != session_id:
+                if endpoint == "/operation/result":
+                    return reply({"ok": True, "terminal": True, "snapshot_required": True})
+                raise ValueError("Observer must start a new complete snapshot")
+            connection.execute("UPDATE sessions SET heartbeat=?, mode=? WHERE place=?",
+                               (time.time(), payload.get("mode", "Edit"), place))
+            if current["expected"] < 0 and endpoint in ("/snapshot/batch", "/snapshot/finish", "/record/chunk", "/changes"):
+                raise ValueError("Observer must start a new complete snapshot")
+            snapshot_request = endpoint in ("/snapshot/batch", "/snapshot/finish") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch")
+            if snapshot_request and current["snapshot_id"] != snapshot_id:
+                raise ValueError("Stale snapshot identity; batch not activated")
+            if snapshot_request and current["complete"]:
+                return reply({"ok": True, "scripts": current["expected"], "complete": True})
+            if endpoint == "/record/chunk":
+                position, total = payload["position"], payload["total"]
+                target = payload["endpoint"]
+                text = payload["text"]
+                if (type(position) is not int or type(total) is not int
+                        or not 1 <= position <= total <= MAX_RECORD_CHUNKS
+                        or target not in ("/snapshot/batch", "/changes")
+                        or not isinstance(text, str) or len(text.encode("utf-8")) > RECORD_CHUNK_BYTES):
+                    raise ValueError("Invalid chunk")
+                if target == "/changes" and not current["complete"]:
+                    raise ValueError("Snapshot incomplete")
+                previous = connection.execute("SELECT total,endpoint FROM chunks WHERE place=? AND session=? AND transfer=?",
+                                              (place, session_id, payload["transfer"])).fetchall()
+                if any(item["total"] != total or item["endpoint"] != target for item in previous):
+                    raise ValueError("Inconsistent chunks")
+                connection.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?)",
+                                   (place, session_id, payload["transfer"], position, total, target, payload["text"]))
+                chunks = connection.execute("SELECT * FROM chunks WHERE place=? AND session=? AND transfer=? ORDER BY position",
+                                            (place, session_id, payload["transfer"])).fetchall()
+                if len(chunks) == total:
+                    if any(item["total"] != total or item["endpoint"] != target for item in chunks):
+                        raise ValueError("Inconsistent chunks")
+                    record = self.normalize(json.loads("".join(item["text"] for item in chunks)))
+                    if target == "/snapshot/batch":
+                        connection.execute("INSERT OR REPLACE INTO staging VALUES(?,?,?,?)", (place, session_id, record["path"], json.dumps(record)))
+                    else:
+                        self.apply_record(connection, place, record)
+                    connection.execute("DELETE FROM chunks WHERE place=? AND session=? AND transfer=?", (place, session_id, payload["transfer"]))
+                return reply({"ok": True, "received": len(chunks)})
+            if endpoint == "/snapshot/batch":
+                for raw in payload["scripts"]:
+                    record = self.normalize(raw)
+                    connection.execute("INSERT OR REPLACE INTO staging VALUES(?,?,?,?)",
+                                       (place, session_id, record["path"], json.dumps(record)))
+                return reply({"ok": True})
+            if endpoint == "/snapshot/finish":
+                records = connection.execute("SELECT path,record FROM staging WHERE place=? AND session=?",
+                                             (place, session_id)).fetchall()
+                if len(records) != current["expected"]:
+                    raise ValueError(f"Incomplete snapshot: {len(records)} / {current['expected']}")
+                folded = [record["path"].casefold() for record in records]
+                if len(set(folded)) != len(folded):
+                    raise ValueError("Case-insensitive file collision; snapshot not activated")
+                paths = {record["path"] for record in records}
+                normalized = self.validate_records(connection, place, [json.loads(record["record"]) for record in records], snapshot=True)
+                for old in connection.execute("SELECT path FROM scripts WHERE place=?", (place,)).fetchall():
+                    if old["path"] not in paths:
+                        self.remove_record(connection, place, old["path"])
+                # Overlapped file access needs paths that cannot name the same file. A case-insensitive
+                # file system may fold names that casefold keeps apart (dotless i and i), so those go in order.
+                if len({unicodedata.normalize("NFC", path).upper() for path in paths}) == len(paths):
+                    self.apply_snapshot(connection, place, normalized)
+                else:
+                    for record in normalized:
+                        self.apply_record(connection, place, record, snapshot=True)
+                connection.execute("UPDATE sessions SET complete=1,last_snapshot=? WHERE place=?", (time.time(), place))
+                connection.execute("DELETE FROM staging WHERE place=?", (place,))
+                self.event(connection, place, None, "snapshot", {"scripts": len(records)})
+                return reply({"ok": True, "scripts": len(records)})
+            if endpoint == "/changes":
+                if not current["complete"]:
+                    raise ValueError("Complete the initial snapshot before sending changes")
+                deleted = [safe_relative(path) for path in payload.get("deleted", [])]
+                records = self.validate_records(connection, place, payload.get("scripts", []), deleted)
+                for record in records:
+                    self.apply_record(connection, place, record)
+                for path in deleted:
+                    self.remove_record(connection, place, path)
+                return reply({"ok": True})
+            if endpoint == "/heartbeat":
+                if not current["complete"] and current["expected"] < 0 and mode == "Edit" and protocol_version < 2 and "snapshot_incomplete" not in payload:
+                    # Legacy observers start recovery only on an HTTP error.
+                    raise ValueError("Observer must start a new complete snapshot")
+                jobs = []
+                transport_issues = []
+                pause = self.outbound_pause(connection, place)
+                restart_required = current["protocol_version"] < self.config.get("minimum_observer_protocol", 1)
+                if current["complete"] and mode == "Edit" and not pause["paused"] and not restart_required:
+                    row = connection.execute("SELECT * FROM operations WHERE place=? AND session=? AND epoch=? AND state='queued' ORDER BY created LIMIT 1",
+                                             (place, session_id, current["epoch"])).fetchone()
+                    if row and not durable:
+                        raise DeliveryNeedsSync()
+                    if row:
+                        job = dict(row)
+                        large = len(json.dumps(job, ensure_ascii=False).encode()) > 600000
+                        if large and payload.get("operation_chunks") is not True:
+                            transport_issues.append(row["path"] + ": Reopen Studio to load the installed plugin with large-source support")
+                        elif row["created"] < time.time() - OPERATION_TIMEOUT_SECONDS:
+                            connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE id=?",
+                                               (time.time(), json.dumps({"delivery": "not_delivered", "error": "Queue deadline elapsed"}), row["id"]))
+                        else:
+                            if large:
+                                serialized = json.dumps({"baseline": row["baseline"], "source": row["source"]}, ensure_ascii=False)
+                                job = {key: row[key] for key in ("id", "path", "instance_id")}
+                                job["chunks"] = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
+                            jobs.append(job)
+                            connection.execute("UPDATE operations SET state='delivered',delivered_at=?,activity_at=? WHERE id=?",
+                                               (time.time(), time.time(), row["id"]))
+                exports = []
+                if current["complete"] and mode == "Edit" and not restart_required and payload.get("package_exports") is True:
+                    now = time.time()
+                    connection.execute("""UPDATE package_exports SET state='failed',completed=?,detail=?
+                        WHERE place=? AND state IN ('requested','delivered') AND created<?""",
+                        (now, "Studio did not finish the export in time", place, now - PACKAGE_EXPORT_TIMEOUT_SECONDS))
+                    request = connection.execute("SELECT id,package_id,source FROM package_exports WHERE place=? AND state='requested' ORDER BY created LIMIT 1",
+                                                 (place,)).fetchone()
+                    if request and not durable:
+                        raise DeliveryNeedsSync()
+                    if request:
+                        exports.append(dict(request))
+                        connection.execute("UPDATE package_exports SET state='delivered' WHERE id=?", (request["id"],))
+                issues = [row["path"] + ": " + row["detail"] for row in connection.execute(
+                    "SELECT path,detail FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT 3", (place,))]
+                return reply({"ok": True, "complete": bool(current["complete"]), "operations": jobs, "package_exports": exports,
+                        "snapshot_required": not bool(current["complete"]), "restart_required": restart_required,
+                        "outbound_paused": pause["paused"], "pause_reason": pause["reason"],
+                        "sync_issues": issues + transport_issues})
+            if endpoint == "/operation/chunk":
+                if self.outbound_pause(connection, place)["paused"]:
+                    raise ValueError("Outbound delivery is paused")
+                if not current["complete"] or payload.get("mode", "Edit") != "Edit":
+                    raise ValueError("Operation transfer requires a complete snapshot in Edit mode")
+                if current["protocol_version"] < self.config.get("minimum_observer_protocol", 1):
+                    raise ValueError("Restart Studio to load the required observer protocol")
+                operation = connection.execute("SELECT baseline,source FROM operations WHERE id=? AND place=? AND session=? AND epoch=? AND state='delivered'",
+                                               (payload["id"], place, session_id, current["epoch"])).fetchone()
+                if not operation:
+                    raise ValueError("Unknown or expired operation transfer")
+                serialized = json.dumps(dict(operation), ensure_ascii=False)
+                total = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
+                position = payload["position"]
+                if type(position) is not int or not 1 <= position <= total:
+                    raise ValueError("Invalid operation chunk position")
+                connection.execute("UPDATE operations SET activity_at=? WHERE id=?", (time.time(), payload["id"]))
+                offset = (position - 1) * OPERATION_CHUNK_CHARACTERS
+                return reply({"id": payload["id"], "position": position, "total": total,
+                        "text": serialized[offset:offset + OPERATION_CHUNK_CHARACTERS]})
+            if endpoint == "/operation/result":
+                operation = connection.execute("SELECT * FROM operations WHERE id=? AND place=? AND session=?",
+                                               (payload["id"], place, session_id)).fetchone()
+                if not operation or operation["state"] not in ("delivered", "uncertain", "applied", "rejected", "expired"):
+                    return reply({"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])})
+                if operation["state"] == "expired" and (json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced") or not operation["delivered_at"]):
+                    return reply({"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])})
+                outcome = payload["outcome"]
+                if outcome not in ("applied", "rejected"):
+                    raise ValueError("Invalid operation outcome")
+                if operation["state"] in ("applied", "rejected"):
+                    if operation["state"] != outcome:
+                        self.invalidate_inventory(connection, place, "Conflicting terminal result needs a fresh snapshot")
+                        return reply({"ok": True, "terminal": True, "state": operation["state"], "snapshot_required": True})
+                    return reply({"ok": True})
+                details = payload.get("details", {})
+                if not isinstance(details, dict):
+                    raise ValueError("Operation details must be an object")
+                connection.execute("UPDATE operations SET state=?,result=?,completed_at=? WHERE id=?",
+                                   (outcome, json.dumps(details), time.time(), operation["id"]))
+                if outcome == "applied":
+                    self.advance_operation_base(connection, operation)
+                    remote = connection.execute("SELECT source,metadata FROM scripts WHERE place=? AND path=?", (place, operation["path"])).fetchone()
+                    metadata = json.loads(remote["metadata"]) if remote else {}
+                    if (remote and remote["source"] == operation["source"] and not metadata.get("ambiguous")
+                            and metadata.get("instance_id") == operation["instance_id"]):
+                        details.update({"observed_sha256": operation["source_hash"] or digest(operation["source"]),
+                                        "observed_at": time.time()})
+                        connection.execute("UPDATE operations SET observed=1,result=? WHERE id=?", (json.dumps(details), operation["id"]))
+                self.event(connection, place, operation["path"], outcome, {"operation": operation["id"]})
+                return reply({"ok": True})
+            if endpoint == "/package/chunk":
+                export = connection.execute("SELECT * FROM package_exports WHERE id=? AND place=?", (payload.get("id"), place)).fetchone()
+                if not export or export["state"] != "delivered":
+                    return reply({"ok": True, "terminal": True})
+                if "error" in payload:
+                    connection.execute("UPDATE package_exports SET state='failed',completed=?,detail=? WHERE id=?",
+                                       (time.time(), str(payload["error"])[:500], export["id"]))
+                    connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
+                    return reply({"ok": True})
+                if payload.get("source", "place") != export["source"]:
+                    connection.execute("UPDATE package_exports SET state='failed',completed=?,detail=? WHERE id=?",
+                                       (time.time(), "Studio plugin is outdated; run init again and reopen Studio", export["id"]))
+                    connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
+                    return reply({"ok": True, "terminal": True})
+                position, total, text = payload.get("position"), payload.get("total"), payload.get("text")
+                if (type(position) is not int or type(total) is not int or not 1 <= position <= total <= MAX_PACKAGE_CHUNKS
+                        or not isinstance(text, str) or len(text) > PACKAGE_CHUNK_CHARACTERS):
+                    raise ValueError("Invalid package chunk")
+                if any(row["total"] != total for row in connection.execute("SELECT total FROM package_chunks WHERE id=?", (export["id"],))):
+                    raise ValueError("Inconsistent package chunks")
+                connection.execute("INSERT OR REPLACE INTO package_chunks VALUES(?,?,?,?)", (export["id"], position, total, text))
+                chunks = connection.execute("SELECT text FROM package_chunks WHERE id=? ORDER BY position", (export["id"],)).fetchall()
+                if len(chunks) == total:
+                    try:
+                        data = base64.b64decode("".join(chunk["text"] for chunk in chunks), validate=True)
+                    except binascii.Error as error:
+                        raise ValueError("Package export is not valid base64") from error
+                    if not data.startswith(b"<roblox!"):
+                        raise ValueError("Package export is not a binary Roblox model")
+                    sha = hashlib.sha256(data).hexdigest()
+                    output = self.state / "packages" / export["package_id"] / f"{sha}.rbxm"
+                    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if not output.exists():
+                        output.write_bytes(data)
+                        output.chmod(0o600)
+                    base_version = payload.get("base_version")
+                    connection.execute("UPDATE package_exports SET state='done',completed=?,file=?,sha256=?,base_version=? WHERE id=?",
+                                       (time.time(), str(output), sha, base_version if type(base_version) is int else None,
+                                        export["id"]))
+                    connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
+                return reply({"ok": True, "received": len(chunks)})
+            if endpoint == "/disconnect":
+                self.invalidate_inventory(connection, place, "Observer disconnected")
+                connection.execute("UPDATE sessions SET heartbeat=0 WHERE place=?", (place,))
+                return reply({"ok": True})
+            raise ValueError("Unknown endpoint")
+
+    def _readiness(self, connection, place):
+        session = connection.execute("""
+            SELECT s.*, CASE WHEN complete=0 AND expected>=0 THEN
+                (SELECT count(*) FROM staging WHERE place=s.place AND session=s.session)
+            END AS staged FROM sessions AS s WHERE place=?
+        """, (place,)).fetchone()
+        age = time.time() - session["heartbeat"] if session else None
+        if age is None or age >= self.config["heartbeat_timeout_seconds"]:
+            state = "offline"
+            reason = "No observer session" if age is None else "Observer heartbeat expired"
+        elif not session["complete"]:
+            state = "refreshing"
+            if session["mode"] != "Edit":
+                reason = "Studio is playing. Return to Edit mode for a fresh snapshot"
+            elif session["expected"] < 0:
+                reason = "Waiting for a fresh snapshot"
+            else:
+                reason = "Receiving and activating the Studio inventory"
+        elif session["mode"] != "Edit":
+            state, reason = "play", "Studio is playing. Return to Edit mode"
+        elif session["protocol_version"] < self.config.get("minimum_observer_protocol", 1):
+            state, reason = "restart_required", "Restart Studio to load the required observer protocol"
+        else:
+            state, reason = "ready", "Complete inventory from an Edit-mode observer"
+        info = {"place": place, "state": state, "reason": reason,
+                "heartbeat_age_seconds": round(age, 1) if age is not None else None}
+        if session and session["staged"] is not None:
+            info["snapshot_progress"] = {"received_scripts": session["staged"],
+                                         "expected_scripts": session["expected"]}
+        return session, info
+
+    @staticmethod
+    def _not_ready(info, **extra):
+        return WorkspaceUnavailable(f"Studio {info['state']}: {info['reason']}",
+                                    code="bridge_not_ready", hint=f"wait-ready --place {info['place']}",
+                                    **info, **extra)
+
+    def wait_ready(self, place, timeout=120, progress=None):
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place alias; use a name from studio-workflow.json")
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("Readiness timeout must be finite and nonnegative")
+        deadline = time.monotonic() + timeout
+        next_progress = 0
+        with self.connect() as connection:
+            while True:
+                _, info = self._readiness(connection, place)
+                if info["state"] == "ready":
+                    return info
+                now = time.monotonic()
+                if now >= deadline:
+                    raise self._not_ready(info, timed_out=True, timeout_seconds=timeout)
+                if progress and now >= next_progress:
+                    progress({"command": "wait-ready", **info})
+                    next_progress = now + 2
+                time.sleep(min(0.25, deadline - now))
+
+    def _sync_issues(self, connection, place, limit=20):
+        issues = {row["path"]: dict(row) for row in connection.execute(
+            "SELECT path,state,detail FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT ?",
+            (place, limit))}
+        # Known conflicts only, so status works with auto-sync off without opening every local file.
+        rows = connection.execute("""SELECT b.path FROM file_bases b
+            JOIN scripts s ON s.place=b.place AND s.path=b.path
+            LEFT JOIN file_identities i ON i.place=b.place AND i.path=b.path
+            LEFT JOIN sessions c ON c.place=b.place
+            WHERE b.place=? AND (b.source<>s.source OR (i.session IS NOT NULL AND
+                (i.session<>c.session OR i.instance_id<>COALESCE(json_extract(s.metadata,'$.instance_id'),''))))
+            ORDER BY b.path LIMIT ?""", (place, limit)).fetchall()
+        for row in rows:
+            if len(issues) >= limit:
+                break
+            issues.setdefault(row["path"], {"path": row["path"], "state": "blocked", "detail": ""})
+        for path, issue in issues.items():
+            row = connection.execute("""SELECT b.source AS base,s.source AS studio,s.metadata,
+                i.session AS file_session,i.instance_id,c.session FROM file_bases b
+                LEFT JOIN scripts s ON s.place=b.place AND s.path=b.path
+                LEFT JOIN file_identities i ON i.place=b.place AND i.path=b.path
+                LEFT JOIN sessions c ON c.place=b.place WHERE b.place=? AND b.path=?""", (place, path)).fetchone()
+            if not row:
+                continue
+            try:
+                local = read_text(self.work_file(place, path))
+            except (OSError, UnicodeError, ValueError):
+                continue
+            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+            changed_identity = bool(row["file_session"] is not None and row["session"] is not None and
+                                    (row["file_session"] != row["session"] or row["instance_id"] != metadata.get("instance_id", "")))
+            diagnostic = source_diagnostic(row["base"], local, row["studio"], identity_changed=changed_identity)
+            if not issue["detail"] or "identity changed" in issue["detail"] or "Studio and local versions changed" in issue["detail"]:
+                issue["detail"] = diagnostic["detail"]
+            if changed_identity or row["base"] != row["studio"]:
+                issue["hint"] = f"rebase --place {place} --path {path}"
+                if diagnostic["direction"] == "diverged":
+                    issue["hint"] += " (if it conflicts, compare both versions, then rebase --keep local or --keep studio)"
+            issue.update({key: value for key, value in diagnostic.items() if key != "detail"})
+        return list(issues.values())
+
+    def _status(self, connection, place: str | None = None, *, compact: bool = False) -> dict:
+        result = {}
+        for name in ([place] if place else self.config["places"]):
+            session, readiness = self._readiness(connection, name)
+            age = readiness["heartbeat_age_seconds"]
+            state = readiness["state"]
+            restart_required = bool(session and session["protocol_version"] < self.config.get("minimum_observer_protocol", 1))
+            pause = self.outbound_pause(connection, name)
+            sync_pending = connection.execute(
+                "SELECT count(*) FROM autosync WHERE place=? AND state NOT IN ('synced','blocked')", (name,)).fetchone()[0]
+
+            if compact:
+                item = {"state": state}
+                if "snapshot_progress" in readiness:
+                    item["snapshot_progress"] = readiness["snapshot_progress"]
+                if state in ("offline", "refreshing", "play") and age is not None:
+                    item["heartbeat_age_seconds"] = round(age, 1)
+                if restart_required:
+                    item["restart_required"] = True
+                if pause["paused"]:
+                    item["outbound_paused"] = True
+                    if pause["reason"]:
+                        item["pause_reason"] = pause["reason"]
+                if sync_pending:
+                    item["sync_pending"] = sync_pending
+                blocked_count = connection.execute(
+                    "SELECT count(*) FROM autosync WHERE place=? AND state='blocked'", (name,)).fetchone()[0]
+                if blocked_count:
+                    item["sync_issue_count"] = blocked_count
+                    item["sync_issue_paths"] = [row["path"] for row in connection.execute(
+                        "SELECT path FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT 3", (name,))]
+                result[name] = item
+                continue
+
+            rows = connection.execute("SELECT metadata FROM scripts WHERE place=?", (name,)).fetchall()
+            eligible = sum(bool(metadata.get("instance_id")) and not metadata.get("ambiguous")
+                           for metadata in (json.loads(row["metadata"]) for row in rows))
+            result[name] = {
+                **readiness, "scripts": len(rows), "transport": "local-plugin",
+                "editable_scripts": eligible if state == "ready" and not pause["paused"] else 0,
+                "ambiguous_scripts": len(rows) - eligible,
+                "last_full_snapshot": session["last_snapshot"] if session else None,
+                "auto_sync": self.config.get("auto_sync", False),
+                "outbound_paused": pause["paused"], "pause_reason": pause["reason"],
+                "restart_required": restart_required,
+                "protocol_version": session["protocol_version"] if session else None,
+                "sync_issues": self._sync_issues(connection, name),
+                "sync_pending": sync_pending,
+            }
+        return result
+
+    def status(self, place: str | None = None, *, compact: bool = False) -> dict:
+        with self.connect() as connection:
+            return self._status(connection, place, compact=compact)
+
+    def query(self, query: str, place: str | None, limit: int, *, full: bool = False, observed: bool = False) -> dict:
+        terms = re.findall(r"[\w]+", query)
+        if not observed:
+            return self.query_files(terms, place, limit, full=full)
+        with self.connect() as connection:
+            status = self._status(connection, place, compact=not full)
+            if not terms:
+                return {"status": status, "results": []}
+            expression = " AND ".join('"' + term.replace('"', '""') + '"*' for term in terms)
+            if full:
+                rows = connection.execute("""SELECT search.place,search.path,
+                    snippet(search,2,'[',']',' … ',24) AS excerpt, scripts.native_path,
+                    scripts.instance_path,scripts.hash FROM search JOIN scripts
+                    ON scripts.place=search.place AND scripts.path=search.path
+                    WHERE search MATCH ? AND (? IS NULL OR search.place=?)
+                    ORDER BY bm25(search) LIMIT ?""", (expression, place, place, max(1, min(limit, 50)))).fetchall()
+            else:
+                rows = connection.execute("""SELECT search.place,search.path,
+                    snippet(search,2,'[',']',' … ',24) AS excerpt FROM search
+                    WHERE search MATCH ? AND (? IS NULL OR search.place=?)
+                    ORDER BY bm25(search) LIMIT ?""", (expression, place, place, max(1, min(limit, 50)))).fetchall()
+        if place is None and self.config.get("package_owner"):
+            with self.connect() as connection:
+                metadata = {(row["place"], row["path"]): json.loads(row["metadata"]) for row in connection.execute(
+                    "SELECT place,path,metadata FROM scripts WHERE place<>?", (self.config["package_owner"],))}
+            rows = [row for row in rows if not self.package_owner_conflict(row["place"], metadata.get((row["place"], row["path"]), {}))]
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["excerpt"] = item["excerpt"][:500]
+            if full:
+                item["source_file"] = str(self.root / "studio" / row["place"] / "Source" / row["path"])
+                item["edit_file"] = str(self.work_file(row["place"], row["path"]))
+            else:
+                item["source_file"] = f"studio/{row['place']}/Source/{row['path']}"
+                item["edit_file"] = f"studio/{row['place']}/Files/{row['path']}"
+            results.append(item)
+        return {"status": status, "search_tree": "Source", "results": results}
+
+    @batch_paths
+    def query_files(self, terms, place, limit, *, full=False):
+        with self.connect() as connection:
+            status = self._status(connection, place, compact=not full)
+            rows = connection.execute(
+                "SELECT place,path,instance_path,hash,native_path,metadata FROM scripts WHERE (? IS NULL OR place=?) ORDER BY place,path",
+                (place, place)).fetchall() if terms else []
+        if place is None:
+            rows = [row for row in rows if not self.package_owner_conflict(row["place"], json.loads(row["metadata"]))]
+        patterns = [re.compile(r"\b" + re.escape(term), re.IGNORECASE) for term in terms]
+        results = []
+        for row in rows:
+            matches = [bool(pattern.search(row["path"])) for pattern in patterns]
+            excerpt = ""
+            try:
+                with self.work_file(row["place"], row["path"]).open(encoding="utf-8", newline="") as stream:
+                    for line in stream:
+                        if not excerpt:
+                            excerpt = line[:500].rstrip("\r\n")
+                        for index, pattern in enumerate(patterns):
+                            match = pattern.search(line)
+                            if match and not matches[index]:
+                                offset = max(0, match.start() - 80)
+                                excerpt = line[offset:offset + 500].rstrip("\r\n")
+                                matches[index] = True
+                        if all(matches):
+                            break
+            except FileNotFoundError:
+                continue
+            if not all(matches):
+                continue
+            item = {"place": row["place"], "path": row["path"], "excerpt": excerpt}
+            if full:
+                item.update({key: row[key] for key in ("instance_path", "hash", "native_path")})
+                item["source_file"] = str(self.root / "studio" / row["place"] / "Source" / row["path"])
+                item["edit_file"] = str(self.work_file(row["place"], row["path"]))
+            else:
+                item["source_file"] = f"studio/{row['place']}/Source/{row['path']}"
+                item["edit_file"] = f"studio/{row['place']}/Files/{row['path']}"
+            results.append(item)
+            if len(results) >= max(1, min(limit, 50)):
+                break
+        return {"status": status, "search_tree": "Files", "results": results}
+
+    def read_source(self, place, path, start=1, lines=60, max_chars=16000):
+        path = safe_relative(path)
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place")
+        if type(start) is not int or start < 1:
+            raise ValueError("start must be a positive line number")
+        if type(lines) is not int or not 1 <= lines <= 200:
+            raise ValueError("lines must be between 1 and 200")
+        if type(max_chars) is not int or not 1 <= max_chars <= 64000:
+            raise ValueError("max_chars must be between 1 and 64000")
+        with self.connect() as connection:
+            record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            if not record:
+                raise ValueError("Script not found in the observed inventory")
+            status = self._status(connection, place, compact=True)
+        output = []
+        characters = 0
+        truncated = False
+        next_line = None
+        partial_line = None
+        with self.work_file(place, path).open(encoding="utf-8", newline="") as stream:
+            for number, line in enumerate(stream, 1):
+                if number < start:
+                    continue
+                if len(output) >= lines or characters >= max_chars:
+                    truncated = True
+                    next_line = number
+                    break
+                remaining = max_chars - characters
+                output.append({"line": number, "text": line[:remaining]})
+                characters += min(len(line), remaining)
+                if len(line) > remaining:
+                    truncated = True
+                    partial_line = number
+                    next_line = number
+                    break
+        result = {"status": status, "edit_file": f"studio/{place}/Files/{path}",
+                  "observed_hash": record["hash"], "lines": output, "truncated": truncated}
+        if next_line is not None:
+            result["next_line"] = next_line
+        if partial_line is not None:
+            result["partial_line"] = partial_line
+        return result
+
+    def require_ready(self, connection, place):
+        session, info = self._readiness(connection, place)
+        if info["state"] != "ready":
+            raise self._not_ready(info)
+        return session
+
+    def checkout(self, place, path):
+        path = safe_relative(path)
+        with self.lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self.require_ready(connection, place)
+            record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            if not record:
+                raise ValueError("Script not found")
+            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+        return {"file": str(self.work_file(place, path)), "studio_hash": record["hash"],
+                "held": True, "note": "Automatic refresh preserves this file until apply or release"}
+
+    def release(self, place, path):
+        path = safe_relative(path)
+        with self.lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            local = read_text(self.work_file(place, path))
+            if local is not None:
+                self.archive(connection, local)
+            connection.execute("DELETE FROM leases WHERE place=? AND path=?", (place, path))
+            record = connection.execute("SELECT * FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            if record:
+                self.apply_record(connection, place, {**dict(record), "metadata": json.loads(record["metadata"])}, observed=False)
+        return {"released": path, "local_edits_preserved": True}
+
+    def rebase(self, place, path, keep=None):
+        """keep="local" or "studio" settles a conflict explicitly."""
+        path = safe_relative(path)
+        if keep not in (None, "local", "studio"):
+            raise ValueError("keep must be local or studio")
+        with self.lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            session = self.require_ready(connection, place)
+            base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
+            remote = connection.execute("SELECT source,metadata FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            local = read_text(self.work_file(place, path))
+            for source in (local, base["source"] if base else None, remote["source"] if remote else None):
+                if source is not None:
+                    self.archive(connection, source)
+            if remote is None and local is None:
+                # Gone from both sides, so drop the tracking rather than report a block forever.
+                # The last base stays in history (export-version).
+                for table in ("file_bases", "file_identities", "autosync", "leases"):
+                    connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
+                return {"action": "forgotten", "modified": False,
+                        "discarded_sha256": digest(base["source"]) if base else None}
+            if keep is not None:
+                if not remote:
+                    return {"action": "deleted_in_studio", "modified": False}
+                # Both versions stay in history; export-version recovers the discarded one.
+                content = local if keep == "local" else remote["source"]
+                if keep == "local":
+                    connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+                if content != local:
+                    atomic_write(self.work_file(place, path), content, 0o644)
+                self.set_file_base(connection, place, path, remote["source"], session["session"],
+                                   json.loads(remote["metadata"]).get("instance_id"))
+                connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
+                result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)), "held": keep == "local",
+                          "discarded_sha256": digest(remote["source"] if keep == "local" else local)}
+                if keep == "local":
+                    result["next"] = f"apply --place {place} --path {path}"
+                return result
+            resolution = reconcile(base["source"] if base else None, local, remote["source"] if remote else None)
+            if resolution["action"] == "conflict":
+                output = self.state / "conflicts" / f"{place}-{time.time_ns()}.json"
+                atomic_write(output, json.dumps({"place": place, "path": path, "base": base["source"] if base else None,
+                                               "local": local, "studio": remote["source"] if remote else None, **resolution}, indent=2))
+                return {"action": "conflict", "file": str(output), "modified": False}
+            if not remote:
+                return {"action": "deleted_in_studio", "modified": False}
+            content = resolution["content"]
+            if content is None:
+                return {"action": "local_delete_requires_explicit_studio_action", "modified": False}
+            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place,path,time.time()))
+            atomic_write(self.work_file(place, path), content, 0o644)
+            self.set_file_base(connection, place, path, remote["source"], session["session"], json.loads(remote["metadata"]).get("instance_id"))
+            connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
+            return {"action": resolution["action"], "file": str(self.work_file(place, path)), "applied_to_studio": False, "held": True}
+
+    def queue_apply(self, place, path, automatic=False, expected_hash=None, *, source=None, force=False,
+                    expected_studio_hash=None):
+        path = safe_relative(path)
+        if source is not None and not isinstance(source, str):
+            raise ValueError("Source must be text")
+        if automatic and (source is not None or force):
+            raise ValueError("Automatic delivery cannot override source or conflict checks")
+        with self.lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self.maintain_operations(connection, time.time(), place)
+            if self.outbound_pause(connection, place)["paused"]:
+                if automatic:
+                    return {"state": "paused"}
+                raise ValueError("Outbound delivery is paused")
+            if automatic and not self.config.get("auto_sync", False):
+                return {"state": "disabled"}
+            try:
+                session = self.require_ready(connection, place)
+            except WorkspaceUnavailable:
+                if automatic:
+                    return {"state": "waiting"}
+                raise
+            if automatic:
+                held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
+                pending = connection.execute("SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered')", (place,)).fetchone()
+                blocked = connection.execute("SELECT 1 FROM autosync WHERE place=? AND path=? AND state='blocked'", (place, path)).fetchone()
+                if held or pending or blocked:
+                    return {"state": "waiting"}
+            existing = connection.execute("""SELECT id,state,observed FROM operations WHERE place=? AND path=? AND
+                (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))""", (place, path)).fetchone()
+            if existing:
+                if automatic:
+                    return {"state": "waiting"}
+                raise ApplyConflict("An operation for this file is pending or uncertain; inspect its status before retrying",
+                                    code="operation_pending", operation_id=existing["id"],
+                                    state=existing["state"], observed=existing["observed"], place=place, path=path,
+                                    hint=f"operation {existing['id']}")
+            record = connection.execute("SELECT * FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
+            if not record or not base:
+                raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
+            if expected_studio_hash is not None and record["hash"] != expected_studio_hash:
+                raise ApplyConflict("Studio source changed while preparing this delivery; inspect and retry from the current source",
+                                    code="source_changed", place=place, path=path,
+                                    expected_sha256=expected_studio_hash, studio_sha256=record["hash"],
+                                    hint=f"rebase --place {place} --path {path}")
+            metadata = json.loads(record["metadata"])
+            if metadata.get("ambiguous") or not metadata.get("instance_id"):
+                raise ValueError("Ambiguous or unidentified instance; refresh or inspect in Studio")
+            package_conflict = self.package_delivery_block(place, metadata)
+            if package_conflict:
+                raise ValueError(package_conflict)
+            local = read_text(self.work_file(place, path))
+            content = local if source is None else source
+            if local is None:
+                raise ValueError("Local file deleted; no implicit Studio deletion")
+            if not automatic and expected_hash is not None and digest(local) != expected_hash:
+                raise ApplyConflict("Source file changed while waiting for Studio; review it and retry",
+                                    code="local_source_changed", place=place, path=path)
+            if source is not None and local not in (base["source"], source):
+                raise ApplyConflict("Target has a different local edit; preserve it and rebase before applying shared source",
+                                    code="local_source_conflict", place=place, path=path,
+                                    **source_diagnostic(base["source"], local, record["source"]),
+                                    hint=f"rebase --place {place} --path {path}")
+            identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?", (place, path)).fetchone()
+            identity_changed = bool(identity and (identity["session"] != session["session"] or identity["instance_id"] != metadata["instance_id"]))
+            source_changed = base["source"] != record["source"]
+            if (identity_changed or source_changed) and not force:
+                diagnostic = source_diagnostic(base["source"], local, record["source"], identity_changed=identity_changed)
+                message = diagnostic["detail"] if identity_changed else "Studio changed since this local edit began. " + diagnostic["detail"]
+                raise ApplyConflict(message, code="studio_source_conflict", place=place, path=path,
+                                    **diagnostic, hint=f"rebase --place {place} --path {path}")
+            if automatic and content is not None and digest(content) != expected_hash:
+                return {"state": "changed"}
+            if content == record["source"]:
+                if source is not None and local != content:
+                    self.archive(connection, local)
+                    atomic_write(self.work_file(place, path), content, 0o644)
+                if force:
+                    self.set_file_base(connection, place, path, record["source"], session["session"], metadata["instance_id"])
+                connection.execute("DELETE FROM leases WHERE place=? AND path=?", (place, path))
+                return {"state": "unchanged", "confirmed_sha256": record["hash"]}
+            self.normalize({"path": path, "instance_path": record["instance_path"], "source": content, "metadata": metadata})
+            content_hash = digest(content)
+            baseline = record["source"] if force else base["source"]
+            serialized = json.dumps({"baseline": baseline, "source": content}, ensure_ascii=False)
+            if len(serialized) > MAX_OPERATION_CHUNKS * OPERATION_CHUNK_CHARACTERS:
+                raise ValueError("Operation exceeds the 1000-chunk bridge limit; edit or split it in Studio")
+            operation = secrets.token_hex(16)
+            self.archive(connection, content)
+            event = {"hash": content_hash, "baseline_hash": record["hash"], "operation": operation}
+            if force:
+                self.archive(connection, base["source"])
+                self.archive(connection, record["source"])
+                event.update({"forced": True, "previous_base_hash": digest(base["source"]), "identity_changed": identity_changed})
+                self.set_file_base(connection, place, path, local if source is not None else baseline,
+                                   session["session"], metadata["instance_id"])
+            self.event(connection, place, path, "queued", event)
+            connection.execute("INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created,epoch,local_base_hash,source_hash) VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?)",
+                               (operation, place, session["session"], path, metadata["instance_id"], baseline, content, time.time(), session["epoch"],
+                                digest(local) if source is not None else None, content_hash))
+            connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)",
+                               (place, path, content_hash, time.time(), "queued", "Awaiting Studio confirmation", operation))
+        with self.lock:
+            self.wakeup_generation += 1
+        return {"id": operation, "state": "queued"}
+
+    def resume(self, place, path):
+        path = safe_relative(path)
+        with self.lock, self.connect() as connection:
+            self.require_ready(connection, place)
+            pending = connection.execute("""SELECT 1 FROM operations WHERE place=? AND path=? AND
+                (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))""", (place, path)).fetchone()
+            if pending:
+                raise ValueError("Delivery is still pending or uncertain; inspect Studio before resuming")
+            connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
+        return {"resumed": path, "note": "Normal conflict checks still apply; held checkouts remain paused"}
+
+    @batch_paths
+    def auto_sync(self, now=None, only=None):
+        """`only` limits the scan to those (place, path) pairs plus files still in progress; None scans
+        everything. A blocked file waits for a file change, an explicit action or the periodic full scan.
+        Returns when a still-settling save's debounce ends, so the caller can scan again then."""
+        now = time.time() if now is None else now
+        with self.lock, self.connect() as connection:
+            self.maintain_operations(connection, now)
+        if not self.config.get("auto_sync", False):
+            return None
+        candidates = []
+        settling = None
+        debounce = self.config.get("sync_debounce_seconds", 1.5)
+        with self.connect() as connection:
+            paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
+            if only is not None:
+                active = set(only) | {tuple(row) for row in connection.execute(
+                    """SELECT place,path FROM autosync WHERE state NOT IN ('synced','blocked','package') UNION SELECT place,path FROM operations
+                    WHERE state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)""")}
+                paths = [row for row in paths if (row["place"], row["path"]) in active]
+        for offset in range(0, len(paths), MAINTENANCE_BATCH_SIZE):
+            with self.lock, self.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                for identity in paths[offset:offset + MAINTENANCE_BATCH_SIZE]:
+                    row = connection.execute("SELECT b.place,b.path,b.source,s.source AS remote,s.metadata FROM file_bases b LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=? AND b.path=?", (identity["place"], identity["path"])).fetchone()
+                    if row is None:
+                        continue
+                    place, path = row["place"], row["path"]
+                    previous = connection.execute("SELECT * FROM autosync WHERE place=? AND path=?", (place, path)).fetchone()
+                    operation = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND
+                        (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)) ORDER BY created DESC LIMIT 1""",
+                        (place, path)).fetchone()
+                    if operation is None and previous and previous["operation_id"]:
+                        operation = connection.execute("SELECT * FROM operations WHERE id=?", (previous["operation_id"],)).fetchone()
+                    try:
+                        local = read_text(self.work_file(place, path))
+                    except (OSError, UnicodeError, ValueError) as error:
+                        connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)", (place,path,None,now,"blocked",str(error),None))
+                        continue
+                    observed_hash = digest(local) if local is not None else None
+                    changed_at = previous["changed_at"] if previous and previous["observed_hash"] == observed_hash else now
+                    state, detail = "waiting", "Waiting for a stable save and an available Studio"
+                    if local is not None and local != row["source"]:
+                        self.archive(connection, local)
+                    base = row["source"]
+                    if operation and operation["state"] == "expired" and json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced"):
+                        operation = None
+                    metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+                    session = connection.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
+                    file_identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?", (place, path)).fetchone()
+                    identity_changed = bool(file_identity and session and
+                        (file_identity["session"] != session["session"] or file_identity["instance_id"] != metadata.get("instance_id", "")))
+                    if operation and operation["state"] == "rejected":
+                        details = json.loads(operation["result"])
+                        retryable = (details.get("write_attempted") is False and details.get("code") in
+                                     ("play_mode", "snapshot_incomplete", "session_changed", "transfer_interrupted", "transport_interrupted", "outbound_paused"))
+                        if retryable and session and session["complete"] and session["last_snapshot"] >= (operation["completed_at"] or now) and row["remote"] == operation["baseline"] and metadata.get("instance_id") == operation["instance_id"]:
+                            operation = None
+                    if operation and operation["state"] == "uncertain":
+                        state, detail = "blocked", "Delivery is uncertain; waiting for a fresh source observation or confirmation"
+                    elif operation and operation["state"] in ("queued", "delivered"):
+                        state, detail = "pending", "Awaiting Studio confirmation; never resend an uncertain delivery"
+                    elif local is None and row["remote"] is None and not connection.execute(
+                            "SELECT 1 FROM leases WHERE place=? AND path=?", (place, path)).fetchone():
+                        # Deleted on both sides and kept in history; forget it, as rebase does, instead
+                        # of reporting a deletion that waits for an action forever.
+                        self.archive(connection, base)
+                        for table in ("file_bases", "file_identities", "autosync"):
+                            connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
+                        continue
+                    elif local is None or row["remote"] is None:
+                        state, detail = "blocked", "File or Studio script was deleted; structural changes require an explicit action"
+                    elif identity_changed and session and not session["complete"]:
+                        # A reconnect opens a new session before its snapshot rebinds the scripts. Wait
+                        # instead of sending, or every file warns about the same source until it finishes.
+                        state, detail = "waiting", "Waiting for the place snapshot to rebind this script"
+                    elif identity_changed:
+                        state, detail = "blocked", source_diagnostic(base, local, row["remote"], identity_changed=True)["detail"]
+                    elif operation and operation["state"] == "applied" and not operation["observed"]:
+                        state, detail = "pending", "Applied; awaiting fresh Studio source observation"
+                        if session and session["complete"] and now - (operation["completed_at"] or operation["created"]) > OPERATION_TIMEOUT_SECONDS:
+                            self.invalidate_inventory(connection, place, "Applied result needs a fresh source inventory")
+                    elif local is not None and local == row["remote"]:
+                        if previous is None:
+                            continue
+                        state, detail = "synced", ""
+                        operation = None
+                    elif operation and operation["state"] in ("rejected", "expired"):
+                        state, detail = "blocked", "Previous delivery was rejected or expired; inspect and rebase/resume explicitly"
+                    elif connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place,path)).fetchone():
+                        state, detail = "held", "Checkout is holding this file; apply or release when ready"
+                    elif row["remote"] != base:
+                        state, detail = "blocked", source_diagnostic(base, local, row["remote"])["detail"]
+                    elif metadata.get("ambiguous") or not metadata.get("instance_id"):
+                        state, detail = "blocked", "Ambiguous or unidentified instance; refresh or inspect in Studio"
+                    elif self.package_delivery_block(place, metadata):
+                        offline = self.config.get("package_mode") == "offline" and isinstance(metadata.get("package"), dict)
+                        state, detail = ("package" if offline else "blocked"), self.package_delivery_block(place, metadata)
+                    elif now - changed_at >= debounce:
+                        candidates.append((place,path,observed_hash))
+                    else:
+                        settling = min(settling or math.inf, changed_at + debounce)
+                    values = (place,path,observed_hash,changed_at,state,detail,operation["id"] if operation else None)
+                    if previous is None or tuple(previous) != values:
+                        connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)", values)
+            # Lets heartbeat and checkout writers in during a large scan.
+            time.sleep(0)
+        busy_places = set()
+        for place,path,observed_hash in candidates:
+            if place in busy_places:
+                continue
+            try:
+                result = self.queue_apply(place,path,automatic=True,expected_hash=observed_hash)
+                if result["state"] in ("queued", "waiting", "disabled", "paused"):
+                    busy_places.add(place)
+            except WorkspaceUnavailable:
+                continue
+            except ValueError as error:
+                with self.lock, self.connect() as connection:
+                    connection.execute("UPDATE autosync SET state='blocked',detail=? WHERE place=? AND path=?", (str(error),place,path))
+        return settling
+
+    @batch_paths
+    def archive_local_changes(self, fingerprints):
+        """Returns the (place, path) pairs whose file changed since the last call."""
+        with self.connect() as connection:
+            paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
+        changed = []
+        for row in paths:  # stat only; the database is reopened only on a change
+            path = self.root / "studio" / row["place"] / "Files" / row["path"]
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            fingerprint = (info.st_mtime_ns, info.st_size)
+            if fingerprints.get(str(path)) != fingerprint:
+                changed.append((row["place"], row["path"], str(path), fingerprint))
+        for offset in range(0, len(changed), MAINTENANCE_BATCH_SIZE):
+            with self.lock, self.connect() as connection:
+                for place, name, key, fingerprint in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
+                    source = read_text(self.work_file(place, name))
+                    if source is not None:
+                        self.archive(connection, source)
+                        base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, name)).fetchone()
+                        if base and source != base["source"]:
+                            self.event(connection, place, name, "local_saved", {"hash": digest(source)})
+                    fingerprints[key] = fingerprint
+            time.sleep(0)
+        return {(place, name) for place, name, _, _ in changed}
+
+    def write_sync_status(self):
+        report = self.status()
+        for entry in report.values():
+            entry.pop("heartbeat_age_seconds", None)
+        destination = self.root / "studio/sync-status.json"
+        try:
+            previous = json.loads(read_text(destination) or "{}")
+        except ValueError:
+            previous = {}
+        last_update = previous.pop("_updated_at", 0)
+        if previous != report or time.time() - last_update >= 5:
+            report["_updated_at"] = time.time()
+            output = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+            atomic_write(destination, output, 0o444, durable=False)  # regenerated every few seconds
+
+    def operation(self, operation_id):
+        with self.connect() as connection:
+            if self.operation_columns is None:
+                self.operation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(operations)")}
+            hash_column = "source_hash" if "source_hash" in self.operation_columns else "NULL AS source_hash"
+            row = connection.execute("SELECT id,place,path,state,result,delivered_at,activity_at,completed_at,observed,session,instance_id,"
+                                     + hash_column + " FROM operations WHERE id=?", (operation_id,)).fetchone()
+            if not row:
+                raise ValueError("Unknown operation")
+            result = dict(row)
+            requested_hash = result.pop("source_hash") or self.operation_hashes.get(operation_id)
+            if requested_hash is None:
+                # Legacy operations need one source read, not a full transfer and SHA-256 on every poll.
+                requested_hash = digest(connection.execute("SELECT source FROM operations WHERE id=?", (operation_id,)).fetchone()[0])
+                if len(self.operation_hashes) >= 128:
+                    self.operation_hashes.pop(next(iter(self.operation_hashes)))
+                self.operation_hashes[operation_id] = requested_hash
+            result["requested_sha256"] = requested_hash
+            session, instance_id = result.pop("session"), result.pop("instance_id")
+            result["result"] = json.loads(result["result"])
+            if result["state"] == "applied" and result["observed"]:
+                remote = connection.execute("""SELECT s.hash,s.updated,s.metadata,c.session FROM scripts s
+                    LEFT JOIN sessions c ON c.place=s.place WHERE s.place=? AND s.path=?""",
+                                            (result["place"], result["path"])).fetchone()
+                metadata = json.loads(remote["metadata"]) if remote else {}
+                if remote:
+                    result["current_sha256"] = remote["hash"]
+                    result["current_observed_at"] = remote["updated"]
+                same_identity = bool(remote and remote["session"] == session and
+                                     not metadata.get("ambiguous") and metadata.get("instance_id") == instance_id)
+                result["current_identity_matches"] = same_identity
+                if same_identity:
+                    result["confirmed_sha256"] = remote["hash"]
+                    result["observed_at"] = remote["updated"]
+                if result["result"].get("observed_sha256"):
+                    result["historical_confirmed_sha256"] = result["result"]["observed_sha256"]
+                result["source_matches_requested"] = bool(same_identity and remote["hash"] == requested_hash)
+            return result
+
+    def wait_operation(self, operation_id, timeout):
+        """Holds no database lock while waiting."""
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("Operation timeout must be a finite nonnegative number")
+        deadline = time.monotonic() + timeout
+        while True:
+            result = self.operation(operation_id)
+            if result["state"] == "applied" and result["observed"]:
+                return result
+            if result["state"] not in ("queued", "delivered", "applied"):
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {**result, "timed_out": True, "timeout_seconds": timeout,
+                        "hint": f"operation {operation_id}"}
+            time.sleep(min(0.2, remaining))
+
+    @batch_paths
+    def changes(self, place):
+        changes = []
+        with self.connect() as connection:
+            for row in connection.execute("SELECT b.path,b.source,s.source AS remote FROM file_bases b LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=?", (place,)):
+                local = read_text(self.work_file(place, row["path"]))
+                if local != row["source"]:
+                    changes.append({"path": row["path"], "local_hash": digest(local) if local is not None else None,
+                                    "baseline_hash": digest(row["source"]), "studio_changed": row["remote"] != row["source"]})
+        return {"status": self.status(place), "changes": changes}
+
+    @batch_paths
+    def verify(self, place, limit=20):
+        """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion."""
+        files = self.root / "studio" / place / "Files"
+        with self.connect() as connection:
+            status = self._status(connection, place, compact=True)[place]
+            rows = connection.execute("SELECT path,source,metadata,instance_path FROM scripts WHERE place=? ORDER BY path",
+                                      (place,)).fetchall()
+            sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
+                "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
+        matching, differing, missing_local, groups = 0, [], [], {}
+        for row in rows:
+            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+            if metadata.get("ambiguous"):
+                segment = next((part for part in row["path"].split("/") if re.search(r"~\d+(\.|$)", part)), None)
+                prefix = row["path"].split(segment)[0] if segment else ""
+                name = re.sub(r"~\d+(\..*)?$", "", segment or row["path"])
+                group = groups.setdefault(prefix + name, {"name": name, "parent": prefix.rstrip("/") or "(root)", "scripts": []})
+                group["scripts"].append(row["path"])
+            try:
+                local = read_text(self.work_file(place, row["path"]))
+            except (OSError, UnicodeError, ValueError):
+                local = None
+            if local is None:
+                missing_local.append(row["path"])
+            elif local == row["source"]:
+                matching += 1
+            else:
+                state, detail = sync.get(row["path"], (None, None))
+                differing.append({"path": row["path"], "sync": state or "not_scanned", **({"detail": detail} if detail else {})})
+        observed = {row["path"] for row in rows}
+        local_only = sorted(path.relative_to(files).as_posix() for path in files.rglob("*.luau")
+                            if path.is_file() and path.relative_to(files).as_posix() not in observed) if files.is_dir() else []
+        ambiguous = [{**group, "suggestion": f"Rename the siblings named {group['name']!r} under {group['parent']} so each "
+                      "name is unique (in Studio or with set_properties Name); until then these scripts do not sync"}
+                     for group in groups.values()]
+        return {
+            "place": place, "state": status.get("state"),
+            "in_sync": status.get("state") == "ready" and not differing and not local_only and not missing_local,
+            "scripts": len(rows), "matching": matching,
+            "differing": differing[:limit], "differing_count": len(differing),
+            "local_only": local_only[:limit], "local_only_count": len(local_only),
+            "missing_local": missing_local[:limit], "missing_local_count": len(missing_local),
+            # The list has one entry per group of same-named siblings, hence two counts.
+            "ambiguous": ambiguous[:limit], "ambiguous_groups": len(ambiguous),
+            "ambiguous_scripts": sum(len(group["scripts"]) for group in groups.values()),
+            "note": "Compared with the last observed place source; differing files that are waiting or pending are "
+                    "still being sent (wait_synced), blocked ones need rebase or resume.",
+        }
+
+    def history(self, place, path):
+        with self.connect() as connection:
+            rows = connection.execute("SELECT kind,at,details FROM events WHERE place=? AND path=? ORDER BY id DESC LIMIT 30", (place, safe_relative(path))).fetchall()
+        return {"events": [dict(row) for row in rows]}
+
+    def export_version(self, source_hash, output):
+        with self.connect() as connection:
+            row = connection.execute("SELECT source FROM history WHERE hash=?", (source_hash,)).fetchone()
+        if not row:
+            raise ValueError("Unknown version hash")
+        output = output.resolve()
+        if output.exists():
+            raise ValueError("Recovery output already exists; choose a new filename")
+        atomic_write(output, row["source"])
+        return {"exported": str(output), "hash": source_hash}
+
+    def checkpoint(self, place):
+        if place not in self.config["places"]:
+            raise ValueError("Unknown place")
+        with (self.state / f"checkpoint-{place}.lock").open("a+b") as lockfile:
+            lock_file(lockfile)
+            with self.connect() as connection:
+                self.require_ready(connection, place)
+                rows = connection.execute("SELECT path,source FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall()
+            repository = self.state / "git" / place
+            repository.mkdir(parents=True, exist_ok=True)
+            hooks = self.state / "git-empty-hooks"
+            hooks.mkdir(exist_ok=True)
+            attributes = self.state / "git-empty-attributes"
+            if not attributes.exists():
+                atomic_write(attributes, "", 0o600)
+
+            def git(*arguments, check=True):
+                return subprocess.run(["git", "-c", f"core.hooksPath={hooks.as_posix()}", "-c", "core.autocrlf=false",
+                                       "-c", f"core.attributesFile={attributes.as_posix()}", *arguments],
+                                      cwd=repository, capture_output=True, text=True, check=check, timeout=55)
+
+            if not (repository / ".git").exists():
+                git("init", "-q")
+            current = {row["path"] for row in rows}
+            for path in git("ls-files", "-z").stdout.split("\0"):
+                if path and path not in current:
+                    inside(repository, path).unlink(missing_ok=True)
+            for row in rows:
+                path = inside(repository, row["path"])
+                if read_text(path) != row["source"]:
+                    atomic_write(path, row["source"], 0o600)
+            git("add", "--all", "--", ".")
+            if git("diff", "--cached", "--quiet", check=False).returncode:
+                git("-c", "user.name=Studio Workflow", "-c", "user.email=studio-workflow@localhost", "commit", "-q", "-m", "Studio source checkpoint")
+            head = git("rev-parse", "HEAD", check=False)
+            return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(rows)}
+
+
+def make_server(workspace: Workspace, wake=None):
+    wakeups = Wakeups(workspace)
+    from . import code_identity
+    code = code_identity()
+
+    class Server(ThreadingHTTPServer):
+        allow_reuse_address = os.name != "nt"
+
+        def server_bind(self):
+            if os.name == "nt":
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            # HTTPServer.server_bind also resolves the host's name, and that reverse lookup can take
+            # half a minute. Nothing reads server_name.
+            TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+        def __init__(self, address, handler):
+            self.workspace_lock = (workspace.state / "bridge.lock").open("a+b")
+            try:
+                try:
+                    lock_file(self.workspace_lock, blocking=False)
+                except BlockingIOError as error:
+                    raise WorkspaceUnavailable(
+                        f"StudioWorkflow bridge is already running for workspace {workspace.root}"
+                    ) from error
+                super().__init__(address, handler)
+            except BaseException:
+                self.workspace_lock.close()
+                raise
+
+        def server_close(self):
+            wakeups.stopped.set()
+            try:
+                super().server_close()
+            finally:
+                self.workspace_lock.close()
+
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, code, body):
+            data = json.dumps(body, ensure_ascii=False).encode()
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return True
+            except (BrokenPipeError, ConnectionResetError):
+                return False
+
+        def authenticated(self):
+            return hmac.compare_digest(self.headers.get("X-Studio-Workflow-Key", ""), workspace.key)
+
+        def do_GET(self):
+            if not self.authenticated():
+                self.respond(401, {"error": "Authentication required"})
+                return
+            if urlparse(self.path).path == "/wakeup":
+                wakeups.handle(self)
+                return
+            if urlparse(self.path).path != "/health":
+                self.respond(404, {"error": "Not found"})
+                return
+            self.respond(200, {"ok": True, "status": workspace.status(), "wakeup": wakeups.status(), "code": code})
+
+        def take_body(self):
+            """Windows resets a connection closed with unread data, and the client gets the reset
+            instead of the refusal."""
+            try:
+                left = min(int(self.headers.get("Content-Length", "0")), MAX_BODY)
+                self.connection.settimeout(REFUSED_BODY_SECONDS)
+                while left > 0:
+                    taken = self.rfile.read(min(left, 65536))
+                    if not taken:
+                        break
+                    left -= len(taken)
+            except (ValueError, OSError):
+                pass
+
+        def do_POST(self):
+            if not self.authenticated():
+                self.take_body()
+                self.respond(401, {"error": "Authentication required"})
+                return
+            if urlparse(self.path).path == "/console":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= MAX_BODY:
+                        raise ValueError("Batch must be between 1 and 768 KiB")
+                    self.respond(200, workspace.receive_console(json.loads(self.rfile.read(length))))
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                    self.respond(400, {"error": str(error)})
+                except (OSError, sqlite3.Error) as error:
+                    self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
+                return
+            if wake is not None:
+                wake.set()
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= MAX_BODY:
+                    self.respond(413, {"error": "Batch must be between 1 and 768 KiB"})
+                    return
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict):
+                    raise ValueError("Expected an object payload")
+                version = payload.get("protocol_version", 1)
+                if type(version) is int and version >= 2:
+                    # A retry is not an acknowledgment. Old observers do not understand this
+                    # response, so only v2 may yield instead of waiting.
+                    if not workspace.lock.acquire(timeout=0.05):
+                        endpoint = urlparse(self.path).path
+                        heartbeat = workspace.busy_heartbeat_response(endpoint, payload)
+                        if heartbeat is not None:
+                            self.respond(200, heartbeat)
+                            return
+                        workspace.note_busy_request(endpoint, payload)
+                        self.respond(200, {"ok": True, "retry": True, "retry_after_seconds": 0.2})
+                        return
+                    try:
+                        result = workspace.receive(urlparse(self.path).path, payload)
+                    finally:
+                        workspace.lock.release()
+                else:
+                    result = workspace.receive(urlparse(self.path).path, payload)
+                self.respond(200, result)
+            except (ValueError, KeyError, TypeError) as error:
+                self.respond(409, {"error": str(error)})
+            except Exception as error:
+                self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
+
+        def log_message(self, *args):
+            pass
+
+    return Server(("127.0.0.1", workspace.config["port"]), Handler)
+
+
+CONSOLE_SOURCES = ("edit", "server", "client")
+CONSOLE_LEVELS = ("output", "info", "warning", "error")
+CONSOLE_BATCH_LIMIT = 500
+CONSOLE_TEXT_LIMIT = 4000
+CONSOLE_KEEP = 5000  # newest lines kept per place
+CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit copy
+FULL_SCAN_SECONDS = 30
+IDLE_TICK_SECONDS = 10
+
+
+def maintenance_timeout(live, settling, now):
+    """Seconds. The 0.25 s floor keeps a burst of saves from causing many stat scans per second."""
+    if not live:
+        return IDLE_TICK_SECONDS
+    return 1 if settling is None else min(1, max(settling - now, 0.25))
+
+
+def serve(workspace: Workspace):
+    wake = threading.Event()
+    server = make_server(workspace, wake)
+    workspace.pool_connections()
+    def maintenance():
+        fingerprints = {}
+        last_checkpoint = 0
+        last_full_scan = 0
+        live = False
+        while True:
+            settling = None
+            try:
+                changed = workspace.archive_local_changes(fingerprints)
+                # Hashing every script each second takes about a CPU core on large games. Changed and
+                # unfinished files are scanned every tick, everything every 30 s while Studio is connected.
+                if live and time.monotonic() - last_full_scan >= FULL_SCAN_SECONDS:
+                    settling = workspace.auto_sync()
+                    last_full_scan = time.monotonic()
+                else:
+                    settling = workspace.auto_sync(only=changed)
+                workspace.write_sync_status()
+                if time.monotonic() - last_checkpoint > 300:
+                    for place, status in workspace.status().items():
+                        if status["state"] == "ready":
+                            workspace.checkpoint(place)
+                    last_checkpoint = time.monotonic()
+                # Nothing can be delivered without Studio, so tick slowly until the plugin calls in.
+                with workspace.connect() as connection:
+                    live = bool(connection.execute("SELECT 1 FROM sessions WHERE heartbeat > ?",
+                                                   (time.time() - workspace.config["heartbeat_timeout_seconds"],)).fetchone())
+            except Exception as error:
+                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+            if not live:
+                last_full_scan = 0  # full scan as soon as Studio reconnects
+            wake.wait(maintenance_timeout(live, settling, time.time()))
+            wake.clear()
+    threading.Thread(target=maintenance, daemon=True).start()
+    print(json.dumps({"listening": server.server_address, "pid": os.getpid()}), flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        workspace.close()

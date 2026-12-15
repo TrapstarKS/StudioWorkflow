@@ -1,0 +1,234 @@
+"""Roblox Open Cloud client for the MCP tools (https://create.roblox.com/docs/cloud/reference).
+
+Every call sends the workspace's key (package_api_key_file) as x-api-key.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import secrets
+import time
+import uuid
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+from .packages import read_key, tls_context
+
+BASE = "https://apis.roblox.com"
+RETRIES = 4
+
+
+class CloudError(RuntimeError):
+    pass
+
+
+SCOPE_HINTS = {
+    "game-passes": "game-pass:read / game-pass:write",
+    "developer-products": "developer-product:read / developer-product:write",
+    "luau-execution": "universe.place.luau-execution-session:write",
+    "data-stores": "universe-datastores.control:list and universe-datastores.objects:*",
+    "publishMessage": "universe-messaging-service:publish",
+    "user-restrictions": "universe.user-restriction:read / :write",
+    "legacy-badges": "legacy-universe.badge:write (create: legacy-universe.badge:manage-and-spend-robux)",
+}
+
+
+def _hint(url):
+    for marker, scope in SCOPE_HINTS.items():
+        if marker in url:
+            return f" The key may be missing the scope {scope} for this experience."
+    return ""
+
+
+class OpenCloud:
+    def __init__(self, workspace):
+        self.key = read_key(workspace)
+
+    def call(self, method, path, *, query=None, body=None, form=None, files=None, content_type=None):
+        url = BASE + path
+        if query:
+            url += "?" + urlencode({k: (str(v).lower() if isinstance(v, bool) else v) for k, v in query.items() if v is not None})
+        headers = {"x-api-key": self.key}
+        data = None
+        if form is not None or files:
+            data, headers["Content-Type"] = _multipart(form or {}, files or {})
+        elif body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = content_type or "application/json"
+        delay = 1.0
+        for attempt in range(RETRIES + 1):
+            request = Request(url, data=data, method=method, headers=headers)
+            try:
+                with urlopen(request, timeout=60, context=tls_context()) as response:
+                    raw = response.read()
+                    return json.loads(raw) if raw.strip() else {}
+            except HTTPError as error:
+                text = error.read().decode("utf-8", "replace")[:600]
+                if error.code == 429 and attempt < RETRIES:
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                if error.code >= 500 and attempt < 1:
+                    time.sleep(1)
+                    continue
+                hint = _hint(url) if error.code in (401, 403) else ""
+                raise CloudError(f"{method} {path} returned {error.code}: {text}{hint}") from error
+            except URLError as error:
+                raise CloudError(f"Open Cloud is unreachable: {error.reason}") from error
+        raise CloudError(f"{method} {path}: rate limited")
+
+    def monetization(self, kind, universe, action, item_id=None, fields=None, image=None, page_token=None, for_sale=None):
+        if kind == "game-passes":
+            root, single = f"/game-passes/v1/universes/{universe}/game-passes", "gamePassId"
+        else:
+            root, single = f"/developer-products/v2/universes/{universe}/developer-products", "productId"
+        if action == "list":
+            return self.call("GET", f"{root}/creator", query={"pageSize": 50, "pageToken": page_token, "isForSale": for_sale})
+        if action == "get":
+            return self.call("GET", f"{root}/{_id(item_id)}/creator")
+        form = {k: v for k, v in (fields or {}).items() if v is not None}
+        files = {"imageFile": Path(image)} if image else {}
+        if action == "create":
+            if not form.get("name"):
+                raise CloudError("name is required")
+            return self.call("POST", root, form=form, files=files)
+        if action == "update":
+            if not form and not files:
+                raise CloudError("nothing to update")
+            self.call("PATCH", f"{root}/{_id(item_id)}", form=form, files=files)
+            return {"updated": True, single: item_id, "current": self.call("GET", f"{root}/{_id(item_id)}/creator")}
+        raise CloudError(f"unknown action {action}")
+
+    def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=90):
+        base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{int(version)}" if version else "")
+        task = self.call("POST", f"{base}/luau-execution-session-tasks",
+                         body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
+        path = task.get("path")
+        if not path:
+            raise CloudError(f"Unexpected task response: {task}")
+        deadline = time.monotonic() + wait_seconds
+        while task.get("state") in (None, "QUEUED", "PROCESSING", "STATE_UNSPECIFIED"):
+            if time.monotonic() > deadline:
+                return {"state": task.get("state"), "task": path, "note": "Still running; call again with the task path to poll"}
+            time.sleep(2)
+            task = self.call("GET", f"/cloud/v2/{path}")
+        result = {"state": task.get("state"), "task": path}
+        if task.get("output") is not None:
+            result["results"] = (task.get("output") or {}).get("results")
+        if task.get("error"):
+            result["error"] = task["error"]
+        try:
+            logs = self.call("GET", f"/cloud/v2/{path}/logs", query={"maxPageSize": 10000})
+            messages = [m for entry in logs.get("luauExecutionSessionTaskLogs", []) for m in entry.get("messages", [])]
+            result["logs"] = messages[-200:]
+        except CloudError as error:
+            result["logs_error"] = str(error)
+        return result
+
+    def poll_luau(self, task_path):
+        task = self.call("GET", f"/cloud/v2/{task_path.strip('/')}")
+        return {"state": task.get("state"), "results": (task.get("output") or {}).get("results"), "error": task.get("error")}
+
+    def datastore(self, universe, action, store=None, key=None, scope=None, value=None, prefix=None,
+                  page_token=None, limit=None, amount=None, allow_missing=True):
+        root = f"/cloud/v2/universes/{universe}/data-stores"
+        if action == "list_stores":
+            filter_ = f'id.startsWith("{prefix}")' if prefix else None
+            return self.call("GET", root, query={"maxPageSize": limit or 100, "pageToken": page_token, "filter": filter_})
+        if not store:
+            raise CloudError("store is required")
+        entries = f"{root}/{quote(store, safe='')}" + (f"/scopes/{quote(scope, safe='')}" if scope else "") + "/entries"
+        if action == "list":
+            return self.call("GET", entries, query={"maxPageSize": limit or 100, "pageToken": page_token,
+                                                     "filter": f'id.startsWith("{prefix}")' if prefix else None})
+        if not key:
+            raise CloudError("key is required")
+        entry = f"{entries}/{quote(key, safe='')}"
+        if action == "get":
+            return self.call("GET", entry)
+        if action == "set":
+            return self.call("PATCH", entry, query={"allowMissing": allow_missing}, body={"value": value})
+        if action == "increment":
+            return self.call("POST", f"{entry}:increment", body={"amount": int(amount or 1)})
+        if action == "delete":
+            return self.call("DELETE", entry) or {"deleted": key}
+        raise CloudError(f"unknown action {action}")
+
+    def publish_message(self, universe, topic, message):
+        if not isinstance(message, str):
+            message = json.dumps(message)
+        self.call("POST", f"/cloud/v2/universes/{universe}:publishMessage", body={"topic": topic, "message": message})
+        return {"published": True, "topic": topic}
+
+    def universe(self, universe):
+        return self.call("GET", f"/cloud/v2/universes/{universe}")
+
+    def place(self, universe, place):
+        return self.call("GET", f"/cloud/v2/universes/{universe}/places/{place}")
+
+    def update_place(self, universe, place, fields):
+        fields = {k: v for k, v in fields.items() if v is not None}
+        if not fields:
+            raise CloudError("give displayName, description or serverSize")
+        return self.call("PATCH", f"/cloud/v2/universes/{universe}/places/{place}",
+                         query={"updateMask": ",".join(fields)}, body=fields)
+
+    def create_badge(self, universe, name, description="", image=None, expected_cost=0, payment_source=1):
+        form = {"name": name, "description": description, "paymentSourceType": payment_source,
+                "expectedCost": expected_cost, "isActive": True, "idempotencyKey": str(uuid.uuid4())}
+        return self.call("POST", f"/legacy-badges/v1/universes/{universe}/badges", form=form,
+                         files={"files": Path(image)} if image else {})
+
+    def update_badge(self, badge_id, fields):
+        fields = {k: v for k, v in fields.items() if v is not None}
+        self.call("PATCH", f"/legacy-badges/v1/badges/{_id(badge_id)}", body=fields)
+        return {"updated": True, "badge_id": badge_id}
+
+    def restrictions(self, universe, action, user_id=None, duration_seconds=None, display_reason=None,
+                     private_reason=None, exclude_alts=False, page_token=None):
+        root = f"/cloud/v2/universes/{universe}/user-restrictions"
+        if action == "list":
+            return self.call("GET", root, query={"maxPageSize": 100, "pageToken": page_token})
+        if action == "get":
+            return self.call("GET", f"{root}/{_id(user_id)}")
+        if action in ("ban", "unban"):
+            restriction = {"active": action == "ban"}
+            if action == "ban":
+                restriction.update({"privateReason": private_reason or "", "displayReason": display_reason or "",
+                                    "excludeAltAccounts": bool(exclude_alts)})
+                if duration_seconds:
+                    restriction["duration"] = f"{int(duration_seconds)}s"
+            return self.call("PATCH", f"{root}/{_id(user_id)}",
+                             query={"updateMask": "gameJoinRestriction", "idempotencyKey.key": str(uuid.uuid4()),
+                                    "idempotencyKey.firstSent": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                             body={"gameJoinRestriction": restriction})
+        raise CloudError(f"unknown action {action}")
+
+
+def _id(value):
+    if value is None or not str(value).strip().isdigit():
+        raise CloudError("a numeric id is required")
+    return str(value).strip()
+
+
+def _multipart(fields, files):
+    boundary = "----studioworkflow" + secrets.token_hex(12)
+    parts = []
+    for name, value in fields.items():
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    for name, path in files.items():
+        path = Path(path).expanduser()
+        if not path.is_file():
+            raise CloudError(f"image file not found: {path}")
+        if path.stat().st_size > 5 * 1024 * 1024:
+            raise CloudError("images must be at most 5 MB")
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{path.name}"\r\n'
+                     f"Content-Type: {kind}\r\n\r\n".encode() + path.read_bytes() + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"

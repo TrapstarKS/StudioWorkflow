@@ -1,0 +1,769 @@
+"""Install an installation-scoped Studio plugin and optional login launcher."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+import uuid
+import xml.etree.ElementTree as ET
+
+from .bridge import Workspace, atomic_write, lock_file, read_text
+from .config import CONFIG_NAME, read_config, validate_config, validate_places
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+SKILL_MARKER = "StudioWorkflow managed skill\n"
+INSTRUCTIONS_START = "<!-- studioworkflow:start -->"
+INSTRUCTIONS_END = "<!-- studioworkflow:end -->"
+GITIGNORE_START = "# studioworkflow:start"
+GITIGNORE_END = "# studioworkflow:end"
+PLUGIN_METADATA_PREFIX = "StudioWorkflow installation metadata: "
+PLUGIN_LOCK_NAME = ".studioworkflow-install.lock"
+
+
+def parse_places(values):
+    places = {}
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("Use alias=PLACE_ID for every place")
+        name, separator, number = value.strip().partition("=")
+        if not separator or not re.fullmatch(r"[0-9]+", number):
+            raise ValueError("Use a safe lowercase alias and positive Place ID: lobby=123456")
+        if name in places:
+            raise ValueError("Duplicate place alias")
+        places[name] = {"place_id": int(number)}
+    return validate_places(places)
+
+
+def local_app_data():
+    """The real Local AppData, even when a host redirects LOCALAPPDATA for its child processes."""
+    if sys.platform == "win32":
+        import winreg
+        try:
+            # Explorer's registered folder is not redirected per process like the environment is.
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders") as key:
+                folder = winreg.QueryValueEx(key, "Local AppData")[0]
+            if folder and Path(folder).is_dir():
+                return Path(folder)
+        except OSError:
+            pass
+    value = os.environ.get("LOCALAPPDATA")
+    return Path(value) if value else None
+
+
+def user_home():
+    """Hosts may redirect HOME/USERPROFILE for the processes they start."""
+    local = local_app_data() if sys.platform == "win32" else None
+    if local is not None and local.parent.name == "AppData":
+        return local.parent.parent
+    return Path.home()
+
+
+def plugin_directory():
+    if sys.platform == "darwin":
+        settings = Path.home() / "Library/Roblox/GlobalSettings_13.xml"
+        fallback = Path.home() / "Documents/Roblox/Plugins"
+    elif sys.platform == "win32":
+        local_data = local_app_data()
+        if not local_data:
+            raise ValueError("LOCALAPPDATA is unavailable; provide --plugins-dir")
+        settings = Path(local_data) / "Roblox/GlobalSettings_13.xml"
+        fallback = Path(local_data) / "Roblox/Plugins"
+    else:
+        raise ValueError("Studio plugin discovery supports macOS and Windows; provide --plugins-dir")
+    if settings.exists():
+        try:
+            node = ET.parse(settings).find(".//QDir[@name='PluginsDir']")
+        except ET.ParseError as error:
+            raise ValueError(f"Invalid Roblox settings XML: {settings}") from error
+        if node is not None and node.text and node.text.strip():
+            return Path(os.path.expandvars(node.text.strip())).expanduser()
+    return fallback
+
+
+def free_port(excluded=()):
+    # Rejected candidates stay bound until the end, or the OS keeps handing back the
+    # same port, reserved by an installation whose server is stopped.
+    with ExitStack() as candidates:
+        for _ in range(len(excluded) + 1):
+            server = candidates.enter_context(socket.socket())
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            if port not in excluded:
+                return port
+    raise ValueError("Could not find an unreserved local port")
+
+
+def _plugin_name(identity):
+    return f"StudioWorkflow-{identity}.rbxmx"
+
+
+def _plugin_metadata(config, source):
+    return {"version": 1, "installation_id": config["installation_id"],
+            "port": config["port"],
+            "place_ids": sorted(place["place_id"] for place in config["places"].values()),
+            "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest()}
+
+
+def _plugin_xml(config, key):
+    source = (PACKAGE_ROOT / "observer.luau").read_text(encoding="utf-8")
+    if source.count("__WORKFLOW_CONFIGURATION__") != 1:
+        raise ValueError("Observer template must contain exactly one configuration token")
+    embedded = {
+        "endpoint": f"http://127.0.0.1:{config['port']}",
+        "key": key,
+        "places": {str(place["place_id"]): name for name, place in config["places"].items()},
+        "controller_key": "StudioWorkflow_" + config["installation_id"],
+    }
+    encoded = json.dumps(embedded, ensure_ascii=True)
+    delimiter = "=="
+    while f"]{delimiter}]" in encoded:
+        delimiter += "="
+    expression = f"HttpService:JSONDecode([{delimiter}[{encoded}]{delimiter}])"
+    source = source.replace("__WORKFLOW_CONFIGURATION__", expression)
+    model = ET.Element("roblox", version="4")
+    model.append(ET.Comment(PLUGIN_METADATA_PREFIX + json.dumps(_plugin_metadata(config, source), sort_keys=True)))
+    instance = ET.SubElement(model, "Item", {"class": "Script", "referent": "RBX0"})
+    properties = ET.SubElement(instance, "Properties")
+    ET.SubElement(properties, "string", name="Name").text = "StudioWorkflow"
+    ET.SubElement(properties, "ProtectedString", name="Source").text = source
+    ET.SubElement(properties, "bool", name="Disabled").text = "false"
+    output = ET.tostring(model, encoding="unicode")
+    ET.fromstring(output)
+    return output
+
+
+def _installed_plugin_metadata(path):
+    """Never returns the plugin's embedded authentication key."""
+    identity = re.fullmatch(r"StudioWorkflow-([a-f0-9]{16})\.rbxmx", path.name)
+    if identity is None or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        model = ET.fromstring(path.read_bytes(), parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    except (ET.ParseError, OSError):
+        return None
+    items = model.findall(".//Item")
+    if model.tag != "roblox" or len(items) != 1 or items[0].get("class") != "Script":
+        return None
+    name = items[0].find("Properties/string[@name='Name']")
+    source_node = items[0].find("Properties/ProtectedString[@name='Source']")
+    if name is None or name.text != "StudioWorkflow" or source_node is None or not source_node.text:
+        return None
+    source = source_node.text
+    embedded = re.findall(r"HttpService:JSONDecode\(\[(=*)\[(.*?)\]\1\]\)", source, re.S)
+    if len(embedded) != 1:
+        return None
+    try:
+        configuration = json.loads(embedded[0][1])
+        if (not isinstance(configuration, dict)
+                or configuration.get("controller_key") != "StudioWorkflow_" + identity[1]
+                or not isinstance(configuration.get("key"), str)
+                or not configuration["key"]
+                or not isinstance(configuration.get("endpoint"), str)
+                or not isinstance(configuration.get("places"), dict)):
+            return None
+        endpoint = re.fullmatch(r"http://127\.0\.0\.1:([0-9]+)", configuration["endpoint"])
+        if endpoint is None:
+            return None
+        places = {}
+        for place_id, alias in configuration["places"].items():
+            if (not isinstance(place_id, str) or not re.fullmatch(r"[1-9][0-9]*", place_id)
+                    or not isinstance(alias, str) or alias in places):
+                return None
+            places[alias] = {"place_id": int(place_id)}
+        config = validate_config({"version": 1, "installation_id": identity[1],
+                                  "port": int(endpoint[1]), "places": places})
+    except (ValueError, TypeError):
+        return None
+    expected = _plugin_metadata(config, source)
+    metadata = [node.text[len(PLUGIN_METADATA_PREFIX):] for node in model
+                if node.tag is ET.Comment and (node.text or "").startswith(PLUGIN_METADATA_PREFIX)]
+    # Older plugins have no metadata comment; their filename, controller key and
+    # runtime configuration identify the same installation.
+    if metadata:
+        try:
+            valid = len(metadata) == 1 and json.loads(metadata[0]) == expected
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError(f"StudioWorkflow plugin metadata differs from its source: {path}")
+    return expected
+
+
+@contextmanager
+def _plugin_directory_locks(directories):
+    with ExitStack() as locks:
+        for directory in sorted(set(directories), key=str):
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / PLUGIN_LOCK_NAME
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError(f"Plugin installation lock must be a regular file: {path}")
+            stream = locks.enter_context(path.open("a+b"))
+            lock_file(stream)
+        # Never unlink the lock files: concurrent lockers could end up split between
+        # the old inode and a new file.
+        yield
+
+
+def _read_record(workspace):
+    path = workspace.state / "installation.json"
+    if not path.exists():
+        return {}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("Invalid installation record; no installed files were changed") from error
+    if not isinstance(record, dict):
+        raise ValueError("Invalid installation record")
+    return record
+
+
+def _record_matches(record, root, identity):
+    if record and (record.get("root") != str(root) or record.get("installation_id") != identity):
+        raise ValueError("Installation record belongs to another workspace")
+
+
+def _owned_plugin(record, root, identity):
+    _record_matches(record, root, identity)
+    if not record.get("plugin"):
+        return None
+    plugin = Path(record["plugin"])
+    directory = Path(record.get("plugin_directory", ""))
+    if not plugin.is_absolute() or not directory.is_absolute():
+        raise ValueError("Invalid plugin ownership record")
+    expected = directory / _plugin_name(identity)
+    if plugin != expected or plugin.is_symlink() or directory.resolve() != directory:
+        raise ValueError("Plugin path differs from its recorded installation destination")
+    if plugin.exists():
+        actual = hashlib.sha256(plugin.read_bytes()).hexdigest()
+        if actual != record.get("plugin_sha256"):
+            raise ValueError("Installed plugin was replaced or changed; refusing to overwrite or delete it")
+    return plugin
+
+
+def _agent_files(root, agent):
+    if agent is None:
+        return {}
+    if agent not in {"codex", "claude", "both"}:
+        raise ValueError("Agent must be codex, claude or both")
+    skill = (PACKAGE_ROOT / "skill/SKILL.md").read_text(encoding="utf-8")
+    changes = {}
+    for name, document in (("codex", "AGENTS.md"), ("claude", "CLAUDE.md")):
+        if agent not in {name, "both"}:
+            continue
+        directory = root / (".agents" if name == "codex" else ".claude") / "skills/studioworkflow"
+        marker = directory / ".studioworkflow-owned"
+        if directory.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
+            raise ValueError(f"An unrelated skill already exists at {directory}")
+        if directory.is_symlink() or not directory.resolve().is_relative_to(root):
+            raise ValueError("Agent skill directory escapes the workspace")
+        changes[directory / "SKILL.md"] = skill
+        changes[marker] = SKILL_MARKER
+        path = root / document
+        if path.is_symlink():
+            raise ValueError("Agent instructions must be a workspace file")
+        content = path.read_text(encoding="utf-8") if path.exists() else ""
+        block = (f"{INSTRUCTIONS_START}\n"
+                 "For Roblox Studio source work in this workspace, read "
+                 f"{'.agents' if name == 'codex' else '.claude'}/skills/studioworkflow/SKILL.md.\n"
+                 f"{INSTRUCTIONS_END}")
+        if content.count(INSTRUCTIONS_START) != content.count(INSTRUCTIONS_END) or content.count(INSTRUCTIONS_START) > 1:
+            raise ValueError(f"Invalid StudioWorkflow instructions block in {path}")
+        if INSTRUCTIONS_START in content:
+            start = content.index(INSTRUCTIONS_START)
+            end = content.index(INSTRUCTIONS_END, start) + len(INSTRUCTIONS_END)
+            content = content[:start] + block + content[end:]
+        else:
+            content = content.rstrip() + ("\n\n" if content.strip() else "") + block + "\n"
+        changes[path] = content
+    return changes
+
+
+MARKETPLACE_NAME = "studioworkflow-local"
+
+
+def claude_plugin(output=None, *, install=False, config_dirs=()):
+    """A local Claude Code marketplace with the plugin. The MCP server finds the workspace from the
+    directory Claude Code was opened in, so one plugin serves every game."""
+    from . import __version__
+    output = Path(output or user_home() / ".studio-workflow" / "claude-marketplace").expanduser().resolve()
+    plugin = output / "plugins" / "studioworkflow"
+    contents = {"skills/studioworkflow/SKILL.md": (PACKAGE_ROOT / "skill/SKILL.md").read_text(encoding="utf-8"),
+                "commands/setup.md": (PACKAGE_ROOT / "claude/setup.md").read_text(encoding="utf-8")}
+    server = {"mcpServers": {"studioworkflow": {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]}}}
+    # Claude Code caches plugins by version, so the version includes a digest of the contents.
+    digest = hashlib.sha256(json.dumps([contents, server], sort_keys=True).encode("utf-8")).hexdigest()[:10]
+    version = f"{__version__}+{digest}"
+    description = ("Roblox games without opening Studio: Team Create sync of scripts to local files, live DataModel "
+                   "editing, Roblox Studio control and MCP proxy, and Open Cloud tools.")
+    files = {
+        output / ".claude-plugin" / "marketplace.json": {
+            "name": MARKETPLACE_NAME, "owner": {"name": "StudioWorkflow"},
+            "description": "StudioWorkflow for this computer (points at the local StudioWorkflow installation)",
+            "plugins": [{"name": "studioworkflow", "source": "./plugins/studioworkflow",
+                         "description": description, "version": version}],
+        },
+        plugin / ".claude-plugin" / "plugin.json": {
+            "name": "studioworkflow", "version": version, "description": description,
+            "author": {"name": "TrapstarKS"}, "homepage": "https://github.com/TrapstarKS/StudioWorkflow",
+        },
+        plugin / ".mcp.json": server,
+    }
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(content, indent=2) + "\n", 0o644)
+    for relative, text in contents.items():
+        (plugin / relative).parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(plugin / relative, text, 0o644)
+    result = {"marketplace": str(output), "plugin": str(plugin), "version": version, "python": sys.executable}
+    commands = [["plugin", "marketplace", "add", str(output)],
+                ["plugin", "install", f"studioworkflow@{MARKETPLACE_NAME}"]]
+    if not install:
+        prefixes = [f"set CLAUDE_CONFIG_DIR={directory}&& " if os.name == "nt" else f"CLAUDE_CONFIG_DIR={directory} "
+                    for directory in config_dirs] or [""]
+        result["next"] = [prefix + subprocess.list2cmdline(["claude", *command])
+                          for prefix in prefixes for command in commands]
+        return result
+    import shutil
+    claude = shutil.which("claude")
+    if claude is None:
+        raise ValueError("Claude Code (claude) is not on PATH; run claude-plugin without --install and follow 'next'")
+    result["installs"] = [_install_plugin(claude, commands, directory) for directory in (config_dirs or [None])]
+    result["installed"] = all(install["ok"] for install in result["installs"])
+    result["next"] = "Restart Claude Code; the studioworkflow tools and skill load in any StudioWorkflow game folder."
+    return result
+
+
+def _plugin_disabled(listing, name):
+    """Parses the Status line of the plugin's block in `claude plugin list`."""
+    inside = False
+    for line in listing.splitlines():
+        stripped = line.strip()
+        entry = stripped.lstrip("❯>*- ").strip()
+        if "@" in entry and ":" not in entry:
+            inside = entry == name
+            continue
+        if inside and stripped.lower().startswith("status:"):
+            return "disabled" in stripped.lower()
+    return False
+
+
+def _install_plugin(claude, commands, config_dir=None):
+    environment = dict(os.environ)
+    if config_dir:
+        environment["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser().resolve())
+
+    def run(*arguments):
+        done = subprocess.run([claude, *arguments], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=environment)
+        return {"command": " ".join(arguments), "ok": done.returncode == 0, "output": (done.stdout + done.stderr).strip()}
+
+    listing = run("plugin", "marketplace", "list")
+    first = (["plugin", "marketplace", "update", MARKETPLACE_NAME] if MARKETPLACE_NAME in listing["output"]
+             else commands[0])
+    steps = [run(*first)]
+    installed = f"studioworkflow@{MARKETPLACE_NAME}" in run("plugin", "list")["output"]
+    steps.append(run("plugin", "update", commands[1][-1]) if installed else run(*commands[1]))
+    # An update keeps a disabled plugin disabled, and then none of its tools load.
+    if _plugin_disabled(run("plugin", "list")["output"], commands[1][-1]):
+        steps.append(run("plugin", "enable", commands[1][-1]))
+    return {"config_dir": environment.get("CLAUDE_CONFIG_DIR", "default"), "ok": all(s["ok"] for s in steps),
+            "steps": [{**step, "output": step["output"][-400:]} for step in steps]}
+
+
+def _gitignore_content(root, plugin):
+    path = root / ".gitignore"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Workspace .gitignore must be a regular file")
+    content = read_text(path) or ""
+    patterns = ["/studio-workflow.json", "/.studio-workflow/", "/studio/"]
+    if plugin.is_relative_to(root):
+        relative = plugin.relative_to(root).as_posix()
+        patterns.append("/" + re.sub(r"([\\*?\[\]#! ])", r"\\\1", relative))
+    block = "\n".join([GITIGNORE_START, *patterns, GITIGNORE_END])
+    if content.count(GITIGNORE_START) != content.count(GITIGNORE_END) or content.count(GITIGNORE_START) > 1:
+        raise ValueError("Invalid StudioWorkflow block in workspace .gitignore")
+    if GITIGNORE_START in content:
+        start = content.index(GITIGNORE_START)
+        try:
+            end = content.index(GITIGNORE_END, start) + len(GITIGNORE_END)
+        except ValueError as error:
+            raise ValueError("Invalid StudioWorkflow block in workspace .gitignore") from error
+        return content[:start] + block + content[end:]
+    separator = ("\n" if content.endswith("\n") else "\n\n") if content else ""
+    return content + separator + block + "\n"
+
+
+def _write_transaction(changes, after=None):
+    previous = {}
+    for path in changes:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Installation destination is not a regular file: {path}")
+        previous[path] = (read_text(path), path.stat().st_mode & 0o777) if path.exists() else None
+    try:
+        for path, content in changes.items():
+            atomic_write(path, content)
+        return after() if after is not None else None
+    except BaseException:
+        for path, old in reversed(list(previous.items())):
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, old[0], old[1])
+            except OSError:
+                pass
+        raise
+
+
+def configure(root, places, *, port=None, plugins_dir=None, auto_sync=None, debounce=None, agent=None,
+              package_owner=None, package_key_file=None):
+    root = Path(root).expanduser().resolve()
+    if root.exists() and not root.is_dir():
+        raise ValueError("Workspace root must be a directory")
+    places = validate_places(places)
+    config_path = root / CONFIG_NAME
+    old = read_config(root) if config_path.exists() else {}
+    if old:
+        for name, definition in places.items():
+            existing = old["places"].get(name)
+            if existing and existing["place_id"] != definition["place_id"]:
+                raise ValueError(f"Place alias {name} already belongs to Place ID {existing['place_id']}; use a new workspace rather than reassigning it")
+        places = validate_places({**old["places"], **places})
+    config = dict(old) if old else {
+        # Automatic allocation happens under the shared plugin-directory lock.
+        "version": 1, "port": 1024 if port is None else port,
+        "installation_id": uuid.uuid4().hex[:16], "places": places,
+    }
+    config["places"] = places
+    for name, value in (("port", port), ("auto_sync", auto_sync), ("sync_debounce_seconds", debounce),
+                        ("package_owner", package_owner), ("package_api_key_file", package_key_file)):
+        if value is not None:
+            config[name] = value
+    config = validate_config(config)
+    config["minimum_observer_protocol"] = 3
+    state = root / ".studio-workflow"
+    if not state.resolve().is_relative_to(root):
+        raise ValueError("Workspace state directory escapes the workspace")
+    key_path = state / "key"
+    key = key_path.read_text(encoding="utf-8").strip() if key_path.exists() else secrets.token_urlsafe(32)
+    if not key or len(key) > 1024 or any(ord(character) < 32 for character in key):
+        raise ValueError("Invalid workspace authentication key")
+    record_path = state / "installation.json"
+    temporary_workspace = SimpleNamespace(root=root, state=state)
+    record = _read_record(temporary_workspace)
+    owned = _owned_plugin(record, root, config["installation_id"])
+    directory = Path(plugins_dir) if plugins_dir is not None else (
+        owned.parent if owned is not None else plugin_directory())
+    directory = directory.expanduser().resolve()
+    if directory.exists() and not directory.is_dir():
+        raise ValueError("Plugin destination must be a directory")
+    plugin = directory / _plugin_name(config["installation_id"])
+    if plugin.exists() and plugin != owned:
+        raise ValueError("Plugin destination already contains an unowned file")
+    changes = _agent_files(root, agent)
+    changes[root / ".gitignore"] = _gitignore_content(root, plugin)
+    directories = [directory, owned.parent] if owned is not None else [directory]
+    with _plugin_directory_locks(directories):
+        current = read_config(root) if config_path.exists() else {}
+        if current != old or _read_record(temporary_workspace) != record:
+            raise ValueError("Workspace installation changed during setup; run init again")
+        if key_path.exists() and key_path.read_text(encoding="utf-8").strip() != key:
+            raise ValueError("Workspace authentication changed during setup; run init again")
+        _owned_plugin(record, root, config["installation_id"])
+        if plugin.exists() and plugin != owned:
+            raise ValueError("Plugin destination already contains an unowned file")
+        reserved_ports = set()
+        place_ids = {place["place_id"] for place in places.values()}
+        for existing in sorted(directory.glob("StudioWorkflow-*.rbxmx")):
+            if existing == owned:
+                continue
+            metadata = _installed_plugin_metadata(existing)
+            if metadata is None:
+                continue
+            overlap = place_ids.intersection(metadata["place_ids"])
+            if overlap:
+                raise ValueError(f"Place ID(s) {', '.join(map(str, sorted(overlap)))} already belong to {existing}; use its workspace or uninstall that installation first")
+            reserved_ports.add(metadata["port"])
+        if not old and port is None:
+            config["port"] = free_port(reserved_ports)
+        elif config["port"] in reserved_ports:
+            raise ValueError(f"Port {config['port']} is already configured by another StudioWorkflow plugin; choose a different --port")
+        source = _plugin_xml(config, key)
+        next_record = {**record, "root": str(root), "installation_id": config["installation_id"],
+                       "plugin": str(plugin), "plugin_directory": str(directory),
+                       "plugin_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+                       "python_executable": sys.executable, "module_directory": str(PACKAGE_ROOT.parent),
+                       "command": [sys.executable, "-m", "studioworkflow", "--root", str(root)]}
+        changes.update({config_path: json.dumps(config, indent=2) + "\n", key_path: key,
+                        plugin: source, record_path: json.dumps(next_record, indent=2) + "\n"})
+        database = state / "index.sqlite3"
+        database_existed = database.exists()
+        try:
+            workspace = _write_transaction(changes, after=lambda: Workspace(root))
+        except BaseException:
+            if not database_existed:
+                for suffix in ("", "-wal", "-shm"):
+                    Path(str(database) + suffix).unlink(missing_ok=True)
+            raise
+        if owned is not None and owned != plugin:
+            owned.unlink(missing_ok=True)
+    return workspace, plugin
+
+
+def module_environment():
+    environment = dict(os.environ)
+    tool_root = str(PACKAGE_ROOT.parent)
+    existing = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = tool_root + (os.pathsep + existing if existing else "")
+    environment["PYTHONUNBUFFERED"] = "1"
+    return environment
+
+
+def _startup_path(workspace):
+    identity = workspace.config["installation_id"]
+    if sys.platform == "darwin":
+        return Path.home() / "Library/LaunchAgents" / f"local.studioworkflow.{identity}.plist"
+    if sys.platform == "win32":
+        app_data = os.environ.get("APPDATA")
+        if not app_data:
+            raise ValueError("APPDATA is unavailable; cannot configure login startup")
+        return Path(app_data) / "Microsoft/Windows/Start Menu/Programs/Startup" / f"StudioWorkflow-{identity}.vbs"
+    raise ValueError("Login startup supports macOS and Windows")
+
+
+def _vbs_string(value):
+    fragments = []
+    literal = ""
+    for character in str(value):
+        if 32 <= ord(character) <= 126:
+            literal += character.replace('"', '""')
+            continue
+        if literal:
+            fragments.append('"' + literal + '"')
+            literal = ""
+        encoded = character.encode("utf-16-le")
+        for offset in range(0, len(encoded), 2):
+            fragments.append(f"ChrW({int.from_bytes(encoded[offset:offset + 2], 'little')})")
+    if literal or not fragments:
+        fragments.append('"' + literal + '"')
+    return " & ".join(fragments)
+
+
+def _launcher_source(workspace):
+    arguments = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
+    if sys.platform == "darwin":
+        return plistlib.dumps({
+            "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
+            "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
+            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,
+            "EnvironmentVariables": {"PYTHONPATH": module_environment()["PYTHONPATH"], "PYTHONUNBUFFERED": "1"},
+            "StandardOutPath": str(workspace.state / "launcher.log"),
+            "StandardErrorPath": str(workspace.state / "launcher-error.log"),
+        }).decode("utf-8")
+    command = subprocess.list2cmdline(arguments)
+    return ("Set shell = CreateObject(\"WScript.Shell\")\n"
+            f"shell.CurrentDirectory = {_vbs_string(workspace.root)}\n"
+            f"shell.Environment(\"PROCESS\")(\"PYTHONPATH\") = {_vbs_string(module_environment()['PYTHONPATH'])}\n"
+            f"shell.Run {_vbs_string(command)}, 0, False\n")
+
+
+def install_startup(workspace):
+    intended = _startup_path(workspace).expanduser()
+    if intended.is_symlink():
+        raise ValueError("Startup destination must be a regular file")
+    destination = intended.resolve()
+    record = _read_record(workspace)
+    _record_matches(record, workspace.root, workspace.config["installation_id"])
+    source = _launcher_source(workspace)
+    if destination.exists() and str(destination) != record.get("startup"):
+        raise ValueError("Startup destination already contains an unowned file")
+    if destination.exists() and hashlib.sha256(destination.read_bytes()).hexdigest() != record.get("startup_sha256"):
+        raise ValueError("Startup launcher was replaced or changed; refusing to overwrite it")
+    next_record = {**record, "root": str(workspace.root), "installation_id": workspace.config["installation_id"],
+                   "startup": str(destination), "startup_platform": sys.platform,
+                   "startup_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest()}
+    def activate():
+        if sys.platform == "darwin":
+            domain = f"gui/{os.getuid()}"
+            service = domain + f"/local.studioworkflow.{workspace.config['installation_id']}"
+            if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+                subprocess.run(["launchctl", "bootout", service], check=True)
+                deadline = time.monotonic() + 10
+                while (subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+                       and time.monotonic() < deadline):
+                    time.sleep(0.2)
+            subprocess.run(["launchctl", "bootstrap", domain, str(destination)], check=True)
+        else:
+            subprocess.run(["wscript.exe", str(destination)], check=True)
+    _write_transaction({destination: source, workspace.state / "installation.json": json.dumps(next_record, indent=2) + "\n"}, after=activate)
+    return destination
+
+
+def remove_startup(workspace):
+    record = _read_record(workspace)
+    _record_matches(record, workspace.root, workspace.config["installation_id"])
+    atomic_write(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+    if not record.get("startup"):
+        return
+    destination = Path(record["startup"])
+    if record.get("startup_platform") != sys.platform or destination != _startup_path(workspace).expanduser().resolve() or destination.is_symlink():
+        raise ValueError("Startup path differs from its recorded installation destination")
+    if destination.exists() and hashlib.sha256(destination.read_bytes()).hexdigest() != record.get("startup_sha256"):
+        raise ValueError("Startup launcher was replaced or changed; refusing to delete it")
+    if sys.platform == "darwin":
+        service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
+        if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+            subprocess.run(["launchctl", "bootout", service], check=True)
+    destination.unlink(missing_ok=True)
+    for name in ("startup", "startup_platform", "startup_sha256"):
+        record.pop(name, None)
+    atomic_write(workspace.state / "installation.json", json.dumps(record, indent=2) + "\n")
+
+
+def uninstall(workspace):
+    record = _read_record(workspace)
+    plugin = _owned_plugin(record, workspace.root, workspace.config["installation_id"])
+    remove_startup(workspace)
+    if plugin is not None:
+        plugin.unlink(missing_ok=True)
+    record = _read_record(workspace)
+    for name in ("plugin", "plugin_directory", "plugin_sha256"):
+        record.pop(name, None)
+    if record:
+        atomic_write(workspace.state / "installation.json", json.dumps(record, indent=2) + "\n")
+
+
+def plugin_state(root):
+    root = Path(root).expanduser().resolve()
+    config = read_config(root)
+    state = root / ".studio-workflow"
+    record = _read_record(SimpleNamespace(root=root, state=state))
+    plugin = Path(record["plugin"]) if record.get("plugin") else None
+    installed = plugin is not None and plugin.is_file()
+    expected = hashlib.sha256(_plugin_xml(config, (state / "key").read_text(encoding="utf-8").strip())
+                              .encode("utf-8")).hexdigest()
+    return {"installed": installed, "current": installed and record.get("plugin_sha256") == expected,
+            "installed_from": record.get("module_directory")}
+
+
+LOOPBACK_LISTENERS = (b"\0\0\0\0", b"\x7f\0\0\x01")  # 0.0.0.0 and 127.0.0.1 as the TCP table stores them
+
+
+def port_listening(port):
+    """Reads the Windows TCP table, because a refused local connect takes about 2 s there (Windows retries
+    the SYN). None elsewhere, where a refused connect fails at once."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    try:
+        table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    except (OSError, AttributeError):
+        return None
+    table.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL, wintypes.ULONG, ctypes.c_int,
+                      wintypes.ULONG]
+    table.restype = wintypes.DWORD
+    size = wintypes.DWORD(4096)
+    for _ in range(4):  # the table can grow between the size query and the copy
+        buffer = ctypes.create_string_buffer(size.value)
+        status = table(buffer, ctypes.byref(size), False, socket.AF_INET, 0, 0)  # TCP_TABLE_BASIC_LISTENER
+        if status == 0:
+            break
+        if status != 122:  # ERROR_INSUFFICIENT_BUFFER
+            return None
+    else:
+        return None
+    count = wintypes.DWORD.from_buffer(buffer).value
+    # MIB_TCPROW: state, local address, local port (network order, low 16 bits), remote address, remote port
+    for _, address, local_port, _, _ in (wintypes.DWORD * 5 * count).from_buffer(buffer, 4):
+        if socket.ntohs(local_port & 0xFFFF) == port and address.to_bytes(4, "little") in LOOPBACK_LISTENERS:
+            return True
+    return False
+
+
+def bridge_health(workspace, timeout=2):
+    from http.client import HTTPException
+    from urllib.request import ProxyHandler, Request, build_opener
+    key = (workspace.state / "key").read_text(encoding="utf-8").strip()
+    if port_listening(workspace.config["port"]) is False:
+        return None
+    request = Request(f"http://127.0.0.1:{workspace.config['port']}/health", headers={"X-Studio-Workflow-Key": key})
+    try:
+        with build_opener(ProxyHandler({})).open(request, timeout=timeout) as response:
+            return json.load(response)
+    except (OSError, ValueError, HTTPException):  # HTTPException when whatever is on the port does not speak HTTP
+        return None
+
+
+def _supervisor_running(workspace):
+    path = workspace.state / "supervisor.lock"
+    if not path.exists():
+        return False
+    with path.open("a+b") as lock:
+        try:
+            lock_file(lock, blocking=False)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def restart_bridge(workspace, timeout=20):
+    from . import code_fingerprint
+    record = _read_record(workspace)
+    running = bridge_health(workspace) is not None or _supervisor_running(workspace)
+    startup = bool(record.get("startup")) and Path(record["startup"]).exists()
+    if not running and not startup:
+        return {"restarted": False, "reason": "The bridge was not running; it starts with run or the MCP server"}
+    if running:
+        atomic_write(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and (_supervisor_running(workspace) or bridge_health(workspace, 1) is not None):
+            time.sleep(0.5)
+        if _supervisor_running(workspace) or bridge_health(workspace, 1) is not None:
+            return {"restarted": False, "reason": "The bridge did not stop in time; stop its process and start run again"}
+    if startup:
+        install_startup(workspace)
+    else:
+        log = (workspace.state / "update-bridge.log").open("ab")
+        flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
+        subprocess.Popen([sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"],
+                         cwd=workspace.root, env=module_environment(), stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=log, creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
+        log.close()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        health = bridge_health(workspace, 1)
+        if health is not None:
+            current = (health.get("code") or {}).get("fingerprint") == code_fingerprint()
+            return {"restarted": True, "current": current}
+        time.sleep(0.5)
+    return {"restarted": False, "reason": "The bridge did not come back; see .studio-workflow/supervisor.log"}
+
+
+def update(root, *, restart=True):
+    root = Path(root).expanduser().resolve()
+    config = read_config(root)
+    owned = [name for name, folder in (("codex", ".agents"), ("claude", ".claude"))
+             if (root / folder / "skills/studioworkflow/.studioworkflow-owned").is_file()]
+    agent = "both" if len(owned) == 2 else owned[0] if owned else None
+    before = plugin_state(root)
+    workspace, plugin = configure(root, config["places"], agent=agent)
+    result = {"plugin": str(plugin), "plugin_updated": not before["current"], "skills_updated": owned}
+    if restart:
+        result["bridge"] = restart_bridge(workspace)
+    if result["plugin_updated"]:
+        result["next"] = "Reopen the place in Studio so it loads the updated plugin"
+    return result

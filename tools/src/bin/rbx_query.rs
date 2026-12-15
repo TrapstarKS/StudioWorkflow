@@ -1,0 +1,734 @@
+//! Offline queries on a Roblox place or model file (.rbxl/.rbxm binary, .rbxlx/.rbxmx XML).
+//!
+//! usage: rbx_query < request.json
+//! request: {"file": "...", "action": "tree"|"find"|"get"|"export", ...}
+//!   tree:   {path?, depth? (2), limit? (200)}
+//!   find:   {name? (case-insensitive substring), class? (exact ClassName), under?, limit? (100)}
+//!   get:    {path, properties?: [names]}
+//!   export: {path, out}   (writes the subtree as .rbxm, or .rbxmx when out ends with .rbxmx)
+//! output: one JSON object on stdout; errors as {"error": "..."} with exit code 1.
+//!
+//! usage: rbx_query --serve
+//! Prints {"ready": "rbx_query"}, then one answer line per request line until stdin closes. The last
+//! file stays decoded until it changes on disk (a large place takes tens of seconds to decode).
+//! Errors are {"error": "..."} lines.
+//!
+//! Paths are dot-separated from the top-level instances ("Workspace.Map.Door"); enums read as
+//! "Enum.Material.Neon". A property the file does not store under that name (deprecated, or computed
+//! like ClockTime) is answered from the stored one and named in stored_as.
+
+use rbx_dom_weak::types::{Content, ContentType, Matrix3, Ref, Variant};
+use rbx_dom_weak::{Instance, WeakDom};
+use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization};
+use serde_json::{Map, Value, json};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::time::SystemTime;
+
+const STRING_LIMIT: usize = 2000;
+
+// computed property -> the one files store
+const COMPUTED: &[(&str, &str)] = &[("ClockTime", "TimeOfDay"), ("Position", "CFrame"), ("Orientation", "CFrame"), ("Rotation", "CFrame")];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Binary,
+    Xml,
+}
+
+fn format_of(path: &str) -> Result<Format, String> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "rbxl" | "rbxm" => Ok(Format::Binary),
+        "rbxlx" | "rbxmx" => Ok(Format::Xml),
+        _ => Err(format!("unsupported file extension for {path}: use .rbxl, .rbxm, .rbxlx or .rbxmx")),
+    }
+}
+
+fn load(path: &str) -> Result<WeakDom, String> {
+    let format = format_of(path)?;
+    let file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    let reader = BufReader::new(file);
+    match format {
+        Format::Binary => rbx_binary::from_reader(reader).map_err(|e| format!("cannot decode {path}: {e}")),
+        Format::Xml => rbx_xml::from_reader_default(reader).map_err(|e| format!("cannot decode {path}: {e}")),
+    }
+}
+
+// mtime and size
+type Stamp = (Option<SystemTime>, u64);
+
+#[derive(Default)]
+struct Cache {
+    entry: Option<(String, Stamp, WeakDom)>,
+    loads: usize,
+}
+
+impl Cache {
+    fn dom(&mut self, path: &str) -> Result<&WeakDom, String> {
+        format_of(path)?;
+        let metadata = std::fs::metadata(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let stamp = (metadata.modified().ok(), metadata.len());
+        if !self.entry.as_ref().is_some_and(|(file, seen, _)| file == path && *seen == stamp) {
+            // drop the old dom first; a decoded place is many times its file size
+            self.entry = None;
+            self.entry = Some((path.to_string(), stamp, load(path)?));
+            self.loads += 1;
+        }
+        Ok(&self.entry.as_ref().expect("the file was just read").2)
+    }
+}
+
+fn descriptor(class: &str, property: &str) -> Option<&'static PropertyDescriptor<'static>> {
+    let database = rbx_reflection_database::get_bundled();
+    database.superclasses_iter(database.classes.get(class)?).find_map(|class| class.properties.get(property))
+}
+
+// "Enum.Technology.Future", or the bare number when this build does not know the item
+fn enum_item(name: Option<&str>, value: u32) -> Value {
+    let item = name.and_then(|name| {
+        let items = &rbx_reflection_database::get_bundled().enums.get(name)?.items;
+        // old and new item names can share a value; min keeps the pick stable across runs
+        let item = items.iter().filter(|(_, number)| **number == value).map(|(item, _)| *item).min()?;
+        Some(format!("Enum.{name}.{item}"))
+    });
+    item.map(Value::String).unwrap_or_else(|| json!(value))
+}
+
+fn stored_name(instance: &Instance, property: &str) -> Option<&'static str> {
+    let stored = |name: &str| instance.properties.contains_key(&rbx_dom_weak::ustr(name));
+    let known = descriptor(instance.class.as_str(), property).and_then(|descriptor| match &descriptor.kind {
+        PropertyKind::Alias { alias_for } => Some(*alias_for),
+        PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(name) } => Some(*name),
+        PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } => {
+            migration.new_property_names().iter().copied().find(|name| stored(name))
+        }
+        _ => None,
+    });
+    let computed = || COMPUTED.iter().find(|(name, _)| *name == property).map(|(_, from)| *from);
+    known.filter(|name| stored(name)).or_else(computed).filter(|name| stored(name))
+}
+
+// the root itself is ""
+fn path_of(dom: &WeakDom, referent: Ref) -> String {
+    dom.full_path_of(referent, ".")
+}
+
+// names with dots match by joining segments; the first of same-named siblings wins and the bool
+// reports such ambiguity anywhere on the path
+fn resolve(dom: &WeakDom, path: &str) -> Result<(Ref, bool), String> {
+    let path = path.trim();
+    let mut current = dom.root_ref();
+    let mut ambiguous = false;
+    if path.is_empty() {
+        return Ok((current, false));
+    }
+    let segments: Vec<&str> = path.split('.').collect();
+    let mut index = 0;
+    while index < segments.len() {
+        let instance = dom.get_by_ref(current).expect("resolved instance is in the DOM");
+        let mut found = None;
+        for end in index + 1..=segments.len() {
+            let name = segments[index..end].join(".");
+            let mut matches = instance
+                .children()
+                .iter()
+                .filter(|child| dom.get_by_ref(**child).is_some_and(|c| c.name == name));
+            if let Some(first) = matches.next() {
+                found = Some((*first, matches.next().is_some(), end));
+                break;
+            }
+        }
+        match found {
+            Some((child, duplicate, end)) => {
+                ambiguous |= duplicate;
+                current = child;
+                index = end;
+            }
+            None => {
+                let parent = path_of(dom, current);
+                let parent = if parent.is_empty() { "the file root".to_string() } else { parent };
+                return Err(format!("no instance named {:?} under {parent}", segments[index]));
+            }
+        }
+    }
+    Ok((current, ambiguous))
+}
+
+fn get_usize(request: &Value, key: &str, default: usize) -> usize {
+    request.get(key).and_then(Value::as_u64).map(|v| v as usize).unwrap_or(default)
+}
+
+fn get_str<'a>(request: &'a Value, key: &str) -> Option<&'a str> {
+    request.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn node(dom: &WeakDom, instance: &Instance, depth: usize) -> Value {
+    json!({
+        "name": instance.name,
+        "class": instance.class.as_str(),
+        "path": path_of(dom, instance.referent()),
+        "children": instance.children().len(),
+        "depth": depth,
+    })
+}
+
+fn tree(dom: &WeakDom, request: &Value) -> Result<Value, String> {
+    let (start, ambiguous) = resolve(dom, get_str(request, "path").unwrap_or(""))?;
+    let max_depth = get_usize(request, "depth", 2).max(1);
+    let limit = get_usize(request, "limit", 200).max(1);
+    let mut nodes = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<(Ref, usize)> = dom.get_by_ref(start).unwrap().children().iter().rev().map(|r| (*r, 1)).collect();
+    while let Some((referent, depth)) = stack.pop() {
+        if nodes.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let instance = dom.get_by_ref(referent).unwrap();
+        nodes.push(node(dom, instance, depth));
+        if depth < max_depth {
+            stack.extend(instance.children().iter().rev().map(|r| (*r, depth + 1)));
+        }
+    }
+    let root = dom.get_by_ref(start).unwrap();
+    let mut result = json!({
+        "path": path_of(dom, start),
+        "class": root.class.as_str(),
+        "children": root.children().len(),
+        "nodes": nodes,
+        "truncated": truncated,
+    });
+    if ambiguous {
+        result["ambiguous"] = json!(true);
+    }
+    Ok(result)
+}
+
+fn find(dom: &WeakDom, request: &Value) -> Result<Value, String> {
+    let (start, ambiguous) = resolve(dom, get_str(request, "under").unwrap_or(""))?;
+    let name = get_str(request, "name").map(str::to_lowercase);
+    let class = get_str(request, "class");
+    if name.is_none() && class.is_none() {
+        return Err("find needs name and/or class".into());
+    }
+    let limit = get_usize(request, "limit", 100).max(1);
+    let mut matches = Vec::new();
+    let mut total = 0usize;
+    for instance in dom.descendants_of(start).skip(1) {
+        if class.is_some_and(|c| instance.class.as_str() != c) {
+            continue;
+        }
+        if name.as_ref().is_some_and(|n| !instance.name.to_lowercase().contains(n.as_str())) {
+            continue;
+        }
+        total += 1;
+        if matches.len() < limit {
+            matches.push(json!({
+                "name": instance.name,
+                "class": instance.class.as_str(),
+                "path": path_of(dom, instance.referent()),
+            }));
+        }
+    }
+    let mut result = json!({"matches": matches, "total": total, "truncated": total > limit});
+    if ambiguous {
+        result["ambiguous"] = json!(true);
+    }
+    Ok(result)
+}
+
+// shortest round-tripping decimal: 0.1, not 0.10000000149011612
+fn float(value: f32) -> Value {
+    if !value.is_finite() {
+        return Value::Null;
+    }
+    format!("{value}").parse::<f64>().map(Value::from).unwrap_or(Value::Null)
+}
+
+fn vector3(v: &rbx_dom_weak::types::Vector3) -> Value {
+    json!([float(v.x), float(v.y), float(v.z)])
+}
+
+// Roblox Orientation in degrees, applied Y then X then Z; m.x/y/z are the matrix rows
+fn orientation(m: &Matrix3) -> [f32; 3] {
+    let x = (-m.y.z).clamp(-1.0, 1.0).asin();
+    let y = m.x.z.atan2(m.z.z);
+    let z = m.y.x.atan2(m.y.y);
+    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+}
+
+fn cframe(c: &rbx_dom_weak::types::CFrame) -> Value {
+    let [x, y, z] = orientation(&c.orientation);
+    let round = |v: f32| float((v * 1000.0).round() / 1000.0);
+    json!({"position": vector3(&c.position), "orientation": [round(x), round(y), round(z)]})
+}
+
+fn short_debug<T: std::fmt::Debug>(value: &T) -> Value {
+    let mut text = format!("{value:?}");
+    if text.len() > 200 {
+        let mut cut = 200;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("...");
+    }
+    Value::String(text)
+}
+
+fn reference(dom: &WeakDom, referent: Ref) -> Value {
+    if referent.is_none() {
+        return Value::Null;
+    }
+    match dom.get_by_ref(referent) {
+        Some(_) => Value::String(path_of(dom, referent)),
+        None => Value::String("<outside this file>".into()),
+    }
+}
+
+fn content(dom: &WeakDom, value: &Content) -> Value {
+    match value.value() {
+        ContentType::Uri(uri) => Value::String(uri.clone()),
+        ContentType::Object(referent) => reference(dom, *referent),
+        _ => Value::String(String::new()),
+    }
+}
+
+// strings over STRING_LIMIT chars are cut and `long` gets the full count; `kind` is the enum name if any
+fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>, long: &mut Option<usize>) -> Value {
+    match value {
+        Variant::Bool(v) => json!(v),
+        Variant::Int32(v) => json!(v),
+        Variant::Int64(v) => json!(v),
+        Variant::Float32(v) => float(*v),
+        Variant::Float64(v) => {
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::Null
+            }
+        }
+        Variant::String(text) => {
+            let count = text.chars().count();
+            if count > STRING_LIMIT {
+                *long = Some(count);
+                Value::String(text.chars().take(STRING_LIMIT).collect())
+            } else {
+                Value::String(text.clone())
+            }
+        }
+        Variant::Vector3(v) => vector3(v),
+        Variant::Vector2(v) => json!([float(v.x), float(v.y)]),
+        Variant::Vector3int16(v) => json!([v.x, v.y, v.z]),
+        Variant::Vector2int16(v) => json!([v.x, v.y]),
+        Variant::CFrame(c) => cframe(c),
+        Variant::OptionalCFrame(c) => c.as_ref().map(cframe).unwrap_or(Value::Null),
+        Variant::Color3(c) => json!([float(c.r), float(c.g), float(c.b)]),
+        Variant::Color3uint8(c) => json!([c.r, c.g, c.b]),
+        Variant::BrickColor(b) => short_debug(b),
+        Variant::Enum(e) => enum_item(kind, e.to_u32()),
+        Variant::EnumItem(e) => enum_item(Some(e.ty.as_str()), e.value),
+        Variant::ContentId(id) => Value::String(id.as_str().to_string()),
+        Variant::Content(c) => content(dom, c),
+        Variant::Ref(r) => reference(dom, *r),
+        Variant::UDim(u) => json!([float(u.scale), u.offset]),
+        Variant::UDim2(u) => json!([[float(u.x.scale), u.x.offset], [float(u.y.scale), u.y.offset]]),
+        Variant::NumberRange(r) => json!([float(r.min), float(r.max)]),
+        Variant::Tags(tags) => json!(tags.iter().collect::<Vec<_>>()),
+        Variant::Attributes(attributes) => {
+            let mut map = Map::new();
+            for (name, value) in attributes.iter() {
+                let mut ignored = None;
+                map.insert(name.clone(), render(dom, value, None, &mut ignored));
+            }
+            Value::Object(map)
+        }
+        Variant::BinaryString(b) => Value::String(format!("<{} bytes>", AsRef::<[u8]>::as_ref(b).len())),
+        Variant::SharedString(s) => Value::String(format!("<{} bytes>", s.data().len())),
+        other => short_debug(other),
+    }
+}
+
+fn get(dom: &WeakDom, request: &Value) -> Result<Value, String> {
+    let path = get_str(request, "path").ok_or("get needs path")?;
+    let (referent, ambiguous) = resolve(dom, path)?;
+    let instance = dom.get_by_ref(referent).unwrap();
+    let wanted: Option<Vec<String>> = request.get("properties").and_then(Value::as_array).map(|names| {
+        names.iter().filter_map(Value::as_str).map(str::to_string).collect()
+    });
+    let mut names: Vec<&str> = instance.properties.keys().map(|k| k.as_str()).collect();
+    names.sort_unstable();
+    let mut properties = Map::new();
+    let mut truncated = Map::new();
+    let mut missing = Vec::new();
+    let mut stored_as = Map::new();
+    let mut select = |name: &str| {
+        if let Some(value) = instance.properties.get(&rbx_dom_weak::ustr(name)) {
+            let kind = match descriptor(instance.class.as_str(), name).map(|descriptor| &descriptor.data_type) {
+                Some(DataType::Enum(kind)) => Some(*kind),
+                _ => None,
+            };
+            let mut long = None;
+            properties.insert(name.to_string(), render(dom, value, kind, &mut long));
+            if let Some(count) = long {
+                truncated.insert(name.to_string(), json!(count));
+            }
+            true
+        } else {
+            false
+        }
+    };
+    match &wanted {
+        Some(list) => {
+            for name in list {
+                if name == "Name" || name == "ClassName" {
+                    continue;
+                }
+                if select(name) {
+                    continue;
+                }
+                match stored_name(instance, name) {
+                    Some(stored) if select(stored) => {
+                        stored_as.insert(name.clone(), json!(stored));
+                    }
+                    _ => missing.push(name.clone()),
+                }
+            }
+        }
+        None => {
+            for name in &names {
+                select(name);
+            }
+        }
+    }
+    let mut result = json!({
+        "path": path_of(dom, referent),
+        "name": instance.name,
+        "class": instance.class.as_str(),
+        "children": instance.children().len(),
+        "properties": properties,
+    });
+    if let Some(Variant::String(source)) = instance.properties.get(&rbx_dom_weak::ustr("Source")) {
+        result["source_length"] = json!(source.chars().count());
+    }
+    if !truncated.is_empty() {
+        result["truncated"] = Value::Object(truncated);
+        result["note"] = json!(format!("strings longer than {STRING_LIMIT} characters are cut; truncated maps them to their full length"));
+    }
+    if !stored_as.is_empty() {
+        result["stored_as"] = Value::Object(stored_as);
+    }
+    if !missing.is_empty() {
+        result["missing"] = json!(missing);
+    }
+    if ambiguous {
+        result["ambiguous"] = json!(true);
+    }
+    Ok(result)
+}
+
+fn export(dom: &WeakDom, request: &Value) -> Result<Value, String> {
+    let path = get_str(request, "path").ok_or("export needs path")?;
+    let out = get_str(request, "out").ok_or("export needs out")?;
+    let (referent, ambiguous) = resolve(dom, path)?;
+    if referent == dom.root_ref() {
+        return Err("export needs the path of an instance, not the file root".into());
+    }
+    let format = match format_of(out)? {
+        Format::Binary if out.to_ascii_lowercase().ends_with(".rbxm") => Format::Binary,
+        Format::Xml if out.to_ascii_lowercase().ends_with(".rbxmx") => Format::Xml,
+        _ => return Err("out must end with .rbxm or .rbxmx".into()),
+    };
+    let file = File::create(out).map_err(|e| format!("cannot create {out}: {e}"))?;
+    let mut writer = BufWriter::new(file);
+    match format {
+        Format::Binary => rbx_binary::to_writer(&mut writer, dom, &[referent]).map_err(|e| format!("cannot encode: {e}"))?,
+        Format::Xml => rbx_xml::to_writer_default(&mut writer, dom, &[referent]).map_err(|e| format!("cannot encode: {e}"))?,
+    }
+    writer.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
+    let mut result = json!({
+        "out": out,
+        "path": path_of(dom, referent),
+        "class": dom.get_by_ref(referent).unwrap().class.as_str(),
+        "instances": dom.descendants_of(referent).count(),
+    });
+    if ambiguous {
+        result["ambiguous"] = json!(true);
+    }
+    Ok(result)
+}
+
+fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
+    let file = get_str(request, "file").ok_or("request needs file")?;
+    let action = get_str(request, "action").unwrap_or("tree");
+    if !matches!(action, "tree" | "find" | "get" | "export") {
+        return Err(format!("unknown action {action:?}: use tree, find, get or export"));
+    }
+    let dom = cache.dom(file)?;
+    let mut result = match action {
+        "tree" => tree(dom, request)?,
+        "find" => find(dom, request)?,
+        "get" => get(dom, request)?,
+        _ => export(dom, request)?,
+    };
+    result["file"] = json!(file);
+    result["action"] = json!(action);
+    Ok(result)
+}
+
+fn run(request: &Value) -> Result<Value, String> {
+    answer(request, &mut Cache::default())
+}
+
+fn serve(input: impl BufRead, mut output: impl Write) {
+    let mut cache = Cache::default();
+    let mut say = |line: Value| writeln!(output, "{line}").and_then(|_| output.flush()).is_ok();
+    if !say(json!({"ready": "rbx_query"})) {
+        return;
+    }
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let outcome = serde_json::from_str::<Value>(&line)
+            .map_err(|e| format!("invalid JSON request: {e}"))
+            .and_then(|request| answer(&request, &mut cache));
+        if !say(outcome.unwrap_or_else(|error| json!({"error": error}))) {
+            break;
+        }
+    }
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--serve") {
+        return serve(std::io::stdin().lock(), std::io::stdout().lock());
+    }
+    let mut input = String::new();
+    let outcome = std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| format!("cannot read stdin: {e}"))
+        .and_then(|_| serde_json::from_str::<Value>(&input).map_err(|e| format!("invalid JSON request: {e}")))
+        .and_then(|request| run(&request));
+    let mut stdout = std::io::stdout().lock();
+    match outcome {
+        Ok(result) => {
+            let _ = writeln!(stdout, "{result}");
+        }
+        Err(error) => {
+            let _ = writeln!(stdout, "{}", json!({"error": error}));
+            let _ = stdout.flush();
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::{CFrame, Color3, Vector3};
+
+    fn sample() -> WeakDom {
+        let map = InstanceBuilder::new("Model")
+            .with_name("Map")
+            .with_child(
+                InstanceBuilder::new("Part")
+                    .with_name("Door")
+                    .with_property("Size", Vector3::new(4.0, 7.0, 0.5))
+                    .with_property("Color", Color3::new(1.0, 0.5, 0.0))
+                    .with_property("Anchored", true)
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(
+                            Vector3::new(1.0, 2.0, 3.0),
+                            // 90 degrees around Y
+                            Matrix3::new(
+                                Vector3::new(0.0, 0.0, 1.0),
+                                Vector3::new(0.0, 1.0, 0.0),
+                                Vector3::new(-1.0, 0.0, 0.0),
+                            ),
+                        ),
+                    ),
+            )
+            .with_child(InstanceBuilder::new("Part").with_name("Door"))
+            .with_child(InstanceBuilder::new("Folder").with_name("My.Dotted").with_child(InstanceBuilder::new("Part").with_name("Inner")))
+            .with_child(
+                InstanceBuilder::new("Script")
+                    .with_name("Logic")
+                    .with_property("Source", "x".repeat(STRING_LIMIT + 5)),
+            );
+        let workspace = InstanceBuilder::new("Workspace").with_name("Workspace").with_child(map);
+        let storage = InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage");
+        WeakDom::new(InstanceBuilder::new("DataModel").with_children([workspace, storage]))
+    }
+
+    fn temp(name: &str) -> String {
+        let directory = std::env::temp_dir().join(format!("rbx_query_test_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join(name).to_string_lossy().into_owned()
+    }
+
+    fn written(name: &str) -> String {
+        let dom = sample();
+        let path = temp(name);
+        let file = BufWriter::new(File::create(&path).unwrap());
+        rbx_binary::to_writer(file, &dom, dom.root().children()).unwrap();
+        path
+    }
+
+    #[test]
+    fn resolves_paths_with_duplicates_and_dotted_names() {
+        let dom = sample();
+        let (door, ambiguous) = resolve(&dom, "Workspace.Map.Door").unwrap();
+        assert!(ambiguous);
+        assert!(dom.get_by_ref(door).unwrap().properties.contains_key(&rbx_dom_weak::ustr("Size")));
+        let (inner, ambiguous) = resolve(&dom, "Workspace.Map.My.Dotted.Inner").unwrap();
+        assert!(!ambiguous);
+        assert_eq!(path_of(&dom, inner), "Workspace.Map.My.Dotted.Inner");
+        assert!(resolve(&dom, "Workspace.Nope").unwrap_err().contains("Nope"));
+    }
+
+    #[test]
+    fn orientation_matches_roblox_degrees() {
+        let m = Matrix3::new(Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0));
+        let [x, y, z] = orientation(&m);
+        assert!(x.abs() < 1e-4 && (y - 90.0).abs() < 1e-4 && z.abs() < 1e-4);
+    }
+
+    #[test]
+    fn tree_find_get_on_a_binary_file() {
+        let file = written("place.rbxl");
+        let roots = run(&json!({"file": file, "action": "tree", "depth": 1})).unwrap();
+        let names: Vec<_> = roots["nodes"].as_array().unwrap().iter().map(|n| n["path"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["Workspace", "ReplicatedStorage"]);
+
+        let limited = run(&json!({"file": file, "action": "tree", "path": "Workspace", "depth": 5, "limit": 2})).unwrap();
+        assert_eq!(limited["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(limited["truncated"], json!(true));
+        assert_eq!(limited["nodes"][1]["path"], json!("Workspace.Map.Door"));
+
+        let found = run(&json!({"file": file, "action": "find", "name": "DOOR", "class": "Part"})).unwrap();
+        assert_eq!(found["total"], json!(2));
+        let none = run(&json!({"file": file, "action": "find", "class": "Part", "under": "ReplicatedStorage"})).unwrap();
+        assert_eq!(none["total"], json!(0));
+
+        let door = run(&json!({"file": file, "action": "get", "path": "Workspace.Map.Door"})).unwrap();
+        assert_eq!(door["ambiguous"], json!(true));
+        assert_eq!(door["properties"]["Size"], json!([4.0, 7.0, 0.5]));
+        // binary files store Part.Color as Color3uint8
+        assert_eq!(door["properties"]["Color"], json!([255, 128, 0]));
+        assert_eq!(door["properties"]["Anchored"], json!(true));
+        assert_eq!(door["properties"]["CFrame"]["position"], json!([1.0, 2.0, 3.0]));
+        assert_eq!(door["properties"]["CFrame"]["orientation"], json!([0.0, 90.0, 0.0]));
+
+        let some = run(&json!({"file": file, "action": "get", "path": "Workspace.Map.Door", "properties": ["Size", "Bogus"]})).unwrap();
+        assert_eq!(some["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(some["missing"], json!(["Bogus"]));
+
+        let script = run(&json!({"file": file, "action": "get", "path": "Workspace.Map.Logic"})).unwrap();
+        assert_eq!(script["properties"]["Source"].as_str().unwrap().len(), STRING_LIMIT);
+        assert_eq!(script["source_length"], json!(STRING_LIMIT + 5));
+        assert_eq!(script["truncated"]["Source"], json!(STRING_LIMIT + 5));
+    }
+
+    #[test]
+    fn export_writes_a_loadable_subtree() {
+        let file = written("export-source.rbxl");
+        let out = temp("map.rbxm");
+        let result = run(&json!({"file": file, "action": "export", "path": "Workspace.Map", "out": out})).unwrap();
+        assert_eq!(result["instances"], json!(6));
+        let model = run(&json!({"file": out, "action": "tree", "depth": 1})).unwrap();
+        assert_eq!(model["nodes"][0]["path"], json!("Map"));
+        let xml_out = temp("map.rbxmx");
+        run(&json!({"file": file, "action": "export", "path": "Workspace.Map", "out": xml_out})).unwrap();
+        let reread = run(&json!({"file": xml_out, "action": "find", "class": "Script"})).unwrap();
+        assert_eq!(reread["matches"][0]["path"], json!("Map.Logic"));
+    }
+
+    fn settings(name: &str, hour: &str) -> String {
+        use rbx_dom_weak::types::Enum;
+        let lighting = InstanceBuilder::new("Lighting").with_name("Lighting").with_property("TimeOfDay", hour);
+        let lamp = InstanceBuilder::new("Part")
+            .with_name("Lamp")
+            .with_property("Material", Enum::from_u32(288))
+            .with_property("Shape", Enum::from_u32(4_000_000))
+            .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity()));
+        let workspace = InstanceBuilder::new("Workspace").with_name("Workspace").with_child(lamp);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([workspace, lighting]));
+        let path = temp(name);
+        let file = BufWriter::new(File::create(&path).unwrap());
+        rbx_binary::to_writer(file, &dom, dom.root().children()).unwrap();
+        path
+    }
+
+    #[test]
+    fn enum_values_are_named() {
+        let file = settings("enums.rbxl", "14:30:00");
+        let lamp = run(&json!({"file": file, "action": "get", "path": "Workspace.Lamp", "properties": ["Material", "Shape"]})).unwrap();
+        assert_eq!(lamp["properties"]["Material"], json!("Enum.Material.Neon"), "{lamp}");
+        assert_eq!(lamp["properties"]["Shape"], json!(4_000_000), "{lamp}");
+        assert_eq!(enum_item(Some("NoSuchEnum"), 1), json!(1));
+        assert_eq!(enum_item(None, 1), json!(1));
+    }
+
+    #[test]
+    fn a_name_the_file_does_not_store_answers_with_the_one_it_does() {
+        let file = settings("stored.rbxl", "14:30:00");
+        let lighting = run(&json!({"file": file, "action": "get", "path": "Lighting", "properties": ["ClockTime", "Bogus"]})).unwrap();
+        assert_eq!(lighting["properties"], json!({"TimeOfDay": "14:30:00"}), "{lighting}");
+        assert_eq!(lighting["stored_as"], json!({"ClockTime": "TimeOfDay"}), "{lighting}");
+        assert_eq!(lighting["missing"], json!(["Bogus"]), "{lighting}");
+        let lamp = run(&json!({"file": file, "action": "get", "path": "Workspace.Lamp", "properties": ["Position", "CFrame"]})).unwrap();
+        assert_eq!(lamp["properties"]["CFrame"]["position"], json!([1.0, 2.0, 3.0]), "{lamp}");
+        assert_eq!(lamp["stored_as"], json!({"Position": "CFrame"}), "{lamp}");
+        assert!(lamp.get("missing").is_none(), "{lamp}");
+        let plain = run(&json!({"file": file, "action": "get", "path": "Lighting", "properties": ["TimeOfDay"]})).unwrap();
+        assert!(plain.get("stored_as").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn a_file_is_read_once_until_it_changes() {
+        let file = settings("cached.rbxl", "14:30:00");
+        let mut cache = Cache::default();
+        let hour = |cache: &mut Cache| answer(&json!({"file": file, "action": "get", "path": "Lighting"}), cache).unwrap()["properties"]["TimeOfDay"].clone();
+        assert_eq!(hour(&mut cache), json!("14:30:00"));
+        answer(&json!({"file": file, "action": "tree"}), &mut cache).unwrap();
+        assert_eq!(cache.loads, 1);
+        // rewritten with another size, so the cache must reload
+        settings("cached.rbxl", "6:00");
+        assert_eq!(hour(&mut cache), json!("6:00"));
+        assert_eq!(cache.loads, 2);
+        assert!(answer(&json!({"file": temp("absent.rbxl"), "action": "tree"}), &mut cache).unwrap_err().contains("cannot open"));
+        assert_eq!(hour(&mut cache), json!("6:00"));
+    }
+
+    #[test]
+    fn a_server_answers_a_line_for_each_line() {
+        let file = settings("served.rbxl", "14:30:00");
+        let requests = format!("{}\n\nnot json\n{}\n", json!({"file": file, "action": "find", "class": "Part"}), json!({"file": file, "action": "nope"}));
+        let mut output = Vec::new();
+        serve(requests.as_bytes(), &mut output);
+        let lines: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], json!({"ready": "rbx_query"}));
+        assert_eq!(lines[1]["matches"][0]["path"], json!("Workspace.Lamp"));
+        assert!(lines[2]["error"].as_str().unwrap().contains("invalid JSON"));
+        assert!(lines[3]["error"].as_str().unwrap().contains("unknown action"));
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        assert!(run(&json!({"file": "x.txt", "action": "tree"})).unwrap_err().contains("extension"));
+        let file = written("errors.rbxl");
+        assert!(run(&json!({"file": file, "action": "nope"})).unwrap_err().contains("unknown action"));
+        assert!(run(&json!({"file": file, "action": "find"})).unwrap_err().contains("name"));
+        assert!(run(&json!({"file": file, "action": "export", "path": "Workspace", "out": "x.rbxl"})).is_err());
+    }
+}
