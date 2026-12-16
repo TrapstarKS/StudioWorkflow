@@ -39,6 +39,14 @@ class InstallationTests(unittest.TestCase):
     def configure(self, **options):
         return installation.configure(self.root, self.places, plugins_dir=self.plugins, **options)
 
+    def test_explicit_place_does_not_prompt_for_an_optional_key_in_a_terminal(self):
+        with patch("sys.stdin.isatty", return_value=True), patch("studioworkflow.__main__.ask_key") as ask, \
+                redirect_stdout(io.StringIO()):
+            ask.return_value = None
+            code = main(["--root", str(self.root), "init", "--place", "lobby=123", "--plugins-dir", str(self.plugins)])
+        self.assertEqual(code, 0)
+        ask.assert_not_called()
+
     def test_plugin_state_detects_an_outdated_plugin_and_update_refreshes_it(self):
         self.configure()
         self.assertEqual(installation.plugin_state(self.root)["current"], True)

@@ -556,7 +556,7 @@ OBSERVER_SOURCES = ("src/**/*.rs", "Cargo.toml", "Cargo.lock")
 def observer_build_age():
     """(binary mtime, newest source mtime, last time known current), or None.
     cargo leaves the binary untouched when only another binary's source changed, so our build stamp counts too."""
-    if os.environ.get("STUDIOWORKFLOW_TC"):
+    if os.environ.get("STUDIOWORKFLOW_TC") or binaries.prebuilt.installed("studioworkflow-tc.exe"):
         return None
     found = binaries.built("studioworkflow-tc", REPOSITORY)
     if found is None:

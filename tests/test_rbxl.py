@@ -60,6 +60,7 @@ class RbxlQueryTest(unittest.TestCase):
         with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "C:/x/rbx_query.exe"}):
             self.assertEqual(rbxl.query_binary(), Path("C:/x/rbx_query.exe"))
         with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "", "CARGO_TARGET_DIR": str(self.root)}), \
+                mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
                 mock.patch.object(rbxl, "REPOSITORY", self.root), mock.patch.object(rbxl, "on_path", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "cargo build"):
                 rbxl.query_binary()

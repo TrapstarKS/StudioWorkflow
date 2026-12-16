@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from . import prebuilt
+
 REPOSITORY = Path(__file__).resolve().parent.parent
 OVERRIDES = {
     "studioworkflow-tc": "STUDIOWORKFLOW_TC",
@@ -104,6 +106,9 @@ def cargo_binary(name, repository=None, search=on_path, hint=None):
     override = os.environ.get(OVERRIDES[name])
     if override:
         return Path(override)
+    packaged = prebuilt.installed(file_name(name))
+    if packaged:
+        return packaged
     found = built(name, repository)
     if found:
         return found[0]
@@ -111,4 +116,5 @@ def cargo_binary(name, repository=None, search=on_path, hint=None):
     if found:
         return Path(found)
     needs = f". {PRIVATE_ENGINE}" if CRATES[name] == "tc" else ""
-    raise RuntimeError(f"{name} is not built; {hint or build_hint(repository, name)}{needs}")
+    windows = "On Windows x64 run python -m studioworkflow.prebuilt in the setup venv. " if os.name == "nt" else ""
+    raise RuntimeError(f"{name} is not built; {windows}{hint or build_hint(repository, name)}{needs}")

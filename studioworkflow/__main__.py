@@ -298,7 +298,7 @@ def initialize(args):
             args.startup = ask("Start the bridge now and at login? (y/n)", "y").lower().startswith("y")
     else:
         raise ValueError("Non-interactive setup needs --place alias=PLACE_ID")
-    if sys.stdin.isatty() and not args.package_key_file and not (
+    if not args.place and sys.stdin.isatty() and not args.package_key_file and not (
             (args.root / "studio-workflow.json").exists() and read_config(args.root).get("package_api_key_file")):
         args.package_key_file = ask_key(args.root)
     workspace, plugin = configure(args.root, places, port=args.port, plugins_dir=args.plugins_dir,

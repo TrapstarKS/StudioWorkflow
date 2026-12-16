@@ -25,6 +25,7 @@ class Checkout(unittest.TestCase):
 
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch("studioworkflow.prebuilt.installed", return_value=None))
         self.repository = self.base / "checkout"
         (self.repository / "tc" / "src").mkdir(parents=True)
         self.local = self.repository / "tc" / "target"
@@ -106,6 +107,16 @@ class ObserverFreshnessTest(Checkout):
     def setUp(self):
         super().setUp()
         self.enterContext(mock.patch.object(mcp, "REPOSITORY", self.repository))
+
+    def test_release_observer_skips_cargo_but_respects_explicit_overrides(self):
+        build(self.local, "studioworkflow-tc", age=500)
+        self.source(age=100)
+        release = self.base / "studioworkflow-tc.exe"
+        with mock.patch("studioworkflow.prebuilt.installed", return_value=release):
+            self.assertIsNone(mcp.observer_build_age())
+            self.assertEqual(mcp.observer_binary(), release)
+            with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_TC": "custom.exe"}):
+                self.assertEqual(mcp.observer_binary(), Path("custom.exe"))
 
     def test_the_build_in_the_configured_folder_is_the_one_checked_and_run(self):
         build(self.local, "studioworkflow-tc", age=5000)  # leftover from before CARGO_TARGET_DIR was set

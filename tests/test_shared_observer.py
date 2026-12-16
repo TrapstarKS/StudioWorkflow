@@ -185,6 +185,7 @@ class WaitSyncedTests(unittest.TestCase):
 class StaleBinaryTests(unittest.TestCase):
     def test_a_binary_older_than_its_source_is_stale(self):
         with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
                 mock.patch.dict(os.environ, {"STUDIOWORKFLOW_TC": "", "CARGO_TARGET_DIR": ""}), \
                 mock.patch.object(mcp, "REPOSITORY", Path(directory)):
             tc = Path(directory) / "tc"

@@ -89,6 +89,10 @@ class PidAliveTests(unittest.TestCase):
     def test_windows_access_denied_counts_only_if_the_process_is_still_running(self):
         child = subprocess.Popen([sys.executable, "-c", "pass"])
         child.wait()  # exited, but Popen's open handle keeps the process object alive
+        # A Windows process snapshot can lag the signaled handle by a few milliseconds.
+        deadline = time.monotonic() + 1
+        while mcp._windows_pid_listed(child.pid) and time.monotonic() < deadline:
+            time.sleep(0.015)
         self.assertFalse(mcp._windows_pid_listed(child.pid))
         self.assertTrue(mcp._windows_pid_listed(os.getpid()))
         # Same as OpenProcess on another account's process, running or exited.

@@ -154,6 +154,7 @@ class PlayTestWrapperTest(unittest.TestCase):
         with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": "C:/x/play_test.exe"}):
             self.assertEqual(playtest.play_binary(), Path("C:/x/play_test.exe"))
         with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": "", "CARGO_TARGET_DIR": str(self.root)}), \
+                mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
                 mock.patch.object(playtest, "REPOSITORY", self.root), mock.patch.object(playtest, "on_path", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "cargo build"):
                 playtest.play_binary()

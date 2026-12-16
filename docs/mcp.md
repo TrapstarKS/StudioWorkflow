@@ -60,7 +60,7 @@ After editing files, an agent calls `wait_synced` once with every saved path.
 
 `tc/` builds `studioworkflow-tc`, an observer that joins the place's Team Create session directly instead of through the Studio plugin. It speaks the plugin's localhost protocol, so files, merges, history and automatic sync work the same: collaborators' edits land in `studio/ALIAS/Files`, and saved local edits are committed to the live place. The Studio plugin is still what syncs while Studio has the place open. The observer covers the time Studio is closed.
 
-It is built on kiustudio (kiu-net and kiu-engine), a private repository. Without read access to it the build fails, and these tools answer that the binary is not built. With access:
+Windows x64 [setup](setup.md#windows-tools) includes the observer. To build it yourself, you need access to the private kiustudio repository.
 
 ```sh
 cargo build --release --manifest-path tc/Cargo.toml
@@ -100,7 +100,7 @@ For a play test in Studio, `studio action=open` stops the observer, and `studio 
 cargo build --release --manifest-path tools/Cargo.toml
 ```
 
-With `CARGO_TARGET_DIR` set, cargo builds into that folder instead of the crate's `target`. StudioWorkflow looks in both and runs the newest build of each binary. `STUDIOWORKFLOW_TC`, `STUDIOWORKFLOW_PLAY_TEST`, `STUDIOWORKFLOW_RBX_QUERY` and `STUDIOWORKFLOW_LUAU_CHECK` name one explicitly. When a binary is missing or older than its source, the message gives the build command with the checkout's full path and the folder it builds into.
+An explicit path in `STUDIOWORKFLOW_TC`, `STUDIOWORKFLOW_PLAY_TEST`, `STUDIOWORKFLOW_RBX_QUERY` or `STUDIOWORKFLOW_LUAU_CHECK` takes priority. Next comes the matching Windows release in the virtual environment. The packaged observer skips Cargo rebuilds. For source builds, StudioWorkflow picks the newest build in the crate target folders or `CARGO_TARGET_DIR`, then falls back to PATH.
 
 ## Open Cloud
 

@@ -6,7 +6,7 @@ The `play_test` MCP tool plays a place without Roblox Studio and can act as a pl
 {"steps": [{"click": "Reroll", "times": 10}], "watch": {"trait": "player:GetAttribute('Trait')"}}
 ```
 
-`play_test` is built from `tc/` and runs on kiu-engine, which is [not public](../README.md#the-part-you-cannot-build). Without that binary the tool answers that it is not built. After an update, rebuild it (`cargo build --release --manifest-path tc/Cargo.toml`): a binary from before a field existed is reported as such instead of its plain run being taken for a pass.
+Windows x64 [setup](setup.md#windows-tools) installs `play_test`. On other platforms, building from `tc/` requires access to the private kiustudio engine. After an update, refresh the Windows tools or rebuild with `cargo build --release --manifest-path tc/Cargo.toml`. An older binary that ignores a requested field is reported as such.
 
 ## What a pass means
 

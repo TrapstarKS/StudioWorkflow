@@ -23,16 +23,16 @@ flowchart LR
 | Studio plugin and bridge | Two-way script sync, search, bounded reads, checkout and apply, three-way merge, source history | Roblox Studio, Python 3.11+ |
 | Agent integration | A skill for Claude Code and Codex, and an MCP server with tools for status, sync, Studio control and the Studio console | Claude Code or another MCP client |
 | Open Cloud tools | Packages, publishing, server restarts, data stores, game passes, products, badges, bans, Luau on a Roblox server | An Open Cloud API key |
-| Offline tools (`tools/`) | `check_syntax` compiles every script, `rbxl_query` reads `.rbxl` and `.rbxm` files | Rust (`cargo`) |
-| Team Create observer and headless Play (`tc/`) | Sync with Studio closed, live DataModel tools, `play_test` | An engine that is not public, see below |
+| Offline tools (`tools/`) | `check_syntax` compiles every script, `rbxl_query` reads `.rbxl` and `.rbxm` files | Windows x64 setup or Rust |
+| Team Create observer and headless Play (`tc/`) | Sync with Studio closed, live DataModel tools, `play_test` | Windows x64 setup or a private engine build |
 
 The bridge uses only the Python standard library and calls no model and no cloud service. It syncs script sources and a little script metadata. Creating or deleting a file does not create or delete an instance, assets and terrain stay in Studio, and nothing is published unless you run a publish command with `--confirm`.
 
-### The part you cannot build
+### Windows binaries
 
-`tc/` is built on kiustudio (kiu-net and kiu-engine), a private repository. Without read access to it, `cargo build` in `tc/` stops when it downloads the dependencies. `connect`, the live DataModel tools (`explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau`) and `play_test` then answer that the binary is not built.
+On Windows x64, `setup.ps1` downloads the [four tools](https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.0.1/StudioWorkflow-windows-x64.zip) from the matching GitHub Release and checks their SHA-256 archive digest. No Rust installation, GitHub account or kiustudio access is needed. The Studio plugin comes with the checkout and setup configures it locally.
 
-Nothing else depends on it. With Roblox Studio open, sync, search, history, the CLI, Studio control, the Open Cloud tools, `check_syntax` and `rbxl_query` all work.
+On macOS or [without the download](docs/setup.md#windows-tools), the Studio plugin handles sync while Studio is open. The offline tools build from public crates. Building `tc/` from source for Team Create and headless Play requires access to the private kiustudio repository.
 
 ## Install
 
@@ -85,13 +85,13 @@ When you finish, tell me what I still have to do in Roblox Studio.
    ```
 
    This needs the `claude` command on PATH. Without it, leave out `--install` and run the two commands the answer lists in `next`. The tools load in the next Claude Code session opened in the game folder. For another MCP client, register `PYTHON -m studioworkflow.mcp` as a stdio server with `STUDIOWORKFLOW_ROOT` set to the game folder.
-6. If `cargo --version` works, build the offline tools. It takes a few minutes and only `check_syntax` and `rbxl_query` need it, so skip it when Rust is not installed.
+6. On Windows x64, check that setup reported `Windows tools ready`. For a failed download, follow [Windows tools](docs/setup.md#windows-tools). On other platforms, if Cargo is installed, build the two offline tools. Skip this when Rust is unavailable.
 
    ```sh
    cargo build --release --manifest-path tools/Cargo.toml
    ```
 
-   Do not build `tc/`. It needs a private engine and fails without access to it.
+   Only build `tc/` when the user has access to the private engine.
 7. Ask whether the user wants packages, publishing or the Open Cloud tools. If so, ask for the path of a file that holds an Open Cloud API key, then:
 
    ```sh
@@ -160,7 +160,7 @@ The Claude Code plugin adds an MCP server. Script reads and edits stay plain fil
 | Offline, built from `tools/` | `check_syntax`, `rbxl_query` |
 | Roblox Studio's own MCP | `studio_tools`, `studio_call` |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
-| Private engine only | `connect`, `disconnect`, `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau`, `play_test` |
+| Team Create and headless Play | `connect`, `disconnect`, `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau`, `play_test` |
 
 A tool that affects live players or spends Robux needs `confirm: true`, and an agent should pass it only when you asked for that action. [Agent tools](docs/mcp.md) explains each group.
 
@@ -187,7 +187,7 @@ git pull --ff-only
 studioworkflow --root GAME_FOLDER update
 ```
 
-`update` reinstalls that game's Studio plugin and skill from the new code and restarts its bridge. Reopen the place when it says the plugin changed. Run `claude-plugin --install` again to refresh the Claude Code plugin, and rebuild `tools/` when it changed. [Uninstall](docs/setup.md#uninstall) removes the plugin and the login startup and keeps your files.
+`update` reinstalls that game's Studio plugin and skill from the new code and restarts its bridge. Reopen the place when it says the plugin changed. Run `claude-plugin --install` again to refresh the Claude Code plugin, and rebuild `tools/` if you build from source and it changed. [Uninstall](docs/setup.md#uninstall) removes the plugin and the login startup and keeps your files.
 
 ## Limits
 
