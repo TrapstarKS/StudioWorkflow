@@ -1,0 +1,618 @@
+//! One viewport per scenario. The simulation is paused while a frame is collected.
+use egui::{Pos2, Rect, Vec2};
+use glam::Vec3;
+use kiu_core::{Doc, Ref, Variant};
+use kiu_render::{Camera, SceneRenderer, scene, wgpu};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shot {
+    focus: Option<String>,
+    from: Option<[f32; 3]>,
+    at: Option<[f32; 3]>,
+    padding: Option<f32>,
+    yaw: Option<f32>,
+    pitch: Option<f32>,
+    hud: Option<bool>,
+    region: Option<[u32; 4]>,
+    element: Option<String>,
+    scale: Option<f32>,
+}
+
+impl Shot {
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        let spec: Self = if value == true {
+            Self::default()
+        } else {
+            serde_json::from_value(value.clone()).map_err(|e| format!("capture needs true or camera options: {e}"))?
+        };
+        if spec.from.is_some() != spec.at.is_some() || spec.from.is_some() && spec.focus.is_some() {
+            return Err("choose focus or both from and at".into());
+        }
+        if spec.element.is_some() && (spec.region.is_some() || spec.hud == Some(false)) {
+            return Err("element requires the HUD and cannot accompany region".into());
+        }
+        if !(1.0..=10.).contains(&spec.padding.unwrap_or(1.15))
+            || !(-89.0..=89.).contains(&spec.pitch.unwrap_or(25.))
+            || !(0.1..=2.).contains(&spec.scale.unwrap_or(1.))
+        {
+            return Err("padding 1–10, pitch -89–89 degrees, scale 0.1–2".into());
+        }
+        if spec.focus.is_none() && (spec.padding.is_some() || spec.yaw.is_some() || spec.pitch.is_some()) {
+            return Err("padding, yaw and pitch require focus".into());
+        }
+        Ok(spec)
+    }
+    pub fn edit(&self) -> bool {
+        (self.focus.is_some() || self.from.is_some()) && self.element.is_none() && self.hud != Some(true)
+    }
+    fn camera(&self, doc: &Doc, aspect: f32) -> Result<Camera, String> {
+        if let Some(path) = &self.focus {
+            let root = resolve(doc, path)?;
+            let mut points = Vec::new();
+            for r in std::iter::once(root).chain(doc.descendants(root)) {
+                if !doc.is_a(r, "BasePart") || doc.is_a(r, "Terrain") {
+                    continue;
+                }
+                let Some(Variant::Vector3(s)) = doc.get_prop(r, "Size") else { continue };
+                let (pos, rot) = scene::cframe_of(&doc.dom, r, "CFrame").unwrap_or((Vec3::ZERO, glam::Mat3::IDENTITY));
+                for i in 0..8 {
+                    let k = |b| if i & b == 0 { -0.5 } else { 0.5 };
+                    points.push(pos + rot * Vec3::new(s.x * k(1), s.y * k(2), s.z * k(4)));
+                }
+            }
+            if points.is_empty() {
+                return Err(format!("{path} has no geometry; choose a Part or Model containing BaseParts"));
+            }
+            return Ok(frame(
+                &points,
+                aspect,
+                self.yaw.unwrap_or(35.),
+                self.pitch.unwrap_or(25.),
+                self.padding.unwrap_or(1.15),
+            ));
+        }
+        if let (Some(from), Some(at)) = (self.from, self.at) {
+            let mut cam = Camera {
+                position: from.into(),
+                ..Default::default()
+            };
+            if cam.position.distance(at.into()) < 0.001 {
+                return Err("from and at must differ".into());
+            }
+            cam.look_at(at.into());
+            return Ok(cam);
+        }
+        let c = doc
+            .service("Workspace")
+            .and_then(|r| match doc.get_prop(r, "CurrentCamera") {
+                Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                _ => doc.find_child_of_class(r, "Camera"),
+            })
+            .ok_or("no current camera; give focus or from/at")?;
+        let (pos, rot) = scene::cframe_of(&doc.dom, c, "CFrame").ok_or("current camera has no CFrame")?;
+        let fov = match doc.get_prop(c, "FieldOfView") {
+            Some(Variant::Float32(v)) => v,
+            _ => 70.,
+        };
+        Ok(Camera::from_cframe(pos, rot, fov))
+    }
+}
+
+fn resolve(doc: &Doc, path: &str) -> Result<Ref, String> {
+    let path = path.strip_prefix("game.").unwrap_or(path);
+    let mut parts = path.split(if path.contains('/') { '/' } else { '.' });
+    if parts.next() != Some("Workspace") {
+        return Err("use Workspace.Model.Part or Workspace/Model/Part".into());
+    }
+    let mut root = doc.service("Workspace").ok_or("no Workspace")?;
+    for name in parts {
+        let mut found = doc.children_of(root).iter().copied().filter(|r| doc.name_of(*r) == name);
+        root = match (found.next(), found.next()) {
+            (Some(r), None) => r,
+            (None, _) => {
+                return Err(format!(
+                    "{path}: missing {name:?} under {}; check spelling or use mode=play for runtime instances",
+                    doc.full_name(root)
+                ));
+            }
+            _ => return Err(format!("{path}: ambiguous {name:?}; target a uniquely named sibling or parent")),
+        };
+    }
+    Ok(root)
+}
+
+fn frame(points: &[Vec3], aspect: f32, yaw: f32, pitch: f32, padding: f32) -> Camera {
+    let min = points.iter().copied().reduce(Vec3::min).unwrap();
+    let max = points.iter().copied().reduce(Vec3::max).unwrap();
+    let center = (min + max) * 0.5;
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    let mut cam = Camera {
+        position: Vec3::new(sy * cp, sp, cy * cp),
+        fov_y_deg: 50.,
+        ..Default::default()
+    };
+    cam.look_at(Vec3::ZERO);
+    let tan = (cam.fov_y_deg.to_radians() * 0.5).tan();
+    let distance = points
+        .iter()
+        .map(|p| {
+            let d = *p - center;
+            let half = (d.dot(cam.right()).abs() / aspect).max(d.dot(cam.up()).abs());
+            (half * padding / tan).max(0.15) - d.dot(cam.forward())
+        })
+        .fold(0.2, f32::max);
+    cam.position = center - cam.forward() * distance;
+    cam
+}
+
+pub struct Session {
+    pub shots: Vec<Value>,
+    pub frames: u32,
+    size: [u32; 2],
+    insets: [f32; 4],
+    dir: PathBuf,
+    deadline: Instant,
+    gpu: Option<Box<Gpu>>,
+}
+impl Session {
+    pub fn new(dir: PathBuf, size: [u32; 2], insets: [f32; 4], deadline: Instant) -> Self {
+        Self {
+            shots: vec![],
+            frames: 0,
+            size,
+            insets,
+            dir,
+            deadline,
+            gpu: None,
+        }
+    }
+    pub fn capture(&mut self, doc: &Doc, spec: &Shot, play: Option<(&kiu_engine::Shared, f64)>) -> Result<Value, String> {
+        let time = play.map(|(_, t)| t);
+        let start = Instant::now();
+        if start >= self.deadline {
+            return Err("real_seconds expired before capture".into());
+        }
+        let [w, h] = self.size;
+
+        let scale = spec.scale.unwrap_or(1.);
+        let size = self.size.map(|v| (v as f32 * scale).round() as u32);
+        if size.iter().any(|v| !(16..=4096).contains(v)) {
+            return Err("scaled viewport must be 16–4096 pixels on each axis".into());
+        }
+        let cam = spec.camera(doc, size[0] as f32 / size[1] as f32)?;
+        if self.gpu.is_none() {
+            self.gpu = Some(Box::new(Gpu::new(self.insets, play.map(|(shared, _)| shared))?))
+        }
+        let gpu = self.gpu.as_mut().unwrap();
+        let init = start.elapsed().as_millis();
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+        let hud = spec.hud.unwrap_or(time.is_some());
+        let containers = if hud {
+            let player = doc.service("Players").and_then(|r| doc.find_child_of_class(r, "Player"));
+            vec![
+                player
+                    .and_then(|p| doc.find_child_of_class(p, "PlayerGui"))
+                    .ok_or("HUD needs PlayerGui in Play")?,
+            ]
+        } else {
+            vec![]
+        };
+        let budget = if self.frames == 0 { 1800 } else { 250 };
+        let until = self.deadline.min(Instant::now() + Duration::from_millis(budget));
+        let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until);
+        let build = start.elapsed().as_millis();
+        if Instant::now() >= self.deadline {
+            return Err("real_seconds expired building the scene".into());
+        }
+        let view = gpu.world.render(&gpu.device, &gpu.queue, size, &cam, &gpu.params);
+        self.frames += 1;
+        let (pixels, region, loading) = gpu.compose(doc, view, area, size, &containers, spec, self.deadline)?;
+        let read = start.elapsed().as_millis();
+        let [x, y, width, height] = region;
+        let path = self.dir.join(format!("frame-{:03}.png", self.frames));
+        use image::ImageEncoder;
+        let file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut writer,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+        std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+        let elapsed = start.elapsed().as_millis();
+        let info = json!({"path":path,"width":width,"height":height,"origin":[x,y],"frame":self.frames,"game_time":time,
+            "ms":{"init":init,"scene":build-init,"draw_read":read-build,"png":elapsed-read,"total":elapsed},
+            "missing":missing,"ui_pending":loading});
+        self.shots.push(info);
+        if Instant::now() > self.deadline {
+            return Err("real_seconds expired during capture".into());
+        }
+        Ok(json!(self.frames))
+    }
+}
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    world: SceneRenderer,
+    meshes: Arc<kiu_mesh::MeshStore>,
+    textures: Arc<kiu_texture::TextureStore>,
+    csg: kiu_csg::CsgStore,
+    bounds: HashMap<u64, (Vec3, Vec3)>,
+    sky: Option<[String; 8]>,
+    effects: kiu_render::effects::Effects,
+    last_time: f32,
+    params: kiu_render::SceneParams,
+    guis: kiu_render::world_gui::WorldGuis,
+    gui: kiu_gui2d::GuiRenderer,
+    ctx: egui::Context,
+    painter: egui_wgpu::Renderer,
+    target: Option<wgpu::Texture>,
+    readback: Option<wgpu::Buffer>,
+}
+impl Gpu {
+    fn new(insets: [f32; 4], shared: Option<&kiu_engine::Shared>) -> Result<Self, String> {
+        let cache = kiu_mesh::fetch::cache_root();
+        let (device, queue) = kiu_render::headless_device().ok_or("no GPU adapter for capture")?;
+        let textures = shared
+            .map(|s| s.texture_store())
+            .unwrap_or_else(|| Arc::new(kiu_texture::TextureStore::new(cache.join("textures"))));
+        let meshes = shared
+            .and_then(|s| s.meshes.lock().clone())
+            .unwrap_or_else(|| Arc::new(kiu_mesh::MeshStore::new(cache.join("meshes"))));
+        kiu_gui2d::set_texture_store(textures.clone());
+        let mut gui = kiu_gui2d::GuiRenderer::new(cache.join("images"));
+        gui.set_device_insets(insets);
+        Ok(Self {
+            world: SceneRenderer::new(&device),
+            meshes,
+            csg: kiu_csg::CsgStore::new(cache.join("csg")),
+            textures,
+            bounds: HashMap::new(),
+            sky: None,
+            effects: kiu_render::effects::Effects::new(),
+            last_time: 0.,
+            params: Default::default(),
+            guis: kiu_render::world_gui::WorldGuis::new(&device),
+            gui,
+            ctx: Default::default(),
+            painter: egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default()),
+            device,
+            queue,
+            target: None,
+            readback: None,
+        })
+    }
+    fn build(&mut self, doc: &Doc) -> scene::SceneBuild {
+        let mut assets = scene::StoreAssets {
+            meshes: &self.meshes,
+            textures: &self.textures,
+            csg: Some(&self.csg),
+            mesh_bounds: &mut self.bounds,
+            device: &self.device,
+            queue: &self.queue,
+            renderer: &mut self.world,
+        };
+        scene::build(&doc.dom, &mut assets, scene::BuildOptions { skip_unions: false })
+    }
+    fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant) -> Value {
+        let generation = |g: &Self| {
+            (
+                g.meshes.generation(),
+                g.textures.generation(),
+                g.csg.generation(),
+                kiu_render::layered::generation(),
+            )
+        };
+        let before = generation(self);
+        let mut b = self.build(doc);
+        let d = &self.device;
+        let q = &self.queue;
+        let materials = scene::uses_2022_materials(&doc.dom);
+        if materials {
+            scene::request_material_textures(&self.textures, &mut self.world, d, q, &b.items);
+        }
+        let pending = || self.meshes.pending() + self.textures.pending() + self.csg.pending() + kiu_render::layered::pending();
+        // A stalled remote asset must not consume the whole budget on every shot.
+        let mut last = generation(self);
+        let mut progress = Instant::now();
+        while pending() > 0 && Instant::now() < until && progress.elapsed() < Duration::from_millis(350) {
+            std::thread::park_timeout(Duration::from_millis(12).min(until.saturating_duration_since(Instant::now())));
+            let current = generation(self);
+            if current != last {
+                progress = Instant::now();
+                last = current;
+            }
+        }
+        let waiting = pending();
+        if generation(self) != before {
+            b = self.build(doc);
+        }
+        let d = &self.device;
+        let q = &self.queue;
+        if materials {
+            scene::request_material_textures(&self.textures, &mut self.world, d, q, &b.items);
+        }
+        self.params = scene::scene_params(&doc.dom);
+        self.params.time = time;
+        let faces = scene::sky_faces(&doc.dom);
+        if self.sky.as_ref() != Some(&faces) {
+            let sky = scene::load_sky_faces(
+                &self.textures,
+                &faces,
+                until.saturating_duration_since(Instant::now()).min(Duration::from_millis(500)),
+            );
+            self.world.set_sky_faces(d, q, sky.as_ref());
+            if sky.is_some() && self.textures.pending() == 0 {
+                self.sky = Some(faces);
+            }
+        }
+        b.items.extend(b.garments.into_iter().map(|g| g.item));
+        self.world.set_items(d, q, &b.items);
+        self.world.set_water_mesh(d, &b.water.0, &b.water.1, &b.water.2);
+        self.world.set_water_cells(&b.water_cells);
+        self.world.set_terrain_mesh(d, &b.terrain);
+        if !b.terrain.indices.is_empty()
+            && let Some((slots, layers)) = scene::terrain_materials(&self.textures, &doc.dom, &b.terrain.used_materials())
+        {
+            self.world.set_terrain_materials(d, q, &slots, &layers);
+        }
+        self.world.set_decals(d, q, &b.decals);
+        self.world.set_lights(d, q, &b.lights);
+        self.effects.collect(&doc.dom);
+        let mut assets = scene::StoreAssets {
+            meshes: &self.meshes,
+            textures: &self.textures,
+            csg: Some(&self.csg),
+            mesh_bounds: &mut self.bounds,
+            device: d,
+            queue: q,
+            renderer: &mut self.world,
+        };
+        self.effects.step(
+            &doc.dom,
+            &mut assets,
+            cam,
+            size[0] as f32 / size[1] as f32,
+            (time - self.last_time).clamp(0., 0.1),
+        );
+        self.last_time = time;
+        self.effects.upload(d, q, &mut self.world, &b.refs);
+        self.guis.collect(doc);
+        self.guis.frame(d, q, &mut self.world, doc, cam, size, &self.params);
+        json!({"meshes":b.missing_meshes,"textures":b.missing_textures,"loading":b.loading,"pending":waiting})
+    }
+
+    fn compose(
+        &mut self,
+        doc: &Doc,
+        view: wgpu::TextureView,
+        area: Rect,
+        size: [u32; 2],
+        containers: &[Ref],
+        spec: &Shot,
+        deadline: Instant,
+    ) -> Result<(Vec<u8>, [u32; 4], usize), String> {
+        let d = &self.device;
+        let q = &self.queue;
+        let id = self.painter.register_native_texture(d, &view, wgpu::FilterMode::Linear);
+        let until = deadline.min(Instant::now() + Duration::from_secs(2));
+        let scale = spec.scale.unwrap_or(1.);
+        self.ctx.set_pixels_per_point(scale);
+        let mut absolute = HashMap::new();
+        let mut pass = 0;
+        let jobs = loop {
+            pass += 1;
+            let raw = egui::RawInput {
+                screen_rect: Some(area),
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_pass(raw, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.image(id, area, Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)), egui::Color32::WHITE);
+                if !containers.is_empty() {
+                    absolute = self.gui.draw(ctx, &p, area, 1., doc, containers).absolute;
+                }
+            });
+            for (key, deltas) in &output.textures_delta.set {
+                for delta in deltas.iter() {
+                    self.painter.update_texture(d, q, *key, delta);
+                }
+            }
+            for key in &output.textures_delta.free {
+                self.painter.free_texture(key)
+            }
+            output.textures_delta.clear();
+            if containers.is_empty() || pass >= 2 && ((!self.gui.fonts_pending() && self.gui.pending_images() == 0) || Instant::now() >= until) {
+                break self.ctx.tessellate(output.shapes, scale);
+            }
+            if pass > 1 {
+                std::thread::park_timeout(Duration::from_millis(16))
+            }
+        };
+        let region = crop(doc, area, spec, &absolute, size);
+        let region = match region {
+            Ok(r) => r,
+            Err(e) => {
+                self.painter.free_texture(&id);
+                return Err(e);
+            }
+        };
+        let [x, y, w, h] = region;
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: size,
+            pixels_per_point: scale,
+        };
+        let mut enc = d.create_command_encoder(&Default::default());
+        let buffers = self.painter.update_buffers(d, q, &mut enc, &jobs, &screen);
+        if self.target.as_ref().is_none_or(|t| [t.width(), t.height()] != size) {
+            self.target = Some(d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("game viewport"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }));
+        }
+        let target = self.target.as_ref().unwrap();
+        let color = target.create_view(&Default::default());
+        {
+            let mut pass = enc
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            self.painter.render(&mut pass, &jobs, &screen);
+        }
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let bytes = u64::from(row) * u64::from(h);
+        if self.readback.as_ref().is_none_or(|b| b.size() < bytes) {
+            self.readback = Some(d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewport readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = self.readback.as_ref().unwrap();
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..target.as_image_copy()
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        q.submit(buffers.into_iter().chain([enc.finish()]));
+        self.painter.free_texture(&id);
+        let slice = buffer.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        d.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(deadline.saturating_duration_since(Instant::now())),
+        })
+        .map_err(|e| format!("GPU timeout: {e:?}"))?;
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        {
+            let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
+            for line in mapped.chunks_exact(row as usize) {
+                pixels.extend_from_slice(&line[..(w * 4) as usize]);
+            }
+        }
+        buffer.unmap();
+        Ok((pixels, region, self.gui.pending_images()))
+    }
+}
+
+fn crop(doc: &Doc, area: Rect, spec: &Shot, absolute: &HashMap<Ref, Rect>, size: [u32; 2]) -> Result<[u32; 4], String> {
+    let rect = if let Some(name) = &spec.element {
+        let suffix = format!(".{name}");
+        let mut matches = absolute
+            .iter()
+            .filter(|(r, b)| b.intersects(area) && doc.full_name(**r).ends_with(&suffix));
+        let (_, rect) = matches.next().ok_or_else(|| format!("no visible UI element {name:?}"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous element {name:?}; use a longer path"));
+        }
+        rect.intersect(area)
+    } else if let Some([x, y, w, h]) = spec.region {
+        let rect = Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32));
+        if !area.contains_rect(rect) {
+            return Err("region outside viewport".into());
+        }
+        rect
+    } else {
+        return Ok([0, 0, size[0], size[1]]);
+    };
+    let scale = spec.scale.unwrap_or(1.);
+    let x = (rect.left() * scale).floor() as u32;
+    let y = (rect.top() * scale).floor() as u32;
+    let w = ((rect.right() * scale).ceil() as u32).min(size[0]).saturating_sub(x);
+    let h = ((rect.bottom() * scale).ceil() as u32).min(size[1]).saturating_sub(y);
+    if w == 0 || h == 0 {
+        return Err("capture region is empty".into());
+    }
+    Ok([x, y, w, h])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn camera_keeps_even_deep_corners_inside_padding() {
+        let points = [Vec3::new(-4., -2., -12.), Vec3::new(2., 9., 8.), Vec3::new(12., 2., -8.)];
+        for aspect in [0.5, 1., 2.] {
+            let cam = frame(&points, aspect, 130., -14., 1.25);
+            for point in points {
+                let p = cam.view_proj(aspect).project_point3(point);
+                assert!(p.x.abs() <= 0.801 && p.y.abs() <= 0.801 && p.z > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_targets_fail_before_device_creation() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let ws = doc.service("Workspace").unwrap();
+        for name in ["Same", "Same", "Empty"] {
+            doc.insert_builder(kiu_core::InstanceBuilder::new("Model").with_name(name), ws);
+        }
+        for (name, why) in [("Missing", "missing"), ("Same", "ambiguous"), ("Empty", "no geometry")] {
+            let shot = Shot::parse(&json!({"focus":format!("Workspace.{name}")})).unwrap();
+            assert!(shot.camera(&doc, 1.).unwrap_err().contains(why));
+        }
+        for invalid in [
+            json!({"from":[0,1,2]}),
+            json!({"padding":0}),
+            json!({"element":"b","hud":false}),
+            json!({"path":"a"}),
+        ] {
+            assert!(Shot::parse(&invalid).is_err());
+        }
+    }
+}

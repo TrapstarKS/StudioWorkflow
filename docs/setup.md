@@ -43,7 +43,7 @@ With an explicit `--place`, setup never prompts for an Open Cloud key. To config
 
 On Windows x64, `setup.ps1` installs `luau_check.exe`, `rbx_query.exe`, `studioworkflow-tc.exe` and `play_test.exe` in the checkout's virtual environment. It verifies the ZIP against the SHA-256 pinned in `studioworkflow/prebuilt.py` before extracting the tools. The same package is reused across games. Setup never connects to Team Create or starts a Play test.
 
-To retry only the download, run the first command below from the checkout. If you have a local copy of the [release ZIP](https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.0.1/StudioWorkflow-windows-x64.zip), use the second command instead. Both use the same checksum. If setup stopped before configuring the game, repeat the original setup command afterwards.
+To retry only the download, run the first command below from the checkout. If you have a local copy of the [release ZIP](https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.1.0/StudioWorkflow-windows-x64.zip), use the second command instead. Both use the same checksum. If setup stopped before configuring the game, repeat the original setup command afterwards.
 
 ```powershell
 .\.venv\Scripts\python.exe -m studioworkflow.prebuilt
@@ -137,6 +137,18 @@ studioworkflow --root GAME_FOLDER update
 On Windows x64, run `.\.venv\Scripts\python.exe -m studioworkflow.prebuilt` after upgrading the package to refresh the tools. Run `update` in each game (or call the MCP `update` tool). It reinstalls that game's Studio plugin and skill from the current code and restarts its bridge. Reopen the place in Studio when the answer has `plugin_updated`. `status` and `doctor` warn when a running bridge or the installed plugin comes from another copy or version, which happens when several checkouts serve different games.
 
 After an update also run `studioworkflow claude-plugin --install` if you use the Claude Code plugin, and rebuild `tools/` if you build from source and it changed.
+
+### Updating visual Play on macOS
+
+On a Mac with Rust and read access to kiustudio, run these commands from the updated checkout to build the native tools one at a time. The Windows ZIP is specific to Windows x64.
+
+```sh
+cargo build --locked --release -j 1 --manifest-path tc/Cargo.toml --bin play_test --bin studioworkflow-tc
+cargo build --locked --release -j 1 --manifest-path tools/Cargo.toml
+SW_TEST_GPU=1 .venv/bin/python -m unittest discover -s tests -p test_playtest.py -k VisualPlayTest
+```
+
+The visual tests use a disposable place and require a GPU. Restart your MCP client after updating. If you previously staged a [workspace-specific Play binary](mcp.md#workspace-specific-play-binary), replace it too or remove the override. Check the `binary` field in the visual run's `report.json` to see which executable ran.
 
 ## Uninstall
 

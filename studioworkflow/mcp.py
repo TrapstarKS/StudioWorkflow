@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1155,7 +1156,7 @@ def play_request(a, path):
     return request
 
 
-def saved_place(game, key):
+def saved_place(game, key, *, visual=False):
     """Returns (file, origin, download to run on the job thread or None)."""
     from . import packages, studio
     try:
@@ -1168,12 +1169,14 @@ def saved_place(game, key):
     if not status.get("safe_to_close", True):
         origin["caution"] = (f"script edits sent {status.get('last_script_edit_seconds_ago')} s ago are newer than this "
                              "saved version (Studio autosaves a Team Create place every few minutes)")
-    folder = game.state / "play"
+    folder = game.state / ("captures/saved" if visual else "play")
     folder.mkdir(parents=True, exist_ok=True)
     stem = f"{key}-saved-v{version}"
-    for kept in folder.glob(f"{key}-saved-v*"):
-        if kept.stem == stem and kept.suffix in (".rbxl", ".rbxlx"):
-            return kept, origin, None
+    caches = (folder, game.state / "play") if visual else (folder,)
+    for cache in caches:
+        for kept in cache.glob(f"{key}-saved-v*"):
+            if kept.stem == stem and kept.suffix in (".rbxl", ".rbxlx"):
+                return kept, origin, None
     target = folder / f"{stem}.rbxl"
 
     def download(job):
@@ -1182,18 +1185,26 @@ def saved_place(game, key):
         except (ValueError, RuntimeError, OSError, KeyError) as error:
             raise RuntimeError(f"Could not download the saved place (v{version}): {error}") from error
         final = target if data.startswith(b"<roblox!") else target.with_suffix(".rbxlx")
-        for old in folder.glob(f"{key}-saved-v*"):
-            with contextlib.suppress(OSError):
-                old.unlink()
-        part = final.with_name(final.name + ".part")
-        part.write_bytes(data)
-        os.replace(part, final)
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as temporary:
+            part = Path(temporary.name)
+        try:
+            part.write_bytes(data)
+            # A concurrent reader may already have opened this immutable version on Windows.
+            with contextlib.suppress(FileExistsError):
+                os.rename(part, final)
+            if not visual:
+                for old in folder.glob(f"{key}-saved-v*"):
+                    if old != final and old.suffix in (".rbxl", ".rbxlx"):
+                        with contextlib.suppress(OSError):
+                            old.unlink()
+        finally:
+            part.unlink(missing_ok=True)
         job.request["file"] = str(final)
 
     return target, origin, download
 
 
-def play_place(game, a):
+def play_place(game, a, *, visual=False):
     """Returns (place file, profile key, origin or None, export to keep or drop afterwards, prepare step or None)."""
     source = a.get("source")
     if a.get("file"):
@@ -1210,7 +1221,7 @@ def play_place(game, a):
         raise ToolError("source must be live, saved or last")
     key = game.place(a.get("place"))
     if source == "saved":
-        path, origin, download = saved_place(game, key)
+        path, origin, download = saved_place(game, key, visual=visual)
         return path, key, origin, None, download
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
@@ -1260,8 +1271,12 @@ def forget_old_plays():
 
 
 def cancel_plays():
-    for job in list(PLAYS.values()):
+    jobs = list(PLAYS.values())
+    for job in jobs:
         job.cancel()
+    for job in jobs:
+        if job.process is not None:
+            job.wait(5)
 
 
 atexit.register(cancel_plays)
@@ -1337,7 +1352,14 @@ def tool_play_test(game, a):
         return play_answer(run_id, job, wait, a.get("report") == "full")
     if a.get("cancel"):
         raise ToolError("cancel needs run_id")
-    path, key, origin, exported, prepare = play_place(game, a)
+    steps = a.get("steps")
+    visual = isinstance(steps, list) and any(isinstance(step, dict) and "capture" in step for step in steps)
+    if visual:
+        if not a.get("file") and a.get("source") != "saved":
+            raise ToolError('captures need file or source="saved"')
+        if any(a.get(k) for k in ("allow_http", "seed_from_real", "profile", "user", "players")):
+            raise ToolError("captures require a signed-out player without HTTP, profiles or seeds")
+    path, key, origin, exported, prepare = play_place(game, a, visual=visual)
     job = None
     try:
         request = play_request(a, path)
@@ -1381,6 +1403,13 @@ def tool_play_test(game, a):
                 if origin is not None:
                     job.result["place_source"] = origin
 
+        binary = playtest.workspace_binary(game.root)
+        if binary.is_file() and not os.environ.get("STUDIOWORKFLOW_PLAY_TEST"):
+            request["_binary"] = str(binary)
+        if visual:
+            folder = game.state / "captures"
+            folder.mkdir(parents=True, exist_ok=True)
+            request["capture_dir"] = tempfile.mkdtemp(dir=folder, prefix="run-")
         job = playtest.Job(request, finish, prepare)
     except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         raise ToolError(str(error)) from error
@@ -1719,6 +1748,9 @@ TOOLS = {
                   "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
                   "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
                   "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
+                  'VISUAL: use file or source="saved" with {"capture":true} steps for viewport PNGs in visual.captures. '
+                  '{"capture":{"focus":"Workspace.Map.Sign"}} alone skips Play. Set mode="play" for runtime targets. '
+                  'Use click_3d with the player camera and expect before the next capture. No window. Without captures the GPU stays off. '
                   "SCRIPTED RUN (any of the fields below): acts as the player, stepped at 60 Hz faster than real time "
                   "(the game's clocks follow). steps = actions in order, one per object, stopping at the first that "
                   'fails: {"click": button text/name/path} {"prompt": ActionText/name} {"fire": remote, "args": [..]} '
@@ -1730,7 +1762,7 @@ TOOLS = {
                   "says what changed. Luau sees player, gui, character; here probe runs after the steps. "
                   'until = Luau stop condition; speed = "max" or game seconds per real second (time.speed_achieved '
                   "says what a heavy place really reached). "
-                  "device = phone|tablet|pc|laptop|console|WxH [portrait] or a list (one run each), with a GUI audit: "
+                  "device = phone|tablet|pc|laptop|console|WxH [portrait] or a list (one run each), with a GUI audit outside visual runs: "
                   'cut off screen, text that does not fit, overlaps ({"layout": true} audits at a step). '
                   'players = how many or which users; "as": 2 in a step acts as the second, Luau sees p1..pN. '
                   "LONG RUNS: the call waits up to wait s and then answers running + run_id while the run goes on; call "
@@ -1750,7 +1782,10 @@ TOOLS = {
                    "allow_http": B, "profile": S, "reset_profile": B, "user": S, "limit": N, "seed_from_real": B,
                    "seed": {"type": "array", "items": O,
                             "description": 'entries to copy, e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]'},
-                   "steps": {"type": "array", "items": O, "description": 'e.g. [{"click": "Reroll", "times": 10}]'},
+                   "mode": {**S, "enum": ["edit", "play"], "description": "Focus-only captures default to Edit. Use play for runtime targets."},
+                   "steps": {"type": "array", "items": O, "description": 'Ordered actions, including click (text, path or [x,y]), click_3d (Workspace path), '
+                             'capture: true or {focus, yaw, pitch, padding, from, at, hud, region:[x,y,w,h], element, scale}. '
+                             'Captures need file or source=saved. Assert outcomes with expect before capture.'},
                    "watch": {"description": 'values to follow: {"trait": "player:GetAttribute(\'Trait\')"}'},
                    "until": {**S, "description": "Luau condition that ends the run, e.g. workspace:GetAttribute('Wave') >= 5"},
                    "speed": {"description": '"max" (default) or game seconds per real second (1 = real time)'},

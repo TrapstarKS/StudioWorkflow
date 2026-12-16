@@ -36,7 +36,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Roblox Studio's own MCP | `studio_tools` (`names_only` for just the names), `studio_call` (fills `studio_id` for the place) |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Team Create observer | `connect`, `disconnect`, `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau` |
-| Headless Play | `play_test`, see [headless Play tests](play-test.md) |
+| Headless Play and Edit captures | `play_test`, see [viewport PNGs](play-test.md#viewport-captures) |
 
 The offline tools need the binaries from `tools/`. The last two groups need the ones from `tc/`, which most people cannot build. See [binaries](#binaries).
 
@@ -116,3 +116,8 @@ The Open Cloud tools use the key configured with `init --package-key-file` ([set
 | `bans` | `universe.user-restriction:*` |
 | `badges` | `legacy-universe.badge:*` |
 | `packages` | `asset:read`, `asset:write` |
+
+
+### Workspace-specific Play binary
+
+To stage a release for one workspace, copy the release `play_test` to the path returned by `studioworkflow.playtest.workspace_binary(root)` in the MCP user's home directory. It is keyed by the resolved workspace path. The MCP checks this location before normal Cargo discovery. An explicit `STUDIOWORKFLOW_PLAY_TEST` takes precedence. Remove that one staged file to resume normal discovery. A visual report records the executable in its on-disk log.

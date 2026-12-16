@@ -30,7 +30,7 @@ The bridge uses only the Python standard library and calls no model and no cloud
 
 ### Windows binaries
 
-On Windows x64, `setup.ps1` downloads the [four tools](https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.0.1/StudioWorkflow-windows-x64.zip) from the matching GitHub Release and checks their SHA-256 archive digest. No Rust installation, GitHub account or kiustudio access is needed. The Studio plugin comes with the checkout and setup configures it locally.
+On Windows x64, `setup.ps1` downloads the [four tools](https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.1.0/StudioWorkflow-windows-x64.zip) from the matching GitHub Release and checks their SHA-256 archive digest. No Rust installation, GitHub account or kiustudio access is needed. The Studio plugin comes with the checkout and setup configures it locally.
 
 On macOS or [without the download](docs/setup.md#windows-tools), the Studio plugin handles sync while Studio is open. The offline tools build from public crates. Building `tc/` from source for Team Create and headless Play requires access to the private kiustudio repository.
 
@@ -164,6 +164,24 @@ The Claude Code plugin adds an MCP server. Script reads and edits stay plain fil
 | Team Create and headless Play | `connect`, `disconnect`, `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau`, `play_test` |
 
 A tool that affects live players or spends Robux needs `confirm: true`, and an agent should pass it only when you asked for that action. [Agent tools](docs/mcp.md) explains each group.
+
+### Viewport PNGs
+
+[Visual steps](docs/play-test.md#viewport-captures) reuse the isolated `play_test` process. Only a capture initializes the GPU. No window or desktop input is involved.
+
+A game with a Shop button and a ShopPanel directly under PlayerGui can check the transition in one `play_test` call.
+
+```json
+{"source":"saved","steps":[{"capture":true},{"click":"Shop","on":"client","expect":"gui.ShopPanel.Visible"},{"capture":true}]}
+```
+
+For a Part or Model already in the file, this call frames it in Edit.
+
+```json
+{"file":"sample.rbxl","steps":[{"capture":{"focus":"Workspace.Map.Sign","padding":1.2}}]}
+```
+
+Read `visual.captures` for paths, dimensions and timings. Use `mode: "play"` for a runtime target.
 
 ## When something is wrong
 

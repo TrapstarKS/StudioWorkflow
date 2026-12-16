@@ -7,6 +7,9 @@
 //! The Luau helpers run in the game's VMs, keep no global state, and are sent on one line ahead of
 //! the caller's code so its line numbers stay right.
 
+#[path = "visual.rs"]
+mod visual;
+
 use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
 use kiu_engine::Emulation;
@@ -43,6 +46,7 @@ const UNMEASURED: &str = "not measured (see not_covered)";
 
 /// Any of these makes a play_test request scripted.
 pub const FIELDS: &[&str] = &[
+    "mode",
     "steps",
     "watch",
     "report",
@@ -79,6 +83,9 @@ enum Wait {
 
 #[derive(Clone, Debug)]
 enum Action {
+    Capture(visual::Shot),
+    Point([f64; 2]),
+    World(String),
     Click(String),
     Prompt(String),
     Fire { remote: String, args: String },
@@ -93,6 +100,9 @@ enum Action {
 impl Action {
     fn field(&self) -> &'static str {
         match self {
+            Action::Capture(_) => "capture",
+            Action::Point(_) => "click",
+            Action::World(_) => "click_3d",
             Action::Click(_) => "click",
             Action::Prompt(_) => "prompt",
             Action::Fire { .. } => "fire",
@@ -107,6 +117,9 @@ impl Action {
 
     fn label(&self) -> Value {
         match self {
+            Action::Capture(_) => json!(true),
+            Action::Point(p) => json!(p),
+            Action::World(path) => json!(path),
             Action::Click(text) | Action::Prompt(text) | Action::Run(text) => json!(clip(text, 80)),
             Action::Fire { remote, .. } => json!(remote),
             Action::Key { key, .. } => json!(key),
@@ -140,6 +153,8 @@ pub struct Device {
 }
 
 pub struct Plan {
+    output: Option<PathBuf>,
+    edit: bool,
     steps: Vec<Step>,
     until: Option<String>,
     // game seconds per real second; None is as fast as possible
@@ -156,6 +171,8 @@ pub struct Plan {
 }
 
 const ACTIONS: &[&str] = &[
+    "capture",
+    "click_3d",
     "click",
     "prompt",
     "fire",
@@ -258,6 +275,9 @@ impl Step {
         let value = &item[*action];
         let hold = || if item["hold"].is_null() { Ok(0.0) } else { number_of(&item["hold"], "hold (seconds)", 0.0, 60.0) };
         let action = match *action {
+            "capture" => Action::Capture(visual::Shot::parse(value).map_err(&at)?),
+            "click_3d" => Action::World(name_of(value, "click_3d", "Workspace.Model.Part").map_err(&at)?),
+            "click" if value.is_array() => Action::Point(serde_json::from_value(value.clone()).map_err(|_| at("click coordinates are [x,y]".into()))?),
             "click" => Action::Click(name_of(value, "click", "a button's name, path or text, like \"Reroll\"").map_err(&at)?),
             "prompt" => Action::Prompt(name_of(value, "prompt", "a ProximityPrompt's ActionText, ObjectText, name or path").map_err(&at)?),
             "fire" => {
@@ -307,6 +327,9 @@ impl Step {
             Value::Bool(flag) => *flag,
             other => return Err(at(format!("optional is true or false, not {other}"))),
         };
+        if matches!(action, Action::Capture(_)) && (expect.is_some() || after.is_some()) {
+            return Err(at("put wait or expect on the preceding step to check state before capture".into()));
+        }
         Ok(Step { action, after, player, times, every, expect, timeout, side, optional })
     }
 
@@ -442,7 +465,28 @@ impl Plan {
             None => None,
         };
         let limit = request["limit"].as_u64().unwrap_or(30).clamp(1, 500) as usize;
+        let captures: u64 = steps.iter().filter(|s| matches!(s.action, Action::Capture(_))).map(|s| u64::from(s.times)).sum();
+        if captures > 100 {
+            return Err("at most 100 captures per run".into());
+        }
+        let visual = captures > 0;
+        let can_edit = visual && until.is_none() && probe.is_none() && watch.is_empty() &&
+            steps.iter().all(|s| matches!(&s.action, Action::Capture(shot) if shot.edit())
+                && s.expect.is_none() && s.after.is_none() && s.every.is_none() && !s.optional);
+        let edit = match &request["mode"] {
+            Value::Null => can_edit,
+            mode if mode == "play" => false,
+            mode if mode == "edit" && can_edit => true,
+            _ => return Err("mode must be play or edit (only focus or from/at captures without gameplay)".into()),
+        };
+        let output = if visual {
+            if players != 1 || devices.len() != 1 || request["allow_http"] == true || !request["profile_dir"].is_null() || !request["user"].is_null() || !request["players"].is_null() {
+                return Err("captures use one device and one signed-out player, without profiles or HTTP".into());
+            }
+            Some(PathBuf::from(request["capture_dir"].as_str().ok_or("capture_dir required; update StudioWorkflow")?))
+        } else { None };
         Ok(Plan {
+            output, edit,
             steps,
             until,
             speed,
@@ -1396,6 +1440,7 @@ struct Watched {
 }
 
 struct Run<'a> {
+    visual: Option<visual::Session>,
     plan: &'a Plan,
     players: &'a [Player],
     shared: Arc<Shared>,
@@ -1769,7 +1814,10 @@ impl<'a> Run<'a> {
     // x, y as scripts read them (AbsolutePosition); a finger on touch devices, else left mouse
     fn press(&mut self, player: usize, x: f64, y: f64) {
         let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
-        let (x, y) = (x as f32, y as f32 + top);
+        self.viewport_press(player, x as f32, y as f32 + top);
+    }
+
+    fn viewport_press(&mut self, player: usize, x: f32, y: f32) {
         if self.touch() {
             self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::Begin, x, y, processed: false });
             self.advance(1);
@@ -2104,6 +2152,23 @@ impl<'a> Run<'a> {
 
     fn act(&mut self, step: &Step) -> Outcome {
         match &step.action {
+            Action::Capture(spec) => {
+                let now = self.now();
+                let doc = self.shared.model.read();
+                match self.visual.as_mut().unwrap().capture(doc.active(), spec, Some((&self.shared, now))) {
+                    Ok(frame) => Outcome { value: Some(frame), ..Outcome::done() },
+                    Err(error) => Outcome::fail(error),
+                }
+            }
+            Action::Point([x, y]) => {
+                let [w,h] = *self.shared.viewport.lock();
+                if !(0.0..w as f64).contains(x) || !(0.0..h as f64).contains(y) {
+                    return Outcome::fail("click outside viewport");
+                }
+                self.viewport_press(step.player, *x as f32, *y as f32);
+                Outcome::done()
+            }
+            Action::World(path) => self.click_world(step, path),
             Action::Click(query) => self.click(step, query),
             Action::Prompt(query) => self.prompt(step, query),
             Action::Fire { remote, args } => self.fire(step, remote, args),
@@ -2179,7 +2244,7 @@ impl<'a> Run<'a> {
         self.sample();
         let started = self.watched.clone();
         self.base = None;
-        let quiet = matches!(step.action, Action::Wait(_) | Action::Layout(_));
+        let quiet = matches!(step.action, Action::Wait(_) | Action::Layout(_) | Action::Capture(_));
         let every = step.every.unwrap_or(if quiet { 0.0 } else { SETTLE });
         let mut outcome = Outcome::done();
         let mut done = 0;
@@ -2300,6 +2365,7 @@ impl<'a> Run<'a> {
 }
 
 struct Played {
+    visual: Option<Value>,
     device: Option<String>,
     ok: bool,
     steps: Vec<Value>,
@@ -2320,6 +2386,7 @@ struct Played {
 }
 
 fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage) -> Result<Played, String> {
+    let startup = Instant::now();
     let shared = Shared::new(Model::new(doc, None));
     {
         let mut settings = shared.settings.lock();
@@ -2333,6 +2400,11 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
     if let Some(device) = device {
         shared.set_viewport_size(device.view);
         shared.set_emulation(device.emulation);
+    } else if plan.output.is_some() {
+        shared.set_viewport_size([1280., 720.]);
+    }
+    if plan.output.is_some() {
+        *shared.meshes.lock() = Some(Arc::new(kiu_mesh::MeshStore::new(kiu_mesh::MeshStore::default_cache_dir())));
     }
     let engine = Engine::start(shared.clone());
     let extra_players = stage.players[1..].iter().map(|p| PlayIdentity { user_id: p.user_id, name: p.name.clone(), display_name: p.name.clone(), avatar: None }).collect();
@@ -2344,12 +2416,14 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         extra_players,
         ..Default::default()
     })?;
+    let play_ms = startup.elapsed().as_millis();
     let mut run = Run {
+        visual: plan.session(device, startup),
         plan,
         players: &stage.players,
         shared: shared.clone(),
         engine,
-        started: Instant::now(),
+        started: if plan.output.is_some() { startup } else { Instant::now() },
         frames: 0,
         cap: plan.seconds,
         cursor: 0,
@@ -2371,7 +2445,12 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         if run.kicked.iter().any(|kick| kick.stops(step.player)) {
             break;
         }
-        let (ok, entry) = run.step(index, step);
+        let start = Instant::now();
+        let (ok, mut entry) = run.step(index, step);
+        if let Some(v) = &run.visual {
+            entry["ms"] = json!(start.elapsed().as_millis());
+            entry["frames"] = json!(v.frames);
+        }
         let why = entry["why"].as_str().unwrap_or("it failed").to_string();
         steps.push(entry);
         if !ok && !step.optional {
@@ -2422,7 +2501,7 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         _ => None,
     };
     let layout = match device {
-        Some(_) if run.stop.is_none() => Some(run.audit(0, "").unwrap_or_else(|error| json!({ "error": error }))),
+        Some(_) if run.stop.is_none() && run.visual.is_none() => Some(run.audit(0, "").unwrap_or_else(|error| json!({ "error": error }))),
         _ => None,
     };
     // if a layout step already listed the same issues, point at it instead of repeating them
@@ -2438,6 +2517,7 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
     let layout_gaps = if audited { layout_gaps(&shared) } else { Vec::new() };
     let ok = failed.is_none() && run.kicked.is_empty() && !matches!(until, Some(Err(_))) && !matches!(run.stop, Some(Stop::Budget) | Some(Stop::Engine(_)));
     Ok(Played {
+        visual: run.visual.map(|v| json!({"mode":"play","frames":v.frames,"captures":v.shots,"play_ms":play_ms})),
         device: device.map(|d| d.label.clone()),
         ok,
         steps,
@@ -2684,13 +2764,17 @@ fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
             out.insert("engine_gaps".into(), json!({ "total": gap_total, "top": top }));
         }
     }
+    if let Some(visual) = &played.visual {
+        out.insert("visual".into(), visual.clone());
+        if let Some((i,_)) = played.failed {out.insert("failed_step".into(),json!(i));}
+    }
     Value::Object(out)
 }
 
 // what still needs a real Studio test
 fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
     let mut out = vec![
-        "visuals, sounds, animations: nothing is drawn or played".to_string(),
+        if plan.output.is_some() { "visuals: Kiu renderer, no Roblox CoreGui or audio; unavailable assets may be missing" } else { "visuals, sounds, animations: nothing is drawn or played" }.to_string(),
         "replication: server and clients share one DataModel (what a client must not see or change, lag, network ownership)".to_string(),
         "Roblox services: real DataStores (local here), purchases, badges, teleports, chat filter".to_string(),
     ];
@@ -2735,6 +2819,11 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
     let plan = Plan::parse(request, stage.players.len())?;
+    let started = Instant::now();
+    if plan.edit {
+        return plan.inspect(&load()?, started);
+    }
+    let mut load_ms = 0;
     // one run per device, all from the same saves: the first on the data folder, the rest on copies
     // taken before it
     let base = stage.temp.join("device-base");
@@ -2747,7 +2836,9 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
         if index > 0 && base.is_dir() {
             copy_folder(&base, &data_dir).map_err(|e| format!("cannot copy the play data for {}: {e}", device.as_ref().map_or("a device", |d| d.label.as_str())))?;
         }
-        runs.push(play_once(&plan, device.as_ref(), load()?, &data_dir, stage)?);
+        let doc = load()?;
+        load_ms = started.elapsed().as_millis();
+        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage)?);
     }
     let mut report = if let [only] = runs.as_slice() {
         run_json(&plan, only, stage)
@@ -2777,6 +2868,111 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
             names.join(", ")
         ));
     }
+    if plan.output.is_some() {
+        report["visual"]["load_ms"] = json!(load_ms);
+    }
     report["not_covered"] = json!(not_covered(&plan, &runs, stage));
     Ok(report)
 }
+
+impl Plan {
+    fn session(&self, device: Option<&Device>, started: Instant) -> Option<visual::Session> {
+        let dir = self.output.clone()?;
+        let size = device.map_or([1280,720], |d| d.view.map(|v| v as u32));
+        let insets = device.map_or([0.;4], |d| d.emulation.insets);
+        Some(visual::Session::new(dir, size, insets, started + Duration::from_secs_f64(self.real)))
+    }
+
+    fn inspect(&self, doc: &Doc, started: Instant) -> Result<Value, String> {
+        let load_ms = started.elapsed().as_millis();
+        let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
+        let mut failed = None;
+        let mut reason = "Edit captures complete".to_string();
+        'steps: for (i, step) in self.steps.iter().enumerate() {
+            let Action::Capture(spec) = &step.action else {unreachable!()};
+            for _ in 0..step.times {
+                if let Err(error) = session.capture(doc, spec, None) {
+                    failed = Some(i+1);
+                    reason = error;
+                    break 'steps;
+                }
+            }
+        }
+        Ok(json!({"ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
+            "time":{"real":round(started.elapsed().as_secs_f64()),"played":0},
+            "visual":{"mode":"edit","frames":session.frames,"captures":session.shots,"load_ms":load_ms}}))
+    }
+}
+
+impl Run<'_> {
+    fn click_world(&mut self, step: &Step, path: &str) -> Outcome {
+        let token = engine::token();
+        let setup = self.env(step.player);
+        let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
+        let code = WORLD_CLICK.replace("@TOP@", &top.to_string()).replace("@TOKEN@", &luau_string(&token)).replace("@PATH@", &luau_string(path));
+        let point = match self.ask(Side::Client, step.player, &setup, &code, STEP_TIMEOUT) {
+            Ok(v) => v,
+            Err(e) => return Outcome::fail(e),
+        };
+        let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) else {
+            return Outcome::fail(point["error"].as_str().unwrap_or("could not project target"));
+        };
+        self.viewport_press(step.player, x as f32, y as f32);
+        match self.fired(&token, 6) {
+            Some(hit) if hit.starts_with("hit ") => Outcome {target:Some(hit[4..].into()),value:Some(json!([x,y])),..Outcome::done()},
+            Some(error) => Outcome::fail(error),
+            None => Outcome::fail("no input reached the client"),
+        }
+    }
+}
+
+const WORLD_CLICK: &str = r#"
+local path = @PATH@
+local parts = string.split(string.gsub(path, "/", "."), ".")
+if parts[1] ~= "Workspace" then return {error = "use Workspace.Model.Part"} end
+local target = workspace
+for i = 2, #parts do
+    local found
+    for _, child in target:GetChildren() do
+        if child.Name == parts[i] then
+            if found then return {error = "ambiguous path at " .. parts[i]} end
+            found = child
+        end
+    end
+    if not found then return {error = "missing child " .. parts[i]} end
+    target = found
+end
+local position
+if target:IsA("BasePart") then
+    position = target.Position
+elseif target:IsA("Model") and target:FindFirstChildWhichIsA("BasePart", true) then
+    position = target:GetBoundingBox().Position
+else
+    return {error = "choose a Part or Model with geometry"}
+end
+local camera = workspace.CurrentCamera
+local point, visible = camera:WorldToViewportPoint(position)
+if not visible or point.Z <= 0 then return {error = "target offscreen or behind camera"} end
+local filter = RaycastParams.new()
+filter.FilterDescendantsInstances = {character}
+local function check(x, y)
+    local ray = camera:ViewportPointToRay(x, y)
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 2048, filter)
+    if not hit then return "no hit at projected center; choose a queryable Part" end
+    if hit.Instance ~= target and not hit.Instance:IsDescendantOf(target) then
+        return "occluded by " .. hit.Instance:GetFullName()
+    end
+    return "hit " .. hit.Instance:GetFullName()
+end
+local result = check(point.X, point.Y)
+if string.sub(result, 1, 4) ~= "hit " then return {error = result} end
+local connection
+connection = game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        connection:Disconnect()
+        local p = input.Position
+        print(@TOKEN@ .. (if processed then "input consumed by UI" else check(p.X, p.Y + @TOP@)))
+    end
+end)
+return {x = point.X, y = point.Y}
+"#;

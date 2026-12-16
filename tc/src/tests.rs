@@ -1370,9 +1370,9 @@ long.Parent = layout
     #[test]
     fn a_request_with_a_mistake_is_refused_with_what_to_fix() {
         for (request, expected) in [
-            (json!({ "steps": [{ "clik": "Reroll" }] }), "step 1: \"clik\" is not a step field (did you mean \"click\"?); actions: click, prompt, fire, key, action, text, wait, run, layout"),
+            (json!({ "steps": [{ "clik": "Reroll" }] }), "step 1: \"clik\" is not a step field (did you mean \"click\"?); actions: capture, click_3d, click, prompt, fire, key, action, text, wait, run, layout"),
             (json!({ "steps": [{ "click": "A" }, { "click": "A", "prompt": "B" }] }), "step 2: 2 actions (click, prompt); use one per step"),
-            (json!({ "steps": [{ "times": 3 }] }), "step 1: no action; use one of click, prompt, fire"),
+            (json!({ "steps": [{ "times": 3 }] }), "step 1: no action; use one of capture, click_3d, click, prompt, fire"),
             (json!({ "steps": [{ "click": "A", "args": [1] }] }), "step 1: \"args\" goes with fire, not with \"click\""),
             (json!({ "steps": [{ "as": 2, "click": "A" }] }), "step 1: as is player 2 but this run has 1; add \"players\": 2 to the request"),
             (json!({ "steps": [{ "run": "return (" }] }), "step 1: run does not compile: "),

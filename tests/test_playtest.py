@@ -234,6 +234,7 @@ class ScriptedRequestTest(unittest.TestCase):
         (root / "a.rbxl").write_bytes(b"x")
         game = FakeGame(root)
         scripted = {
+            "mode": "play",
             "steps": [{"click": "Reroll", "times": 10}], "watch": {"trait": "player:GetAttribute('Trait')"},
             "report": "full", "on": "client",
             "until": "workspace.Won.Value", "speed": "max", "real_seconds": 60,
@@ -340,6 +341,50 @@ class BackgroundPlayToolTest(unittest.TestCase):
         self.enterContext(mock.patch.dict(mcp.PLAYS, clear=True))
         self.enterContext(mock.patch.object(mcp, "PLAY_TOPICS", set()))
         self.addCleanup(mcp.cancel_plays)
+
+    def test_visual_calls_are_private_and_keep_reports_on_disk(self):
+        args = {"file": "p.rbxl", "steps": [{"capture": {"focus": "Workspace.Sign"}}]}
+        reply = {**SCRIPTED_REPORT, "visual": {"frames": 1}, "output": ["details"]}
+        with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
+                mock.patch.dict(os.environ, {"KIUSTUDIO_WEB_PROFILE_ID": "secret"}), \
+                mock.patch.object(playtest.Job, "run", return_value=(0, json.dumps(reply), "")) as run:
+            first = mcp.tool_play_test(self.game, args)
+            second = mcp.tool_play_test(self.game, {**args, "report": "full"})
+        self.assertNotEqual(first["log"], second["log"])
+        self.assertNotIn("output", first)
+        self.assertEqual(json.loads(Path(first["log"]).read_text())["output"], second["output"])
+        _, text, _, env = run.call_args.args
+        self.assertNotIn("KIUSTUDIO_WEB_PROFILE_ID", env)
+        self.assertFalse(Path(env["TMP"]).exists())
+        self.assertEqual(Path(json.loads(text)["capture_dir"]), Path(second["log"]).parent)
+        self.assertFalse(self.game.calls)
+
+    def test_visual_rejects_live_and_online_options_before_access(self):
+        for fields in ({}, {"file": "p.rbxl", "profile": "my-save"}, {"source": "saved", "allow_http": True}):
+            with self.assertRaises(mcp.ToolError):
+                mcp.tool_play_test(self.game, {"steps": [{"capture": True}], **fields})
+        self.assertFalse(self.game.calls)
+
+    def test_concurrent_visual_saved_reads_keep_existing_versions(self):
+        self.game.cli = lambda *args: {"latest_version": 92}
+        self.folder.mkdir()
+        previous = self.folder / "lobby-saved-v91.rbxl"
+        previous.write_bytes(b"keep")
+        barrier = threading.Barrier(2)
+
+        def download(*args):
+            barrier.wait(timeout=5)
+            return b"<roblox!sample"
+
+        with mock.patch.object(studio, "download_place", download), \
+                mock.patch.object(packages, "read_key", return_value="test"), \
+                mock.patch.object(playtest, "play_test", side_effect=lambda r, job: {"ok": Path(r["file"]).read_bytes() == b"<roblox!sample"}):
+            args = {"source": "saved", "wait": 0, "steps": [{"capture": True}]}
+            calls = [mcp.tool_play_test(self.game, args) for _ in range(2)]
+            for call in calls:
+                result = mcp.tool_play_test(self.game, {"run_id": call["run_id"]}) if call.get("running") else call
+                self.assertTrue(result["ok"])
+        self.assertEqual(previous.read_bytes(), b"keep")
 
     def test_a_run_that_outlasts_the_wait_answers_run_id_and_reports_later(self):
         held = Held()
@@ -756,6 +801,66 @@ class RealScriptedPlayTest(unittest.TestCase):
         self.assertEqual((trade["watch"]["p1"]["to"], trade["watch"]["rolls1"]["to"]), (70, 0))
         messages = [group["message"] for group in trade["problems"]["groups"]]
         self.assertIn("ServerScriptService.Main:24: not enough gems", messages)
+
+
+@unittest.skipUnless(os.environ.get("SW_TEST_GPU") == "1", "set SW_TEST_GPU=1 on a machine with a GPU")
+class VisualPlayTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.game = FakeGame(self.root)
+        (self.root / "game.rbxlx").write_text(SCRIPTED_PLACE, encoding="utf-8")
+
+    def scenario(self, steps, **fields):
+        return mcp.tool_play_test(self.game, {"file": "game.rbxlx", "device": "640x480", "steps": steps, **fields})
+
+    def test_viewport_element_region_and_frame_count(self):
+        result = self.scenario([
+            {"capture": True},
+            {"click": [80, 98], "expect": "player:GetAttribute('Rolls') == 1"},
+            {"capture": {"element": "Hud.RerollButton"}},
+            {"capture": {"region": [0, 0, 200, 100], "scale": 1.5}},
+        ])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([step["frames"] for step in result["steps"]], [1, 1, 2, 3])
+        for shot, size in zip(result["visual"]["captures"], [(640, 480), (140, 40), (300, 150)], strict=True):
+            data = Path(shot["path"]).read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual((int.from_bytes(data[16:20]), int.from_bytes(data[20:24])), size)
+
+    def test_runtime_hit_and_occlusion(self):
+        setup = """
+local part = Instance.new("Part")
+part.Name = "Target"
+part.Anchored = true
+part.Size = Vector3.new(3, 3, 3)
+part.Position = Vector3.new(0, 400, 0)
+part.Parent = workspace
+local detector = Instance.new("ClickDetector")
+detector.MaxActivationDistance = 2000
+detector.Parent = part
+detector.MouseClick:Connect(function() part:SetAttribute("Hit", true) end)
+local camera = workspace.CurrentCamera
+camera.CameraType = Enum.CameraType.Scriptable
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 400, 9), part.Position)
+"""
+        block = """
+local blocker = workspace.Target:Clone()
+blocker.Name = "Wall"
+blocker.Position = Vector3.new(0, 400, 5)
+blocker.Parent = workspace
+"""
+        result = self.scenario([
+            {"run": setup, "on": "client"},
+            {"click_3d": "Workspace.Target", "expect": "workspace.Target:GetAttribute('Hit')", "on": "client"},
+            {"capture": {"focus": "Workspace.Target", "hud": False}},
+            {"run": block, "on": "client"},
+            {"click_3d": "Workspace.Target"},
+            {"capture": True},
+        ])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed_step"], 5, result)
+        self.assertIn("occluded", result["steps"][-1]["why"])
+        self.assertEqual(result["visual"]["frames"], 1)
 
 
 class SeedFromRealTest(unittest.TestCase):

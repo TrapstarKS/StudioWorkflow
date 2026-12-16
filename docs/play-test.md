@@ -8,6 +8,30 @@ The `play_test` MCP tool plays a place without Roblox Studio and can act as a pl
 
 Windows x64 [setup](setup.md#windows-tools) installs `play_test`. On other platforms, building from `tc/` requires access to the private kiustudio engine. After an update, refresh the Windows tools or rebuild with `cargo build --release --manifest-path tc/Cargo.toml`. An older binary that ignores a requested field is reported as such.
 
+## Viewport captures
+
+`capture` is an ordered step so the same process, document, simulated clock, assertions, timeout and cancellation cover the entire scenario. Each call owns a headless process. It creates no editor, window or control socket. It samples the current 3D viewport and paints PlayerGui into the same GPU composition before a single region readback. The simulation is paused through readback. A run without captures never creates a GPU device.
+
+A game with a Shop button and a ShopPanel directly under PlayerGui can check the transition in one `play_test` call.
+
+```json
+{"source":"saved","steps":[{"capture":true},{"click":"Shop","on":"client","expect":"gui.ShopPanel.Visible"},{"capture":true}]}
+```
+
+For a Part or Model already in the file, this call frames it in Edit.
+
+```json
+{"file":"sample.rbxl","steps":[{"capture":{"focus":"Workspace.Map.Sign","padding":1.2}}]}
+```
+
+- Use `file` or `source: "saved"`. Both accept `local_scripts: true` in memory. Supply `place` for an overlay on a file. No `connect` is needed. Visual runs use one signed-out player and one device, local disposable stores and disabled in-game HTTP. Profiles and seeds are unavailable.
+- A sequence consisting solely of focus or free-camera captures runs in Edit. `mode: "edit"` enforces that restriction. `mode: "play"` starts the game for runtime objects. A missing Edit target fails with the path. Use unique names under Workspace and slash separators for names containing dots.
+- `{"capture":true}` uses the current player camera. The object form accepts `focus`, `yaw` and `pitch` in degrees, and `padding` (1 to 10, default 1.15). It fits all oriented part corners to the viewport. It leaves the scene intact, so choose another angle if something blocks the view. For a free view supply both `from` and `at` as [x,y,z]. These camera options affect only the image.
+- The HUD is included during Play. Use `{"capture":{"hud":false}}`, `{"capture":{"region":[40,20,320,180]}}` or `{"capture":{"element":"ShopPanel.Buy"}}`. The element is a visible path suffix. The region gives left, top, width and height in viewport pixels before scaling. `device` sets the viewport (default 1280x720 for captures). `scale` multiplies output dimensions independently of desktop DPI (0.1 to 2, 16–4096 output pixels per axis). Use 0.5 for smaller review images.
+- `{"click":[320,180]}` uses viewport coordinates. `{"click_3d":"Workspace.Map.Switch","expect":"workspace:GetAttribute('Enabled')"}` projects the center through the actual player camera, checks the first ray hit, sends pointer input and checks the hit again at input delivery. A hollow model may need a specific Part. Offscreen, blocked or UI-consumed clicks fail. Use `expect` on the action or a separate condition before taking a screenshot. A hit alone cannot prove the handler ran.
+- The maximum is 100 captures. `visual.frames` counts rendered world frames, also reported after each Play step. `visual.captures` lists the PNG paths, dimensions, phase times in milliseconds and pending or missing assets. `failed_step` is one-based. Read the JSON at `log` for details including the selected binary, or use `report: "full"`. Images and reports stay under `.studio-workflow/captures/run-*`. The sibling asset cache is reused. Remove old run folders when done.
+- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, nested ViewportFrame worlds, audio and exact particle history are outside this check. Asset loading is bounded. Signed-out downloads can fail or still be pending, especially on a cold cache. Inspect `missing`, `ui_pending` and the log when fidelity matters.
+
 ## What a pass means
 
 `ok: true` says the scenario you wrote went through: every step found its target and did its action, every `expect` and the `until` became true, the game kicked nobody and the run did not use up its real time. It does not say the game is right.
@@ -135,7 +159,7 @@ Text is measured with the fonts of the Roblox Studio installed on the machine. W
 
 `not_covered` names what applies to a run, each topic once per MCP session (`report: "full"` repeats them):
 
-- Nothing is drawn or heard: visuals, animations, sounds and anything read from a downloaded asset (mesh sizes, animation lengths).
+- Without captures nothing is drawn. Sound and exact Roblox asset loading, animations and renderer behavior still need verification in Studio.
 - Server and clients share one DataModel. What the client must not see or change, replication lag and network ownership are not checked.
 - Roblox services stay local or absent: real DataStores, purchases, badges, teleports, chat filtering.
 - Time is simulated in fixed 60 Hz frames. HTTP (with `allow_http`) still answers in real time, so use `speed: 1` for flows that wait on it. Code that spins on `os.clock()` for longer than one frame never finishes.

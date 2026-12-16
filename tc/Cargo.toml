@@ -16,6 +16,16 @@ kiu-core = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89eddd
 kiu-engine = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
 # Only for the default player identity of a play_test profile (the Studio sign-in's name and UserId).
 kiu-avatar = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+kiu-render = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e", features = ["scene"] }
+kiu-gui2d = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+kiu-mesh = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+kiu-texture = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+kiu-csg = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+egui = "0.37"
+egui-wgpu = "0.37"
+glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3.5"
 log = "0.4"

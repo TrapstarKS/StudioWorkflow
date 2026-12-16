@@ -16,8 +16,8 @@ import zipfile
 from pathlib import Path
 
 ASSET = "StudioWorkflow-windows-x64.zip"
-URL = f"https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.0.1/{ASSET}"
-SHA256 = "ad3d1be1faec7d69a72c8be89c44f21bbda9950b0397882ff218f7303437e774"
+URL = f"https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.1.0/{ASSET}"
+SHA256 = "1b78b3208612f1407044abee3f2eed6faace0c2ea7465df4e053eb5ea815d024"
 FILES = ("studioworkflow-tc.exe", "play_test.exe", "rbx_query.exe", "luau_check.exe")
 LIMIT = 128 * 1024 * 1024
 

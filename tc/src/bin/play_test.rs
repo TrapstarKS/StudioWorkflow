@@ -470,7 +470,16 @@ fn main() {
     }
     let mut input = String::new();
     let result = match std::io::stdin().read_to_string(&mut input).map_err(|e| e.to_string()).and_then(|_| serde_json::from_str::<Value>(&input).map_err(|e| format!("invalid request: {e}"))) {
-        Ok(request) => play(&request, &temp),
+        Ok(request) => {
+            if let Some(parent) = request["capture_dir"].as_str().and_then(|p| Path::new(p).parent()) {
+                // The stores and layered clothing must see the same cache. Saves use data_dir under temp.
+                unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", parent.join("assets")) };
+            }
+            if request["profile_dir"].is_null() {
+                kiu_mesh::use_account_cache(0);
+            }
+            play(&request, &temp)
+        },
         Err(error) => Err(error),
     };
     let (code, value) = match result {

@@ -5,10 +5,12 @@ A named profile keeps player data between runs; parallel runs on one profile pla
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -22,7 +24,7 @@ MAX_SECONDS = 300
 # Any of these makes a scripted run. It steps faster than real time, so its seconds are game time and the
 # wait is bounded by real_seconds instead.
 SCRIPTED = (
-    "steps", "watch", "report",
+    "mode", "steps", "watch", "report",
     "until", "speed", "real_seconds",
     "device",
     "players",
@@ -31,6 +33,13 @@ MAX_SCRIPTED_SECONDS = 3600
 # Same default as the binary. Most MCP clients give up on a call after a minute.
 REAL_SECONDS = 45
 MAX_REAL_SECONDS = 600
+
+
+def workspace_binary(root):
+    # Never search the game files for an executable.
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(Path(root).resolve())))).hexdigest()
+    name = "play_test.exe" if os.name == "nt" else "play_test"
+    return Path.home() / ".studioworkflow" / "bin" / key / name
 
 
 def play_binary():
@@ -164,7 +173,39 @@ def play_test(request: dict, job: Job | None = None) -> dict:
         folder = studio_folder()
         if folder:
             environment["KIUSTUDIO_STUDIO_DIR"] = str(folder)
-    command = [str(play_binary())]
+    binary = request.pop("_binary", None) or play_binary()
+    full = request.get("report") == "full"
+    command = [str(binary)]
+    if "capture_dir" in request:
+        request["report"] = "full"
+        timeout = float(request.get("real_seconds", REAL_SECONDS)) + 10
+        environment = {k: v for k, v in environment.items()
+                       if not k.upper().startswith(("KIU", "ROBLOX", "RBX_", "STUDIOWORKFLOW_", "OPEN_CLOUD"))
+                       or k in ("KIU_LOCAL_STORES", "KIUSTUDIO_STUDIO_DIR")}
+    with tempfile.TemporaryDirectory(prefix="sw-play-") as scratch:
+        environment.update(TEMP=scratch, TMP=scratch, TMPDIR=scratch)
+        result = _invoke(job, command, request, timeout, environment)
+    if "capture_dir" in request:
+        if "visual" not in result:
+            raise RuntimeError("play_test did not report visual frames; rebuild the binary")
+        folder = Path(request["capture_dir"])
+        log = folder / "report.json"
+        result["binary"] = str(binary)
+        log.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not full:
+            result = {key: result[key] for key in ("ok", "summary", "failed_step", "stopped", "time", "steps",
+                      "visual", "assets_failed", "http_off", "local_scripts", "watch", "kicked") if key in result}
+            for step in result.get("steps", []):
+                if len(json.dumps(step.get("value"))) > 600:
+                    step["value"] = "(see report.json)"
+            for key, items in (result.get("local_scripts") or {}).items():
+                if isinstance(items, list) and len(items) > 5:
+                    result["local_scripts"][key] = [*items[:5], "... see report.json"]
+        result["log"] = str(log)
+    return result
+
+
+def _invoke(job, command, request, timeout, environment):
     if job is None:
         completed = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True,
                                    encoding="utf-8", timeout=timeout, env=environment, creationflags=NO_WINDOW)
