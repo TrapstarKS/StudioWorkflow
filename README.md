@@ -46,6 +46,7 @@ Paste this into Claude Code, Codex, Cursor or another coding agent:
 Install StudioWorkflow from https://github.com/TrapstarKS/StudioWorkflow for my Roblox game.
 Read its README and follow "Install steps for agents" in order.
 Before you start, ask me for my game folder and my places (alias=PLACE_ID).
+On Windows x64, verify that setup.ps1 automatically installs studioworkflow-tc.exe, play_test.exe, luau_check.exe and rbx_query.exe.
 Install the agent skill and, if I use Claude Code, the Claude Code plugin with its MCP server.
 Never ask me to paste an API key in the chat. Ask for the path of the key file.
 Do not publish, save or change anything in my game.
