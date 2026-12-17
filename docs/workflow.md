@@ -79,7 +79,7 @@ Use `--wait-ready [SECONDS]` on `apply`, `rebase`, `changes`, `checkpoint`, `stu
 
 Open, save, close, batch apply and wait-ready stream progress events to interactive stderr. Pass `--progress` to receive these events through a pipe. Stdout contains the final JSON result.
 
-A confirmed apply returns `confirmed_sha256`. A timeout returns the operation ID and exits nonzero, including when Studio acknowledged the write but the observer is still catching up. Inspect `operation ID` before retrying. `unchanged` means the local file already equals the observed source. An existing operation is identified by `operation_id` in the error.
+A confirmed apply returns `confirmed_sha256`. A timeout returns the operation ID and exits nonzero, including when Studio acknowledged the write but observation is pending. Inspect `operation ID` (MCP `history` with `operation`). Do not resend under uncertainty. `unchanged` means the local file already equals the observed source. An existing operation is identified by `operation_id` in the error.
 
 The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued saves are applied back to back; with nothing queued it sends one heartbeat per second.
 
@@ -95,7 +95,7 @@ Use per-workspace login startup or group execution for a given workspace. `proje
 
 ## Diagnose the installation
 
-`doctor` returns `checks`, each with `name`, `ok` and `detail`. A failing check adds a `fix`: a command to copy, with `--root` and quoting for the platform (on Windows the path uses forward slashes, so it pastes into cmd, PowerShell and Git Bash). `next` is the first failing check's fix; apply it and run `doctor` again.
+`doctor` returns `checks` with `name`, `ok` and `detail`. A failing check adds a suggested `fix` with platform quoting. `next` is the first suggestion. Review its target and effects before proceeding. Repeat `doctor` after an authorized repair.
 
 The service check tells apart:
 
@@ -108,21 +108,59 @@ The service check tells apart:
 
 `latency` holds `health_round_trip_ms` and each place's `heartbeat_age_seconds`; a reachable service check also has `round_trip_ms`. `warnings` lists slowness that does not fail a check: a `/health` reply over 1 second, or a ready place whose last plugin heartbeat is more than 15 seconds old. Shorter silences are normal while the plugin rescans or backs off; a place goes offline after `heartbeat_timeout_seconds`. On Windows, doctor reads the TCP listener table, so a stopped bridge is reported at once instead of after a connection timeout.
 
+## Recover an incomplete inventory
+
+A snapshot can show the expected script count while a record is still arriving in chunks. `Incomplete snapshot: record transfer still in progress` means activation was refused. Keep the last observed tree and pending edits intact. Do not apply, publish from that evidence, clear the database or combine chunks from different sessions.
+
+1. Check `status --place ALIAS` and `doctor`. Wait once with `wait-ready --place ALIAS --timeout 120` for a fresh, complete Edit inventory. The observer must finish or submit a fresh snapshot. A previous session or epoch cannot supply the missing piece.
+2. If the problem repeats, inspect the relevant bridge or observer diagnostic for transport, encoding and size errors. Coordinate a fresh connection only when safe. Preserve history and local changes across the reconnect.
+3. For a file collision, compare the original instance names and ancestors. Different spellings can resolve to the same path after Unicode normalization or case folding. Even replacing the spelling of one observed name can block activation. Preserve both sources. Have the owner choose a clearly distinct instance name in Studio, then request a fresh inventory. Do not rename mirror files or normalize their paths by hand.
+4. After `ready`, run `verify --place ALIAS` and inspect `changes` and any prior operations before resuming. Identical sibling names appear as ambiguous scripts. Review the rename suggestion with the owner.
+
+## Reduce an oversized local edit
+
+Before queuing a write, the bridge checks that the complete script record fits in **16,000,000 bytes of UTF-8 JSON**. It combines the edited source with the last observed `path`, `instance_path`, `metadata`, `sync_status` and `native_path`. JSON escapes and field names count. Leave room for metadata changes before the next observation.
+
+`Reduce the local edit` means that attempt created no operation and sent nothing for this file. Keep the checkout and preserve the original edit. Check `status --place ALIAS` for a blocked path in `sync_issues` and inspect the file's `history` for earlier operations. If delivery is [uncertain](#investigate-an-uncertain-write), stop there.
+
+With a fresh, complete Edit inventory, hold the file before shortening the source in `Files/`. Automatic sync can try again on the next save. Review `changes`, the base and the instance identity before an authorized `apply`. Use `resume --place ALIAS --path PATH` only to clear an investigated autosync block. It preserves the checkout and normal conflict checks. For a size error in the observer's inventory, see [Team Create observer transport](#team-create-observer-transport).
+
 ## Resolve a conflict
 
 1. Read `changes --place lobby` and inspect the affected local file plus observed `Source/`. A failed write leaves local work intact.
 2. Run `rebase --place lobby --path PATH` while the observer is ready. A clean merge updates `Files/`, advances the base and holds the file. Inspect the result, then `apply`.
 3. If `rebase` returns `conflict`, open its private conflict JSON. It contains base/local/Studio versions and may contain a proposal with markers. Resolve the source deliberately. Never send conflict markers as an automatic retry.
 
-Status compares base, local and Studio hashes to identify which side advanced. When only identity changed, inspect the replacement. An explicit `apply --force` uses the latest observed source and identity as the compare-and-swap base. A concurrent change, ambiguity, outbound pause, package restriction or outstanding operation can still block delivery.
+Status compares base, local and Studio hashes to identify which side advanced. When only identity changed, inspect the replacement. Only an explicitly authorized overwrite should use `apply --force` (MCP `force: true` requires `confirm: true`). It uses the latest observed source and identity as the compare-and-swap base. A concurrent change, ambiguity, outbound pause, package restriction or outstanding operation can still block delivery.
 
 For overlapping edits, write your reviewed resolution into `Files/PATH` (or keep the local file as is when it should win) and run `rebase --keep local`: it records the current Studio version as the base, binds the current instance identity and holds the file; then `apply`. To drop the local edit instead, `rebase --keep studio` writes the Studio version into `Files/PATH`. Both archive the discarded version in history. The normal checks still reject another concurrent change.
 
 ## Investigate an uncertain write
 
-`delivered` means the observer received an operation; `applied` means an acknowledgment or matching source/identity confirmed it. A timeout after delivery can become `uncertain`. Look at `operation ID`, the observed source and the current session.
+`delivered` means the bridge handed out an operation. A timeout or inventory reset can leave it `uncertain`. Inspect `operation ID`, the observed source and the current session. Never resend an uncertain write, force it or resume delivery under uncertainty. Preserve history and database rows.
 
-Do not clear database rows or retry the same intent blindly. Reconnect inventories can verify whether the intended source arrived or fence a previous epoch. Once the actual outcome is established, `rebase` or `resume` may be appropriate. Instance identity changes require inspection even if the path stayed the same.
+- **Same session.** The bridge can accept a result for that operation from the active session at its current epoch. A fresh observation can also confirm `applied` when the place, path, unambiguous instance ID and requested source all match.
+- **Later epoch in the same session (protocol 2+).** A complete snapshot showing the exact original base for that same unambiguous instance and path can expire the operation as `epoch_fenced`. Seeing the base in the original epoch leaves the outcome uncertain.
+- **New session (protocol 2+).** Instance IDs are local to a session. A complete snapshot can mark the old uncertain operation `superseded` if the unambiguous script at the same place and path exactly matches the current local file. This confirms present agreement only. The previous delivery remains unproven. If the files differ, the operation stays uncertain.
+
+## Team Create observer transport
+
+The observer sends its bridge requests directly to `127.0.0.1`. It bypasses system proxy settings to keep the bridge key on the local connection.
+
+The Studio plugin and the [Team Create observer](mcp.md#team-create-observer) send the same requests to the bridge, protocol version 3, and the bridge checks both alike. The rules in this section are the observer's own. The plugin is named where it differs.
+
+- **Record size.** A script record may be at most 16,000,000 bytes of UTF-8 JSON, as it arrives and again as the bridge stores it after normalizing it. The stored form is the longer one. The observer measures every record of a snapshot or of a flush before its first request. A record over the limit sends no inventory request: no removal, no batch and no snapshot start.
+- **Large removals.** A request body is limited to 768 KiB. When the removed paths of one flush do not fit one request, as after a large folder is deleted or renamed, the observer sends no removal. It sends a full snapshot in the same session, and the bridge keeps every path until that snapshot is complete. The plugin sends its removals in one request.
+- **Confirmation.** The observer counts inventory as sent only when the answer has `ok` as the boolean `true`. That covers `/snapshot/start`, `/snapshot/batch`, `/record/chunk`, `/snapshot/finish` and `/changes`. Any other answer is a failure.
+
+The observer's `bridge_error` describes its last failed exchange with the bridge. Check `places[ALIAS].observer.bridge_error` in MCP `status` while the observer is live, or `observer.bridge_error` in an MCP `connect` response that includes the observer. CLI `status` omits this field. The next successful exchange clears it. After a failure the observer gives the session up, waits and sends a complete snapshot from a new session. The place is not ready until that snapshot is complete. Read the message to tell two cases apart:
+
+- It names a script and the 16 MB limit. The refusal came before the first request, so the bridge received nothing of that snapshot or flush. `Files/` and `Source/` keep the last complete inventory. It repeats until that script is split or shortened in Studio.
+- Anything else can fall between requests the bridge had already accepted. Those stay applied, and the next complete snapshot reconciles the inventory. Do not expect files written by an accepted request to be put back.
+
+Starting a fresh snapshot, including one that replaces a large removal request, expires queued writes as `not_delivered`. A delivered write awaiting a result becomes `uncertain`. [Reconciliation depends on the session and epoch](#investigate-an-uncertain-write). Until the snapshot is complete the bridge hands out no write and removes no path.
+
+After `not_delivered` or `epoch_fenced`, automatic sync may queue a new operation once the normal delivery checks pass. Wait for `wait-ready --place ALIAS` to report a fresh, complete Edit inventory. Inspect `operation ID`, the file's `history`, `changes` and `status` before any manual action. If a newer operation exists, inspect it instead of applying again. Treat a `rejected` write as a [conflict](#resolve-a-conflict). Never replay an `uncertain` operation or change a live game to diagnose delivery.
 
 ## Restore an older version
 
@@ -140,8 +178,8 @@ The service periodically archives local changes and checkpoints ready observed i
 
 - This is a source bridge. It is not a complete DataModel exporter, a game backup or a Rojo project generator.
 - The Studio session has to receive a Team Create change before the bridge can observe it. A reconnect refreshes the complete inventory. Private Drafts stay under Roblox's own workflow.
-- Scripts that share a name under one parent are marked ambiguous and cannot be written through the bridge. File names that collide when case is ignored stop activation. Reserved Windows names and trailing spaces are percent-encoded.
-- A script record is limited to 16 MB of UTF-8 JSON, in at most 100 inbound chunks. Outbound operations allow at most 1,000 chunks of 32,000 characters. Escaping and metadata count toward the record size. An oversized record stops the inventory with a diagnostic: split that script, or edit it in Studio.
+- Scripts that share a name under one parent are marked ambiguous and cannot be written through the bridge. Case or Unicode collisions can stop activation. See [inventory recovery](#recover-an-incomplete-inventory). Reserved Windows names and trailing spaces are percent-encoded.
+- A script record allows 16,000,000 bytes of UTF-8 JSON in at most 100 inbound chunks. Outbound operations allow at most 1,000 chunks of 32,000 characters. See [local size refusals](#reduce-an-oversized-local-edit) and [observer inventory errors](#team-create-observer-transport).
 - Readiness and Studio observations describe one point in time. A save alone is not proof of delivery, so use the operation result when confirmation matters.
 - What the observer reports (heartbeats, snapshots, operation results, console lines) is committed without a disk sync. A power loss can drop the latest reports, and the observer's next full snapshot rebuilds them. Copies into `Files/`, handing out a queued operation and user actions keep the full sync.
 - Automatic sync is for trusted local files. Treat a coding agent's save as a possible Studio edit. Use `checkout`, or turn automatic sync off, when you review intermediate work.

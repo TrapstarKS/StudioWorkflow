@@ -138,13 +138,15 @@ class SyntaxCheckTest(unittest.TestCase):
     def test_path_lookup_skips_the_current_folder(self):
         from studioworkflow.syntax import on_path
         with tempfile.TemporaryDirectory() as directory:
-            planted = Path(directory) / "luau_check.exe"
+            planted = Path(directory) / ("luau_check.exe" if os.name == "nt" else "luau_check")
             planted.write_bytes(b"")
+            if os.name != "nt":
+                planted.chmod(0o700)
             with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([".", directory])}), \
                     mock.patch("os.getcwd", return_value=directory):
-                self.assertEqual(on_path("luau_check.exe"), planted)  # found only via the absolute entry
+                self.assertEqual(on_path(planted.name), planted)  # found only via the absolute entry
             with mock.patch.dict(os.environ, {"PATH": "."}):
-                self.assertIsNone(on_path("luau_check.exe"))
+                self.assertIsNone(on_path(planted.name))
 
 
 if __name__ == "__main__":

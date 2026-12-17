@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import base64
 import binascii
 import bisect
@@ -13,7 +13,7 @@ import errno
 import functools
 import hashlib
 import hmac
-from itertools import islice
+from itertools import chain, islice
 import json
 import math
 import os
@@ -77,6 +77,10 @@ class ApplyConflict(ValueError):
     def __init__(self, message, **details):
         super().__init__(message)
         self.details = details
+
+
+class _RecordTooLarge(ValueError):
+    """The serialized script record exceeds the bridge limit."""
 
 
 class DeliveryNeedsSync(Exception):
@@ -160,6 +164,13 @@ def safe_relative(value: str) -> str:
         if NONPORTABLE_CHARACTER.search(segment):
             raise ValueError("Path contains a nonportable filename character")
     return value
+
+
+def path_collision_key(path: str) -> str:
+    # Canonical caseless comparison only. Disk and database paths keep their spelling.
+    if path.isascii():
+        return path.casefold()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", path).casefold())
 
 
 def inside(root: Path, relative: str, directories: dict | None = None) -> Path:
@@ -324,6 +335,7 @@ class Workspace:
         self.lock = threading.RLock()
         self.busy_activity_lock = threading.Lock()
         self.busy_activity = {}
+        self.active_requests = set()
         self.wakeup_generation = 0
         self.operation_hashes = {}
         self.operation_columns = None
@@ -668,9 +680,9 @@ class Workspace:
         return activity["first"] <= current["heartbeat"] + timeout and now - activity["last"] < timeout
 
     def busy_heartbeat_response(self, endpoint, payload):
+        self.note_busy_request(endpoint, payload)
         if endpoint != "/heartbeat" or payload.get("protocol_version") != 3:
             return None
-        self.note_busy_request(endpoint, payload)
         place = self.place_name(payload["place_id"])
         session_id = payload.get("session")
         epoch = payload.get("epoch", 0)
@@ -679,7 +691,12 @@ class Workspace:
             return None
         now = time.time()
         with self.connect() as connection:
-            current = connection.execute("SELECT * FROM sessions WHERE place=? AND session=?", (place, session_id)).fetchone()
+            # Only receive() under the workspace lock may replay a result or reject a reused ID.
+            current = connection.execute("""SELECT s.* FROM sessions s
+                WHERE s.place=? AND s.session=? AND NOT EXISTS (
+                    SELECT 1 FROM request_results r WHERE r.place=s.place AND r.session=s.session
+                    AND r.epoch=s.epoch AND r.request_id=?
+                )""", (place, session_id, payload["request_id"])).fetchone()
             if not current or current["epoch"] != epoch or not current["complete"]:
                 return None
             expired = now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
@@ -701,7 +718,7 @@ class Workspace:
             "epoch": epoch,
         }
 
-    def request_identity(self, endpoint, payload):
+    def _request_key(self, payload):
         protocol_version = payload.get("protocol_version", 1)
         request_id = payload.get("request_id")
         if request_id in (None, ""):
@@ -716,9 +733,16 @@ class Workspace:
             raise ValueError("Invalid observer session")
         if type(epoch) is not int or epoch < 0:
             raise ValueError("Invalid observer epoch")
+        return self.place_name(payload["place_id"]), session_id, epoch, request_id
+
+    def request_identity(self, endpoint, payload):
+        key = self._request_key(payload)
+        if key is None:
+            return None
+        place, session_id, epoch, request_id = key
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return {
-            "place": self.place_name(payload["place_id"]),
+            "place": place,
             "session": session_id,
             "epoch": epoch,
             "request_id": request_id,
@@ -731,18 +755,59 @@ class Workspace:
         if not identity:
             return None
         with self.connect() as connection:
-            row = connection.execute("""SELECT endpoint,request_hash,response FROM request_results
+            row = connection.execute("""SELECT endpoint,request_hash,response,created FROM request_results
                 WHERE place=? AND session=? AND epoch=? AND request_id=?""", (
                     identity["place"], identity["session"], identity["epoch"], identity["request_id"],
                 )).fetchone()
-        if not row:
-            return None
-        if row["endpoint"] != identity["endpoint"] or row["request_hash"] != identity["request_hash"]:
-            raise ValueError("Request identity was reused with different content")
-        response = json.loads(row["response"])
-        if not isinstance(response, dict):
-            raise RuntimeError("Cached workflow response is invalid")
+            if not row:
+                return None
+            if row["endpoint"] != identity["endpoint"] or row["request_hash"] != identity["request_hash"]:
+                raise ValueError("Request identity was reused with different content")
+            response = json.loads(row["response"])
+            if not isinstance(response, dict):
+                raise RuntimeError("Cached workflow response is invalid")
+            if endpoint == "/operation/chunk" or (
+                endpoint == "/heartbeat" and (response.get("operations") or response.get("package_exports"))
+            ):
+                # Order replay against pauses and inventory changes in other processes.
+                connection.execute("BEGIN IMMEDIATE")
+                self._check_cached_delivery(connection, identity, row["created"], payload, response)
         return response
+
+    def _check_cached_delivery(self, connection, identity, created, payload, response):
+        # The receipt could have been evicted while acquiring the SQLite write lock.
+        current = connection.execute("""SELECT s.* FROM sessions s JOIN request_results r
+            ON r.place=s.place AND r.session=s.session AND r.epoch=s.epoch
+            WHERE s.place=:place AND s.session=:session AND s.epoch=:epoch
+            AND r.request_id=:request_id AND r.endpoint=:endpoint
+            AND r.request_hash=:request_hash AND r.created=:created""", {**identity, "created": created}).fetchone()
+        place = identity["place"]
+        now = time.time()
+        if not current or not current["complete"] or current["mode"] != "Edit":
+            raise ValueError("Cached delivery requires a current, complete snapshot in Edit mode")
+        if current["protocol_version"] < self.config.get("minimum_observer_protocol", 1):
+            raise ValueError("Restart Studio to load the required observer protocol")
+        if (now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
+                and not self.busy_request_keeps_session_alive(place, current, payload, now)):
+            raise ValueError("Observer heartbeat expired")
+        operations = [response] if identity["endpoint"] == "/operation/chunk" else response["operations"]
+        if operations and self.outbound_pause(connection, place)["paused"]:
+            raise ValueError("Outbound delivery is paused")
+        for job in operations:
+            valid = connection.execute("""SELECT 1 FROM operations
+                WHERE id=? AND place=? AND session=? AND epoch=? AND state='delivered'
+                AND COALESCE(activity_at,delivered_at,created)>=?""", (
+                    job["id"], place, current["session"], current["epoch"], now - OPERATION_TIMEOUT_SECONDS,
+                )).fetchone()
+            if not valid:
+                raise ValueError("Unknown or expired operation transfer")
+        # As on the first heartbeat, the write pause does not block read-only exports.
+        for export in response.get("package_exports", ()):
+            valid = connection.execute("""SELECT 1 FROM package_exports
+                WHERE id=? AND place=? AND state='delivered' AND created>=?""",
+                                       (export["id"], place, now - PACKAGE_EXPORT_TIMEOUT_SECONDS)).fetchone()
+            if not valid:
+                raise ValueError("Unknown or expired package export")
 
     def set_file_base(self, connection, place, path, source, session, instance_id, *, current=(None, None)):
         """`current` holds the base and identity rows already read, so an unchanged one is not
@@ -821,11 +886,15 @@ class Workspace:
         connection.execute("INSERT OR IGNORE INTO history VALUES(?,?,?)",
                            (digest(source), source, time.time()))
 
+    @staticmethod
+    def _check_record_size(record):
+        if len(json.dumps(record, ensure_ascii=False).encode("utf-8")) > MAX_RECORD_BYTES:
+            raise _RecordTooLarge("Script record exceeds the 16 MB bridge limit; edit or split it in Studio")
+
     def normalize(self, record: dict) -> dict:
         if not isinstance(record, dict) or not isinstance(record.get("metadata", {}), dict):
             raise ValueError("Expected a script record with object metadata")
-        if len(json.dumps(record, ensure_ascii=False).encode("utf-8")) > MAX_RECORD_BYTES:
-            raise ValueError("Script record exceeds the 16 MB bridge limit; edit or split it in Studio")
+        self._check_record_size(record)
         if not isinstance(record.get("instance_path"), str):
             raise ValueError("Expected an instance path")
         path = safe_relative(record["path"])
@@ -840,11 +909,18 @@ class Workspace:
             "sync_status": str(record.get("sync_status", "NotSynced")),
         }
 
-    def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True,
+    def _validated_record(self, raw):
+        record = self.normalize(raw)
+        if record != raw:
+            self._check_record_size(record)
+        return record
+
+    def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True, prevalidated=False,
                      write=atomic_write, local=UNREAD, mirrored=UNREAD):
         """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
         contents it has already read."""
-        record = self.normalize(record)
+        if not prevalidated:
+            record = self._validated_record(record)
         collision = connection.execute("SELECT path FROM scripts WHERE place=? AND path=? COLLATE NOCASE", (place, record["path"])).fetchone()
         if collision and collision["path"] != record["path"]:
             raise ValueError("Case-insensitive file collision; change blocked")
@@ -897,9 +973,11 @@ class Workspace:
                 metadata, record["native_path"], record["sync_status"], time.time(),
             ))
 
-    def apply_snapshot(self, connection, place, records):
+    def apply_snapshot(self, connection, place, records, *, prevalidated=False):
         """Overlaps file reads and synced writes on a thread pool. Each record reads its own files before
         writing them, so no two paths may name the same file. All writes finish before the transaction commits."""
+        if not prevalidated:
+            records = self.validate_records(connection, place, records, snapshot=True)
         with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
             writes = []
 
@@ -911,7 +989,8 @@ class Workspace:
             contents = read_ahead(pool, reads)
             for record in records:
                 local, mirrored = next(contents), next(contents)
-                self.apply_record(connection, place, record, snapshot=True, write=write, local=local, mirrored=mirrored)
+                self.apply_record(connection, place, record, snapshot=True, prevalidated=True,
+                                  write=write, local=local, mirrored=mirrored)
             for pending in writes:
                 pending.result()
 
@@ -1037,6 +1116,27 @@ class Workspace:
                 del entry["count"]
         return result
 
+    def try_receive(self, endpoint, payload):
+        """Return None when the HTTP client must retry the same request."""
+        key = self._request_key(payload) if payload["protocol_version"] == 3 else None
+        if key is not None:
+            with self.busy_activity_lock:
+                if key in self.active_requests:
+                    return None
+                self.active_requests.add(key)
+        try:
+            if not self.lock.acquire(timeout=0.05):
+                return self.busy_heartbeat_response(endpoint, payload)
+            try:
+                return self.receive(endpoint, payload)
+            finally:
+                self.lock.release()
+        finally:
+            # A successful delivery is visible in request_results before this reservation ends.
+            if key is not None:
+                with self.busy_activity_lock:
+                    self.active_requests.remove(key)
+
     def receive(self, endpoint: str, payload: dict) -> dict:
         with self.lock:
             cached = self.cached_response(endpoint, payload)
@@ -1060,26 +1160,31 @@ class Workspace:
                 raise
 
     def validate_records(self, connection, place, records, deleted=(), snapshot=False):
-        normalized = [self.normalize(record) for record in records]
-        existing = {} if snapshot else {
-            row["path"].casefold(): row["path"]
-            for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))
-        }
-        for record in normalized:
-            path = record["path"]
-            folded = path.casefold()
-            if folded in existing and existing[folded] != path:
+        # SQLite rollback cannot undo file writes if a later record grows past the limit.
+        normalized = [self._validated_record(record) for record in records]
+        incoming = {}
+        for path in chain((record["path"] for record in normalized), deleted):
+            if incoming.setdefault(path_collision_key(path), path) != path:
                 raise ValueError("Case-insensitive file collision; batch not activated")
-            existing[folded] = path
-        for path in [*(record["path"] for record in normalized), *deleted]:
             self.work_file(place, path)
             self.source_file(place, path)
+        if incoming and not snapshot:
+            for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,)):
+                path = row["path"]
+                if incoming.get(path_collision_key(path), path) != path:
+                    raise ValueError("Case-insensitive file collision; batch not activated")
         return normalized
+
+    def apply_changes(self, connection, place, records, deleted=()):
+        for record in self.validate_records(connection, place, records, deleted):
+            self.apply_record(connection, place, record, prevalidated=True)
+        for path in deleted:
+            self.remove_record(connection, place, path)
 
     def receive_transaction(self, endpoint: str, payload: dict, *, durable=True) -> dict:
         """durable=False is fine for observations, since a power loss also ends the observer and its next
         snapshot rebuilds the inventory. Handing out an operation or package export raises DeliveryNeedsSync
-        instead, so the delivery record survives a power loss and is never replayed.
+        instead, so the delivery record survives a power loss and retries can recover the same receipt.
         """
         place = self.place_name(payload["place_id"])
         request_identity = self.request_identity(endpoint, payload)
@@ -1159,24 +1264,26 @@ class Workspace:
                     raise ValueError("Invalid chunk")
                 if target == "/changes" and not current["complete"]:
                     raise ValueError("Snapshot incomplete")
-                previous = connection.execute("SELECT total,endpoint FROM chunks WHERE place=? AND session=? AND transfer=?",
-                                              (place, session_id, payload["transfer"])).fetchall()
-                if any(item["total"] != total or item["endpoint"] != target for item in previous):
+                transfer = (place, session_id, payload["transfer"])
+                if connection.execute("""SELECT 1 FROM chunks WHERE place=? AND session=? AND transfer=?
+                        AND (total<>? OR endpoint<>?) LIMIT 1""", (*transfer, total, target)).fetchone():
                     raise ValueError("Inconsistent chunks")
                 connection.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?)",
-                                   (place, session_id, payload["transfer"], position, total, target, payload["text"]))
-                chunks = connection.execute("SELECT * FROM chunks WHERE place=? AND session=? AND transfer=? ORDER BY position",
-                                            (place, session_id, payload["transfer"])).fetchall()
-                if len(chunks) == total:
-                    if any(item["total"] != total or item["endpoint"] != target for item in chunks):
-                        raise ValueError("Inconsistent chunks")
-                    record = self.normalize(json.loads("".join(item["text"] for item in chunks)))
+                                   (*transfer, position, total, target, text))
+                # The primary key counts each validated position only once, including retries.
+                received = connection.execute("SELECT count(*) FROM chunks WHERE place=? AND session=? AND transfer=?",
+                                              transfer).fetchone()[0]
+                if received == total:
+                    chunks = connection.execute("SELECT text FROM chunks WHERE place=? AND session=? AND transfer=? ORDER BY position",
+                                                transfer)
+                    raw = json.loads("".join(item["text"] for item in chunks))
                     if target == "/snapshot/batch":
+                        record = self.normalize(raw)
                         connection.execute("INSERT OR REPLACE INTO staging VALUES(?,?,?,?)", (place, session_id, record["path"], json.dumps(record)))
                     else:
-                        self.apply_record(connection, place, record)
-                    connection.execute("DELETE FROM chunks WHERE place=? AND session=? AND transfer=?", (place, session_id, payload["transfer"]))
-                return reply({"ok": True, "received": len(chunks)})
+                        self.apply_changes(connection, place, [raw])
+                    connection.execute("DELETE FROM chunks WHERE place=? AND session=? AND transfer=?", transfer)
+                return reply({"ok": True, "received": received})
             if endpoint == "/snapshot/batch":
                 for raw in payload["scripts"]:
                     record = self.normalize(raw)
@@ -1184,38 +1291,46 @@ class Workspace:
                                        (place, session_id, record["path"], json.dumps(record)))
                 return reply({"ok": True})
             if endpoint == "/snapshot/finish":
-                records = connection.execute("SELECT path,record FROM staging WHERE place=? AND session=?",
-                                             (place, session_id)).fetchall()
-                if len(records) != current["expected"]:
-                    raise ValueError(f"Incomplete snapshot: {len(records)} / {current['expected']}")
-                folded = [record["path"].casefold() for record in records]
-                if len(set(folded)) != len(folded):
-                    raise ValueError("Case-insensitive file collision; snapshot not activated")
-                paths = {record["path"] for record in records}
-                normalized = self.validate_records(connection, place, [json.loads(record["record"]) for record in records], snapshot=True)
-                for old in connection.execute("SELECT path FROM scripts WHERE place=?", (place,)).fetchall():
-                    if old["path"] not in paths:
-                        self.remove_record(connection, place, old["path"])
+                if connection.execute("""SELECT 1 FROM chunks WHERE place=? AND session=?
+                        AND endpoint='/snapshot/batch' LIMIT 1""", (place, session_id)).fetchone():
+                    raise ValueError("Incomplete snapshot: record transfer still in progress")
+                received = connection.execute("SELECT count(*) FROM staging WHERE place=? AND session=?",
+                                              (place, session_id)).fetchone()[0]
+                if received != current["expected"]:
+                    raise ValueError(f"Incomplete snapshot: {received} / {current['expected']}")
+                with closing(connection.execute("SELECT record FROM staging WHERE place=? AND session=?",
+                                                (place, session_id))) as rows:
+                    normalized = self.validate_records(connection, place, (json.loads(row["record"]) for row in rows),
+                                                       snapshot=True)
+                paths = {record["path"] for record in normalized}
+                removed = [row["path"] for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))
+                           if row["path"] not in paths]
+                if removed:
+                    replacements = {path_collision_key(path): path for path in paths}
+                    for path in removed:
+                        replacement = replacements.get(path_collision_key(path))
+                        # Full inventories allow case-only renames, but never migrate Unicode spellings.
+                        if replacement is not None and (replacement.casefold() != path.casefold() or
+                                unicodedata.normalize("NFC", replacement) == unicodedata.normalize("NFC", path)):
+                            raise ValueError("Unicode file collision; snapshot not activated")
+                    for path in removed:
+                        self.remove_record(connection, place, path)
                 # Overlapped file access needs paths that cannot name the same file. A case-insensitive
                 # file system may fold names that casefold keeps apart (dotless i and i), so those go in order.
                 if len({unicodedata.normalize("NFC", path).upper() for path in paths}) == len(paths):
-                    self.apply_snapshot(connection, place, normalized)
+                    self.apply_snapshot(connection, place, normalized, prevalidated=True)
                 else:
                     for record in normalized:
-                        self.apply_record(connection, place, record, snapshot=True)
+                        self.apply_record(connection, place, record, snapshot=True, prevalidated=True)
                 connection.execute("UPDATE sessions SET complete=1,last_snapshot=? WHERE place=?", (time.time(), place))
                 connection.execute("DELETE FROM staging WHERE place=?", (place,))
-                self.event(connection, place, None, "snapshot", {"scripts": len(records)})
-                return reply({"ok": True, "scripts": len(records)})
+                self.event(connection, place, None, "snapshot", {"scripts": received})
+                return reply({"ok": True, "scripts": received})
             if endpoint == "/changes":
                 if not current["complete"]:
                     raise ValueError("Complete the initial snapshot before sending changes")
                 deleted = [safe_relative(path) for path in payload.get("deleted", [])]
-                records = self.validate_records(connection, place, payload.get("scripts", []), deleted)
-                for record in records:
-                    self.apply_record(connection, place, record)
-                for path in deleted:
-                    self.remove_record(connection, place, path)
+                self.apply_changes(connection, place, payload.get("scripts", []), deleted)
                 return reply({"ok": True})
             if endpoint == "/heartbeat":
                 if not current["complete"] and current["expected"] < 0 and mode == "Edit" and protocol_version < 2 and "snapshot_incomplete" not in payload:
@@ -1334,11 +1449,13 @@ class Workspace:
                 if (type(position) is not int or type(total) is not int or not 1 <= position <= total <= MAX_PACKAGE_CHUNKS
                         or not isinstance(text, str) or len(text) > PACKAGE_CHUNK_CHARACTERS):
                     raise ValueError("Invalid package chunk")
-                if any(row["total"] != total for row in connection.execute("SELECT total FROM package_chunks WHERE id=?", (export["id"],))):
+                if connection.execute("SELECT 1 FROM package_chunks WHERE id=? AND total<>? LIMIT 1",
+                                      (export["id"], total)).fetchone():
                     raise ValueError("Inconsistent package chunks")
                 connection.execute("INSERT OR REPLACE INTO package_chunks VALUES(?,?,?,?)", (export["id"], position, total, text))
-                chunks = connection.execute("SELECT text FROM package_chunks WHERE id=? ORDER BY position", (export["id"],)).fetchall()
-                if len(chunks) == total:
+                received = connection.execute("SELECT count(*) FROM package_chunks WHERE id=?", (export["id"],)).fetchone()[0]
+                if received == total:
+                    chunks = connection.execute("SELECT text FROM package_chunks WHERE id=? ORDER BY position", (export["id"],))
                     try:
                         data = base64.b64decode("".join(chunk["text"] for chunk in chunks), validate=True)
                     except binascii.Error as error:
@@ -1356,7 +1473,7 @@ class Workspace:
                                        (time.time(), str(output), sha, base_version if type(base_version) is int else None,
                                         export["id"]))
                     connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
-                return reply({"ok": True, "received": len(chunks)})
+                return reply({"ok": True, "received": received})
             if endpoint == "/disconnect":
                 self.invalidate_inventory(connection, place, "Observer disconnected")
                 connection.execute("UPDATE sessions SET heartbeat=0 WHERE place=?", (place,))
@@ -1811,12 +1928,19 @@ class Workspace:
                     self.set_file_base(connection, place, path, record["source"], session["session"], metadata["instance_id"])
                 connection.execute("DELETE FROM leases WHERE place=? AND path=?", (place, path))
                 return {"state": "unchanged", "confirmed_sha256": record["hash"]}
-            self.normalize({"path": path, "instance_path": record["instance_path"], "source": content, "metadata": metadata})
+            # The observer must be able to report the resulting inventory record.
+            try:
+                self._validated_record({
+                    "path": path, "instance_path": record["instance_path"], "source": content,
+                    "metadata": metadata, "native_path": record["native_path"], "sync_status": record["sync_status"],
+                })
+            except _RecordTooLarge:
+                raise ValueError("Script record exceeds the 16 MB bridge limit. Reduce the local edit.") from None
             content_hash = digest(content)
             baseline = record["source"] if force else base["source"]
             serialized = json.dumps({"baseline": baseline, "source": content}, ensure_ascii=False)
             if len(serialized) > MAX_OPERATION_CHUNKS * OPERATION_CHUNK_CHARACTERS:
-                raise ValueError("Operation exceeds the 1000-chunk bridge limit; edit or split it in Studio")
+                raise ValueError("Operation exceeds the 1000-chunk bridge limit. Reduce the local edit.")
             operation = secrets.token_hex(16)
             self.archive(connection, content)
             event = {"hash": content_hash, "baseline_hash": record["hash"], "operation": operation}
@@ -1847,6 +1971,27 @@ class Workspace:
             connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
         return {"resumed": path, "note": "Normal conflict checks still apply; held checkouts remain paused"}
 
+    def _sync_paths(self, connection, only):
+        if only is None:
+            return connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
+
+        active = set(only)
+        active.update(tuple(row) for row in connection.execute("""
+            SELECT place,path FROM autosync WHERE state NOT IN ('synced','blocked','package')
+            UNION ALL SELECT place,path FROM operations
+            WHERE state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)"""))
+        paths = []
+        pending = iter(sorted(active))
+        while batch := list(islice(pending, MAINTENANCE_BATCH_SIZE)):
+            # CROSS JOIN keeps the small batch on the outside of the (place,path) index lookup.
+            values = ",".join(["(?,?)"] * len(batch))
+            paths.extend(connection.execute(f"""
+                WITH wanted(place,path) AS (VALUES {values})
+                SELECT b.place,b.path FROM wanted w CROSS JOIN file_bases b
+                WHERE b.place=w.place AND b.path=w.path ORDER BY b.place,b.path""",
+                tuple(chain.from_iterable(batch))))
+        return paths
+
     @batch_paths
     def auto_sync(self, now=None, only=None):
         """`only` limits the scan to those (place, path) pairs plus files still in progress; None scans
@@ -1861,12 +2006,7 @@ class Workspace:
         settling = None
         debounce = self.config.get("sync_debounce_seconds", 1.5)
         with self.connect() as connection:
-            paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
-            if only is not None:
-                active = set(only) | {tuple(row) for row in connection.execute(
-                    """SELECT place,path FROM autosync WHERE state NOT IN ('synced','blocked','package') UNION SELECT place,path FROM operations
-                    WHERE state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)""")}
-                paths = [row for row in paths if (row["place"], row["path"]) in active]
+            paths = self._sync_paths(connection, only)
         for offset in range(0, len(paths), MAINTENANCE_BATCH_SIZE):
             with self.lock, self.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -1974,17 +2114,36 @@ class Workspace:
         """Returns the (place, path) pairs whose file changed since the last call."""
         with self.connect() as connection:
             paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
+
+        def local_path(row):
+            return self.root / "studio" / row["place"] / "Files" / row["path"]
+
         changed = []
+        known = 0
         for row in paths:  # stat only; the database is reopened only on a change
-            path = self.root / "studio" / row["place"] / "Files" / row["path"]
+            path = local_path(row)
             try:
                 info = os.stat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                fingerprints.pop(str(path), None)
+                continue
             except OSError:
                 continue
+            key = str(path)
+            previous = fingerprints.get(key)
+            if previous is not None:
+                known += 1
             fingerprint = (info.st_mtime_ns, info.st_size)
-            if fingerprints.get(str(path)) != fingerprint:
-                changed.append((row["place"], row["path"], str(path), fingerprint))
+            if previous != fingerprint:
+                changed.append((row["place"], row["path"], key, fingerprint))
+        if known < len(fingerprints):
+            # Avoid copying all cache keys on an idle tick.
+            stale = set(fingerprints)
+            stale.difference_update(str(local_path(row)) for row in paths)
+            for key in stale:
+                del fingerprints[key]
         for offset in range(0, len(changed), MAINTENANCE_BATCH_SIZE):
+            archived = {}
             with self.lock, self.connect() as connection:
                 for place, name, key, fingerprint in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
                     source = read_text(self.work_file(place, name))
@@ -1993,7 +2152,10 @@ class Workspace:
                         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, name)).fetchone()
                         if base and source != base["source"]:
                             self.event(connection, place, name, "local_saved", {"hash": digest(source)})
-                    fingerprints[key] = fingerprint
+                        archived[key] = fingerprint
+                    else:
+                        fingerprints.pop(key, None)
+            fingerprints.update(archived)
             time.sleep(0)
         return {(place, name) for place, name, _, _ in changed}
 
@@ -2289,24 +2451,13 @@ def make_server(workspace: Workspace, wake=None):
                 if not isinstance(payload, dict):
                     raise ValueError("Expected an object payload")
                 version = payload.get("protocol_version", 1)
+                endpoint = urlparse(self.path).path
                 if type(version) is int and version >= 2:
-                    # A retry is not an acknowledgment. Old observers do not understand this
-                    # response, so only v2 may yield instead of waiting.
-                    if not workspace.lock.acquire(timeout=0.05):
-                        endpoint = urlparse(self.path).path
-                        heartbeat = workspace.busy_heartbeat_response(endpoint, payload)
-                        if heartbeat is not None:
-                            self.respond(200, heartbeat)
-                            return
-                        workspace.note_busy_request(endpoint, payload)
-                        self.respond(200, {"ok": True, "retry": True, "retry_after_seconds": 0.2})
-                        return
-                    try:
-                        result = workspace.receive(urlparse(self.path).path, payload)
-                    finally:
-                        workspace.lock.release()
+                    result = workspace.try_receive(endpoint, payload)
+                    if result is None:
+                        result = {"ok": True, "retry": True, "retry_after_seconds": 0.2}
                 else:
-                    result = workspace.receive(urlparse(self.path).path, payload)
+                    result = workspace.receive(endpoint, payload)
                 self.respond(200, result)
             except (ValueError, KeyError, TypeError) as error:
                 self.respond(409, {"error": str(error)})

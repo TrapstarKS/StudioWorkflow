@@ -1,0 +1,13 @@
+# Build inputs for the native release tools in the source archive only.
+include tools/Cargo.toml tools/Cargo.lock tools/src/bin/*.rs
+include tc/Cargo.toml tc/Cargo.lock tc/src/*.rs tc/src/bin/play_test.rs
+include tc/src/replication/*.rs tc/src/replication/bridge.luau
+
+# Native integration scenarios. Cargo tests also embed api_parity/scheduler.luau.
+include tests/fixtures/api_parity/compare.py tests/fixtures/api_parity/*.luau
+include tests/fixtures/replication/scenarios.py tests/fixtures/replication/*.luau
+
+# Files loaded by tests outside setuptools' default tests/test*.py pattern.
+include tests/measure_play.py tests/prepare_prebuilt.py
+include setup.sh setup.ps1
+include tests/observer_lifecycle.luau tests/operation_chunks.luau

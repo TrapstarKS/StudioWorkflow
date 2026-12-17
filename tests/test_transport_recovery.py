@@ -3,9 +3,10 @@ import sqlite3
 import time
 import unittest
 from contextlib import closing, contextmanager
+from unittest.mock import patch
 
 import test_autosync as fixtures
-from studioworkflow.bridge import Workspace, digest, read_text
+from studioworkflow.bridge import Workspace, atomic_write, digest, read_text
 
 
 class TransportRecoveryTest(unittest.TestCase):
@@ -37,9 +38,9 @@ class TransportRecoveryTest(unittest.TestCase):
         with self.workspace.connect() as connection:
             return dict(connection.execute("SELECT * FROM sessions WHERE place='main'").fetchone())
 
-    def base(self):
+    def base(self, path=None):
         with self.workspace.connect() as connection:
-            return connection.execute('SELECT source FROM file_bases WHERE place=? AND path=?', ('main', self.path)).fetchone()['source']
+            return connection.execute('SELECT source FROM file_bases WHERE place=? AND path=?', ('main', path or self.path)).fetchone()['source']
 
     def delivered(self, source='return 2\n'):
         self.local(source)
@@ -457,6 +458,256 @@ class TransportRecoveryTest(unittest.TestCase):
         self.assertEqual(self.workspace.operation('legacy')['state'], 'uncertain')
         self.assertEqual(self.session_row()['protocol_version'], 1)
         self.assertEqual(self.session_row()['epoch'], 0)
+
+    def post_v3(self, route, **payload):
+        self.requests = getattr(self, 'requests', 0) + 1
+        return self.post(route, **{'protocol_version': 3, 'epoch': 0, 'request_id': f'request-{self.requests}', **payload})
+
+    def cached_delivery(self):
+        self.post_v3('/snapshot/start', count=1)
+        self.post_v3('/snapshot/batch', scripts=[self.record('before')])
+        self.post_v3('/snapshot/finish', request_id='inventory')
+        self.local('after')
+        operation = self.workspace.queue_apply('main', self.path)
+        heartbeat = self.post_v3('/heartbeat', request_id='delivery')
+        self.assertEqual([job['id'] for job in heartbeat['operations']], [operation['id']])
+        chunk = self.post_v3('/operation/chunk', id=operation['id'], position=1, request_id='part')
+        self.assertEqual(json.loads(chunk['text'])['source'], 'after')
+        return operation, heartbeat, chunk
+
+    def assert_replay_blocked(self, operation, reason):
+        with self.assertRaisesRegex(ValueError, reason):
+            self.post_v3('/heartbeat', request_id='delivery')
+        with self.assertRaisesRegex(ValueError, reason):
+            self.post_v3('/operation/chunk', id=operation['id'], position=1, request_id='part')
+
+    def test_cached_delivery_respects_peer_pauses_and_never_selects_the_next_operation(self):
+        operation, heartbeat, chunk = self.cached_delivery()
+        other = 'Other.luau'
+        self.post_v3('/changes', scripts=[self.script(other, 'other', 'identity-2')])
+        atomic_write(self.workspace.work_file('main', other), 'pending')
+        pending = self.workspace.queue_apply('main', other)
+        before = self.jobs()
+        peer = Workspace(self.root)
+        self.addCleanup(peer.close)
+        for scope in ('main', None):
+            peer.set_outbound_paused(True, place=scope)
+            self.assert_replay_blocked(operation, 'paused')
+            with self.assertRaisesRegex(ValueError, 'different content'):
+                self.post_v3('/heartbeat', request_id='delivery', operation_chunks=True)
+            peer.set_outbound_paused(False, place=scope)
+        self.assertEqual(self.post_v3('/heartbeat', request_id='delivery'), heartbeat)
+        self.assertEqual(self.post_v3('/operation/chunk', id=operation['id'], position=1, request_id='part'), chunk)
+        self.assertEqual(self.jobs(), before)
+        self.assertEqual(self.base(), 'before')
+        self.assertEqual([job['id'] for job in self.post_v3('/heartbeat')['operations']], [pending['id']])
+
+    def test_play_and_replacement_inventory_fence_cached_delivery(self):
+        operation, _, _ = self.cached_delivery()
+        self.post_v3('/heartbeat', mode='Play')
+        self.assert_replay_blocked(operation, 'complete snapshot')
+        self.snapshot_v2([self.record('before')], epoch=1, token='new-epoch')
+        self.assertTrue(self.session_row()['complete'])
+        self.assert_replay_blocked(operation, 'complete snapshot')
+        self.assertEqual(self.post_v3('/heartbeat', request_id='delivery', epoch=1)['operations'], [])
+        self.assertEqual(self.base(), 'before')
+
+    @patch('studioworkflow.bridge.time.time', return_value=1000.0)
+    def test_cached_delivery_cannot_revive_an_expired_session_or_bypass_minimum_protocol(self, clock):
+        operation, _, _ = self.cached_delivery()
+        session = self.session_row()
+        self.workspace.config['minimum_observer_protocol'] = 4
+        self.assert_replay_blocked(operation, 'protocol')
+        self.workspace.config['minimum_observer_protocol'] = 3
+        clock.return_value += self.workspace.config['heartbeat_timeout_seconds']
+        self.assert_replay_blocked(operation, 'heartbeat expired')
+        self.assertEqual(self.session_row(), session)
+        self.assertEqual(self.base(), 'before')
+
+    @patch('studioworkflow.bridge.time.time', return_value=1000.0)
+    def test_cached_chunk_does_not_renew_the_delivery_deadline_or_replay_uncertain_work(self, clock):
+        self.workspace.config['heartbeat_timeout_seconds'] = 90
+        operation, _, chunk = self.cached_delivery()
+        before = self.operation_row(operation)
+        clock.return_value += 29
+        self.assertEqual(self.post_v3('/operation/chunk', id=operation['id'], position=1, request_id='part'), chunk)
+        clock.return_value += 2
+        self.assert_replay_blocked(operation, 'expired operation')
+        self.assertEqual(self.operation_row(operation), before)
+        self.assertEqual(self.post_v3('/heartbeat')['operations'], [])
+        self.assertEqual(self.operation_row(operation)['state'], 'uncertain')
+        self.assert_replay_blocked(operation, 'expired operation')
+        self.assertEqual(self.base(), 'before')
+
+    def test_cached_acknowledgments_and_empty_heartbeats_survive_invalidation(self):
+        operation, _, _ = self.cached_delivery()
+        result = dict(id=operation['id'], outcome='rejected', request_id='result')
+        acknowledged = self.post_v3('/operation/result', **result)
+        self.assert_replay_blocked(operation, 'expired operation')
+        empty = self.post_v3('/heartbeat', request_id='idle')
+        finish = self.post_v3('/snapshot/finish', request_id='inventory')
+        self.workspace.set_outbound_paused(True)
+        self.workspace.invalidate_sessions()
+        self.assertEqual(self.post_v3('/operation/result', **result), acknowledged)
+        self.assertEqual(self.post_v3('/heartbeat', request_id='idle'), empty)
+        self.assertEqual(self.post_v3('/snapshot/finish', request_id='inventory'), finish)
+        self.assertFalse(self.session_row()['complete'])
+        self.assertEqual(self.events('rejected'), 1)
+
+    def test_cached_heartbeat_cannot_reissue_a_finished_export(self):
+        self.post_v3('/snapshot/start', count=0)
+        self.post_v3('/snapshot/finish')
+        with self.workspace.connect() as connection:
+            connection.execute("""INSERT INTO package_exports(id,place,package_id,state,created)
+                VALUES('export','main','7','requested',?)""", (time.time(),))
+        request = dict(request_id='export-job', package_exports=True)
+        response = self.post_v3('/heartbeat', **request)
+        self.assertEqual([job['id'] for job in response['package_exports']], ['export'])
+        self.assertEqual(self.post_v3('/heartbeat', **request), response)
+        self.post_v3('/package/chunk', id='export', error='synthetic failure')
+        with self.assertRaisesRegex(ValueError, 'expired package export'):
+            self.post_v3('/heartbeat', **request)
+
+    def script(self, path, source, identity):
+        return {**self.record(source, path), 'metadata': {'instance_id': identity}}
+
+    def observed(self):
+        with self.workspace.connect() as connection:
+            return [row['path'] for row in connection.execute("SELECT path FROM scripts WHERE place='main' ORDER BY path")]
+
+    def events(self, kind):
+        with self.workspace.connect() as connection:
+            return connection.execute("SELECT count(*) FROM events WHERE place='main' AND kind=?", (kind,)).fetchone()[0]
+
+    def begin_replacement(self):
+        """The Team Create observer's order when the removed paths of a flush do not fit one request:
+        it sends no deletion, and a snapshot of the same session and epoch stands for them. One write
+        is delivered and one only queued when that snapshot starts."""
+        self.other = 'ReplicatedStorage/Other.luau'
+        self.removed = ['ReplicatedStorage/Old/A.luau', 'ReplicatedStorage/Old/B.luau']
+        records = [self.script(self.path, 'return 1\n', 'identity-1'), self.script(self.other, 'return "other"\n', 'identity-2'),
+                   self.script(self.removed[0], 'return "a"\n', 'identity-3'), self.script(self.removed[1], 'return "b"\n', 'identity-4')]
+        self.post_v3('/snapshot/start', count=4, snapshot_id='snapshot-1')
+        self.post_v3('/snapshot/batch', scripts=records, snapshot_id='snapshot-1')
+        self.post_v3('/snapshot/finish', snapshot_id='snapshot-1')
+        self.local('return 2\n')
+        delivered = self.workspace.queue_apply('main', self.path)
+        jobs = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations']
+        self.assertEqual([job['id'] for job in jobs], [delivered['id']])
+        atomic_write(self.workspace.work_file('main', self.other), 'return "local"\n')
+        # autosync dates this save from the queueing below
+        self.now = time.time()
+        queued = self.workspace.queue_apply('main', self.other)
+        # saved after the delivery: newer than what the observer is writing
+        self.local('return 3\n')
+        self.post_v3('/snapshot/start', count=2, snapshot_id='snapshot-2')
+        return delivered, queued
+
+    def finish_replacement(self, source='return 2\n', **payload):
+        records = [self.script(self.path, source, 'identity-1'), self.script(self.other, 'return "other"\n', 'identity-2')]
+        self.post_v3('/snapshot/batch', scripts=records, snapshot_id='snapshot-2')
+        return self.post_v3('/snapshot/finish', snapshot_id='snapshot-2', **payload)
+
+    def test_replacement_snapshot_removes_and_delivers_nothing_before_it_is_whole(self):
+        delivered, queued = self.begin_replacement()
+        self.assertEqual(self.operation_row(delivered)['state'], 'uncertain')
+        self.assertEqual(self.operation_row(queued)['state'], 'expired')
+        self.assertEqual(json.loads(self.operation_row(queued)['result'])['delivery'], 'not_delivered')
+
+        heartbeat = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)
+        self.assertEqual((heartbeat['complete'], heartbeat['operations']), (False, []))
+        with self.assertRaisesRegex(ValueError, 'initial snapshot'):
+            self.post_v3('/changes', deleted=self.removed)
+        with self.assertRaisesRegex(ValueError, 'refreshing'):
+            self.workspace.queue_apply('main', self.other)
+        self.tick()
+        self.tick(3)
+        self.assertEqual(len(self.jobs()), 2)
+        self.assertEqual(self.observed(), sorted([self.path, self.other, *self.removed]))
+        self.assertTrue(all(self.workspace.work_file('main', path).exists() for path in self.removed))
+
+        finished = self.finish_replacement(request_id='finish')
+        self.assertEqual((finished['ok'], finished['scripts']), (True, 2))
+        self.assertEqual(self.observed(), sorted([self.path, self.other]))
+        self.assertFalse(any(self.workspace.work_file('main', path).exists() for path in self.removed))
+        # the snapshot shows the delivered source under the same identity; the newer save stays
+        settled = self.operation_row(delivered)
+        self.assertEqual((settled['state'], settled['observed']), ('applied', 1))
+        self.assertEqual(json.loads(settled['result'])['confirmed_by'], 'source_and_identity')
+        self.assertEqual(self.base(), 'return 2\n')
+        self.assertEqual(read_text(self.workspace.work_file('main', self.path)), 'return 3\n')
+        self.assertEqual(read_text(self.workspace.work_file('main', self.other)), 'return "local"\n')
+
+        # the answer to the finish is lost: the same request again, then a new one, do nothing twice
+        self.assertEqual(self.post_v3('/snapshot/finish', snapshot_id='snapshot-2', request_id='finish'), finished)
+        again = self.post_v3('/snapshot/finish', snapshot_id='snapshot-2')
+        self.assertEqual((again['scripts'], again['complete']), (2, True))
+        self.assertEqual((self.events('snapshot'), self.events('removed')), (2, 2))
+        self.assertEqual(self.operation_row(delivered), settled)
+
+    def test_results_after_a_replacement_snapshot_settle_once_and_only_checked_writes_are_queued_again(self):
+        delivered, queued = self.begin_replacement()
+        self.finish_replacement()
+        settled = self.operation_row(delivered)
+        # the observer reports after its snapshot, which has already confirmed the write
+        result = dict(id=delivered['id'], outcome='applied',
+                      details={'message': 'Source confirmed by the Team Create server', 'write_attempted': True})
+        first = self.post_v3('/operation/result', request_id='result', **result)
+        self.assertTrue(first['ok'])
+        self.assertNotIn('terminal', first)
+        self.assertEqual(self.post_v3('/operation/result', request_id='result', **result), first)
+        self.assertEqual(self.operation_row(delivered), settled)
+        with self.assertRaisesRegex(ValueError, 'reused'):
+            self.post_v3('/operation/result', request_id='result', **{**result, 'outcome': 'rejected'})
+
+        # a late result cannot revive the write that was never delivered
+        late = self.post_v3('/operation/result', id=queued['id'], outcome='applied')
+        self.assertEqual((late['terminal'], late['snapshot_required']), (True, False))
+        self.assertEqual(self.operation_row(queued)['state'], 'expired')
+        self.assertEqual(self.base(self.other), 'return "other"\n')
+        self.assertEqual(self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations'], [])
+
+        # automatic sync queues new operations, one file at a time, each from the base it checked
+        self.tick()
+        self.tick(3)
+        newer = self.jobs()[-1]
+        self.assertEqual(len(self.jobs()), 3)
+        self.assertEqual((newer['path'], newer['baseline'], newer['source']), (self.path, 'return 2\n', 'return 3\n'))
+        jobs = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations']
+        self.assertEqual([job['id'] for job in jobs], [newer['id']])
+        self.post_v3('/changes', scripts=[self.script(self.path, 'return 3\n', 'identity-1')])
+        self.tick(3)
+        again = self.jobs()[-1]
+        self.assertEqual(len(self.jobs()), 4)
+        self.assertNotEqual(again['id'], queued['id'])
+        self.assertEqual((again['path'], again['baseline'], again['source'], again['state'], again['epoch']),
+                         (self.other, 'return "other"\n', 'return "local"\n', 'queued', 0))
+        self.assertEqual(self.operation_row(queued)['state'], 'expired')
+
+    def test_replacement_snapshot_without_the_delivered_source_proves_no_delivery(self):
+        delivered, _ = self.begin_replacement()
+        # the snapshot still shows the baseline: the write failed, or has not happened yet
+        self.finish_replacement('return 1\n')
+        self.assertEqual(self.operation_row(delivered)['state'], 'uncertain')
+        self.assertEqual(self.base(), 'return 1\n')
+        self.assertEqual(self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations'], [])
+        with self.assertRaisesRegex(ValueError, 'pending or uncertain'):
+            self.workspace.queue_apply('main', self.path)
+        self.tick()
+        self.tick(3)
+        self.assertEqual(self.sync_state()['state'], 'blocked')
+        self.assertEqual([job['path'] for job in self.jobs()].count(self.path), 1)
+
+        # the observer's report of a write Team Create refused has no code: nothing retries it
+        rejected = self.post_v3('/operation/result', id=delivered['id'], outcome='rejected',
+                                details={'message': 'Team Create source changed after the local edit began', 'write_attempted': False})
+        self.assertNotIn('terminal', rejected)
+        self.assertEqual(self.operation_row(delivered)['state'], 'rejected')
+        self.tick(3)
+        self.assertEqual(self.sync_state()['state'], 'blocked')
+        self.assertEqual([job['path'] for job in self.jobs()].count(self.path), 1)
+        self.assertEqual(self.base(), 'return 1\n')
+        self.assertEqual(read_text(self.workspace.work_file('main', self.path)), 'return 3\n')
 
 
 if __name__ == '__main__':

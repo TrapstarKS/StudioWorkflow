@@ -287,14 +287,15 @@ class PollingTests(unittest.TestCase):
 
     def test_disconnect_returns_soon_after_the_observer_exits(self):
         self.write_observer()
-        with Clock().installed() as clock, mock.patch.object(mcp, "pid_alive", lambda pid: clock.elapsed() < 0.25):
+        with Clock().installed() as clock, mock.patch.object(
+                mcp, "process_identity", lambda pid: (None, None) if clock.elapsed() < 0.25 else None):
             result = mcp.tool_disconnect(self.game, {"place": "lobby"})
         self.assertEqual(result, {"stopped": True, "waited_seconds": 0.3})
         self.assertTrue((self.game.state / "tc-lobby.stop").is_file())
 
     def test_disconnect_timeout_is_not_mistaken_for_nothing_running(self):
         self.write_observer()
-        with Clock().installed(), mock.patch.object(mcp, "pid_alive", return_value=True):
+        with Clock().installed(), mock.patch.object(mcp, "process_identity", return_value=(None, None)):
             result = mcp.tool_disconnect(self.game, {"place": "lobby"})
         self.assertFalse(result["stopped"])
         self.assertEqual(result["waited_seconds"], 30.0)
@@ -306,7 +307,7 @@ class PollingTests(unittest.TestCase):
         with Clock().installed() as clock, mock.patch.object(mcp, "spawn", return_value=process), \
                 mock.patch.object(mcp, "observer_binary", return_value=Path("tc.exe")), \
                 mock.patch.object(mcp, "observer_binary_stale", return_value=False), \
-                mock.patch.object(mcp, "pid_alive", return_value=True):
+                mock.patch.object(mcp, "process_identity", return_value=(None, None)):
             self.game.ensure_bridge = lambda: False
             calls = []
 

@@ -335,11 +335,11 @@ pub fn split_place(text: &str) -> (Option<String>, Option<u64>, String) {
     for (index, _) in first.match_indices(':') {
         let digits = bytes[index + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
         // more than 7 digits is an id, not a line number
-        if index == 0 || digits == 0 || digits > 7 || !script_name(&first[..index]) {
+        if index == 0 || digits == 0 || digits > 7 {
             continue;
         }
         let after = index + 1 + digits;
-        if first[after..].starts_with(": ") {
+        if first[after..].starts_with(": ") && script_name(&first[..index]) {
             let line = first[index + 1..after].parse().ok();
             return (Some(first[..index].to_string()), line, first[after + 2..].to_string());
         }
@@ -348,117 +348,326 @@ pub fn split_place(text: &str) -> (Option<String>, Option<u64>, String) {
 }
 
 fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
     }
-    let cut: String = text.chars().take(max).collect();
-    format!("{cut}…")
 }
 
 /// Repeats collapsed with a count; keeps the newest `limit`.
 pub fn lines_json(lines: &[&LogLine], limit: usize) -> (Vec<Value>, usize) {
-    let mut out: Vec<Value> = Vec::new();
-    let mut index: std::collections::HashMap<(&'static str, String), usize> = std::collections::HashMap::new();
-    for line in lines {
-        let key = (level(line.kind), line.text.clone());
+    let mut groups: Vec<(&LogLine, usize)> = Vec::new();
+    let mut index: std::collections::HashMap<(&'static str, &str), usize> = std::collections::HashMap::new();
+    for &line in lines {
+        let key = (level(line.kind), line.text.as_str());
         if let Some(&i) = index.get(&key) {
-            let count = out[i]["count"].as_u64().unwrap_or(1) + 1;
-            out[i]["count"] = json!(count);
+            groups[i].1 += 1;
             continue;
         }
-        index.insert(key, out.len());
+        index.insert(key, groups.len());
+        groups.push((line, 1));
+    }
+    let dropped = groups.len().saturating_sub(limit);
+    let mut out = Vec::new();
+    for (line, count) in groups.into_iter().skip(dropped) {
         let mut item = json!({ "level": level(line.kind), "text": clip(&line.text, 2000) });
         if !matches!(line.source.as_str(), "edit" | "Edit" | "") {
             item["source"] = json!(line.source);
         }
+        if count > 1 {
+            item["count"] = json!(count);
+        }
         out.push(item);
     }
-    let dropped = out.len().saturating_sub(limit);
-    (out.split_off(dropped), dropped)
+    (out, dropped)
 }
 
-/// Grouped by message with digits ignored.
-pub fn group_errors(lines: &[&LogLine], limit: usize) -> Value {
-    struct Group {
-        kind: LogKind,
-        message: String,
-        source: String,
-        script: Option<String>,
-        line: Option<u64>,
-        count: usize,
-        first: f64,
-        stack: Option<String>,
+struct Group {
+    kind: LogKind,
+    message: String,
+    source: String,
+    script: Option<String>,
+    line: Option<u64>,
+    count: usize,
+    first: f64,
+    stack: Option<String>,
+}
+
+#[derive(Default)]
+struct Index {
+    // Only the first reportable groups need sample data.
+    slots: std::collections::HashMap<String, Option<usize>>,
+    bytes: usize,
+    ungrouped: usize,
+    first_unindexed: bool,
+}
+
+pub fn local_store_notice(message: &str) -> bool {
+    message.starts_with("[kiustudio] ") && message.contains("using local ")
+}
+
+impl Index {
+    fn distinct(&self) -> usize {
+        self.slots.len() + usize::from(self.first_unindexed)
     }
-    let mut groups: Vec<Group> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let (mut errors, mut warnings) = (0, 0);
-    for (i, line) in lines.iter().enumerate() {
-        if !matches!(line.kind, LogKind::Error | LogKind::Warn) {
-            continue;
+}
+
+/// Separate budgets keep a flood of warnings from hiding the first error.
+pub struct Problems {
+    pub errors: usize,
+    pub warnings: usize,
+    pub short_warning_groups: usize,
+    errors_index: Index,
+    warnings_index: Index,
+    limit: usize,
+    max_keys: usize,
+    max_bytes: usize,
+    groups: Vec<Group>,
+    pending: Option<usize>,
+}
+
+impl Problems {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            errors: 0, warnings: 0, short_warning_groups: 0,
+            errors_index: Index::default(), warnings_index: Index::default(),
+            limit, max_keys: 1024, max_bytes: 256 * 1024, groups: Vec::new(), pending: None,
         }
-        if line.kind == LogKind::Error {
-            errors += 1;
-        } else {
-            warnings += 1;
+    }
+
+    pub fn break_stack(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn record(&mut self, line: &LogLine, time: f64) {
+        if let Some(slot) = self.pending.take()
+            && line.kind == LogKind::Info
+            && let Some(stack) = line.text.strip_prefix("Stack: ")
+        {
+            let group = &mut self.groups[slot];
+            if group.stack.is_none() && group.source == line.source {
+                group.stack = Some(clip(stack, 1500));
+            }
         }
-        let first_line = line.text.lines().next().unwrap_or("").trim().to_string();
-        let mut key = format!("{:?}|{}|", line.kind, line.source);
-        let mut digits = false;
-        for c in first_line.chars() {
-            if c.is_ascii_digit() {
-                if !digits {
+        let index = match line.kind {
+            LogKind::Error => {
+                self.errors += 1;
+                &mut self.errors_index
+            }
+            LogKind::Warn => {
+                self.warnings += 1;
+                &mut self.warnings_index
+            }
+            _ => return,
+        };
+        let first = line.text.lines().next().unwrap_or("").trim();
+        let mut fits = line.source.len() <= 1024;
+        let mut key = String::new();
+        if fits {
+            key = format!("{}:{}", line.source.len(), line.source);
+            let prefix = key.len();
+            let mut digits = false;
+            for c in first.chars() {
+                if !c.is_ascii_digit() {
+                    key.push(c);
+                    digits = false;
+                } else if !digits {
                     key.push('#');
+                    digits = true;
                 }
-                digits = true;
-            } else {
-                digits = false;
-                key.push(c);
-            }
-        }
-        let stack = lines.get(i + 1).filter(|n| n.kind == LogKind::Info && n.source == line.source).and_then(|n| n.text.strip_prefix("Stack: ")).map(|s| clip(s, 1500));
-        match index.get(&key) {
-            Some(&g) => {
-                groups[g].count += 1;
-                if groups[g].stack.is_none() {
-                    groups[g].stack = stack;
+                if key.len() - prefix > 8192 {
+                    fits = false;
+                    break;
                 }
             }
-            None => {
-                let (script, number, _) = split_place(&first_line);
-                index.insert(key, groups.len());
-                groups.push(Group { kind: line.kind, message: clip(&first_line, 500), source: line.source.clone(), script, line: number, count: 1, first: line.time, stack });
+            if fits && let Some(&slot) = index.slots.get(&key) {
+                if let Some(i) = slot {
+                    self.groups[i].count += 1;
+                    self.pending = slot;
+                }
+                return;
             }
         }
+        let distinct = index.distinct();
+        let indexable = fits && index.slots.len() < self.max_keys && key.len() <= self.max_bytes - index.bytes;
+        if !indexable {
+            index.ungrouped += 1;
+            // Keep evidence even if the very first error exceeds the key budget.
+            if distinct != 0 {
+                return;
+            }
+            index.first_unindexed = true;
+        }
+        if line.kind == LogKind::Warn && !local_store_notice(first) {
+            self.short_warning_groups += 1;
+        }
+        if indexable {
+            index.bytes += key.len();
+            let keep = self.groups.len() < self.limit || (line.kind == LogKind::Error && distinct == 0);
+            let slot = keep.then_some(self.groups.len());
+            index.slots.insert(key, slot);
+            if slot.is_none() {
+                return;
+            }
+        }
+        let message = clip(first, 500);
+        let (script, number, _) = split_place(if first.len() <= 8192 { first } else { &message });
+        if line.source.len() <= 1024 {
+            self.pending = Some(self.groups.len());
+        }
+        self.groups.push(Group {
+            kind: line.kind, message, source: clip(&line.source, 1024), script, line: number,
+            count: 1, first: time, stack: None,
+        });
     }
-    let distinct = groups.len();
-    let list: Vec<Value> = groups
-        .into_iter()
-        .take(limit)
-        .map(|g| {
-            let mut item = json!({ "level": level(g.kind), "count": g.count, "message": g.message, "source": g.source, "first_t": (g.first * 100.0).round() / 100.0 });
-            if let Some(script) = g.script {
-                item["script"] = json!(script);
-            }
-            if let Some(line) = g.line {
-                item["line"] = json!(line);
-            }
-            if let Some(stack) = g.stack {
-                item["stack"] = json!(stack);
-            }
-            item
-        })
-        .collect();
-    let mut result = json!({ "errors": errors, "warnings": warnings, "distinct": distinct, "groups": list });
-    if distinct > limit {
-        result["more"] = json!(distinct - limit);
+
+    pub fn ungrouped(&self) -> usize {
+        self.errors_index.ungrouped + self.warnings_index.ungrouped
     }
-    result
+
+    pub fn distinct_errors(&self) -> usize {
+        self.errors_index.distinct()
+    }
+
+    pub fn report(&self) -> Value {
+        let distinct = self.distinct_errors() + self.warnings_index.distinct();
+        let late_error = self.groups.iter().position(|g| g.kind == LogKind::Error).filter(|&i| i >= self.limit);
+        let keep = self.limit.saturating_sub(usize::from(late_error.is_some()));
+        let list: Vec<Value> = self.groups.iter().take(keep)
+            .chain(late_error.map(|i| &self.groups[i]))
+            .map(|g| {
+                let mut item = json!({ "level": level(g.kind), "count": g.count, "message": g.message, "source": g.source, "first_t": (g.first * 100.0).round() / 100.0 });
+                if let Some(script) = &g.script {
+                    item["script"] = json!(script);
+                }
+                if let Some(line) = g.line {
+                    item["line"] = json!(line);
+                }
+                if let Some(stack) = &g.stack {
+                    item["stack"] = json!(stack);
+                }
+                item
+            })
+            .collect();
+        let mut result = json!({ "errors": self.errors, "warnings": self.warnings, "distinct": distinct, "groups": list });
+        if distinct > self.limit {
+            result["more"] = json!(distinct - self.limit);
+        }
+        if self.ungrouped() != 0 {
+            result["distinct_is_lower_bound"] = json!(true);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn line(kind: LogKind, text: &str) -> LogLine {
+        LogLine { seq: 1, time: 0.0, kind, source: "server".into(), text: text.into() }
+    }
+
+    #[test]
+    fn warning_flood_keeps_separate_error_capacity_and_counts_known_repeats() {
+        let mut problems = Problems::new(2);
+        problems.max_keys = 2;
+        for text in ["first", "second", "third", "fourth", "first"] {
+            problems.record(&line(LogKind::Warn, text), 1.0);
+        }
+        let before = problems.errors;
+        problems.record(&line(LogKind::Error, "App.Main:12: missing 17"), 2.25);
+        problems.record(&line(LogKind::Error, "App.Main:34: missing 23"), 3.0);
+        problems.record(&line(LogKind::Info, "Stack: caller"), 3.0);
+        assert_eq!(problems.errors - before, 2);
+        assert_eq!(problems.warnings_index.slots.len(), 2);
+        assert_eq!(problems.ungrouped(), 2);
+        assert_eq!(problems.distinct_errors(), 1);
+        let result = problems.report();
+        assert_eq!(result["warnings"], 5);
+        assert_eq!(result["distinct_is_lower_bound"], true);
+        assert_eq!(result["groups"][0]["count"], 2);
+        assert_eq!(result["groups"][1], json!({
+            "level":"error", "count":2, "message":"App.Main:12: missing 17", "source":"server",
+            "first_t":2.25, "script":"App.Main", "line":12, "stack":"caller"
+        }));
+    }
+
+    #[test]
+    fn display_cut_preserves_totals_without_counting_warnings_as_errors() {
+        let mut problems = Problems::new(1);
+        for (kind, text) in [
+            (LogKind::Warn, "a"), (LogKind::Warn, "b"), (LogKind::Error, "late"),
+            (LogKind::Error, "later"), (LogKind::Error, "later"),
+        ] {
+            problems.record(&line(kind, text), 0.0);
+        }
+        let report = problems.report();
+        assert_eq!(report["errors"], 3);
+        assert_eq!(report["warnings"], 2);
+        assert_eq!(report["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(report["groups"][0]["message"], "late");
+        assert_eq!(report["more"], 3);
+        assert_eq!(problems.distinct_errors(), 2);
+        assert_eq!(problems.ungrouped(), 0);
+        assert!(report.get("distinct_is_lower_bound").is_none());
+    }
+
+    #[test]
+    fn byte_budget_does_not_merge_clipped_text_or_drop_existing_keys() {
+        let mut problems = Problems::new(3);
+        problems.max_bytes = 12;
+        for message in ["猫", "狗", "🦀", "猫"] {
+            problems.record(&line(LogKind::Error, message), 0.0);
+        }
+        assert_eq!(problems.errors, 4);
+        assert_eq!(problems.ungrouped(), 2);
+        assert!(problems.errors_index.bytes <= 12);
+        assert_eq!(problems.report()["groups"][0]["count"], 2);
+    }
+
+    #[test]
+    fn oversized_first_error_has_a_bounded_unicode_sample_and_stack() {
+        let mut problems = Problems::new(1);
+        let huge = "🦀".repeat(4096);
+        problems.record(&line(LogKind::Error, &huge), 1.5);
+        problems.record(&line(LogKind::Info, &format!("Stack: {huge}")), 2.0);
+        problems.record(&line(LogKind::Error, &format!("{huge}b")), 3.0);
+        assert_eq!(problems.ungrouped(), 2);
+        assert_eq!(problems.errors_index.bytes, 0);
+        let report = problems.report();
+        assert_eq!(report["errors"], 2);
+        assert_eq!(report["groups"][0]["count"], 1);
+        assert_eq!(report["groups"][0]["message"], format!("{}…", "🦀".repeat(500)));
+        assert_eq!(report["groups"][0]["stack"], format!("{}…", "🦀".repeat(1500)));
+    }
+
+    #[test]
+    fn shared_output_keeps_the_first_source_and_most_recent_distinct_groups() {
+        let mut old = line(LogKind::Info, "old");
+        old.source = "edit".into();
+        let print = line(LogKind::Print, "repeated");
+        let mut later = print.clone();
+        later.source = "client".into();
+        let other = line(LogKind::Info, "repeated");
+        let lines = [&old, &print, &other, &later];
+        let (out, dropped) = lines_json(&lines, 2);
+        assert_eq!(dropped, 1);
+        assert_eq!(out, vec![
+            json!({"level":"output","text":"repeated","source":"server","count":2}),
+            json!({"level":"info","text":"repeated","source":"server"}),
+        ]);
+        assert!(lines_json(&lines, 3).0[0].get("source").is_none());
+    }
 }
 
 /// APIs the code hit that kiu-engine does not implement yet, with script:line.
 pub fn gaps(shared: &Shared, limit: usize) -> Value {
     let mut snapshot = kiu_engine::gaps::snapshot(shared);
-    let mut list = snapshot["gaps"].take();
+    limit_gaps(snapshot["gaps"].take(), limit)
+}
+
+pub fn limit_gaps(mut list: Value, limit: usize) -> Value {
     let total = list.as_array().map(Vec::len).unwrap_or(0);
     if let Some(items) = list.as_array_mut() {
         items.truncate(limit);

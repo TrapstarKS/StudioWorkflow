@@ -1,8 +1,8 @@
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -11,6 +11,12 @@ import unittest
 from unittest import mock
 
 from studioworkflow import mcp, packages, playtest, studio
+from studioworkflow.bridge import lock_file
+
+if __package__:
+    from .test_play_binary import native_play_binary
+else:
+    from test_play_binary import native_play_binary
 
 # A Script that saves a per-player visit counter in a DataStore, warns, errors and tries HTTP to this machine.
 PLACE = """<roblox version="4">
@@ -120,14 +126,21 @@ def completed(payload, returncode=0, stderr=""):
     return SimpleNamespace(returncode=returncode, stdout=json.dumps(payload), stderr=stderr)
 
 
+def disposable_studio(root):
+    directory = root.resolve() / "temporary-studio"
+    (directory / "content" / "fonts").mkdir(parents=True)
+    return str(directory)
+
+
 class PlayTestWrapperTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(playtest, "studio_folder", return_value=None))
 
     def test_request_goes_as_json_with_local_stores_forced(self):
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
                 mock.patch.dict(playtest.os.environ, {"KIU_REAL_STORES": "1", "KIU_PLACE_ID": "5"}), \
-                mock.patch.object(playtest.subprocess, "run", return_value=completed({"ok": True})) as run:
+                mock.patch.object(playtest.play_process, "run", return_value=completed({"ok": True})) as run:
             self.assertEqual(playtest.play_test({"file": "a.rbxl", "seconds": 5, "probe": None}), {"ok": True})
         self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"file": "a.rbxl", "seconds": 5})
         environment = run.call_args.kwargs["env"]
@@ -138,25 +151,29 @@ class PlayTestWrapperTest(unittest.TestCase):
 
     def test_errors_and_limits(self):
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
-                mock.patch.object(playtest.subprocess, "run", return_value=completed({"error": "no place file x"}, 1)):
+                mock.patch.object(playtest.play_process, "run", return_value=completed({"error": "no place file x"}, 1)):
             with self.assertRaisesRegex(ValueError, "no place file"):
                 playtest.play_test({"file": "x"})
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
-                mock.patch.object(playtest.subprocess, "run", return_value=SimpleNamespace(returncode=101, stdout="", stderr="panic")):
-            with self.assertRaisesRegex(RuntimeError, "panic"):
+                mock.patch.object(playtest.play_process, "run", return_value=SimpleNamespace(returncode=101, stdout="", stderr="panic")):
+            with self.assertRaisesRegex(RuntimeError, "exit 101") as failed:
                 playtest.play_test({"file": "x"})
+            self.assertNotIn("panic", str(failed.exception))
         with self.assertRaises(ValueError):
             playtest.play_test({"file": "x", "seconds": 9999})
         with self.assertRaises(ValueError):
             playtest.play_test({})
 
     def test_binary_lookup_and_profile_folders(self):
-        with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": "C:/x/play_test.exe"}):
-            self.assertEqual(playtest.play_binary(), Path("C:/x/play_test.exe"))
+        binary = self.root.resolve() / "Versão local" / ("play_test.exe" if os.name == "nt" else "play_test")
+        with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": str(binary)}, clear=True), \
+                mock.patch("studioworkflow.prebuilt.installed", side_effect=AssertionError("unexpected package lookup")):
+            self.assertEqual(playtest.play_binary(), binary)
         with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": "", "CARGO_TARGET_DIR": str(self.root)}), \
                 mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
+                mock.patch("studioworkflow.prebuilt.host_target", return_value=None), \
                 mock.patch.object(playtest, "REPOSITORY", self.root), mock.patch.object(playtest, "on_path", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "cargo build"):
+            with self.assertRaisesRegex(RuntimeError, "cargo build --locked --release -j 1"):
                 playtest.play_binary()
         self.assertEqual(playtest.profile_folder(self.root, "lobby", "alice"),
                          self.root / ".studio-workflow" / "play-profiles" / "lobby" / "alice")
@@ -172,7 +189,7 @@ class ScriptedRequestTest(unittest.TestCase):
     def run_with(self, request, payload=None):
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
                 mock.patch.object(playtest, "studio_folder", return_value=None), \
-                mock.patch.object(playtest.subprocess, "run", return_value=completed(payload or SCRIPTED_REPORT)) as run:
+                mock.patch.object(playtest.play_process, "run", return_value=completed(payload or SCRIPTED_REPORT)) as run:
             playtest.play_test(request)
         return run.call_args.kwargs
 
@@ -207,7 +224,7 @@ class ScriptedRequestTest(unittest.TestCase):
             self.run_with({"file": "a.rbxl", "device": ["phone", "pc"]}, report)
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
                 mock.patch.object(playtest, "studio_folder", return_value=None), \
-                mock.patch.object(playtest.subprocess, "run", return_value=completed(plain)):
+                mock.patch.object(playtest.play_process, "run", return_value=completed(plain)):
             self.assertEqual(playtest.play_test({"file": "a.rbxl", "seconds": 10}), plain, "a plain run is a plain report")
 
     def test_a_binary_from_before_local_scripts_is_not_taken_for_a_run_with_them(self):
@@ -222,7 +239,7 @@ class ScriptedRequestTest(unittest.TestCase):
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
                 mock.patch.object(playtest, "studio_folder", return_value=Path("C:/Roblox/version-1")), \
                 mock.patch.dict(playtest.os.environ, {"KIUSTUDIO_STUDIO_DIR": ""}), \
-                mock.patch.object(playtest.subprocess, "run", return_value=completed({"ok": True})) as run:
+                mock.patch.object(playtest.play_process, "run", return_value=completed({"ok": True})) as run:
             playtest.play_test({"file": "a.rbxl"})
             self.assertEqual(run.call_args.kwargs["env"]["KIUSTUDIO_STUDIO_DIR"], str(Path("C:/Roblox/version-1")))
             with mock.patch.dict(playtest.os.environ, {"KIUSTUDIO_STUDIO_DIR": "D:/own"}):
@@ -317,10 +334,12 @@ class Held:
     """Fake play_test that runs until released or cancelled."""
 
     def __init__(self):
+        self.started = threading.Event()
         self.release = threading.Event()
         self.stopped = threading.Event()
 
     def __call__(self, request, job=None):
+        self.started.set()
         while not self.release.wait(0.01):
             if job is not None and job.cancelled:
                 self.stopped.set()
@@ -345,8 +364,9 @@ class BackgroundPlayToolTest(unittest.TestCase):
     def test_visual_calls_are_private_and_keep_reports_on_disk(self):
         args = {"file": "p.rbxl", "steps": [{"capture": {"focus": "Workspace.Sign"}}]}
         reply = {**SCRIPTED_REPORT, "visual": {"frames": 1}, "output": ["details"]}
+        studio_dir = disposable_studio(self.root)
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
-                mock.patch.dict(os.environ, {"KIUSTUDIO_WEB_PROFILE_ID": "secret"}), \
+                mock.patch.dict(os.environ, {"KIUSTUDIO_WEB_PROFILE_ID": "secret", "KIUSTUDIO_STUDIO_DIR": studio_dir}), \
                 mock.patch.object(playtest.Job, "run", return_value=(0, json.dumps(reply), "")) as run:
             first = mcp.tool_play_test(self.game, args)
             second = mcp.tool_play_test(self.game, {**args, "report": "full"})
@@ -355,6 +375,7 @@ class BackgroundPlayToolTest(unittest.TestCase):
         self.assertEqual(json.loads(Path(first["log"]).read_text())["output"], second["output"])
         _, text, _, env = run.call_args.args
         self.assertNotIn("KIUSTUDIO_WEB_PROFILE_ID", env)
+        self.assertEqual(env["KIUSTUDIO_STUDIO_DIR"], studio_dir)
         self.assertFalse(Path(env["TMP"]).exists())
         self.assertEqual(Path(json.loads(text)["capture_dir"]), Path(second["log"]).parent)
         self.assertFalse(self.game.calls)
@@ -407,6 +428,7 @@ class BackgroundPlayToolTest(unittest.TestCase):
         held = Held()
         with mock.patch.object(playtest, "play_test", held):
             started = mcp.tool_play_test(self.game, {"file": "p.rbxl", "wait": 0})
+            self.assertTrue(held.started.wait(5))
             result = mcp.tool_play_test(self.game, {"run_id": started["run_id"], "cancel": True})
         self.assertEqual((result["cancelled"], result["run_id"]), (True, started["run_id"]))
         self.assertTrue(held.stopped.is_set())
@@ -415,6 +437,43 @@ class BackgroundPlayToolTest(unittest.TestCase):
             mcp.tool_play_test(self.game, {"cancel": True})
         with self.assertRaisesRegex(mcp.ToolError, "wait must be between 0 and 600"):
             mcp.tool_play_test(self.game, {"file": "p.rbxl", "wait": 601})
+
+    def test_shared_profile_jobs_reach_the_project_limit_and_cancel_independently(self):
+        limit = mcp.MAX_PROJECT_PLAYS
+        self.assertGreaterEqual(limit, 3)
+        ready = threading.Barrier(limit + 1, timeout=10)
+
+        def hold(command, *, job, **kwargs):
+            ready.wait()
+            job._io_ready.wait(10)
+            job.raise_if_cancelled()
+            raise AssertionError("Expected cancellation")
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}, clear=True), \
+                mock.patch.object(playtest, "play_binary", return_value=self.root / "play_test"), \
+                mock.patch.object(playtest, "studio_folder", return_value=None), \
+                mock.patch.object(playtest.play_process, "run", side_effect=hold) as run:
+            args = {"file": "p.rbxl", "user": "-2", "wait": 0}
+            try:
+                for i in range(limit):
+                    request = dict(args, profile="alice") if i < 2 else args
+                    self.assertTrue(mcp.tool_play_test(self.game, request)["running"])
+                ready.wait()
+                shared = str(playtest.profile_folder(self.root, "file-p", "alice"))
+                profiles = [json.loads(call.kwargs["input"]).get("profile_dir") for call in run.call_args_list]
+                self.assertCountEqual(profiles, [shared, shared] + [None] * (limit - 2))
+                with self.assertRaisesRegex(mcp.ToolError, "Too many pending play tests"):
+                    mcp.tool_play_test(self.game, args)
+                for run_id, job in list(mcp.PLAYS.items()):
+                    self.assertFalse(job.done.is_set())
+                    reply = mcp.tool_play_test(self.game, {"run_id": run_id, "cancel": True})
+                    self.assertTrue(reply["cancelled"])
+                    self.assertIsInstance(job.error, playtest.Cancelled)
+                self.assertEqual(run.call_count, limit)
+                self.assertFalse(mcp.PLAYS)
+            finally:
+                ready.abort()
+                mcp.cancel_plays()
 
     def test_a_call_the_client_gave_up_on_ends_its_run(self):
         held, calls = Held(), mcp.Calls()
@@ -433,20 +492,38 @@ class BackgroundPlayToolTest(unittest.TestCase):
             self.assertFalse(calls.end(), "and no answer is written")
 
     def test_cancel_kills_the_binary(self):
-        sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
-        with mock.patch.object(playtest, "play_test", lambda request, job=None: job.run(sleeper, "", 300, None)):
+        waiting, killed = threading.Event(), threading.Event()
+        process = mock.Mock(stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO(), returncode=None)
+        process.poll.side_effect = lambda: process.returncode
+
+        def wait(timeout):
+            waiting.set()
+            if not killed.wait(min(timeout, 5)):
+                raise subprocess.TimeoutExpired("play_test", timeout)
+            return process.returncode
+
+        def kill():
+            process.returncode = -9
+            killed.set()
+
+        process.wait.side_effect = wait
+        process.kill.side_effect = kill
+        with mock.patch.object(playtest, "play_test", lambda request, job=None: job.run(["play_test"], "", 300, None)), \
+                mock.patch.object(playtest.play_process, "os", SimpleNamespace(name="nt")), \
+                mock.patch.object(studio, "_cancel_windows_io"), \
+                mock.patch.object(subprocess, "Popen", return_value=process) as spawn:
             job = playtest.Job({"file": "p.rbxl"})
-            deadline = time.monotonic() + 20
-            while job.process is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            process = job.process
+            self.assertTrue(waiting.wait(5))
+            self.assertIs(job.process, process)
             self.assertIsNone(process.poll(), "the binary runs")
             job.cancel()
-            self.assertTrue(job.wait(20))
+            self.assertTrue(job.wait(5))
+            late = playtest.Job({"file": "p.rbxl"}, prepare=lambda job: job.cancel())
+            self.assertTrue(late.wait(5))
+            spawn.assert_called_once()
+        process.kill.assert_called_once_with()
         self.assertIsNotNone(process.poll(), "the binary was ended, not left running")
         self.assertIsInstance(job.error, playtest.Cancelled)
-        late = playtest.Job({"file": "p.rbxl"}, prepare=lambda job: job.cancel())
-        self.assertTrue(late.wait(20))
         self.assertIsNone(late.process, "a run cancelled before it started never starts the binary")
 
     def test_a_failed_run_is_a_tool_error_and_a_bad_request_never_starts(self):
@@ -583,21 +660,59 @@ class BackgroundPlayToolTest(unittest.TestCase):
         self.assertEqual(full["not_covered"], notes)
 
 
-class RealPlayTest(unittest.TestCase):
+class _NativePlay(unittest.TestCase):
+    def setUp(self):
+        self.binary = native_play_binary()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {k: v for k, v in os.environ.items()
+                       if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL"}}
+        environment.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                                          "TEMP", "TMP", "TMPDIR"), str(self.root)))
+        environment["KIUSTUDIO_STUDIO_DIR"] = disposable_studio(self.root)
+        environment.update(CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1")
+        self.environment = environment
+        self.enterContext(mock.patch.dict(os.environ, environment, clear=True))
+
+    def assert_saved_player(self, profile, user):
+        # Missing or unreadable identity would let an implicit replay consult Studio.
+        saved = json.loads((profile / "identity.json").read_text(encoding="utf-8"))
+        self.assertIs(type(saved["user_id"]), int)
+        self.assertEqual(saved, {"name": f"Player{-user}", "user_id": user})
+
+
+class NativePlayEnvironmentTest(_NativePlay):
+    def setUp(self):
+        inherited = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.selected = inherited / "play_test"
+        self.enterContext(mock.patch.dict(os.environ, {"KIUSTUDIO_STUDIO_DIR": str(inherited)}))
+        self.discover = self.enterContext(mock.patch.object(playtest, "studio_folder", return_value=None))
+        with mock.patch(__name__ + ".native_play_binary", return_value=self.selected):
+            super().setUp()
+
+    def test_host_and_children_use_only_the_fixture_studio_directory(self):
+        directory = Path(os.environ["KIUSTUDIO_STUDIO_DIR"])
+        self.assertTrue(directory.is_absolute())
+        self.assertEqual(directory.parent, self.root)
+        self.assertTrue(directory.is_dir())
+        self.assertEqual(self.environment["KIUSTUDIO_STUDIO_DIR"], str(directory))
+        with mock.patch.object(playtest.play_process, "run", return_value=completed({"ok": True})) as run:
+            playtest.play_test({"_binary": self.binary, "file": str(self.root / "place.rbxlx")})
+        self.discover.assert_not_called()
+        self.assertEqual(run.call_args.args[0], [str(self.selected)])
+        self.assertEqual(run.call_args.kwargs["env"]["KIUSTUDIO_STUDIO_DIR"], str(directory))
+
+
+class RealPlayTest(_NativePlay):
     """Needs the built binary. The place is generated locally, no network."""
 
     def setUp(self):
-        try:
-            self.binary = playtest.play_binary()
-        except RuntimeError:
-            self.skipTest("play_test is not built")
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        super().setUp()
         self.place = self.root / "place.rbxlx"
         self.place.write_text(PLACE, encoding="utf-8")
         self.profile = self.root / "profiles" / "alice"
 
     def play(self, **fields):
-        return playtest.play_test({"file": str(self.place), "seconds": 8, **fields})
+        return playtest.play_test({"file": str(self.place), "seconds": 8, **fields, "_binary": self.binary})
 
     def test_reports_errors_output_and_local_stores_only(self):
         result = self.play(probe=PROBE, user=-3)
@@ -638,30 +753,48 @@ class RealPlayTest(unittest.TestCase):
             self.play(local_scripts=str(self.root / "nowhere"))
 
     def test_binary_forces_local_stores_even_when_asked_for_real_ones(self):
-        request = {"file": str(self.place), "seconds": 6, "probe": PROBE, "profile_dir": str(self.profile)}
-        environment = {**os.environ, "KIU_REAL_STORES": "1", "KIU_PLACE_ID": "123", "KIU_UNIVERSE_ID": "456"}
+        request = {"file": str(self.place), "seconds": 6, "probe": PROBE, "profile_dir": str(self.profile), "user": -2}
+        environment = {**self.environment, "KIU_REAL_STORES": "1", "KIU_PLACE_ID": "123", "KIU_UNIVERSE_ID": "456"}
         done = subprocess.run([str(self.binary)], input=json.dumps(request), capture_output=True, text=True, encoding="utf-8",
-                              env=environment, timeout=120, creationflags=playtest.NO_WINDOW)
+                              cwd=self.root, env=environment, timeout=120, creationflags=playtest.NO_WINDOW)
+        self.assertEqual(done.returncode, 0)
         result = json.loads(done.stdout)
+        self.assertEqual(result["player"], {"name": "Player2", "user_id": -2, "from": "user"})
+        self.assertEqual((result["datastores"]["mode"], result["http"]), ("local", "off"))
         self.assertEqual(result["probe"]["value"], 1, result)
         self.assertTrue(any("using local DataStores" in g["message"] for g in result["problems"]["groups"]))
         saved = list((self.profile / "data" / "datastores").rglob("store.json"))
         self.assertEqual(len(saved), 1, "the save is a local file in the profile")
 
     def test_a_job_gives_the_same_report_and_a_cancelled_one_ends_the_binary(self):
-        job = playtest.Job({"file": str(self.place), "seconds": 8, "probe": PROBE, "user": -3})
-        self.assertTrue(job.wait(120))
+        job = playtest.Job({"_binary": self.binary, "file": str(self.place), "seconds": 8, "probe": PROBE, "user": -3})
+        if not job.wait(120):
+            job.cancel()
+            self.assertTrue(job.wait(30), "the timed-out job did not stop")
+            self.fail("the first job timed out")
         self.assertIsNone(job.error)
+        self.assertIsNotNone(job.process.poll())
         self.assertEqual(job.result["probe"], {"finished": True, "value": 1})
-        long = playtest.Job({"file": str(self.place), "seconds": 120})
-        deadline = time.monotonic() + 30
-        while long.process is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertIsNotNone(long.process, "the binary started")
-        long.cancel()
-        self.assertTrue(long.wait(30), "a cancelled run ends long before its two minutes")
+        long = playtest.Job({"_binary": self.binary, "file": str(self.place), "seconds": 120,
+                             "profile_dir": str(self.profile), "user": -3})
+        try:
+            deadline = time.monotonic() + 30
+            # The writer creates identity.json only after acquiring the profile lock.
+            while not (self.profile / "identity.json").is_file() and time.monotonic() < deadline:
+                if long.wait(0.02):
+                    break
+            self.assertIsNotNone(long.process, "the binary started")
+            self.assertTrue((self.profile / "identity.json").is_file(), "the writer opened its profile")
+            with (self.profile / ".lock").open("r+b") as lock:
+                with self.assertRaises(BlockingIOError):
+                    lock_file(lock, blocking=False)
+        finally:
+            long.cancel()
+            self.assertTrue(long.wait(30), "a cancelled run ends long before its two minutes")
         self.assertIsInstance(long.error, playtest.Cancelled)
         self.assertIsNotNone(long.process.poll())
+        with (self.profile / ".lock").open("r+b") as lock:
+            lock_file(lock, blocking=False)
 
     def test_seeded_save_is_what_the_game_loads(self):
         # A copied "real" save of 41 visits that the game's UpdateAsync continues from.
@@ -677,6 +810,7 @@ class RealPlayTest(unittest.TestCase):
         self.assertEqual(Path(first["profile"]["folder"]), self.profile)
         second = self.play(probe=PROBE, profile_dir=str(self.profile), user=-2)
         self.assertEqual(second["probe"]["value"], 2)
+        self.assert_saved_player(self.profile, -2)
         remembered = self.play(probe=PROBE, profile_dir=str(self.profile))
         self.assertEqual((remembered["player"]["user_id"], remembered["player"]["from"]), (-2, "profile"))
         self.assertEqual(remembered["probe"]["value"], 3, "without user the profile's own player plays")
@@ -687,45 +821,37 @@ class RealPlayTest(unittest.TestCase):
         reset = self.play(probe=PROBE, profile_dir=str(self.profile), user=-4, reset_profile=True)
         self.assertEqual(reset["probe"]["value"], 1)
         self.assertTrue(reset["profile"]["reset"])
+        self.assert_saved_player(self.profile, -4)
         self.assertEqual(self.play(profile_dir=str(self.profile))["player"]["user_id"], -4, "reset frees the profile")
 
     def test_parallel_runs_are_isolated_and_one_writes_a_shared_profile(self):
-        self.play(probe=PROBE, profile_dir=str(self.profile), user=-2)
-        results = [None, None, None]
-
-        def run(index, **fields):
-            results[index] = self.play(seconds=4, user=-2, **fields)
-
-        threads = [threading.Thread(target=run, args=(0,), kwargs={"profile_dir": str(self.profile)}),
-                   threading.Thread(target=run, args=(1,), kwargs={"profile_dir": str(self.profile)}),
-                   threading.Thread(target=run, args=(2,))]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        modes = sorted(r["profile"]["mode"] for r in results[:2])
-        self.assertEqual(modes, ["snapshot", "write"])
-        for result in results[:2]:
+        first = self.play(probe=PROBE, profile_dir=str(self.profile), user=-2)
+        self.assertEqual(first["probe"]["value"], 1)
+        # Hold the writer's OS lock without starting a second engine.
+        with (self.profile / ".lock").open("r+b") as lock:
+            lock_file(lock, blocking=False)
+            snapshot = self.play(seconds=4, user=-2, profile_dir=str(self.profile))
+            fresh = self.play(seconds=4, user=-2)
+        writer = self.play(seconds=4, user=-2, profile_dir=str(self.profile))
+        self.assertEqual([r["profile"]["mode"] for r in (snapshot, writer)], ["snapshot", "write"])
+        for result in (snapshot, writer):
             self.assertIn("visits Player2 -2 2", [line["text"] for line in result["output"]])
-        self.assertIn("visits Player2 -2 1", [line["text"] for line in results[2]["output"]], "no profile: fresh data")
+        self.assertNotIn("profile", fresh)
+        self.assertIn("visits Player2 -2 1", [line["text"] for line in fresh["output"]], "no profile: fresh data")
         after = self.play(probe=PROBE, profile_dir=str(self.profile), user=-2)
         self.assertEqual(after["probe"]["value"], 3, "only the writing run's save was kept")
 
 
-class RealScriptedPlayTest(unittest.TestCase):
+class RealScriptedPlayTest(_NativePlay):
     """Needs the built binary. The game is generated locally, no network."""
 
     def setUp(self):
-        try:
-            self.binary = playtest.play_binary()
-        except RuntimeError:
-            self.skipTest("play_test is not built")
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        super().setUp()
         self.place = self.root / "game.rbxlx"
         self.place.write_text(SCRIPTED_PLACE, encoding="utf-8")
 
     def play(self, **fields):
-        return playtest.play_test({"file": str(self.place), **fields})
+        return playtest.play_test({"file": str(self.place), **fields, "_binary": self.binary})
 
     def test_one_call_clicks_ten_times_and_says_what_changed(self):
         result = self.play(steps=[{"click": "Reroll", "times": 10}], watch={"trait": "player:GetAttribute('Trait')"})
@@ -765,6 +891,7 @@ class RealScriptedPlayTest(unittest.TestCase):
         first = self.play(steps=[{"click": "Reroll", "times": 2}], profile_dir=str(profile), user=-2,
                           watch={"rolls": "player:GetAttribute('Rolls')"})
         self.assertEqual(first["watch"]["rolls"]["to"], 2)
+        self.assert_saved_player(profile, -2)
         again = self.play(steps=[{"click": "Reroll"}], profile_dir=str(profile), watch={"rolls": "player:GetAttribute('Rolls')"})
         self.assertEqual((again["watch"]["rolls"]["from"], again["watch"]["rolls"]["to"]), (2, 3))
         self.assertEqual(len(list((profile / "data" / "datastores").rglob("store.json"))), 1)
@@ -807,6 +934,7 @@ class RealScriptedPlayTest(unittest.TestCase):
 class VisualPlayTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"KIUSTUDIO_STUDIO_DIR": disposable_studio(self.root)}))
         self.game = FakeGame(self.root)
         (self.root / "game.rbxlx").write_text(SCRIPTED_PLACE, encoding="utf-8")
 

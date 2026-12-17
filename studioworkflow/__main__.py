@@ -12,7 +12,7 @@ import sqlite3
 import sys
 
 from . import __version__
-from .bridge import Workspace, atomic_write
+from .bridge import Workspace
 
 
 def rbxl_command(args):
@@ -370,7 +370,8 @@ def execute(args):
         run(workspace)
         return
     if args.command == "stop":
-        atomic_write(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+        from .supervisor import request_stop
+        request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
         return {"stop_requested": True, "note": "Use uninstall to remove login startup; a configured service manager may restart the server"}
     if args.command == "uninstall":
         from .installation import uninstall

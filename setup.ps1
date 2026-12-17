@@ -5,8 +5,11 @@ $Folder = if ($args) { $args[0] } else { Read-Host "Game folder [$env:USERPROFIL
 if (-not $Folder) { $Folder = "$env:USERPROFILE\Roblox\MyGame" }
 $Root = (New-Item -ItemType Directory -Force $Folder).FullName
 $Rest = @($args | Select-Object -Skip 1)
-Set-Location $PSScriptRoot
-if (-not (Test-Path .venv\Scripts\python.exe)) { py -3 -m venv .venv }
+Set-Location -LiteralPath $PSScriptRoot
+if (-not (Test-Path .venv\Scripts\python.exe)) {
+    py -3 -m venv .venv
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
 .\.venv\Scripts\python.exe -m pip install --quiet --upgrade .
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($env:STUDIOWORKFLOW_SKIP_BINARIES -ne "1") {

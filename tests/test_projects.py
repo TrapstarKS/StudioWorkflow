@@ -3,6 +3,8 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -10,10 +12,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from studioworkflow import supervisor
 from studioworkflow.__main__ import main
 from studioworkflow.bridge import Workspace, atomic_write, make_server
 from studioworkflow.installation import module_environment
@@ -22,12 +25,20 @@ from studioworkflow.projects import Projects, project_status, run_projects, stop
 
 class ProjectsTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.directory = Path(temporary.name).resolve()
+        self.directory = Path(tempfile.mkdtemp()).resolve()
+        self.group_active = False
+        self.addCleanup(self.cleanup_directory)
         self.catalog = Projects(self.directory / "collection")
         self.first = self.workspace("first", 1)
         self.second = self.workspace("second", 2)
+
+    def cleanup_directory(self):
+        # Keep stop requests in place if shutdown could not be confirmed.
+        if not self.group_active:
+            for status in self.directory.glob("*/studio/sync-status.json"):
+                if status.resolve() == status:
+                    status.chmod(0o600)  # Windows cannot unlink the read-only report.
+            shutil.rmtree(self.directory)
 
     def workspace(self, name, number):
         root = self.directory / name
@@ -142,8 +153,10 @@ class ProjectsTest(unittest.TestCase):
         config = json.loads(path.read_text())
         config["installation_id"] = "eeeeeeeeeeeeeeee"
         atomic_write(path, json.dumps(config))
-        with self.assertRaisesRegex(ValueError, "another installation"):
-            stop_projects(entries)
+        with patch.object(supervisor, "request_stop") as request:
+            with self.assertRaisesRegex(ValueError, "another installation"):
+                stop_projects(entries)
+            request.assert_not_called()
         self.assertFalse((self.first.state / "supervisor.stop").exists())
         with patch("studioworkflow.projects.supervisor.run") as start:
             with self.assertRaises(ValueError):
@@ -170,7 +183,9 @@ class ProjectsTest(unittest.TestCase):
 
     def test_stop_targets_only_selected_workspace(self):
         self.entries()
-        result = stop_projects(self.catalog.select(["second"]))
+        with patch.object(supervisor, "request_stop", wraps=supervisor.request_stop) as request:
+            result = stop_projects(self.catalog.select(["second"]))
+        request.assert_called_once_with(self.second.state / "supervisor.stop", self.second.config["installation_id"])
         self.assertEqual(result["stop_requested"], ["second"])
         self.assertFalse((self.first.state / "supervisor.stop").exists())
         self.assertEqual((self.second.state / "supervisor.stop").read_text(), self.second.config["installation_id"])
@@ -240,6 +255,182 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertTrue(events[0].is_set())
 
+    def test_failed_selective_stop_reports_immediately_and_allows_later_stops(self):
+        third = self.workspace("third", 3)
+        self.catalog.add("third", third.root)
+        entries = self.entries()
+        first_report, second_report = threading.Event(), threading.Event()
+
+        class Diagnostics(io.StringIO):
+            def flush(self):
+                super().flush()
+                if self.getvalue().count("\n") >= 2:
+                    second_report.set()
+                elif self.getvalue():
+                    first_report.set()
+
+        def run(workspace, *, stopped):
+            if workspace.root == self.first.root:
+                raise supervisor.SelectiveStopError("private message") from PermissionError("private path")
+            if workspace.root == third.root:
+                return second_report.wait(3) and not stopped.is_set()
+            if not first_report.wait(3) or stopped.is_set():
+                return False
+            stop_projects({"second": entries["second"]})
+            raise supervisor.SelectiveStopError("private command") from TimeoutError()
+
+        stdout, stderr = io.StringIO(), Diagnostics()
+        with patch.object(supervisor, "run", side_effect=run), patch.object(supervisor, "request_stop") as request, \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["--root", str(self.catalog.root), "projects", "run", "--all"])
+        request.assert_called_once_with(self.second.state / "supervisor.stop", self.second.config["installation_id"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stdout.getvalue())["starting_projects"], ["first", "second", "third"])
+        first, second, final = map(json.loads, stderr.getvalue().splitlines())
+        self.assertEqual([first["project"], second["project"]], ["first", "second"])
+        self.assertEqual(first["type"], "SelectiveStopError")
+        self.assertIn("PermissionError", first["error"])
+        self.assertIn("TimeoutError", second["error"])
+        self.assertEqual(final["failures"], {"first": first["error"], "second": second["error"]})
+        self.assertNotIn("private", stderr.getvalue())
+
+    def test_fatal_supervisor_error_stops_peers_and_reports_their_failures(self):
+        self.entries()
+
+        def run(workspace, *, stopped):
+            if workspace.root == self.first.root:
+                raise OSError("private path")
+            if stopped.wait(3):
+                raise TimeoutError("private command")
+            return True
+
+        with patch.object(supervisor, "run", side_effect=run):
+            code, output, error = self.invoke("run", "--all")
+        self.assertEqual(code, 1)
+        self.assertNotIn("stopped", json.loads(output))
+        failures = json.loads(error)["failures"]
+        self.assertIn("OSError", failures["first"])
+        self.assertIn("TimeoutError", failures["second"])
+        self.assertNotIn("private", error)
+
+    def test_group_signal_stops_all_runners_and_restores_handlers(self):
+        handlers = {signal.SIGINT: None, signal.SIGTERM: None}
+        barrier = threading.Barrier(2)
+
+        def install(signum, handler):
+            previous = handlers[signum]
+            handlers[signum] = handler
+            return previous
+
+        def run(workspace, *, stopped):
+            barrier.wait(timeout=3)
+            if workspace.root == self.first.root:
+                handlers[signal.SIGINT](signal.SIGINT, None)
+            return stopped.wait(3)
+
+        with patch.object(signal, "signal", side_effect=install), patch.object(supervisor, "run", side_effect=run), \
+                redirect_stdout(io.StringIO()):
+            result = run_projects(self.entries())
+        self.assertEqual(result, {"ok": True, "stopped": ["first", "second"]})
+        self.assertEqual(handlers, {signal.SIGINT: None, signal.SIGTERM: None})
+
+    def cleanup_group(self, process, entries):
+        # Independent of the 12 s assertion. Allow a retry, a poll, both waits and the log reader.
+        deadline = time.monotonic() + 2 * supervisor.POLL_INTERVAL + 8 + 8 + 2
+        failures = {}
+        issues = []
+        while (code := process.poll()) is None:
+            if time.monotonic() >= deadline:
+                issues.append("Group process did not exit")
+                break
+            for name, entry in entries.items():
+                # request_stop may wait up to one poll for the startup lock.
+                if deadline - time.monotonic() < supervisor.POLL_INTERVAL:
+                    break
+                try:
+                    if not (Path(entry["root"]) / ".studio-workflow/supervisor.stop").exists():
+                        stop_projects({name: entry})
+                    failures.pop(name, None)
+                except (OSError, ValueError) as error:
+                    failures[name] = str(error)
+            remaining = max(0, deadline - time.monotonic())
+            try:
+                process.wait(timeout=min(remaining, supervisor.POLL_INTERVAL))
+            except subprocess.TimeoutExpired:
+                continue
+        if code is not None:
+            if code != 0:
+                issues.append(f"Group exited with code {code}")
+            # A dead parent alone does not prove the bridges released their locks.
+            try:
+                validate_group(entries)
+            except (OSError, ValueError) as error:
+                issues.append(f"Group shutdown unconfirmed ({error})")
+        if issues:
+            if failures:
+                issues.append(f"Stop requests failed for {failures}")
+            try:
+                with (self.directory / "group.log").open("rb") as log:
+                    size = log.seek(0, io.SEEK_END)
+                    log.seek(max(0, size - 4096))
+                    tail = log.read(4096).decode(errors="replace")
+            except OSError as error:
+                tail = f"Group log unavailable ({error})"
+            self.fail(f"{'. '.join(issues)}. Retained {self.directory}.\n{tail}")
+        self.group_active = False
+
+    def test_cleanup_keeps_late_failure_diagnostics_and_stop_request(self):
+        entries = self.entries()
+        log = self.directory / "group.log"
+        log.write_bytes(b"x" * 5000 + b"shutdown failed")
+        process = Mock()
+        process.poll.side_effect = [None, None, 1]
+        process.wait.side_effect = [subprocess.TimeoutExpired("group", 0.5), 1]
+        self.group_active = True
+        try:
+            with self.assertRaisesRegex(AssertionError, "Group exited with code 1") as failure:
+                self.cleanup_group(process, entries)
+            self.assertTrue(self.group_active)
+            self.assertIn("shutdown failed", str(failure.exception))
+            self.assertNotIn("x" * 4097, str(failure.exception))
+            self.assertTrue(log.exists())
+            self.assertTrue((self.first.state / "supervisor.stop").exists())
+        finally:
+            self.group_active = False  # Only a mock process was involved.
+
+    def test_cleanup_keeps_directory_if_bridge_lock_is_still_held(self):
+        entries = self.entries()
+        (self.first.state / "bridge.lock").touch()
+        process = Mock()
+        process.poll.return_value = 0
+        self.group_active = True
+        try:
+            with patch("studioworkflow.projects.lock_file", side_effect=BlockingIOError), \
+                    self.assertRaisesRegex(AssertionError, "Group shutdown unconfirmed"):
+                self.cleanup_group(process, entries)
+            self.assertTrue(self.group_active)
+        finally:
+            self.group_active = False
+
+    def test_cleanup_bounds_last_wait_without_killing_an_unconfirmed_group(self):
+        entries = self.entries()
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("group", 0.25)
+        self.group_active = True
+        try:
+            with patch.object(sys.modules[__name__], "time") as clock, patch.object(supervisor, "request_stop") as stop:
+                clock.monotonic.side_effect = [0, 18.75, 18.75, 18.75, 19]
+                with self.assertRaisesRegex(AssertionError, "Group process did not exit"):
+                    self.cleanup_group(process, entries)
+            self.assertTrue(self.group_active)
+            process.wait.assert_called_once_with(timeout=0.25)
+            stop.assert_not_called()
+            process.terminate.assert_not_called()
+            process.kill.assert_not_called()
+        finally:
+            self.group_active = False
+
     def test_real_group_services_start_together_and_stop_independently(self):
         third = self.workspace("third", 3)
         self.catalog.add("third", third.root)
@@ -269,35 +460,29 @@ class ProjectsTest(unittest.TestCase):
 
         command = [sys.executable, "-m", "studioworkflow", "--root", str(self.catalog.root),
                    "projects", "run", "first", "second", "third"]
-        with subprocess.Popen(command, cwd=self.directory, env=module_environment(),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            try:
-                deadline = time.monotonic() + 60  # ends as soon as all three answer; macOS runners took over 10 s
-                while not all(healthy(workspace) for workspace in workspaces):
-                    self.assertIsNone(process.poll(), "Group exited before services were ready")
-                    self.assertLess(time.monotonic(), deadline, "Group services did not become reachable")
-                    time.sleep(0.03)
-                stop_projects({"second": entries["second"]})
-                deadline = time.monotonic() + 5
-                while healthy(self.second):
-                    self.assertLess(time.monotonic(), deadline, "Selected service did not stop")
-                    time.sleep(0.03)
-                self.assertIsNone(process.poll())
-                self.assertTrue(healthy(self.first))
-                self.assertTrue(healthy(third))
-                stop_projects({name: entries[name] for name in ("first", "third")})
-                output, error = process.communicate(timeout=12)
-                self.assertEqual(process.returncode, 0, output + error)
-                for workspace in workspaces:
-                    self.assertFalse(healthy(workspace))
-            finally:
-                if process.poll() is None:
-                    stop_projects(entries)
-                    try:
-                        process.wait(timeout=12)
-                    except subprocess.TimeoutExpired:
-                        process.terminate()
-                        process.wait(timeout=12)
+        # Popen.__exit__ waits without a timeout, even after a failed assertion.
+        with (self.directory / "group.log").open("wb") as log:
+            process = subprocess.Popen(command, cwd=self.directory, env=module_environment(),
+                                       stdout=log, stderr=subprocess.STDOUT)
+            self.group_active = True
+            self.addCleanup(self.cleanup_group, process, entries)
+            deadline = time.monotonic() + 60  # ends as soon as all three answer; macOS runners took over 10 s
+            while not all(healthy(workspace) for workspace in workspaces):
+                self.assertIsNone(process.poll(), "Group exited before services were ready")
+                self.assertLess(time.monotonic(), deadline, "Group services did not become reachable")
+                time.sleep(0.03)
+            stop_projects({"second": entries["second"]})
+            deadline = time.monotonic() + 5
+            while healthy(self.second):
+                self.assertLess(time.monotonic(), deadline, "Selected service did not stop")
+                time.sleep(0.03)
+            self.assertIsNone(process.poll())
+            self.assertTrue(healthy(self.first))
+            self.assertTrue(healthy(third))
+            stop_projects({name: entries[name] for name in ("first", "third")})
+            process.wait(timeout=12)
+            for workspace in workspaces:
+                self.assertFalse(healthy(workspace))
 
     def test_cli_json_and_explicit_selection_errors(self):
         self.assertEqual(self.invoke("add", "first", str(self.first.root))[0], 0)

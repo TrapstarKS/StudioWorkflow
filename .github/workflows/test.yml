@@ -13,8 +13,13 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: studioworkflow-tests
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "1"
+  RAYON_NUM_THREADS: "1"
+  RUST_TEST_THREADS: "1"
 
 permissions:
   contents: read
@@ -22,6 +27,7 @@ permissions:
 jobs:
   python:
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -37,12 +43,33 @@ jobs:
       - run: python -m pip install .
       - run: python -m unittest discover -s tests -v
       - run: studioworkflow --version
-      - name: Verify wheel resources
+      - name: Verify installed modules and wheel resources against the checkout
         working-directory: ${{ runner.temp }}
-        run: python -c "from importlib.resources import files; p=files('studioworkflow'); assert p.joinpath('observer.luau').is_file(); assert p.joinpath('skill/SKILL.md').is_file()"
+        shell: python -I {0}
+        run: |
+          import os
+          from pathlib import Path
+          from studioworkflow import replication
+
+          source = Path(os.environ["GITHUB_WORKSPACE"]) / "studioworkflow"
+          installed = Path(replication.__file__).resolve().parent
+          if installed.samefile(source):
+              raise SystemExit("Expected an installed wheel, found the checkout")
+          modules = {p.name for p in source.glob("*.py")}
+          if modules != {p.name for p in installed.glob("*.py")}:
+              raise SystemExit("Installed Python modules differ from the checkout")
+          resources = ("observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md")
+          for name in (*sorted(modules), *resources):
+              if (installed / name).read_bytes() != (source / name).read_bytes():
+                  raise SystemExit(f"Wheel differs from the checkout: {name}")
 
   tools:
+    needs: python
+    if: ${{ !cancelled() }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/tools/target
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -54,14 +81,35 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.14"
-      - run: cargo test --release --locked --manifest-path tools/Cargo.toml
-      - run: cargo build --release --locked --manifest-path tools/Cargo.toml
-      - name: The Python side finds both binaries
-        run: python -c "from studioworkflow import binaries; assert binaries.built('rbx_query') and binaries.built('luau_check')"
-      - run: python -m unittest discover -s tests -p "test_rbxl.py" -v
-      - run: python -m unittest discover -s tests -p "test_syntax.py" -v
+      - run: cargo test --release --locked -j 1 --manifest-path tools/Cargo.toml -- --test-threads=1
+      - run: cargo build --release --locked -j 1 --manifest-path tools/Cargo.toml
+      - name: Require both release binaries and run their Python tests without skips
+        shell: python -I {0}
+        run: |
+          import os
+          from pathlib import Path
+          import sys
+          import unittest
+
+          sys.path.insert(0, str(Path.cwd()))
+          from studioworkflow import binaries, rbxl, syntax
+
+          for name, lookup in (("rbx_query", rbxl.query_binary), ("luau_check", syntax.checker_binary)):
+              expected = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / binaries.file_name(name)
+              built = binaries.built(name)
+              if not expected.is_absolute() or not built or built[0] != expected or lookup() != expected:
+                  raise SystemExit(f"Expected the release build of {name}")
+              os.environ[binaries.OVERRIDES[name]] = str(expected)
+
+          for pattern in ("test_rbxl.py", "test_syntax.py"):
+              suite = unittest.defaultTestLoader.discover("tests", pattern=pattern)
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.testsRun or result.skipped or not result.wasSuccessful():
+                  raise SystemExit(f"Incomplete or failed integration tests in {pattern}")
 
   plugin:
+    needs: tools
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

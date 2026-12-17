@@ -9,12 +9,29 @@ StudioWorkflow is a standalone tool. A change must not bring in anything from on
 ```sh
 git clone https://github.com/TrapstarKS/StudioWorkflow.git
 cd StudioWorkflow
-python -m venv .venv
-.venv/bin/python -m pip install .          # Windows: .venv\Scripts\python.exe
-.venv/bin/python -m unittest discover -s tests
 ```
 
-You need Python 3.11 or newer and Git. Rust is needed only for `tools/` and `tc/`, and [Lune](https://github.com/lune-org/lune) only for the Luau plugin tests.
+Use Git and Python 3.11 or newer. Rust is needed only for `tools/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. For a coordinated change, keep development and review static. After integration and worker shutdown the coordinator alone prepares a clean environment and runs validation. Keep one heavy operation active across all repositories, hosts and CI. No concurrent builds, tests, watchers or measurements.
+
+On macOS use a native Python interpreter.
+
+```sh
+export CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 RUST_TEST_THREADS=1
+python3 -m venv .venv
+.venv/bin/python -m pip install .
+```
+
+On Windows x64 use PowerShell.
+
+```powershell
+$env:CARGO_BUILD_JOBS = "1"
+$env:RAYON_NUM_THREADS = "1"
+$env:RUST_TEST_THREADS = "1"
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+```
+
+Use the venv interpreter for `python` below. Reuse trusted build caches. Monitor CPU, RAM, disk and GPU, pause under pressure and leave GPU tests disabled unless explicitly requested.
 
 ## Layout
 
@@ -22,11 +39,13 @@ You need Python 3.11 or newer and Git. Rust is needed only for `tools/` and `tc/
 | --- | --- |
 | `studioworkflow/bridge.py` | SQLite state, search over the current files, the observed index, history, conflict checks and the authenticated HTTP protocol |
 | `studioworkflow/observer.luau` | The Studio plugin: observes scripts and writes them with editor-aware compare-and-swap. Setup injects the configuration into a local XML plugin |
-| `studioworkflow/mcp.py` | The stdio MCP server |
+| `studioworkflow/mcp.py`, `studio_session.py` | The stdio MCP server and the Studio proxy's session, Play state and DataModel checks |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
-| `studioworkflow/playtest.py`, `rbxl.py`, `syntax.py`, `binaries.py` | The Python side of the Rust binaries, and how they are found |
+| `studioworkflow/playtest.py`, `performance.py` | Play subprocess, cancellation, capture checks, workspace performance references and comparisons |
+| `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
+| `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
 | `studioworkflow/skill/SKILL.md`, `claude/setup.md` | What an agent reads in a game folder. They ship inside the package |
 | `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io |
@@ -40,7 +59,9 @@ A few things that are easy to break:
 - `serve()` calls `Workspace.pool_connections()` to reuse idle SQLite connections. A pooled workspace keeps the index and its WAL open, so call `close()` before deleting it, and fetch rows inside the `connect()` block.
 - `connect(durable=False)` is only for what the observer reports. Handing out an operation or a package export, copies into `Files/` and user actions keep the full disk sync.
 - The plugin's 15-second inventory only compares scripts with what the bridge acknowledged, and yields after `INVENTORY_SLICE_SECONDS` of work. A lookup shared within one pass must not outlive it.
-- A new wait loop in `mcp.py` uses `backoff` and `pause`. `pid_alive` asks Windows through ctypes, not `tasklist`. `installation.port_listening` and `studio.windows_alive` are the fast checks for a port and a Studio process.
+- Use bounded waits and backoff for MCP. Preserve process birth and executable checks, including `mac_process.py`. A failed inspection cannot prove exit. A lost save response cannot justify another save or reconnect.
+- Studio can expose the Edit DataModel while Play is running. Keep [Studio MCP edits](docs/studio.md#edit-during-a-studio-playtest) separate from bridge delivery. Never infer that saving or closing is safe from Edit availability alone.
+- Snapshot staging counts alone cannot prove chunk completion. Preserve session and epoch checks, Unicode collision rejection and rollback. Refresh cached file state only after a successful commit.
 - The authentication key stays outside the configuration file, and diagnostics never print the embedded plugin source.
 
 ## The private engine
@@ -54,22 +75,32 @@ A few things that are easy to break:
 If you can build it, some notes on `tc/`:
 
 - `paths::Layout` caches the script facts that come from the tree, keyed on `(Doc::serial, Doc::tree_version)`. Flushes still read each script's properties and source fresh.
-- A `play_test` request with one of the scripted fields (`play::FIELDS`, such as `steps`) takes the scripted path in `play.rs`: the Play starts paused, Rust steps it at 60 Hz and the game's clocks follow (`PlayOptions::simulated_clock`). Steps act through real input (`UiInput`) and small Luau helpers sent with each call. A helper keeps no global state and must not shift the caller's line numbers.
-- A request without those fields keeps the real-time path and its report, field for field.
+- `play::FIELDS` or enabled `perf` selects scripted execution. Play starts paused, then steps at 60 Hz with simulated clocks. The harness must preserve caller line numbers. Collection ends before the final probe and automatic layout audit.
+- Keep plain runs on their real-time path. `strict_apis` alone must retain that clock. Keep `profile` save state independent of performance references. Require per-device evidence, reject missing contracts and distinguish unavailable script metrics from zero cost. Check final log and asset failures before accepting a comparison.
 - `tc/src/tests.rs` (`mod play`) plays a game built in memory.
+- `tc/src/protocol.rs` is the observer's side of the plugin's protocol 3, with three rules of its own. Keep them together with the bridge's limits in `bridge.py`:
+  - `refuse_oversized` measures every record as the bridge stores it, 16,000,000 bytes at most, before the first request of a snapshot or of a flush, removals included.
+  - Removals go in one `/changes` request, measured to the byte with its envelope. Over the 768 KiB body limit `flush` sends none and a snapshot of the same session stands for them. Do not split removals across requests: the bridge checks and applies each request on its own.
+  - An inventory request counts only on `"ok": true`. `/heartbeat` and the `/operation/` requests keep the plugin's rule, since `/operation/chunk` is answered without `ok`.
+- The observer's `sent`, `scanned_version` and `initialized` advance only after the bridge took the whole set. A failure leaves them behind, and `run` recovers with `/disconnect`, a new session and a snapshot.
+- `tc/src/tests.rs` (`mod observer`) uses a mock bridge that has no operation queue. The order the observer relies on, a replacement snapshot around a delivered write and a queued one, is in `tests/test_transport_recovery.py` against the real `Workspace`.
 
 ## Tests
 
+Run one command at a time from the checkout during final validation. Omit both `tc/` commands without private access and record the resulting coverage gap. Build the release executables before running Python integration tests. Make sure a packaged tool or workspace override is not masking the candidate.
+
 ```sh
+cargo test --release --locked -j 1 --manifest-path tools/Cargo.toml -- --test-threads=1
+cargo build --release --locked -j 1 --manifest-path tools/Cargo.toml
+cargo test --release --locked -j 1 --manifest-path tc/Cargo.toml -- --test-threads=1
+cargo build --release --locked -j 1 --manifest-path tc/Cargo.toml
 python -m unittest discover -s tests -v
-cargo test --release --manifest-path tools/Cargo.toml
-cargo test --release --manifest-path tc/Cargo.toml        # private engine only
 ```
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
 - `tests.test_rbxl`, `tests.test_syntax` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
 - The Luau fixtures need Lune (CI uses v0.10.5) and skip without it. In the lifecycle fixture, `readCost`, `onFrameYield` and `singleDelivery` drive the timing and queue scenarios.
-- The observer has ignored benchmarks: `cargo test --release -- --ignored --nocapture scan_cost` (sizes from `SW_SCRIPTS` and `SW_PARTS`) and `apply_cost`. They use the engine's mock session and a mock bridge on localhost, with no network and no real place. While an observer built in `tc/target/release` is running, build with another `--target-dir`.
+- The optional observer benchmarks `scan_cost` and `apply_cost` use mock sessions. Run only the requested benchmark in isolation with single-job Cargo and serial test threads. Do not replace a binary used by a running observer.
 - Never install a test plugin into a real Studio plugins folder, and never test against a real game. Use mocks, or a place made for the test.
 
 The regression tests cover concurrent edits, lost acknowledgments, stale sessions, Play transitions, chunk transport, deleted and renamed scripts, portable paths, private history, bounded search and read output, installation rollback, ownership and supervisor restarts. A fix for a sync bug comes with a test that fails without it.
@@ -82,16 +113,18 @@ The regression tests cover concurrent edits, lost acknowledgments, stale session
 - No new runtime dependency in the Python package.
 - Actions that touch live players, spend Robux or publish stay behind `--confirm` or `confirm: true`, with a dry run as the default.
 - Comments say what the code cannot: a Roblox or OS quirk, an invariant, a unit, a hazard. One line when possible.
-- When behaviour changes, update the README, the page under `docs/` and `skill/SKILL.md` in the same pull request. The skill is what agents actually read.
+- When behavior changes, update the README, affected pages under `docs/` and `studioworkflow/skill/SKILL.md` together. Only that single skill file is copied into game folders. Keep it self-contained. Review `studioworkflow/claude/setup.md` for setup changes.
 - Commit subjects are `area: what is true now`, for example `bridge: a refused request has its body read before the 401`.
 
 ## Release checks
 
-- Build a wheel, install it into a fresh environment and check that the packaged plugin and skill are there.
-- Run setup against an empty game folder and a temporary plugins folder.
-- Run the suite on macOS and Windows.
-- For a smoke test in real Studio, use a disposable place and write down what was actually tested. Mocked services say nothing about real permissions or Team Create.
-- Share only clean source archives or wheels. Workspace keys, generated plugins, indexes, mirrors and logs never go into a release.
+Run this sequence on **native Windows x64 and then native macOS arm64**, using ordinary user permissions. Intel Mac requires its own evidence. Record host architecture, Python, engine revision, build options, hashes, skips and failures. Mock results and the public CI matrix cannot verify native Studio automation, private engine behavior or rendering.
+
+1. Build a wheel with `python -m pip wheel --no-deps --wheel-dir DIST .` into a fresh temporary destination. Install that exact wheel with `-m pip install --no-deps` in a second clean venv. From outside the checkout inspect the installed `observer.luau`, `package_apply.luau`, `skill/SKILL.md` and `claude/setup.md`. Verify the CLI version.
+2. Use [isolated setup](docs/setup.md#isolated-setup) with an empty workspace and temporary plugins directory on each OS. Repeat CLI `init` separately from the wheel with its own temporary paths. Test spaces and Unicode, both owned project skills and preservation of existing instructions. Generate the Claude marketplace with `claude-plugin --output TEMP_DIR` without `--install`. Skip login startup, account access and cloud credentials. Never install test plugins into real Studio or client configurations.
+3. [Qualify the archive](docs/prebuilt.md#qualify-a-local-archive) with independently approved pins. Check clean install, reuse, upgrade, corrupted bytes, permissions, repair and discovery by the installed CLI and MCP. Verify the exact four executable hashes and target. Smoke-test queries, syntax, disposable Play, timeouts, cancellation and cleanup. Use only mock transport for observer and session lifecycle tests. Record any unverified native behavior separately.
+4. Check the [API fixtures](docs/api-diagnostics.md), [performance references](docs/performance.md) and [process measurements](docs/measure-play.md) separately. Compare identical workloads. Separate build differences from profiling overhead. When explicitly authorized, validate [visual comparisons](docs/visual-comparison.md) in a separate GPU pass with disposable fixtures, including late asset failures. Record observations per platform.
+5. Keep public CI jobs sequential and read-only. Coordinate any native validation outside that workflow. Record the wheel, archive and executable SHA-256 values after signing where applicable. Include notices. Exclude workspace files, generated plugins, private source, keys, mirrors, logs and captures. Hold publication on material failures or missing required platform evidence.
 
 ## Bugs and security
 

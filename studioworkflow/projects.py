@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import signal
 import sqlite3
+import sys
 import threading
 
 from .bridge import Workspace, atomic_write, lock_file
@@ -165,34 +166,75 @@ def stop_projects(entries):
             raise ValueError(f"Project {name} now belongs to another installation; register it again")
         requests[name] = (root / ".studio-workflow/supervisor.stop", config["installation_id"])
     for path, identity in requests.values():
-        atomic_write(path, identity)
+        supervisor.request_stop(path, identity)
     return {"ok": True, "stop_requested": list(requests),
             "note": "Stops supervisors, not standalone serve processes; login startup may restart a workspace"}
+
+
+def _report_stop_error(name, error):
+    # Exception text may include the workspace path or the child's command.
+    reason = "Selective shutdown failed"
+    if error.__cause__ is not None:
+        reason += f" ({type(error.__cause__).__name__})"
+    try:
+        print(json.dumps({"project": name, "error": reason, "type": "SelectiveStopError"}),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed diagnostic stream must not stop the other supervisors.
+    return reason
 
 
 def run_projects(entries):
     workspaces = validate_group(entries)
     stopped = threading.Event()
+    failures = {}
+    fatal = None
     old_handlers = {}
-    if threading.current_thread() is threading.main_thread():
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            old_handlers[signum] = signal.signal(signum, lambda signum, frame: stopped.set())
     try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                old_handlers[signum] = signal.signal(signum, lambda signum, frame: stopped.set())
         print(json.dumps({"starting_projects": list(workspaces),
                           "note": "Keep this command running; Ctrl+C stops the supervisors it starts"}), flush=True)
         with ThreadPoolExecutor(max_workers=len(workspaces), thread_name_prefix="workflow") as executor:
             try:
-                futures = {executor.submit(supervisor.run, workspace, stopped=stopped): name
-                           for name, workspace in workspaces.items()}
+                futures = {}
+                for name, workspace in workspaces.items():
+                    try:
+                        future = executor.submit(supervisor.run, workspace, stopped=stopped)
+                    except Exception as error:
+                        stopped.set()
+                        fatal = error
+                        failures[name] = "Supervisor submission failed"
+                        break
+                    futures[future] = name
                 for future in as_completed(futures):
                     name = futures[future]
-                    if not future.result():
-                        raise ValueError(f"Project {name} already has a running supervisor; it was left running")
+                    try:
+                        started = future.result()
+                    except supervisor.SelectiveStopError as error:
+                        failures[name] = _report_stop_error(name, error)
+                        continue
+                    except Exception as error:
+                        stopped.set()
+                        failures[name] = f"Supervisor failed ({type(error).__name__})"
+                        continue
+                    if not started:
+                        stopped.set()
+                        failures[name] = "Supervisor already running"
+                        if fatal is None:
+                            fatal = ValueError(f"Project {name} already has a running supervisor; it was left running")
             finally:
                 stopped.set()
     finally:
         for signum, handler in old_handlers.items():
             signal.signal(signum, handler)
+    if failures:
+        if fatal is None:
+            where = f"project {next(iter(failures))}" if len(failures) == 1 else f"{len(failures)} projects"
+            fatal = RuntimeError(f"Supervisor failure in {where}")
+        fatal.details = {"failures": failures}
+        raise fatal
     return {"ok": True, "stopped": list(workspaces)}
 
 

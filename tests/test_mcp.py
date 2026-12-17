@@ -213,13 +213,35 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(calls, [])
             for observer in ({"stopped": True}, {"stopped": False, "note": "The Team Create observer is not running"}):
                 with mock.patch.object(mcp, "tool_disconnect", return_value=observer):
-                    self.assertEqual(mcp.tool_studio(game, {"place": "lobby", "action": "open"})["observer"], observer)
+                    opened = mcp.tool_studio(game, {"place": "lobby", "action": "open"})
+                    self.assertEqual(opened["observer"], observer)
+                    self.assertIn("separate user approval", opened["note"])
+                    self.assertNotIn("action=close reconnect=true", opened["note"])
             self.assertEqual(len(calls), 2)
 
     def test_instructions_name_both_tool_prefixes(self):
         for prefix in ("mcp__plugin_studioworkflow_studioworkflow__", "mcp__studioworkflow_connector__"):
             self.assertIn(prefix, mcp.INSTRUCTIONS)
         self.assertIn("verify_sync", mcp.INSTRUCTIONS)
+
+    def test_studio_guidance_keeps_play_running_and_separates_recovery(self):
+        instructions = mcp.handle(None, {"method": "initialize"})["instructions"]
+        tools = {item["name"]: item for item in mcp.handle(None, {"method": "tools/list"})["tools"]}
+        studio = tools["studio"]
+        call = tools["studio_call"]["description"]
+        for text in (instructions, studio["description"], call):
+            self.assertIn("keep play running", text.lower())
+            self.assertIn("separate user approval", text)
+            self.assertNotIn("close with reconnect", text)
+            self.assertNotIn("close it with reconnect", text)
+        for text in (instructions, call):
+            self.assertIn("arguments.studio_id", text)
+            self.assertIn("arguments.datamodel_type", text)
+        self.assertIn("stop Play, save, close or reconnect", instructions)
+        self.assertIn("both save and close", studio["description"])
+        reconnect = studio["inputSchema"]["properties"]["reconnect"]["description"]
+        for phrase in ("separately requested", "not_open", "reconnected"):
+            self.assertIn(phrase, reconnect)
 
     def test_status_points_ambiguous_scripts_to_verify_sync(self):
         with tempfile.TemporaryDirectory() as directory:

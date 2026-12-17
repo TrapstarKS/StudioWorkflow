@@ -613,9 +613,10 @@ def install_startup(workspace):
 
 
 def remove_startup(workspace):
+    from .supervisor import request_stop
     record = _read_record(workspace)
     _record_matches(record, workspace.root, workspace.config["installation_id"])
-    atomic_write(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
     if not record.get("startup"):
         return
     destination = Path(record["startup"])
@@ -728,7 +729,8 @@ def restart_bridge(workspace, timeout=20):
     if not running and not startup:
         return {"restarted": False, "reason": "The bridge was not running; it starts with run or the MCP server"}
     if running:
-        atomic_write(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+        from .supervisor import request_stop
+        request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and (_supervisor_running(workspace) or bridge_health(workspace, 1) is not None):
             time.sleep(0.5)

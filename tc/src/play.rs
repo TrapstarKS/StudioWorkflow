@@ -1,4 +1,4 @@
-//! Scripted headless Play: a `play_test` request with any of the fields in `FIELDS`.
+//! Scripted headless Play for requests with a field in `FIELDS` or profiling enabled.
 //!
 //! The Play starts paused and is stepped at a fixed 60 Hz, with the game's clocks on stepped time.
 //! Steps act like a player: a click is a real pointer press at the button's screen position (the
@@ -7,6 +7,12 @@
 //! The Luau helpers run in the game's VMs, keep no global state, and are sent on one line ahead of
 //! the caller's code so its line numbers stay right.
 
+#[path = "api_diagnostics.rs"]
+pub mod api_diagnostics;
+#[path = "perf.rs"]
+mod perf;
+#[path = "replication/mod.rs"]
+pub mod replication;
 #[path = "visual.rs"]
 mod visual;
 
@@ -16,6 +22,7 @@ use kiu_engine::Emulation;
 use kiu_engine::PlayIdentity;
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,7 +65,9 @@ pub const FIELDS: &[&str] = &[
 ];
 
 pub fn wanted(request: &Value) -> bool {
-    FIELDS.iter().any(|field| !request[*field].is_null())
+    // Explicit null must reach plan validation before the host opens any saves.
+    request.get("perf").is_some_and(|value| value.is_null() || perf::requested(value))
+        || FIELDS.iter().any(|field| !request[*field].is_null())
 }
 
 /// Real-time cap for a plain run of `seconds` game time: as long again (at least a minute) for
@@ -153,6 +162,8 @@ pub struct Device {
 }
 
 pub struct Plan {
+    strict_apis: bool,
+    perf: Option<perf::Options>,
     output: Option<PathBuf>,
     edit: bool,
     steps: Vec<Step>,
@@ -317,7 +328,22 @@ impl Step {
                 _ => return Err(at(format!("as is a player number from 1 to {MAX_PLAYERS}, not {value}"))),
             },
         };
-        let times = if item["times"].is_null() { 1 } else { number_of(&item["times"], "times", 1.0, 1000.0).map_err(&at)? as u32 };
+        let times = match &action {
+            Action::Capture(shot) if shot.compares() => {
+                if item["optional"] == true {
+                    return Err(at("capture.compare cannot be optional".into()));
+                }
+                let count = match map.get("times") {
+                    None => 1,
+                    Some(n) => n.as_u64().filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| at("capture.compare requires integer times from 1 to 100".into()))? as u32,
+                };
+                shot.validate_repetitions(count).map_err(&at)?;
+                count
+            }
+            _ if item["times"].is_null() => 1,
+            _ => number_of(&item["times"], "times", 1.0, 1000.0).map_err(&at)? as u32,
+        };
         let every = if item["every"].is_null() { None } else { Some(number_of(&item["every"], "every (seconds between repetitions)", 0.0, 600.0).map_err(&at)?) };
         let expect = if item["expect"].is_null() { None } else { Some(code_of(&item["expect"], "expect").map_err(&at)?) };
         let timeout = if item["timeout"].is_null() { None } else { Some(number_of(&item["timeout"], "timeout (seconds of game time)", 0.1, MAX_SECONDS).map_err(&at)?) };
@@ -416,6 +442,15 @@ pub fn device(spec: &str) -> Result<Device, String> {
 
 impl Plan {
     pub fn parse(request: &Value, players: usize) -> Result<Plan, String> {
+        let strict_apis = api_diagnostics::enabled(request)?;
+        let perf = match request.get("perf") {
+            None => None,
+            Some(Value::Null) => return Err("perf must be a boolean or an object".into()),
+            Some(value) => perf::parse(value)?,
+        };
+        if perf.is_some() && request.get("mode").is_some_and(|mode| mode != "play") {
+            return Err("perf requires mode=play".into());
+        }
         let side = side_of(&request["on"], "on")?.unwrap_or(Side::Server);
         let steps = match &request["steps"] {
             Value::Null => Vec::new(),
@@ -470,7 +505,7 @@ impl Plan {
             return Err("at most 100 captures per run".into());
         }
         let visual = captures > 0;
-        let can_edit = visual && until.is_none() && probe.is_none() && watch.is_empty() &&
+        let can_edit = visual && perf.is_none() && until.is_none() && probe.is_none() && watch.is_empty() &&
             steps.iter().all(|s| matches!(&s.action, Action::Capture(shot) if shot.edit())
                 && s.expect.is_none() && s.after.is_none() && s.every.is_none() && !s.optional);
         let edit = match &request["mode"] {
@@ -486,6 +521,8 @@ impl Plan {
             Some(PathBuf::from(request["capture_dir"].as_str().ok_or("capture_dir required; update StudioWorkflow")?))
         } else { None };
         Ok(Plan {
+            strict_apis,
+            perf,
             output, edit,
             steps,
             until,
@@ -1408,6 +1445,7 @@ enum Stop {
     // `real_seconds`
     Budget,
     Engine(String),
+    Log,
 }
 
 #[derive(Default)]
@@ -1440,6 +1478,7 @@ struct Watched {
 }
 
 struct Run<'a> {
+    perf: Option<perf::Session>,
     visual: Option<visual::Session>,
     plan: &'a Plan,
     players: &'a [Player],
@@ -1449,17 +1488,11 @@ struct Run<'a> {
     frames: u64,
     // plan's `seconds`, raised slightly for the final reads
     cap: f64,
-    cursor: u64,
-    // marker lines not yet claimed by a waiting step
-    signals: Vec<LogLine>,
-    // each line stamped with the game time it was read at
-    log: Vec<LogLine>,
-    prints_dropped: usize,
+    log: PlayLog,
     stop: Option<Stop>,
     watched: Vec<Watched>,
     // `watch` values right before the current step acted, after it found its target
     base: Option<Vec<Watched>>,
-    kicked: Vec<Kick>,
 }
 
 // On Roblox a kicked player is gone; the engine keeps playing, so the run has to report it.
@@ -1486,15 +1519,20 @@ impl Kick {
 }
 
 /// Parses the engine's `Player:Kick` warning; only newer engines name the player.
+#[cfg(test)]
 pub fn kick_of(text: &str) -> Option<(Option<String>, String)> {
+    kick_parts(text).map(|(name, message)| (name.map(str::to_string), message.to_string()))
+}
+
+fn kick_parts(text: &str) -> Option<(Option<&str>, &str)> {
     let rest = text.strip_prefix("[kiustudio] Player:Kick(\"")?;
     if let Some(end) = rest.rfind("\") on ") {
         let after = &rest[end + 6..];
         let name = after.split_once(": ").map_or(after, |(name, _)| name).trim();
-        return Some(((!name.is_empty()).then(|| name.to_string()), rest[..end].to_string()));
+        return Some(((!name.is_empty()).then_some(name), &rest[..end]));
     }
     let end = rest.rfind("\")")?;
-    Some((None, rest[..end].to_string()))
+    Some((None, &rest[..end]))
 }
 
 /// Asset download failures (403, 404, no network) come from the sandbox, not the game.
@@ -1512,13 +1550,300 @@ fn asset_reason(text: &str) -> &str {
     text.rsplit_once("\": ").map_or("failed", |(_, reason)| reason.trim())
 }
 
-// counted separately, kept out of errors and warnings
-fn noise(line: &LogLine) -> bool {
-    asset_failure(line) || http_refused(line) || (line.source == "kiustudio" && line.text.contains("engine gaps touched")) || kick_of(&line.text).is_some()
+enum LogMode<'a> {
+    Plain { player: &'a str, probe: Option<&'a engine::Wrapped> },
+    Scripted { players: &'a [Player], now: f64 },
+}
+
+fn line_bytes(line: &LogLine) -> usize {
+    line.source.len() + line.text.len()
+}
+
+#[derive(Default)]
+struct Prints {
+    lines: VecDeque<LogLine>,
+    bytes: usize,
+    dropped: usize,
+}
+
+impl Prints {
+    fn record(&mut self, line: &LogLine, count: usize, budget: usize) {
+        let size = line_bytes(line);
+        if count == 0 || size > budget || line.source.len() > 1024 {
+            self.dropped += 1;
+            return;
+        }
+        while self.lines.len() >= count || self.bytes + size > budget {
+            let Some(old) = self.lines.pop_front() else { break };
+            self.bytes -= line_bytes(&old);
+            self.dropped += 1;
+        }
+        self.bytes += size;
+        self.lines.push_back(line.clone());
+    }
+}
+
+pub struct PlayLog {
+    cursor: u64,
+    gap: bool,
+    signals: Vec<LogLine>,
+    signal_bytes: usize,
+    signals_lost: usize,
+    kicked: Vec<Kick>,
+    kicks_seen: usize,
+    kicks_lost: usize,
+    pub assets: usize,
+    reasons: Map<String, Value>,
+    reasons_dropped: usize,
+    pub refused: usize,
+    pub problems: engine::Problems,
+    prints: Option<Prints>,
+    muted: Option<Muted>,
+    fault: Option<String>,
+}
+
+// One VM of an isolated world that runs the host's own code and no script of the game.
+struct Muted {
+    source: &'static str,
+    // a line with one of these is about the host's code
+    own: Vec<String>,
+    // errors of the game, already logged in the world they happened in, that this VM will repeat
+    relayed: VecDeque<String>,
+    // an error that nothing explains yet: the engine logs its stack in the next line
+    open: Option<String>,
+}
+
+enum Heard {
+    Nothing,
+    Fault(String),
+    // not known to be the host's: reported like any other, never hidden
+    Problem,
+}
+
+impl Muted {
+    fn hear(&mut self, line: &LogLine) -> Heard {
+        let own = |text: &str| self.own.iter().any(|mark| text.contains(mark.as_str()));
+        if line.kind != LogKind::Error {
+            return match self.open.take() {
+                Some(error) if line.text.starts_with("Stack: ") => if own(&line.text) { Heard::Fault(error) } else { Heard::Problem },
+                _ => Heard::Nothing,
+            };
+        }
+        self.open = None;
+        if let Some(index) = self.relayed.iter().position(|text| *text == line.text) {
+            self.relayed.remove(index);
+            return Heard::Nothing;
+        }
+        if own(&line.text) {
+            return Heard::Fault(clip(&line.text, 1000));
+        }
+        self.open = Some(clip(&line.text, 1000));
+        Heard::Problem
+    }
+}
+
+impl PlayLog {
+    pub fn new(limit: usize, full: bool) -> Self {
+        Self {
+            cursor: 0, gap: false, signals: Vec::new(), signal_bytes: 0, signals_lost: 0,
+            kicked: Vec::new(), kicks_seen: 0, kicks_lost: 0, assets: 0, reasons: Map::new(), reasons_dropped: 0,
+            refused: 0, problems: engine::Problems::new(limit), prints: full.then(Prints::default),
+            muted: None, fault: None,
+        }
+    }
+
+    /// Leaves out what one VM logs, except for its errors. One of the host's own code, which has one of
+    /// the `own` marks in its text or its stack, becomes the `fault`.
+    fn mute(&mut self, source: &'static str, own: Vec<String>) {
+        self.muted = Some(Muted { source, own, relayed: VecDeque::new(), open: None });
+    }
+
+    /// The errors of the game that the muted VM may repeat from now on, each of them once.
+    fn relay(&mut self, errors: VecDeque<String>) {
+        if let Some(muted) = &mut self.muted {
+            muted.relayed = errors;
+        }
+    }
+
+    fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    fn drain(&mut self, shared: &Shared, mode: LogMode<'_>) {
+        let output = shared.output.lock();
+        let last = output.last_seq();
+        if last == self.cursor {
+            return;
+        }
+        if last < self.cursor {
+            self.gap = true;
+            self.problems.break_stack();
+            self.cursor = 0;
+        }
+        let lines = output.lines();
+        let first = lines.partition_point(|line| line.seq <= self.cursor);
+        for line in lines.iter().skip(first) {
+            self.record(line, &mode);
+        }
+        if last != self.cursor {
+            self.gap = true;
+            self.problems.break_stack();
+            self.cursor = last;
+        }
+    }
+
+    fn record(&mut self, line: &LogLine, mode: &LogMode<'_>) {
+        if line.seq != self.cursor.saturating_add(1) {
+            self.gap = true;
+            self.problems.break_stack();
+        }
+        self.cursor = line.seq;
+        let (marker, time) = match mode {
+            LogMode::Scripted { now, .. } => (engine::any_marker(line), *now),
+            LogMode::Plain { probe, .. } => (probe.is_some_and(|w| w.is_marker(line)), line.time),
+        };
+        if marker && !matches!(line.kind, LogKind::Error | LogKind::Warn) {
+            // Replies must be read whole, independently of the display budgets.
+            let size = line_bytes(line);
+            if self.signals.len() >= 64 || self.signal_bytes + size > 2 * 1024 * 1024 {
+                self.signals_lost += 1;
+            } else {
+                self.signal_bytes += size;
+                self.signals.push(line.clone());
+            }
+            return;
+        }
+        if let Some(muted) = &mut self.muted && line.source == muted.source {
+            match muted.hear(line) {
+                Heard::Nothing => return,
+                Heard::Fault(text) => {
+                    self.fault.get_or_insert(text);
+                    return;
+                }
+                Heard::Problem => {}
+            }
+        }
+        let kick = kick_parts(&line.text);
+        if let Some((name, message)) = kick {
+            self.kicks_seen += 1;
+            self.kick(mode, name, message, time);
+        }
+        if asset_failure(line) {
+            self.assets += 1;
+            if self.prints.is_some() && matches!(mode, LogMode::Scripted { .. }) {
+                let reason = asset_reason(&line.text);
+                if reason.len() > 512 {
+                    self.reasons_dropped += 1;
+                } else if let Some(count) = self.reasons.get_mut(reason) {
+                    *count = json!(count.as_u64().unwrap_or(0) + 1);
+                } else if self.reasons.len() < 64 {
+                    self.reasons.insert(reason.to_string(), json!(1));
+                } else {
+                    self.reasons_dropped += 1;
+                }
+            }
+            return;
+        }
+        if http_refused(line) {
+            self.refused += 1;
+            return;
+        }
+        if kick.is_some() || (line.source == "kiustudio" && line.text.contains("engine gaps touched")) {
+            return;
+        }
+        self.problems.record(line, time);
+        if let Some(prints) = &mut self.prints
+            && line.source != "kiustudio"
+            && (line.kind == LogKind::Print || (line.kind == LogKind::Info && !line.text.starts_with("Stack: ")))
+        {
+            prints.record(line, 2000, 1024 * 1024);
+        }
+    }
+
+    fn kick(&mut self, mode: &LogMode<'_>, name: Option<&str>, message: &str, time: f64) {
+        let (player, name, many) = match mode {
+            LogMode::Plain { player, .. } => (None, Some(name.unwrap_or(player)), false),
+            LogMode::Scripted { players, .. } => {
+                let index = match name {
+                    Some(name) => players.iter().position(|p| p.name == name),
+                    None => (players.len() == 1).then_some(0),
+                };
+                (index, name.or_else(|| index.map(|i| players[i].name.as_str())), players.len() > 1)
+            }
+        };
+        let scripted = matches!(mode, LogMode::Scripted { .. });
+        if self.kicked.iter().any(|k| k.player == player && k.name.as_deref() == name && (scripted || k.message == message)) {
+            return;
+        }
+        if self.kicked.len() >= 32 {
+            self.kicks_lost += 1;
+            return;
+        }
+        if name.is_some_and(|s| s.chars().nth(256).is_some()) || (!scripted && message.chars().nth(4096).is_some()) {
+            self.kicks_lost += 1;
+        }
+        let name = name.map(|s| clip(s, 256));
+        let who = match (&name, player) {
+            (Some(name), Some(index)) if many => format!("{name} (p{})", index + 1),
+            (Some(name), _) => name.clone(),
+            _ => "a player".to_string(),
+        };
+        self.kicked.push(Kick { player, name, who, message: clip(message, if scripted { 300 } else { 4096 }), time });
+    }
+
+    fn take_signal(&mut self, matches: impl Fn(&LogLine) -> bool) -> Option<LogLine> {
+        let index = self.signals.iter().position(matches)?;
+        let line = self.signals.remove(index);
+        self.signal_bytes -= line_bytes(&line);
+        Some(line)
+    }
+
+    pub fn poll(&mut self, shared: &Shared, player: &str, probe: Option<&engine::Wrapped>) -> Option<Finished> {
+        self.drain(shared, LogMode::Plain { player, probe });
+        let probe = probe?;
+        let line = self.take_signal(|line| probe.is_marker(line))?;
+        probe.finished(std::slice::from_ref(&line))
+    }
+
+    pub fn plain_kicks(&self) -> Vec<Value> {
+        self.kicked.iter().map(|k| json!({ "player": k.name, "message": k.message })).collect()
+    }
+
+    pub fn output(&self) -> (Vec<Value>, usize) {
+        let Some(prints) = &self.prints else { return (Vec::new(), 0) };
+        let lines: Vec<_> = prints.lines.iter().collect();
+        let (shown, dropped) = engine::lines_json(&lines, 100);
+        (shown, dropped + prints.dropped)
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.gap || self.signals_lost != 0
+    }
+
+    pub fn incomplete(&self) -> bool {
+        self.interrupted() || self.kicks_lost != 0 || self.problems.ungrouped() != 0
+    }
+
+    pub fn annotate(&self, report: &mut Value) {
+        if self.incomplete() {
+            report["ok"] = json!(false);
+            report["log_incomplete"] = json!({
+                "sequence_gap": self.gap, "signals_lost": self.signals_lost,
+                "kicks_seen": self.kicks_seen, "kicks_incomplete": self.kicks_lost,
+                "ungrouped": self.problems.ungrouped(), "errors_seen": self.problems.errors, "warnings_seen": self.problems.warnings
+            });
+            for key in ["summary", "stopped"] {
+                report[key] = match report[key].as_str() {
+                    Some(text) => json!(format!("{text} (incomplete log)")),
+                    None => json!("incomplete log"),
+                };
+            }
+        }
+    }
 }
 
 fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if text.char_indices().nth(max).is_none() {
         return text.to_string();
     }
     let cut: String = text.chars().take(max.saturating_sub(1)).collect();
@@ -1536,23 +1861,48 @@ fn plain(message: &str) -> String {
     }
 }
 
-// unimplemented APIs the game touched; gaps only our own lookups touched are left out
-fn game_gaps(shared: &Shared, limit: usize) -> Value {
-    let mut items = touched_gaps(shared);
-    let total = items.len();
-    items.truncate(limit);
-    let mut result = json!({ "total": total, "items": items });
-    if total > limit {
-        result["more"] = json!(total - limit);
+const MAX_GAP_ROWS: usize = 8192;
+
+// A comparison hint for the same executable. Sort borrowed fields, never the displayed rows.
+fn gap_signature(snapshot: &Value, touched: impl Fn(&Value) -> bool) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let rows = snapshot["gaps"].as_array()?;
+    let fired = snapshot["events_fired"].as_array()?;
+    if rows.len() > MAX_GAP_ROWS || fired.len() > MAX_GAP_ROWS {
+        return None;
     }
-    result
+    if fired.iter().any(|name| name.as_str().is_some_and(|s| s.len() > 1024)) {
+        return None;
+    }
+    api_diagnostics::fired_count(snapshot)?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        let include = touched(row);
+        let key = api_diagnostics::gap_key(row, !include)?;
+        if include {
+            keys.push(key);
+        }
+    }
+    keys.sort_unstable();
+    let mut hash = DefaultHasher::new();
+    keys.hash(&mut hash);
+    Some(hash.finish())
 }
 
-fn touched_gaps(shared: &Shared) -> Vec<Value> {
-    let mut snapshot = kiu_engine::gaps::snapshot(shared);
-    let mut items = snapshot["gaps"].take().as_array().cloned().unwrap_or_default();
+fn touched_gaps(mut snapshot: Value, perf: Option<&mut Value>) -> Vec<Value> {
     let own = format!("{HELPER}:");
-    items.retain(|gap| gap["scripts"].as_object().is_none_or(|places| places.is_empty() || places.keys().any(|place| !place.starts_with(&own))));
+    let touched = |gap: &Value| gap["scripts"].as_object()
+        .is_none_or(|places| places.is_empty() || places.keys().any(|place| !place.starts_with(&own)));
+    let signature = perf.as_ref().and_then(|_| gap_signature(&snapshot, touched));
+    let mut items = match snapshot.get_mut("gaps").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    items.retain(touched);
+    if let Some(report) = perf && (signature.is_none() || !items.is_empty()) {
+        report["gap_signature"] = json!(signature.map(|hash| format!("{hash:016x}")));
+    }
     items
 }
 
@@ -1572,9 +1922,9 @@ pub fn layout_gap(class: &str, member: &str) -> bool {
 }
 
 // e.g. "GuiService.ViewportDisplaySize (Ui.State:16)", with the first place that touched it
-fn layout_gaps(shared: &Shared) -> Vec<String> {
+fn layout_gaps(items: &[Value]) -> Vec<String> {
     let own = format!("{HELPER}:");
-    touched_gaps(shared)
+    items
         .iter()
         .filter(|gap| layout_gap(gap["class"].as_str().unwrap_or(""), gap["member"].as_str().unwrap_or("")))
         .take(4)
@@ -1596,6 +1946,16 @@ fn strings(value: &Value) -> Vec<String> {
     value.as_array().map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
+// defines p1..pN, player, gui and character for user code
+fn player_env(players: &[Player], player: usize) -> String {
+    let mut out = String::from("local swPlayers = game:GetService(\"Players\") ");
+    for (index, who) in players.iter().enumerate() {
+        out.push_str(&format!("local p{} = swPlayers:GetPlayerByUserId({}) ", index + 1, who.user_id));
+    }
+    out.push_str(&format!("local player = p{} local gui = player and player:FindFirstChildOfClass(\"PlayerGui\") local character = player and player.Character ", player + 1));
+    out
+}
+
 impl<'a> Run<'a> {
     fn now(&self) -> f64 {
         self.frames as f64 * FRAME
@@ -1606,98 +1966,91 @@ impl<'a> Run<'a> {
     }
 
     fn drain(&mut self) {
-        let lines = self.shared.output.lock().since(self.cursor);
         let now = self.now();
-        for mut line in lines {
-            self.cursor = line.seq;
-            if engine::any_marker(&line) {
-                self.signals.push(line);
-                continue;
-            }
-            line.time = now;
-            if let Some((name, message)) = kick_of(&line.text) {
-                let player = match &name {
-                    Some(name) => self.players.iter().position(|p| &p.name == name),
-                    None => (self.players.len() == 1).then_some(0),
-                };
-                let name = name.or_else(|| player.map(|index| self.players[index].name.clone()));
-                // games often kick again on every retry; keep one entry per player
-                if !self.kicked.iter().any(|kick| kick.player == player && kick.name == name) {
-                    let who = match (&name, player) {
-                        (Some(name), Some(index)) if self.players.len() > 1 => format!("{name} (p{})", index + 1),
-                        (Some(name), _) => name.clone(),
-                        _ => "a player".to_string(),
-                    };
-                    self.kicked.push(Kick { player, name, who, message, time: now });
-                }
-            }
-            self.log.push(line);
-        }
-        // a game printing every frame of a long run; keep the newest prints and all errors and warnings
-        if self.log.len() > 40_000 {
-            let before = self.log.len();
-            let mut prints = self.log.iter().filter(|l| l.kind == LogKind::Print).count();
-            self.log.retain(|line| {
-                if line.kind != LogKind::Print || prints <= 2_000 {
-                    return true;
-                }
-                prints -= 1;
-                false
-            });
-            self.prints_dropped += before - self.log.len();
+        self.log.drain(&self.shared, LogMode::Scripted { players: self.players, now });
+        if self.log.interrupted() && self.stop.is_none() {
+            self.stop = Some(Stop::Log);
         }
     }
 
-    // false once the run cannot go on
-    fn advance(&mut self, frames: u32) -> bool {
-        if self.stop.is_some() {
-            return false;
-        }
-        let left = ((self.cap - self.now()) / FRAME).round() as i64;
-        if left <= 0 {
-            self.stop = Some(Stop::Cap);
-            return false;
-        }
-        if self.started.elapsed().as_secs_f64() >= self.plan.real {
+    fn time_left(&self) -> Duration {
+        Duration::from_secs_f64(self.plan.real).saturating_sub(self.started.elapsed())
+    }
+
+    fn running(&mut self) -> bool {
+        if self.stop.is_none() && self.time_left().is_zero() {
             self.stop = Some(Stop::Budget);
+        }
+        self.stop.is_none()
+    }
+
+    fn remaining(&self) -> u32 {
+        ((self.cap / FRAME).round() as u64).saturating_sub(self.frames) as u32
+    }
+
+    fn can_advance(&mut self) -> bool {
+        if self.running() && self.remaining() == 0 {
+            self.stop = Some(Stop::Cap);
+        }
+        self.stop.is_none()
+    }
+
+    // Pollers must see replies from a short final batch. Timed work checks its own target.
+    fn advance(&mut self, frames: u32) -> bool {
+        if !self.can_advance() {
             return false;
         }
-        match self.engine.step(frames.clamp(1, left.min(600) as u32)) {
-            Ok(done) => self.frames += done as u64,
+        // Keep paced batches within the one-second sleep below, including long holds.
+        let batch = self.plan.speed.map_or(600, |speed| (speed / FRAME).clamp(1.0, 600.0) as u32);
+        let frames = frames.clamp(1, self.remaining().min(batch));
+        if let Some(session) = &mut self.perf {
+            session.before_step();
+        }
+        match self.engine.step(frames) {
+            Ok(done) => {
+                if let Some(session) = &mut self.perf {
+                    session.after_step(&self.engine, done);
+                }
+                self.frames += u64::from(done);
+                if done != frames {
+                    self.stop = Some(Stop::Engine(format!("stepped {done} of {frames} frames")));
+                }
+            }
             Err(error) => {
                 self.stop = Some(Stop::Engine(error));
                 return false;
             }
         }
         self.drain();
-        if let Some(speed) = self.plan.speed {
-            let ahead = self.now() / speed - self.started.elapsed().as_secs_f64();
+        if self.stop.is_none() && let Some(speed) = self.plan.speed {
+            let elapsed = self.started.elapsed().as_secs_f64();
+            let ahead = (self.now() / speed).min(self.plan.real) - elapsed;
             if ahead > 0.0 {
                 std::thread::sleep(Duration::from_secs_f64(ahead.min(1.0)));
             }
         }
-        true
+        self.running()
     }
 
     fn pass(&mut self, seconds: f64) -> bool {
-        let until = self.now() + seconds;
-        let mut sampled = self.now();
-        while until - self.now() > FRAME / 2.0 {
-            let frames = ((until - self.now()) / FRAME).round().clamp(1.0, 60.0) as u32;
-            if !self.advance(frames) {
+        let frames = if seconds > 0.0 { (seconds / FRAME).round().max(1.0) as u64 } else { 0 };
+        let end = self.frames + frames;
+        let mut sampled = self.frames;
+        while self.frames < end {
+            if !self.advance((end - self.frames).min(60) as u32) {
                 return false;
             }
-            if self.now() - sampled >= 1.0 {
-                sampled = self.now();
+            if self.frames - sampled >= 60 {
+                sampled = self.frames;
                 self.sample();
             }
         }
-        true
+        self.running()
     }
 
     fn take(&mut self, token: &str) -> Option<String> {
-        let index = self.signals.iter().position(|line| line.text.starts_with(token))?;
-        Some(self.signals.remove(index).text[token.len()..].to_string())
+        let line = self.log.take_signal(|line| line.text.starts_with(token))?;
+        Some(line.text[token.len()..].to_string())
     }
 
     fn stopped(&self) -> Option<String> {
@@ -1705,17 +2058,12 @@ impl<'a> Run<'a> {
             Stop::Cap => format!("the run reached its cap of {} s of game time (seconds)", self.plan.seconds),
             Stop::Budget => format!("the run used its {} s of real time (real_seconds) after {:.1} s of game time", self.plan.real, self.now()),
             Stop::Engine(error) => format!("the engine stopped: {error}"),
+            Stop::Log => "the output lost lines or replies".to_string(),
         })
     }
 
-    // defines p1..pN, player, gui and character for user code
     fn env(&self, player: usize) -> String {
-        let mut out = String::from("local swPlayers = game:GetService(\"Players\") ");
-        for (index, who) in self.players.iter().enumerate() {
-            out.push_str(&format!("local p{} = swPlayers:GetPlayerByUserId({}) ", index + 1, who.user_id));
-        }
-        out.push_str(&format!("local player = p{} local gui = player and player:FindFirstChildOfClass(\"PlayerGui\") local character = player and player.Character ", player + 1));
-        out
+        player_env(self.players, player)
     }
 
     fn gui_lib(&self, player: usize) -> String {
@@ -1739,16 +2087,23 @@ impl<'a> Run<'a> {
     }
 
     fn eval_as(&mut self, chunk: &str, side: Side, player: usize, setup: &str, code: &str, patience: f64) -> Result<Value, String> {
+        if !self.running() {
+            return Err(self.stopped().unwrap());
+        }
         let wrapped = engine::wrap_with(setup, code);
+        let reply = REPLY.min(self.time_left());
+        if reply.is_zero() {
+            self.stop = Some(Stop::Budget);
+            return Err(self.stopped().unwrap());
+        }
         let first = match side {
-            Side::Server => self.engine.run(&wrapped.code, RunTarget::Server, chunk, REPLY),
-            Side::Client => self.engine.run_client(player, &wrapped.code, chunk, REPLY),
+            Side::Server => self.engine.run(&wrapped.code, RunTarget::Server, chunk, reply),
+            Side::Client => self.engine.run_client(player, &wrapped.code, chunk, reply),
         };
         self.drain();
         let limit = self.now() + patience;
         loop {
-            if let Some(index) = self.signals.iter().position(|line| wrapped.is_marker(line)) {
-                let line = self.signals.remove(index);
+            if let Some(line) = self.log.take_signal(|line| wrapped.is_marker(line)) {
                 return match wrapped.finished(std::slice::from_ref(&line)) {
                     Some(Finished::Returned(value)) => Ok(value),
                     Some(Finished::Failed { message, .. }) => Err(plain(&message)),
@@ -1773,7 +2128,7 @@ impl<'a> Run<'a> {
         loop {
             let found = self.ask(side, step.player, setup, &code(), 2.0).map_err(|error| Outcome::fail(format!("the lookup failed: {error}")))?;
             match found["state"].as_str() {
-                Some("wait") | Some("none") if self.now() < limit && self.advance(CHUNK) => {}
+                Some("wait") | Some("none") if self.now() < limit && self.advance(CHUNK) && self.can_advance() => {}
                 _ => return Ok(found),
             }
         }
@@ -1803,32 +2158,46 @@ impl<'a> Run<'a> {
         outcome
     }
 
-    fn send(&self, player: usize, event: UiInput) {
-        if player > 0 {
-            self.shared.client_events.lock().push((player, event));
-            return;
+    // Never leave a release or text event for a later probe to deliver.
+    fn input<const N: usize>(&mut self, player: usize, events: [UiInput; N], frames: u32) -> Result<(), String> {
+        if !self.can_advance() {
+            return Err(self.stopped().unwrap());
         }
-        self.shared.ui_events.lock().push(event);
+        if player > 0 {
+            self.shared.client_events.lock().extend(events.into_iter().map(|event| (player, event)));
+        } else {
+            self.shared.ui_events.lock().extend(events);
+        }
+        let end = self.frames + u64::from(frames);
+        while self.frames < end {
+            if !self.advance((end - self.frames) as u32) {
+                if player > 0 {
+                    self.shared.client_events.lock().clear();
+                } else {
+                    self.shared.ui_events.lock().clear();
+                }
+                return Err(self.stopped().unwrap());
+            }
+        }
+        Ok(())
     }
 
     // x, y as scripts read them (AbsolutePosition); a finger on touch devices, else left mouse
-    fn press(&mut self, player: usize, x: f64, y: f64) {
+    fn press(&mut self, player: usize, x: f64, y: f64) -> Result<(), String> {
         let top = if self.shared.core_gui.lock().topbar { kiu_engine::TOPBAR_HEIGHT } else { 0.0 };
-        self.viewport_press(player, x as f32, y as f32 + top);
+        self.viewport_press(player, x as f32, y as f32 + top)
     }
 
-    fn viewport_press(&mut self, player: usize, x: f32, y: f32) {
+    fn viewport_press(&mut self, player: usize, x: f32, y: f32) -> Result<(), String> {
         if self.touch() {
-            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::Begin, x, y, processed: false });
-            self.advance(1);
-            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::End, x, y, processed: false });
+            let touch = |phase| UiInput::Touch { id: 1, phase, x, y, processed: false };
+            self.input(player, [touch(TouchPhase::Begin)], 1)?;
+            self.input(player, [touch(TouchPhase::End)], 2)
         } else {
-            self.send(player, UiInput::MouseMove { x, y, dx: 0.0, dy: 0.0 });
-            self.send(player, UiInput::MouseButton { button: 1, down: true, x, y, processed: false });
-            self.advance(1);
-            self.send(player, UiInput::MouseButton { button: 1, down: false, x, y, processed: false });
+            let button = |down| UiInput::MouseButton { button: 1, down, x, y, processed: false };
+            self.input(player, [UiInput::MouseMove { x, y, dx: 0.0, dy: 0.0 }, button(true)], 1)?;
+            self.input(player, [button(false)], 2)
         }
-        self.advance(2);
     }
 
     fn fired(&mut self, token: &str, frames: u32) -> Option<String> {
@@ -1858,7 +2227,9 @@ impl<'a> Run<'a> {
         let (x, y) = (found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
         let path = found["path"].as_str().unwrap_or(query).to_string();
         self.mark();
-        self.press(step.player, x, y);
+        if let Err(error) = self.press(step.player, x, y) {
+            return Outcome { target: Some(path), ..Outcome::fail(error) };
+        }
         let mut outcome = match self.fired(&token, 10) {
             Some(_) => Outcome::done(),
             None => Outcome::fail(format!("the press reached the screen at ({x:.0}, {y:.0}) but {path}.{} did not fire", found["signal"].as_str().unwrap_or("MouseButton1Click"))),
@@ -1882,12 +2253,14 @@ impl<'a> Run<'a> {
         }
         let path = found["path"].as_str().unwrap_or(into).to_string();
         self.mark();
-        self.press(step.player, found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0));
-        self.send(step.player, UiInput::Text(text.to_string()));
-        self.advance(1);
-        self.send(step.player, UiInput::Key { code: "Return".into(), down: true, processed: false });
-        self.advance(1);
-        self.send(step.player, UiInput::Key { code: "Return".into(), down: false, processed: false });
+        let enter = |down| UiInput::Key { code: "Return".into(), down, processed: false };
+        let typed = self.press(step.player, found["x"].as_f64().unwrap_or(0.0), found["y"].as_f64().unwrap_or(0.0))
+            .and_then(|_| self.input(step.player, [UiInput::Text(text.to_string())], 1))
+            .and_then(|_| self.input(step.player, [enter(true)], 1))
+            .and_then(|_| self.input(step.player, [enter(false)], 1));
+        if let Err(error) = typed {
+            return Outcome { target: Some(path), ..Outcome::fail(error) };
+        }
         let mut outcome = match self.fired(&token, 10).and_then(|rest| serde_json::from_str::<Value>(&rest).ok()) {
             Some(lost) if lost["text"].as_str() == Some(text) || (text.is_empty() && lost["text"].as_str().is_none_or(str::is_empty)) => Outcome::done(),
             Some(lost) if lost["text"].is_null() => Outcome::fail(format!("{path} never took the focus (FocusLost fired without Focused)")),
@@ -1935,14 +2308,13 @@ impl<'a> Run<'a> {
             _ => None,
         };
         if let Some(button) = button {
-            self.send(player, UiInput::MouseMove { x, y, dx: 0.0, dy: 0.0 });
-            self.send(player, UiInput::MouseButton { button, down: true, x, y, processed: false });
-            self.advance(frames);
-            self.send(player, UiInput::MouseButton { button, down: false, x, y, processed: false });
+            let press = |down| UiInput::MouseButton { button, down, x, y, processed: false };
+            self.input(player, [UiInput::MouseMove { x, y, dx: 0.0, dy: 0.0 }, press(true)], frames)?;
+            self.input(player, [press(false)], 1)
         } else if input.eq_ignore_ascii_case("touch") {
-            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::Begin, x, y, processed: false });
-            self.advance(frames);
-            self.send(player, UiInput::Touch { id: 1, phase: TouchPhase::End, x, y, processed: false });
+            let touch = |phase| UiInput::Touch { id: 1, phase, x, y, processed: false };
+            self.input(player, [touch(TouchPhase::Begin)], frames)?;
+            self.input(player, [touch(TouchPhase::End)], 1)
         } else {
             let setup = self.names_lib(player);
             let found = self.ask(Side::Client, player, &setup, &KEY.replace("@KEY@", &luau_string(&Self::key_name(input))), 2.0)?;
@@ -1950,12 +2322,10 @@ impl<'a> Run<'a> {
                 let similar = strings(&found["similar"]);
                 return Err(format!("{input:?} is not a KeyCode{}", if similar.is_empty() { String::new() } else { format!("; close names: {}", similar.join(", ")) }));
             };
-            self.send(player, UiInput::Key { code: code.to_string(), down: true, processed: false });
-            self.advance(frames);
-            self.send(player, UiInput::Key { code: code.to_string(), down: false, processed: false });
+            let key = |down| UiInput::Key { code: code.to_string(), down, processed: false };
+            self.input(player, [key(true)], frames)?;
+            self.input(player, [key(false)], 1)
         }
-        self.advance(1);
-        Ok(())
     }
 
     fn bound(&mut self, step: &Step, name: &str, hold: f64) -> Outcome {
@@ -1967,8 +2337,8 @@ impl<'a> Run<'a> {
         };
         match found["state"].as_str() {
             Some("fired") => {
-                self.pass(hold.max(FRAME) + FRAME);
-                Outcome { ok: true, target: found["path"].as_str().map(str::to_string), ..Default::default() }
+                let ok = self.pass(hold.max(FRAME) + FRAME);
+                Outcome { ok, why: self.stopped(), target: found["path"].as_str().map(str::to_string), ..Default::default() }
             }
             Some("bound") => {
                 let inputs = strings(&found["inputs"]);
@@ -2011,7 +2381,7 @@ impl<'a> Run<'a> {
                     let value = if found["invoked"] == true { Some(found["value"].clone()) } else { None };
                     return Outcome { ok: true, target: found["path"].as_str().map(str::to_string), value, ..Default::default() };
                 }
-                Some("none") if self.now() < limit && self.advance(CHUNK) => {}
+                Some("none") if self.now() < limit && self.advance(CHUNK) && self.can_advance() => {}
                 _ => {
                     let listed = if found["count"].as_u64() == Some(0) { "the client sees no RemoteEvent or RemoteFunction" } else { "see similar" };
                     return self.missing(&found, "remote", remote, listed);
@@ -2061,7 +2431,7 @@ impl<'a> Run<'a> {
         }
         let limit = self.now() + timeout + 1.0;
         let mut sampled = self.now();
-        let kicks = self.kicked.len();
+        let kicks = self.log.kicked.len();
         loop {
             if let Some(rest) = self.take(&token) {
                 if rest == "true" {
@@ -2080,7 +2450,7 @@ impl<'a> Run<'a> {
                 return Err(format!("not true when {}", self.stopped().unwrap_or_else(|| "the run stopped".into())));
             }
             // a kicked player is gone on Roblox, so their wait can never be met
-            if let Some(kick) = self.kicked[kicks..].iter().find(|kick| kick.stops(player)) {
+            if let Some(kick) = self.log.kicked[kicks..].iter().find(|kick| kick.stops(player)) {
                 return Err(format!("not true when {}", kick.text()));
             }
             if self.now() - sampled >= 1.0 {
@@ -2150,12 +2520,12 @@ impl<'a> Run<'a> {
         Ok(report)
     }
 
-    fn act(&mut self, step: &Step) -> Outcome {
+    fn act(&mut self, index: usize, step: &Step, round: u32) -> Outcome {
         match &step.action {
             Action::Capture(spec) => {
                 let now = self.now();
                 let doc = self.shared.model.read();
-                match self.visual.as_mut().unwrap().capture(doc.active(), spec, Some((&self.shared, now))) {
+                match self.visual.as_mut().unwrap().capture(doc.active(), spec, index + 1, round, Some((&self.shared, now))) {
                     Ok(frame) => Outcome { value: Some(frame), ..Outcome::done() },
                     Err(error) => Outcome::fail(error),
                 }
@@ -2165,8 +2535,10 @@ impl<'a> Run<'a> {
                 if !(0.0..w as f64).contains(x) || !(0.0..h as f64).contains(y) {
                     return Outcome::fail("click outside viewport");
                 }
-                self.viewport_press(step.player, *x as f32, *y as f32);
-                Outcome::done()
+                match self.viewport_press(step.player, *x as f32, *y as f32) {
+                    Ok(()) => Outcome::done(),
+                    Err(error) => Outcome::fail(error),
+                }
             }
             Action::World(path) => self.click_world(step, path),
             Action::Click(query) => self.click(step, query),
@@ -2194,8 +2566,7 @@ impl<'a> Run<'a> {
     }
 
     fn sample(&mut self) {
-        // expressions do not yield, so they still answer at the cap; a stopped engine does not
-        if self.plan.watch.is_empty() || matches!(self.stop, Some(Stop::Engine(_))) {
+        if self.plan.watch.is_empty() || !self.running() {
             return;
         }
         let mut chunk = String::from("local swOut = {} local function swTake(index, check) local ok, value = pcall(check) swOut[index] = if ok then { v = value } else { e = tostring(value) } end\n");
@@ -2235,12 +2606,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn errors(&self) -> usize {
-        self.log.iter().filter(|line| line.kind == LogKind::Error && !noise(line)).count()
-    }
-
     fn step(&mut self, index: usize, step: &Step) -> (bool, Value) {
-        let errors = self.errors();
+        let errors = self.log.problems.errors;
         self.sample();
         let started = self.watched.clone();
         self.base = None;
@@ -2252,33 +2619,51 @@ impl<'a> Run<'a> {
             if round > 0 {
                 self.sample();
             }
-            outcome = self.act(step);
-            if outcome.ok {
+            // A read or a zero wait can finish at the boundary. A new input cannot.
+            if !self.running() || (!quiet && !self.can_advance()) {
+                outcome = Outcome::fail(self.stopped().unwrap());
+                break;
+            }
+            outcome = self.act(index, step, round);
+            if outcome.ok && self.running() {
                 if let Some(after) = &step.after {
                     outcome = Outcome { target: outcome.target.take(), value: outcome.value.take(), note: outcome.note.take(), ..self.wait(after, step, WAIT_TIMEOUT) };
                 }
             }
-            if outcome.ok {
+            if outcome.ok && self.running() {
                 if let Some(expect) = &step.expect {
                     if let Err(why) = self.until(expect, step.side, step.player, step.timeout.unwrap_or(STEP_TIMEOUT)) {
                         outcome.ok = false;
                         outcome.why = Some(format!("expect: {why}"));
                     }
                 } else if step.after.is_none() || round + 1 < step.times {
-                    self.pass(every);
+                    let last = round + 1 == step.times && index + 1 == self.plan.steps.len();
+                    let delay = if last && step.every.is_none() {
+                        every.min(f64::from(self.remaining()) * FRAME)
+                    } else {
+                        every
+                    };
+                    if !self.pass(delay) {
+                        outcome.ok = false;
+                        outcome.why = self.stopped();
+                    }
                 }
+            }
+            if !self.running() && outcome.ok {
+                outcome.ok = false;
+                outcome.why = self.stopped();
             }
             if !outcome.ok {
                 break;
             }
             done += 1;
-            if self.stop.is_some() && round + 1 < step.times {
-                outcome.ok = false;
-                outcome.why = self.stopped();
-                break;
-            }
         }
         self.sample();
+        self.drain();
+        if !self.running() && outcome.ok {
+            outcome.ok = false;
+            outcome.why = self.stopped();
+        }
         let before = self.base.take().unwrap_or(started);
         let mut entry = Map::new();
         entry.insert("i".into(), json!(index + 1));
@@ -2333,7 +2718,7 @@ impl<'a> Run<'a> {
         if !changed.is_empty() {
             entry.insert("changed".into(), Value::Object(changed));
         }
-        let new_errors = self.errors().saturating_sub(errors);
+        let new_errors = self.log.problems.errors.saturating_sub(errors);
         if new_errors > 0 {
             entry.insert("errors".into(), json!(new_errors));
         }
@@ -2365,6 +2750,8 @@ impl<'a> Run<'a> {
 }
 
 struct Played {
+    perf: Option<Value>,
+    diagnostics: Option<Value>,
     visual: Option<Value>,
     device: Option<String>,
     ok: bool,
@@ -2376,13 +2763,46 @@ struct Played {
     stopped: String,
     played: f64,
     real: f64,
-    log: Vec<LogLine>,
-    prints_dropped: usize,
+    log: PlayLog,
     gaps: Value,
     layout: Option<Value>,
     probe: Option<Value>,
-    kicked: Vec<Kick>,
     layout_gaps: Vec<String>,
+}
+
+// Asset failures can arrive after readback. The log cannot reliably attribute them to a single frame.
+fn reconcile_comparisons(
+    shots: &mut [Value],
+    steps: &mut [Value],
+    failed: &mut Option<(usize, String)>,
+    stopped: &mut String,
+    reason: &str,
+) {
+    let why = format!("visual comparison inconclusive: {reason}");
+    for shot in shots {
+        let Some(comparison) = shot.get_mut("comparison") else { continue };
+        if comparison["status"] == "inconclusive" {
+            continue;
+        }
+        *comparison = json!({
+            "status":"inconclusive", "reason":reason, "reference":comparison["reference"]
+        });
+        let Some(number) = shot["step"].as_u64() else { continue };
+        if let Some(step) = steps.iter_mut().find(|s| s["i"] == number && s["capture"] == true) {
+            if step["times"].as_u64().is_some_and(|times| times > 1) {
+                step["done"] = json!(0);
+            }
+            if step["ok"] == true {
+                step["ok"] = json!(false);
+                step["why"] = json!(why);
+            }
+        }
+        if failed.is_none() {
+            *failed = Some((number as usize, why.clone()));
+            let message = format!("step {number} failed");
+            *stopped = if stopped.as_str() == "steps done" { message } else { format!("{stopped}; {message}") };
+        }
+    }
 }
 
 fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage) -> Result<Played, String> {
@@ -2422,18 +2842,17 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         plan,
         players: &stage.players,
         shared: shared.clone(),
-        engine,
         started: if plan.output.is_some() { startup } else { Instant::now() },
+        perf: plan.perf.clone().map(|options| {
+            perf::Session::start(options, stage.players.len(), &[CHUNK_NAME, HELPER], &engine)
+        }),
+        engine,
         frames: 0,
         cap: plan.seconds,
-        cursor: 0,
-        signals: Vec::new(),
-        log: Vec::new(),
-        prints_dropped: 0,
+        log: PlayLog::new(plan.limit, plan.full),
         stop: None,
         watched: vec![Watched::default(); plan.watch.len()],
         base: None,
-        kicked: Vec::new(),
     };
     run.drain();
     run.pass(WARM_UP);
@@ -2442,7 +2861,7 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
     let mut failed = None;
     for (index, step) in plan.steps.iter().enumerate() {
         // skip steps of a kicked player; on Roblox they are gone
-        if run.kicked.iter().any(|kick| kick.stops(step.player)) {
+        if run.log.interrupted() || run.log.kicked.iter().any(|kick| kick.stops(step.player)) {
             break;
         }
         let start = Instant::now();
@@ -2453,38 +2872,31 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         }
         let why = entry["why"].as_str().unwrap_or("it failed").to_string();
         steps.push(entry);
-        if !ok && !step.optional {
+        if !ok && (!step.optional || run.stop.is_some()) {
             failed = Some((index + 1, why));
             break;
         }
     }
     let skipped = plan.steps.len() - steps.len();
     let mut until = None;
-    if let (None, Some(code), true) = (&failed, &plan.until, run.kicked.is_empty()) {
+    if let (None, Some(code), true) = (&failed, &plan.until, run.log.kicked.is_empty()) {
         let left = (plan.seconds - run.now()).max(0.0);
-        until = Some(run.until(code, plan.side, 0, left));
+        until = Some(match run.stopped() {
+            Some(reason) => Err(format!("not true when {reason}")),
+            None => run.until(code, plan.side, 0, left),
+        });
     }
     let idle = plan.steps.is_empty() && plan.until.is_none();
     if idle {
-        run.pass(plan.seconds);
+        run.pass(f64::from(run.remaining()) * FRAME);
     }
     run.sample();
-    let stopped = match (&failed, &until, &run.stop) {
-        (Some((index, _)), _, _) => format!("step {index} failed"),
-        _ if !run.kicked.is_empty() && (skipped > 0 || plan.until.is_some()) => run.kicked[0].text(),
-        (_, Some(Ok(at)), _) => format!("until was true at {at:.1} s"),
-        (_, _, Some(Stop::Budget)) => format!("real-time budget ({} s)", plan.real),
-        (_, _, Some(Stop::Engine(error))) => format!("engine stopped: {error}"),
-        (_, Some(Err(_)), _) => format!("until was not true in {} s", plan.seconds),
-        (_, _, Some(Stop::Cap)) if plan.steps.is_empty() => format!("ran its {} s", plan.seconds),
-        (_, _, Some(Stop::Cap)) => format!("time cap ({} s)", plan.seconds),
-        _ => "steps done".to_string(),
-    };
+    // Probes and the automatic layout audit can advance the engine past the scenario.
+    let mut perf = run.perf.take().map(|session| session.finish(&run.engine));
     let played = run.now();
-    // final reads happen past the cap, in the small extra game time `cap` allows
-    let finished = matches!(run.stop, None | Some(Stop::Cap));
+    // Only extend a live clock. A cut input must never resume during a final read.
+    let finished = run.running();
     if finished {
-        run.stop = None;
         run.cap = run.now() + 60.0;
     }
     let probe = match (&plan.probe, finished) {
@@ -2493,7 +2905,7 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
             let result = run.eval(*side, 0, &setup, code, 30.0);
             Some(match result {
                 Ok(value) => json!({ "finished": true, "value": value }),
-                Err(error) if error.contains("still running") => json!({ "finished": false, "note": error }),
+                Err(error) if run.stop.is_some() || error.contains("still running") => json!({ "finished": false, "note": error }),
                 Err(error) => json!({ "finished": true, "error": { "message": error } }),
             })
         }
@@ -2501,7 +2913,7 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         _ => None,
     };
     let layout = match device {
-        Some(_) if run.stop.is_none() && run.visual.is_none() => Some(run.audit(0, "").unwrap_or_else(|error| json!({ "error": error }))),
+        Some(_) if finished && run.stop.is_none() && run.visual.is_none() => Some(run.audit(0, "").unwrap_or_else(|error| json!({ "error": error }))),
         _ => None,
     };
     // if a layout step already listed the same issues, point at it instead of repeating them
@@ -2510,14 +2922,43 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         None => report,
     });
     let audited = layout.is_some() || steps.iter().any(|step| step.get("layout").is_some());
+    run.running();
     let real = run.started.elapsed().as_secs_f64();
     let _ = run.engine.stop();
     run.drain();
-    let gaps = game_gaps(&shared, plan.limit);
-    let layout_gaps = if audited { layout_gaps(&shared) } else { Vec::new() };
-    let ok = failed.is_none() && run.kicked.is_empty() && !matches!(until, Some(Err(_))) && !matches!(run.stop, Some(Stop::Budget) | Some(Stop::Engine(_)));
+    let mut stopped = match (&failed, &until, &run.stop) {
+        (Some((index, _)), _, _) => format!("step {index} failed"),
+        _ if !run.log.kicked.is_empty() && (skipped > 0 || plan.until.is_some()) => run.log.kicked[0].text(),
+        (_, _, Some(Stop::Budget)) => format!("real-time budget ({} s)", plan.real),
+        (_, _, Some(Stop::Engine(error))) => format!("engine stopped: {error}"),
+        (_, _, Some(Stop::Log)) => "lost output or replies".to_string(),
+        (_, Some(Err(_)), _) => format!("until was not true in {} s", plan.seconds),
+        (_, _, Some(Stop::Cap)) => format!("time cap ({} s)", plan.seconds),
+        (_, Some(Ok(at)), _) => format!("until was true at {at:.1} s"),
+        _ if idle => format!("ran its {} s", plan.seconds),
+        _ => "steps done".to_string(),
+    };
+    if let Some(visual) = &mut run.visual
+        && plan.comparisons_requested() > 0
+        && (run.log.assets > 0 || run.log.incomplete())
+    {
+        let reason = if run.log.assets > 0 { "candidate_assets" } else { "incomplete_log" };
+        reconcile_comparisons(&mut visual.shots, &mut steps, &mut failed, &mut stopped, reason);
+    }
+    let snapshot = kiu_engine::gaps::snapshot(&shared);
+    let ok = failed.is_none() && skipped == 0 && run.log.kicked.is_empty() && !run.log.incomplete()
+        && !matches!(until, Some(Err(_))) && run.stop.is_none();
+    let diagnostics = plan.strict_apis.then(|| {
+        let complete = ok && probe.as_ref().is_none_or(api_diagnostics::probe_complete);
+        api_diagnostics::inspect(&snapshot, Some(HELPER), complete, plan.limit)
+    });
+    let items = touched_gaps(snapshot, perf.as_mut());
+    let layout_gaps = if audited { layout_gaps(&items) } else { Vec::new() };
+    let gaps = engine::limit_gaps(Value::Array(items), plan.limit);
     Ok(Played {
-        visual: run.visual.map(|v| json!({"mode":"play","frames":v.frames,"captures":v.shots,"play_ms":play_ms})),
+        perf,
+        diagnostics,
+        visual: run.visual.map(|v| plan.visual_report(v, play_ms)),
         device: device.map(|d| d.label.clone()),
         ok,
         steps,
@@ -2529,11 +2970,9 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         played,
         real,
         log: run.log,
-        prints_dropped: run.prints_dropped,
         gaps,
         layout,
         probe,
-        kicked: run.kicked,
         layout_gaps,
     })
 }
@@ -2596,7 +3035,7 @@ fn summary(plan: &Plan, played: &Played, errors: u64) -> String {
             parts.push(format!("step {index} failed: {}", clip(why, 160)));
         }
     }
-    for kick in &played.kicked {
+    for kick in &played.log.kicked {
         parts.push(format!("{} (on Roblox they are disconnected)", kick.text()));
     }
     match &played.until {
@@ -2627,22 +3066,21 @@ fn summary(plan: &Plan, played: &Played, errors: u64) -> String {
     parts.join("; ")
 }
 
-fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
+fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
     // sandbox failures (assets, HTTP off) are counted apart so errors and warnings are the game's own
-    let assets: Vec<&LogLine> = played.log.iter().filter(|l| asset_failure(l)).collect();
-    let refused = played.log.iter().filter(|l| http_refused(l)).count();
+    let assets = played.log.assets;
+    let refused = played.log.refused;
     let http_field = if stage.allow_http { "http_refused" } else { "http_off" };
-    let lines: Vec<&LogLine> = played.log.iter().filter(|l| !noise(l)).collect();
-    let problems = engine::group_errors(&lines, plan.limit);
-    let errors = problems["errors"].as_u64().unwrap_or(0);
+    let problems = played.log.problems.report();
+    let errors = played.log.problems.errors as u64;
     let mut out = Map::new();
     if let Some(device) = &played.device {
         out.insert("device".into(), json!(device));
     }
     out.insert("ok".into(), json!(played.ok));
     out.insert("summary".into(), json!(summary(plan, played, errors)));
-    if !played.kicked.is_empty() {
-        let kicked: Vec<Value> = played
+    if !played.log.kicked.is_empty() {
+        let kicked: Vec<Value> = played.log
             .kicked
             .iter()
             .map(|kick| {
@@ -2686,39 +3124,33 @@ fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
         out.insert("probe".into(), probe.clone());
     }
     if plan.full {
-        let printed: Vec<&LogLine> = lines.iter().copied().filter(|l| (l.kind == LogKind::Print || (l.kind == LogKind::Info && !l.text.starts_with("Stack: "))) && l.source != "kiustudio").collect();
-        let (shown, dropped) = engine::lines_json(&printed, 100);
+        let (shown, dropped) = played.log.output();
         out.insert("played_seconds".into(), json!(round(played.played)));
-        out.insert("assets_failed".into(), json!(assets.len()));
-        if !assets.is_empty() {
-            let mut why: Vec<(String, usize)> = Vec::new();
-            for line in &assets {
-                let reason = asset_reason(&line.text);
-                match why.iter_mut().find(|(known, _)| known == reason) {
-                    Some((_, count)) => *count += 1,
-                    None => why.push((reason.to_string(), 1)),
-                }
+        out.insert("assets_failed".into(), json!(assets));
+        if assets > 0 {
+            out.insert("assets_failed_why".into(), Value::Object(std::mem::take(&mut played.log.reasons)));
+            if played.log.reasons_dropped > 0 {
+                out.insert("assets_failed_why_dropped".into(), json!(played.log.reasons_dropped));
             }
-            out.insert("assets_failed_why".into(), Value::Object(why.into_iter().map(|(reason, count)| (reason, json!(count))).collect()));
         }
         if refused > 0 {
             out.insert(http_field.into(), json!(refused));
         }
         out.insert("problems".into(), problems);
-        out.insert("output".into(), json!(shown));
-        if dropped + played.prints_dropped > 0 {
-            out.insert("output_dropped".into(), json!(dropped + played.prints_dropped));
+        out.insert("output".into(), Value::Array(shown));
+        if dropped > 0 {
+            out.insert("output_dropped".into(), json!(dropped));
         }
         out.insert("engine_gaps".into(), played.gaps.clone());
     } else {
-        if !assets.is_empty() {
-            out.insert("assets_failed".into(), json!(assets.len()));
+        if assets > 0 {
+            out.insert("assets_failed".into(), json!(assets));
         }
         if refused > 0 {
             out.insert(http_field.into(), json!(refused));
         }
         let shown = plan.shown(5);
-        let groups = problems["groups"].as_array().cloned().unwrap_or_default();
+        let groups = problems["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
         let list: Vec<Value> = groups
             .iter()
             .filter(|g| g["level"] == "error")
@@ -2733,11 +3165,11 @@ fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
                 item
             })
             .collect();
-        let distinct = groups.iter().filter(|g| g["level"] == "error").count() as u64 + problems["more"].as_u64().unwrap_or(0);
+        let distinct = played.log.problems.distinct_errors();
         if errors > 0 {
             out.insert("errors".into(), json!(list));
-            if distinct > list.len() as u64 {
-                out.insert("errors_more".into(), json!(distinct - list.len() as u64));
+            if distinct > list.len() {
+                out.insert("errors_more".into(), json!(distinct - list.len()));
             }
         }
         // skip the engine's own notice that the stores are local
@@ -2746,17 +3178,18 @@ fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
             .filter(|g| g["level"] == "warning")
             .filter_map(|g| {
                 let message = g["message"].as_str().unwrap_or("");
-                let notice = message.starts_with("[kiustudio] ") && message.contains("using local ");
+                let notice = engine::local_store_notice(message);
                 let count = g["count"].as_u64().unwrap_or(1);
                 (!notice).then(|| if count > 1 { format!("{} (x{count})", clip(message, 200)) } else { clip(message, 200) })
             })
+            .take(shown.min(3))
             .collect();
         if !warned.is_empty() {
-            let kept = shown.min(3).min(warned.len());
-            out.insert("warnings".into(), json!(warned[..kept]));
-            if warned.len() > kept {
-                out.insert("warnings_more".into(), json!(warned.len() - kept));
-            }
+            out.insert("warnings".into(), json!(warned));
+        }
+        let more = played.log.problems.short_warning_groups.saturating_sub(warned.len());
+        if more > 0 {
+            out.insert("warnings_more".into(), json!(more));
         }
         let gap_total = played.gaps["total"].as_u64().unwrap_or(0);
         if gap_total > 0 {
@@ -2764,11 +3197,21 @@ fn run_json(plan: &Plan, played: &Played, stage: &Stage) -> Value {
             out.insert("engine_gaps".into(), json!({ "total": gap_total, "top": top }));
         }
     }
+    if let Some(perf) = played.perf.take() {
+        out.insert("perf".into(), perf);
+    }
     if let Some(visual) = &played.visual {
         out.insert("visual".into(), visual.clone());
-        if let Some((i,_)) = played.failed {out.insert("failed_step".into(),json!(i));}
     }
-    Value::Object(out)
+    if let Some((i, _)) = played.failed {
+        out.insert("failed_step".into(), json!(i));
+    }
+    let mut report = Value::Object(out);
+    played.log.annotate(&mut report);
+    if let Some(diagnostics) = &played.diagnostics {
+        api_diagnostics::attach(&mut report, diagnostics.clone());
+    }
+    report
 }
 
 // what still needs a real Studio test
@@ -2778,11 +3221,11 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
         "replication: server and clients share one DataModel (what a client must not see or change, lag, network ownership)".to_string(),
         "Roblox services: real DataStores (local here), purchases, badges, teleports, chat filter".to_string(),
     ];
-    let assets: usize = runs.iter().map(|r| r.log.iter().filter(|l| asset_failure(l)).count()).sum();
+    let assets: usize = runs.iter().map(|r| r.log.assets).sum();
     if assets > 0 {
         out.push(format!("assets: {assets} did not load (see assets_failed): code that reads a mesh's size or a sound's length may act differently"));
     }
-    let refused: usize = runs.iter().map(|r| r.log.iter().filter(|l| http_refused(l)).count()).sum();
+    let refused: usize = runs.iter().map(|r| r.log.refused).sum();
     if refused > 0 && !stage.allow_http {
         out.push(format!("web: {refused} calls were refused because HTTP is off (http_off); allow_http: true lets the public ones out"));
     }
@@ -2821,7 +3264,11 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
     let plan = Plan::parse(request, stage.players.len())?;
     let started = Instant::now();
     if plan.edit {
-        return plan.inspect(&load()?, started);
+        let mut report = plan.inspect(&load()?, started)?;
+        if plan.strict_apis {
+            api_diagnostics::attach(&mut report, api_diagnostics::no_play());
+        }
+        return Ok(report);
     }
     let mut load_ms = 0;
     // one run per device, all from the same saves: the first on the data folder, the rest on copies
@@ -2840,19 +3287,22 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
         load_ms = started.elapsed().as_millis();
         runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage)?);
     }
-    let mut report = if let [only] = runs.as_slice() {
+    let mut report = if let [only] = runs.as_mut_slice() {
         run_json(&plan, only, stage)
     } else {
-        let mut list: Vec<Value> = runs.iter().map(|run| run_json(&plan, run, stage)).collect();
+        let mut list: Vec<Value> = runs.iter_mut().map(|run| run_json(&plan, run, stage)).collect();
         let mut all = Map::new();
-        all.insert("ok".into(), json!(runs.iter().all(|run| run.ok)));
+        all.insert("ok".into(), json!(list.iter().all(|item| item["ok"] == true)));
+        if plan.strict_apis {
+            all.insert("api_diagnostics".into(), api_diagnostics::aggregate(&list));
+        }
         let mut lines = Vec::new();
         for (run, item) in runs.iter().zip(list.iter_mut()) {
             let line = item.as_object_mut().and_then(|map| map.remove("summary"));
             lines.push(format!("{}: {}", run.device.as_deref().unwrap_or("default"), line.as_ref().and_then(Value::as_str).unwrap_or("")));
         }
         all.insert("summary".into(), json!(lines.join(" | ")));
-        all.insert("runs".into(), json!(list));
+        all.insert("runs".into(), Value::Array(list));
         Value::Object(all)
     };
     let mut layout_gaps: Vec<&String> = Vec::new();
@@ -2876,6 +3326,23 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
 }
 
 impl Plan {
+    fn comparisons_requested(&self) -> u32 {
+        self.steps.iter().filter(|step| {
+            matches!(&step.action, Action::Capture(shot) if shot.compares())
+        }).map(|step| step.times).sum()
+    }
+
+    fn visual_report(&self, session: visual::Session, ms: u128) -> Value {
+        let mut report = json!({"frames":session.frames, "captures":session.shots});
+        let requested = self.comparisons_requested();
+        if requested > 0 {
+            report["comparisons_requested"] = json!(requested);
+        }
+        report["mode"] = json!(if self.edit { "edit" } else { "play" });
+        report[if self.edit { "load_ms" } else { "play_ms" }] = json!(ms);
+        report
+    }
+
     fn session(&self, device: Option<&Device>, started: Instant) -> Option<visual::Session> {
         let dir = self.output.clone()?;
         let size = device.map_or([1280,720], |d| d.view.map(|v| v as u32));
@@ -2890,8 +3357,8 @@ impl Plan {
         let mut reason = "Edit captures complete".to_string();
         'steps: for (i, step) in self.steps.iter().enumerate() {
             let Action::Capture(spec) = &step.action else {unreachable!()};
-            for _ in 0..step.times {
-                if let Err(error) = session.capture(doc, spec, None) {
+            for round in 0..step.times {
+                if let Err(error) = session.capture(doc, spec, i + 1, round, None) {
                     failed = Some(i+1);
                     reason = error;
                     break 'steps;
@@ -2900,7 +3367,7 @@ impl Plan {
         }
         Ok(json!({"ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
             "time":{"real":round(started.elapsed().as_secs_f64()),"played":0},
-            "visual":{"mode":"edit","frames":session.frames,"captures":session.shots,"load_ms":load_ms}}))
+            "visual":self.visual_report(session, load_ms)}))
     }
 }
 
@@ -2917,7 +3384,9 @@ impl Run<'_> {
         let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) else {
             return Outcome::fail(point["error"].as_str().unwrap_or("could not project target"));
         };
-        self.viewport_press(step.player, x as f32, y as f32);
+        if let Err(error) = self.viewport_press(step.player, x as f32, y as f32) {
+            return Outcome::fail(error);
+        }
         match self.fired(&token, 6) {
             Some(hit) if hit.starts_with("hit ") => Outcome {target:Some(hit[4..].into()),value:Some(json!([x,y])),..Outcome::done()},
             Some(error) => Outcome::fail(error),
@@ -2976,3 +3445,629 @@ connection = game:GetService("UserInputService").InputBegan:Connect(function(inp
 end)
 return {x = point.X, y = point.Y}
 "#;
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn line(seq: u64, kind: LogKind, source: &str, text: &str) -> LogLine {
+        LogLine { seq, time: 7.5, kind, source: source.into(), text: text.into() }
+    }
+
+    fn scripted() -> LogMode<'static> {
+        LogMode::Scripted { players: &[], now: 2.0 }
+    }
+
+    #[test]
+    fn print_queue_bounds_both_lines_and_utf8_bytes() {
+        let mut prints = Prints::default();
+        for (i, text) in ["a", "b", "c", "🦀", "x", "too many bytes"].into_iter().enumerate() {
+            prints.record(&line(i as u64, LogKind::Print, "", text), 2, 5);
+            assert!(prints.lines.len() <= 2 && prints.bytes <= 5);
+        }
+        assert_eq!(prints.dropped, 4);
+        assert_eq!(prints.lines[0].text, "🦀");
+        assert_eq!(prints.lines[1].text, "x");
+    }
+
+    #[test]
+    fn plain_output_keeps_game_time_and_filters_sandbox_messages() {
+        let mut log = PlayLog::new(3, true);
+        let mode = LogMode::Plain { player: "Guest", probe: None };
+        for item in [
+            line(1, LogKind::Print, "client", "hello"),
+            line(2, LogKind::Warn, "server", "warning"),
+            line(3, LogKind::Info, "server", "Stack: main"),
+            line(4, LogKind::Info, "kiustudio", "engine gaps touched"),
+            line(5, LogKind::Error, "client", "HttpError: Aborted"),
+            line(6, LogKind::Print, "server", "hello"),
+            line(7, LogKind::Warn, "kiustudio", "[kiustudio] Player:Kick(\"gone\")"),
+            line(8, LogKind::Warn, "kiustudio", "[kiustudio] Player:Kick(\"gone\") on Guest"),
+        ] {
+            log.record(&item, &mode);
+        }
+        assert_eq!(log.plain_kicks(), vec![json!({"player":"Guest","message":"gone"})]);
+        assert_eq!(log.refused, 1);
+        assert_eq!(log.problems.report(), json!({
+            "errors":0,"warnings":1,"distinct":1,"groups":[
+                {"level":"warning","count":1,"message":"warning","source":"server","first_t":7.5,"stack":"main"}
+            ]
+        }));
+        assert_eq!(log.output(), (vec![json!({"level":"output","source":"client","text":"hello","count":2})], 0));
+        assert!(!log.incomplete());
+    }
+
+    #[test]
+    fn late_asset_http_kick_and_replies_survive_an_unindexable_error() {
+        let mut log = PlayLog::new(1, true);
+        let players = [Player { name: "Guest".into(), user_id: -1 }];
+        let mode = LogMode::Scripted { players: &players, now: 2.0 };
+        let token = engine::token();
+        let other = engine::token();
+        for item in [
+            line(1, LogKind::Warn, "server", "first"),
+            line(2, LogKind::Error, "client", &"x".repeat(9000)),
+            line(3, LogKind::Print, "server", &format!("{token}true")),
+            line(4, LogKind::Print, "kiustudio", "Image \"id\" failed to load in \"Hud\": forbidden"),
+            line(5, LogKind::Info, "client", "Stack: after marker"),
+            line(6, LogKind::Warn, "server", "HttpError: Aborted"),
+            line(7, LogKind::Warn, "kiustudio", "[kiustudio] Player:Kick(\"gone\")"),
+            line(8, LogKind::Print, "server", &format!("{other}false")),
+            line(9, LogKind::Error, "kiustudio", "Image \"id\" failed to load in \"Hud\": forbidden"),
+        ] {
+            log.record(&item, &mode);
+        }
+        assert!(log.incomplete() && !log.interrupted());
+        assert_eq!((log.assets, log.refused, log.kicked.len()), (2, 1, 1));
+        assert_eq!(log.reasons.get("forbidden"), Some(&json!(2)));
+        assert_eq!(log.kicked[0].player, Some(0));
+        let report = log.problems.report();
+        assert_eq!(report["groups"][0]["level"], "error");
+        assert_eq!(report["groups"][0]["stack"], "after marker");
+        assert_eq!(report["groups"][0]["first_t"], 2.0);
+        assert_eq!(log.take_signal(|l| l.text.starts_with(&other)).unwrap().text, format!("{other}false"));
+        assert_eq!(log.take_signal(|l| l.text.starts_with(&token)).unwrap().text, format!("{token}true"));
+        assert_eq!(log.signal_bytes, 0);
+        assert_eq!(log.output(), (Vec::<Value>::new(), 0));
+    }
+
+    #[test]
+    fn reason_samples_can_end_while_asset_totals_keep_growing() {
+        let mut log = PlayLog::new(1, true);
+        for seq in 1u64..=66 {
+            let text = format!("Image \"id\" failed to load in \"Hud\": reason {}", seq.min(65));
+            log.record(&line(seq, LogKind::Print, "kiustudio", &text), &scripted());
+        }
+        log.record(&line(67, LogKind::Error, "kiustudio", "Image \"id\" failed to load in \"Hud\": reason 1"), &scripted());
+        assert_eq!((log.assets, log.reasons.len(), log.reasons_dropped), (67, 64, 2));
+        assert_eq!(log.reasons.get("reason 1"), Some(&json!(2)));
+        assert_eq!(log.problems.errors, 0);
+        assert!(!log.incomplete());
+    }
+
+    #[test]
+    fn unique_plain_kicks_have_a_hard_limit_and_cannot_hide_late_errors() {
+        let mut log = PlayLog::new(1, true);
+        let mode = LogMode::Plain { player: "Guest", probe: None };
+        for seq in 1..=33 {
+            let text = format!("[kiustudio] Player:Kick(\"reason {seq}\")");
+            log.record(&line(seq, LogKind::Warn, "kiustudio", &text), &mode);
+        }
+        log.record(&line(34, LogKind::Error, "server", "late"), &mode);
+        assert_eq!(log.plain_kicks().len(), 32);
+        assert!(log.incomplete());
+        assert_eq!(log.kicks_seen, 33);
+        assert_eq!((log.kicks_lost, log.problems.errors, log.problems.warnings), (1, 1, 0));
+        assert_eq!(log.problems.report()["groups"][0]["message"], "late");
+    }
+
+    #[test]
+    fn missing_records_break_stack_continuity_and_invalidate_a_clean_snapshot() {
+        let mut log = PlayLog::new(1, false);
+        log.record(&line(1, LogKind::Warn, "server", "early"), &scripted());
+        log.record(&line(3, LogKind::Info, "server", "Stack: unrelated"), &scripted());
+        assert!(log.interrupted());
+        assert!(log.problems.report()["groups"][0].get("stack").is_none());
+        let mut report = json!({"ok":true, "stopped":"step 2 failed","perf":{"schema":1}});
+        log.annotate(&mut report);
+        let diagnostics = api_diagnostics::inspect(&json!({"gaps":[],"events_fired":[]}), None, !log.incomplete(), 1);
+        api_diagnostics::attach(&mut report, diagnostics);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["perf"]["schema"], 1);
+        assert_eq!(report["log_incomplete"]["sequence_gap"], true);
+        assert_eq!(report["stopped"], "step 2 failed (incomplete log)");
+        assert_eq!(report["api_diagnostics"]["status"], "inconclusive");
+    }
+
+    #[test]
+    fn replies_cannot_evict_each_other_or_be_returned_partially() {
+        let token = engine::token();
+        let mut log = PlayLog::new(1, false);
+        for seq in 1..=65 {
+            log.record(&line(seq, LogKind::Print, "", &format!("{token}{seq}")), &scripted());
+        }
+        log.record(&line(66, LogKind::Error, "server", &format!("{token}error")), &scripted());
+        assert_eq!(log.problems.errors, 1);
+        assert!(log.interrupted());
+        assert_eq!((log.signals.len(), log.signals_lost), (64, 1));
+        assert_eq!(log.take_signal(|_| true).unwrap().text, format!("{token}1"));
+        assert!(log.take_signal(|l| l.text == format!("{token}65")).is_none());
+        assert!(log.prints.is_none());
+    }
+
+    #[test]
+    fn a_muted_source_still_answers_and_still_tells_its_fault() {
+        let mut log = PlayLog::new(5, false);
+        log.mute("client", vec!["Link".into(), "host:".into()]);
+        log.relay(["play:3: game error".to_string(), "Link of the game".into()].into());
+        let token = engine::token();
+        for item in [
+            line(1, LogKind::Error, "client", "play:3: game error"),
+            line(2, LogKind::Error, "client", "Link of the game"),
+            line(3, LogKind::Error, "server", "Link: a game that says the same"),
+            line(4, LogKind::Info, "client", &format!("{token}reply")),
+            line(5, LogKind::Warn, "client", "host:1: only a warning"),
+        ] {
+            log.record(&item, &scripted());
+        }
+        assert_eq!((log.problems.errors, log.fault()), (1, None));
+        assert!(log.take_signal(|l| l.text.starts_with(&token)).is_some());
+        log.record(&line(6, LogKind::Error, "client", "x:1: Link: broken"), &scripted());
+        log.record(&line(7, LogKind::Error, "client", "Link: later"), &scripted());
+        assert_eq!((log.problems.errors, log.fault()), (1, Some("x:1: Link: broken")));
+        assert!(!log.incomplete());
+    }
+
+    #[test]
+    fn a_muted_source_never_hides_an_error_it_cannot_explain() {
+        let muted = || {
+            let mut log = PlayLog::new(5, false);
+            log.mute("client", vec!["host:".into()]);
+            log
+        };
+        // relayed once, so the second one is not the game's
+        let mut log = muted();
+        log.relay(["again".to_string()].into());
+        for seq in 1..=2 {
+            log.record(&line(seq, LogKind::Error, "client", "again"), &scripted());
+        }
+        assert_eq!((log.problems.errors, log.fault()), (1, None));
+
+        // an engine error has no place in its text, only in the stack
+        for (stack, fault) in [("Stack: host:12 function post", Some("invalid argument #1")), ("Stack: Animate:3", None)] {
+            let mut log = muted();
+            log.record(&line(1, LogKind::Error, "client", "invalid argument #1"), &scripted());
+            log.record(&line(2, LogKind::Info, "client", stack), &scripted());
+            log.record(&line(3, LogKind::Info, "client", "Stack: host:99 of something else"), &scripted());
+            assert_eq!((log.problems.errors, log.fault()), (1, fault));
+        }
+
+        let mut log = muted();
+        log.record(&line(1, LogKind::Error, "client", "Script timeout: exhausted allowed execution time em host:40 (the thread was terminated)"), &scripted());
+        assert!(log.fault().is_some_and(|text| text.starts_with("Script timeout")));
+    }
+
+    #[test]
+    fn compact_report_reserves_the_first_error_without_bloating_the_normal_result() {
+        let plan = Plan::parse(&json!({"steps":[], "limit":1}), 1).unwrap();
+        let stage = Stage {
+            players: vec![Player { name: "Guest".into(), user_id: -1 }],
+            data_dir: PathBuf::new(), temp: PathBuf::new(), allow_http: false,
+        };
+        let mut log = PlayLog::new(plan.limit, false);
+        for item in [
+            line(1, LogKind::Warn, "server", "first"),
+            line(2, LogKind::Print, "client", "print"),
+            line(3, LogKind::Warn, "server", "second"),
+            line(4, LogKind::Error, "server", "failure"),
+            line(5, LogKind::Error, "server", "different"),
+        ] {
+            log.record(&item, &scripted());
+        }
+        let mut played = Played {
+            perf: None, diagnostics: None, visual: None, device: None, ok: true,
+            steps: vec![], failed: None, skipped: 0, until: None, watched: vec![],
+            stopped: "steps done".into(), played: 2.0, real: 0.0, log,
+            gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![],
+        };
+        let report = run_json(&plan, &mut played, &stage);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["errors"], json!([{"count":1,"message":"failure","t":2.0}]));
+        assert_eq!(report["errors_more"], 1);
+        assert_eq!(report["warnings_more"], 2);
+        assert!(report["summary"].as_str().unwrap().contains("2 errors"));
+        for key in ["log_incomplete", "problems", "output", "perf", "visual"] {
+            assert!(report.get(key).is_none());
+        }
+    }
+}
+
+// Studio resource discovery is cached at the first engine startup in this test process.
+#[cfg(test)]
+fn seal_test_engine() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        std::env::set_var("KIU_LOCAL_STORES", "1");
+        std::env::set_var("KIUSTUDIO_SUPPORT_DIR", std::env::temp_dir().join(format!("studioworkflow-play-support-{}", std::process::id())));
+        replication::go_offline();
+    });
+    engine::set_network(false);
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    fn coverage(snapshot: Value) -> (Value, Value) {
+        let mut perf = json!({"schema":1});
+        let items = touched_gaps(snapshot, Some(&mut perf));
+        (perf, engine::limit_gaps(Value::Array(items), 1))
+    }
+
+    #[test]
+    fn gap_signature_ignores_order_and_sites_but_covers_omitted_rows() {
+        let first = json!({"class":"A","member":"Flag","kind":"default-only","count":7});
+        let second = json!({"class":"B","member":"Call","kind":"stub","count":2,"scripts":{"step:1":2}});
+        let snapshot = json!({"gaps":[first,second],"events_fired":[]});
+        let (base, shown) = coverage(snapshot.clone());
+        let signature = base["gap_signature"].as_str().unwrap();
+        assert_eq!(signature.len(), 16);
+        assert!(signature.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(shown, json!({"total":2,"items":[first],"more":1}));
+        let mut reversed = json!({"gaps":[second,first],"events_fired":[]});
+        reversed["gaps"][0]["scripts"] = json!({"other:2":1});
+        assert_eq!(coverage(reversed).0, base);
+        for (field, value) in [
+            ("class", json!("C")), ("member", json!("Other")), ("kind", json!("write-ignored")), ("count", json!(3)),
+        ] {
+            let mut changed = snapshot.clone();
+            changed["gaps"][1][field] = value;
+            let (perf, same_display) = coverage(changed);
+            assert_eq!(same_display, shown);
+            assert!(perf["gap_signature"].is_string());
+            assert_ne!(perf, base, "{field}");
+        }
+        assert_eq!(touched_gaps(snapshot, None), vec![first, second]);
+    }
+
+    #[test]
+    fn zero_gaps_omit_the_signature_but_bad_snapshots_explicitly_report_unknown() {
+        let helper = json!({"class":"A","member":"Flag","kind":"stub","count":1,"scripts":{"play_test:1":1}});
+        for rows in [json!([]), json!([helper])] {
+            let (perf, shown) = coverage(json!({"gaps":rows,"events_fired":[]}));
+            assert!(perf.get("gap_signature").is_none());
+            assert_eq!(shown["total"], 0);
+        }
+        let invalid = |snapshot| {
+            let (perf, _) = coverage(snapshot);
+            assert_eq!(perf.get("gap_signature"), Some(&Value::Null));
+        };
+        for snapshot in [
+            Value::Null, json!([]), json!({}), json!({"gaps":[]}), json!({"gaps":null,"events_fired":[]}),
+            json!({"gaps":[],"events_fired":[false]}), json!({"gaps":[null],"events_fired":[]}),
+            json!({"gaps":vec![Value::Null; MAX_GAP_ROWS + 1],"events_fired":[]}),
+        ] {
+            invalid(snapshot);
+        }
+        for (field, bad) in [
+            ("class", json!(" ")), ("member", json!(2)), ("kind", Value::Null), ("count", json!(true)),
+            ("count", json!(0)), ("count", json!(2)), ("scripts", json!({"play_test:0":1})),
+            ("member", json!("x".repeat(1025))),
+        ] {
+            let mut row = helper.clone();
+            row[field] = bad;
+            invalid(json!({"gaps":[row],"events_fired":[]}));
+        }
+    }
+
+    fn blank(request: Value) -> Value {
+        let _gate = perf::TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let temp = std::env::temp_dir().join(format!("sw-clock-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let stage = Stage {
+            data_dir: temp.join("data"), temp, allow_http: false,
+            players: vec![Player { name: "Player1".into(), user_id: -1 }],
+        };
+        seal_test_engine();
+        let result = scripted(&request, &|| Ok(Doc::new(kiu_core::io::new_place(true))), &stage);
+        let _ = std::fs::remove_dir_all(&stage.temp);
+        result.unwrap()
+    }
+
+    #[test]
+    fn two_clicks_need_the_intervening_delay_on_each_device() {
+        let mut request = json!({
+            "seconds":1, "perf":true, "strict_apis":true, "device":["phone", "pc"],
+            "steps":[{"click":[10,10]}, {"click":[10,10]}],
+            "probe":include_str!("../../tests/fixtures/api_parity/scheduler.luau")
+        });
+        let report = blank(request.clone());
+        assert_eq!(report["ok"], false);
+        assert_ne!(report["api_diagnostics"]["status"], "pass");
+        let runs = report["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run["ok"], false);
+            assert_eq!(run["failed_step"], 1);
+            assert_eq!(run["steps_skipped"], 1);
+            assert_eq!(run["steps"][0]["ok"], false);
+            assert!(run["steps"][0]["why"].as_str().unwrap().contains("cap"));
+            assert_eq!(run["probe"]["finished"], false);
+            assert!(run.get("layout").is_none());
+            assert_eq!(run["perf"]["frames"], 60);
+            assert_eq!(run["api_diagnostics"]["complete"], false);
+        }
+        request["seconds"] = json!(2);
+        request["strict_apis"] = json!(false);
+        request["report"] = json!("full");
+        request.as_object_mut().unwrap().remove("device");
+        let complete = blank(request);
+        assert_eq!(complete["ok"], true);
+        assert_eq!(complete["stopped"], "steps done");
+        assert_eq!(complete["steps"][1]["ok"], true);
+        assert_eq!(complete["perf"]["frames"], 96);
+        assert_eq!(complete["probe"]["finished"], true);
+    }
+
+    #[test]
+    fn cut_inputs_and_explicit_delays_never_count_as_complete() {
+        for (frames, step, done) in [
+            (30, json!({"wait":0.001}), 0),
+            (30, json!({"click":[10,10]}), 0),
+            (31, json!({"click":[10,10]}), 0),
+            (35, json!({"click":[10,10],"every":0,"times":2}), 1),
+            (60, json!({"key":"MouseButton1","hold":0.5}), 0),
+            (60, json!({"key":"Touch","hold":1,"optional":true}), 0),
+            (60, json!({"click":[10,10],"wait":0.5}), 0),
+            (60, json!({"click":[10,10],"every":0.5}), 0),
+            (60, json!({"wait":0,"times":2,"every":0.3}), 1),
+        ] {
+            let result = blank(json!({"seconds":f64::from(frames) * FRAME, "steps":[step]}));
+            assert_eq!(result["ok"], false, "{step}");
+            assert_eq!(result["failed_step"], 1);
+            assert_eq!(result["steps"][0]["ok"], false);
+            if step["times"] == 2 {
+                assert_eq!(result["steps"][0]["done"], done);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_last_implicit_settle_can_be_shortened() {
+        for (seconds, steps) in [
+            (0.5, json!([{"wait":0}])),
+            (0.55, json!([{"click":[10,10]}])),
+            (0.6, json!([{"click":[10,10],"every":0,"times":2}])),
+            (1.0, json!([{"click":[10,10],"every":0.45}])),
+            (1.0, json!([{"wait":0.5},{"wait":0}])),
+        ] {
+            let result = blank(json!({"seconds":seconds, "steps":steps}));
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(result["time"]["played"], seconds);
+            assert_eq!(result["stopped"], "steps done");
+        }
+        let idle = blank(json!({"seconds":0.5}));
+        assert_eq!(idle["ok"], true);
+        assert_eq!(idle["stopped"], "ran its 0.5 s");
+    }
+
+    #[test]
+    fn long_hold_crosses_the_engine_batch_limit_and_releases_before_the_cap() {
+        let report = blank(json!({
+            "seconds":12, "perf":true, "steps":[{"key":"MouseButton1","hold":11,"every":0}]
+        }));
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["perf"]["frames"], 30 + 660 + 1);
+    }
+
+    #[test]
+    fn an_optional_failure_cannot_hide_the_next_required_input_or_a_clock_stop() {
+        for steps in [
+            json!([{"click":[-1,0],"optional":true},{"wait":0.5},{"click":[10,10]}]),
+            json!([{"wait":0.5},{"wait":0},{"click":[10,10],"optional":true},{"wait":0}]),
+        ] {
+            let result = blank(json!({"seconds":1,"steps":steps}));
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["failed_step"], 3);
+            assert_eq!(result["steps"][2]["ok"], false);
+            if steps.as_array().unwrap().len() == 4 {
+                assert_eq!(result["steps_skipped"], 1);
+            } else {
+                assert_eq!(result["steps"][0]["why"], "click outside viewport");
+            }
+        }
+    }
+
+    #[test]
+    fn only_enabled_profiling_changes_the_clock() {
+        assert!(!FIELDS.contains(&"perf"));
+        for request in [json!({}), json!({"perf":false}), json!({"perf":false,"strict_apis":true})] {
+            assert!(!wanted(&request));
+            assert!(Plan::parse(&request, 1).unwrap().perf.is_none());
+        }
+        let steps = json!({"steps":[],"perf":false});
+        assert!(wanted(&steps));
+        assert!(Plan::parse(&steps, 1).unwrap().perf.is_none());
+        for request in [json!({"perf":true}), json!({"perf":{}}), json!({"mode":"play","perf":true})] {
+            assert!(wanted(&request));
+            let plan = Plan::parse(&request, 1).unwrap();
+            assert_eq!(plan.perf, Some(perf::Options::default()));
+            assert!(!plan.edit && plan.output.is_none());
+            assert_eq!(plan.seconds, FREE_SECONDS);
+        }
+    }
+
+    #[test]
+    fn invalid_perf_cannot_bypass_preflight_as_a_plain_request() {
+        for value in [
+            Value::Null, json!(0), json!(1), json!("true"), json!([]), json!({"baseline":"previous"}),
+            json!({"unknown":true}), json!({"top":0}), json!({"samples":33}), json!({"scripts":null}),
+            json!({"physics":1}), json!({"memory":"false"}),
+        ] {
+            let request = json!({"perf":value});
+            assert!(wanted(&request));
+            assert!(Plan::parse(&request, 1).err().unwrap().contains("perf"));
+        }
+        for mode in [json!("edit"), Value::Null, json!(false)] {
+            let request = json!({"mode":mode,"perf":true});
+            assert_eq!(Plan::parse(&request, 1).err().unwrap(), "perf requires mode=play");
+        }
+    }
+
+    #[test]
+    fn perf_forces_implicit_edit_to_play_and_keeps_capture_limits() {
+        let mut request = json!({
+            "capture_dir":"unused", "steps":[{"capture":{"from":[0,0,10],"at":[0,0,0]}}]
+        });
+        assert!(Plan::parse(&request, 1).unwrap().edit);
+        request["perf"] = json!(false);
+        assert!(Plan::parse(&request, 1).unwrap().edit);
+        request["mode"] = json!("edit");
+        assert!(Plan::parse(&request, 1).unwrap().edit);
+        for option in [json!(true), json!({"top":2})] {
+            request["perf"] = option;
+            assert_eq!(Plan::parse(&request, 1).err().unwrap(), "perf requires mode=play");
+            let mut implicit = request.clone();
+            implicit.as_object_mut().unwrap().remove("mode");
+            assert!(!Plan::parse(&implicit, 1).unwrap().edit);
+            implicit["mode"] = json!("play");
+            assert!(!Plan::parse(&implicit, 1).unwrap().edit);
+            for (field, value) in [
+                ("allow_http", json!(true)), ("profile_dir", json!("unused")), ("device", json!(["pc","phone"])),
+            ] {
+                let mut invalid = implicit.clone();
+                invalid[field] = value;
+                assert!(Plan::parse(&invalid, 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn capped_step_finishes_the_session_and_keeps_the_failure_in_the_visual_report() {
+        let _gate = perf::TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let plan = Plan::parse(&json!({
+            "perf":true, "strict_apis":true, "seconds":0.75, "steps":[{"wait":3},{"wait":1}]
+        }), 1).unwrap();
+        let temp = std::env::temp_dir().join(format!("sw-perf-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let stage = Stage {
+            data_dir: temp.join("data"), temp, allow_http: false,
+            players: vec![Player { name: "Player1".into(), user_id: -1 }],
+        };
+        seal_test_engine();
+        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage);
+        let _ = std::fs::remove_dir_all(&stage.temp);
+        assert!(!kiu_engine::profiler::scripts_on());
+        let mut played = result.unwrap();
+        // Exercise the visual report branch without requesting a renderer.
+        played.visual = Some(json!({"mode":"play","frames":0,"captures":[]}));
+        let report = run_json(&plan, &mut played, &stage);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["failed_step"], 1);
+        assert_eq!(report["stopped"], "step 1 failed");
+        assert_eq!(report["steps_skipped"], 1);
+        assert!(report["steps"][0]["why"].as_str().unwrap().contains("cap"));
+        assert!(matches!(report["api_diagnostics"]["status"].as_str(), Some("inconclusive" | "fail")));
+        assert_eq!(report["visual"]["frames"], 0);
+        assert_eq!(report["perf"]["schema"], 1);
+        assert_eq!(report["perf"]["frames"], 45);
+        assert_eq!(report["perf"]["trends"]["frames"], json!([45]));
+        assert_eq!(report["perf"]["metrics"]["virtual_seconds"], 0.75);
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+
+    fn comparison_step() -> Value {
+        json!({"capture":{"from":[0,0,10],"at":[0,0,0],"compare":{"run":"run-abc12345","frame":99}},"times":2})
+    }
+
+    #[test]
+    fn validate_repetitions_before_play_or_edit_without_rendering() {
+        for mode in ["play", "edit"] {
+            let mut request = json!({"mode":mode,"capture_dir":"unused","steps":[comparison_step()]});
+            let plan = Plan::parse(&request, 1).unwrap();
+            assert_eq!(plan.steps[0].times, 2);
+            let session = plan.session(None, Instant::now()).unwrap();
+            let report = plan.visual_report(session, 0);
+            assert_eq!(report["comparisons_requested"], 2);
+            assert_eq!(report["frames"], 0);
+            assert!(report["captures"].as_array().unwrap().is_empty());
+            request["steps"][0]["optional"] = json!(true);
+            assert!(Plan::parse(&request, 1).err().unwrap().contains("optional"));
+            request["steps"][0]["optional"] = json!(false);
+            for times in [Value::Null, json!(0), json!(-1), json!(1.2), json!("2"), json!(true), json!(3)] {
+                request["steps"][0]["times"] = times;
+                assert!(Plan::parse(&request, 1).is_err());
+            }
+        }
+        let ordinary = Step::parse(0, &json!({"capture":true,"optional":true}), Side::Server).unwrap();
+        assert!(ordinary.optional);
+    }
+
+    fn shot(step: usize, frame: u32) -> Value {
+        json!({"step":step,"frame":frame,"path":"frame.png","comparison":{
+            "reference":{"run":"run-abc12345","frame":frame,"tolerance":2,"max_changed_ratio":0.001},
+            "status":"pass","changed_pixels":0,"max_delta_rgba":[0,0,0,0]
+        }})
+    }
+
+    #[test]
+    fn incomplete_log_with_no_observed_asset_failure_still_blocks_comparison() {
+        let mut shots = [shot(1, 1)];
+        let mut steps = [json!({"i":1,"capture":true,"ok":true})];
+        let mut failed = None;
+        let mut stopped = "steps done".to_string();
+        reconcile_comparisons(&mut shots, &mut steps, &mut failed, &mut stopped, "incomplete_log");
+        assert_eq!(steps[0]["ok"], false);
+        assert_eq!(shots[0]["comparison"]["status"], "inconclusive");
+        assert_eq!(shots[0]["comparison"]["reason"], "incomplete_log");
+        assert!(shots[0]["comparison"].get("changed_pixels").is_none());
+        assert_eq!(shots[0]["path"], "frame.png");
+        assert_eq!(failed.unwrap().0, 1);
+    }
+
+    #[test]
+    fn late_assets_fail_the_actual_steps_before_strict_diagnostics() {
+        let mut steps = [
+            json!({"i":1,"capture":true,"optional":true,"ok":false,"why":"no frame"}),
+            json!({"i":2,"capture":true,"times":2,"ok":true}),
+            json!({"i":3,"capture":true,"ok":true}),
+        ];
+        let mut shots = [shot(2, 1), shot(2, 2), shot(3, 3)];
+        let mut failed = None;
+        let mut stopped = "steps done".to_owned();
+        reconcile_comparisons(&mut shots, &mut steps, &mut failed, &mut stopped, "candidate_assets");
+        assert_eq!(failed.as_ref().unwrap().0, 2);
+        assert_eq!(stopped, "step 2 failed");
+        assert_eq!(steps[0]["why"], "no frame");
+        assert_eq!(steps[1]["done"], 0);
+        assert!(steps.iter().all(|step| step["ok"] == false));
+        for (i, frame) in shots.iter().enumerate() {
+            let previous = shot(2, i as u32 + 1);
+            assert_eq!(frame["path"], previous["path"]);
+            assert_eq!(frame["comparison"], json!({
+                "status":"inconclusive","reason":"candidate_assets","reference":previous["comparison"]["reference"]
+            }));
+        }
+        let diagnostics = api_diagnostics::inspect(&json!({"gaps":[],"events_fired":[]}), None, failed.is_none(), 1);
+        assert_eq!(diagnostics["status"], "inconclusive");
+    }
+
+    #[test]
+    fn an_existing_failure_keeps_its_diagnosis_and_missing_frames_stay_absent() {
+        let mut steps = [json!({"i":1,"capture":true,"ok":true}), json!({"i":2,"capture":true,"ok":false,"why":"bad crop"})];
+        let mut shots = [shot(1, 1), shot(2, 2)];
+        shots[1]["comparison"] = json!({"status":"inconclusive","reason":"crop_mismatch"});
+        let mut failed = Some((2, "bad crop".to_string()));
+        let mut stopped = "step 2 failed".to_string();
+        reconcile_comparisons(&mut shots, &mut steps, &mut failed, &mut stopped, "candidate_assets");
+        assert_eq!(shots[0]["comparison"]["reason"], "candidate_assets");
+        assert_eq!(shots[1]["comparison"]["reason"], "crop_mismatch");
+        assert_eq!(steps[1]["why"], "bad crop");
+        assert_eq!(failed, Some((2, "bad crop".to_string())));
+        assert_eq!(stopped, "step 2 failed");
+    }
+}

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import tempfile
@@ -163,6 +164,119 @@ class ProtocolIntegrationTest(unittest.TestCase):
             self.post("/heartbeat", protocol=3, request_id="lost-heartbeat", snapshot_incomplete=True)
         self.assertEqual(error.exception.code, 409)
         error.exception.close()
+
+    def test_busy_heartbeat_defers_replay_and_id_conflicts_until_the_lock_is_free(self):
+        self.snapshot(protocol=3, source="before")
+        atomic_write(self.workspace.work_file("main", self.path), "after")
+        operation = self.workspace.queue_apply("main", self.path)
+        request = {"protocol": 3, "request_id": "lost-delivery"}
+        first = self.post("/heartbeat", **request)
+        self.assertEqual([job["id"] for job in first["operations"]], [operation["id"]])
+        delivered = self.workspace.operation(operation["id"])
+        self.assertEqual(delivered["state"], "delivered")
+
+        with self.workspace.lock:
+            for fields in (request, {**request, "operation_chunks": True}):
+                response = self.post("/heartbeat", **fields)
+                self.assertTrue(response["retry"])
+                self.assertNotIn("operations", response)
+            fresh = self.post("/heartbeat", protocol=3, request_id="new-keepalive")
+            self.assertTrue(fresh["complete"])
+            self.assertEqual(fresh["operations"], [])
+            self.assertFalse(fresh.get("retry"))
+
+        self.assertEqual(self.post("/heartbeat", **request), first)
+        with self.assertRaises(HTTPError) as error:
+            self.post("/heartbeat", **request, operation_chunks=True)
+        self.assertEqual(error.exception.code, 409)
+        error.exception.close()
+        self.assertEqual(self.post("/heartbeat", protocol=3)["operations"], [])
+        self.assertEqual(self.workspace.operation(operation["id"]), delivered)
+
+    def before_receipt_commit(self, request_id, callback):
+        connect = self.workspace.connect
+
+        @contextmanager
+        def intercept(*, durable=True):
+            with connect(durable=durable) as connection:
+                yield connection
+                if durable and connection.in_transaction and connection.execute(
+                    """SELECT 1 FROM request_results WHERE place='main' AND session='observer-1'
+                       AND epoch=1 AND request_id=?""", (request_id,)
+                ).fetchone():
+                    callback()
+
+        return patch.object(self.workspace, "connect", intercept)
+
+    def test_heartbeat_repeated_while_delivery_is_uncommitted_waits_for_the_receipt(self):
+        self.snapshot(protocol=3, source="before")
+        peer = {"place": 2, "session": "observer-1"}
+        self.post("/snapshot/start", protocol=3, count=0, **peer)
+        self.post("/snapshot/finish", protocol=3, **peer)
+        atomic_write(self.workspace.work_file("main", self.path), "after")
+        operation = self.workspace.queue_apply("main", self.path)
+        request = {"protocol": 3, "request_id": "in-flight"}
+        staged = threading.Event()
+        release = threading.Event()
+        responses, errors = [], []
+
+        def hold_commit():
+            staged.set()
+            if not release.wait(4):
+                raise TimeoutError("Test did not release the delivery transaction")
+
+        def deliver():
+            try:
+                client = build_opener(ProxyHandler({}))
+                responses.append(self.post("/heartbeat", opener=client, **request))
+            except Exception as error:
+                errors.append(error)
+
+        with self.before_receipt_commit(request["request_id"], hold_commit):
+            original = threading.Thread(target=deliver, daemon=True)
+            original.start()
+            try:
+                self.assertTrue(staged.wait(2))
+                self.assertEqual(self.workspace.operation(operation["id"])["state"], "queued")
+                for fields in (request, {**request, "operation_chunks": True}):
+                    duplicate = self.post("/heartbeat", **fields)
+                    self.assertTrue(duplicate["retry"])
+                    self.assertNotIn("operations", duplicate)
+                for fresh in (self.post("/heartbeat", **peer, **request),
+                              self.post("/heartbeat", protocol=3, request_id="different")):
+                    self.assertTrue(fresh["complete"])
+                    self.assertEqual(fresh["operations"], [])
+            finally:
+                release.set()
+                original.join(5)
+        self.assertFalse(original.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual([job["id"] for job in responses[0]["operations"]], [operation["id"]])
+        self.assertEqual(self.post("/heartbeat", **request), responses[0])
+        with self.assertRaises(HTTPError) as conflict:
+            self.post("/heartbeat", **request, operation_chunks=True)
+        self.assertEqual(conflict.exception.code, 409)
+        conflict.exception.close()
+        self.assertEqual(self.post("/heartbeat", protocol=3)["operations"], [])
+
+    def test_failed_delivery_releases_request_identity_and_rolls_back_receipt(self):
+        self.snapshot(protocol=3, source="before")
+        atomic_write(self.workspace.work_file("main", self.path), "after")
+        operation = self.workspace.queue_apply("main", self.path)
+        request = {"protocol": 3, "request_id": "rolled-back"}
+
+        def fail_commit():
+            raise OSError("Synthetic commit failure")
+
+        with self.before_receipt_commit(request["request_id"], fail_commit):
+            with self.assertRaises(HTTPError) as error:
+                self.post("/heartbeat", **request)
+            self.assertEqual(error.exception.code, 500)
+            error.exception.close()
+        self.assertEqual(self.workspace.operation(operation["id"])["state"], "queued")
+        accepted = self.post("/heartbeat", **request)
+        self.assertEqual([job["id"] for job in accepted["operations"]], [operation["id"]])
+        self.assertEqual(self.post("/heartbeat", **request), accepted)
 
     def test_protocol_three_requires_request_identity(self):
         with self.assertRaises(HTTPError) as error:

@@ -6,24 +6,40 @@ The [README](../README.md#install) has the short path. This page has the options
 
 ## What setup does
 
-`setup.sh` and `setup.ps1` create `.venv` in the checkout, install the package into it and run `studioworkflow --root GAME_FOLDER init` with the rest of the arguments.
+Use a writable checkout with Git and Python 3.11+. `setup.sh` (macOS) and `setup.ps1` (Windows) create `.venv`, upgrade the Python package, check [native tools](#native-tools), then run `studioworkflow --root GAME_FOLDER init` with the remaining arguments. Run as the normal user. Use absolute, quoted paths for folders and file arguments, including spaces and Unicode. Keep platform security policies enabled. If local script execution is restricted, use the individual venv, pip, prebuilt and init steps with an approved interpreter.
 
 ```sh
-./setup.sh "$HOME/Roblox/MyGame" --place lobby=123456 --place arena=987654 --agent both --startup
+sh setup.sh "$HOME/Roblox/My Game" --place lobby=123456 --place arena=987654 --agent both
 ```
 
 ```powershell
-.\setup.ps1 "$env:USERPROFILE\Roblox\MyGame" --place lobby=123456 --place arena=987654 --agent both --startup
+.\setup.ps1 "$env:USERPROFILE\Roblox\My Game" --place lobby=123456 --place arena=987654 --agent both
 ```
 
 Keep the checkout and the game folder in stable local folders. The game folder holds private source, configuration and history. Use one per game, keep it out of cloud-synced folders and do not share a live one between computers.
 
 - `--place alias=PLACE_ID` maps a place. Use the Place ID, not the Universe ID. To find it, open the place in Studio and run `print(game.PlaceId)` in the command bar. `0` means the place was never saved to Roblox, and such a place cannot be mapped.
-- `--agent codex|claude|both` copies StudioWorkflow's own skill into the game folder and adds a small marked block to its `AGENTS.md` or `CLAUDE.md`. What is already in those files stays, and other skills are never replaced.
+- `--agent codex|claude|both` copies `skills/studioworkflow/SKILL.md` under `.agents/` for Codex or `.claude/` for Claude Code. It maintains a marked block in `AGENTS.md` or `CLAUDE.md` and preserves unrelated instructions. The [Claude plugin and MCP registration](mcp.md) are separate. MCP `setup` itself passes `--agent none`.
 - `--startup` starts the supervisor and installs login startup. Without it, run the bridge in a terminal with `studioworkflow --root GAME_FOLDER run`.
 - With no `--place`, a new setup in a terminal asks for the aliases and IDs. An agent or a script must pass `--place` for a new game folder.
 
 A second `init` keeps the IDs, the installation identity, the key and the settings. It refreshes the plugin and the instructions you select.
+
+### Isolated setup
+
+For a local trial, use a fresh temporary checkout and a separate empty directory. Keep both the workspace and plugin destination inside the trial. These examples use a placeholder mapping, disable automatic delivery and omit login startup. They do not launch Studio or contact the mapped place. Setup may download packaging dependencies and verified native tools.
+
+```powershell
+$trial = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+.\setup.ps1 "$trial\Café Trial" --place demo=123456 --plugins-dir "$trial\Test Plugins" --agent both --no-auto-sync
+```
+
+```sh
+trial=$(mktemp -d) || exit 1
+sh setup.sh "$trial/Café Trial" --place demo=123456 --plugins-dir "$trial/Test Plugins" --agent both --no-auto-sync
+```
+
+Check the JSON mapping and plugin destination. Use only local fixtures with `file`, no cloud key, live observer or login startup. Never use a real Studio plugins directory for tests. MCP `setup` has no `--plugins-dir` option, so use the setup script or CLI for this trial.
 
 ### Add a place
 
@@ -35,22 +51,53 @@ The aliases you leave out stay configured. An alias cannot change its Place ID, 
 
 ### The plugin does not load
 
-Use the **Plugins Folder** button in Studio to find the real folder and run `init --plugins-dir /that/folder`. Roblox documents [local plugins](https://create.roblox.com/docs/studio/plugins), the [localhost permission](https://create.roblox.com/docs/cloud-services/http-service#use-in-plugins) and [editor-aware source updates](https://create.roblox.com/docs/reference/engine/classes/ScriptEditorService#UpdateSourceAsync).
+For an authorized Studio installation, inspect **Plugins Folder** in Studio. Setup reads `PluginsDir` from Roblox settings when available. Defaults are the user's local app data under `Roblox\Plugins` on Windows and `~/Documents/Roblox/Plugins` on macOS. If necessary, run `init --plugins-dir "ABSOLUTE_FOLDER"` for the intended workspace. Allow localhost and script editing when Studio prompts. See Roblox's [local plugins](https://create.roblox.com/docs/studio/plugins), [localhost permission](https://create.roblox.com/docs/cloud-services/http-service#use-in-plugins) and [editor-aware source updates](https://create.roblox.com/docs/reference/engine/classes/ScriptEditorService#UpdateSourceAsync).
 
-With an explicit `--place`, setup never prompts for an Open Cloud key. To configure one, pass `--package-key-file` or add it later.
+An explicit `--place` avoids the optional key prompt. A configured key triggers an Open Cloud key check during `init`. Use a fresh workspace with no key for a local trial.
 
-## Windows tools
+## Native tools
 
-On Windows x64, `setup.ps1` installs `luau_check.exe`, `rbx_query.exe`, `studioworkflow-tc.exe` and `play_test.exe` in the checkout's virtual environment. It verifies the ZIP against the SHA-256 pinned in `studioworkflow/prebuilt.py` before extracting the tools. The same package is reused across games. Setup never connects to Team Create or starts a Play test.
+Both scripts run `python -m studioworkflow.prebuilt` inside the setup venv. It selects by Python package version and interpreter architecture. It never builds from source. A missing pin warns and continues to plugin setup. Providing an unverifiable ZIP stops setup before `init`.
 
-To retry only the download, run the first command below from the checkout. If you have a local copy of the [release ZIP](https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.1.0/StudioWorkflow-windows-x64.zip), use the second command instead. Both use the same checksum. If setup stopped before configuring the game, repeat the original setup command afterwards.
+| Host | What to expect |
+| --- | --- |
+| Windows x64 | v1.2.0 pins the ZIP and all four tools. Before publication, set `STUDIOWORKFLOW_PREBUILT_ZIP` to the absolute path of the matching local ZIP. Look for `Windows tools ready` and the directory on stderr. |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet. |
+| macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
+
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private access. The v1.1.0 archive remains tied to that package version. Windows headless checks have run locally. macOS and GPU capture remain unverified.
+
+Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
+
+### Windows tools
+
+From the checkout, choose one command. The first reuses a verified installation or downloads the pinned ZIP. The second checks a local copy even if the tools already exist.
 
 ```powershell
 .\.venv\Scripts\python.exe -m studioworkflow.prebuilt
 .\.venv\Scripts\python.exe -m studioworkflow.prebuilt "$HOME\Downloads\StudioWorkflow-windows-x64.zip"
 ```
 
-A checksum mismatch stops installation. Download a fresh copy for the checked-out version. To skip the download for plugin-only setup, set `$env:STUDIOWORKFLOW_SKIP_BINARIES = "1"` before setup. This leaves previously installed tools in place. Use `Remove-Item Env:STUDIOWORKFLOW_SKIP_BINARIES` to enable downloads again.
+### macOS tools
+
+Run `.venv/bin/python -m studioworkflow.prebuilt` to check availability. With no published pin, use the local qualification procedure below for a trusted native build.
+
+Mac tools must be native executables on a volume that permits execution. The installer sets mode `0755`. For permission failures check the selected architecture, execute access and OS approval. Obtain trusted artifacts through the normal platform approval process. Do not disable security controls.
+
+### Qualify an offline package
+
+On either platform, maintainers can [prepare a candidate](prebuilt.md#prepare-one-offline-candidate) from four qualified executables and reviewed notices. Review the ZIP, manifest and hashes independently. The generated checksum file alone cannot establish trust.
+
+Use a separate setup venv on the matching host and [install the local ZIP](prebuilt.md#qualify-a-local-archive). Set `STUDIOWORKFLOW_PREBUILT_MANIFEST` to the absolute path of the reviewed manifest and `STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256` to its independently approved digest. Keep the file accessible and both variables set for the CLI and MCP server. The version and target must match. A local manifest never triggers a download.
+
+Clear executable overrides and set aside any workspace Play copy you own before qualifying the package. At package lookup, either manifest setting outside a venv, an invalid pair or a missing local installation stops discovery before builds or PATH. Unset both settings to resume published package selection. Restart MCP after changing the environment.
+
+### Repair and selection
+
+- On a checksum, format or target error, stop. Obtain the correct archive from a trusted source. Never change the pin to match a download. If the installed folder is damaged, close the affected tools and move only the identified directory aside before retrying. Repeat the original setup if `init` did not run.
+- For plugin-only setup, set `$env:STUDIOWORKFLOW_SKIP_BINARIES = "1"` in PowerShell or prefix `sh setup.sh` with `STUDIOWORKFLOW_SKIP_BINARIES=1` on macOS. In PowerShell, restore normal behavior with `Remove-Item Env:STUDIOWORKFLOW_SKIP_BINARIES`. Skipping leaves existing binaries available.
+- Use [binary selection](mcp.md#binaries) to check overrides, staged Play builds and packaged tools before assuming a rebuild is in use. Restart the MCP client after a change. If a requested report is missing, check the selected executable and obtain a compatible build. Reinstalling the same older ZIP cannot add a feature.
+- A public Rust build can supply the two offline tools. Building `tc/` needs authorized private engine access. Neither build is required for plugin sync.
 
 ## Open Cloud key
 
@@ -128,27 +175,23 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 
 ## Update
 
-```sh
-git pull --ff-only
-.venv/bin/python -m pip install --upgrade .          # Windows: .venv\Scripts\python.exe
-studioworkflow --root GAME_FOLDER update
+Coordinate with active sessions first. From the checkout, use `git pull --ff-only` only on a clean branch intended for that update. Use the setup venv for the following steps, one at a time.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --upgrade .
+.\.venv\Scripts\python.exe -m studioworkflow.prebuilt
+.\.venv\Scripts\python.exe -m studioworkflow --root "$env:USERPROFILE\Roblox\My Game" update
 ```
 
-On Windows x64, run `.\.venv\Scripts\python.exe -m studioworkflow.prebuilt` after upgrading the package to refresh the tools. Run `update` in each game (or call the MCP `update` tool). It reinstalls that game's Studio plugin and skill from the current code and restarts its bridge. Reopen the place in Studio when the answer has `plugin_updated`. `status` and `doctor` warn when a running bridge or the installed plugin comes from another copy or version, which happens when several checkouts serve different games.
-
-After an update also run `studioworkflow claude-plugin --install` if you use the Claude Code plugin, and rebuild `tools/` if you build from source and it changed.
-
-### Updating visual Play on macOS
-
-On a Mac with Rust and read access to kiustudio, run these commands from the updated checkout to build the native tools one at a time. The Windows ZIP is specific to Windows x64.
-
 ```sh
-cargo build --locked --release -j 1 --manifest-path tc/Cargo.toml --bin play_test --bin studioworkflow-tc
-cargo build --locked --release -j 1 --manifest-path tools/Cargo.toml
-SW_TEST_GPU=1 .venv/bin/python -m unittest discover -s tests -p test_playtest.py -k VisualPlayTest
+.venv/bin/python -m pip install --upgrade .
+.venv/bin/python -m studioworkflow.prebuilt
+.venv/bin/python -m studioworkflow --root "$HOME/Roblox/My Game" update
 ```
 
-The visual tests use a disposable place and require a GPU. Restart your MCP client after updating. If you previously staged a [workspace-specific Play binary](mcp.md#workspace-specific-play-binary), replace it too or remove the override. Check the `binary` field in the visual run's `report.json` to see which executable ran.
+Substitute the configured folder. Skip the prebuilt command for an intentional plugin-only install. Resolve any integrity error before proceeding. Repeat `update` per workspace. It refreshes the owned Studio plugin and skill copies and normally restarts a running bridge. A stopped bridge can stay stopped. Check `plugin_updated`, `skills_updated` and the bridge result. Reopen Studio when safe if the plugin changed. Use `doctor` to investigate mismatched copies.
+
+Refresh the Claude Code plugin separately with `studioworkflow claude-plugin --install` if installed. Refresh any [workspace-specific Play binary](mcp.md#workspace-specific-play-binary) and restart MCP. For builds from source and platform qualification, see [contributing](../CONTRIBUTING.md#release-checks).
 
 ## Uninstall
 

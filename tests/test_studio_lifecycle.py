@@ -1,14 +1,16 @@
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import studio
+from studioworkflow import progress, studio
 from studioworkflow.__main__ import main
 from studioworkflow.progress import Progress, emit_progress
 
@@ -47,6 +49,36 @@ class LifecycleProgressTest(unittest.TestCase):
     def setUp(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.workspace = SimpleNamespace(config={"places": {"main": {"place_id": 5}}}, state=state)
+        self.now = 100.0
+        clock = SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now, sleep=self.advance)
+        self.enterContext(mock.patch.object(studio, "time", clock))
+        self.enterContext(mock.patch.object(progress, "time", clock))
+        self.enterContext(mock.patch.object(studio, "os", SimpleNamespace(name="posix", kill=mock.Mock())))
+        self.enterContext(mock.patch.object(studio, "platform", SimpleNamespace(system=lambda: "Darwin")))
+        self.enterContext(mock.patch.object(studio, "subprocess", SimpleNamespace(run=mock.Mock(), Popen=mock.Mock())))
+        self.addCleanup(studio.os.kill.assert_not_called)
+        self.addCleanup(studio.subprocess.Popen.assert_not_called)
+        self.addCleanup(studio.subprocess.run.assert_not_called)
+        self.enterContext(mock.patch.object(studio, "lock_file"))
+        self.enterContext(mock.patch.object(studio, "place_window_title", return_value="Game - Roblox Studio"))
+        self.enterContext(mock.patch.object(studio, "packages", mock.Mock()))
+        self.enterContext(mock.patch.object(studio, "studio_mcp_command", return_value=["mock"]))
+        proxy = self.enterContext(mock.patch.object(studio, "StudioMCP")).return_value.__enter__.return_value
+        proxy.request.return_value = {"tools": [
+            {"name": "list_roblox_studios"},
+            {"name": "save_place", "inputSchema": {"properties": {"studio_id": {}}}},
+        ]}
+        proxy.timeout = 120
+        proxy.call_tool.side_effect = self.studio_list
+
+    def studio_list(self, name, arguments):
+        self.assertEqual((name, arguments), ("list_roblox_studios", {}))
+        if self.windows[42].title == "Roblox Studio":
+            return {"studios": [{"id": "home", "name": "", "mode": "Unavailable", "state": "Place is not open"}]}
+        return {"studios": [{"id": "selected", "placeId": 5, "mode": "Edit"}]}
+
+    def advance(self, seconds):
+        self.now += seconds
 
     def test_open_reports_launch_focus_guard_and_separate_timing(self):
         events = []
@@ -152,6 +184,7 @@ class LifecycleProgressTest(unittest.TestCase):
                 mock.patch.object(studio, "studio_pids", return_value=[]), \
                 mock.patch.object(studio.subprocess, "run") as run:
             result = studio.open_place(self.workspace, "main", progress=lambda event: None)
+        run.assert_called_once()
         command = run.call_args.args[0]
         self.assertEqual(command[:5], ["open", "-n", "-g", "-j", "-b"])
         self.assertIn("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:5+universeId:9", command)
@@ -168,10 +201,11 @@ class LifecycleProgressTest(unittest.TestCase):
         self.assertEqual(result["pids"], [321])
 
     def test_concurrent_open_of_the_same_place_launches_once(self):
-        with mock.patch.object(studio, "lock_file", side_effect=BlockingIOError), \
+        with mock.patch.object(studio, "lock_file", side_effect=BlockingIOError) as lock, \
                 mock.patch.object(studio, "studio_pids") as pids, \
                 mock.patch.object(studio, "_launch_place") as launch:
             result = studio.open_place(self.workspace, "main")
+        lock.assert_called_once_with(mock.ANY, blocking=False)
         pids.assert_not_called()
         launch.assert_not_called()
         self.assertEqual(result["state"], "opening")
@@ -194,85 +228,180 @@ class LifecycleProgressTest(unittest.TestCase):
         self.assertEqual(result["state"], "not_saved")
         self.assertIn("waiting_for_autosave", [event["phase"] for event in events])
 
+    def prepare_close(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE sessions(place,session,epoch,snapshot_id,mode,complete,heartbeat,protocol_version);
+            CREATE TABLE operations(place,state,completed_at,observed);
+            CREATE TABLE autosync(place,state);
+            INSERT INTO sessions VALUES ('main','session-a',3,'snapshot-a','Edit',1,99,2);
+            INSERT INTO operations VALUES ('main','applied',90,1);
+            INSERT INTO autosync VALUES ('other','pending');
+        """)
+        self.workspace.connect = lambda: self.db
+        self.marker = studio.closed_marker(self.workspace, "main")
+        self.target = studio._Window(42, 10, 11, "Game - Roblox Studio")
+        self.windows = {42: self.target}
+        self.events = []
+        self.quit = mock.Mock()
+        self.enterContext(mock.patch.object(studio, "_mac_commands", side_effect=lambda *, names_only: self.windows))
+        self.action = self.enterContext(mock.patch.object(studio, "_mac_action", side_effect=self.mac_action))
+        self.enterContext(mock.patch.object(studio, "_started", side_effect=lambda pid: self.windows[pid].started))
+        self.enterContext(mock.patch.object(studio, "alive", side_effect=lambda pid: pid in self.windows))
+        self.status = self.enterContext(mock.patch.object(
+            studio, "save_status", return_value={"safe_to_close": True, "latest_version": 7}))
+        self.mcp_save = self.enterContext(mock.patch.object(
+            studio, "mcp_save", return_value={"state": "saved", "version": 7}))
+
+    def mac_action(self, action, target=None):
+        if action == "inspect":
+            return json.dumps([[w.pid, w.token, w.title] for w in self.windows.values()])
+        self.assertEqual(action, "quit")
+        self.assertEqual(target, self.windows[target.pid])
+        self.quit(target)
+        return "requested"
+
+    def close(self, wait=5):
+        result = studio.close_place(self.workspace, "main", wait=wait, progress=self.events.append)
+        self.assertEqual(self.events[-1]["phase"], result["state"])
+        self.assertTrue(all(event["place"] == "main" for event in self.events))
+        if result["state"] != "closed":
+            self.assertFalse(self.marker.exists())
+        return result
+
+    def phases(self):
+        return [event["phase"] for event in self.events if event["action"] == "studio-close"]
+
     def test_unsaved_close_emits_progress_and_never_terminates(self):
-        events = []
-        status = {"safe_to_close": False, "latest_version": 1}
-        with mock.patch.object(studio.os, "name", "posix"), \
-                mock.patch.object(studio, "studio_pids", return_value=[42]), \
-                mock.patch.object(studio, "save_status", return_value=status), \
-                mock.patch.object(studio, "save_place") as save, \
-                mock.patch.object(studio, "terminate") as terminate:
-            result = studio.close_place(self.workspace, "main", progress=events.append)
+        self.prepare_close()
+        self.status.return_value = {"safe_to_close": False, "latest_version": 1}
+        with mock.patch.object(studio, "save_place", wraps=studio.save_place) as save:
+            result = self.close()
         self.assertEqual(result["state"], "not_saved")
-        save.assert_called_once_with(self.workspace, "main", progress=events.append)
-        terminate.assert_not_called()
-        self.assertEqual(events[-1]["phase"], "not_saved")
+        save.assert_called_once_with(self.workspace, "main", progress=self.events.append, _selection=mock.ANY)
+        self.assertEqual(save.call_args.kwargs["_selection"].window, self.target)
+        self.mcp_save.assert_called_once()
+        self.assertEqual(self.status.call_count, 2)
+        self.assertIn("saving_before_close", self.phases())
+        self.assertIn("saved", [e["phase"] for e in self.events if e["action"] == "studio-save"])
+        self.assertNotIn("requesting_close", self.phases())
+        self.quit.assert_not_called()
 
     def test_close_reports_waiting_and_closes_only_matching_pids(self):
-        events = []
-        running = [True]
-        with mock.patch.object(studio.os, "name", "posix"), \
-                mock.patch.object(studio, "studio_pids", return_value=[42]), \
-                mock.patch.object(studio, "save_status", return_value={"safe_to_close": True, "latest_version": 7}), \
-                mock.patch.object(studio, "alive", side_effect=lambda pid: running[0]), \
-                mock.patch.object(studio, "terminate", side_effect=lambda pid: running.__setitem__(0, False)) as terminate:
-            result = studio.close_place(self.workspace, "main", progress=events.append)
-        terminate.assert_called_once_with(42)
+        self.prepare_close()
+        other = studio._Window(43, 20, 21, "Other - Roblox Studio")
+        self.windows[other.pid] = other
+        self.quit.side_effect = lambda target: self.windows.pop(target.pid)
+        self.assertTrue(studio.plugin_connected(self.workspace, "main"))
+        result = self.close()
+        self.quit.assert_called_once_with(self.target)
+        self.assertEqual(self.windows, {other.pid: other})
         self.assertEqual(result["state"], "closed")
-        self.assertIn("waiting_for_exit", [event["phase"] for event in events])
-        self.assertEqual(events[-1]["phase"], "closed")
+        self.assertEqual(result["pids"], [42])
+        phases = self.phases()
+        self.assertLess(phases.index("requesting_close"), phases.index("waiting_for_exit"))
+        self.assertLess(phases.index("waiting_for_exit"), phases.index("closed"))
+        self.assertEqual(float(self.marker.read_text()), self.now)
+        self.assertFalse(studio.plugin_connected(self.workspace, "main"))
+        self.advance(1)
+        self.db.execute("UPDATE sessions SET session='session-b', heartbeat=?", (self.now,))
+        with mock.patch.object(studio, "studio_pids", return_value=[]), \
+                mock.patch.object(studio, "_launch_place") as launch:
+            self.assertEqual(studio.open_place(self.workspace, "main")["state"], "already_open")
+        launch.assert_not_called()
 
     def test_still_open_result_does_not_force_termination(self):
-        events = []
-        with mock.patch.object(studio.os, "name", "posix"), \
-                mock.patch.object(studio, "studio_pids", return_value=[42]), \
-                mock.patch.object(studio, "save_status", return_value={"safe_to_close": True, "latest_version": 7}), \
-                mock.patch.object(studio, "alive", return_value=True), \
-                mock.patch.object(studio, "terminate") as terminate:
-            result = studio.close_place(self.workspace, "main", wait=0, progress=events.append)
+        self.prepare_close()
+        result = self.close(wait=1)
         self.assertEqual(result["state"], "still_open")
-        self.assertEqual(terminate.call_count, 2)
-        self.assertEqual(events[-1]["phase"], "still_open")
+        self.quit.assert_called_once_with(self.target)
+        self.assertEqual(self.windows, {42: self.target})
+        self.assertEqual(self.events[-1]["elapsed_seconds"], 1)
+        self.assertIn("waiting_for_exit", self.phases())
+        self.assertNotIn("ending_empty_studio", self.phases())
 
     def test_macos_close_ends_studio_left_on_its_start_page(self):
-        running = {42: True}
-        with mock.patch.object(studio.os, "name", "posix"), \
-                mock.patch.object(studio, "studio_pids", return_value=[42]), \
-                mock.patch.object(studio, "save_status", return_value={"safe_to_close": True, "latest_version": 7}), \
-                mock.patch.object(studio, "alive", side_effect=lambda pid: running[pid]), \
-                mock.patch.object(studio, "terminate") as terminate, \
-                mock.patch.object(studio, "mac_place_closed", return_value=True), \
-                mock.patch.object(studio, "end_process", side_effect=lambda pid, force=False:
-                                  running.__setitem__(pid, False)) as end:
-            result = studio.close_place(self.workspace, "main", wait=0)
-        terminate.assert_called_once_with(42)
-        end.assert_called_once_with(42)
+        self.prepare_close()
+        home = replace(self.target, title="Roblox Studio")
+
+        def quit_window(target):
+            self.assertFalse(self.marker.exists())
+            if target == self.target:
+                self.db.execute("UPDATE sessions SET heartbeat=0, complete=0, snapshot_id=''")
+                self.windows[42] = home
+            else:
+                self.assertEqual(target, home)
+                self.assertEqual(self.phases()[-1], "ending_empty_studio")
+                self.windows.clear()
+
+        self.quit.side_effect = quit_window
+        result = self.close()
+        self.assertEqual(self.quit.call_args_list, [mock.call(self.target), mock.call(home)])
         self.assertEqual(result["state"], "closed")
         self.assertEqual(result["ended_empty_studio"], [42])
-        self.assertTrue(studio.closed_marker(self.workspace, "main").exists())
+        self.assertEqual(float(self.marker.read_text()), self.now)
 
     def test_macos_close_never_signals_studio_that_still_has_the_place(self):
-        with mock.patch.object(studio.os, "name", "posix"), \
-                mock.patch.object(studio, "studio_pids", return_value=[42]), \
-                mock.patch.object(studio, "save_status", return_value={"safe_to_close": True, "latest_version": 7}), \
-                mock.patch.object(studio, "alive", return_value=True), \
-                mock.patch.object(studio, "terminate"), \
-                mock.patch.object(studio, "mac_place_closed", return_value=False), \
-                mock.patch.object(studio, "end_process") as end:
-            result = studio.close_place(self.workspace, "main", wait=0)
-        end.assert_not_called()
+        self.prepare_close()
+        self.quit.side_effect = lambda target: self.db.execute("UPDATE sessions SET heartbeat=0, complete=0")
+        result = self.close()
+        self.assertEqual(result["state"], "still_open")
+        self.assertIn("start page", result["note"])
+        self.quit.assert_called_once_with(self.target)
+        self.assertNotIn("ended_empty_studio", result)
+
+    def test_lost_heartbeat_and_missing_title_do_not_prove_an_empty_studio(self):
+        self.prepare_close()
+        self.quit.side_effect = lambda target: self.windows.update({42: replace(target, title="Roblox Studio")})
+        result = self.close(wait=7)
+        self.assertFalse(studio.plugin_connected(self.workspace, "main"))
         self.assertEqual(result["state"], "still_open")
         self.assertIn("Accessibility", result["note"])
+        self.assertNotIn("ending_empty_studio", self.phases())
+        self.quit.assert_called_once_with(self.target)
 
-    def test_mac_place_closed_uses_window_then_plugin_heartbeat(self):
-        with mock.patch.object(studio, "mac_studio_windows", return_value={42: ["Roblox Studio"]}):
-            self.assertTrue(studio.mac_place_closed(42, "Game - Roblox Studio", False, self.workspace, "main"))
-        with mock.patch.object(studio, "mac_studio_windows", return_value={42: ["Game - Roblox Studio"]}):
-            self.assertFalse(studio.mac_place_closed(42, "Game - Roblox Studio", False, self.workspace, "main"))
-        with mock.patch.object(studio, "mac_studio_windows", return_value=None), \
-                mock.patch.object(studio, "plugin_connected", return_value=False):
-            self.assertTrue(studio.mac_place_closed(42, "Game - Roblox Studio", True, self.workspace, "main"))
-            self.assertFalse(studio.mac_place_closed(42, "Game - Roblox Studio", False, self.workspace, "main"))
+    def test_accessibility_lost_after_disconnect_prevents_another_quit(self):
+        self.prepare_close()
+
+        def lose_access(target):
+            self.db.execute("UPDATE sessions SET heartbeat=0, complete=0, snapshot_id=''")
+            self.action.side_effect = PermissionError()
+
+        self.quit.side_effect = lose_access
+        result = self.close()
+        self.assertEqual(result["state"], "still_open")
+        self.assertIn("Accessibility", result["note"])
+        self.assertEqual(self.action.call_args, mock.call("inspect"))
+        self.quit.assert_called_once_with(self.target)
+
+    def test_duplicate_window_during_version_lookup_blocks_the_first_request(self):
+        self.prepare_close()
+
+        def ambiguous(*args):
+            self.windows[43] = replace(self.target, pid=43, token=22)
+            return {"safe_to_close": True, "latest_version": 7}
+
+        self.status.side_effect = ambiguous
+        self.assertEqual(self.close()["state"], "still_open")
+        self.quit.assert_not_called()
+        self.mcp_save.assert_not_called()
+        self.assertNotIn("waiting_for_exit", self.phases())
+
+    def test_autosync_edit_during_save_stops_close_before_exit_progress(self):
+        self.prepare_close()
+        self.status.side_effect = [{"safe_to_close": False}, {"safe_to_close": True, "latest_version": 7}]
+
+        def edit(*args, **kwargs):
+            self.db.execute("INSERT INTO autosync VALUES ('main','waiting')")
+            return {"state": "saved", "version": 7}
+
+        self.mcp_save.side_effect = edit
+        self.assertEqual(self.close()["state"], "not_saved")
+        self.assertIn("saving_before_close", self.phases())
+        self.assertNotIn("waiting_for_exit", self.phases())
+        self.quit.assert_not_called()
 
     def test_open_does_not_start_a_second_session_while_the_plugin_is_connected(self):
         with mock.patch.object(studio, "place_window_title", return_value=None), \
@@ -284,7 +413,6 @@ class LifecycleProgressTest(unittest.TestCase):
         self.assertEqual(result["state"], "already_open")
 
     def test_plugin_connected_ignores_heartbeats_from_before_the_last_close(self):
-        import sqlite3
         database = sqlite3.connect(":memory:")
         self.addCleanup(database.close)
         database.row_factory = sqlite3.Row

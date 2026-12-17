@@ -1,15 +1,15 @@
 ---
-description: Set up a Roblox game for StudioWorkflow (scripts as local files, Team Create without Studio)
+description: Configure a StudioWorkflow game folder and Studio plugin, then report available local and connected tools
 argument-hint: "[place id or alias=id,...] [game folder]"
 ---
 
 Set up StudioWorkflow for a Roblox game with the `studioworkflow` MCP tools. Arguments: $ARGUMENTS
 
-1. Call `status`. If it already lists the place, skip to step 4.
-2. Work out what `setup` needs, asking the user only for what is missing:
-   - the Place ID: the number in `roblox.com/games/<id>/...`, or `print(game.PlaceId)` in Studio (not the Universe ID). Several places go in `places` as `alias=PLACE_ID,alias2=PLACE_ID`;
-   - the game folder: default is the folder this session was opened in. In a projects catalog, ask for the folder (and optionally the project name);
-   - optionally an Open Cloud API key file (`key_file`) for game passes, products, data stores, Luau execution and publishing. Never ask the user to paste a key into the chat; ask for a file path.
-3. Call `setup`. Report what it wrote. If `team_create_observer` is not `ready`, check the Windows x64 tools in the README. Other platforms require private engine access to build the observer. File sync also works through Roblox Studio with the plugin.
-4. Call `status` again. When the observer is `ready`, offer `connect` (joins Team Create without Studio; it refuses while Studio has the place open, and `take_over` disconnects Studio, so only pass it if the user agrees). Otherwise ask the user to open the place in Roblox Studio.
-5. Finish with a short summary: where the scripts are (`studio/<alias>/Files`), that Roblox Studio needs one restart to load the StudioWorkflow plugin if it is running, and which tools they can ask for next.
+1. Call `status`. Verify the intended folder, place aliases and existing configuration. If all requested mappings are already configured, skip to step 4. For an isolated trial stop before calling `setup`. It installs a real Studio plugin and has no temporary plugin directory option. Use CLI `init` with a fresh workspace and temporary `--plugins-dir` for trials.
+2. Obtain only missing information for the requested installation.
+   - Use the Place ID from `roblox.com/games/<id>/...` or `print(game.PlaceId)` in Studio. Supply several places as `places` with `alias=PLACE_ID,alias2=PLACE_ID`.
+   - Verify the game folder. A catalog requires an explicit folder and can also take a project name.
+   - Only for requested Open Cloud access, ask for a private file path (`key_file`). Never ask for a key in chat. Setup checks any configured key against Roblox.
+3. Call `setup` with the approved folder and mappings. Pass `startup: true` only for explicitly requested login startup. Report the returned `place_ids` and `port`. This tool does not install native binaries or project skills. The Claude plugin includes the skill. To add a Codex project copy on request, use `init --agent codex` with the same workspace root.
+4. Check `status`. A stopped bridge or offline place can be expected. `team_create_observer: "ready"` only indicates discovery. Verify the setup venv and server overrides for missing tools. Version 1.2.0 pins the Windows x64 ZIP and four tools. Supply the matching local ZIP before publication. macOS arm64 requires qualified local tools. Intel is experimental. Private engine access is only needed for a source build of the observer or Play.
+5. Report the workspace and `studio/<alias>/Files/` location, available tools and remaining steps. For Studio sync the user can run the bridge, restart Studio safely, open the configured place in Edit and allow localhost and script editing. File-based headless Play requires no Studio session. Do not start a test, join Team Create, take over a session, open or save a game, or change cloud data during setup.

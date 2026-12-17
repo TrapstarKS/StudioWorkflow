@@ -1,5 +1,6 @@
 //! The localhost protocol `observer.luau` speaks to the bridge (protocol version 3).
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -8,6 +9,85 @@ const BATCH_BYTES: usize = 450_000;
 const CHUNKED_RECORD_BYTES: usize = 700_000;
 const CHUNK_BYTES: usize = 199_999;
 const MAX_RECORD_BYTES: usize = 16_000_000;
+// the bridge's limit on a whole request, envelope included
+const MAX_BODY_BYTES: usize = 768 * 1024;
+const SCRIPTS: &str = "{\"scripts\":[";
+const DELETED: &str = "{\"deleted\":[";
+
+/// A script record as the bridge takes it. It borrows the text, so a record is written once,
+/// into the request that carries it.
+#[derive(Serialize)]
+pub struct Record<'a> {
+    pub path: &'a str,
+    pub instance_path: &'a str,
+    pub source: &'a str,
+    pub sync_status: &'static str,
+    pub metadata: &'a Value,
+}
+
+// names the script and never quotes its text
+fn too_large(path: &str) -> Failure {
+    Failure::Protocol(format!("{path}: script record exceeds the 16 MB bridge limit; split it in Studio"))
+}
+
+// The bridge measures a record as Python's `json.dumps(record, ensure_ascii=False)` writes it,
+// when it arrives and again when it stores it, a change and a snapshot alike. The stored record is
+// the longer: it has `native_path`, null for a record of this observer. This is one without its
+// values. The escapes are serde_json's; ", " and ": " stand where the observer's JSON has no space.
+const STORED: &str = "{\"path\": , \"source\": , \"instance_path\": , \"metadata\": , \"native_path\": null, \"sync_status\": }";
+
+// The least and the most a text's escapes allow cost no reading. Only a record the limit falls
+// between has its text counted, and no JSON is written to measure one.
+#[derive(Clone, Copy)]
+enum Count {
+    Least,
+    Most,
+    Exact,
+}
+
+// bytes an escape adds to the character it stands for
+fn escape(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 1,
+        // \u00XX
+        0x00..=0x1f => 5,
+        _ => 0,
+    }
+}
+
+fn text_bytes(text: &str, count: Count) -> usize {
+    let escapes = match count {
+        Count::Least => 0,
+        // every byte a control character
+        Count::Most => 5 * text.len(),
+        Count::Exact => text.bytes().map(escape).sum::<usize>(),
+    };
+    2 + text.len() + escapes
+}
+
+fn value_bytes(value: &Value, count: Count) -> usize {
+    match value {
+        Value::Null | Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        // the observer's metadata has none; Python writes an integer as serde_json does
+        Value::Number(number) => number.to_string().len(),
+        Value::String(text) => text_bytes(text, count),
+        Value::Array(items) => 2 + 2 * items.len().saturating_sub(1) + items.iter().map(|item| value_bytes(item, count)).sum::<usize>(),
+        Value::Object(members) => {
+            let written: usize = members.iter().map(|(name, item)| text_bytes(name, count) + 2 + value_bytes(item, count)).sum();
+            2 + 2 * members.len().saturating_sub(1) + written
+        }
+    }
+}
+
+fn stored_bytes(record: &Record<'_>, count: Count) -> usize {
+    STORED.len()
+        + text_bytes(record.path, count)
+        + text_bytes(record.instance_path, count)
+        + text_bytes(record.source, count)
+        + text_bytes(record.sync_status, count)
+        + value_bytes(record.metadata, count)
+}
 
 pub enum Failure {
     // outbound pause requested by the bridge
@@ -43,11 +123,15 @@ pub struct Bridge {
     snapshot_id: String,
     snapshots: u64,
     requests: u64,
+    record_limit: usize,
+    body_limit: usize,
 }
 
 impl Bridge {
     pub fn new(port: u16, key: String, place_id: u64, tag: String) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            // The loopback bridge and its key must never go through a system proxy.
+            .proxy(None)
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
@@ -64,7 +148,32 @@ impl Bridge {
             snapshot_id: String::new(),
             snapshots: 0,
             requests: 0,
+            record_limit: MAX_RECORD_BYTES,
+            body_limit: MAX_BODY_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub fn limit_records(&mut self, bytes: usize) {
+        self.record_limit = bytes;
+    }
+
+    #[cfg(test)]
+    pub fn limit_bodies(&mut self, bytes: usize) {
+        self.body_limit = bytes;
+    }
+
+    /// Refuses the whole set when the bridge would refuse one of its records for its size, as it
+    /// arrives or as it is stored. Call it before the first request of a snapshot or of a flush,
+    /// deletions included, so that nothing of a set the bridge cannot take whole is sent.
+    pub fn refuse_oversized(&self, records: &[Record<'_>]) -> Result<(), Failure> {
+        for record in records {
+            let over = |count| stored_bytes(record, count) > self.record_limit;
+            if over(Count::Most) && (over(Count::Least) || over(Count::Exact)) {
+                return Err(too_large(record.path));
+            }
+        }
+        Ok(())
     }
 
     // each Team Create connection is a new observer session for the bridge
@@ -115,7 +224,49 @@ impl Bridge {
 
     pub fn post(&mut self, endpoint: &str, payload: Value) -> Reply {
         let payload = self.envelope(endpoint, payload);
-        let body = payload.to_string();
+        self.exchange(endpoint, &payload.to_string(), payload.get("snapshot_id").is_some())
+    }
+
+    // What ends a request that opens with a list: `]`, then the envelope's members. Also whether
+    // the request names a snapshot.
+    fn tail(&mut self, endpoint: &str) -> (String, bool) {
+        let envelope = self.envelope(endpoint, json!({}));
+        let snapshot = envelope.get("snapshot_id").is_some();
+        // the envelope always has members, so its text is `{` and then those
+        (format!("],{}", &envelope.to_string()[1..]), snapshot)
+    }
+
+    // `body` is `{"scripts":[` and the records
+    fn post_scripts(&mut self, endpoint: &str, mut body: String) -> Result<(), Failure> {
+        let (tail, snapshot) = self.tail(endpoint);
+        body.push_str(&tail);
+        self.exchange(endpoint, &body, snapshot).map(|_| ())
+    }
+
+    /// Removes `paths` in one request, as the bridge checks them together. Ok(false) means the
+    /// request would pass the bridge's body limit and nothing was sent: a snapshot removes what it
+    /// leaves out, so the caller sends one instead.
+    pub fn delete(&mut self, paths: &[String]) -> Result<bool, Failure> {
+        let (tail, _) = self.tail("/changes");
+        // the request to the byte, escapes and envelope included, before any of it is written
+        let bytes = DELETED.len() + tail.len() + paths.len().saturating_sub(1) + paths.iter().map(|path| text_bytes(path, Count::Exact)).sum::<usize>();
+        if bytes > self.body_limit {
+            return Ok(false);
+        }
+        let mut body = String::with_capacity(bytes);
+        body.push_str(DELETED);
+        for (index, path) in paths.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&serde_json::to_string(path).map_err(|_| Failure::Protocol("/changes: a deleted path could not be written".into()))?);
+        }
+        body.push_str(&tail);
+        self.exchange("/changes", &body, false).map(|_| true)
+    }
+
+    // every attempt sends the same `body`, so the bridge answers a repeat from its request cache
+    fn exchange(&self, endpoint: &str, body: &str, snapshot: bool) -> Reply {
         let (timeout, window) = if endpoint == "/snapshot/finish" { (55, 120) } else { (8, 55) };
         let deadline = Instant::now() + Duration::from_secs(window);
         let decoded: Value = loop {
@@ -123,7 +274,7 @@ impl Bridge {
             if remaining < Duration::from_secs(1) {
                 return Err(Failure::Transport(format!("{endpoint}: retry deadline exceeded")));
             }
-            match self.send(endpoint, &body, Duration::from_secs(timeout).min(remaining)) {
+            match self.send(endpoint, body, Duration::from_secs(timeout).min(remaining)) {
                 Err(error) => {
                     if Instant::now() + Duration::from_millis(200) >= deadline {
                         return Err(Failure::Transport(error));
@@ -135,7 +286,11 @@ impl Bridge {
                     return Err(Failure::Protocol(format!("{endpoint}: {status} {}", text.chars().take(300).collect::<String>())));
                 }
                 Ok((_, text)) => {
-                    let value: Value = serde_json::from_str(&text).map_err(|_| Failure::Protocol(format!("{endpoint}: invalid server response")))?;
+                    // the bridge answers with an object, whatever the request
+                    let value = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(|| Failure::Protocol(format!("{endpoint}: invalid server response")))?;
                     if value.get("retry") == Some(&Value::Bool(true)) {
                         let wait = value.get("retry_after_seconds").and_then(Value::as_f64).unwrap_or(0.2).clamp(0.1, 1.0);
                         std::thread::sleep(Duration::from_secs_f64(wait));
@@ -148,9 +303,7 @@ impl Bridge {
         if decoded.get("epoch").and_then(Value::as_u64).is_some_and(|e| e != self.epoch) {
             return Err(Failure::SnapshotRequired);
         }
-        if payload.get("snapshot_id").is_some()
-            && decoded.get("snapshot_id").and_then(Value::as_str).is_some_and(|s| s != self.snapshot_id)
-        {
+        if snapshot && decoded.get("snapshot_id").and_then(Value::as_str).is_some_and(|s| s != self.snapshot_id) {
             return Err(Failure::SnapshotRequired);
         }
         if endpoint == "/operation/result" && decoded.get("terminal") == Some(&Value::Bool(true)) && decoded.get("ok") == Some(&Value::Bool(true)) {
@@ -168,6 +321,12 @@ impl Bridge {
         if decoded.get("ok") == Some(&Value::Bool(false)) {
             return Err(Failure::Protocol(format!("bridge rejected {endpoint}")));
         }
+        // Inventory counts as sent on the bridge's own `"ok": true` and nothing less. The other
+        // requests keep the plugin's rule: `/operation/chunk` is answered without an `ok`.
+        let inventory = endpoint.starts_with("/snapshot/") || matches!(endpoint, "/changes" | "/record/chunk");
+        if inventory && decoded.get("ok") != Some(&Value::Bool(true)) {
+            return Err(Failure::Protocol(format!("{endpoint}: the bridge did not confirm the request")));
+        }
         Ok(decoded)
     }
 
@@ -177,18 +336,19 @@ impl Bridge {
         self.send(endpoint, &payload.to_string(), Duration::from_secs(3)).map(|_| ())
     }
 
-    pub fn send_batches(&mut self, endpoint: &str, records: &[Value]) -> Result<(), Failure> {
-        let mut batch: Vec<Value> = Vec::new();
+    /// Ok means the bridge took every record, in order. A record it cannot take is an error, never
+    /// left out: the caller counts as sent what this returns Ok for. The caller has measured the
+    /// set with `refuse_oversized`; the bridge still has the last word, and its refusal ends here.
+    pub fn send_batches(&mut self, endpoint: &str, records: &[Record<'_>]) -> Result<(), Failure> {
+        // the request being filled, and the bytes of its records as the plugin counts a batch
+        let mut body = String::new();
         let mut bytes = 0;
         for record in records {
-            let serialized = record.to_string();
+            let serialized =
+                serde_json::to_string(record).map_err(|_| Failure::Protocol(format!("{}: script record could not be written", record.path)))?;
             let length = serialized.len();
-            if length > MAX_RECORD_BYTES {
-                eprintln!("[warn] skipping {}: script record exceeds the 16 MB bridge limit", record["path"]);
-                continue;
-            }
-            if bytes + length > BATCH_BYTES && !batch.is_empty() {
-                self.post(endpoint, json!({ "scripts": std::mem::take(&mut batch) }))?;
+            if bytes + length > BATCH_BYTES && bytes > 0 {
+                self.post_scripts(endpoint, std::mem::take(&mut body))?;
                 bytes = 0;
             }
             if length > CHUNKED_RECORD_BYTES {
@@ -204,17 +364,19 @@ impl Bridge {
                 }
                 continue;
             }
-            batch.push(record.clone());
+            body.push_str(if bytes == 0 { SCRIPTS } else { "," });
+            body.push_str(&serialized);
             bytes += length;
         }
-        if !batch.is_empty() {
-            self.post(endpoint, json!({ "scripts": batch }))?;
+        if bytes > 0 {
+            self.post_scripts(endpoint, body)?;
         }
         Ok(())
     }
 }
 
-/// Pieces of at most `limit` bytes, split on char boundaries.
+/// Pieces of at most `limit` bytes, split on char boundaries. A character wider than `limit`
+/// stays whole.
 pub fn split_utf8(text: &str, limit: usize) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut rest = text;
@@ -222,6 +384,9 @@ pub fn split_utf8(text: &str, limit: usize) -> Vec<&str> {
         let mut end = rest.len().min(limit);
         while !rest.is_char_boundary(end) {
             end -= 1;
+        }
+        if end == 0 {
+            end = rest.chars().next().map_or(rest.len(), char::len_utf8);
         }
         pieces.push(&rest[..end]);
         rest = &rest[end..];

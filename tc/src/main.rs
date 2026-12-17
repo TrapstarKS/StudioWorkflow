@@ -15,7 +15,7 @@ use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
 use kiu_net::drafts::DraftStore;
 use kiu_net::live::{LiveSession, Mode};
-use protocol::{Bridge, Failure};
+use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -287,6 +287,16 @@ struct Script<'s> {
     source: Cow<'s, str>,
 }
 
+fn record<'a>(layout: &'a paths::Layout, path: &'a str, script: &'a Script<'_>) -> Record<'a> {
+    Record {
+        path,
+        instance_path: &layout.scripts[script.placed].full_name,
+        source: &script.source,
+        sync_status: "Bridge",
+        metadata: &script.metadata,
+    }
+}
+
 impl Observer {
     fn identity(&mut self, r: Ref) -> String {
         if let Some(id) = self.identities.get(&r) {
@@ -313,47 +323,47 @@ impl Observer {
         scripts
     }
 
-    fn record(&self, path: &str, script: &Script) -> Value {
-        json!({
-            "path": path,
-            "instance_path": self.layout.scripts[script.placed].full_name,
-            "source": script.source,
-            "sync_status": "Bridge",
-            "metadata": script.metadata,
-        })
+    // only for what the bridge has taken; a text it already holds keeps its allocation
+    fn acknowledge(&mut self, path: String, script: Script<'_>) {
+        match self.sent.get_mut(&path) {
+            Some((source, metadata)) => {
+                if *source != script.source {
+                    *source = script.source.into_owned();
+                }
+                *metadata = script.metadata;
+            }
+            None => {
+                self.sent.insert(path, (script.source.into_owned(), script.metadata));
+            }
+        }
     }
 
-    fn acknowledge(&mut self, mut record: Value) {
-        let path = record["path"].as_str().unwrap_or_default().to_string();
-        let source = match record["source"].take() {
-            Value::String(text) => text,
-            _ => String::new(),
-        };
-        self.sent.insert(path, (source, record["metadata"].take()));
-    }
-
-    fn changes(&mut self, session: &Session) -> (Vec<String>, Vec<Value>) {
-        let scan = self.scan(session);
+    // (paths the bridge holds that are gone, scripts whose text or metadata it does not hold)
+    fn changes<'s>(&mut self, session: &'s Session) -> (Vec<String>, BTreeMap<String, Script<'s>>) {
+        let mut scan = self.scan(session);
         let deleted = self.sent.keys().filter(|p| !scan.contains_key(*p)).cloned().collect();
-        let changed = scan
-            .iter()
-            .filter(|(path, script)| !self.sent.get(*path).is_some_and(|(source, metadata)| *source == script.source && *metadata == script.metadata))
-            .map(|(path, script)| self.record(path, script))
-            .collect();
-        (deleted, changed)
+        let sent = &self.sent;
+        scan.retain(|path, script| !sent.get(path).is_some_and(|(source, metadata)| *source == script.source && *metadata == script.metadata));
+        (deleted, scan)
     }
 
     fn snapshot(&mut self, session: &Session) -> Result<usize, Failure> {
         let scan = self.scan(session);
-        let records: Vec<Value> = scan.iter().map(|(path, script)| self.record(path, script)).collect();
-        self.bridge.new_snapshot();
-        let count = records.len();
-        self.bridge.post("/snapshot/start", json!({ "count": count }))?;
-        self.bridge.send_batches("/snapshot/batch", &records)?;
-        self.bridge.post("/snapshot/finish", json!({}))?;
-        self.sent.clear();
-        for record in records {
-            self.acknowledge(record);
+        let count = scan.len();
+        {
+            let layout = &self.layout;
+            let records: Vec<Record<'_>> = scan.iter().map(|(path, script)| record(layout, path, script)).collect();
+            // a record the bridge would refuse ends the snapshot before the bridge is told of one
+            self.bridge.refuse_oversized(&records)?;
+            self.bridge.new_snapshot();
+            self.bridge.post("/snapshot/start", json!({ "count": count }))?;
+            self.bridge.send_batches("/snapshot/batch", &records)?;
+            self.bridge.post("/snapshot/finish", json!({}))?;
+        }
+        // the bridge now holds this scan and nothing else
+        self.sent.retain(|path, _| scan.contains_key(path));
+        for (path, script) in scan {
+            self.acknowledge(path, script);
         }
         self.initialized = true;
         self.scanned_version = Some(session.doc.version);
@@ -365,21 +375,36 @@ impl Observer {
             return Ok(0);
         }
         let (deleted, changed) = self.changes(session);
-        self.scanned_version = Some(session.doc.version);
-        if !deleted.is_empty() {
-            self.bridge.post("/changes", json!({ "deleted": deleted }))?;
-            for path in &deleted {
-                self.sent.remove(path);
-            }
-        }
-        if !changed.is_empty() {
-            self.bridge.send_batches("/changes", &changed)?;
-        }
         let count = changed.len() + deleted.len();
-        for record in changed {
-            eprintln!("[sync] Team Create -> files: {}", record["path"].as_str().unwrap_or_default());
-            self.acknowledge(record);
+        let fits = {
+            let layout = &self.layout;
+            let records: Vec<Record<'_>> = changed.iter().map(|(path, script)| record(layout, path, script)).collect();
+            // measured before the deletions go: a rename the bridge would refuse keeps its old path
+            self.bridge.refuse_oversized(&records)?;
+            let fits = deleted.is_empty() || self.bridge.delete(&deleted)?;
+            if fits {
+                for path in &deleted {
+                    self.sent.remove(path);
+                }
+                if !records.is_empty() {
+                    self.bridge.send_batches("/changes", &records)?;
+                }
+            }
+            fits
+        };
+        if !fits {
+            // Nothing was sent. The bridge keeps every path until it has taken the snapshot whole,
+            // and drops then what the snapshot leaves out.
+            eprintln!("[sync] {} deletions do not fit one request; sending a snapshot", deleted.len());
+            self.snapshot(session)?;
+            return Ok(count);
         }
+        for (path, script) in changed {
+            eprintln!("[sync] Team Create -> files: {path}");
+            self.acknowledge(path, script);
+        }
+        // only a flush the bridge took whole counts as this version scanned
+        self.scanned_version = Some(session.doc.version);
         Ok(count)
     }
 

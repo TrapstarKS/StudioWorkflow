@@ -1,0 +1,111 @@
+# Native tools
+
+Both setup scripts run `python -m studioworkflow.prebuilt` in the checkout's virtual environment after upgrading Python code and before initializing the workspace. The installer never invokes Cargo. Set `STUDIOWORKFLOW_SKIP_BINARIES=1` to skip this step for plugin-only setup. The [manual setup guide](setup.md) covers the plugin and workspace.
+
+| Package target | Current distribution |
+| --- | --- |
+| `windows-x64` | v1.2.0 pins the ZIP and all four SHA-256 file digests. Use the reviewed local ZIP until the GitHub asset is available. |
+| `macos-arm64` | Local qualification only. No published pin or native validation yet |
+| `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
+
+The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. A missing release prints a warning and setup continues without downloading anything. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
+
+## Install or repair
+
+Use the setup interpreter from the checkout. With no arguments the installer verifies an existing installation or downloads the matching GitHub release when available. Supply a ZIP as the first argument for an offline installation. For the setup scripts, set `STUDIOWORKFLOW_PREBUILT_ZIP` to an absolute file path instead.
+
+```powershell
+.\.venv\Scripts\python.exe -m studioworkflow.prebuilt "$HOME\Downloads\StudioWorkflow-windows-x64.zip"
+```
+
+Network downloads have a five-minute budget starting before the connection opens. The installer checks elapsed time before and after each read, including the final empty read, and after closing the response. Reads request up to 1 MiB and use `read1` for short reads when available. The 60-second socket inactivity timeout still applies. A blocked system call, redirect or read can delay detection until control returns to Python. The installer discards a late download even if all ZIP bytes arrived. Retry or supply a matching local ZIP. Local copies and extraction have no network deadline.
+
+An install stages the archive and files on the same volume, then renames the completed folder into `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Rerun setup when upgrading from an older Windows installation. The old directory without a target or checksum receipt stays untouched. Close the tools and move a damaged installation out of the way before retrying. Restart MCP after changing the installation or its environment.
+
+The installer limits downloads and local archives to 128 MiB and 256 entries, with 512 MiB total uncompressed and 256 MiB per tool. Put each tool at the ZIP root exactly once, stored or deflated. Use regular, unencrypted files. Include third-party notices in the release. Only the four named tools are extracted. Header checks expect AMD64 PE32+ executables on Windows or thin 64-bit Mach-O executables of the selected architecture on macOS. Setup sets Mac tools to mode `0755` and checks execute access. Keep platform security controls enabled.
+
+The legacy Windows v1.1.0 pin covers only the ZIP. An installer that supports that pin and the target-specific layout derives `checksums.json` from the verified archive. Protect the venv as trusted application code. Replacing both the receipt and a tool would defeat this legacy corruption check. The v1.2.0 Windows manifest pins the ZIP and each of the four tools independently. Setup checks all four on reuse. Status probes may reuse up to eight file hashes by filesystem identity, size and timestamps. Binary selection for execution rehashes the requested tool.
+
+## Select a local executable
+
+[Explicit binary overrides](mcp.md#binaries) take precedence. Each nonempty value of `STUDIOWORKFLOW_TC`, `STUDIOWORKFLOW_PLAY_TEST`, `STUDIOWORKFLOW_RBX_QUERY` or `STUDIOWORKFLOW_LUAU_CHECK` must be an absolute path on the machine running the CLI or MCP server. A relative value stops lookup for that tool before any fallback. StudioWorkflow does not expand `~` or environment variables in the value.
+
+To migrate, replace a bare filename or relative path with the full path to a trusted executable, such as `C:\Local Tools\play_test.exe` on Windows or `/opt/Local Tools/play_test` on macOS. On Windows, `C:play_test.exe` is relative to the drive's current directory. Verify the file and its execute permissions separately. To restore automatic discovery, unset the variable or leave it empty. Restart the MCP client after changing its environment.
+
+After the explicit override, MCP Play alone checks for a [workspace-specific Play binary](mcp.md#workspace-specific-play-binary). Verify both kinds of external selection independently. They take precedence over the venv package. At package lookup, setting either `STUDIOWORKFLOW_PREBUILT_MANIFEST` or `STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256` requires the setup venv, both settings and a verified local installation. An invalid selection or a missing local manifest installation stops discovery before builds and PATH. Unset both variables to return to the built-in pins. Empty values count as unset. `STUDIOWORKFLOW_PREBUILT_ZIP` affects installation only.
+
+A verified installation for the active package version and host target takes precedence over local builds, even if a build is newer. A failed integrity check stops lookup. With no explicit manifest and no matching installation, lookup checks the newest local release build, then absolute PATH directories in order. Use an absolute `CARGO_TARGET_DIR` when sharing builds. Relative target directories resolve against the repository used for discovery.
+
+## Prepare one offline candidate
+
+This maintainer step belongs to final validation. Use the checkout with Python 3.11 or newer. The standalone `tests/prepare_prebuilt.py` helper never builds, runs, signs, downloads or publishes tools. It does not change `RELEASES` or configure trust. It has no packaging step in setup, MCP or CI.
+
+**Qualify the build** in an isolated checkout, venv and disposable workspace, one authorized native target at a time. Sign where applicable, then record the revision and SHA-256 of all four final tools. Set [all four executable overrides](#select-a-local-executable) to their verified absolute paths in the trial CLI and MCP environments. Restart the trial MCP server and confirm each effective path and SHA-256 before functional checks. Without the overrides, a workspace Play copy or a matching installed package can take precedence over the build under test. Keep release pins and real installations unchanged throughout both trials.
+
+1. Copy the qualified tools into a private local staging area outside any game, with no concurrent writes. Use the four names below at the source root, with `.exe` only on Windows. Compare the copies with the recorded hashes and keep Mac tools executable. Use a filesystem that provides file IDs. The helper checks the target headers. Revision, signature and behavior require separate evidence.
+2. Review the license and consolidate the required third-party notices into two nonempty UTF-8 text files named `LICENSE` and `THIRD-PARTY-NOTICES.txt`. Inspect the content for private information. Only these explicit files and the four tools enter the ZIP. Other source entries are ignored. Supply absolute local paths without links, reparse points or `..`. Use regular files with a single hard link. The output parent must exist and the output directory must be new.
+3. Set `PACKAGE_VERSION` in your shell to the exact version under review. It must match both `pyproject.toml` and the checkout's Python package. From the repository root, choose **one** example and substitute your actual paths.
+
+Windows x64 in PowerShell
+
+```powershell
+.\.venv\Scripts\python.exe -I tests\prepare_prebuilt.py --version "$env:PACKAGE_VERSION" --target windows-x64 `
+  --source "$HOME\Qualified tools\windows-x64" --reviewed-license "$HOME\Reviewed texts\LICENSE" `
+  --reviewed-notices "$HOME\Reviewed texts\THIRD-PARTY-NOTICES.txt" --output "$HOME\Candidates\windows-x64"
+```
+
+Apple Silicon in a POSIX shell
+
+```sh
+.venv/bin/python -I tests/prepare_prebuilt.py --version "${PACKAGE_VERSION:?version required}" --target macos-arm64 \
+  --source "$HOME/Qualified tools/macos-arm64" --reviewed-license "$HOME/Reviewed texts/LICENSE" \
+  --reviewed-notices "$HOME/Reviewed texts/THIRD-PARTY-NOTICES.txt" --output "$HOME/Candidates/macos-arm64"
+```
+
+For experimental Intel qualification, use `macos-x64`, separate Intel inputs and a new destination. Complete native validation on Intel before claiming support.
+
+The helper streams the six members in a fixed order with a fixed timestamp, DEFLATE compression, mode `0755` for tools and `0644` for texts. It uses only the root filenames. Preserve the input bytes, including line endings, and record the Python and zlib versions for byte-for-byte reproduction. The installer size limits apply to preparation too.
+
+The helper creates an `INCOMPLETE` directory while preparing the files. It exposes the final ZIP only after writing both external files. Require a successful exit, the three outputs below and no `INCOMPLETE` directory before review. Preserve a failed directory for inspection and choose a new destination to retry.
+
+| Output | Independent review |
+| --- | --- |
+| `StudioWorkflow-<target>.zip` | Recompute its SHA-256, inspect exactly six entries and compare each extracted tool to its qualified bytes and each text to its reviewed copy. |
+| `manifest.json` | Check the version, target, final ZIP digest and the four individual tool digests. The ZIP digest also covers the two texts. |
+| `manifest.sha256` | Compare this record and the printed digest with an independent SHA-256 of the exact manifest bytes. Approve and convey the digest through a trusted channel before qualification. |
+
+Never set the installer's trusted digest directly from the generated sidecar or console. Continue with the matching native installation below, one platform at a time. Packaging alone grants no release authorization.
+
+## Qualify a local archive
+
+**Qualify the installation** in a second disposable venv on the matching host with the candidate Python package and a fresh workspace. Run outside the build checkout. Clear all four executable overrides and `CARGO_TARGET_DIR` in the trial environment. Confirm there is no [workspace-specific Play binary](mcp.md#workspace-specific-play-binary). Keep local builds and PATH copies of these tools out of the trial so a fallback cannot mask a missing installation.
+
+Obtain a reviewed manifest and its SHA-256 through an independent trusted channel. Never take a pin from the ZIP or its download response. The local manifest must be a UTF-8 JSON object of at most 8 KiB with exactly these fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | Exact Python package version, without a leading `v` |
+| `target` | One target from the table above |
+| `sha256` | SHA-256 of the final ZIP bytes |
+| `files` | Object mapping the four exact root filenames to SHA-256 of their uncompressed bytes |
+
+Use 64 lowercase hexadecimal digits per hash. The names are `studioworkflow-tc`, `play_test`, `rbx_query` and `luau_check`. Append `.exe` to each Windows name. Duplicate keys and extra manifest fields are rejected. The installer never fetches a local manifest's archive from the network.
+
+For a Mac qualification run, set `TRUSTED_MANIFEST_SHA256` to the independently approved digest and use the second venv. Adapt the two absolute paths to the actual files.
+
+```sh
+export STUDIOWORKFLOW_PREBUILT_MANIFEST="$HOME/Release candidates/manifest.json"
+export STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256="${TRUSTED_MANIFEST_SHA256:?trusted digest required}"
+.venv/bin/python -m studioworkflow.prebuilt "$HOME/Release candidates/StudioWorkflow-macos-arm64.zip"
+```
+
+Keep the manifest available and both manifest variables set for the trial CLI and MCP server. Restart the trial server. Before any smoke test, confirm that all four effective paths are under `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/` and that each file's SHA-256 matches the approved manifest. Stop on any mismatch. A missing local installation must fail lookup. Use a temporary `--plugins-dir` for setup tests, never Studio's actual plugins folder. The ZIP is only needed during installation. Unset both manifest variables to return to published pins.
+
+For a Windows migration trial, leave the original `<venv>/studioworkflow-bin/<ZIP SHA-256>/` untouched. Lookup ignores that layout, which has no target or receipt. Test the legacy `checksums.json` receipt only in a separate, compatible v1.1.0 environment that supports the target-specific layout. StudioWorkflow 1.2.0 requires its own version and the matching host target. It rejects the v1.1.0 ZIP. Verify the four v1.2.0 tools under `<venv>/studioworkflow-bin/windows-x64/<ZIP SHA-256>/` against the v1.2.0 manifest.
+
+## Preparing a release
+
+1. Build and validate each target in an authorized environment with access to the pinned private engine. Record the engine revision, package version, executable hashes, notices and final archive hash. Sign before hashing where applicable.
+2. Add a reviewed `Manifest` to `RELEASES` in `studioworkflow/prebuilt.py` for each available version and target. Include all four file hashes. The GitHub asset name is `StudioWorkflow-<target>.zip` under tag `v<version>`. Keep package versions and the installation guides in sync.
+3. On native Windows x64 and macOS arm64, validate clean installs, upgrades, repair, paths with spaces and Unicode, permissions, CLI and MCP discovery, the four real tools, cancellation and cleanup. Use mocks or disposable places. Exercise visual capture separately with explicit GPU access. Verify installed and distributed bytes against the reviewed hashes before publishing.
+4. Run one heavy operation at a time across all environments. Public CI serializes its Python, public Rust tools and mocked plugin jobs. It provides no evidence of private engine builds or real Mac viewport capture. Require native evidence for each target before claiming support.

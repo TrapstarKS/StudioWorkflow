@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "visual_compare.rs"]
+mod compare;
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shot {
@@ -25,6 +28,8 @@ pub struct Shot {
     region: Option<[u32; 4]>,
     element: Option<String>,
     scale: Option<f32>,
+    #[serde(skip)]
+    compare: Option<compare::Request>,
 }
 
 impl Shot {
@@ -32,7 +37,12 @@ impl Shot {
         let spec: Self = if value == true {
             Self::default()
         } else {
-            serde_json::from_value(value.clone()).map_err(|e| format!("capture needs true or camera options: {e}"))?
+            let mut options = value.clone();
+            let compare = options.as_object_mut().ok_or("capture needs true or camera options")?
+                .remove("compare").map(compare::Request::parse).transpose()?;
+            let mut shot: Self = serde_json::from_value(options).map_err(|e| format!("capture needs true or camera options: {e}"))?;
+            shot.compare = compare;
+            shot
         };
         if spec.from.is_some() != spec.at.is_some() || spec.from.is_some() && spec.focus.is_some() {
             return Err("choose focus or both from and at".into());
@@ -53,6 +63,15 @@ impl Shot {
     }
     pub fn edit(&self) -> bool {
         (self.focus.is_some() || self.from.is_some()) && self.element.is_none() && self.hud != Some(true)
+    }
+    pub fn compares(&self) -> bool {
+        self.compare.is_some()
+    }
+    pub fn validate_repetitions(&self, count: u32) -> Result<(), String> {
+        if let Some(request) = &self.compare {
+            request.at_round(count.checked_sub(1).ok_or("capture.compare requires at least one repetition")?)?;
+        }
+        Ok(())
     }
     fn camera(&self, doc: &Doc, aspect: f32) -> Result<Camera, String> {
         if let Some(path) = &self.focus {
@@ -176,11 +195,17 @@ impl Session {
             gpu: None,
         }
     }
-    pub fn capture(&mut self, doc: &Doc, spec: &Shot, play: Option<(&kiu_engine::Shared, f64)>) -> Result<Value, String> {
+    pub fn capture(
+        &mut self, doc: &Doc, spec: &Shot, step: usize, round: u32, play: Option<(&kiu_engine::Shared, f64)>,
+    ) -> Result<Value, String> {
         let time = play.map(|(_, t)| t);
         let start = Instant::now();
         if start >= self.deadline {
             return Err("real_seconds expired before capture".into());
+        }
+        let comparison = spec.compare.as_ref().map(|request| request.at_round(round)).transpose()?;
+        if comparison.is_some() && compare::run_id(&self.dir).is_none() {
+            return Err("capture.compare requires a host-created capture directory".into());
         }
         let [w, h] = self.size;
 
@@ -210,18 +235,22 @@ impl Session {
         let budget = if self.frames == 0 { 1800 } else { 250 };
         let until = self.deadline.min(Instant::now() + Duration::from_millis(budget));
         let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until);
+        let pending = gpu.pending();
         let build = start.elapsed().as_millis();
         if Instant::now() >= self.deadline {
             return Err("real_seconds expired building the scene".into());
         }
         let view = gpu.world.render(&gpu.device, &gpu.queue, size, &cam, &gpu.params);
         self.frames += 1;
-        let (pixels, region, loading) = gpu.compose(doc, view, area, size, &containers, spec, self.deadline)?;
+        let (pixels, region, loading, fonts_pending) = gpu.compose(doc, view, area, size, &containers, spec, self.deadline)?;
         let read = start.elapsed().as_millis();
         let [x, y, width, height] = region;
         let path = self.dir.join(format!("frame-{:03}.png", self.frames));
         use image::ImageEncoder;
-        let file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        let file = match &comparison {
+            Some(request) => request.create_candidate(&self.dir, self.frames)?,
+            None => std::fs::File::create_new(&path).map_err(|e| e.to_string())?,
+        };
         let mut writer = std::io::BufWriter::new(file);
         image::codecs::png::PngEncoder::new_with_quality(
             &mut writer,
@@ -231,11 +260,32 @@ impl Session {
         .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
         std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+        drop(writer);
         let elapsed = start.elapsed().as_millis();
-        let info = json!({"path":path,"width":width,"height":height,"origin":[x,y],"frame":self.frames,"game_time":time,
+        let mut info = json!({"path":path,"width":width,"height":height,"origin":[x,y],"frame":self.frames,"game_time":time,
             "ms":{"init":init,"scene":build-init,"draw_read":read-build,"png":elapsed-read,"total":elapsed},
-            "missing":missing,"ui_pending":loading});
+            "missing":missing,"ui_pending":loading,"fonts_pending":fonts_pending,
+            "assets_pending":pending.max(gpu.pending()),"sky_missing":gpu.sky_missing,
+            "run":compare::run_id(&self.dir),
+            "view":compare::view(spec, &cam, self.size, self.insets, hud)});
+        let mut failure = None;
+        if let Some(request) = comparison {
+            let result = request.evaluate(&self.dir, &self.shots, &info, &pixels, self.deadline);
+            let total = start.elapsed().as_millis();
+            info["ms"]["compare"] = json!(total - elapsed);
+            info["ms"]["total"] = json!(total);
+            failure = match result["status"].as_str() {
+                Some("pass") => None,
+                Some("fail") => Some("visual comparison exceeded max_changed_ratio".to_string()),
+                _ => Some(format!("visual comparison inconclusive: {}", result["reason"].as_str().unwrap_or("unknown"))),
+            };
+            info["step"] = json!(step);
+            info["comparison"] = result;
+        }
         self.shots.push(info);
+        if let Some(error) = failure {
+            return Err(error);
+        }
         if Instant::now() > self.deadline {
             return Err("real_seconds expired during capture".into());
         }
@@ -252,6 +302,7 @@ struct Gpu {
     csg: kiu_csg::CsgStore,
     bounds: HashMap<u64, (Vec3, Vec3)>,
     sky: Option<[String; 8]>,
+    sky_missing: bool,
     effects: kiu_render::effects::Effects,
     last_time: f32,
     params: kiu_render::SceneParams,
@@ -282,6 +333,7 @@ impl Gpu {
             textures,
             bounds: HashMap::new(),
             sky: None,
+            sky_missing: false,
             effects: kiu_render::effects::Effects::new(),
             last_time: 0.,
             params: Default::default(),
@@ -307,6 +359,9 @@ impl Gpu {
         };
         scene::build(&doc.dom, &mut assets, scene::BuildOptions { skip_unions: false })
     }
+    fn pending(&self) -> usize {
+        self.meshes.pending() + self.textures.pending() + self.csg.pending() + kiu_render::layered::pending()
+    }
     fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant) -> Value {
         let generation = |g: &Self| {
             (
@@ -324,11 +379,10 @@ impl Gpu {
         if materials {
             scene::request_material_textures(&self.textures, &mut self.world, d, q, &b.items);
         }
-        let pending = || self.meshes.pending() + self.textures.pending() + self.csg.pending() + kiu_render::layered::pending();
         // A stalled remote asset must not consume the whole budget on every shot.
         let mut last = generation(self);
         let mut progress = Instant::now();
-        while pending() > 0 && Instant::now() < until && progress.elapsed() < Duration::from_millis(350) {
+        while self.pending() > 0 && Instant::now() < until && progress.elapsed() < Duration::from_millis(350) {
             std::thread::park_timeout(Duration::from_millis(12).min(until.saturating_duration_since(Instant::now())));
             let current = generation(self);
             if current != last {
@@ -336,7 +390,7 @@ impl Gpu {
                 last = current;
             }
         }
-        let waiting = pending();
+        let waiting = self.pending();
         if generation(self) != before {
             b = self.build(doc);
         }
@@ -355,8 +409,11 @@ impl Gpu {
                 until.saturating_duration_since(Instant::now()).min(Duration::from_millis(500)),
             );
             self.world.set_sky_faces(d, q, sky.as_ref());
+            self.sky_missing = sky.is_none() && faces.iter().any(|face| !face.is_empty());
             if sky.is_some() && self.textures.pending() == 0 {
                 self.sky = Some(faces);
+            } else {
+                self.sky = None;
             }
         }
         b.items.extend(b.garments.into_iter().map(|g| g.item));
@@ -404,7 +461,7 @@ impl Gpu {
         containers: &[Ref],
         spec: &Shot,
         deadline: Instant,
-    ) -> Result<(Vec<u8>, [u32; 4], usize), String> {
+    ) -> Result<(Vec<u8>, [u32; 4], usize, bool), String> {
         let d = &self.device;
         let q = &self.queue;
         let id = self.painter.register_native_texture(d, &view, wgpu::FilterMode::Linear);
@@ -413,7 +470,7 @@ impl Gpu {
         self.ctx.set_pixels_per_point(scale);
         let mut absolute = HashMap::new();
         let mut pass = 0;
-        let jobs = loop {
+        let (jobs, pending, fonts_pending) = loop {
             pass += 1;
             let raw = egui::RawInput {
                 screen_rect: Some(area),
@@ -435,8 +492,10 @@ impl Gpu {
                 self.painter.free_texture(key)
             }
             output.textures_delta.clear();
-            if containers.is_empty() || pass >= 2 && ((!self.gui.fonts_pending() && self.gui.pending_images() == 0) || Instant::now() >= until) {
-                break self.ctx.tessellate(output.shapes, scale);
+            let pending = self.gui.pending_images();
+            let fonts_pending = !containers.is_empty() && self.gui.fonts_pending();
+            if containers.is_empty() || pass >= 2 && ((!fonts_pending && pending == 0) || Instant::now() >= until) {
+                break (self.ctx.tessellate(output.shapes, scale), pending, fonts_pending);
             }
             if pass > 1 {
                 std::thread::park_timeout(Duration::from_millis(16))
@@ -545,7 +604,7 @@ impl Gpu {
             }
         }
         buffer.unmap();
-        Ok((pixels, region, self.gui.pending_images()))
+        Ok((pixels, region, pending, fonts_pending))
     }
 }
 

@@ -156,6 +156,12 @@ fn chunks_split_on_character_boundaries() {
     let pieces = split_utf8(&text, 4);
     assert_eq!(pieces.concat(), text);
     assert!(pieces.iter().all(|p| p.len() <= 4));
+    // a limit narrower than a character still ends, one whole character at a time
+    let wide = "a😀é".repeat(3);
+    let pieces = split_utf8(&wide, 1);
+    assert_eq!(pieces.concat(), wide);
+    assert_eq!(pieces.len(), 9);
+    assert!(split_utf8("", 4).is_empty());
 }
 
 // --- engine::run_edit ---
@@ -419,16 +425,18 @@ fn layout_matches_records_worked_out_from_scratch() {
 }
 
 mod observer {
-    use crate::protocol::Bridge;
+    use crate::protocol::{Bridge, Failure, Record};
     use crate::{Observer, Session};
-    use kiu_core::{Doc, InstanceBuilder, WeakDom};
+    use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
     use kiu_net::client::Client;
     use kiu_net::drafts::DraftStore;
     use kiu_net::live::{LiveEdit, LiveEvent, LiveSession, Mode};
     use kiu_net::replicator::{PropValue as P, RepOp};
     use serde_json::{Value, json};
     use std::collections::HashMap;
+    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, SyncSender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -516,56 +524,320 @@ mod observer {
         }
     }
 
-    // acks everything, records requests, hands out queued ops on /heartbeat
+    // Records requests, hands out one queued op to a /heartbeat, and keeps the bridge's inbound
+    // rules an observer can run into: the request and record limits, a record measured as Python
+    // writes it, chunks put back together, a snapshot that has to be whole, one session at a time,
+    // a request it took answered again from what it kept of it. Its thread ends with it.
     struct MockBridge {
         port: u16,
         // (endpoint, X-Studio-Workflow-Key, body)
         requests: Arc<Mutex<Vec<(String, String, Value)>>>,
         operations: Arc<Mutex<Vec<Value>>>,
+        // path -> source, as the last whole snapshot and the changes after it left them
+        files: Arc<Mutex<HashMap<String, String>>>,
+        // (endpoint, requests to let through first, status), each used once; status 0 takes the
+        // request and loses the answer, BUSY takes nothing and asks for the request again
+        faults: Arc<Mutex<Vec<(String, usize, u16)>>>,
+        // the most a record may be, 16 MB unless a test asks for less
+        limit: Arc<AtomicUsize>,
+        // the most a request may be, 768 KiB unless a test asks for less
+        body_limit: Arc<AtomicUsize>,
+        // (endpoint, requests to let through first, body), each used once: the answer to a request
+        // the mock took, in place of its own
+        answers: Arc<Mutex<Vec<(String, usize, String)>>>,
+        // the thread that answers; None only while `start` builds the mock
+        _served: Option<Served>,
+    }
+
+    #[derive(Default)]
+    struct Inventory {
+        session: String,
+        expected: usize,
+        complete: bool,
+        // path -> the record as the bridge stores it
+        staging: HashMap<String, Value>,
+        transfers: HashMap<String, Vec<Option<String>>>,
+    }
+
+    // What the bridge keeps of a request it took. The same request is answered with `answer`
+    // again and does nothing more; its identity with another content is refused.
+    struct Taken {
+        // session, epoch, request id
+        identity: (String, u64, String),
+        // a hash of the endpoint and the body, so a large batch is not kept twice
+        content: u64,
+        answer: String,
+    }
+
+    // the bridge keeps them for two minutes; a repeat follows its request at once
+    const KEPT: usize = 32;
+    // a fault that is no HTTP status: the bridge is busy
+    const BUSY: u16 = 1;
+    // what the mock's thread panics with for a request it cannot read
+    const UNREAD: &str = "the mock bridge could not read a request";
+
+    const TOO_LARGE: &str = "Script record exceeds the 16 MB bridge limit; edit or split it in Studio";
+
+    // Python's `json.dumps(value, ensure_ascii=False)`, which the bridge measures a record by:
+    // ", " between items and ": " after a name, where the observer's own JSON has no space.
+    fn dumped(value: &Value) -> String {
+        match value {
+            Value::Array(items) => format!("[{}]", items.iter().map(dumped).collect::<Vec<_>>().join(", ")),
+            Value::Object(members) => {
+                let members: Vec<String> = members.iter().map(|(name, item)| format!("{}: {}", Value::from(name.as_str()), dumped(item))).collect();
+                format!("{{{}}}", members.join(", "))
+            }
+            scalar => scalar.to_string(),
+        }
+    }
+
+    // what the bridge measures of a record: (as it arrives, as it is stored)
+    fn python(record: &Record<'_>) -> (usize, usize) {
+        let arrived = serde_json::to_value(record).unwrap();
+        let stored = checked(&arrived, usize::MAX).unwrap();
+        (dumped(&arrived).len(), dumped(&stored).len())
+    }
+
+    // Measures the record as it arrives and gives it as the bridge stores it. The bridge measures
+    // that one too: a change at once, a snapshot record at `/snapshot/finish`.
+    fn checked(record: &Value, limit: usize) -> Result<Value, String> {
+        let (Some(path), Some(source)) = (record["path"].as_str(), record["source"].as_str()) else {
+            return Err("Expected a Luau source record".into());
+        };
+        if dumped(record).len() > limit {
+            return Err(TOO_LARGE.into());
+        }
+        Ok(json!({
+            "path": path,
+            "source": source,
+            "instance_path": record["instance_path"],
+            "metadata": record["metadata"],
+            "native_path": null,
+            "sync_status": record["sync_status"],
+        }))
+    }
+
+    // a change, whole or in pieces
+    fn checked_twice(record: &Value, limit: usize) -> Result<Value, String> {
+        let stored = checked(record, limit)?;
+        if dumped(&stored).len() > limit {
+            return Err(TOO_LARGE.into());
+        }
+        Ok(stored)
+    }
+
+    fn text_of(record: &Value, member: &str) -> String {
+        record[member].as_str().unwrap_or_default().to_string()
+    }
+
+    // what is set for the request to `endpoint` that follows the ones to let through
+    fn take_planned<T>(planned: &Mutex<Vec<(String, usize, T)>>, endpoint: &str) -> Option<T> {
+        let mut planned = planned.lock().unwrap();
+        let index = planned.iter().position(|(target, ..)| target.as_str() == endpoint)?;
+        if planned[index].1 > 0 {
+            planned[index].1 -= 1;
+            return None;
+        }
+        Some(planned.remove(index).2)
+    }
+
+    impl Inventory {
+        fn receive(&mut self, endpoint: &str, payload: &Value, files: &Mutex<HashMap<String, String>>, queued: &Mutex<Vec<Value>>, limit: usize) -> Result<Value, String> {
+            let session = payload["session"].as_str().unwrap_or_default();
+            if endpoint == "/snapshot/start" {
+                if !self.session.is_empty() && self.session != session {
+                    return Err("Another observer session is already active for this place".into());
+                }
+                *self = Inventory { session: session.into(), expected: payload["count"].as_u64().unwrap_or(0) as usize, ..Default::default() };
+                return Ok(json!({ "ok": true }));
+            }
+            if self.session != session {
+                return Err("Observer must start a new complete snapshot".into());
+            }
+            match endpoint {
+                "/disconnect" => *self = Inventory::default(),
+                // one queued write to a heartbeat, the oldest first
+                "/heartbeat" => {
+                    let mut queued = queued.lock().unwrap();
+                    let count = queued.len().min(1);
+                    let handed: Vec<Value> = queued.drain(..count).collect();
+                    return Ok(json!({ "ok": true, "operations": handed }));
+                }
+                "/snapshot/batch" => {
+                    let records: Vec<Value> = payload["scripts"].as_array().into_iter().flatten().map(|record| checked(record, limit)).collect::<Result<_, _>>()?;
+                    self.staging.extend(records.into_iter().map(|record| (text_of(&record, "path"), record)));
+                }
+                "/snapshot/finish" => {
+                    if self.staging.len() != self.expected {
+                        return Err(format!("Incomplete snapshot: {} / {}", self.staging.len(), self.expected));
+                    }
+                    // a stored record is `, "native_path": null` longer than the one that arrived
+                    if self.staging.values().any(|record| dumped(record).len() > limit) {
+                        return Err(TOO_LARGE.into());
+                    }
+                    *files.lock().unwrap() = std::mem::take(&mut self.staging).into_iter().map(|(path, record)| (path, text_of(&record, "source"))).collect();
+                    self.complete = true;
+                }
+                "/changes" => {
+                    if !self.complete {
+                        return Err("Complete the initial snapshot before sending changes".into());
+                    }
+                    // nothing of a request is kept when one of its records is refused
+                    let records: Vec<Value> = payload["scripts"].as_array().into_iter().flatten().map(|record| checked_twice(record, limit)).collect::<Result<_, _>>()?;
+                    let mut files = files.lock().unwrap();
+                    files.extend(records.iter().map(|record| (text_of(record, "path"), text_of(record, "source"))));
+                    for path in payload["deleted"].as_array().into_iter().flatten() {
+                        files.remove(path.as_str().unwrap_or_default());
+                    }
+                }
+                "/record/chunk" => {
+                    let target = payload["endpoint"].as_str().unwrap_or_default();
+                    let (position, total) = (payload["position"].as_u64().unwrap_or(0) as usize, payload["total"].as_u64().unwrap_or(0) as usize);
+                    let text = payload["text"].as_str().unwrap_or_default();
+                    if !(1..=total).contains(&position) || total > 100 || text.len() > 200_000 || !matches!(target, "/snapshot/batch" | "/changes") {
+                        return Err("Invalid chunk".into());
+                    }
+                    if target == "/changes" && !self.complete {
+                        return Err("Snapshot incomplete".into());
+                    }
+                    let transfer = payload["transfer"].as_str().unwrap_or_default();
+                    let pieces = self.transfers.entry(transfer.to_string()).or_insert_with(|| vec![None; total]);
+                    if pieces.len() != total {
+                        return Err("Inconsistent chunks".into());
+                    }
+                    pieces[position - 1] = Some(text.to_string());
+                    if pieces.iter().all(Option::is_some) {
+                        let whole: String = pieces.iter().flatten().map(String::as_str).collect();
+                        self.transfers.remove(transfer);
+                        let record: Value = serde_json::from_str(&whole).map_err(|_| "Invalid record".to_string())?;
+                        if target == "/changes" {
+                            let record = checked_twice(&record, limit)?;
+                            files.lock().unwrap().insert(text_of(&record, "path"), text_of(&record, "source"));
+                        } else {
+                            let record = checked(&record, limit)?;
+                            self.staging.insert(text_of(&record, "path"), record);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(json!({ "ok": true }))
+        }
     }
 
     impl MockBridge {
         fn start() -> MockBridge {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let (requests, operations) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
-            let (kept, queued) = (requests.clone(), operations.clone());
-            std::thread::spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let endpoint = line.split_whitespace().nth(1).unwrap_or_default().to_string();
-                    let (mut length, mut key) = (0, String::new());
-                    loop {
-                        let mut header = String::new();
-                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
-                            break;
-                        }
-                        if let Some((name, value)) = header.split_once(':') {
-                            match name.trim().to_ascii_lowercase().as_str() {
-                                "content-length" => length = value.trim().parse().unwrap(),
-                                "x-studio-workflow-key" => key = value.trim().to_string(),
-                                _ => {}
-                            }
+            let mut bridge = MockBridge {
+                port,
+                requests: Default::default(),
+                operations: Default::default(),
+                files: Default::default(),
+                faults: Default::default(),
+                limit: Arc::new(AtomicUsize::new(16_000_000)),
+                body_limit: Arc::new(AtomicUsize::new(768 * 1024)),
+                answers: Default::default(),
+                _served: None,
+            };
+            let (kept, queued, files, faults) = (bridge.requests.clone(), bridge.operations.clone(), bridge.files.clone(), bridge.faults.clone());
+            let (limit, body_limit, answers) = (bridge.limit.clone(), bridge.body_limit.clone(), bridge.answers.clone());
+            let mut inventory = Inventory::default();
+            let mut taken: Vec<Taken> = Vec::new();
+            bridge._served = Some(Served::start(listener, move |mut stream, input| {
+                let mut reader = BufReader::new(input);
+                let mut line = String::new();
+                reader.read_line(&mut line).expect(UNREAD);
+                let endpoint = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let (mut length, mut key) = (0, String::new());
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        match name.trim().to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.trim().parse().unwrap(),
+                            "x-studio-workflow-key" => key = value.trim().to_string(),
+                            _ => {}
                         }
                     }
-                    let mut body = vec![0; length];
-                    reader.read_exact(&mut body).unwrap();
-                    let reply = match endpoint.as_str() {
-                        "/heartbeat" => json!({ "ok": true, "operations": std::mem::take(&mut *queued.lock().unwrap()) }),
-                        _ => json!({ "ok": true }),
-                    };
-                    kept.lock().unwrap().push((endpoint, key, serde_json::from_slice(&body).unwrap()));
-                    let text = reply.to_string();
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
                 }
-            });
-            MockBridge { port, requests, operations }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).expect(UNREAD);
+                let payload: Value = serde_json::from_slice(&body).expect(UNREAD);
+                let identity = (text_of(&payload, "session"), payload["epoch"].as_u64().unwrap_or(0), text_of(&payload, "request_id"));
+                let mut hasher = DefaultHasher::new();
+                (endpoint.as_str(), body.as_slice()).hash(&mut hasher);
+                let content = hasher.finish();
+                // the bridge answers a request it has already taken from what it kept of it
+                let again = taken.iter().find(|entry| entry.identity == identity).map(|entry| (entry.content, entry.answer.clone()));
+                let fault = if again.is_some() { None } else { take_planned(&faults, &endpoint) };
+                let (status, text) = if length > body_limit.load(Ordering::Relaxed) {
+                    (413, json!({ "error": "Batch must be between 1 and 768 KiB" }).to_string())
+                } else if let Some((known, answer)) = again {
+                    if known == content {
+                        (200, answer)
+                    } else {
+                        (409, json!({ "error": "Request identity was reused with different content" }).to_string())
+                    }
+                } else if fault == Some(BUSY) {
+                    (200, json!({ "ok": true, "retry": true, "retry_after_seconds": 0.1 }).to_string())
+                } else if let Some(status) = fault.filter(|status| *status != 0) {
+                    (status, json!({ "error": "refused by the test" }).to_string())
+                } else {
+                    match inventory.receive(&endpoint, &payload, &files, &queued, limit.load(Ordering::Relaxed)) {
+                        Ok(reply) => {
+                            // an answer the test set stands for the mock's own, unless this one is lost
+                            let planned = if fault == Some(0) { None } else { take_planned(&answers, &endpoint) };
+                            let answer = planned.unwrap_or_else(|| reply.to_string());
+                            if taken.len() == KEPT {
+                                taken.remove(0);
+                            }
+                            taken.push(Taken { identity, content, answer: answer.clone() });
+                            (200, answer)
+                        }
+                        Err(error) => (409, json!({ "error": error }).to_string()),
+                    }
+                };
+                kept.lock().unwrap().push((endpoint, key, payload));
+                if fault == Some(0) {
+                    return;
+                }
+                let _ = write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }));
+            bridge
         }
 
         fn take(&self) -> Vec<(String, String, Value)> {
             std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+
+        // the request to `endpoint` that follows `passing` more of them gets `status`
+        fn fail(&self, endpoint: &str, passing: usize, status: u16) {
+            self.faults.lock().unwrap().push((endpoint.to_string(), passing, status));
+        }
+
+        // the request to `endpoint` that follows `passing` more of them finds the bridge busy
+        fn busy(&self, endpoint: &str, passing: usize) {
+            self.fail(endpoint, passing, BUSY);
+        }
+
+        fn holds(&self) -> HashMap<String, String> {
+            self.files.lock().unwrap().clone()
+        }
+
+        fn limit_records(&self, bytes: usize) {
+            self.limit.store(bytes, Ordering::Relaxed);
+        }
+
+        fn limit_bodies(&self, bytes: usize) {
+            self.body_limit.store(bytes, Ordering::Relaxed);
+        }
+
+        // the request to `endpoint` that follows `passing` more of them is taken and answered `body`
+        fn answer(&self, endpoint: &str, passing: usize, body: &str) {
+            self.answers.lock().unwrap().push((endpoint.to_string(), passing, body.to_string()));
         }
 
         fn endpoints(requests: &[(String, String, Value)]) -> Vec<&str> {
@@ -596,13 +868,78 @@ mod observer {
         for path in &deleted {
             observer.sent.remove(path);
         }
-        let mut paths: Vec<String> = changed.iter().map(|r| r["path"].as_str().unwrap().to_string()).collect();
-        for record in changed {
-            observer.acknowledge(record);
+        // a BTreeMap's keys come out sorted
+        let paths: Vec<String> = changed.keys().cloned().collect();
+        for (path, script) in changed {
+            observer.acknowledge(path, script);
         }
         deleted.sort();
-        paths.sort();
         (deleted, paths)
+    }
+
+    // true when the observer counts as sent exactly what the bridge holds
+    fn agree(observer: &Observer, bridge: &MockBridge) -> bool {
+        let sent: HashMap<String, String> = observer.sent.iter().map(|(path, (source, _))| (path.clone(), source.clone())).collect();
+        sent == bridge.holds()
+    }
+
+    // "" when the bridge took it
+    fn refusal<T>(result: Result<T, Failure>) -> String {
+        match result {
+            Ok(_) => String::new(),
+            Err(failure) => failure.to_string(),
+        }
+    }
+
+    // A script only this document has: the scan reads its text from the document, so a large text
+    // never goes through the mock session.
+    fn local(session: &mut Session, service: &str, name: &str, source: &str) -> Ref {
+        let parent = session.doc.resolve(service).unwrap();
+        session.doc.insert_builder(InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", Variant::String(source.to_string())), parent)
+    }
+
+    fn wire<'a>(path: &'a str, source: &'a str, metadata: &'a Value) -> Record<'a> {
+        Record { path, instance_path: "ReplicatedStorage.Record", source, sync_status: "Bridge", metadata }
+    }
+
+    // what the bridge measures of the record the next flush sends for `path`
+    fn measured(observer: &mut Observer, session: &Session, path: &str) -> (usize, usize) {
+        let (_, changed) = observer.changes(session);
+        python(&crate::record(&observer.layout, path, &changed[path]))
+    }
+
+    // as a change, or as a whole snapshot; it does not measure first, so only the bridge can refuse
+    fn deliver(link: &mut Bridge, snapshot: bool, records: &[Record<'_>]) -> Result<(), Failure> {
+        if !snapshot {
+            return link.send_batches("/changes", records);
+        }
+        link.new_snapshot();
+        link.post("/snapshot/start", json!({ "count": records.len() }))?;
+        link.send_batches("/snapshot/batch", records)?;
+        link.post("/snapshot/finish", json!({})).map(|_| ())
+    }
+
+    // a link to a bridge that holds a whole, empty snapshot, so it takes changes
+    fn linked(bridge: &MockBridge) -> Bridge {
+        let mut link = Bridge::new(bridge.port, "key".into(), 20, "link".into());
+        link.new_snapshot();
+        assert!(link.post("/snapshot/start", json!({ "count": 0 })).is_ok() && link.post("/snapshot/finish", json!({})).is_ok());
+        bridge.take();
+        link
+    }
+
+    // Sends records of these sizes on the wire as changes: the refusal, and each request as
+    // "endpoint scripts".
+    fn sent_as(link: &mut Bridge, bridge: &MockBridge, sizes: &[usize]) -> (String, Vec<String>) {
+        let metadata = json!({ "class": "ModuleScript" });
+        let paths: Vec<String> = (0..sizes.len()).map(|index| format!("ReplicatedStorage/R{index}.luau")).collect();
+        let texts: Vec<String> =
+            paths.iter().zip(sizes).map(|(path, bytes)| "a".repeat(*bytes - serde_json::to_string(&wire(path, "", &metadata)).unwrap().len())).collect();
+        let records: Vec<Record<'_>> = paths.iter().zip(&texts).map(|(path, text)| wire(path, text, &metadata)).collect();
+        let message = refusal(link.send_batches("/changes", &records));
+        let requests: Vec<String> =
+            bridge.take().iter().map(|(endpoint, _, body)| format!("{endpoint} {}", body["scripts"].as_array().map_or(0, Vec::len))).collect();
+        (message, requests)
     }
 
     fn paths(list: &[&str]) -> Vec<String> {
@@ -666,7 +1003,6 @@ mod observer {
 
     #[test]
     fn script_text_comes_from_the_server_then_the_document() {
-        use kiu_core::Variant;
         let mut live = live("text", vec![script(101, "Script", 14, "Main", "print(1)")]);
         let session = &mut live.session;
         let main = session.doc.resolve("ServerScriptService.Main").unwrap();
@@ -754,22 +1090,25 @@ mod observer {
             json!({ "id": "write", "instance_id": identity, "path": path, "baseline": "print(1)", "source": "print('files')" }),
         ]);
         let mut status = crate::Status::new(&live.root, "test", 20, false);
-        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &live.root.join("stop")), Ok(None)));
+        // the bridge hands out one write to a heartbeat
+        for _ in 0..2 {
+            assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &live.root.join("stop")), Ok(None)));
+        }
         let requests = bridge.take();
-        assert_eq!(MockBridge::endpoints(&requests), ["/heartbeat", "/operation/result", "/changes", "/operation/result"]);
+        assert_eq!(MockBridge::endpoints(&requests), ["/heartbeat", "/operation/result", "/heartbeat", "/changes", "/operation/result"]);
         assert_eq!([&requests[0].2["operation_chunks"], &requests[0].2["package_exports"]], [&json!(true), &json!(false)]);
         assert_eq!(
             [&requests[1].2["id"], &requests[1].2["outcome"], &requests[1].2["details"]["write_attempted"]],
             [&json!("stale"), &json!("rejected"), &json!(false)]
         );
-        assert_eq!([&requests[2].2["scripts"][0]["path"], &requests[2].2["scripts"][0]["source"]], [&json!(path), &json!("print('files')")]);
+        assert_eq!([&requests[3].2["scripts"][0]["path"], &requests[3].2["scripts"][0]["source"]], [&json!(path), &json!("print('files')")]);
         assert_eq!(
-            requests[3].2["details"],
+            requests[4].2["details"],
             json!({ "message": "Source confirmed by the Team Create server", "write_attempted": true }),
             "{}",
-            requests[3].2
+            requests[4].2
         );
-        assert_eq!([&requests[3].2["id"], &requests[3].2["outcome"]], [&json!("write"), &json!("applied")]);
+        assert_eq!([&requests[4].2["id"], &requests[4].2["outcome"]], [&json!("write"), &json!("applied")]);
         assert_eq!(observer.sent[path].0, "print('files')");
     }
 
@@ -840,17 +1179,20 @@ mod observer {
         let mut observer = observer(1);
         let (first, (_, changed)) = best(1, || observer.changes(&live.session));
         println!("place: {} instances, {} scripts", live.session.client.model.instance_count(), changed.len());
-        println!("first scan (every record, the snapshot's work): {first:?}");
+        println!("first scan (every script is new to the bridge): {first:?}");
         let (records, _) = best(3, || {
             let scan = observer.scan(&live.session);
-            scan.iter().map(|(path, script)| observer.record(path, script)).count()
+            scan.iter().map(|(path, script)| serde_json::to_string(&crate::record(&observer.layout, path, script)).map_or(0, |text| text.len())).sum::<usize>()
         });
-        println!("snapshot records, tree unchanged: {records:?}");
-        for record in changed {
-            observer.acknowledge(record);
+        println!("snapshot records written, tree unchanged: {records:?}");
+        for (path, script) in changed {
+            observer.acknowledge(path, script);
         }
-        let (unchanged, (deleted, changed)) = best(5, || observer.changes(&live.session));
-        assert!(deleted.is_empty() && changed.is_empty());
+        let (unchanged, quiet) = best(5, || {
+            let (deleted, changed) = observer.changes(&live.session);
+            deleted.is_empty() && changed.is_empty()
+        });
+        assert!(quiet);
         println!("flush tick, nothing changed: {unchanged:?}");
         let mut ticks = Duration::ZERO;
         for step in 0..5 {
@@ -902,6 +1244,1122 @@ mod observer {
             assert_eq!(bridge.take().last().unwrap().2["outcome"], json!("applied"));
         }
         println!("queued write, heartbeat to reported result: {:?}", total / 5);
+    }
+
+    // a record over the limit used to be left out of the request and still counted as sent
+    #[test]
+    fn a_record_the_bridge_cannot_take_fails_the_flush_and_is_not_counted_as_sent() {
+        let bridge = MockBridge::start();
+        let mut live = live("oversized-change", vec![script(101, "Script", 14, "Main", "print(1)"), script(103, "ModuleScript", 15, "Util", "return {}")]);
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        bridge.take();
+        observer.bridge.limit_records(2_000);
+        bridge.limit_records(2_000);
+        let (util, big) = ("ReplicatedStorage/Util.luau", "ServerScriptService/Big.luau");
+
+        live.remote(vec![RepOp::ChangeProperty { id: 103, name: "Source".into(), value: P::String("return 1".into()) }]);
+        // the text is within the limit; the record around it is not
+        let added = local(&mut live.session, "ServerScriptService", "Big", &"a".repeat(2_000));
+        let message = refusal(observer.flush(&live.session, true));
+        assert!(message.contains(big) && message.contains("16 MB") && message.len() < 200, "{message}");
+        assert!(bridge.take().is_empty(), "Util waits in the same request: it does not go out alone");
+        assert_eq!(observer.sent[util].0, "return {}");
+        assert!(!observer.sent.contains_key(big) && agree(&observer, &bridge));
+        // a failed flush is not a finished scan
+        assert!(observer.flush(&live.session, false).is_err());
+        assert!(bridge.take().is_empty());
+
+        live.session.doc.set_prop(added, "Source", Some(Variant::String("return 2".into())));
+        assert_eq!(observer.flush(&live.session, true).ok(), Some(2));
+        assert_eq!((observer.sent[util].0.as_str(), observer.sent[big].0.as_str()), ("return 1", "return 2"));
+        assert!(agree(&observer, &bridge));
+    }
+
+    #[test]
+    fn a_snapshot_with_a_record_the_bridge_cannot_take_is_never_started() {
+        let bridge = MockBridge::start();
+        let mut live = live("oversized-snapshot", vec![script(101, "Script", 14, "Main", "print(1)")]);
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(1));
+        bridge.take();
+        observer.bridge.limit_records(2_000);
+        bridge.limit_records(2_000);
+        let big = "ServerScriptService/Big.luau";
+
+        // over the limit on its own, then well under it until its escapes are written
+        let added = local(&mut live.session, "ServerScriptService", "Big", "");
+        for text in ["a".repeat(2_001), "\n".repeat(1_000), "\u{1}".repeat(400)] {
+            live.session.doc.set_prop(added, "Source", Some(Variant::String(text)));
+            let message = refusal(observer.snapshot(&live.session));
+            assert!(message.contains(big) && message.contains("16 MB") && message.len() < 200, "{message}");
+            // the bridge is not told a snapshot began, so the one it has stays whole
+            assert!(bridge.take().is_empty());
+            assert!(observer.sent.len() == 1 && agree(&observer, &bridge));
+        }
+
+        live.session.doc.set_prop(added, "Source", Some(Variant::String("a".repeat(1_000))));
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        assert!(observer.initialized && agree(&observer, &bridge));
+        assert_eq!(observer.sent[big].0.len(), 1_000);
+    }
+
+    // The renamed record fits the limit as it arrives and is one byte over as the bridge stores
+    // it. The deletion of the old path used to go before any record was measured.
+    #[test]
+    fn a_rename_the_bridge_would_refuse_keeps_the_old_path() {
+        let bridge = MockBridge::start();
+        let mut live = live("oversized-rename", vec![script(101, "Script", 14, "Main", "print(1)"), script(103, "ModuleScript", 15, "Util", "return {}")]);
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        bridge.take();
+        let (util, renamed) = ("ReplicatedStorage/Util.luau", "ReplicatedStorage/Renamed.luau");
+
+        live.remote(vec![RepOp::ChangeProperty { id: 103, name: "Name".into(), value: P::String("Renamed".into()) }]);
+        let (arrived, stored) = measured(&mut observer, &live.session, renamed);
+        assert_eq!(stored, arrived + 21);
+        observer.bridge.limit_records(stored - 1);
+        bridge.limit_records(stored - 1);
+        let (version, held) = (observer.scanned_version, bridge.holds());
+        let message = refusal(observer.flush(&live.session, true));
+        assert!(message.contains(renamed) && message.contains("16 MB") && message.len() < 200, "{message}");
+        assert!(bridge.take().is_empty(), "no request, not even the deletion");
+        assert!(bridge.holds() == held && held[util] == "return {}");
+        assert!(observer.sent.contains_key(util) && !observer.sent.contains_key(renamed) && agree(&observer, &bridge));
+        assert!(observer.scanned_version == version && version != Some(live.session.doc.version));
+
+        // one byte less of text, and the stored record is exactly the limit
+        live.remote(vec![RepOp::ChangeProperty { id: 103, name: "Source".into(), value: P::String("return 1".into()) }]);
+        assert_eq!(measured(&mut observer, &live.session, renamed).1, stored - 1);
+        assert_eq!(observer.flush(&live.session, false).ok(), Some(2));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/changes", "/changes"]);
+        assert_eq!(requests[0].2["deleted"], json!([util]));
+        assert_eq!(requests[1].2["scripts"][0]["path"], json!(renamed));
+        assert!(!bridge.holds().contains_key(util) && bridge.holds()[renamed] == "return 1" && agree(&observer, &bridge));
+    }
+
+    // the records ahead of a refused one used to go out before it was measured
+    #[test]
+    fn nothing_of_a_flush_goes_out_when_a_later_record_is_refused() {
+        let bridge = MockBridge::start();
+        let mut live = live("oversized-later", vec![script(101, "Script", 14, "Main", "print(1)")]);
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(1));
+        bridge.take();
+        observer.bridge.limit_records(250_000);
+        bridge.limit_records(250_000);
+        let big = "ServerScriptService/Big.luau";
+
+        // some 200 KB each: A and B fill a request that comes before Big's
+        for name in ["A", "B", "C"] {
+            local(&mut live.session, "ReplicatedStorage", name, &format!("-- {name}\n{}", "x".repeat(200_000)));
+        }
+        let added = local(&mut live.session, "ServerScriptService", "Big", &"x".repeat(250_000));
+        let message = refusal(observer.flush(&live.session, true));
+        assert!(message.contains(big) && message.contains("16 MB") && message.len() < 200, "{message}");
+        assert!(bridge.take().is_empty());
+        assert!(observer.sent.len() == 1 && agree(&observer, &bridge));
+        assert!(observer.scanned_version != Some(live.session.doc.version));
+
+        live.session.doc.set_prop(added, "Source", Some(Variant::String("return 1".into())));
+        assert_eq!(observer.flush(&live.session, true).ok(), Some(4));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/changes", "/changes"]);
+        assert_eq!([requests[0].2["scripts"].as_array().map(Vec::len), requests[1].2["scripts"].as_array().map(Vec::len)], [Some(2), Some(2)]);
+        assert!(observer.sent.len() == 5 && agree(&observer, &bridge));
+    }
+
+    // the observer's limit is left at 16 MB, so only the bridge refuses
+    #[test]
+    fn a_record_only_the_bridge_refuses_is_not_counted_as_sent_and_a_fresh_session_recovers() {
+        let bridge = MockBridge::start();
+        let mut live = live("refused-size", vec![script(101, "Script", 14, "Main", "print(1)"), script(103, "ModuleScript", 15, "Util", "return {}")]);
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        bridge.take();
+        bridge.limit_records(1_000);
+        let util = "ReplicatedStorage/Util.luau";
+
+        live.remote(vec![RepOp::ChangeProperty { id: 103, name: "Source".into(), value: P::String("x".repeat(1_000)) }]);
+        let message = refusal(observer.flush(&live.session, true));
+        assert!(message.starts_with("/changes: 409") && message.contains("bridge limit"), "{message}");
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/changes"]);
+        assert!(observer.sent[util].0 == "return {}" && agree(&observer, &bridge));
+        assert!(observer.scanned_version != Some(live.session.doc.version));
+
+        // what `run` does with a failure; the snapshot is refused too, and the last whole one stays
+        let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+        observer.bridge.new_session();
+        let message = refusal(observer.snapshot(&live.session));
+        assert!(message.starts_with("/snapshot/batch: 409") && message.contains("bridge limit"), "{message}");
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/disconnect", "/snapshot/start", "/snapshot/batch"]);
+        assert_eq!(bridge.holds()[util], "return {}");
+
+        live.remote(vec![RepOp::ChangeProperty { id: 103, name: "Source".into(), value: P::String("return 1".into()) }]);
+        let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+        observer.bridge.new_session();
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        assert!(observer.sent[util].0 == "return 1" && agree(&observer, &bridge));
+    }
+
+    #[test]
+    fn a_refused_request_leaves_every_change_of_the_flush_to_send_again() {
+        let bridge = MockBridge::start();
+        let mut live = live("refused-batch", vec![script(101, "Script", 14, "Main", "print(1)")]);
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(1));
+        bridge.take();
+        let main = "ServerScriptService/Main.legacy.luau";
+
+        live.remote(vec![RepOp::ChangeProperty { id: 101, name: "Source".into(), value: P::String("print(2)".into()) }]);
+        // some 200 KB each: A and B fill a request, C and Main go in a second one
+        for name in ["A", "B", "C"] {
+            local(&mut live.session, "ReplicatedStorage", name, &format!("-- {name}\n{}", "x".repeat(200_000)));
+        }
+        bridge.fail("/changes", 1, 500);
+        let message = refusal(observer.flush(&live.session, true));
+        assert!(message.starts_with("/changes: 500"), "{message}");
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/changes", "/changes"]);
+        assert_eq!([requests[0].2["scripts"].as_array().map(Vec::len), requests[1].2["scripts"].as_array().map(Vec::len)], [Some(2), Some(2)]);
+        // the bridge took A and B; nothing counts as sent before it has taken the whole flush
+        assert_eq!(bridge.holds().len(), 3);
+        assert_eq!((observer.sent.len(), observer.sent[main].0.as_str()), (1, "print(1)"));
+        assert!(observer.scanned_version != Some(live.session.doc.version));
+
+        // what `run` does with a failure: the session is given up and a fresh one sends a snapshot
+        let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+        observer.bridge.new_session();
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(4));
+        assert!(agree(&observer, &bridge) && observer.sent[main].0 == "print(2)");
+    }
+
+    #[test]
+    fn a_snapshot_that_loses_a_piece_is_not_finished_and_the_next_one_is_whole() {
+        let bridge = MockBridge::start();
+        let mut live = live("refused-piece", vec![script(101, "Script", 14, "Main", "print(1)")]);
+        // 5 bytes of text and 8 on the wire each: a record of 1.2 MB, sent in pieces
+        let text = "é\"\\\n".repeat(150_000);
+        local(&mut live.session, "ReplicatedStorage", "Wide", &text);
+        let wide = "ReplicatedStorage/Wide.luau";
+        let mut observer = observer(bridge.port);
+
+        bridge.fail("/record/chunk", 2, 409);
+        let message = refusal(observer.snapshot(&live.session));
+        assert!(message.starts_with("/record/chunk: 409"), "{message}");
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/snapshot/start", "/record/chunk", "/record/chunk", "/record/chunk"]);
+        assert!(!observer.initialized && observer.sent.is_empty() && bridge.holds().is_empty());
+
+        let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+        observer.bridge.new_session();
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        let requests = bridge.take();
+        let pieces: Vec<&Value> = requests.iter().filter(|(endpoint, ..)| endpoint.as_str() == "/record/chunk").map(|(.., body)| body).collect();
+        assert!(pieces.len() > 5 && pieces.len() <= 100, "{}", pieces.len());
+        let mut whole = String::new();
+        for (index, piece) in pieces.iter().enumerate() {
+            assert_eq!(
+                [&piece["endpoint"], &piece["position"], &piece["total"], &piece["transfer"]],
+                [&json!("/snapshot/batch"), &json!(index + 1), &json!(pieces.len()), &pieces[0]["transfer"]]
+            );
+            assert!(piece["snapshot_id"].is_string(), "a piece of a snapshot names it");
+            let part = piece["text"].as_str().unwrap();
+            assert!(part.len() <= 199_999);
+            whole.push_str(part);
+        }
+        let record: Value = serde_json::from_str(&whole).unwrap();
+        assert!(record["path"] == json!(wide) && record["source"].as_str() == Some(text.as_str()), "the pieces make the record again");
+        assert_eq!(MockBridge::endpoints(&requests).last(), Some(&"/snapshot/finish"));
+        assert!(observer.initialized && agree(&observer, &bridge) && observer.sent[wide].0 == text);
+    }
+
+    // the numbers are the bridge's: 768 KiB a request and 200 000 bytes a piece
+    #[test]
+    fn records_meet_the_bridge_limits_to_the_byte() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        // 450 000 bytes of records share a request, and one more byte starts the next
+        assert_eq!(sent_as(&mut link, &bridge, &[200_000, 250_000, 1_000]).1, ["/changes 2", "/changes 1"]);
+        assert_eq!(sent_as(&mut link, &bridge, &[200_000, 250_001]).1, ["/changes 1", "/changes 1"]);
+        // 700 000 bytes still go whole, in a request under 768 KiB; one more byte goes in pieces
+        assert_eq!(sent_as(&mut link, &bridge, &[700_000]).1, ["/changes 1"]);
+        assert_eq!(sent_as(&mut link, &bridge, &[700_001]).1, ["/record/chunk 0"; 4]);
+        // a record in pieces keeps its place among the others
+        assert_eq!(
+            sent_as(&mut link, &bridge, &[1_000, 700_001, 1_000]).1,
+            ["/changes 1", "/record/chunk 0", "/record/chunk 0", "/record/chunk 0", "/record/chunk 0", "/changes 1"]
+        );
+    }
+
+    // texts of 40 characters under limits of a few hundred bytes, on both sides of each
+    #[test]
+    fn a_record_is_measured_as_the_bridge_measures_it() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        let path = "ReplicatedStorage/Measured.luau";
+        let metadata = json!({
+            "class": "ModuleScript",
+            "attributes": { "quoted \"name\"": { "kind": "string", "value": "tab\there, é and \u{1}" } },
+            "tags": ["a", "b\\c", "😀"],
+            "ambiguous": false,
+            "non_script_children": [{ "name": "Door", "class": "Part" }, { "name": "", "class": "Model" }],
+            "package": { "root": "ReplicatedStorage.Pack", "id": null },
+            "enabled": true,
+            "count": 12,
+        });
+        for unit in ["a", "\"", "\\", "\n", "\r\t", "\u{8}\u{c}", "\u{0}", "\u{1f}", "\u{7f}", "é", "€", "😀", "\u{2028}", "a\"é\\😀\n\u{1}"] {
+            let text = unit.repeat(40);
+            let records = [wire(path, &text, &metadata)];
+            let (arrived, stored) = python(&records[0]);
+            let compact = serde_json::to_string(&records[0]).unwrap().len();
+            assert!(compact < arrived && stored == arrived + 21, "{unit:?}");
+            // one byte short, then the record as it arrives, then as the observer writes it
+            for limit in [stored - 1, arrived, compact] {
+                link.limit_records(limit);
+                let message = refusal(link.refuse_oversized(&records));
+                assert!(message.contains(path) && message.contains("16 MB") && !message.contains(&text) && message.len() < 200, "{unit:?} {message}");
+            }
+            assert!(bridge.take().is_empty(), "{unit:?}");
+            link.limit_records(stored);
+            bridge.limit_records(stored);
+            assert!(link.refuse_oversized(&records).is_ok(), "{unit:?}");
+            assert!(link.send_batches("/changes", &records).is_ok(), "{unit:?}");
+            assert_eq!(MockBridge::endpoints(&bridge.take()), ["/changes"], "{unit:?}");
+            assert!(bridge.holds()[path] == text, "{unit:?}");
+        }
+    }
+
+    // A limit in a record's last 21 bytes takes it as it arrives and not as it is stored. The
+    // bridge then refuses it whole or in pieces, a change at once and a snapshot at
+    // `/snapshot/finish`, and keeps nothing of it.
+    #[test]
+    fn the_stored_record_is_what_has_to_fit_on_every_route() {
+        let (path, metadata) = ("ReplicatedStorage/Stored.luau", json!({ "class": "ModuleScript" }));
+        // 3 bytes of text and 4 on the wire each; the longer text goes in pieces
+        for (snapshot, units) in [(false, 30), (false, 250_000), (true, 30), (true, 250_000)] {
+            let bridge = MockBridge::start();
+            let mut link = linked(&bridge);
+            let text = "é\n".repeat(units);
+            let records = [wire(path, &text, &metadata)];
+            let (arrived, stored) = python(&records[0]);
+            assert_eq!(stored, arrived + 21);
+            for limit in [arrived, stored - 1] {
+                bridge.limit_records(limit);
+                let message = refusal(deliver(&mut link, snapshot, &records));
+                assert!(message.contains(": 409") && message.contains("bridge limit"), "{snapshot} {units} {message}");
+                assert!(bridge.holds().is_empty(), "{snapshot} {units}");
+                bridge.take();
+                // measured first, none of those requests is made
+                link.limit_records(limit);
+                let message = refusal(link.refuse_oversized(&records));
+                assert!(message.contains(path) && message.contains("16 MB") && message.len() < 200, "{snapshot} {units} {message}");
+            }
+            link.limit_records(stored);
+            bridge.limit_records(stored);
+            assert!(link.refuse_oversized(&records).is_ok(), "{snapshot} {units}");
+            assert!(deliver(&mut link, snapshot, &records).is_ok(), "{snapshot} {units}");
+            let pieces = bridge.take().iter().filter(|(endpoint, ..)| endpoint.as_str() == "/record/chunk").count();
+            assert_eq!(pieces > 0, units > 30, "{snapshot} {units}");
+            assert!(bridge.holds()[path] == text, "{snapshot} {units}");
+        }
+    }
+
+    // the one test at the bridge's own number; a text this long is counted and never sent
+    #[test]
+    fn the_most_a_record_may_be_is_sixteen_million_bytes_as_the_bridge_stores_it() {
+        let link = Bridge::new(1, "key".into(), 20, "link".into());
+        let (path, metadata) = ("ReplicatedStorage/Most.luau", json!({ "class": "ModuleScript" }));
+        // with all of this text the record is one byte over as it arrives
+        let text = "a".repeat(16_000_001 - python(&wire(path, "", &metadata)).0);
+        let cut = |bytes: usize| [wire(path, &text[..text.len() - bytes], &metadata)];
+        // 16 000 000 bytes as it arrives are 21 too many as it is stored
+        for bytes in [0, 1, 21] {
+            assert!(link.refuse_oversized(&cut(bytes)).is_err(), "{bytes}");
+        }
+        assert!(link.refuse_oversized(&cut(22)).is_ok());
+    }
+
+    // The record the Rust and the Python suites share: path A.luau, instance path A, metadata
+    // {"instance_id": "x"}, status Bridge, no native path, and a source of U+0022 005C 002F 0008
+    // 0009 000A 000C 000D 0000 001F 007F 00E9 1F3B2. What Python's `json.dumps(record,
+    // ensure_ascii=False)` writes for it is spelled out and counted here by hand, with no
+    // serializer: 147 bytes as the record arrives, 168 as the bridge stores it.
+    #[test]
+    fn the_record_both_suites_share_is_168_bytes_as_the_bridge_stores_it() {
+        fn shared<'a>(source: &'a str, metadata: &'a Value) -> Record<'a> {
+            Record { path: "A.luau", instance_path: "A", source, sync_status: "Bridge", metadata }
+        }
+        let metadata = json!({ "instance_id": "x" });
+        let source = "\u{22}\u{5c}\u{2f}\u{8}\u{9}\u{a}\u{c}\u{d}\u{0}\u{1f}\u{7f}\u{e9}\u{1f3b2}";
+        // seven escapes of two bytes and two of six; `/`, U+007F, é and 🎲 go as they are
+        let text = concat!(r#""\"\\/\b\t\n\f\r\u0000\u001f"#, "\u{7f}", r#"é🎲""#);
+        let arrived = format!(r#"{{"path": "A.luau", "instance_path": "A", "source": {text}, "sync_status": "Bridge", "metadata": {{"instance_id": "x"}}}}"#);
+        let stored = format!(r#"{{"path": "A.luau", "source": {text}, "instance_path": "A", "metadata": {{"instance_id": "x"}}, "native_path": null, "sync_status": "Bridge"}}"#);
+        assert_eq!([source.len(), text.len(), arrived.len(), stored.len()], [17, 36, 147, 168]);
+        // the mock writes the text as Python does and comes to the same two lengths
+        assert_eq!(dumped(&json!(source)), text);
+        assert_eq!(python(&shared(source, &metadata)), (147, 168));
+
+        // the observer's own guard: 147 bytes are the record as it arrives, and it is the stored one that has to fit
+        let longer = format!("{source}a");
+        let mut link = Bridge::new(1, "key".into(), 20, "link".into());
+        for (limit, fits, one_more_fits) in [(147, false, false), (167, false, false), (168, true, false), (169, true, true)] {
+            link.limit_records(limit);
+            assert_eq!(link.refuse_oversized(&[shared(source, &metadata)]).is_ok(), fits, "{limit}");
+            assert_eq!(link.refuse_oversized(&[shared(&longer, &metadata)]).is_ok(), one_more_fits, "{limit}");
+        }
+        // at the bridge's own limit: ASCII fills the record to 16 000 000 bytes as stored, and one more is refused
+        let link = Bridge::new(1, "key".into(), 20, "link".into());
+        let filled = format!("{source}{}", "a".repeat(16_000_000 - 168 + 1));
+        assert!(link.refuse_oversized(&[shared(&filled[..filled.len() - 1], &metadata)]).is_ok());
+        assert!(link.refuse_oversized(&[shared(&filled, &metadata)]).is_err());
+    }
+
+    #[test]
+    fn pieces_keep_whole_characters_and_fit_a_request_however_the_text_escapes() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        let (path, metadata) = ("ReplicatedStorage/Wide.luau", json!({ "class": "ModuleScript" }));
+        for unit in ["\"", "\\", "\n", "\u{1}", "é", "€", "😀", "a\"é\\😀\n"] {
+            let text = unit.repeat(800_000 / unit.len());
+            let records = [wire(path, &text, &metadata)];
+            // the mock answers 413 to a request over 768 KiB and 409 to a piece over 200 000 bytes
+            assert!(link.send_batches("/changes", &records).is_ok(), "{unit:?}");
+            let requests = bridge.take();
+            let pieces: Vec<&str> = requests.iter().map(|(.., body)| body["text"].as_str().unwrap_or_default()).collect();
+            assert!(pieces.len() > 3 && pieces.iter().all(|piece| !piece.is_empty() && piece.len() <= 199_999), "{unit:?}");
+            assert!(pieces.concat() == serde_json::to_string(&records[0]).unwrap(), "{unit:?}");
+            assert!(bridge.holds()[path] == text, "{unit:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_whose_answer_is_lost_goes_again_as_the_same_request() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        let metadata = json!({ "class": "ModuleScript" });
+        let records = [wire("ReplicatedStorage/A.luau", "return 1", &metadata), wire("ReplicatedStorage/B.luau", "return 2", &metadata)];
+        bridge.fail("/changes", 0, 0);
+        assert!(link.send_batches("/changes", &records).is_ok());
+        let requests = bridge.take();
+        assert!(requests.len() >= 2, "{}", requests.len());
+        assert!(requests.iter().all(|(endpoint, _, body)| endpoint.as_str() == "/changes" && *body == requests[0].2), "the repeat is the request the bridge has, id and all");
+        assert_eq!(requests[0].2["scripts"].as_array().map(Vec::len), Some(2));
+        assert_eq!(bridge.holds().len(), 2);
+    }
+
+    const MAIN: &str = "ServerScriptService/Main.legacy.luau";
+    const UTIL: &str = "ReplicatedStorage/Util.luau";
+
+    // Main and Util in a whole snapshot, and a write queued for each: "first", then "second"
+    fn two_writes(tag: &str, bridge: &MockBridge) -> (Live, Observer) {
+        let mut live = live(tag, vec![script(101, "Script", 14, "Main", "print(1)"), script(103, "ModuleScript", 15, "Util", "return {}")]);
+        live.confirm_commits();
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        bridge.take();
+        let write = |id: &str, path: &str, baseline: &str, source: &str| {
+            json!({ "id": id, "instance_id": observer.sent[path].1["instance_id"], "path": path, "baseline": baseline, "source": source })
+        };
+        bridge.operations.lock().unwrap().extend([write("first", MAIN, "print(1)", "print(2)"), write("second", UTIL, "return {}", "return 1")]);
+        (live, observer)
+    }
+
+    // The bridge takes the heartbeat and hands a write out, and the answer is lost. It answers the
+    // repeat from what it kept of the request: that write again, and no other.
+    #[test]
+    fn a_heartbeat_whose_answer_is_lost_is_answered_again_with_the_write_it_handed_out() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("heartbeat-lost", &bridge);
+        let (mut status, stop) = (crate::Status::new(&live.root, "test", 20, false), live.root.join("stop"));
+        bridge.fail("/heartbeat", 0, 0);
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        let requests = bridge.take();
+        let attempts = requests.iter().take_while(|(endpoint, ..)| endpoint.as_str() == "/heartbeat").count();
+        assert!(attempts >= 2 && requests[..attempts].iter().all(|(.., body)| *body == requests[0].2), "the repeat is the request the bridge has, id and all");
+        // the write of the lost answer is committed once and reported once
+        assert_eq!(MockBridge::endpoints(&requests[attempts..]), ["/changes", "/operation/result"]);
+        assert_eq!([&requests[attempts].2["scripts"][0]["path"], &requests[attempts].2["scripts"][0]["source"]], [&json!(MAIN), &json!("print(2)")]);
+        assert_eq!([&requests[attempts + 1].2["id"], &requests[attempts + 1].2["outcome"]], [&json!("first"), &json!("applied")]);
+        assert_eq!(bridge.operations.lock().unwrap().len(), 1, "the repeat took no other write");
+        // a new heartbeat is another request: it hands out the next write and not the first again
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        let next = bridge.take();
+        assert_eq!(MockBridge::endpoints(&next), ["/heartbeat", "/changes", "/operation/result"]);
+        assert_ne!(next[0].2["request_id"], requests[0].2["request_id"]);
+        assert_eq!([&next[2].2["id"], &next[2].2["outcome"]], [&json!("second"), &json!("applied")]);
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+        assert!(bridge.holds()[MAIN] == "print(2)" && bridge.holds()[UTIL] == "return 1" && agree(&observer, &bridge));
+        // an identity the bridge has taken does not pass with another content: this is the
+        // session and the id of the observer's first request
+        let mut twin = Bridge::new(bridge.port, "key".into(), 20, "test".into());
+        let message = refusal(twin.post("/heartbeat", json!({})));
+        assert!(message.contains(": 409") && message.contains("reused with different content"), "{message}");
+    }
+
+    // A busy bridge asks for the request again and has taken nothing of it: no write left the
+    // queue and nothing is kept to answer from. The request that goes again is the one it takes.
+    #[test]
+    fn a_heartbeat_the_bridge_asks_for_again_hands_its_write_out_once() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("heartbeat-busy", &bridge);
+        let (mut status, stop) = (crate::Status::new(&live.root, "test", 20, false), live.root.join("stop"));
+        bridge.busy("/heartbeat", 0);
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/heartbeat", "/heartbeat", "/changes", "/operation/result"]);
+        assert_eq!(requests[0].2, requests[1].2, "the request goes again as it was, id and all");
+        // the busy answer took no write, or the second would be the one handed out
+        assert_eq!([&requests[2].2["scripts"][0]["path"], &requests[2].2["scripts"][0]["source"]], [&json!(MAIN), &json!("print(2)")]);
+        assert_eq!([&requests[3].2["id"], &requests[3].2["outcome"]], [&json!("first"), &json!("applied")]);
+        assert_eq!(bridge.operations.lock().unwrap().len(), 1);
+
+        // asked for again and then refused, a heartbeat has taken nothing and confirmed nothing
+        bridge.busy("/heartbeat", 0);
+        bridge.fail("/heartbeat", 0, 500);
+        let message = refusal(observer.heartbeat(&mut live.session, &mut status, &stop));
+        assert!(message.contains("/heartbeat: 500"), "{message}");
+        let refused = bridge.take();
+        assert_eq!(MockBridge::endpoints(&refused), ["/heartbeat", "/heartbeat"]);
+        assert_eq!(refused[0].2, refused[1].2);
+        assert!(bridge.operations.lock().unwrap().len() == 1 && bridge.holds()[UTIL] == "return {}" && observer.sent[UTIL].0 == "return {}");
+
+        // the next heartbeat is another request, and the write is still there for it
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        let next = bridge.take();
+        assert_eq!(MockBridge::endpoints(&next), ["/heartbeat", "/changes", "/operation/result"]);
+        assert!(next[0].2["request_id"] != requests[0].2["request_id"] && next[0].2["request_id"] != refused[0].2["request_id"]);
+        assert_eq!([&next[2].2["id"], &next[2].2["outcome"]], [&json!("second"), &json!("applied")]);
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+        assert!(bridge.holds()[MAIN] == "print(2)" && bridge.holds()[UTIL] == "return 1" && agree(&observer, &bridge));
+    }
+
+    // The thread of a mock ends with the mock, which frees what it kept. The connection that ends
+    // it is no request and takes no write.
+    #[test]
+    fn a_mock_bridge_ends_with_its_scope_and_frees_what_it_kept() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        let metadata = json!({ "class": "ModuleScript" });
+        assert!(deliver(&mut link, false, &[wire("ReplicatedStorage/Kept.luau", "return 1", &metadata)]).is_ok());
+        assert_eq!(bridge.holds().len(), 1);
+        bridge.operations.lock().unwrap().push(json!({ "id": "waiting" }));
+        let (requests, operations, files) = (bridge.requests.clone(), bridge.operations.clone(), Arc::downgrade(&bridge.files));
+        drop(bridge);
+        // only these two clones are left, so the thread and all it held are gone
+        assert_eq!((Arc::strong_count(&requests), Arc::strong_count(&operations)), (1, 1));
+        assert!(files.upgrade().is_none());
+        assert_eq!(MockBridge::endpoints(&requests.lock().unwrap()), ["/changes"]);
+        assert_eq!(*operations.lock().unwrap(), [json!({ "id": "waiting" })]);
+
+        // a test that fails drops its mock while it unwinds: freed all the same, and no second panic
+        let mut kept = None;
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let bridge = MockBridge::start();
+            kept = Some(Arc::downgrade(&bridge.files));
+            std::panic::resume_unwind(Box::new("a failed assertion"));
+        }));
+        assert!(failed.is_err() && kept.is_some_and(|kept| kept.upgrade().is_none()));
+
+        // a request the mock cannot read panics its thread, and that fails the test the mock ends in
+        let bridge = MockBridge::start();
+        let mut empty = std::net::TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+        empty.shutdown(std::net::Shutdown::Write).unwrap();
+        empty.set_read_timeout(Some(PATIENCE)).unwrap();
+        // The mock closes a connection as it gives it up, so the end below cannot come before
+        // the panic. A read that only ran out of time would say nothing of the mock.
+        assert_eq!(empty.read(&mut [0]).ok(), Some(0));
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(bridge))).unwrap_err();
+        assert!(failure.downcast_ref::<String>().is_some_and(|message| message.starts_with(UNREAD)), "the mock ended with another failure");
+    }
+
+    // A request its peer never ends is being read when the fixture ends. The end interrupts that
+    // read and does not wait for the peer.
+    #[test]
+    fn the_end_of_a_fixture_interrupts_a_request_left_incomplete() {
+        let (told, heard) = std::sync::mpsc::channel();
+        let served = Served::start(std::net::TcpListener::bind("127.0.0.1:0").unwrap(), move |_, mut input| {
+            told.send("reading").unwrap();
+            // no end of the request ever comes; interrupted, this is an end or an error by the system
+            let _ = input.read_to_end(&mut Vec::new());
+            told.send("read").unwrap();
+        });
+        let mut peer = std::net::TcpStream::connect(("127.0.0.1", served.port)).unwrap();
+        peer.write_all(b"POST /changes HTTP/1.1\r\nContent-Length: 9\r\n\r\n{").unwrap();
+        assert_eq!(heard.recv_timeout(PATIENCE), Ok("reading"));
+        drop(served);
+        // the thread is over: its read ended, and the channel that `answer` held is closed
+        assert_eq!(heard.try_recv(), Ok("read"));
+        assert_eq!(heard.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        // the peer was there all the while, its request unfinished
+        drop(peer);
+    }
+
+    // A thread the end cannot interrupt is waited for, for a time, and then left behind. That
+    // fails the test the fixture ends in, unless the test is failing already: its failure stays.
+    #[test]
+    fn a_thread_that_outlasts_its_fixture_fails_the_test_and_hides_no_failure() {
+        for unwinding in [false, true] {
+            let (told, heard) = std::sync::mpsc::channel();
+            let (gate, shut) = std::sync::mpsc::channel::<()>();
+            let mut served = Served::start(std::net::TcpListener::bind("127.0.0.1:0").unwrap(), move |_, _| {
+                told.send(()).unwrap();
+                // not a read of the connection, so the end has nothing to interrupt
+                let _ = shut.recv();
+            });
+            // any time will do: the thread cannot end before `gate` goes
+            served.patience = Duration::from_millis(1);
+            let peer = std::net::TcpStream::connect(("127.0.0.1", served.port)).unwrap();
+            assert_eq!(heard.recv_timeout(PATIENCE), Ok(()));
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _served = served;
+                if unwinding {
+                    std::panic::resume_unwind(Box::new("the failure of the test"));
+                }
+            }))
+            .unwrap_err();
+            if unwinding {
+                assert_eq!(failure.downcast_ref::<&str>(), Some(&"the failure of the test"));
+            } else {
+                assert!(failure.downcast_ref::<String>().is_some_and(|message| message.starts_with(LEFT)));
+            }
+            // let go, the thread ends on its own: the channel that `answer` held closes
+            drop(gate);
+            assert_eq!(heard.recv_timeout(PATIENCE), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+            drop(peer);
+        }
+    }
+
+    #[test]
+    fn a_second_snapshot_copies_only_the_text_that_changed() {
+        let bridge = MockBridge::start();
+        let mut live = live(
+            "snapshot-again",
+            vec![script(101, "Script", 14, "Main", "print(1)"), script(102, "Script", 14, "Gone", "print('gone')"), script(103, "ModuleScript", 15, "Util", "return {}")],
+        );
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(3));
+        let (main, gone, util) = ("ServerScriptService/Main.legacy.luau", "ServerScriptService/Gone.legacy.luau", "ReplicatedStorage/Util.luau");
+        assert!(observer.sent.contains_key(gone));
+        let kept = observer.sent[util].0.as_ptr();
+
+        live.remote(vec![RepOp::ChangeProperty { id: 101, name: "Source".into(), value: P::String("print(2)".into()) }, RepOp::DeleteInstance { id: 102 }]);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        assert_eq!(observer.sent[util].0.as_ptr(), kept, "a text the bridge already had is not copied again");
+        assert_eq!(observer.sent[main].0, "print(2)");
+        assert!(!observer.sent.contains_key(gone) && agree(&observer, &bridge));
+    }
+
+    // Sends `deleted` to learn the bytes of its request. The next ones are as long while the
+    // request id keeps its digits.
+    fn deletion_bytes(link: &mut Bridge, bridge: &MockBridge, deleted: &[String]) -> usize {
+        assert!(matches!(link.delete(deleted), Ok(true)));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/changes"]);
+        assert_eq!(requests[0].2["deleted"], json!(deleted));
+        // written again it has the same members, so the same bytes
+        requests[0].2.to_string().len()
+    }
+
+    // The bridge answers 413 to a request over its limit, and every deleted path used to go in
+    // one request of any size.
+    #[test]
+    fn a_deletion_request_is_measured_to_the_byte_however_its_paths_escape() {
+        for unit in ["a", "\"\\", "\n\r\t\u{8}\u{c}", "\u{0}\u{1f}", "\u{7f}", "é€", "😀", "a\"é\\😀\n\u{1}"] {
+            let bridge = MockBridge::start();
+            let mut link = linked(&bridge);
+            let deleted = [format!("ReplicatedStorage/{}.luau", unit.repeat(9)), unit.to_string(), "ServerScriptService/Main.legacy.luau".to_string()];
+            let bytes = deletion_bytes(&mut link, &bridge, &deleted);
+            // a byte short on the observer's side: nothing is sent
+            link.limit_bodies(bytes - 1);
+            assert!(matches!(link.delete(&deleted), Ok(false)), "{unit:?}");
+            assert!(bridge.take().is_empty(), "{unit:?}");
+            // a byte short on the bridge's side: the request is as long as the observer counted
+            link.limit_bodies(bytes);
+            bridge.limit_bodies(bytes - 1);
+            let message = refusal(link.delete(&deleted));
+            assert!(message.starts_with("/changes: 413"), "{unit:?} {message}");
+            bridge.limit_bodies(bytes);
+            assert!(matches!(link.delete(&deleted), Ok(true)), "{unit:?}");
+            assert_eq!(bridge.take().last().unwrap().2["deleted"], json!(deleted), "{unit:?}");
+        }
+    }
+
+    // the envelope is part of the request: a longer request id or session is a longer request
+    #[test]
+    fn the_identifiers_of_a_deletion_request_count_toward_the_limit() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        let deleted = ["ReplicatedStorage/Util.luau".to_string(), "ServerScriptService/Main.legacy.luau".to_string()];
+        let bytes = deletion_bytes(&mut link, &bridge, &deleted);
+        link.limit_bodies(bytes);
+        bridge.limit_bodies(bytes);
+        // the tenth request of a session has an id one digit longer
+        let mut id = String::new();
+        for _ in 0..9 {
+            if id.ends_with("-r9") {
+                break;
+            }
+            assert!(matches!(link.delete(&deleted), Ok(true)), "{id}");
+            id = text_of(&bridge.take()[0].2, "request_id");
+        }
+        assert!(id.ends_with("-r9"), "{id}");
+        assert!(matches!(link.delete(&deleted), Ok(false)));
+        assert!(bridge.take().is_empty());
+        link.limit_bodies(bytes + 1);
+        assert!(refusal(link.delete(&deleted)).starts_with("/changes: 413"));
+        bridge.limit_bodies(bytes + 1);
+        assert!(matches!(link.delete(&deleted), Ok(true)));
+
+        // a longer tag is in the session and in the request id
+        let other = MockBridge::start();
+        let mut long = Bridge::new(other.port, "key".into(), 20, "link-of-a-longer-name".into());
+        long.new_snapshot();
+        assert!(long.post("/snapshot/start", json!({ "count": 0 })).is_ok() && long.post("/snapshot/finish", json!({})).is_ok());
+        other.take();
+        assert_eq!(deletion_bytes(&mut long, &other, &deleted), bytes + 2 * "-of-a-longer-name".len());
+    }
+
+    // the one deletion at the bridge's own number; the paths are only as long as it takes
+    #[test]
+    fn deletions_fill_a_request_to_768_kib_and_not_a_byte_more() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        // eight paths of `text` bytes in all
+        let fill = |text: usize| -> Vec<String> { (0..8).map(|index| "a".repeat(if index < 7 { 90_000 } else { text - 630_000 })).collect() };
+        let around = deletion_bytes(&mut link, &bridge, &fill(700_000)) - 700_000;
+        let most = 768 * 1024 - around;
+        assert!(matches!(link.delete(&fill(most)), Ok(true)));
+        assert_eq!(bridge.take()[0].2["deleted"].as_array().map(Vec::len), Some(8));
+        assert!(matches!(link.delete(&fill(most + 1)), Ok(false)));
+        assert!(bridge.take().is_empty());
+        // what the same paths met before they were measured
+        let message = refusal(link.post("/changes", json!({ "deleted": fill(most + 1) })));
+        assert!(message.starts_with("/changes: 413"), "{message}");
+    }
+
+    // A folder renamed over many scripts used to be one request of any size. Over 768 KiB the
+    // bridge answered 413, and the session was given up with no path removed.
+    #[test]
+    fn deletions_that_do_not_fit_a_request_go_as_a_snapshot_of_the_same_session() {
+        let bridge = MockBridge::start();
+        let mut live = live(
+            "mass-deletion",
+            vec![
+                named(100, "Folder", 14, "Systems"),
+                script(101, "Script", 100, "Main", "print(1)"),
+                script(102, "Script", 100, "Other", "print(2)"),
+                script(104, "Script", 100, "Gone", "print(3)"),
+                script(103, "ModuleScript", 15, "Util", "return {}"),
+            ],
+        );
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(4));
+        let session = bridge.take()[0].2["session"].clone();
+        let util = "ReplicatedStorage/Util.luau";
+        let keys = |bridge: &MockBridge| {
+            let mut keys: Vec<String> = bridge.holds().into_keys().collect();
+            keys.sort();
+            keys
+        };
+
+        // one path fits: the request the plugin sends
+        live.remote(vec![RepOp::DeleteInstance { id: 104 }]);
+        assert_eq!(observer.flush(&live.session, false).ok(), Some(1));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/changes"]);
+        assert_eq!(requests[0].2["deleted"], json!(["ServerScriptService/Systems/Gone.legacy.luau"]));
+        // room for that request with a longer id, and not for a second path
+        observer.bridge.limit_bodies(requests[0].2.to_string().len() + 8);
+
+        live.remote(vec![RepOp::ChangeProperty { id: 100, name: "Name".into(), value: P::String("Core".into()) }]);
+        assert_eq!(observer.flush(&live.session, false).ok(), Some(4));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/snapshot/start", "/snapshot/batch", "/snapshot/finish"]);
+        assert!(requests.iter().all(|(.., body)| body["session"] == session), "the session goes on");
+        assert_eq!(requests[0].2["count"], json!(3));
+        assert_eq!(keys(&bridge), paths(&[util, "ServerScriptService/Core/Main.legacy.luau", "ServerScriptService/Core/Other.legacy.luau"]));
+        assert!(observer.initialized && agree(&observer, &bridge) && observer.scanned_version == Some(live.session.doc.version));
+        assert_eq!(observer.flush(&live.session, true).ok(), Some(0));
+        assert!(bridge.take().is_empty());
+
+        // The snapshot that stands for the deletions fails at its end: the bridge has removed
+        // nothing, and the observer counts nothing as removed.
+        live.remote(vec![RepOp::ChangeProperty { id: 100, name: "Name".into(), value: P::String("Systems".into()) }]);
+        let (version, held) = (observer.scanned_version, bridge.holds());
+        bridge.fail("/snapshot/finish", 0, 500);
+        let message = refusal(observer.flush(&live.session, false));
+        assert!(message.starts_with("/snapshot/finish: 500"), "{message}");
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/snapshot/start", "/snapshot/batch", "/snapshot/finish"]);
+        assert!(bridge.holds() == held && agree(&observer, &bridge) && observer.scanned_version == version);
+
+        // what `run` does with a failure
+        let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+        observer.bridge.new_session();
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(3));
+        assert_eq!(keys(&bridge), paths(&[util, "ServerScriptService/Systems/Main.legacy.luau", "ServerScriptService/Systems/Other.legacy.luau"]));
+        assert!(agree(&observer, &bridge));
+    }
+
+    // the records are measured before the deletions are, whichever way those go
+    #[test]
+    fn a_record_the_bridge_would_refuse_stops_the_snapshot_that_stands_for_deletions() {
+        let bridge = MockBridge::start();
+        let mut live = live(
+            "oversized-mass-rename",
+            vec![named(100, "Folder", 14, "Systems"), script(101, "Script", 100, "Main", "print(1)"), script(102, "Script", 100, "Other", "print(2)")],
+        );
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        bridge.take();
+        // no deletion fits a request this small
+        observer.bridge.limit_bodies(64);
+
+        live.remote(vec![RepOp::ChangeProperty { id: 100, name: "Name".into(), value: P::String("Core".into()) }]);
+        let renamed = ["ServerScriptService/Core/Main.legacy.luau", "ServerScriptService/Core/Other.legacy.luau"];
+        let stored = renamed.map(|path| measured(&mut observer, &live.session, path).1);
+        let most = stored[0].max(stored[1]);
+        observer.bridge.limit_records(most - 1);
+        bridge.limit_records(most - 1);
+        let (version, held) = (observer.scanned_version, bridge.holds());
+        let message = refusal(observer.flush(&live.session, true));
+        assert!(message.contains("ServerScriptService/Core/") && message.contains("16 MB") && message.len() < 200, "{message}");
+        assert!(bridge.take().is_empty(), "no deletion and no snapshot");
+        assert!(bridge.holds() == held && agree(&observer, &bridge) && observer.scanned_version == version);
+
+        observer.bridge.limit_records(most);
+        bridge.limit_records(most);
+        assert_eq!(observer.flush(&live.session, true).ok(), Some(4));
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/snapshot/start", "/snapshot/batch", "/snapshot/finish"]);
+        assert!(bridge.holds().len() == 2 && renamed.iter().all(|path| bridge.holds().contains_key(*path)) && agree(&observer, &bridge));
+    }
+
+    // `apply` flushes before it reports: the bridge has the whole snapshot when the result goes
+    #[test]
+    fn a_write_is_reported_after_the_snapshot_that_stands_for_its_flush() {
+        let bridge = MockBridge::start();
+        let mut live = live(
+            "apply-mass-deletion",
+            vec![
+                named(100, "Folder", 14, "Systems"),
+                script(101, "Script", 100, "Main", "print(1)"),
+                script(102, "Script", 100, "Other", "print(2)"),
+                script(103, "ModuleScript", 15, "Util", "return {}"),
+            ],
+        );
+        live.confirm_commits();
+        let mut observer = observer(bridge.port);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(3));
+        bridge.take();
+        // no deletion fits a request this small
+        observer.bridge.limit_bodies(64);
+        let util = "ReplicatedStorage/Util.luau";
+        let identity = observer.sent[util].1["instance_id"].clone();
+
+        live.remote(vec![RepOp::ChangeProperty { id: 100, name: "Name".into(), value: P::String("Core".into()) }]);
+        bridge.operations.lock().unwrap().push(json!({ "id": "write", "instance_id": identity, "path": util, "baseline": "return {}", "source": "return 1" }));
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &live.root.join("stop")), Ok(None)));
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/heartbeat", "/snapshot/start", "/snapshot/batch", "/snapshot/finish", "/operation/result"]);
+        assert!(requests.iter().all(|(.., body)| body["session"] == requests[0].2["session"]));
+        assert_eq!([&requests[4].2["id"], &requests[4].2["outcome"]], [&json!("write"), &json!("applied")]);
+        assert!(bridge.holds().len() == 3 && bridge.holds()[util] == "return 1" && bridge.holds().contains_key("ServerScriptService/Core/Main.legacy.luau"));
+        assert!(agree(&observer, &bridge));
+    }
+
+    // The bridge answers every inventory request `"ok": true`. An empty object, a null or an `ok`
+    // that is no boolean used to count as the request taken.
+    #[test]
+    fn an_inventory_request_counts_only_on_the_bridges_own_ok() {
+        let bridge = MockBridge::start();
+        let mut link = linked(&bridge);
+        // in an order the mock takes again and again: changes to a whole snapshot, then a new one
+        let requests = [
+            ("/changes", json!({ "deleted": [] })),
+            ("/record/chunk", json!({ "endpoint": "/changes", "transfer": "t", "position": 1, "total": 2, "text": "{" })),
+            ("/snapshot/start", json!({ "count": 0 })),
+            ("/snapshot/batch", json!({ "scripts": [] })),
+            ("/snapshot/finish", json!({})),
+        ];
+        let (invalid, unconfirmed) = ("invalid server response", "the bridge did not confirm the request");
+        let answers = [
+            ("", invalid),
+            ("{", invalid),
+            ("null", invalid),
+            ("true", invalid),
+            ("1", invalid),
+            ("\"ok\"", invalid),
+            ("[{\"ok\":true}]", invalid),
+            ("{}", unconfirmed),
+            ("{\"epoch\":0}", unconfirmed),
+            ("{\"ok\":null}", unconfirmed),
+            ("{\"ok\":1}", unconfirmed),
+            ("{\"ok\":\"true\"}", unconfirmed),
+            ("{\"okay\":true}", unconfirmed),
+        ];
+        for (answer, reason) in answers {
+            for (endpoint, payload) in &requests {
+                bridge.answer(endpoint, 0, answer);
+                assert_eq!(refusal(link.post(endpoint, payload.clone())), format!("{endpoint}: {reason}"), "{answer}");
+            }
+        }
+        for (endpoint, payload) in &requests {
+            bridge.answer(endpoint, 0, "{\"ok\":false}");
+            assert_eq!(refusal(link.post(endpoint, payload.clone())), format!("bridge rejected {endpoint}"));
+        }
+        // an epoch that is not the session's asks for a snapshot, whatever else the answer says
+        bridge.answer("/changes", 0, "{\"ok\":true,\"epoch\":1}");
+        assert!(matches!(link.post("/changes", json!({ "deleted": [] })), Err(Failure::SnapshotRequired)));
+        // the bridge's own answer
+        for (endpoint, payload) in &requests {
+            assert!(link.post(endpoint, payload.clone()).is_ok(), "{endpoint}");
+        }
+
+        // The other requests keep the plugin's rule, an object that does not say `"ok": false`:
+        // the bridge answers a piece of an operation without an `ok`.
+        bridge.answer("/operation/chunk", 0, "{\"id\":\"write\",\"position\":1,\"total\":1,\"text\":\"{}\"}");
+        let piece = link.post("/operation/chunk", json!({ "id": "write", "position": 1 })).ok();
+        assert_eq!(piece.map(|piece| piece["text"].clone()), Some(json!("{}")));
+        for endpoint in ["/heartbeat", "/operation/chunk", "/operation/result"] {
+            bridge.answer(endpoint, 0, "{\"complete\":true}");
+            assert!(link.post(endpoint, json!({ "id": "write" })).is_ok(), "{endpoint}");
+            bridge.answer(endpoint, 0, "null");
+            assert_eq!(refusal(link.post(endpoint, json!({ "id": "write" }))), format!("{endpoint}: {invalid}"));
+            bridge.answer(endpoint, 0, "{\"ok\":false}");
+            assert_eq!(refusal(link.post(endpoint, json!({ "id": "write" }))), format!("bridge rejected {endpoint}"));
+        }
+    }
+
+    #[test]
+    fn what_the_bridge_did_not_confirm_is_not_counted_as_sent_and_a_fresh_session_recovers() {
+        let bridge = MockBridge::start();
+        let mut live = live("unconfirmed", vec![script(101, "Script", 14, "Main", "print(1)"), script(103, "ModuleScript", 15, "Util", "return {}")]);
+        let mut observer = observer(bridge.port);
+        // what `run` does with a failure
+        let renew = |observer: &mut Observer| {
+            let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+            observer.bridge.new_session();
+        };
+        // each request of the first snapshot in turn; the bridge has all of it at the last one
+        for endpoint in ["/snapshot/start", "/snapshot/batch", "/snapshot/finish"] {
+            bridge.answer(endpoint, 0, "{}");
+            assert_eq!(refusal(observer.snapshot(&live.session)), format!("{endpoint}: the bridge did not confirm the request"));
+            assert!(!observer.initialized && observer.sent.is_empty() && observer.scanned_version.is_none(), "{endpoint}");
+            renew(&mut observer);
+        }
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(2));
+        assert!(observer.initialized && agree(&observer, &bridge));
+        bridge.take();
+        let (main, util, kept) = ("ServerScriptService/Main.legacy.luau", "ReplicatedStorage/Util.luau", "ReplicatedStorage/Kept.luau");
+
+        // the deletion is confirmed and the record after it is not
+        live.remote(vec![RepOp::DeleteInstance { id: 101 }, RepOp::ChangeProperty { id: 103, name: "Source".into(), value: P::String("return 1".into()) }]);
+        let version = observer.scanned_version;
+        bridge.answer("/changes", 1, "{}");
+        assert_eq!(refusal(observer.flush(&live.session, false)), "/changes: the bridge did not confirm the request");
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/changes", "/changes"]);
+        assert!(!observer.sent.contains_key(main) && observer.sent[util].0 == "return {}" && bridge.holds()[util] == "return 1");
+        assert!(observer.scanned_version == version && version != Some(live.session.doc.version));
+        renew(&mut observer);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(1));
+        assert!(observer.sent[util].0 == "return 1" && agree(&observer, &bridge));
+        bridge.take();
+
+        // the deletion itself is not confirmed: the record after it is not sent
+        live.remote(vec![RepOp::DeleteInstance { id: 103 }]);
+        local(&mut live.session, "ReplicatedStorage", "Kept", "return 3");
+        let version = observer.scanned_version;
+        bridge.answer("/changes", 0, "null");
+        assert_eq!(refusal(observer.flush(&live.session, true)), "/changes: invalid server response");
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/changes"]);
+        assert!(observer.sent.contains_key(util) && !observer.sent.contains_key(kept) && observer.scanned_version == version);
+        renew(&mut observer);
+        assert_eq!(observer.snapshot(&live.session).ok(), Some(1));
+        assert!(observer.sent.len() == 1 && observer.sent[kept].0 == "return 3" && agree(&observer, &bridge));
+    }
+
+    // `run`'s own recovery: the refused session is given up, a pause follows, a fresh session sends the snapshot
+    #[test]
+    fn a_refused_snapshot_goes_again_from_a_fresh_session_after_the_pause() {
+        let bridge = MockBridge::start();
+        let mut live = live("recovery", vec![script(101, "Script", 14, "Main", "print(1)"), script(103, "ModuleScript", 15, "Util", "return {}")]);
+        let mut observer = observer(bridge.port);
+        std::fs::create_dir_all(&*live.root).unwrap();
+        let stop = live.root.join("stop");
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        bridge.fail("/snapshot/batch", 0, 500);
+        let (seen, flag) = (bridge.requests.clone(), stop.clone());
+        let watcher = std::thread::spawn(move || {
+            let started = Instant::now();
+            // a minute ends a run that never recovers
+            while started.elapsed() < Duration::from_secs(60) && !seen.lock().unwrap().iter().any(|(endpoint, ..)| endpoint.as_str() == "/snapshot/finish") {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::fs::write(&flag, b"").unwrap();
+        });
+        let started = Instant::now();
+        let end = crate::run(&mut live.session, &mut observer, &mut status, &stop, None);
+        watcher.join().unwrap();
+        assert!(matches!(end, crate::Ended::Stopped));
+        assert!(started.elapsed() >= Duration::from_secs(2), "the first failure pauses for two seconds");
+        let requests = bridge.take();
+        let endpoints = MockBridge::endpoints(&requests);
+        assert!(
+            endpoints.starts_with(&["/snapshot/start", "/snapshot/batch", "/disconnect", "/snapshot/start", "/snapshot/batch", "/snapshot/finish"]),
+            "{endpoints:?}"
+        );
+        let session = |index: usize| requests[index].2["session"].as_str().unwrap();
+        assert_eq!((session(1), session(2)), (session(0), session(0)), "the refused session is the one given up");
+        assert_ne!(session(3), session(0));
+        assert_eq!((session(4), session(5)), (session(3), session(3)));
+        assert!(observer.initialized && observer.sent.len() == 2 && agree(&observer, &bridge));
+        assert_eq!(status.value["bridge_error"], Value::Null);
+    }
+
+    // how long the end of a `Served` waits for its thread, and a test for a signal of its own
+    const PATIENCE: Duration = Duration::from_secs(5);
+    // what a `Served` panics with when its thread outlasts that
+    const LEFT: &str = "a served thread did not end";
+
+    type Serving = Mutex<(bool, std::sync::Weak<std::net::TcpStream>)>;
+
+    struct Input<'a>(&'a std::net::TcpStream, &'a Serving);
+
+    impl Read for Input<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                match self.0.read(buf) {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                        if self.1.lock().unwrap().0 {
+                            return Ok(0);
+                        }
+                    }
+                    result => return result,
+                }
+            }
+        }
+    }
+
+    // A listener answered on a thread that ends with this value. Dropping it ends a read that
+    // waits for the rest of a request, frees the port and all that `answer` held, and fails the
+    // test with the panic of the thread, or for a thread that did not end.
+    struct Served {
+        port: u16,
+        // the port is this value's own until it is gone, so its last connection reaches no other listener
+        _listener: std::net::TcpListener,
+        // (ending, the connection being answered)
+        state: Arc<Serving>,
+        // closes when the thread ends, whatever ended it
+        ended: Receiver<()>,
+        // how long the end waits for that
+        patience: Duration,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Served {
+        fn start(listener: std::net::TcpListener, mut answer: impl FnMut(&std::net::TcpStream, Input<'_>) + Send + 'static) -> Served {
+            let port = listener.local_addr().unwrap().port();
+            let accepting = listener.try_clone().unwrap();
+            let state: Arc<Serving> = Default::default();
+            let (shared, (alive, ended)) = (state.clone(), std::sync::mpsc::channel::<()>());
+            let thread = std::thread::spawn(move || {
+                let _alive = alive;
+                for stream in accepting.incoming() {
+                    let mut now = shared.lock().unwrap();
+                    // seen before any read: the connection that wakes `accept` at the end is no request
+                    if now.0 {
+                        break;
+                    }
+                    // a connection that did not arrive is no request either
+                    let Ok(stream) = stream else { continue };
+                    // what the end shuts down; it closes with the answer, and with a panic too
+                    // On Windows, shutdown can leave a blocking recv in progress.
+                    #[cfg(windows)]
+                    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+                    let held = Arc::new(stream);
+                    now.1 = Arc::downgrade(&held);
+                    drop(now);
+                    answer(&held, Input(&held, &shared));
+                }
+            });
+            Served { port, _listener: listener, state, ended, patience: PATIENCE, thread: Some(thread) }
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let Some(thread) = self.thread.take() else { return };
+            {
+                // a thread that panicked under the lock is ending all the same
+                let mut now = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                now.0 = true;
+                // this fails when the peer is gone already, and then no read waits for it
+                if let Some(stream) = now.1.upgrade() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            // `accept` only returns for a connection, so one is made, and kept until the thread saw it
+            let woken = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)), PATIENCE);
+            if self.ended.recv_timeout(self.patience) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+                // never a second panic while the test unwinds from its own
+                if let Err(panic) = thread.join()
+                    && !std::thread::panicking()
+                {
+                    std::panic::resume_unwind(panic);
+                }
+            } else if !std::thread::panicking() {
+                // nothing ends a thread from outside: it is left behind, and the test fails for it
+                panic!("{LEFT} in {:?}; waking it: {:?}", self.patience, woken.err());
+            }
+        }
+    }
+
+    // answers ok and keeps nothing, so a measurement is the observer's own work
+    fn sink() -> Served {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Served::start(listener, |mut stream, input| {
+            let mut reader = BufReader::new(input);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((_, value)) = header.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-length")) {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}");
+        })
+    }
+
+    // cargo test --release -- --ignored --nocapture snapshot_cost
+    // SW_SCRIPTS scripts (default 2000, at least 100). This test, `sink`, `Served`, `PATIENCE` and
+    // `LEFT` use nothing newer than `scan_cost` does, so they also build against an older observer
+    // for a comparison.
+    #[test]
+    #[ignore]
+    fn snapshot_cost() {
+        let scripts: usize = std::env::var("SW_SCRIPTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+        let mut live = live("snapshot-bench", big_place(scripts, 0));
+        // started before the first timed call and ended after the last one
+        let sink = sink();
+        let mut observer = observer(sink.port);
+        let (first, count) = best(1, || observer.snapshot(&live.session).ok());
+        println!("snapshot of {count:?} scripts: {first:?}");
+        let (again, _) = best(3, || observer.snapshot(&live.session).ok());
+        println!("the same snapshot again: {again:?}");
+        // ids 1002 to 1026 are the scripts of the first folder `big_place` makes
+        live.remote((1002..=1026).map(|id| RepOp::ChangeProperty { id, name: "Source".into(), value: P::String(format!("-- edited {id}\n{}", "local value = 1\n".repeat(150))) }).collect());
+        let (flush, sent) = best(1, || observer.flush(&live.session, true).ok());
+        println!("flush of {sent:?} changed scripts: {flush:?}");
     }
 }
 

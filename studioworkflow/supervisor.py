@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
@@ -10,13 +11,64 @@ import sys
 import threading
 import time
 
-from .bridge import lock_file
+from .bridge import atomic_write, lock_file
 from .installation import module_environment
 
 
 MAX_LOG_BYTES = 5_000_000
 RESTART_DELAY = 5
 POLL_INTERVAL = 0.5
+CHILD_WAIT = 8
+READER_WAIT = 2
+TASKKILL_TIMEOUT = 2
+
+
+class SelectiveStopError(RuntimeError):
+    """Shutdown failed after accepting this installation's stop request."""
+
+
+@contextmanager
+def _stop_guard(path, *, wait=True):
+    # Serialize publication with taking the lifetime lock and clearing a stale request.
+    with path.with_name("supervisor.stop.lock").open("a+b") as guard:
+        deadline = time.monotonic() + POLL_INTERVAL
+        while True:
+            try:
+                lock_file(guard, blocking=False)
+                break
+            except BlockingIOError as error:
+                if not wait:
+                    yield False
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Supervisor stop lock is busy") from error
+                time.sleep(min(remaining, 0.01))
+        yield True
+
+
+def request_stop(path, installation_id):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _stop_guard(path):
+        atomic_write(path, installation_id)
+
+
+def _matching_stop(path, installation_id):
+    try:
+        with path.open("rb") as marker:
+            if marker.read(len(installation_id) + 1) != installation_id.encode("ascii"):
+                return None
+            stat = path.stat()
+            return stat.st_ino, stat.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _clear_accepted_stop(path, installation_id, accepted):
+    with _stop_guard(path, wait=False) as acquired:
+        if acquired and _matching_stop(path, installation_id) == accepted:
+            path.unlink(missing_ok=True)
 
 
 class RotatingLog:
@@ -36,23 +88,111 @@ class RotatingLog:
                     stream.write(chunk)
 
 
-def terminate(child, *, force=False):
+def _force_windows(child, log):
+    start = time.monotonic()
+    deadline = start + CHILD_WAIT
+    helper_deadline = start + TASKKILL_TIMEOUT + 1
+
+    helper_error = None
+
+    # Keep the original process handle alive while taskkill uses its PID.
+    def kill_tree():
+        nonlocal helper_error
+        try:
+            if child.poll() is not None:
+                return
+            if time.monotonic() >= helper_deadline:
+                helper_error = "taskkill startup timed out"
+                return
+            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=TASKKILL_TIMEOUT, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            helper_error = f"taskkill failed ({error})"
+
+    # On Windows run() can still wait for the helper after its timeout.
+    helper = threading.Thread(target=kill_tree, daemon=True)
     try:
-        if os.name == "nt":
-            if force:
-                subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                if child.poll() is None:
-                    child.kill()
-            else:
-                try:
-                    child.send_signal(signal.CTRL_BREAK_EVENT)
-                except (AttributeError, OSError):
-                    child.terminate()
-        else:
-            os.killpg(child.pid, signal.SIGKILL if force else signal.SIGTERM)
-    except ProcessLookupError:
+        helper.start()
+        helper.join(timeout=max(0, helper_deadline - time.monotonic()))
+    except (OSError, RuntimeError) as error:
+        helper_error = f"Could not start taskkill worker ({error})"
+
+    errors = []
+    try:
+        if child.poll() is None:
+            child.kill()
+    except OSError as error:
+        errors.append(f"Direct termination failed ({error})")
+    exit_error = None
+    try:
+        child.wait(timeout=max(0, deadline - time.monotonic()))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        exit_error = error
+        try:
+            if child.poll() is not None:
+                exit_error = None
+        except OSError as poll_error:
+            errors.append(f"Exit check failed ({poll_error})")
+
+    pending = helper.is_alive()
+    if pending:
+        errors.insert(0, "taskkill completion unconfirmed")
+    elif helper_error:
+        errors.insert(0, helper_error)
+    if exit_error is not None:
+        errors.append(f"Bridge exit unconfirmed ({exit_error})")
+    if pending or exit_error is not None:
+        raise RuntimeError(". ".join(errors)) from exit_error
+    if errors and log is not None:
+        log.write(". ".join(errors) + ". Bridge process exited.\n")
+
+
+def terminate(child, *, force=False, log=None):
+    if child.poll() is not None:
+        return
+    if os.name == "nt":
+        if force:
+            return _force_windows(child, log)
+        try:
+            try:
+                child.send_signal(signal.CTRL_BREAK_EVENT)
+            except (AttributeError, OSError):
+                child.terminate()
+        except ProcessLookupError:
+            pass
+        return
+
+    # Only this thread reaps the session leader. An exit after the last poll
+    # leaves its PID reserved until wait(), even if the group still has members.
+    pid = child.pid
+    try:
+        owns_group = pid > 1 and os.getpgid(pid) == pid and os.getsid(pid) == pid
+        if child.poll() is not None:
+            return
+        if not owns_group:
+            raise RuntimeError("Bridge exit unconfirmed: child no longer leads its own session and group")
+        os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)
+    except OSError as error:
+        if child.poll() is None:
+            raise RuntimeError(f"Bridge exit unconfirmed: could not signal its process group ({error})") from error
+
+
+def _stop_child(child, log):
+    terminate(child)
+    try:
+        child.wait(timeout=CHILD_WAIT)
+        return
+    except subprocess.TimeoutExpired:
         pass
+    if os.name == "nt":
+        return terminate(child, force=True, log=log)
+    terminate(child, force=True)
+    try:
+        child.wait(timeout=CHILD_WAIT)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        if child.poll() is None:
+            raise RuntimeError(f"Bridge exit unconfirmed ({error})") from error
 
 
 def _drain(stream, log):
@@ -67,38 +207,68 @@ def _drain(stream, log):
         stream.close()
 
 
+def _join_reader(reader, log, *, already_waited=False):
+    if reader.ident is None:
+        return
+    if not already_waited:
+        reader.join(timeout=READER_WAIT)
+    if reader.is_alive():
+        error = RuntimeError("Bridge log reader exit unconfirmed")
+        try:
+            log.write(f"{error}.\n")
+        except OSError as log_error:
+            error.add_note(f"Could not write supervisor log: {log_error!r}")
+        raise error
+
+
 def run(workspace, *, stopped=None):
     workspace.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     stop_path = workspace.state / "supervisor.stop"
-    lock = (workspace.state / "supervisor.lock").open("a+b")
-    try:
-        lock_file(lock, blocking=False)
-    except BlockingIOError:
-        lock.close()
-        return False
-    except BaseException:
-        lock.close()
-        raise
-    stop_path.unlink(missing_ok=True)
     supervisor_log = RotatingLog(workspace.state / "supervisor.log")
     server_log = RotatingLog(workspace.state / "serve.log")
     stopped = stopped if stopped is not None else threading.Event()
     old_handlers = {}
-    if threading.current_thread() is threading.main_thread():
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            old_handlers[signum] = signal.signal(signum, lambda signum, frame: stopped.set())
     child = None
     reader = None
     retry_at = 0
+    accepted = None
+    errors = []
+    lock = (workspace.state / "supervisor.lock").open("a+b")
     try:
-        while not stopped.is_set() and not stop_path.exists():
+        with _stop_guard(stop_path):
+            try:
+                lock_file(lock, blocking=False)
+            except BlockingIOError:
+                return False
+            installation_id = workspace.config["installation_id"]
+            if _matching_stop(stop_path, installation_id) is not None:
+                stop_path.unlink(missing_ok=True)
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                old_handlers[signum] = signal.signal(signum, lambda signum, frame: stopped.set())
+        while not stopped.is_set():
+            if stop_path.exists():
+                with _stop_guard(stop_path, wait=False) as acquired:
+                    if acquired:
+                        marker = _matching_stop(stop_path, installation_id)
+                        if stopped.is_set():
+                            break
+                        if marker is not None:
+                            accepted = marker
+                            break
             if child is not None and child.poll() is not None:
-                supervisor_log.write(f"Bridge exited with code {child.returncode}; restarting in {RESTART_DELAY} seconds.\n")
-                terminate(child)
-                if reader is not None:
-                    reader.join(timeout=2)
+                exit_code = child.returncode
                 child = None
-                reader = None
+                reader.join(timeout=READER_WAIT)
+                supervisor_log.write(f"Bridge exited with code {exit_code}.\n")
+                # Check stops received during the join before deciding whether to restart.
+                continue
+            if child is None and reader is not None:
+                try:
+                    _join_reader(reader, supervisor_log, already_waited=True)
+                finally:
+                    reader = None
+                supervisor_log.write(f"Restarting bridge in {RESTART_DELAY} seconds.\n")
                 retry_at = time.monotonic() + RESTART_DELAY
             if child is None and time.monotonic() >= retry_at:
                 command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "serve"]
@@ -115,20 +285,29 @@ def run(workspace, *, stopped=None):
                     reader = threading.Thread(target=_drain, args=(child.stdout, server_log), daemon=True)
                     reader.start()
             stopped.wait(POLL_INTERVAL)
+    except BaseException as error:
+        errors.append(error)
     finally:
-        try:
-            if child is not None:
-                terminate(child)
-                try:
-                    child.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    terminate(child, force=True)
-                    child.wait(timeout=8)
-            if reader is not None:
-                reader.join(timeout=2)
-        finally:
-            for signum, handler in old_handlers.items():
-                signal.signal(signum, handler)
-            stop_path.unlink(missing_ok=True)
-            lock.close()
+        def cleanup(action, *args, **kwargs):
+            try:
+                action(*args, **kwargs)
+            except BaseException as error:
+                errors.append(error)
+
+        if child is not None:
+            cleanup(_stop_child, child, supervisor_log)
+        if reader is not None:
+            cleanup(_join_reader, reader, supervisor_log, already_waited=child is None)
+        for signum, handler in old_handlers.items():
+            cleanup(signal.signal, signum, handler)
+        if accepted is not None:
+            cleanup(_clear_accepted_stop, stop_path, installation_id, accepted)
+        cleanup(lock.close)
+        if errors:
+            primary = errors[0]
+            for secondary in errors[1:]:
+                primary.add_note(f"Supervisor cleanup failed: {secondary!r}")
+            if accepted is not None and isinstance(primary, Exception):
+                raise SelectiveStopError(". ".join(map(str, errors))) from primary
+            raise primary
     return True

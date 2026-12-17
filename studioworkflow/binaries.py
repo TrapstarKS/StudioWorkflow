@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
+import stat
 
 from . import prebuilt
 
@@ -30,10 +32,17 @@ STAMP = ".studioworkflow-built"
 
 
 def on_path(name):
-    """Absolute PATH entries only. Windows would otherwise search the current folder first."""
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
-        if directory and Path(directory).is_absolute() and (Path(directory) / name).is_file():
-            return Path(directory) / name
+    """Look up the exact filename in explicit absolute PATH entries only."""
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / name
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate  # rustup needs the original cargo link name.
+        except OSError:
+            continue
     return None
 
 
@@ -41,19 +50,26 @@ def file_name(name):
     return f"{name}.exe" if os.name == "nt" else name
 
 
+def configured_target(repository):
+    configured = os.environ.get("CARGO_TARGET_DIR")
+    if configured:
+        # A relative build folder belongs to the checkout, never the MCP client's game folder.
+        return Path(repository or REPOSITORY) / configured
+    return None
+
+
 def target_folders(repository=None):
     """tc/target is searched for every binary because older checkouts built rbx_query and luau_check there."""
     root = Path(repository or REPOSITORY)
     folders = [root / crate / "target" for crate in ("tc", "tools")]
-    configured = os.environ.get("CARGO_TARGET_DIR")
-    if configured and Path(configured) not in folders:
-        folders.append(Path(configured))
+    configured = configured_target(root)
+    if configured and configured not in folders:
+        folders.append(configured)
     return folders
 
 
 def build_folder(repository=None, crate="tc"):
-    configured = os.environ.get("CARGO_TARGET_DIR")
-    target = Path(configured) if configured else Path(repository or REPOSITORY) / crate / "target"
+    target = configured_target(repository) or Path(repository or REPOSITORY) / crate / "target"
     return target / "release"
 
 
@@ -63,11 +79,11 @@ def built(name, repository=None):
     for folder in target_folders(repository):
         candidate = folder / "release" / file_name(name)
         try:
-            modified = candidate.stat().st_mtime
+            info = candidate.stat()
         except OSError:
             continue
-        if newest is None or modified > newest[1]:
-            newest = (candidate, modified)
+        if stat.S_ISREG(info.st_mode) and (newest is None or info.st_mtime > newest[1]):
+            newest = (candidate, info.st_mtime)
     return newest
 
 
@@ -98,23 +114,30 @@ def build_hint(repository=None, binary=None):
     crate = CRATES.get(binary, "tc")
     manifest = Path(repository or REPOSITORY) / crate / "Cargo.toml"
     only = f" --bin {binary}" if binary else ""
-    return (f'run: cargo build --release --manifest-path "{manifest}"{only} '
+    return (f'run: cargo build --locked --release -j 1 --manifest-path "{manifest}"{only} '
             f"(builds into {build_folder(repository, crate)})")
 
 
 def cargo_binary(name, repository=None, search=on_path, hint=None):
-    override = os.environ.get(OVERRIDES[name])
+    variable = OVERRIDES[name]
+    override = os.environ.get(variable)
     if override:
-        return Path(override)
-    packaged = prebuilt.installed(file_name(name))
+        path = Path(override)
+        if not path.is_absolute():
+            raise RuntimeError(f"Set {variable} to an absolute path to the executable or unset it for automatic discovery.")
+        return path
+    packaged = prebuilt.installed(file_name(name), fresh=True)
     if packaged:
         return packaged
     found = built(name, repository)
     if found:
         return found[0]
-    found = search(file_name(name))
+    # shutil.which may implicitly consider the current directory on Windows.
+    found = (on_path if search is shutil.which else search)(file_name(name))
     if found:
         return Path(found)
     needs = f". {PRIVATE_ENGINE}" if CRATES[name] == "tc" else ""
-    windows = "On Windows x64 run python -m studioworkflow.prebuilt in the setup venv. " if os.name == "nt" else ""
-    raise RuntimeError(f"{name} is not built; {windows}{hint or build_hint(repository, name)}{needs}")
+    setup = ""
+    if prebuilt.host_target():
+        setup = "Run python -m studioworkflow.prebuilt in the setup venv for available tools. "
+    raise RuntimeError(f"{name} is not built; {setup}{hint or build_hint(repository, name)}{needs}")

@@ -1,72 +1,343 @@
-"""Install the matching Windows tools in the setup virtual environment."""
+"""Install verified native tools in the setup virtual environment."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, replace
+from functools import lru_cache
 import hashlib
 import http.client
-import io
+import json
 import os
+from pathlib import Path
 import platform
-import shutil
+import re
+import stat
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
-from pathlib import Path
+import zlib
 
-ASSET = "StudioWorkflow-windows-x64.zip"
-URL = f"https://github.com/TrapstarKS/StudioWorkflow/releases/download/v1.1.0/{ASSET}"
-SHA256 = "1b78b3208612f1407044abee3f2eed6faace0c2ea7465df4e053eb5ea815d024"
-FILES = ("studioworkflow-tc.exe", "play_test.exe", "rbx_query.exe", "luau_check.exe")
+from . import __version__
+
+TOOLS = ("studioworkflow-tc", "play_test", "rbx_query", "luau_check")
 LIMIT = 128 * 1024 * 1024
+DOWNLOAD_SECONDS = 300
+MEMBER_LIMIT = 256 * 1024 * 1024
+TOTAL_LIMIT = 512 * 1024 * 1024
+MANIFEST_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST"
+PIN_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256"
+ZIP_ENV = "STUDIOWORKFLOW_PREBUILT_ZIP"
 
 
-def directory():
-    return Path(sys.prefix) / "studioworkflow-bin" / SHA256
+@dataclass(frozen=True)
+class Manifest:
+    version: str
+    target: str
+    sha256: str
+    files: dict[str, str] | None
+
+    @property
+    def names(self):
+        return tuple(name + ".exe" for name in TOOLS) if self.target == "windows-x64" else TOOLS
+
+    @property
+    def asset(self):
+        return f"StudioWorkflow-{self.target}.zip"
+
+    @property
+    def url(self):
+        return f"https://github.com/TrapstarKS/StudioWorkflow/releases/download/v{self.version}/{self.asset}"
 
 
-def installed(filename):
-    if sys.prefix != sys.base_prefix and os.name == "nt":
-        path = directory() / filename
-        if path.is_file():
-            return path
+# This release pinned only the ZIP. Derive its file checksums during verified extraction.
+WINDOWS_110 = Manifest("1.1.0", "windows-x64",
+                       "1b78b3208612f1407044abee3f2eed6faace0c2ea7465df4e053eb5ea815d024", None)
+WINDOWS_120 = Manifest("1.2.0", "windows-x64",
+                       "095e47f9f0e1d94b5fc9fab606813bda18c478a030250e50b7a56585b7c41725", {
+                           "luau_check.exe": "4a5f00bea6af14a26c698cb9552962576b2a6d3499c072d9f018f0009e4c6c80",
+                           "play_test.exe": "9b2d32b7f7bee230c81d674b69ad370d756eb744a9aae99f04c061c8cffcfd49",
+                           "rbx_query.exe": "a23bcd7e77565e37a65d314448979fc405f3ea4c4006b4e2654b2c885fc43f9a",
+                           "studioworkflow-tc.exe": "a8a2e832bf3ff91bfa7d0fd0eaf368f7f0aafeadb926ccb6236c4e7fe12ae1b8",
+                       })
+RELEASES = {(release.version, release.target): release for release in (WINDOWS_110, WINDOWS_120)}
+
+
+def host_target():
+    machine = platform.machine().lower()
+    if sys.platform == "win32" and machine in ("amd64", "x86_64"):
+        return "windows-x64"
+    if sys.platform == "darwin":
+        if machine in ("arm64", "aarch64"):
+            return "macos-arm64"
+        if machine == "x86_64":
+            return "macos-x64"
     return None
 
 
-def install(folder, archive=None):
-    if all((folder / name).is_file() for name in FILES):
-        return
-    if folder.exists():
-        raise ValueError(f"Incomplete installation. Close the tools and remove {folder} before retrying.")
-    with archive.open("rb") if archive else urllib.request.urlopen(URL, timeout=60) as source:
-        data = source.read(LIMIT + 1)
-    if len(data) > LIMIT or hashlib.sha256(data).hexdigest() != SHA256:
-        raise ValueError(f"SHA-256 mismatch for {ASSET}. No tools installed.")
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate manifest key")
+    return result
+
+
+def _read_json(path, pin=None):
+    with path.open("rb") as source:
+        data = source.read(8193)
+    if len(data) > 8192:
+        raise ValueError("Manifest exceeds 8 KiB")
+    if pin is not None and hashlib.sha256(data).hexdigest() != pin:
+        raise ValueError("Local manifest SHA-256 mismatch")
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+
+
+def _check_files(files, names):
+    if not isinstance(files, dict) or set(files) != set(names) or not all(map(_digest, files.values())):
+        raise ValueError("Expected SHA-256 checksums for exactly the four native tools")
+
+
+def selected(target):
+    path, pin = os.environ.get(MANIFEST_ENV), os.environ.get(PIN_ENV)
+    if not path and not pin:
+        return RELEASES.get((__version__, target)) if target else None
+    if sys.prefix == sys.base_prefix:
+        raise ValueError("Run with the Python interpreter in the setup virtual environment "
+                         f"or unset both {MANIFEST_ENV} and {PIN_ENV}")
+    if not target or not path or not Path(path).is_absolute() or not _digest(pin):
+        raise ValueError(f"Local tools need a supported host, an absolute {MANIFEST_ENV} and a trusted {PIN_ENV}")
+    data = _read_json(Path(path), pin)
+    if not isinstance(data, dict) or set(data) != {"version", "target", "sha256", "files"}:
+        raise ValueError("Invalid local manifest format")
+    release = Manifest(**data)
+    if release.version != __version__ or release.target != target or not _digest(release.sha256):
+        raise ValueError(f"Expected version {__version__}, target {target} and a ZIP SHA-256")
+    _check_files(release.files, release.names)
+    return release
+
+
+def directory(release):
+    return Path(sys.prefix) / "studioworkflow-bin" / release.target / release.sha256
+
+
+def _stat(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Unexpected link in native tools: {path}")
+    return info
+
+
+def _present(folder):
+    try:
+        for path in (folder.parent.parent, folder.parent, folder):
+            if not stat.S_ISDIR(_stat(path).st_mode):
+                raise ValueError(f"Expected a directory: {path}")
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _file_hash(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=8)
+def _probe_hash(path, fingerprint):
+    # Status checks can probe the same observer once per place. Launches always rehash.
+    return _file_hash(path)
+
+
+def _verify(folder, release, names, *, fresh=True):
+    files = release.files
+    if files is None:
+        receipt = folder / "checksums.json"
+        if not stat.S_ISREG(_stat(receipt).st_mode):
+            raise ValueError("Invalid checksum receipt")
+        files = _read_json(receipt)
+    _check_files(files, release.names)
+    for name in names:
+        path = folder / name
+        info = _stat(path)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEMBER_LIMIT:
+            raise ValueError(f"Invalid installed file: {name}")
+        if release.target.startswith("macos-") and not os.access(path, os.X_OK):
+            raise ValueError(f"Tool lacks execute permission: {path}")
+        fingerprint = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        actual = _file_hash(path) if fresh else _probe_hash(path, fingerprint)
+        if actual != files[name]:
+            raise ValueError(f"Installed SHA-256 mismatch for {name}")
+
+
+def installed(filename, *, fresh=False):
+    try:
+        # Still validate explicit manifest settings when no venv is available.
+        target = host_target() if sys.prefix != sys.base_prefix else None
+        release = selected(target)
+        if not release:
+            return None
+        # Older MCP callers probe the observer with the Windows suffix on every platform.
+        if filename == "studioworkflow-tc.exe" and release.target.startswith("macos-"):
+            filename = "studioworkflow-tc"
+        if filename not in release.names:
+            return None
+        folder = directory(release)
+        if not _present(folder):
+            if os.environ.get(MANIFEST_ENV):
+                raise ValueError(f"Local tools have not been installed in {folder}")
+            return None
+        _verify(folder, release, [filename], fresh=fresh)
+        return folder / filename
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Cannot verify {filename}: {error}. See docs/prebuilt.md for recovery.") from error
+
+
+def _check_header(path, target):
+    with path.open("rb") as source:
+        header = source.read(64)
+        if target == "windows-x64":
+            if len(header) == 64 and header[:2] == b"MZ":
+                source.seek(int.from_bytes(header[60:64], "little"))
+                pe = source.read(26)
+                if (len(pe) == 26 and pe[:6] == b"PE\0\0\x64\x86" and pe[24:26] == b"\x0b\x02"
+                        and int.from_bytes(pe[22:24], "little") & 0x2002 == 2):
+                    return
+        else:
+            cpu = {"macos-arm64": 0x0100000C, "macos-x64": 0x01000007}[target]
+            if (len(header) >= 32 and header[:4] == b"\xcf\xfa\xed\xfe"
+                    and int.from_bytes(header[4:8], "little") == cpu and int.from_bytes(header[12:16], "little") == 2):
+                return
+    raise ValueError(f"{path.name} is not a {target} executable")
+
+
+def _check_download_time(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"Native tools download exceeded {DOWNLOAD_SECONDS} seconds. "
+                           f"Retry or provide the matching local ZIP via {ZIP_ENV}.")
+
+
+def _copy(source, dest, limit, *, deadline=None):
+    digest = hashlib.sha256()
+    read = getattr(source, "read1", None) if deadline is not None else None
+    if not callable(read):
+        read = source.read
+    while True:
+        _check_download_time(deadline)
+        chunk = read(1024 * 1024)
+        _check_download_time(deadline)
+        if not chunk:
+            break
+        limit -= len(chunk)
+        if limit < 0:
+            raise ValueError("Native tools exceed the size limit")
+        digest.update(chunk)
+        dest.write(chunk)
+    return digest.hexdigest()
+
+
+def _extract(bundle, release, staging):
+    members = bundle.infolist()
+    if len(members) > 256 or sum(item.file_size for item in members) > TOTAL_LIMIT:
+        raise ValueError("Too many ZIP entries or excessive uncompressed size")
+    hashes = {}
+    for name in release.names:
+        matches = [item for item in members if item.filename.casefold() == name.casefold()]
+        if len(matches) != 1 or matches[0].orig_filename != name:
+            raise ValueError(f"Expected exactly one ZIP entry named {name}")
+        item = matches[0]
+        if (not 0 < item.file_size <= MEMBER_LIMIT or item.flag_bits & 1
+                or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)):
+            raise ValueError(f"Invalid ZIP entry for {name}")
+        path = staging / name
+        with bundle.open(item) as source, path.open("xb") as dest:
+            hashes[name] = _copy(source, dest, item.file_size)
+            if dest.tell() != item.file_size:
+                raise ValueError(f"Truncated ZIP entry for {name}")
+        if release.files is not None and hashes[name] != release.files[name]:
+            raise ValueError(f"SHA-256 mismatch for {name}")
+        _check_header(path, release.target)
+        if release.target.startswith("macos-"):
+            path.chmod(0o755)
+            if not os.access(path, os.X_OK):
+                raise ValueError(f"Cannot execute tools under {staging.parent}")
+    if release.files is None or release.sha256 == WINDOWS_110.sha256:
+        (staging / "checksums.json").write_text(json.dumps(hashes), encoding="utf-8")
+    return hashes
+
+
+def install(release, archive=None):
+    if sys.prefix == sys.base_prefix:
+        raise ValueError("Run with the Python interpreter in the setup virtual environment.")
+    if release.version != __version__ or release.target != host_target() or not _digest(release.sha256):
+        raise ValueError("Invalid native tool version, target or ZIP SHA-256")
+    published = release is RELEASES.get((__version__, release.target))
+    if not published or release.files is not None:
+        _check_files(release.files, release.names)
+    folder = directory(release)
+    if _present(folder):
+        try:
+            _verify(folder, release, release.names)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{error}. Close the tools and move {folder} aside before retrying.") from error
+        if archive is None:
+            return folder
+    if archive is None and not published:
+        raise ValueError(f"Local manifest requires a local ZIP argument or {ZIP_ENV}")
     folder.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(data)) as bundle, tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
         staging = Path(tmp) / "bin"
         staging.mkdir()
-        for name in FILES:
-            with bundle.open(name) as src, (staging / name).open("xb") as dest:
-                shutil.copyfileobj(src, dest)
-        staging.rename(folder)
+        with tempfile.TemporaryFile(dir=tmp) as data:
+            if archive is None:
+                deadline = time.monotonic() + DOWNLOAD_SECONDS
+                with urllib.request.urlopen(release.url, timeout=60) as source:
+                    digest = _copy(source, data, LIMIT, deadline=deadline)
+                _check_download_time(deadline)
+            else:
+                with archive.open("rb") as source:
+                    digest = _copy(source, data, LIMIT)
+            if digest != release.sha256:
+                raise ValueError(f"SHA-256 mismatch for {release.asset}. No tools installed.")
+            with zipfile.ZipFile(data) as bundle:
+                hashes = _extract(bundle, release, staging)
+        if not _present(folder):
+            staging.rename(folder)
+        else:
+            _verify(folder, replace(release, files=hashes), release.names)
+    return folder
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", nargs="?", type=Path, help="use a local copy of the release ZIP")
-    args = parser.parse_args()
-    if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
-        print("Skipping prebuilt tools (Windows x64 only).", file=sys.stderr)
-        return
-    if sys.prefix == sys.base_prefix:
-        parser.error("Run with the Python interpreter in the setup virtual environment.")
+    parser.add_argument("archive", nargs="?", type=Path, help="local ZIP matching the selected manifest")
+    args = parser.parse_args(argv)
+    target = host_target()
     try:
-        install(directory(), args.archive)
-    except (OSError, http.client.HTTPException, ValueError, KeyError, zipfile.BadZipFile) as error:
-        parser.exit(1, f"Windows tools: {error}\nSet STUDIOWORKFLOW_SKIP_BINARIES=1 for plugin-only setup.\n")
-    print(f"Windows tools ready in {directory()}", file=sys.stderr)
+        archive = args.archive
+        if not archive and os.environ.get(ZIP_ENV):
+            archive = Path(os.environ[ZIP_ENV])
+            if not archive.is_absolute():
+                raise ValueError(f"{ZIP_ENV} must be an absolute path")
+        release = selected(target)
+        if not release:
+            reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."
+            if archive:
+                raise ValueError(reason + " See docs/prebuilt.md for local verification.")
+            print(reason + " Skipping native tools. Plugin setup and explicit local builds remain available.",
+                  file=sys.stderr)
+            return
+        folder = install(release, archive)
+    except (OSError, http.client.HTTPException, ValueError, zipfile.BadZipFile, zlib.error) as error:
+        parser.exit(1, f"Native tools: {error}\nSet STUDIOWORKFLOW_SKIP_BINARIES=1 for plugin-only setup.\n")
+    label = "Windows" if target == "windows-x64" else target
+    print(f"{label} tools ready in {folder}", file=sys.stderr)
 
 
 if __name__ == "__main__":

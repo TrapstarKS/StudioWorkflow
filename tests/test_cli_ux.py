@@ -338,7 +338,10 @@ class PosixAliveTest(unittest.TestCase):
         # os.kill is mocked: on Windows signal 0 would send CTRL_C_EVENT.
         with mock.patch.object(studio.os, "name", "posix"), mock.patch.object(studio.os, "kill", side_effect=kill), \
                 mock.patch.object(studio.subprocess, "run", side_effect=AssertionError("subprocess")):
-            self.assertEqual([studio.alive(pid) for pid in answers], [True, False, True])
+            self.assertTrue(studio.alive(1))
+            self.assertFalse(studio.alive(2))
+            with self.assertRaises(PermissionError):
+                studio.alive(3)
 
 
 class KeyCheckRequestsTest(unittest.TestCase):

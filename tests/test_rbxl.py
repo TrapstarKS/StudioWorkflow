@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import __main__ as cli, mcp, rbxl
+from studioworkflow import __main__ as cli, binaries, mcp, rbxl
+
+OVERRIDE = binaries.OVERRIDES["rbx_query"]
 
 MODEL = """<roblox version="4">
   <Item class="Model" referent="RBX0">
@@ -30,6 +32,22 @@ MODEL = """<roblox version="4">
 
 def completed(payload, returncode=0, stderr=""):
     return SimpleNamespace(returncode=returncode, stdout=json.dumps(payload), stderr=stderr)
+
+
+def native_query_binary():
+    candidate = os.environ.get(OVERRIDE)
+    try:
+        binary = rbxl.query_binary()
+    except RuntimeError as error:
+        if not candidate and str(error).startswith("rbx_query is not built;"):
+            raise unittest.SkipTest("rbx_query is not built") from None
+        raise
+    if candidate and binary != Path(candidate):
+        raise RuntimeError(f"The executable specified by {OVERRIDE} was not selected")
+    if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+        source = OVERRIDE if candidate else "Discovered rbx_query"
+        raise RuntimeError(f"{source} must point to an executable file")
+    return binary
 
 
 class RbxlQueryTest(unittest.TestCase):
@@ -57,13 +75,47 @@ class RbxlQueryTest(unittest.TestCase):
             rbxl.rbxl_query({"file": "map.rbxl", "action": "delete"})
 
     def test_binary_lookup_honours_the_override_and_reports_a_build_hint(self):
-        with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "C:/x/rbx_query.exe"}):
-            self.assertEqual(rbxl.query_binary(), Path("C:/x/rbx_query.exe"))
+        binary = self.root / "Versão local" / ("rbx_query.exe" if os.name == "nt" else "rbx_query")
+        with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": str(binary)}, clear=True), \
+                mock.patch("studioworkflow.prebuilt.installed", side_effect=AssertionError("unexpected package lookup")):
+            self.assertEqual(rbxl.query_binary(), binary)
         with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "", "CARGO_TARGET_DIR": str(self.root)}), \
                 mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
+                mock.patch("studioworkflow.prebuilt.host_target", return_value=None), \
                 mock.patch.object(rbxl, "REPOSITORY", self.root), mock.patch.object(rbxl, "on_path", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "cargo build"):
+            with self.assertRaisesRegex(RuntimeError, "cargo build --locked --release -j 1"):
                 rbxl.query_binary()
+
+    def test_only_a_missing_optional_binary_skips_native_queries(self):
+        missing = "rbx_query is not built; run: cargo build"
+        for env, reason, expected in (({}, missing, unittest.SkipTest), ({OVERRIDE: ""}, missing, unittest.SkipTest),
+                                      ({OVERRIDE: str(self.root / "candidate")}, missing, RuntimeError),
+                                      ({}, "Cannot verify rbx_query: SHA-256 mismatch", RuntimeError)):
+            error = RuntimeError(reason)
+            with self.subTest(env=env, reason=reason), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(rbxl, "query_binary", side_effect=error):
+                with self.assertRaises((RuntimeError, unittest.SkipTest)) as caught:
+                    native_query_binary()
+                self.assertIsInstance(caught.exception, expected)
+                if expected is RuntimeError:
+                    self.assertIs(caught.exception, error)
+
+    def test_explicit_query_binary_must_be_selected_and_executable(self):
+        candidate = self.root / binaries.file_name("rbx_query")
+        with mock.patch.dict(os.environ, {OVERRIDE: str(candidate)}), mock.patch.object(os, "access") as access:
+            with self.assertRaisesRegex(RuntimeError, OVERRIDE):
+                native_query_binary()
+            candidate.touch()
+            access.return_value = False
+            with self.assertRaisesRegex(RuntimeError, OVERRIDE):
+                native_query_binary()
+            access.return_value = True
+            self.assertEqual(native_query_binary(), candidate)
+            with mock.patch.object(rbxl, "query_binary", return_value=self.root / "old"), \
+                    self.assertRaisesRegex(RuntimeError, "was not selected"):
+                native_query_binary()
+        with mock.patch.dict(os.environ, {OVERRIDE: "relative"}), self.assertRaisesRegex(RuntimeError, OVERRIDE):
+            native_query_binary()
 
     def test_cli_maps_arguments_without_a_workspace(self):
         args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "map.rbxl", "--action", "get",
@@ -108,10 +160,7 @@ class RbxlQueryTest(unittest.TestCase):
         self.assertEqual((request["action"], request["depth"], request["properties"]), ("tree", 3, ["Size"]))
 
     def test_real_binary_when_built(self):
-        try:
-            rbxl.query_binary()
-        except RuntimeError:
-            self.skipTest("rbx_query is not built")
+        native_query_binary()
         model = self.root / "map.rbxmx"
         model.write_text(MODEL, encoding="utf-8")
         tree = rbxl.rbxl_query({"file": str(model), "action": "tree", "depth": 2})
@@ -141,18 +190,42 @@ class KeptOpenTest(unittest.TestCase):
         self.enterContext(mock.patch.object(rbxl, "KEEP_OPEN", True))
         self.addCleanup(rbxl.close_server)
 
+    def first_query(self, binary, request):
+        tree = rbxl.rbxl_query(request)
+        server = rbxl.SERVER["running"]
+        identity = rbxl.identity_of(binary)
+        if not os.environ.get(OVERRIDE) and rbxl.SERVER["without"] == identity:
+            self.skipTest("this rbx_query is from before --serve")
+        self.assertIsNotNone(server, "rbx_query did not answer the first query through --serve")
+        self.assertEqual(server.identity, identity)
+        return tree, server
+
+    def test_successful_one_off_query_cannot_qualify_an_unready_server(self):
+        binary = self.root / binaries.file_name("rbx_query")
+        for env, failure, expected in (({OVERRIDE: str(binary)}, OSError(), AssertionError),
+                                       ({OVERRIDE: str(binary)}, None, AssertionError),
+                                       ({OVERRIDE: ""}, None, unittest.SkipTest), ({}, None, unittest.SkipTest)):
+            with self.subTest(env=env, failure=failure), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.dict(rbxl.SERVER, {"without": None}), \
+                    mock.patch.object(rbxl, "query_binary", return_value=binary), \
+                    mock.patch.object(rbxl.Server, "__init__", return_value=None, side_effect=failure), \
+                    mock.patch.object(rbxl.Server, "line", side_effect=TimeoutError) as line, \
+                    mock.patch.object(rbxl.Server, "close"), \
+                    mock.patch.object(rbxl.subprocess, "run", return_value=completed({"nodes": []})) as run:
+                with self.assertRaises((AssertionError, unittest.SkipTest)) as caught:
+                    self.first_query(binary, {"file": "map.rbxmx"})
+                self.assertIsInstance(caught.exception, expected)
+                self.assertIn("--serve", str(caught.exception))
+                run.assert_called_once()
+                if failure is None:
+                    line.assert_called_once_with(rbxl.READY_SECONDS)
+
     def test_one_process_answers_query_after_query(self):
-        try:
-            rbxl.query_binary()
-        except RuntimeError:
-            self.skipTest("rbx_query is not built")
+        binary = native_query_binary()
         model = self.root / "map.rbxmx"
         model.write_text(MODEL, encoding="utf-8")
         request = {"file": str(model), "action": "tree", "depth": 2}
-        tree = rbxl.rbxl_query(request)
-        server = rbxl.SERVER["running"]
-        if server is None:
-            self.skipTest("this rbx_query is from before --serve")
+        tree, server = self.first_query(binary, request)
         self.assertEqual([n["path"] for n in tree["nodes"]], ["Map", "Map.Door", "Map.Door", "Map.Logic"])
         self.assertEqual(rbxl.rbxl_query({"file": str(model), "action": "find", "name": "DOOR"})["total"], 2)
         with self.assertRaisesRegex(ValueError, "Nope"):
@@ -167,11 +240,14 @@ class KeptOpenTest(unittest.TestCase):
         os.utime(model, (moment, moment))
         found = rbxl.rbxl_query({"file": str(model), "action": "find", "class": "Script"})
         self.assertEqual(found["matches"][0]["path"], "Map.Brain", "a file saved again is read again")
+        self.assertIs(rbxl.SERVER["running"], server)
 
         server.process.kill()
         server.process.wait(10)
         self.assertEqual([n["path"] for n in rbxl.rbxl_query(request)["nodes"]][-1], "Map.Brain")
         replaced = rbxl.SERVER["running"]
+        self.assertIsNotNone(replaced, "the replacement must answer through --serve")
+        self.assertEqual(replaced.identity, server.identity)
         self.assertIsNot(replaced, server, "a server that went away is started again")
         rbxl.expire(replaced)  # as the idle timer would
         self.assertIsNone(rbxl.SERVER["running"])

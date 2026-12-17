@@ -1,0 +1,5 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local localBoard = ReplicatedStorage:WaitForChild("LocalBoard")
+localBoard:SetAttribute("Owner", Players.LocalPlayer.UserId)
+localBoard:SetAttribute("Boots", (localBoard:GetAttribute("Boots") or 0) + 1)

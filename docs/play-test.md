@@ -1,12 +1,26 @@
 # Headless Play tests
 
-The `play_test` MCP tool plays a place without Roblox Studio and can act as a player while it does: click buttons, hold prompts, fire remotes, type, wait for a condition. Minutes of play take seconds, because the run is stepped at 60 Hz as fast as the machine goes and the game's clocks follow the stepped time.
+Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
+
+This guide describes the checkout. Use the pinned Windows x64 tools for 1.2.0. Windows headless checks have run locally. macOS and GPU capture remain unverified. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the host and executable versions. A response from an older binary cannot establish coverage.
+
+By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
+
+For scripted scenarios, send actions in order and assert the outcome. The example below assumes an authorized live connection. For a local test, add `"file":"sample.rbxl"` to any example that omits both `file` and `source`.
 
 ```json
 {"steps": [{"click": "Reroll", "times": 10}], "watch": {"trait": "player:GetAttribute('Trait')"}}
 ```
 
-Windows x64 [setup](setup.md#windows-tools) installs `play_test`. On other platforms, building from `tc/` requires access to the private kiustudio engine. After an update, refresh the Windows tools or rebuild with `cargo build --release --manifest-path tc/Cargo.toml`. An older binary that ignores a requested field is reported as such.
+## Test local edits
+
+Hold the files before editing when the changes must stay local. Automatic sync runs independently of Play. With a matching disposable file and configured `demo` alias, try the following request.
+
+```json
+{"file":"sample.rbxl","place":"demo","local_scripts":true,"steps":[{"wait":2}],"strict_apis":true}
+```
+
+Check the overlay, step results, errors, coverage and `api_diagnostics`. Add a targeted action and assertion for the behavior you changed. Start with one device. Add [profiling](#diagnose-lag-and-memory-growth) for a cost question or a [capture](#viewport-captures) for a visual question.
 
 ## Viewport captures
 
@@ -25,21 +39,99 @@ For a Part or Model already in the file, this call frames it in Edit.
 ```
 
 - Use `file` or `source: "saved"`. Both accept `local_scripts: true` in memory. Supply `place` for an overlay on a file. No `connect` is needed. Visual runs use one signed-out player and one device, local disposable stores and disabled in-game HTTP. Profiles and seeds are unavailable.
-- A sequence consisting solely of focus or free-camera captures runs in Edit. `mode: "edit"` enforces that restriction. `mode: "play"` starts the game for runtime objects. A missing Edit target fails with the path. Use unique names under Workspace and slash separators for names containing dots.
+- A simple sequence of focus or free-camera captures without gameplay defaults to Edit. Enabling `perf` forces Play. `mode: "edit"` enforces that restriction. `mode: "play"` starts the game for runtime objects. A missing Edit target fails with the path. Use unique names under Workspace and slash separators for names containing dots.
 - `{"capture":true}` uses the current player camera. The object form accepts `focus`, `yaw` and `pitch` in degrees, and `padding` (1 to 10, default 1.15). It fits all oriented part corners to the viewport. It leaves the scene intact, so choose another angle if something blocks the view. For a free view supply both `from` and `at` as [x,y,z]. These camera options affect only the image.
 - The HUD is included during Play. Use `{"capture":{"hud":false}}`, `{"capture":{"region":[40,20,320,180]}}` or `{"capture":{"element":"ShopPanel.Buy"}}`. The element is a visible path suffix. The region gives left, top, width and height in viewport pixels before scaling. `device` sets the viewport (default 1280x720 for captures). `scale` multiplies output dimensions independently of desktop DPI (0.1 to 2, 16–4096 output pixels per axis). Use 0.5 for smaller review images.
 - `{"click":[320,180]}` uses viewport coordinates. `{"click_3d":"Workspace.Map.Switch","expect":"workspace:GetAttribute('Enabled')"}` projects the center through the actual player camera, checks the first ray hit, sends pointer input and checks the hit again at input delivery. A hollow model may need a specific Part. Offscreen, blocked or UI-consumed clicks fail. Use `expect` on the action or a separate condition before taking a screenshot. A hit alone cannot prove the handler ran.
-- The maximum is 100 captures. `visual.frames` counts rendered world frames, also reported after each Play step. `visual.captures` lists the PNG paths, dimensions, phase times in milliseconds and pending or missing assets. `failed_step` is one-based. Read the JSON at `log` for details including the selected binary, or use `report: "full"`. Images and reports stay under `.studio-workflow/captures/run-*`. The sibling asset cache is reused. Remove old run folders when done.
+- The maximum is 100 captures. `visual.frames` counts rendered world frames, also reported after each Play step. `visual.captures` lists the PNG paths, dimensions, phase times in milliseconds and pending or missing assets. `failed_step` is one-based. Read the JSON at `log` for details including the selected binary, or use `report: "full"`. Images and reports stay under `.studio-workflow/captures/run-*`. The sibling asset cache is reused. Keep the reference run while comparing. Remove only disposable runs you own when done.
 - Kiu renders the scene and game ScreenGuis. Roblox CoreGui, nested ViewportFrame worlds, audio and exact particle history are outside this check. Asset loading is bounded. Signed-out downloads can fail or still be pending, especially on a cold cache. Inspect `missing`, `ui_pending` and the log when fidelity matters.
+
+For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the MCP host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. A saved PNG can survive a failed run. Keep images and logs private.
+
+### Compare a frame
+
+Use one stable crop. First record `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"region":[0,0,300,200]}}]}`. Inspect the PNG and asset counters. Repeat the same request with `"compare":{"run":"run-abc12345","frame":1}` **inside** the capture object, substituting `visual.captures[0].run` and `frame` from that workspace. Use neither an MCP polling token nor a performance reference.
+
+- Play requires matching frame numbers, times and earlier capture schedule. Repetitions advance the reference frame. A comparison cannot be optional. Keep the view, crop, device, build and graphics environment stable.
+- Check the final `visual.captures[].comparison` for every requested frame. Both `fail` and `inconclusive` fail the run. Missing assets or a late asset failure can invalidate earlier measurements. Inspect the final report even if the PNG exists. Re-record a clean reference if needed. [Visual comparison](visual-comparison.md) covers exact defaults, tolerances, limits and reasons.
 
 ## What a pass means
 
-`ok: true` says the scenario you wrote went through: every step found its target and did its action, every `expect` and the `until` became true, the game kicked nobody and the run did not use up its real time. It does not say the game is right.
+`ok` is the execution verdict. Check what was exercised and whether the expected effect actually happened.
 
+- For multiple devices, read each `runs[]` entry. The summary and Edit captures omit Play steps. In Play, each required step must appear in order with its one-based `i`, `ok: true` and the requested repetition count. Repeated steps report `times` and include `done` if they stopped early. An optional failure can leave Play successful but prevents a performance reference.
+- Missing required work, a `time cap` stop with steps or `log_incomplete` on any device fails the run and blocks a new `perf_id`. Keep the partial measurements. Check the host and binary versions, allow time for the actions to finish or reduce noisy output, then repeat the affected scenario. A run without steps can finish normally at its requested duration.
 - A click that lands is a pass even when the button did nothing. Assert the result: `expect` on the step, `until` for the outcome of the run, `watch` for the values along the way.
-- Errors the game logged do not fail a run. Read `errors` and `warnings`.
-- A plain run, with only `seconds`, passes unless a player is kicked.
-- What `not_covered` and `engine_gaps` name was not tested. Say so when you report a pass, and check those things in Studio.
+- Read `errors` and `warnings` in the short scripted report or `problems` in plain and full reports. Game errors can coexist with `ok: true`. Inspect `stopped`, `steps_skipped`, optional failures, `kicked` and any `probe` result. For plain runs compare `played_seconds` with the request.
+- Report applicable `not_covered` items, `engine_gaps` and missing evidence. Preserve the reproduction for checks that need Studio. Use a separate disposable place for authorized parity tests.
+
+### Strict API diagnostics
+
+Add `"strict_apis":true` on the initial request. By itself it keeps the plain clock. A `pass` covers only recorded gaps. Check elapsed game time and probe completion. Edit captures provide no Play API coverage.
+
+Check [the strict verdict](api-diagnostics.md#how-the-host-checks-a-pass) for every requested device. Each run needs `api_diagnostics.complete: true`. For multiple devices, the root summary must also pass with zero failed and inconclusive runs. Missing or contradictory evidence blocks approval even if the summary says `pass`. Both `fail` and `inconclusive` set `ok: false` and block a new `perf_id`. Keep any returned measurements. A binary that omits the root `api_diagnostics` field triggers a compatibility error.
+
+The [six default scenarios](api-diagnostics.md#differential-fixtures) cover scheduling, deferred events, raycasts, input, MemoryStore expiry and streaming. The pinned engine can miss expiry and streaming behavior silently. MemoryStore uses a local contract. A matching streaming request leaves delivery inconclusive.
+
+The [four optional cases](api-diagnostics.md#optional-cases) cover RemoteEvent and RemoteFunction routing, visibility and instance lifecycle. Matching routes establish only who received those calls. Matching visibility remains inconclusive in the shared DataModel. Use independently recorded observations from authorized disposable Studio sessions for comparisons. Recording a candidate alone cannot establish parity.
+
+## Isolated replication
+
+On Windows, the isolated binary uses its temporary support folder for `LOCALAPPDATA` and clears `KIUSTUDIO_STUDIO_DIR` inside the child process. This keeps client startup independent of scripts discovered through those settings. Ordinary Play keeps its usual Studio discovery.
+
+This opt-in `play_test` mode runs one authoritative server and a separate DataModel for each client. It leaves the local file and any Studio playtest alone. To work in a running Studio session, use [Studio's Edit, Server or Client target](mcp.md#choose-and-verify-one-datamodel).
+
+Use an MCP host that exposes `replication` and a [compatible binary](mcp.md#binaries). The host wraps the request in `replication_v1` internally. Never send that key through MCP. If the host reports an old binary (`file is required`) or missing isolation evidence, check the selected executable. There is no fallback to shared Play.
+
+Start with a blank disposable `sample.rbxlx` in the workspace. In a [multi-project MCP catalog](mcp.md#route-isolated-play), add `"place":"sandbox/demo"` at the top level using your project and alias. With one registered project the route is optional. Omit it outside a catalog.
+
+Here the server creates a RemoteFunction, client 1 reads its identity and client 2 checks which sender the server saw.
+
+```json
+{
+  "file": "sample.rbxlx",
+  "replication": {"mode": "isolated", "clients": 2, "latency_frames": 12},
+  "steps": [
+    {"on": "server", "run": "local who = Instance.new('RemoteFunction')\nwho.Name = 'Who'\nwho.OnServerInvoke = function(sender) return sender.UserId end\nwho.Parent = game:GetService('ReplicatedStorage')"},
+    {"on": "client", "as": 1, "run": "return game:GetService('Players').LocalPlayer.UserId"},
+    {"on": "client", "as": 2, "run": "local who = assert(game:GetService('ReplicatedStorage'):WaitForChild('Who', 2))\nlocal ok, id = pcall(function() return who:InvokeServer() end)\nassert(ok, id)\nassert(id == game:GetService('Players').LocalPlayer.UserId)\nreturn id"}
+  ]
+}
+```
+
+MCP uses `place` only to select the workspace. It resolves relative `file` paths from that project's root. Only `file`, `replication` and `steps` go inside the binary's envelope. Use a trusted local `.rbxl` or `.rbxlx`. Avoid links, network paths and `..` components. Keep the file unchanged until the run finishes. Omit `source`, `players`, overlays, profiles, devices, captures, `perf` and `strict_apis`. Stores are disposable and in-game HTTP is disabled.
+
+- Choose 1–8 fixed synthetic clients. Client `N` is `PlayerN` with UserId `-N`. In each `run`, `on` defaults to `"server"`. Only `"client"` accepts `as`, a one-based index that defaults to 1.
+- Supply 1–200 steps. Use Luau `run` with an optional `timeout` of 0.1–3600 simulated seconds (default 5), or a standalone numeric wait such as `{"wait":1}` (0–3600 seconds). Use Luau assertions to check effects. A failed step stops the scenario.
+- `latency_frames` adds 0–120 whole frames (default 0) **each way** at 60 Hz. Here a request and reply incur 12 frames each, plus scheduling time. Even at zero latency a reply can take another frame. Allow for half a simulated second of warm-up and another half after each successful `run`.
+- The binary reserves the last 10 of 100 wall-clock seconds for shutdown. Loading, startup and play share the first 90 seconds. All worlds share whatever time remains for shutdown. `time.real` ends before shutdown. The host sets a separate 120-second process timeout and a 2-second cleanup budget.
+- Omit top-level `wait` on launch. If MCP returns `running`, [poll or cancel](mcp.md#route-isolated-play) with the exact `run_id` and the same catalog route if used.
+
+### Read the evidence
+
+Check `ok`, `stopped: "steps done"`, each step's index and verdict, and any errors by world. Verify `on` and client `as` for each `run`. In this example steps 2 and 3 should return `-1` and `-2`. In `replication` look for `mode: "isolated"`, `version: 1`, two clients, three worlds, the requested latency and elapsed `frames`.
+
+Check for script errors even with `ok: true`. The report limits error samples in two places.
+
+- Each entry in `errors_unsampled[]` names a `world`. Its `count` is the exact number of error occurrences omitted from that world's sample. `groups` counts distinct omitted groups. With `groups_is_lower_bound: true`, only a minimum is known. For example, `count: 3` with `groups: 0` means three errors occurred without a known grouping.
+- The top-level `errors` list combines up to 12 sampled groups across worlds. `errors_more` counts additional sampled groups beyond that limit. Even a short list without `errors_more` can have unsampled errors.
+
+If MCP returns `truncated`, its preview can show interrupted deliveries, worlds with unconfirmed shutdown and error counts, including omissions. It omits error messages. [Retrieve all pages](mcp.md#reading-or-cancelling-play) with the exact `run_id` before assessing errors or shutdown. Pagination recovers only the retained report. Its `summary` already includes the omitted occurrences. Never add preview, group or step counts to that total.
+
+Read the counters under `replication` separately.
+
+- **Remotes.** `delivered` counts messages handed to the receiving side, including replies and one delivery per broadcast recipient. `pending` counts messages still in transit. `dropped` counts messages discarded because the remote target was unavailable. With just this call and reply, expect two delivered and zero pending. A run can pass with queued messages. Allow a bounded wait and check the recipient's state to verify a handler ran.
+- **Scene changes.** `changes_delivered` counts batches of server changes applied per client. `changes_pending` counts batches still in transit. One moving part can keep these updates flowing.
+- **Interrupted delivery.** On failure, `undelivered` counts messages taken from a mailbox or queue without confirmed delivery. `changes_undelivered` counts scene batches removed from the queue but never applied. The binary includes each integer only when positive. An empty queue alone cannot establish delivery.
+
+On failure, check `stopped` and the optional top-level `not_stopped` array. It lists worlds that failed to confirm shutdown, for example `["server","client 2"]`. The host rejects a success report with a nonempty list or either interrupted delivery count above zero. A startup error or host timeout can leave no simulation report.
+
+### Limits of the simulation
+
+- The run stops if the server finds more than 100,000 destroyed instances awaiting reclamation. Continuous scene changes can delay cleanup. Destroy fewer instances per run or split the steps. This count neither measures nor caps memory use and cannot establish a leak.
+- Clients receive filtered server state. ServerStorage and ServerScriptService contents stay hidden. Local client edits stay local and later server changes can overwrite them. Clients send remotes to the server. Instance arguments unavailable to the recipient can arrive as `nil`.
+- The roster cannot change mid-run. Click, key and touch steps, streaming, runtime Terrain edits and client physics ownership are outside this mode. Each world simulates physics and the server's result wins.
+- UnreliableRemoteEvent uses ordered, reliable transport. Events can be lost before a listener connects or, with deferred signals, in the frame that creates the remote. Connect listeners before sending and check a response. See the [local scenarios](../tests/fixtures/replication/scenarios.py) for visibility, routing and timing controls. Studio parity remains unverified.
 
 ## Which place it plays
 
@@ -49,17 +141,19 @@ For a Part or Model already in the file, this call frames it in Edit.
 | `"saved"` | The version last saved to Roblox, downloaded with the Open Cloud key. No `connect`, and it works while Roblox Studio has the place open. |
 | `"last"` | The copy the last live run exported. |
 
-`file` plays a `.rbxl` instead, and does not go with `source`.
+Use `file` for a local `.rbxl` or `.rbxlx` and omit `source`. Use `saved` only with permission to retrieve the place. Verify the version or export age in `place_source` where available. A prior export or cloud save can lag behind the workspace.
 
 `local_scripts: true` plays the workspace's script files (`studio/<place>/Files`) over the scripts of that place, in memory. With `source: "saved"` this tests what you just edited before Roblox has saved it, and nobody's Studio session is touched. A file with no script in that version becomes a new script when its parent is there (class and run context come from the file name). Only scripts are covered: an instance or property changed since the save stays as that version has it. With `file`, give `place` too. The report's `local_scripts` has `changed`, `created`, `same`, `skipped` (with the reason) and `only_in_place` (scripts with no file, played as they are).
 
-DataStores stay local in every case, HTTP is off unless `allow_http` is set, and the player's own settings are a new player's (Shift Lock off). `profile` names a local save that persists between runs, parallel runs are isolated, and `seed_from_real` copies a player's real save into a profile, read-only.
+Play uses local DataStores. Leave `allow_http` off. Asset fetches and host requests such as obtaining a saved place are separate. `profile` names a local save that persists between runs. It can change the initial state. Omit it for disposable runs. A concurrent profile reader can get a snapshot. `reset_profile` discards local save state and `seed_from_real` reads real player data into a profile. Neither belongs in routine tests. Never use them without explicit authorization.
 
 ## Plain and scripted runs
 
 With only `seconds` and an optional `probe`, the run plays that many seconds of game time at real speed and returns grouped errors, output and engine gaps. The time the place takes to start is not counted: `played_seconds` is the game time played and `real_seconds` what the run took. `stopped` appears when a place slow to start or to step used up the real time allowed (as long again as `seconds`, at least a minute) before playing them. In a plain run the `probe` starts with the run and its return ends it, so to look at the game later, wait inside the probe (`task.wait`).
 
-Any of the fields below makes it a **scripted run**. The Play starts paused and is stepped at a fixed 60 Hz, and the game's clocks (`task.wait`, `task.delay`, `Heartbeat`, `time()`, `os.clock`, `os.time`, `tick`, `DateTime.now`, `Workspace:GetServerTimeNow`) follow the stepped time. The `probe` runs after the steps.
+Supplying `mode`, `steps`, `watch`, `report` (even `"short"`), `until`, `speed`, `real_seconds`, `device` or `players` selects the scripted path. Enabling `perf` does too. `wait` and `run_id` are MCP controls. `seconds` alone selects plain Play.
+
+Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.wait`, `task.delay`, `Heartbeat`, `time()`, `os.clock`, `os.time`, `tick`, `DateTime.now`, `Workspace:GetServerTimeNow`) follow stepped time. The `probe` runs after the steps.
 
 | Field | Meaning |
 | --- | --- |
@@ -70,11 +164,34 @@ Any of the fields below makes it a **scripted run**. The Play starts paused and 
 | `speed` | `"max"` (default) or game seconds per real second. `1` is real time. |
 | `real_seconds` | Real-time budget of each run: default 45, at most 600. |
 | `wait` | Seconds the call waits for the report: default 45, at most 600. A run that outlasts it goes on and the call answers `running` with a `run_id`. |
-| `run_id`, `cancel` | `run_id` alone reads the report of a run started earlier in this session (`"last"` is the latest) and waits again. With `cancel: true` it stops that run. A call the client cancels ends its run. |
+| `run_id`, `cancel`, `report_offset` | [Read or cancel](mcp.md#reading-or-cancelling-play) an existing job in this workspace and session. Poll with the ID alone, adding catalog routing when needed. Use `cancel: true` to stop it. For a paged report start at `report_offset: 0` and follow `next_offset`. |
 | `device` | The player's screen and input (below), or a list to play the scenario once per device. |
 | `players` | How many players (`2`), or who they are with the first included (`["Builderman", 156, null]`). Each has its own client, character, PlayerGui and save. |
 | `report` | `"short"` (default) or `"full"`. |
 | `on` | Where Luau conditions and `run` execute: `"server"` (default) or `"client"`. |
+
+## Diagnose lag and memory growth
+
+Collection is off by default. For a small CPU-only comparison run the first request, change only the code under investigation, then replace the illustrative `baseline` in the second with the returned `perf_id`. These examples use the same local path and overlay on both sides.
+
+```json
+{"file":"sample.rbxl","place":"demo","local_scripts":true,"steps":[{"wait":10}],"perf":{"top":5,"samples":8}}
+```
+
+```json
+{"file":"sample.rbxl","place":"demo","local_scripts":true,"steps":[{"wait":10}],"perf":{"top":5,"samples":8,"baseline":"perf-3f6c0a9d2b7e4c18a5d0e1f2b3c4d5e6"}}
+```
+
+Replace the wait with the same reproducible workload on both sides when investigating an action. Include cleanup and idle time for retention checks. Keep the machine, engine, device, initial state and inputs fixed. The scenario key includes the file path or source and the scenario options. It cannot certify identical file contents, save contents or machine load.
+
+1. Read `perf` or each `runs[].perf`. Schema 1 covers warm-up, steps and waits through the scenario, before the final probe and automatic layout audit. `perf: true` uses the defaults. Choose `scripts`, `memory` and `physics` independently, `top` from 1 to 50 and `samples` from 4 to 32. Omit captures for timing.
+2. Compare `metrics` and `frames` first. A `scripts` row charges the whole resume to its starting site. Inclusive API times overlap. Do not sum them with script time. Check `physics_ms` and awake counts, then remote message counts by direction. Byte sizes are estimates of arguments. They cannot measure network traffic.
+3. Inspect `trends.series` for heap, live tasks, connections and instances. [Suspects](performance.md#suspects) flag sustained task or connection growth over at least four comparable observations. Sparse sampling near the end can leave a trend inconclusive. Signal and VM totals include the test's own work. Repeat equal action and cleanup cycles after loading and inspect the named sites. Caches, spawning and delayed garbage collection can all raise counts. Growth alone cannot establish a leak. VM series cover the server and first client. Client script times aggregate all clients.
+4. Check `not_measured` on each device. When script collection was requested, [`scripts_unavailable`](performance.md#script-data-that-could-not-be-read) (`busy`, `foreign` or `interrupted`) means script cost is unknown. Other measurements remain usable. This alone can leave Play successful, but one affected device makes the comparison inconclusive and blocks a new `perf_id`. A missing requested script list without a valid reason, or a marker alongside script results, is a report error.
+
+MCP saves eligible references in the same workspace for up to seven days, keeping the newest 32. `perf.baseline` is for a new run with matching scenario options, separate from `profile` and `run_id`. If no `perf_id` was returned, inspect script errors, skipped work, the probe and storage diagnostics. Never invent a replacement ID.
+
+Read `perf_comparison.status` and each device's reason. `changed` describes differences. `equal` concerns comparable measurements only. An otherwise eligible run can receive a `perf_id` even if the binary identity or the API gap signature needed for comparison is unavailable. An `inconclusive` comparison establishes neither equality nor regression. Check the binary, frames, asset and HTTP counts, API gaps, profile access, metrics and ranked sites. Restore comparable conditions and repeat. Treat `possible_regression` as a lead to reproduce. See [comparing two runs](performance.md#comparing-two-runs) and [measuring process cost](measure-play.md).
 
 ## Steps
 
@@ -135,9 +252,12 @@ The short report has:
 - The most frequent `errors` and `warnings` of the game, grouped, with script and line.
 - The `engine_gaps` the game touched and `not_covered`.
 
-`ok` is false when a step failed, `until` was not reached or the game kicked a player (`kicked` lists who and the message). Assets that did not load and web calls refused because HTTP is off are counted in `assets_failed` and `http_off` instead of among the errors. Text cut by the report says how many characters were left out. `report: "full"` adds the output, every problem group, the gaps table and the run's folders.
+Assets that did not load and web calls refused because HTTP is off are counted in `assets_failed` and `http_off` separately. `report: "full"` adds bounded output, problem groups, gaps and run details.
 
-A request with a mistake (an unknown field, Luau that does not compile, a player that does not exist) is refused before anything plays, with the fix in the message.
+- **Display limits.** `output_dropped`, `problems.more`, `errors_more` and `warnings_more` alone do not fail Play. For a compact visual reply inspect the full report at `log`.
+- **Lost evidence.** Look for `log_incomplete` directly on a single run or inside each `runs[]` entry. Inspect `sequence_gap`, `signals_lost`, `kicks_incomplete` and `ungrouped`. Counts cover observed lines only. The marker survives a compact capture reply and disqualifies the run as a reference. Reduce noisy output or shorten the scenario before retrying.
+
+An invalid request can fail before Play. Read the diagnostic and correct the field or selector. If the response was truncated, [retrieve the existing report](mcp.md#reading-or-cancelling-play) before considering another run.
 
 ## Devices and the layout audit
 
@@ -151,19 +271,19 @@ A device sets `Camera.ViewportSize`, the safe-area insets, `TouchEnabled`, `Pref
 | `console` | 1920x1080, ten-foot interface, gamepad connected and preferred, no mouse or keyboard. |
 | `1280x720` | Any size, with `portrait` or `touch` after it when needed. |
 
-With a `device`, the run ends with a layout audit of what is on screen then (a `layout` step audits at that point instead). It lists GUI **cut** by the screen's edge, **text** that does not fit its object (`TextFits`), and buttons or texts that **overlap**, counting only what the player can see.
+With a `device` and no captures, a completed run ends with a layout audit of what is on screen then (a `layout` step audits at that point instead). It lists GUI **cut** by the screen's edge, **text** that does not fit its object (`TextFits`), and buttons or texts that **overlap**, counting only what the player can see.
 
 Text is measured with the fonts of the Roblox Studio installed on the machine. Without one the text checks are skipped and the report says so. Findings that repeat (the cells of a list) come once with a count, Roblox's own controls are left out, and images that run past the edge are only counted (`images_cut`). `layout_caution` names what the game read that the engine does not emulate, when a GUI sized from it may be laid out differently on Roblox.
 
 ## What a headless run does not cover
 
-`not_covered` names what applies to a run, each topic once per MCP session (`report: "full"` repeats them):
+Short MCP reports can fold repeated `not_covered` topics within the same workspace and session. `report: "full"` repeats them on a new scripted run.
 
 - Without captures nothing is drawn. Sound and exact Roblox asset loading, animations and renderer behavior still need verification in Studio.
-- Server and clients share one DataModel. What the client must not see or change, replication lag and network ownership are not checked.
+- Ordinary `players` share one DataModel. They can exercise actions and remote handlers. Use [isolated replication](#isolated-replication) for local visibility and delay scenarios. Neither mode establishes Roblox network ownership.
 - Roblox services stay local or absent: real DataStores, purchases, badges, teleports, chat filtering.
-- Time is simulated in fixed 60 Hz frames. HTTP (with `allow_http`) still answers in real time, so use `speed: 1` for flows that wait on it. Code that spins on `os.clock()` for longer than one frame never finishes.
+- Scripted Play time is simulated in fixed 60 Hz frames. HTTP (with `allow_http`) still answers in real time, so use `speed: 1` for flows that wait on it. Code that spins on `os.clock()` for longer than one frame never finishes.
 - A `prompt` step moves the character next to the prompt, so walking there is not tested. A `click` goes where the engine's hit test sends it, which follows Roblox's rules as far as they are known.
 - The layout audit uses the engine's own layout and text measuring, not Roblox's renderer: confirm what it flags in Studio's device emulator. A console's gamepad buttons and GUI selection are not emulated, and clicks use the pointer.
-- Extra players share the first player's camera, screen and device.
-- APIs the engine does not implement are listed in `engine_gaps`. Code that depends on them may behave differently in Studio.
+- In ordinary Play extra players share the first player's camera, screen and device.
+- `engine_gaps` reports known gaps encountered. An empty list cannot establish Roblox parity.

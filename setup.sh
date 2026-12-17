@@ -1,6 +1,7 @@
 #!/bin/sh
 # One-step setup: ./setup.sh "$HOME/Roblox/MyGame" --place lobby=123456 --agent both --startup
 set -e
+unset CDPATH
 # Without arguments in a terminal it is guided: asks the folder, places, agent, startup and API key.
 if [ -n "$1" ]; then root=$1; shift
 elif [ -t 0 ]; then printf "Game folder [%s]: " "$HOME/Roblox/MyGame"; read -r root; root=${root:-$HOME/Roblox/MyGame}
@@ -9,4 +10,7 @@ mkdir -p "$root"; root=$(cd "$root" && pwd)
 cd "$(dirname "$0")"
 [ -x .venv/bin/python ] || python3 -m venv .venv
 .venv/bin/python -m pip install --quiet --upgrade .
+if [ "${STUDIOWORKFLOW_SKIP_BINARIES:-}" != "1" ]; then
+    .venv/bin/python -m studioworkflow.prebuilt
+fi
 .venv/bin/python -m studioworkflow --root "$root" init "$@"

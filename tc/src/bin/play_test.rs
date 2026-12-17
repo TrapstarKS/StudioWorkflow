@@ -2,9 +2,12 @@
 //!
 //! usage: play_test < request.json
 //! request: {"file": "place.rbxl", "seconds": 10 (of game time), "probe": "Luau", "probe_target": "server"|"client",
-//!           "allow_http": false, "limit": 30, "profile_dir": "...", "reset_profile": false,
+//!           "allow_http": false, "strict_apis": false, "limit": 30, "profile_dir": "...", "reset_profile": false,
 //!           "user": "name" | 123, "local_scripts": "folder of script files played over the place's"}
-//!          plus the fields of a scripted run (`play::FIELDS`, such as "steps": see play.rs).
+//!          plus the fields of a scripted run (`play::FIELDS`) and optional "perf".
+//!          True or an options object selects scripted Play. False keeps the original clock.
+//!          Or only {"replication_v1": {"file": "place.rbxl", "replication": {"mode": "isolated",
+//!          "clients": 1..8, "latency_frames": 0..120}, "steps": [...]}}: see `play::replication`.
 //! output: one JSON object on stdout (see `play`), or {"error": "..."} with exit code 1.
 //!
 //! DataStores, MemoryStores and MessagingService are always local, the place is never linked to its
@@ -19,8 +22,9 @@ mod overlay;
 mod paths;
 #[path = "../play.rs"]
 mod play;
+use play::api_diagnostics;
 
-use kiu_core::{Doc, LogKind, LogLine, Model, Variant, io};
+use kiu_core::{Doc, Model, Variant, io};
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
@@ -246,15 +250,30 @@ fn other_players(request: &Value, first: &Identity) -> Result<Vec<Identity>, Str
 
 // --- play ---
 
+fn plain_complete(ok: bool, probe: bool, finished: Option<&engine::Finished>, played: f64, seconds: f64) -> bool {
+    if !ok {
+        return false;
+    }
+    if probe {
+        matches!(finished, Some(engine::Finished::Returned(_)))
+    } else {
+        played + 0.05 >= seconds
+    }
+}
+
 fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     if !kiu_engine::online::local_stores_forced() {
         return Err("local DataStores are not forced; refusing to play".into());
+    }
+    if play::replication::wanted(request) {
+        return play::replication::run(request, temp);
     }
     let file = PathBuf::from(request["file"].as_str().ok_or("file is required")?);
     if !file.is_file() {
         return Err(format!("no place file {}", file.display()));
     }
     let scripted = play::wanted(request);
+    let strict_apis = api_diagnostics::enabled(request)?;
     if scripted {
         // validate before the profile is opened, reset or seeded
         let count = match &request["players"] {
@@ -374,57 +393,47 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     let cap = play::plain_real_cap(seconds);
     let deadline = started + Duration::from_secs_f64(cap);
     let mut finished = None;
-    let mut seen = 0;
+    let mut log = play::PlayLog::new(limit, true);
     while Instant::now() < deadline && shared.stats.lock().time < seconds {
-        if let Some(w) = &wrapped {
-            if let Some(result) = w.poll(&shared, &mut seen) {
-                finished = Some(result);
-                break;
-            }
-            if let Some(Err(message)) = &first {
-                finished = Some(engine::Finished::Failed { message: message.clone(), stack: None });
-                break;
-            }
+        finished = log.poll(&shared, &player.name, wrapped.as_ref());
+        if finished.is_some() {
+            break;
+        }
+        if let Some(Err(message)) = &first {
+            finished = Some(engine::Finished::Failed { message: message.clone(), stack: None });
+            break;
+        }
+        if log.interrupted() {
+            break;
         }
         std::thread::park_timeout(Duration::from_millis(40));
     }
     let played = shared.stats.lock().time;
     let real = started.elapsed().as_secs_f64();
     let _ = engine.stop();
-    let gaps = engine::gaps(&shared, limit);
+    let mut snapshot = kiu_engine::gaps::snapshot(&shared);
 
-    let output = shared.output.lock();
-    let lines: Vec<&LogLine> = output
-        .lines()
-        .iter()
-        .filter(|l| !wrapped.as_ref().is_some_and(|w| w.is_marker(l)))
-        .filter(|l| !(l.source == "kiustudio" && l.text.contains("engine gaps touched")))
-        .collect();
-    // failed asset downloads and refused HTTP are sandbox noise, not game errors; count them
-    let assets_failed = lines.iter().filter(|l| play::asset_failure(l)).count();
-    let http_refused = lines.iter().filter(|l| play::http_refused(l)).count();
-    // a kick disconnects the player on Roblox, so it fails the run
-    let mut kicked: Vec<Value> = Vec::new();
-    for (who, message) in lines.iter().filter_map(|l| play::kick_of(&l.text)) {
-        let item = json!({ "player": who.unwrap_or_else(|| player.name.clone()), "message": message });
-        if !kicked.contains(&item) {
-            kicked.push(item);
-        }
-    }
-    let lines: Vec<&LogLine> = lines.into_iter().filter(|l| !play::asset_failure(l) && !play::http_refused(l) && play::kick_of(&l.text).is_none()).collect();
-    let printed: Vec<&LogLine> = lines.iter().copied().filter(|l| (l.kind == LogKind::Print || (l.kind == LogKind::Info && !l.text.starts_with("Stack: "))) && l.source != "kiustudio").collect();
-    let (shown, dropped) = engine::lines_json(&printed, 100);
+    // Include replies and sandbox failures that arrived between the last poll and stop.
+    finished = finished.or(log.poll(&shared, &player.name, wrapped.as_ref()));
+    let kicked = log.plain_kicks();
+    let ok = kicked.is_empty() && !log.incomplete();
+    let (shown, dropped) = log.output();
+    let diagnostics = strict_apis.then(|| {
+        let complete = plain_complete(ok, wrapped.is_some(), finished.as_ref(), played, seconds);
+        api_diagnostics::inspect(&snapshot, None, complete, limit)
+    });
+    let gaps = engine::limit_gaps(snapshot.get_mut("gaps").map(Value::take).unwrap_or_default(), limit);
     let mut result = json!({
-        "ok": kicked.is_empty(),
+        "ok": ok,
         "file": file,
         "played_seconds": (played * 100.0).round() / 100.0,
         "real_seconds": (real * 10.0).round() / 10.0,
         "player": { "name": player.name, "user_id": player.user_id, "from": player.source },
         "datastores": { "mode": "local", "folder": datastores },
         "http": if allow_http { "public internet only" } else { "off" },
-        "assets_failed": assets_failed,
+        "assets_failed": log.assets,
         "seeded": seeded,
-        "problems": engine::group_errors(&lines, limit),
+        "problems": log.problems.report(),
         "output": shown,
         "engine_gaps": gaps,
     });
@@ -434,10 +443,10 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     if dropped > 0 {
         result["output_dropped"] = json!(dropped);
     }
-    if http_refused > 0 {
-        result[if allow_http { "http_refused" } else { "http_off" }] = json!(http_refused);
+    if log.refused > 0 {
+        result[if allow_http { "http_refused" } else { "http_off" }] = json!(log.refused);
     }
-    if finished.is_none() && played + 0.05 < seconds {
+    if finished.is_none() && !log.interrupted() && played + 0.05 < seconds {
         result["stopped"] = json!(format!("the run used its {cap:.0} s of real time after {played:.1} s of the {seconds} s of game time asked: the place is slow to start or to step"));
     }
     if !kicked.is_empty() {
@@ -447,13 +456,17 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     if let Some(profile) = profile_json {
         result["profile"] = profile;
     }
-    if let Some(w) = &wrapped {
+    if wrapped.is_some() {
         result["probe"] = match finished {
             Some(engine::Finished::Returned(value)) => json!({ "finished": true, "value": value }),
             Some(engine::Finished::Failed { message, stack }) => json!({ "finished": true, "error": engine::error_json(&message, stack, PROBE_CHUNK) }),
+            None if log.interrupted() => json!({ "finished": false, "note": "probe result unavailable (incomplete log)" }),
             None => json!({ "finished": false, "note": format!("still running after {played:.1} s of game time") }),
         };
-        let _ = w;
+    }
+    log.annotate(&mut result);
+    if let Some(diagnostics) = diagnostics {
+        api_diagnostics::attach(&mut result, diagnostics);
     }
     Ok(result)
 }
@@ -470,6 +483,10 @@ fn main() {
     }
     let mut input = String::new();
     let result = match std::io::stdin().read_to_string(&mut input).map_err(|e| e.to_string()).and_then(|_| serde_json::from_str::<Value>(&input).map_err(|e| format!("invalid request: {e}"))) {
+        Ok(request) if play::replication::wanted(&request) => {
+            unsafe { play::replication::go_offline() };
+            play(&request, &temp)
+        },
         Ok(request) => {
             if let Some(parent) = request["capture_dir"].as_str().and_then(|p| Path::new(p).parent()) {
                 // The stores and layered clothing must see the same cache. Saves use data_dir under temp.
@@ -492,4 +509,28 @@ fn main() {
     let _ = std::fs::remove_dir_all(&temp);
     // engine threads are never joined; exit here
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_diagnostics_follow_the_probe_window_or_the_unprobed_duration() {
+        let returned = engine::Finished::Returned(Value::Null);
+        let failed = engine::Finished::Failed { message: "failed".into(), stack: None };
+        let snapshot = json!({"gaps":[], "events_fired":[]});
+        for (ok, probe, reply, played, expected) in [
+            (true, true, Some(&returned), 0.1, "pass"),
+            (false, true, Some(&returned), 0.1, "inconclusive"),
+            (true, true, Some(&failed), 0.1, "inconclusive"),
+            (true, true, None, 3.0, "inconclusive"),
+            (true, false, None, 0.1, "inconclusive"),
+            (true, false, None, 3.0, "pass"),
+            (false, false, None, 3.0, "inconclusive"),
+        ] {
+            let complete = plain_complete(ok, probe, reply, played, 3.0);
+            assert_eq!(api_diagnostics::inspect(&snapshot, None, complete, 1)["status"], expected);
+        }
+    }
 }

@@ -588,7 +588,9 @@ class SupervisorTests(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.state = self.root / ".studio-workflow"
         self.state.mkdir()
-        self.workspace = SimpleNamespace(root=self.root, state=self.state)
+        self.installation_id = "0123456789abcdef"
+        self.workspace = SimpleNamespace(root=self.root, state=self.state, config={"installation_id": self.installation_id})
+        self.stop_path = self.state / "supervisor.stop"
 
     def test_lock_prevents_a_second_supervisor(self):
         with (self.state / "supervisor.lock").open("a+b") as stream:
@@ -600,19 +602,34 @@ class SupervisorTests(unittest.TestCase):
     def test_stop_file_terminates_child_and_restores_signals(self):
         child = Mock(pid=76543, stdout=io.BytesIO(b"server output\n"))
         child.poll.return_value = None
-        def spawn(*arguments, **options):
-            (self.state / "supervisor.stop").write_text("stop")
-            return child
-        with patch.object(supervisor.subprocess, "Popen", side_effect=spawn) as start, \
+        child.wait.return_value = 0
+        stopped = threading.Event()
+        other = "fedcba9876543210"
+        requests = iter((other, self.installation_id))
+
+        def publish(timeout):
+            self.assertEqual(timeout, supervisor.POLL_INTERVAL)
+            identity = next(requests, None)
+            self.assertIsNotNone(identity, "The supervisor ignored its own stop request")
+            if identity == self.installation_id:
+                self.assertEqual(self.stop_path.read_text(encoding="ascii"), other)
+            supervisor.request_stop(self.stop_path, identity)
+            return False
+
+        with patch.object(supervisor.subprocess, "Popen", return_value=child) as start, \
+                patch.object(stopped, "wait", side_effect=publish) as wait, \
                 patch.object(supervisor, "terminate") as terminate, patch.object(supervisor.signal, "signal") as signals:
-            self.assertTrue(supervisor.run(self.workspace))
+            self.assertTrue(supervisor.run(self.workspace, stopped=stopped))
+        self.assertEqual(wait.call_count, 2, "A different installation's request must not stop this bridge")
+        self.assertFalse(stopped.is_set(), "An individual stop must leave the shared event unset")
+        start.assert_called_once()
         self.assertEqual(start.call_args.args[0], [supervisor.sys.executable, "-m", "studioworkflow", "--root", str(self.root), "serve"])
         self.assertIn("PYTHONPATH", start.call_args.kwargs["env"])
         self.assertEqual(start.call_args.kwargs["cwd"], self.root)
         terminate.assert_called_once_with(child)
         child.wait.assert_called_once_with(timeout=8)
         self.assertEqual(signals.call_count, 4)
-        self.assertFalse((self.state / "supervisor.stop").exists())
+        self.assertFalse(self.stop_path.exists())
         self.assertEqual((self.state / "serve.log").read_bytes(), b"server output\n")
 
     def test_rotating_logs_stay_bounded(self):
@@ -656,28 +673,36 @@ class SupervisorTests(unittest.TestCase):
         first.returncode = 1
         second = Mock(pid=76544, stdout=io.BytesIO())
         second.poll.return_value = None
-        clock = [0]
+        second.wait.return_value = 0
+        stopped = threading.Event()
+        clock = 0
         starts = []
+
         def spawn(*arguments, **options):
-            starts.append(clock[0])
+            starts.append(clock)
             if len(starts) == 2:
-                (self.state / "supervisor.stop").write_text("stop")
+                supervisor.request_stop(self.stop_path, self.installation_id)
                 return second
             return first
-        original_wait = supervisor.threading.Event.wait
-        def wait(event, timeout=None):
-            if timeout == supervisor.POLL_INTERVAL:
-                clock[0] += 1
-                return False
-            return original_wait(event, timeout)
+
+        def wait(timeout):
+            nonlocal clock
+            self.assertEqual(timeout, 0.5)
+            clock += timeout
+            self.assertLessEqual(clock, 6, "The replacement failed to start or ignored the stop request")
+            return False
+
         with patch.object(supervisor.subprocess, "Popen", side_effect=spawn), \
                 patch.object(supervisor, "terminate") as terminate, \
-                patch.object(supervisor.time, "monotonic", side_effect=lambda: clock[0]), \
-                patch.object(supervisor.threading.Event, "wait", autospec=True, side_effect=wait):
-            self.assertTrue(supervisor.run(self.workspace))
-        self.assertEqual(starts, [0, 6])
-        self.assertEqual(terminate.call_args_list[0].args, (first,))
-        self.assertEqual(terminate.call_args_list[1].args, (second,))
+                patch.object(supervisor.signal, "signal"), \
+                patch.object(supervisor, "time", SimpleNamespace(monotonic=lambda: clock)), \
+                patch.object(stopped, "wait", side_effect=wait):
+            self.assertTrue(supervisor.run(self.workspace, stopped=stopped))
+        self.assertEqual(starts, [0, 5.5], "Exit detected at the first poll, then a five-second delay")
+        terminate.assert_called_once_with(second)
+        second.wait.assert_called_once_with(timeout=8)
+        self.assertTrue(first.stdout.closed and second.stdout.closed)
+        self.assertFalse(self.stop_path.exists())
 
     def test_forced_windows_termination_cleans_process_tree(self):
         child = Mock(pid=76543)
@@ -688,13 +713,15 @@ class SupervisorTests(unittest.TestCase):
         child.kill.assert_called_once_with()
 
     def test_posix_termination_targets_process_group(self):
-        child = SimpleNamespace(pid=76543)
-        with patch.object(supervisor.os, "name", "posix"), patch.object(supervisor.os, "killpg", create=True) as kill, \
-                patch.object(supervisor.signal, "SIGKILL", 9, create=True):
+        child = Mock(pid=76543)
+        child.poll.return_value = None
+        posix = SimpleNamespace(name="posix", getpgid=Mock(return_value=child.pid),
+                                getsid=Mock(return_value=child.pid), killpg=Mock())
+        with patch.object(supervisor, "os", posix), \
+                patch.object(supervisor, "signal", SimpleNamespace(SIGTERM=15, SIGKILL=9)):
             supervisor.terminate(child)
             supervisor.terminate(child, force=True)
-        self.assertEqual(kill.call_args_list[0].args, (76543, supervisor.signal.SIGTERM))
-        self.assertEqual(kill.call_args_list[1].args, (76543, 9))
+        self.assertEqual([call.args for call in posix.killpg.call_args_list], [(child.pid, 15), (child.pid, 9)])
 
 
 if __name__ == "__main__":
