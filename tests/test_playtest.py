@@ -2,6 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import threading
@@ -9,6 +10,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import zlib
 
 from studioworkflow import mcp, packages, playtest, studio
 from studioworkflow.bridge import lock_file
@@ -132,6 +134,29 @@ def disposable_studio(root):
     return str(directory)
 
 
+def synthetic_sky(studio_dir):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    def black_png(size):
+        header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+        rows = bytes((1 + 3 * size) * size)  # Filter byte and RGB pixels per row.
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+    # The renderer resolves these exact names but decodes images by their contents.
+    content = Path(studio_dir) / "content"
+    faces = content / "textures" / "sky"
+    faces.mkdir(parents=True)
+    face = black_png(512)
+    for side in ("bk", "dn", "ft", "lf", "rt", "up"):
+        (faces / f"sky512_{side}.tex").write_bytes(face)
+    (content / "sky").mkdir()
+    disc = black_png(64)
+    for name in ("sun.jpg", "moon.jpg"):
+        (content / "sky" / name).write_bytes(disc)
+
+
 class PlayTestWrapperTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -229,11 +254,15 @@ class ScriptedRequestTest(unittest.TestCase):
 
     def test_a_binary_from_before_local_scripts_is_not_taken_for_a_run_with_them(self):
         plain = {"ok": True, "played_seconds": 10, "problems": {"errors": 0}, "output": []}
+        files = self.enterContext(tempfile.TemporaryDirectory())
+        request = {"file": "a.rbxl", "local_scripts": files}
         with self.assertRaisesRegex(RuntimeError, "played the place without the local script files; run: cargo build"):
-            self.run_with({"file": "a.rbxl", "local_scripts": "C:/game/studio/lobby/Files"}, plain)
-        sent = self.run_with({"file": "a.rbxl", "local_scripts": "C:/game/studio/lobby/Files"},
-                             {**plain, "local_scripts": {"changed": [], "same": 3}})
-        self.assertEqual(json.loads(sent["input"])["local_scripts"], "C:/game/studio/lobby/Files")
+            self.run_with(request, plain)
+        sent = self.run_with(request, {**plain, "local_scripts": {"changed": [], "same": 3}})
+        snapshot = Path(json.loads(sent["input"])["local_scripts"])
+        self.assertNotEqual(snapshot, Path(files))
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(request["local_scripts"], files)
 
     def test_studio_fonts_folder_goes_to_the_binary(self):
         with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
@@ -934,20 +963,26 @@ class RealScriptedPlayTest(_NativePlay):
 class VisualPlayTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(mock.patch.dict(os.environ, {"KIUSTUDIO_STUDIO_DIR": disposable_studio(self.root)}))
+        self.studio_dir = disposable_studio(self.root)
+        self.enterContext(mock.patch.dict(os.environ, {"KIUSTUDIO_STUDIO_DIR": self.studio_dir}))
         self.game = FakeGame(self.root)
-        (self.root / "game.rbxlx").write_text(SCRIPTED_PLACE, encoding="utf-8")
 
-    def scenario(self, steps, **fields):
+    def scenario(self, steps, *, place=SCRIPTED_PLACE, **fields):
+        (self.root / "game.rbxlx").write_text(place, encoding="utf-8")
         return mcp.tool_play_test(self.game, {"file": "game.rbxlx", "device": "640x480", "steps": steps, **fields})
 
     def test_viewport_element_region_and_frame_count(self):
+        synthetic_sky(self.studio_dir)
+        # The HUD and its click handler need a player, but no avatar textures.
+        players = '<string name="Name">Players</string>'
+        self.assertEqual(SCRIPTED_PLACE.count(players), 1)
+        place = SCRIPTED_PLACE.replace(players, players + '<bool name="CharacterAutoLoads">false</bool>')
         result = self.scenario([
             {"capture": True},
             {"click": [80, 98], "expect": "player:GetAttribute('Rolls') == 1"},
             {"capture": {"element": "Hud.RerollButton"}},
             {"capture": {"region": [0, 0, 200, 100], "scale": 1.5}},
-        ])
+        ], place=place)
         self.assertTrue(result["ok"], result)
         self.assertEqual([step["frames"] for step in result["steps"]], [1, 1, 2, 3])
         for shot, size in zip(result["visual"]["captures"], [(640, 480), (140, 40), (300, 150)], strict=True):

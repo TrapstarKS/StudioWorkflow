@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-This guide describes the checkout. Use the pinned Windows x64 tools for 1.2.0. Windows headless checks have run locally. macOS and GPU capture remain unverified. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the host and executable versions. A response from an older binary cannot establish coverage.
+StudioWorkflow 1.3.0 ships native tools for Windows x64 only. macOS validation is pending. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -12,9 +12,64 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 {"steps": [{"click": "Reroll", "times": 10}], "watch": {"trait": "player:GetAttribute('Trait')"}}
 ```
 
+## Asset access and player identity
+
+Choose the place, asset permissions and simulated player independently. Use trusted inputs. Running scripts can observe the simulated identity and any content they load.
+
+| Decision | Default for a disposable file | Optional choice |
+| --- | --- | --- |
+| Place | `file` reads the local copy | `source: "saved"` with an authorized Open Cloud key retrieves a Roblox save. Check `place_source.version`. |
+| Assets | Omit `asset_auth` for ordinary guest access | `"asset_auth":"studio"` requests the local Studio account's existing access to supported assets. |
+| Player | Omit `user`, `players` and `profile` for the local guest | `"user":"-2"` simulates another local ID. A username or positive UserId string simulates a Roblox identity, including your own if explicitly chosen. |
+
+Using the Studio account for assets does not open a Studio playtest, change the Studio account or grant the simulated player that account's credentials. Choosing `user` does not log anyone in, authorize assets or fetch player saves. Scripts can still branch on the chosen name or ID. A public name or positive ID lookup can use the network even with in-game HTTP off. Use a negative test ID for a local identity. Omit profiles for a fresh start because a profile can retain an earlier identity and data.
+
+With authorization, try a guest on a local copy. To simulate a specific player, add `"user":"-2"` or replace the value with the desired username or UserId string.
+
+```json
+{"file":"sample.rbxl","asset_auth":"studio","seconds":3}
+```
+
+For a capture, opt in explicitly. A frame can include private content. Keep it local.
+
+```json
+{"file":"sample.rbxl","asset_auth":"studio","mode":"play","steps":[{"capture":{"region":[0,0,300,200]}}]}
+```
+
+The public alias `asset_account: "studio"` (CLI `--asset-account studio`) has the same scope. Use one spelling. Conflicting values are refused. Leave `allow_http` off and omit seeds, `seed_from_real` and `replication` for this option. Never supply cookies, tokens or passwords. Do not connect, take over, change account or close Studio after an error.
+
+### Asset scope and diagnostics
+
+Use a regular local `.rbxl` or `.rbxlx` file, without links, network paths or `..`. Before scripts run, the native tool looks for numeric IDs in supported mesh, texture, image, sound and animation properties in the saved document. This includes ID references such as `rbxassetid://123`. IDs introduced only by scripts, including local overlays, receive no Studio authorization. The account must already have access. An experience's own grants can differ.
+
+The native candidate caps preparation at 2,048 distinct static IDs, 4 MiB per item, 256 MiB in aggregate and 300 seconds. Cache hits also count against the byte budget. Host and service timeouts can end the request sooner. Prefer a small representative fixture. Check [partial coverage](recording.md#investigate-missing-content) even if the simulation starts. Unsupported formats, conflicting types, redirects or changes to the Studio session can prevent loading. See [`seed_assets`](recording.md#prepare-assets-without-play) to prepare content without executing scripts.
+
+Private cache entries live under `.studio-workflow/private-play-assets-v1/`. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Cache keys include the Studio account and absolute file path. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
+
+| Evidence | Interpretation |
+| --- | --- |
+| `asset_auth: "studio"` and `asset_access.scope: "saved_static"` | The requested preparation ran. Inspect `authorized`, `cache_hits`, `downloaded` and `bytes`. A hit still requires a fresh permission check. Zero recognized IDs proves no asset coverage. |
+| `player` | Inspect the simulated identity separately. With a fresh guest expect `Player1` and ID `-1`. |
+| HTTP 401, 403, 404 or 429 during preparation | Check [individual failures and session verification](recording.md#investigate-missing-content) separately. A single 401 cannot establish that a session expired. Report the specific failure without exposing private details. |
+| `assets_failed`, `asset_note` or incomplete capture counters | Check loading, format support and timing. Missing content alone cannot prove denial. A successful simulation does not establish visual fidelity or live permissions. |
+
+When present, `hints` can point to failed authorization, unsupported `Script.Source` reads, `PreloadAsync` timeouts or a short recording. These suggestions depend on the available evidence. Check the actual step, `probe_note`, asset counters and any video verdict. Absence of a hint cannot rule out a problem.
+
+### Run from the command line
+
+With the intended venv active on Windows or macOS, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
+
+```sh
+studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --seconds 3
+studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --asset-auth studio --user -2 --seconds 3
+studioworkflow --root "WORKSPACE" play-test --source saved --place demo --asset-auth studio --seconds 3
+```
+
+Choose exactly one of `--file` and `--source saved`. Supply `--place demo` when overlaying scripts on a file. Use [`--script PATH`](recording.md#overlay-selected-scripts) for individual files or `--local-scripts` for the entire mirror. `--steps` takes a JSON array as one argument. The CLI waits for a JSON result and exits nonzero on failure. Check the result for script errors even after exit zero. For asynchronous jobs, see [independent Plays](mcp.md#independent-plays). The lower-level native `play_test` reads one JSON request with `file` from standard input. It also accepts `--asset-auth studio`. Use the Python host for workspace routing and saved-place retrieval.
+
 ## Test local edits
 
-Hold the files before editing when the changes must stay local. Automatic sync runs independently of Play. With a matching disposable file and configured `demo` alias, try the following request.
+Hold the files before editing when the changes must stay local. Automatic sync runs independently of Play. For a shared mirror see [selected paths](recording.md#overlay-selected-scripts). Only use this whole-mirror example on a matching disposable file and configured `demo` alias where every local change belongs in the simulation.
 
 ```json
 {"file":"sample.rbxl","place":"demo","local_scripts":true,"steps":[{"wait":2}],"strict_apis":true}
@@ -22,7 +77,11 @@ Hold the files before editing when the changes must stay local. Automatic sync r
 
 Check the overlay, step results, errors, coverage and `api_diagnostics`. Add a targeted action and assertion for the behavior you changed. Start with one device. Add [profiling](#diagnose-lag-and-memory-growth) for a cost question or a [capture](#viewport-captures) for a visual question.
 
+The Python host snapshots local scripts for each job. Keep the tree stable while it copies. The snapshot has a 50,000-entry inspection limit, a 128 MiB copy budget and a 60-second preparation budget. Links, a changing tree or an exceeded limit can stop preparation. Inspect the source and retry with a smaller disposable fixture. Never remove someone else's files to make a run fit.
+
 ## Viewport captures
+
+Use the [recording guide](recording.md) to choose a saved input, check asset access and inspect partial recordings. Verify the host and encoder before requesting MP4.
 
 `capture` is an ordered step so the same process, document, simulated clock, assertions, timeout and cancellation cover the entire scenario. Each call owns a headless process. It creates no editor, window or control socket. It samples the current 3D viewport and paints PlayerGui into the same GPU composition before a single region readback. The simulation is paused through readback. A run without captures never creates a GPU device.
 
@@ -38,15 +97,26 @@ For a Part or Model already in the file, this call frames it in Edit.
 {"file":"sample.rbxl","steps":[{"capture":{"focus":"Workspace.Map.Sign","padding":1.2}}]}
 ```
 
-- Use `file` or `source: "saved"`. Both accept `local_scripts: true` in memory. Supply `place` for an overlay on a file. No `connect` is needed. Visual runs use one signed-out player and one device, local disposable stores and disabled in-game HTTP. Profiles and seeds are unavailable.
+- Use `file` or `source: "saved"`. Both accept [selected scripts](recording.md#overlay-selected-scripts) in memory. Supply `place` for an overlay on a file. No `connect` is needed. Visual runs use one simulated player and one device, local disposable stores and disabled in-game HTTP. Omit `players` entirely (even `players: 1`), profiles and seeds. Choose `user` for one simulated identity. [Asset access](#asset-access-and-player-identity) is separate from player selection.
 - A simple sequence of focus or free-camera captures without gameplay defaults to Edit. Enabling `perf` forces Play. `mode: "edit"` enforces that restriction. `mode: "play"` starts the game for runtime objects. A missing Edit target fails with the path. Use unique names under Workspace and slash separators for names containing dots.
 - `{"capture":true}` uses the current player camera. The object form accepts `focus`, `yaw` and `pitch` in degrees, and `padding` (1 to 10, default 1.15). It fits all oriented part corners to the viewport. It leaves the scene intact, so choose another angle if something blocks the view. For a free view supply both `from` and `at` as [x,y,z]. These camera options affect only the image.
 - The HUD is included during Play. Use `{"capture":{"hud":false}}`, `{"capture":{"region":[40,20,320,180]}}` or `{"capture":{"element":"ShopPanel.Buy"}}`. The element is a visible path suffix. The region gives left, top, width and height in viewport pixels before scaling. `device` sets the viewport (default 1280x720 for captures). `scale` multiplies output dimensions independently of desktop DPI (0.1 to 2, 16–4096 output pixels per axis). Use 0.5 for smaller review images.
 - `{"click":[320,180]}` uses viewport coordinates. `{"click_3d":"Workspace.Map.Switch","expect":"workspace:GetAttribute('Enabled')"}` projects the center through the actual player camera, checks the first ray hit, sends pointer input and checks the hit again at input delivery. A hollow model may need a specific Part. Offscreen, blocked or UI-consumed clicks fail. Use `expect` on the action or a separate condition before taking a screenshot. A hit alone cannot prove the handler ran.
-- The maximum is 100 captures. `visual.frames` counts rendered world frames, also reported after each Play step. `visual.captures` lists the PNG paths, dimensions, phase times in milliseconds and pending or missing assets. `failed_step` is one-based. Read the JSON at `log` for details including the selected binary, or use `report: "full"`. Images and reports stay under `.studio-workflow/captures/run-*`. The sibling asset cache is reused. Keep the reference run while comparing. Remove only disposable runs you own when done.
-- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, nested ViewportFrame worlds, audio and exact particle history are outside this check. Asset loading is bounded. Signed-out downloads can fail or still be pending, especially on a cold cache. Inspect `missing`, `ui_pending` and the log when fidelity matters.
+- Ordinary PNG capture is limited to 100 frames. Only [explicit video](recording.md#record-at-60-fps) has a larger, [separately bounded budget](recording.md#cost-and-limits). Video needs Play mode and one device. Use a separate run for `capture.compare`.
+- `visual.frames` counts rendered world frames, also reported after each Play step. `failed_step` is one-based. Large [short replies](recording.md#keep-other-sessions-independent) can omit frame details. Read the JSON at `log` for the selected binary and all `visual.captures` with PNG paths, dimensions, phase times in milliseconds and missing or pending assets. Request `report: "full"` at launch to include details in the response. Images and reports stay under `.studio-workflow/captures/run-*`. Keep the reference run while comparing. Remove only disposable runs you own when done.
+- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, nested ViewportFrame worlds, audio and exact particle history are outside this check. Asset loading is bounded. Downloads can fail or still be pending, especially on a cold cache. Inspect `missing`, `ui_pending` and the log when fidelity matters.
 
-For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the MCP host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. A saved PNG can survive a failed run. Keep images and logs private.
+An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
+
+For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the test host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. Keep images and logs private.
+
+### Timing and permissions
+
+- A capture requires a trusted local file or authorized saved version. `source: "live"`, `source: "last"` and implicit live exports are outside this path. A saved copy does not include unsaved Studio changes, transient objects or a running player's state. `mode: "play"` simulates a new run. A script overlay cannot reconstruct unsaved objects.
+- Loading the place and waiting in simulated time do not initialize the GPU. The first real capture in the child creates the renderer. If an extra frame is appropriate, make it an explicit capture in the same job. Count it against the frame limit and any comparison schedule. A separate warm-up job starts a different process.
+- Use the local capture log to compare `visual.captures[].ms`. `init` includes setup, `scene` includes scene preparation and some asset waits, `draw_read` covers drawing, composition and readback, and `png` covers encoding and writing the frame. Record `total` for the first frame separately from subsequent frames. Compare `game_time`, `time.played`, `time.real` and the elapsed time of the whole call. A frame rate for playback cannot guarantee that capture finishes in real time.
+- `ContentProvider:PreloadAsync` can yield beyond the step timeout. A timeout gives no specific permission diagnosis. Use a bounded wait for a visible or observable condition and inspect asset counters. Isolate preload behavior with one small fixture and an outer deadline before changing the timeout.
+- A probe that reads `Script.Source` can fail with `PluginOrOpenCloud`. Respect that capability boundary. For a source check, use an authorized local mirror or `rbxl_query` on an authorized copy. Verify runtime behavior separately with assertions. Never elevate the player, enable HTTP or move credentials into a script to read source.
 
 ### Compare a frame
 
@@ -81,7 +151,7 @@ On Windows, the isolated binary uses its temporary support folder for `LOCALAPPD
 
 This opt-in `play_test` mode runs one authoritative server and a separate DataModel for each client. It leaves the local file and any Studio playtest alone. To work in a running Studio session, use [Studio's Edit, Server or Client target](mcp.md#choose-and-verify-one-datamodel).
 
-Use an MCP host that exposes `replication` and a [compatible binary](mcp.md#binaries). The host wraps the request in `replication_v1` internally. Never send that key through MCP. If the host reports an old binary (`file is required`) or missing isolation evidence, check the selected executable. There is no fallback to shared Play.
+Use an MCP host that exposes `replication` or the [Play CLI](mcp.md#cli-and-mcp-coverage) and a [compatible binary](mcp.md#binaries). For the CLI pass `--file sample.rbxlx`, the `replication` object as `--replication` and the `steps` array as `--steps`. Each JSON value is one argument. If the host reports an old binary (`file is required`) or missing isolation evidence, check the selected executable. There is no fallback to shared Play.
 
 Start with a blank disposable `sample.rbxlx` in the workspace. In a [multi-project MCP catalog](mcp.md#route-isolated-play), add `"place":"sandbox/demo"` at the top level using your project and alias. With one registered project the route is optional. Omit it outside a catalog.
 
@@ -143,6 +213,8 @@ On failure, check `stopped` and the optional top-level `not_stopped` array. It l
 
 Use `file` for a local `.rbxl` or `.rbxlx` and omit `source`. Use `saved` only with permission to retrieve the place. Verify the version or export age in `place_source` where available. A prior export or cloud save can lag behind the workspace.
 
+Ordinary jobs requesting the same saved version on one server can share a download. Each job still runs separately. Leave saved copies unchanged throughout all device runs. File identity and size checks cannot detect every same-size edit. For a reproducible comparison across servers or CLI processes use a single stable local file with a known digest outside the saved-version cache. Retrieval of a newer version can remove a cached file still needed by another process.
+
 `local_scripts: true` plays the workspace's script files (`studio/<place>/Files`) over the scripts of that place, in memory. With `source: "saved"` this tests what you just edited before Roblox has saved it, and nobody's Studio session is touched. A file with no script in that version becomes a new script when its parent is there (class and run context come from the file name). Only scripts are covered: an instance or property changed since the save stays as that version has it. With `file`, give `place` too. The report's `local_scripts` has `changed`, `created`, `same`, `skipped` (with the reason) and `only_in_place` (scripts with no file, played as they are).
 
 Play uses local DataStores. Leave `allow_http` off. Asset fetches and host requests such as obtaining a saved place are separate. `profile` names a local save that persists between runs. It can change the initial state. Omit it for disposable runs. A concurrent profile reader can get a snapshot. `reset_profile` discards local save state and `seed_from_real` reads real player data into a profile. Neither belongs in routine tests. Never use them without explicit authorization.
@@ -153,7 +225,7 @@ With only `seconds` and an optional `probe`, the run plays that many seconds of 
 
 Supplying `mode`, `steps`, `watch`, `report` (even `"short"`), `until`, `speed`, `real_seconds`, `device` or `players` selects the scripted path. Enabling `perf` does too. `wait` and `run_id` are MCP controls. `seconds` alone selects plain Play.
 
-Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.wait`, `task.delay`, `Heartbeat`, `time()`, `os.clock`, `os.time`, `tick`, `DateTime.now`, `Workspace:GetServerTimeNow`) follow stepped time. The `probe` runs after the steps.
+Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.wait`, `task.delay`, `Heartbeat`, `time()`, `os.clock`, `os.time`, `tick`, `DateTime.now`, `Workspace:GetServerTimeNow`) follow stepped time. Calls within a tick may return equal times. Wait for a bounded condition or another step. Never spin waiting for the clock to change. The `probe` runs after the steps.
 
 | Field | Meaning |
 | --- | --- |
@@ -162,7 +234,7 @@ Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.
 | `until` | Luau condition that ends the run after the steps. The run fails when it is not true within `seconds`. |
 | `seconds` | Cap of game time: default 300 with `steps` or `until` (10 without), at most 3600. A plain run plays that much game time: default 10, at most 300. |
 | `speed` | `"max"` (default) or game seconds per real second. `1` is real time. |
-| `real_seconds` | Real-time budget of each run: default 45, at most 600. |
+| `real_seconds` | Wall time per scripted run, default 45 seconds or 600 for a [video request](recording.md#cost-and-limits), at most 600. |
 | `wait` | Seconds the call waits for the report: default 45, at most 600. A run that outlasts it goes on and the call answers `running` with a `run_id`. |
 | `run_id`, `cancel`, `report_offset` | [Read or cancel](mcp.md#reading-or-cancelling-play) an existing job in this workspace and session. Poll with the ID alone, adding catalog routing when needed. Use `cancel: true` to stop it. For a paged report start at `report_offset: 0` and follow `next_offset`. |
 | `device` | The player's screen and input (below), or a list to play the scenario once per device. |
@@ -207,7 +279,9 @@ Read `perf_comparison.status` and each device's reason. `changed` describes diff
 | `{"run": "<Luau>"}` | Runs code. What it returns is the step's `value`. |
 | `{"layout": true}` | Audits the visible GUI now. `"layout": "ShopPanel"` audits one GUI. |
 
-Step options: `times` and `every` (repeat, 0.5 s apart by default), `expect` (a Luau condition that must become true within `timeout`), `timeout` (5 s of game time by default), `on`, `optional`, and `wait` next to another action (what to wait for after it). A step waits for its target up to `timeout` before it fails, `optional` or not, so give a short `timeout` to a target that may not exist.
+Ordinary steps accept `times` and `every` for repetitions (typically 0.5 s apart), `expect` for a Luau condition, `timeout` (5 simulated seconds by default), `on`, `optional` and `wait` next to another action. A step waits for its target up to `timeout` even if optional, so use a short timeout for a target that may be absent.
+
+For [video](recording.md#record-at-60-fps), `capture.fps` schedules simulation samples and controls playback. Use `{"capture":{"video":true,"fps":60,"duration":1}}` for one second or `{"capture":{"video":true,"fps":60},"times":60}` for a count. Avoid combining duration and count. Remove a conflicting `every` before a new recording. With only `every`, the video uses that cadence.
 
 Luau in `wait`, `expect`, `watch`, `run` and `probe` sees `player`, `gui` (its PlayerGui) and `character`. With several players, `"as": 2` in a step makes the second one act, and Luau also sees `p1` to `pN`.
 

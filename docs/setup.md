@@ -61,17 +61,17 @@ Both scripts run `python -m studioworkflow.prebuilt` inside the setup venv. It s
 
 | Host | What to expect |
 | --- | --- |
-| Windows x64 | v1.2.0 pins the ZIP and all four tools. Before publication, set `STUDIOWORKFLOW_PREBUILT_ZIP` to the absolute path of the matching local ZIP. Look for `Windows tools ready` and the directory on stderr. |
+| Windows x64 | 1.3.0 pins the ZIP and all four tools. A verified installation prints `Windows tools ready` and the directory on stderr. |
 | macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet. |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 
-A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private access. The v1.1.0 archive remains tied to that package version. Windows headless checks have run locally. macOS and GPU capture remain unverified.
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. The 1.3.0 native release covers Windows x64 only. macOS validation is pending. An older package does not supply the new Play contract.
 
 Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
 
 ### Windows tools
 
-From the checkout, choose one command. The first reuses a verified installation or downloads the pinned ZIP. The second checks a local copy even if the tools already exist.
+From the checkout, choose one command. With a matching published pin the first reuses a verified installation or downloads the pinned ZIP. The second checks a local copy even if the tools already exist. Without a published pin use the [offline manifest procedure](#qualify-an-offline-package).
 
 ```powershell
 .\.venv\Scripts\python.exe -m studioworkflow.prebuilt
@@ -98,6 +98,12 @@ Clear executable overrides and set aside any workspace Play copy you own before 
 - For plugin-only setup, set `$env:STUDIOWORKFLOW_SKIP_BINARIES = "1"` in PowerShell or prefix `sh setup.sh` with `STUDIOWORKFLOW_SKIP_BINARIES=1` on macOS. In PowerShell, restore normal behavior with `Remove-Item Env:STUDIOWORKFLOW_SKIP_BINARIES`. Skipping leaves existing binaries available.
 - Use [binary selection](mcp.md#binaries) to check overrides, staged Play builds and packaged tools before assuming a rebuild is in use. Restart the MCP client after a change. If a requested report is missing, check the selected executable and obtain a compatible build. Reinstalling the same older ZIP cannot add a feature.
 - A public Rust build can supply the two offline tools. Building `tc/` needs authorized private engine access. Neither build is required for plugin sync.
+
+## Optional recording tools
+
+Headless Play, `seed-assets` and PNG capture require no video encoder. The [MP4 integration](recording.md#choose-png-or-mp4) is optional and separate from the ZIP and Python dependencies. It uses an external FFmpeg build with `libx264`. Check for `ffmpeg.exe` on Windows or executable `ffmpeg` on macOS in a trusted absolute local directory on the launcher's PATH, outside the workspace. A GUI client can inherit a different environment from the terminal. Do not change the global PATH, disable platform protections or fetch tools automatically. Missing encoder support should leave ordinary Play and PNG capture usable.
+
+For a [60 fps clip](recording.md#record-at-60-fps), verify both the loaded host and the native simulation support the duration and rate. Check encoder paths and permissions. For MP4 packet inspection the host looks for `ffprobe` beside the selected FFmpeg and then on the launcher's trusted PATH. If absent, it uses FFmpeg's `framecrc` with stream copy. Failed inspection leaves video unverified. For [independent verification](release-1.3.0.md#qualify-60-fps-recording), locate a trusted decoder separately and use its absolute path. Packet timestamps alone cannot verify motion.
 
 ## Open Cloud key
 
@@ -172,6 +178,48 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 - Source commands still go to the game's folder: `studioworkflow --root /path/to/GameA search "Inventory" --place lobby`.
 - Login startup or a plain `run` for one game still works. Pick one owner for each game folder instead of also starting it through a group.
 - A big catalog does not need every game running. Each active bridge uses resources, and how many Studio windows fit depends on the machine.
+
+## Stage a separate installation
+
+Use this path to prepare 1.3.0 alongside a working 1.2.0. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
+
+1. Record the current interpreter and module directory from `.studio-workflow/installation.json` and the actual MCP launch command, working directory and workspace route. A shared connector can serve other projects. Check [overrides and the workspace Play copy](mcp.md#binaries) under the connector's OS user. Keep a private backup of owned skills, instructions, staged executable, their permissions and the previous launch settings. Record hashes before switching. Keep credentials, plugin contents and game data out of reports and release files.
+2. Obtain the reviewed wheel and native ZIP for the host. Verify both against independently approved release hashes before use. Use `Get-FileHash -Algorithm SHA256 -LiteralPath PATH` on Windows or `shasum -a 256 "PATH"` on macOS. Check the wheel's version and the ZIP's architecture. For an unpublished candidate, configure the [approved local manifest](#qualify-an-offline-package) for this process only. A ZIP alone cannot establish trust.
+3. In a new private folder containing just the approved artifacts, choose one example. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
+
+```powershell
+if (Test-Path -LiteralPath .\sw-130) { throw "Use a fresh destination" }
+py -3 -I -m venv .\sw-130
+if ($LASTEXITCODE) { throw "venv failed" }
+$python = (Get-Item -LiteralPath .\sw-130\Scripts\python.exe).FullName
+& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.3.0-py3-none-any.whl
+if ($LASTEXITCODE) { throw "wheel failed" }
+& $python -I -m studioworkflow.prebuilt .\StudioWorkflow-windows-x64.zip
+if ($LASTEXITCODE) { throw "native tools failed" }
+& $python -I -m studioworkflow --version
+```
+
+```sh
+(
+  set -e
+  mkdir sw-130
+  python3 -I -m venv sw-130
+  python="$PWD/sw-130/bin/python"
+  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.3.0-py3-none-any.whl
+  "$python" -I -m studioworkflow.prebuilt ./StudioWorkflow-macos-arm64.zip
+  "$python" -I -m studioworkflow --version
+)
+```
+
+Expect `1.3.0` and a verified tool directory under `sw-130/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
+
+### Activate and roll back
+
+- For headless work during another session, use the new CLI on a trusted local copy. Leave the shared server, active bridge, Studio, accounts, workspace settings and old binaries alone. If the server is shared across projects, keep the change scoped to the intended project or defer switching the shared server.
+- Before changing the connector, drain active jobs and collect outstanding reports. Ending the MCP session cancels pending Plays and loses unread reports. Preserve the previous launcher. In the intended connector only, select the absolute new interpreter with `-I -m studioworkflow.mcp` and the same `STUDIOWORKFLOW_ROOT`. Carry over approved manifest settings when required. Resolve stale overrides first. A verified absolute `STUDIOWORKFLOW_PLAY_TEST` in a dedicated launcher can override a stale workspace copy without replacing it. Keep that file backed up and untouched while in use.
+- Start a fresh client session when safe. Check the loaded `play_test` schema for `asset_auth`, the interpreter's `--version`, the actual Play path and its SHA-256. Before relying on new recording features, check `seed_assets`, `asset_account`, path lists and capture options in the loaded client. MCP `serverInfo.version`, discovery of the observer and a new wheel on disk cannot prove the loaded Play contract. Keep the previous setup if the client still exposes the old schema. Never switch Studio accounts, take over Team Create or stop another job to resolve it.
+- Refresh only owned project skills. Look for `.studioworkflow-owned` under `.agents/skills/studioworkflow/` and `.claude/skills/studioworkflow/`. Preserve custom edits and unrelated skills. If a full workspace update is authorized, use [Update](#update) in a maintenance window. Even `update --no-restart` rewrites the installation record, plugin, managed files and configuration. It leaves the running bridge on the old code. The shared Claude marketplace is a separate installation.
+- To roll back a staged switch, drain the new session, restore the old launcher, override and manifest settings and any owned copies changed during activation. Recheck paths, hashes and schema in a fresh client. A full workspace update also requires a coordinated return to the old installation via its own `update`. Never replace workspace history, save data or the live SQLite database to revert the tool.
 
 ## Update
 

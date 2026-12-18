@@ -1,5 +1,5 @@
 //! Localhost API over the live Team Create DataModel, used by the MCP server. Requests queue to
-//! the main loop, which owns the session, so edits replicate like any other local change.
+//! the main loop, which owns the session. Submitting local edits does not confirm replication.
 
 use crate::Session;
 use kiu_core::reflect;
@@ -9,13 +9,17 @@ use rbx_types::{Attributes, BrickColor, CFrame, Color3, Color3uint8, Content, Co
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::time::{Duration, Instant};
+
+#[path = "delivery.rs"]
+mod delivery;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
 pub struct Request {
     pub body: Value,
+    accepted: Instant,
     reply: Sender<(u16, Value)>,
 }
 
@@ -28,20 +32,26 @@ impl Api {
     pub fn start(key: String) -> std::io::Result<Api> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let (sender, requests) = channel();
+        let (sender, requests) = sync_channel(8);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let accepted = Instant::now();
                 let sender = sender.clone();
                 let key = key.clone();
-                std::thread::spawn(move || serve_connection(stream, &key, sender));
+                std::thread::spawn(move || serve_connection(stream, &key, sender, accepted));
             }
         });
         Ok(Api { port, requests })
     }
 
-    pub fn drain(&self, session: &mut Session, read_only: bool) {
-        while let Ok(request) = self.requests.try_recv() {
-            let result = handle(session, read_only, &request.body);
+    pub fn drain(&self, session: &mut Session, read_only: bool, joined: Instant) {
+        if let Ok(request) = self.requests.try_recv() {
+            let result = if request.accepted < joined || request.accepted.elapsed() >= Duration::from_secs(40) {
+                Err("Expired request or changed Team Create session; no operation started".into())
+            } else {
+                // Leave time for the next heartbeat even when scripts need individual echoes.
+                handle(session, read_only, &request.body, Instant::now() + Duration::from_secs(17))
+            };
             let reply = match result {
                 Ok(value) => (200, value),
                 Err(message) => (400, json!({ "error": message })),
@@ -51,7 +61,7 @@ impl Api {
     }
 }
 
-fn serve_connection(stream: TcpStream, key: &str, sender: Sender<Request>) {
+fn serve_connection(stream: TcpStream, key: &str, sender: SyncSender<Request>, accepted: Instant) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
@@ -86,10 +96,12 @@ fn serve_connection(stream: TcpStream, key: &str, sender: Sender<Request>) {
             None => (400, json!({ "error": "Invalid JSON" })),
             Some(body) => {
                 let (reply, answer) = channel();
-                if sender.send(Request { body, reply }).is_err() {
-                    (503, json!({ "error": "Observer is shutting down" }))
+                if sender.try_send(Request { body, accepted, reply }).is_err() {
+                    (503, json!({ "error": "Observer queue full or closed; no operation started" }))
                 } else {
-                    answer.recv_timeout(Duration::from_secs(60)).unwrap_or((504, json!({ "error": "Observer did not answer in time" })))
+                    answer.recv_timeout(Duration::from_secs(60)).unwrap_or((504, json!({
+                        "error": "Observer timed out. Delivery unknown. Inspect server state before any retry."
+                    })))
                 }
             }
         }
@@ -230,7 +242,7 @@ fn numbers(value: &Value, count: usize) -> Result<Vec<f64>, String> {
 fn color(value: &Value) -> Result<[f64; 3], String> {
     if let Some(hex) = value.as_str() {
         let hex = hex.trim_start_matches('#');
-        if hex.len() == 6 {
+        if hex.len() == 6 && hex.is_ascii() {
             let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map(|c| c as f64 / 255.0).map_err(|e| e.to_string());
             return Ok([channel(0)?, channel(2)?, channel(4)?]);
         }
@@ -345,15 +357,26 @@ fn attribute_value(value: &Value) -> Result<Variant, String> {
 
 // --- operations ---
 
-fn handle(session: &mut Session, read_only: bool, body: &Value) -> Result<Value, String> {
+pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadline: Instant) -> Result<Value, String> {
     let op = body["op"].as_str().ok_or("missing op")?;
+    if op == "run" && body.get("read_only").is_some_and(|v| !v.is_boolean()) {
+        return Err("read_only must be a boolean".into());
+    }
     let scratch_run = op == "run" && body["read_only"].as_bool() == Some(true);
     let writes = matches!(op, "set" | "create" | "delete" | "undo" | "redo") || (op == "run" && !scratch_run);
     if writes && read_only {
         let hint = if op == "run" { "; pass read_only=true to run the code on a scratch copy" } else { "" };
-        return Err(format!("This Team Create observer is read-only; reconnect without read_only to edit{hint}"));
+        return Err(format!("This Team Create observer is read-only or the bridge has not confirmed a writable session{hint}"));
     }
-    let result = match op {
+    if Instant::now() >= deadline || !matches!(&session.client.state, kiu_net::client::State::Live)
+        || (writes && session.pump(Duration::from_millis(20)).is_some())
+        || !matches!(&session.client.state, kiu_net::client::State::Live)
+        || Instant::now() >= deadline
+    {
+        return Err("Team Create session unavailable or request expired; no operation started".into());
+    }
+    let warnings_before = session.client.messages.len();
+    let mut result = match op {
         "tree" => tree(session, body),
         "get" => get(session, body),
         "find" => find(session, body),
@@ -377,10 +400,11 @@ fn handle(session: &mut Session, read_only: bool, body: &Value) -> Result<Value,
         session.doc.commit(&label);
     }
     if writes {
-        // send now so the caller sees it replicated, not just queued
-        if session.pump(Duration::from_millis(60)).is_some() {
-            return Err("The Team Create session ended during the edit".into());
+        let mut delivery = send_edits(session, matches!(op, "run" | "undo" | "redo"), deadline);
+        for (level, message) in session.client.messages.iter().skip(warnings_before) {
+            delivery.message(message, !matches!(level, kiu_net::client::Level::Info));
         }
+        delivery.finish(&mut result, matches!(op, "create" | "set" | "delete" | "undo" | "redo"));
     }
     Ok(result)
 }
@@ -522,8 +546,9 @@ fn protected(session: &Session, r: Ref) -> bool {
     r == root || session.doc.parent_of(r) == root
 }
 
-fn apply_properties(session: &mut Session, r: Ref, properties: &Map<String, Value>) -> Result<Vec<String>, String> {
+fn apply_properties(session: &mut Session, r: Ref, properties: &Map<String, Value>) -> Result<(Vec<String>, Vec<String>), String> {
     let mut changed = Vec::new();
+    let mut ignored = Vec::new();
     // validate all first so a bad value leaves the instance untouched
     let mut planned: Vec<(String, Variant)> = Vec::new();
     let mut new_parent = None;
@@ -554,19 +579,12 @@ fn apply_properties(session: &mut Session, r: Ref, properties: &Map<String, Valu
                 planned.push(("Attributes".into(), Variant::Attributes(attributes)));
             }
             "Tags" => {
-                let tags: Vec<String> = value.as_array().ok_or("Tags must be a list")?.iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+                let tags: Vec<String> = value.as_array().ok_or("Tags must be a list")?.iter()
+                    .map(|t| t.as_str().map(str::to_owned).ok_or("Each tag must be a string")).collect::<Result<_, _>>()?;
                 planned.push(("Tags".into(), Variant::Tags(Tags::from(tags))));
             }
             other => planned.push((other.to_string(), from_json(session, r, other, value)?)),
         }
-    }
-    for (name, value) in planned {
-        session.doc.set_prop(r, &name, Some(value));
-        changed.push(name);
-    }
-    if let Some(name) = new_name {
-        session.doc.set_name(r, &name);
-        changed.push("Name".into());
     }
     if let Some(parent) = new_parent {
         if !session.doc.set_parent(r, parent) {
@@ -574,7 +592,27 @@ fn apply_properties(session: &mut Session, r: Ref, properties: &Map<String, Valu
         }
         changed.push("Parent".into());
     }
-    Ok(changed)
+    for (name, value) in planned {
+        session.doc.set_prop(r, &name, Some(value.clone()));
+        if session.doc.get_prop(r, &name).as_ref() == Some(&value) {
+            changed.push(name);
+        } else {
+            ignored.push(name);
+        }
+    }
+    if let Some(name) = new_name {
+        session.doc.set_name(r, &name);
+        changed.push("Name".into());
+    }
+    Ok((changed, ignored))
+}
+
+fn report_ignored(result: &mut Value, ignored: Vec<String>) {
+    if !ignored.is_empty() {
+        result["ok"] = json!(false);
+        result["warnings"] = json!(["Some properties differed on local readback. Inspect unverified_properties."]);
+        result["unverified_properties"] = json!(ignored);
+    }
 }
 
 fn set(session: &mut Session, body: &Value) -> Result<Value, String> {
@@ -583,8 +621,10 @@ fn set(session: &mut Session, body: &Value) -> Result<Value, String> {
     if protected(session, r) && (properties.contains_key("Parent") || properties.contains_key("Name")) {
         return Err("services cannot be renamed or moved".into());
     }
-    let changed = apply_properties(session, r, properties)?;
-    Ok(json!({ "path": path_of(session, r), "changed": changed }))
+    let (changed, ignored) = apply_properties(session, r, properties)?;
+    let mut result = json!({ "path": path_of(session, r), "changed": changed });
+    report_ignored(&mut result, ignored);
+    Ok(result)
 }
 
 fn create(session: &mut Session, body: &Value) -> Result<Value, String> {
@@ -596,18 +636,26 @@ fn create(session: &mut Session, body: &Value) -> Result<Value, String> {
     if reflect::class(class_name).is_none() || !reflect::is_creatable(class_name) || reflect::is_service(class_name) {
         return Err(format!("{class_name} is not a creatable class"));
     }
+    if !body["properties"].is_null() && !body["properties"].is_object() {
+        return Err("properties must be an object".into());
+    }
+    if body["properties"].get("Parent").is_some() {
+        return Err("use parent instead of properties.Parent when creating an instance".into());
+    }
     let r = session.doc.create(class_name, Ref::none());
     session.doc.set_name(r, body["name"].as_str().unwrap_or(class_name));
     if crate::paths::is_script(class_name) {
         session.doc.set_prop(r, "ScriptGuid", Some(Variant::String(kiu_net::sync::new_script_guid())));
         session.doc.set_prop(r, "Source", Some(Variant::String(body["source"].as_str().unwrap_or_default().to_string())));
     }
+    let mut ignored = Vec::new();
     if let Some(properties) = body["properties"].as_object() {
-        let mut properties = properties.clone();
-        properties.remove("Parent");
-        if let Err(error) = apply_properties(session, r, &properties) {
-            session.doc.destroy(r);
-            return Err(error);
+        match apply_properties(session, r, properties) {
+            Ok((_, unverified)) => ignored = unverified,
+            Err(error) => {
+                session.doc.destroy(r);
+                return Err(error);
+            }
         }
     }
     // parent last so the server gets the instance and its properties in one step
@@ -616,6 +664,7 @@ fn create(session: &mut Session, body: &Value) -> Result<Value, String> {
         return Err("Team Create refused the parent".into());
     }
     let mut result = summary(session, r);
+    report_ignored(&mut result, ignored);
     if crate::paths::is_script(class_name) {
         result["file"] = json!(crate::paths::file_path(&session.doc, r).0);
     }
@@ -626,13 +675,8 @@ fn step(session: &mut Session, undo: bool) -> Result<Value, String> {
     let label = if undo { session.doc.undo() } else { session.doc.redo() };
     match label {
         Some(label) => {
-            // a step may restore a script Source from live_luau, which needs a real script commit
-            let scripts = send_edits(session)?;
             let mut result = json!({ "next_undo": session.doc.undo_label(), "next_redo": session.doc.redo_label() });
             result[if undo { "undone" } else { "redone" }] = json!(label);
-            if !scripts.is_empty() {
-                result["scripts"] = Value::Array(scripts);
-            }
             Ok(result)
         }
         None => Err(format!("nothing to {}", if undo { "undo" } else { "redo" })),
@@ -665,42 +709,43 @@ fn edited_scripts(session: &Session) -> (Vec<Ref>, Vec<Ref>) {
 
 // a changed Source goes out as a confirmed LiveScripting commit like file writes; new scripts
 // get a ScriptGuid first
-fn send_edits(session: &mut Session) -> Result<Vec<Value>, String> {
-    let (sources, added) = edited_scripts(session);
+fn send_edits(session: &mut Session, scripts: bool, deadline: Instant) -> delivery::Delivery {
+    let (sources, mut added) = if scripts { edited_scripts(session) } else { (vec![], vec![]) };
     let recording = session.doc.record_history;
     session.doc.record_history = false;
-    for top in added {
-        if !session.doc.exists(top) {
+    let mut visited = std::collections::HashSet::new();
+    while let Some(r) = added.pop() {
+        if !visited.insert(r) || !session.doc.exists(r) {
             continue;
         }
-        let mut all = vec![top];
-        all.extend(session.doc.descendants(top));
-        for r in all {
-            let has_guid = matches!(session.doc.get_prop(r, "ScriptGuid"), Some(Variant::String(g)) if !g.is_empty());
-            if !has_guid && crate::paths::is_script(&class(session, r)) && session.client.has_draft(&session.doc, r).is_none() {
-                session.doc.set_prop(r, "ScriptGuid", Some(Variant::String(kiu_net::sync::new_script_guid())));
-            }
+        added.extend(session.doc.children_of(r).iter().copied());
+        if crate::paths::is_script(&class(session, r))
+            && !matches!(session.doc.get_prop(r, "ScriptGuid"), Some(Variant::String(g)) if !g.is_empty())
+            && session.client.has_draft(&session.doc, r).is_none()
+        {
+            session.doc.set_prop(r, "ScriptGuid", Some(Variant::String(kiu_net::sync::new_script_guid())));
         }
     }
     session.doc.record_history = recording;
-    if session.pump(Duration::from_millis(60)).is_some() {
-        return Err("The Team Create session ended during the edit".into());
-    }
-    let mut results = Vec::new();
+    let mut delivery = delivery::Delivery::new(session.doc.bridge_events.len(), sources.len());
+    delivery.ended = session.pump(Duration::from_millis(60)).is_some();
     for r in sources {
-        let Some(Variant::String(text)) = session.doc.get_prop(r, "Source") else { continue };
+        if delivery.ended || Instant::now() + Duration::from_secs(15) >= deadline {
+            break;
+        }
+        let Some(Variant::String(text)) = session.doc.get_prop(r, "Source") else { break };
         let file = crate::paths::file_path(&session.doc, r).0;
         let (outcome, message, ended) = crate::confirm_source(session, r, &text, None);
-        results.push(json!({ "file": file, "outcome": outcome, "message": message }));
-        if ended.is_some() {
-            return Err("The Team Create session ended during a script commit".into());
+        delivery.script(&file, outcome, &message);
+        delivery.ended = ended.is_some();
+        if outcome != "applied" {
+            break;
         }
     }
-    Ok(results)
+    delivery
 }
 
-// Edit-context Luau like the command bar. Without `scratch` it runs on the live DataModel and its
-// changes replicate and undo like set/create/delete.
+// A live run records one undo waypoint, even if the code fails after a mutation.
 fn run(session: &mut Session, body: &Value, scratch: bool) -> Result<Value, String> {
     let code = body["code"].as_str().filter(|c| !c.trim().is_empty()).ok_or("code is required")?;
     let timeout = Duration::from_secs_f64(body["timeout"].as_f64().unwrap_or(10.0).clamp(0.5, MAX_RUN_SECONDS));
@@ -708,10 +753,6 @@ fn run(session: &mut Session, body: &Value, scratch: bool) -> Result<Value, Stri
         let (_, mut report) = crate::engine::run_edit(crate::engine::scratch_copy(&session.doc), code, timeout);
         report["read_only"] = json!(true);
         return Ok(report);
-    }
-    // flush first so only this run's events are pending afterwards
-    if session.pump(Duration::from_millis(20)).is_some() {
-        return Err("The Team Create session ended".into());
     }
     let placeholder = kiu_core::Doc::new(kiu_core::WeakDom::new(kiu_core::InstanceBuilder::new("DataModel")));
     let doc = std::mem::replace(&mut session.doc, placeholder);
@@ -727,22 +768,9 @@ fn run(session: &mut Session, body: &Value, scratch: bool) -> Result<Value, Stri
         };
         touched.insert(r);
     }
-    let warnings_before = session.client.messages.len();
-    let scripts = send_edits(session)?;
-    let sync_warnings: Vec<Value> = session.client.messages[warnings_before.min(session.client.messages.len())..]
-        .iter()
-        .filter(|(level, text)| !matches!(level, kiu_net::client::Level::Info) && text.contains("Team Create"))
-        .map(|(_, text)| json!(text))
-        .collect();
     report["changed_instances"] = json!(touched.len());
     if !touched.is_empty() {
         report["undo"] = json!(session.doc.undo_label());
-    }
-    if !scripts.is_empty() {
-        report["scripts"] = Value::Array(scripts);
-    }
-    if !sync_warnings.is_empty() {
-        report["sync_warnings"] = Value::Array(sync_warnings);
     }
     Ok(report)
 }

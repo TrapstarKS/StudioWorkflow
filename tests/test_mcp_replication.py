@@ -175,7 +175,8 @@ class IsolatedPlayTests(unittest.TestCase):
             run_id = self.play(dict(self.args, place="one/demo"))["run_id"]
             thread.call_args.kwargs["target"]()
         job = mcp.PLAYS[run_id]
-        older = mock.Mock(root=self.root, isolated=False, done=threading.Event())
+        # "last" is refused while a workspace has several pending runs, so the others belong to the other project.
+        older = mock.Mock(root=other, isolated=False, done=threading.Event())
         newer = mock.Mock(root=other, isolated=False, done=threading.Event())
         jobs = {"older": older, run_id: job, "newer": newer}
         mcp.PLAYS.clear()

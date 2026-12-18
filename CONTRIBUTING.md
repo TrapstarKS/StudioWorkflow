@@ -85,6 +85,35 @@ If you can build it, some notes on `tc/`:
 - The observer's `sent`, `scanned_version` and `initialized` advance only after the bridge took the whole set. A failure leaves them behind, and `run` recovers with `/disconnect`, a new session and a snapshot.
 - `tc/src/tests.rs` (`mod observer`) uses a mock bridge that has no operation queue. The order the observer relies on, a replacement snapshot around a delivered write and a queued one, is in `tests/test_transport_recovery.py` against the real `Workspace`.
 
+## Local edit cycle
+
+From a trusted Git checkout, use the venv interpreter and run one command at a time.
+For coordinated work the same validation window and coordinator-only rule apply.
+
+| Scope | Windows PowerShell | macOS |
+| --- | --- | --- |
+| Python or docs, protocol smoke test only | `.\.venv\Scripts\python.exe tests/edit_cycle.py python` | `.venv/bin/python tests/edit_cycle.py python` |
+| Headless Play | `.\.venv\Scripts\python.exe tests/edit_cycle.py play` | `.venv/bin/python tests/edit_cycle.py play` |
+| Both private binaries and their Rust tests | `.\.venv\Scripts\python.exe tests/edit_cycle.py tc --rust-tests` | `.venv/bin/python tests/edit_cycle.py tc --rust-tests` |
+
+Choose `syntax` or `query` for one public tool, `tools` for both, and `observer` for Team Create alone.
+For shared changes use the entire affected crate or `all` when unsure. Every scope runs the protocol
+integration suite. Native scopes add the corresponding Python suites. The observer suite uses mock
+transport. Add `--rust-tests` for serial Rust tests of the selected binaries. Use `tc --rust-tests`
+to include the Play tests compiled into the observer harness. GPU tests stay disabled.
+
+`python` never requests a native executable. Native scopes always ask Cargo to build the selected
+targets with `--locked --profile edit -j 1`. Keep a stable, trusted `CARGO_TARGET_DIR` dedicated to
+this checkout (relative paths start at the checkout root), or keep each crate's default `target`.
+Only matching Cargo artifacts under `<target>/edit` reach Python through absolute, child-only
+binary overrides. A missing or unexpected artifact stops the cycle. No installed tool is substituted.
+
+Compare stage and total times across a cold run, a repeat and a one-line change on the same host.
+Cold means the profile's `deps` folder was absent. Cargo reports each binary as fresh or compiled.
+The 600-second warning measures the command only and never cuts short a stage. **Every result is
+partial**, including `all`. Never ship edit binaries or use them as performance references.
+Keep the full release validation below.
+
 ## Tests
 
 Run one command at a time from the checkout during final validation. Omit both `tc/` commands without private access and record the resulting coverage gap. Build the release executables before running Python integration tests. Make sure a packaged tool or workspace override is not masking the candidate.

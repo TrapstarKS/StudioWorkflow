@@ -23,3 +23,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# Same `--profile edit` as ../tc: release code without the whole-program link. Never ship it.
+[profile.edit]
+inherits = "release"
+lto = false

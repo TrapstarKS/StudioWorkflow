@@ -661,12 +661,6 @@ mod log_tests {
     }
 }
 
-/// APIs the code hit that kiu-engine does not implement yet, with script:line.
-pub fn gaps(shared: &Shared, limit: usize) -> Value {
-    let mut snapshot = kiu_engine::gaps::snapshot(shared);
-    limit_gaps(snapshot["gaps"].take(), limit)
-}
-
 pub fn limit_gaps(mut list: Value, limit: usize) -> Value {
     let total = list.as_array().map(Vec::len).unwrap_or(0);
     if let Some(items) = list.as_array_mut() {
@@ -749,7 +743,8 @@ pub fn run_edit(doc: Doc, code: &str, timeout: Duration) -> (Doc, Value) {
     // drop the edit VM and its threads; commands run in order, so Stop answering means it is done
     engine.reset_edit();
     let _ = engine.stop();
-    let gaps = gaps(&shared, 15);
+    let mut snapshot = kiu_engine::gaps::snapshot(&shared);
+    let gaps = edit_gaps(snapshot["gaps"].take());
     drop(engine);
     let mut doc = std::mem::replace(&mut shared.model.write().edit, empty_doc());
     doc.record_events = record_events;
@@ -773,12 +768,48 @@ pub fn run_edit(doc: Doc, code: &str, timeout: Duration) -> (Doc, Value) {
         report["timed_out"] = json!(true);
         report["error"] = json!({ "message": format!("the code was still running after {:.1} s and was stopped", timeout.as_secs_f64()) });
     }
+    if gaps["write_ignored"].as_u64().unwrap_or(0) != 0 {
+        report["ok"] = json!(false);
+        report["warnings"] = json!(["write-ignored: the engine ignored property writes. See engine_gaps."]);
+        if report.get("error").is_none() {
+            report["error"] = json!({"message":"One or more property writes were ignored (write-ignored)"});
+        }
+    }
     if gaps["total"].as_u64().unwrap_or(0) > 0 {
         report["engine_gaps"] = gaps;
     }
     drop(output);
     let _ = std::fs::remove_dir_all(&data_dir);
     (doc, report)
+}
+
+fn edit_gaps(mut gaps: Value) -> Value {
+    let mut ignored = 0_u64;
+    if let Some(rows) = gaps.as_array_mut() {
+        for row in rows.iter() {
+            if row["kind"] == "write-ignored" {
+                ignored = ignored.saturating_add(row["count"].as_u64().unwrap_or(1).max(1));
+            }
+        }
+        if ignored > 0 {
+            rows.sort_by_key(|row| row["kind"] != "write-ignored");
+        }
+    }
+    let mut report = limit_gaps(gaps, 15);
+    if ignored > 0 {
+        report["write_ignored"] = json!(ignored);
+    }
+    report
+}
+
+#[test]
+fn ignored_property_beyond_gap_sample_still_fails_the_edit() {
+    let mut rows = vec![json!({"kind":"stub"}); 16];
+    rows.push(json!({"class":"SurfaceAppearance","member":"EmissiveStrength","kind":"write-ignored","count":2}));
+    let gaps = edit_gaps(Value::Array(rows));
+    assert_eq!(gaps["write_ignored"], 2);
+    assert_eq!(gaps["items"][0]["member"], "EmissiveStrength");
+    assert_eq!(gaps["more"], 2);
 }
 
 /// Copy without history or replication, for read-only runs and Play exports.

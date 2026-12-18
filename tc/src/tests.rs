@@ -501,6 +501,48 @@ mod observer {
         Live { session: Session { client, doc }, server, edits: Some(edits), root: TempRoot(root) }
     }
 
+    #[test]
+    fn direct_edits_need_a_complete_unpaused_bridge_heartbeat() {
+        let ready = json!({"ok":true,"complete":true,"outbound_paused":false,
+            "restart_required":false,"snapshot_required":false});
+        assert!(crate::api_write_ready(&ready));
+        for field in ["ok", "complete", "outbound_paused", "restart_required", "snapshot_required"] {
+            let mut reply = ready.clone();
+            for value in [json!(!ready[field].as_bool().unwrap()), json!(null), json!(0), json!("false")] {
+                reply[field] = value;
+                assert!(!crate::api_write_ready(&reply));
+            }
+        }
+    }
+
+    #[test]
+    fn observer_does_not_report_local_create_set_or_luau_as_server_success() {
+        let mut model = live("delivery", vec![]);
+        let end = Instant::now() + Duration::from_secs(55);
+        let create = json!({"op":"create","class":"Folder","parent":"Workspace","name":"Example"});
+        assert!(crate::api::handle(&mut model.session, true, &create, end).is_err());
+        assert!(crate::api::handle(&mut model.session, false, &create, Instant::now()).is_err());
+        let invalid = json!({"op":"run","read_only":"false","code":"return 1"});
+        assert!(crate::api::handle(&mut model.session, false, &invalid, end).is_err());
+        for body in [
+            create,
+            json!({"op":"set","path":"Workspace.Example","properties":{"Name":"After"}}),
+            json!({"op":"run","code":"workspace.After.Name = 'Again'"}),
+        ] {
+            let result = crate::api::handle(&mut model.session, false, &body, end).unwrap();
+            assert_eq!(result["local_ok"], true, "{result}");
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["server_confirmed"], false);
+            assert_eq!(result["save_confirmed"], false);
+            assert_eq!(result["delivery"]["batches"][0]["server_confirmed"], false);
+        }
+        let read = json!({"op":"run","code":"return workspace.Again.Name"});
+        let result = crate::api::handle(&mut model.session, false, &read, end).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["value"], "Again");
+        assert_eq!(result["delivery"]["status"], "not_needed");
+    }
+
     impl Live {
         fn remote(&mut self, ops: Vec<RepOp>) {
             let version = self.session.doc.version;
@@ -859,6 +901,7 @@ mod observer {
             last_heartbeat: Instant::now(),
             pause_until: None,
             read_only: false,
+            api_writable: false,
         }
     }
 
@@ -2629,7 +2672,7 @@ long.Parent = layout
             players,
             allow_http: false,
         };
-        let report = play::scripted(&request, &|| Ok(game()), &stage);
+        let report = play::scripted(&request, &|| Ok(game()), &stage, false);
         let _ = std::fs::remove_dir_all(&temp);
         report
     }

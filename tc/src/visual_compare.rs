@@ -100,6 +100,14 @@ struct Report {
     probe: Option<Value>,
     visual: Visual,
     assets_failed: Option<u64>,
+    render_incomplete: Option<bool>,
+    asset_access: Option<AssetAccess>,
+}
+
+#[derive(Deserialize)]
+struct AssetAccess {
+    complete: bool,
+    failed: u64,
 }
 
 // Even null marks lost evidence. Only an absent field gets the default false.
@@ -132,6 +140,8 @@ struct ReportedStep {
 impl Report {
     fn successful(&self) -> bool {
         if !self.ok || self.log_incomplete || self.failed_step.is_some() || self.error.is_some() || self.steps_skipped != 0
+            || self.render_incomplete == Some(true) || self.visual.render_incomplete == Some(true)
+            || self.asset_access.as_ref().is_some_and(|a| !a.complete || a.failed != 0)
             || !self.errors.is_empty() || !self.kicked.is_empty()
             || self.problems.as_ref().is_some_and(|p| p.errors != 0)
             || self.api_diagnostics.as_ref().is_some_and(|a| a.status != "pass")
@@ -190,6 +200,7 @@ impl Report {
 #[derive(Deserialize)]
 struct Visual {
     mode: String,
+    render_incomplete: Option<bool>,
     frames: u32,
     captures: Vec<Frame>,
     #[serde(default)]
@@ -220,13 +231,20 @@ struct Frame {
     sky_missing: bool,
 }
 
+pub(super) fn world_ready(missing: &Value) -> bool {
+    if missing.get("saved_assets").is_some_and(|v| v != false) {
+        return false;
+    }
+    ["meshes", "textures", "loading", "pending"].iter().all(|&key| {
+        let value = &missing[key];
+        value == 0 || value == false || value.as_array().is_some_and(Vec::is_empty)
+    })
+}
+
 impl Frame {
     fn ready(&self) -> bool {
         self.ui_pending == 0 && !self.fonts_pending && self.assets_pending == 0 && !self.sky_missing
-            && ["meshes", "textures", "loading", "pending"].iter().all(|&key| {
-                let value = &self.missing[key];
-                value == 0 || value == false || value.as_array().is_some_and(Vec::is_empty)
-            })
+            && world_ready(&self.missing)
     }
 
     fn bytes(&self) -> Comparison<usize> {
@@ -270,14 +288,10 @@ impl Request {
     }
 
     pub(super) fn create_candidate(&self, dir: &Path, frame: u32) -> Comparison<File> {
-        let mut captures = capture_parent(dir, &self.run)?;
-        captures.descend(run_id(dir).ok_or(UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
-        let name = format!("frame-{frame:03}.png");
-        #[cfg(unix)]
-        let file = captures.open_at(&name, true);
-        #[cfg(windows)]
-        let file = File::create_new(captures.path.join(name));
-        file.map_err(|_| "could not create candidate PNG")
+        if !valid_run(&self.run) || run_id(dir) == Some(self.run.as_str()) {
+            return Err(UNAVAILABLE);
+        }
+        create_frame(dir, frame)
     }
 
     pub(super) fn evaluate(&self, dir: &Path, previous: &[Value], info: &Value, pixels: &[u8], deadline: Instant) -> Value {
@@ -390,10 +404,12 @@ fn budget(deadline: Instant) -> Comparison<()> {
 }
 
 // Only the host chooses the workspace. No path from report.json is ever opened.
-fn capture_parent(dir: &Path, run: &str) -> Comparison<Directory> {
-    let current = run_id(dir).ok_or(UNAVAILABLE)?;
+fn capture_parent(dir: &Path) -> Comparison<Directory> {
+    run_id(dir).ok_or(UNAVAILABLE)?;
     let captures = dir.parent().ok_or(UNAVAILABLE)?;
-    if !dir.is_absolute() || !captures.ends_with(".studio-workflow/captures") || !valid_run(run) || current == run {
+    if !dir.is_absolute() || !captures.ends_with(".studio-workflow/captures")
+        || dir.components().any(|part| part == std::path::Component::ParentDir)
+    {
         return Err(UNAVAILABLE);
     }
     let workspace = captures.ancestors().nth(2).ok_or(UNAVAILABLE)?;
@@ -404,8 +420,82 @@ fn capture_parent(dir: &Path, run: &str) -> Comparison<Directory> {
     Ok(dir)
 }
 
+fn create_output(dir: &Path, name: &str) -> Comparison<File> {
+    let mut captures = capture_parent(dir)?;
+    captures.descend(run_id(dir).ok_or(UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
+    #[cfg(unix)]
+    let file = captures.open_at(name, true);
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options().write(true).create_new(true).share_mode(1).open(captures.path.join(name))
+    };
+    file.map_err(|_| "could not create capture output")
+}
+
+pub(super) fn create_frame(dir: &Path, frame: u32) -> Comparison<File> {
+    create_output(dir, &format!("frame-{frame:03}.png"))
+}
+
+pub(super) fn create_journal(dir: &Path) -> Comparison<File> {
+    create_output(dir, "report.jsonl")
+}
+
+// Evidence only. A previous failure says nothing about current grants.
+pub(super) fn guest_markers(dir: &Path, root: &Path, shots: &[Value]) -> Option<Value> {
+    marker_evidence(dir, root, shots, Instant::now() + Duration::from_millis(50))
+}
+
+fn marker_evidence(dir: &Path, root: &Path, shots: &[Value], deadline: Instant) -> Option<Value> {
+    let mut cache = capture_parent(dir).ok()?;
+    let relative = root.strip_prefix(cache.path.join("assets")).ok()?;
+    cache.descend("assets").ok()?;
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else { return None };
+        cache.descend(name.to_str()?).ok()?;
+    }
+    let mut reasons = std::collections::BTreeMap::<String, usize>::new();
+    let mut checked = std::collections::HashSet::new();
+    let mut truncated = false;
+    let mut examined = 0;
+    'folders: for kind in ["meshes", "textures"] {
+        let Ok(folder) = cache.open(kind, true) else { continue };
+        let folder = Directory { path: cache.path.join(kind), handles: vec![folder] };
+        for shot in shots {
+            let missing = &shot["missing"];
+            truncated |= missing[format!("{kind}_truncated")] == true;
+            let Some(ids) = missing[kind].as_array() else { continue };
+            for asset in ids {
+                examined += 1;
+                if examined > 4096 || checked.len() >= 128 || Instant::now() >= deadline {
+                    truncated = true;
+                    break 'folders;
+                }
+                let Some(id) = super::asset_id(asset) else { continue };
+                if !checked.insert((kind, id)) {
+                    continue;
+                }
+                let Ok(file) = folder.open(&format!("{id}.fail"), false) else { continue };
+                let mut text = String::new();
+                let reason = if file.take(513).read_to_string(&mut text).is_ok() && text.len() <= 512 {
+                    super::super::asset_reason(&text)
+                } else {
+                    "unknown".into()
+                };
+                *reasons.entry(reason).or_default() += 1;
+            }
+        }
+    }
+    (!reasons.is_empty() || truncated).then(|| json!({
+        "source":"guest_cache_markers", "checked":checked.len(), "reasons":reasons, "truncated":truncated,
+    }))
+}
+
 fn reference_dir(dir: &Path, run: &str) -> Comparison<Directory> {
-    let mut parent = capture_parent(dir, run)?;
+    if !valid_run(run) || run_id(dir) == Some(run) {
+        return Err(UNAVAILABLE);
+    }
+    let mut parent = capture_parent(dir)?;
     parent.open(run_id(dir).ok_or(UNAVAILABLE)?, true).map_err(|_| UNAVAILABLE)?;
     parent.descend(run).map_err(|_| UNAVAILABLE)?;
     Ok(parent)
@@ -885,6 +975,22 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_authorized_assets_disqualify_both_sides_even_for_matching_pixels() {
+        let mut case = Example::new();
+        assert_eq!(case.result(&PIXELS)["status"], "pass");
+        case.info["missing"]["saved_assets"] = json!(true);
+        assert_eq!(case.result(&PIXELS)["reason"], "candidate_assets");
+        case.info["missing"].as_object_mut().unwrap().remove("saved_assets");
+        case.report["asset_access"] = json!({"complete":false, "failed":1});
+        case.save();
+        assert_eq!(case.result(&PIXELS)["reason"], "reference_failed");
+        case.report["asset_access"] = json!({"complete":true, "failed":0});
+        case.report["visual"]["render_incomplete"] = json!(true);
+        case.save();
+        assert_eq!(case.result(&PIXELS)["reason"], "reference_failed");
+    }
+
+    #[test]
     fn incomplete_log_is_rejected_before_opening_the_reference_png() {
         let mut case = Example::new();
         fs::remove_file(case.base().join("frame-001.png")).unwrap();
@@ -939,6 +1045,61 @@ mod tests {
         assert_eq!(case.result(&PIXELS)["reason"], "reference_metadata");
         fs::write(case.base().join("report.json"), b"{").unwrap();
         assert_eq!(case.result(&PIXELS)["reason"], "reference_metadata");
+    }
+
+    #[test]
+    fn guest_marker_reasons_are_historical_bounded_and_deduplicated() {
+        let case = Example::new();
+        let cache = case.dir.parent().unwrap().join("assets/cache");
+        let meshes = cache.join("meshes");
+        fs::create_dir_all(&meshes).unwrap();
+        for (id, text) in [(1, "HTTP 401"), (2, "http 403"), (3, "404"), (4, "empty response"), (5, "")] {
+            fs::write(meshes.join(format!("{id}.fail")), text).unwrap();
+        }
+        let shots = vec![json!({"missing":{"meshes":[1,2,3,4,5,"rbxassetid://1","../6"]}}); 2];
+        let report = marker_evidence(&case.dir, &cache, &shots, Instant::now() + Duration::from_secs(10)).unwrap();
+        assert_eq!(report["checked"], 5);
+        assert_eq!(report["reasons"], json!({"HTTP 401":1,"HTTP 403":1,"HTTP 404":1,"empty":1,"unknown":1}));
+        let expired = marker_evidence(&case.dir, &cache, &shots, Instant::now()).unwrap();
+        assert_eq!(expired["truncated"], true);
+        assert_eq!(expired["checked"], 0);
+        assert!(guest_markers(&case.dir, &case.base(), &shots).is_none());
+        assert_eq!(fs::read(meshes.join("2.fail")).unwrap(), b"http 403");
+    }
+
+    #[test]
+    fn interrupted_journal_preserves_only_the_completed_prefix() {
+        let case = Example::new();
+        let mut journal = super::super::progress::Journal::open(&case.dir).unwrap();
+        for step in 1..=33 {
+            let action = if step % 3 == 0 { "capture" } else { "run" };
+            journal.record(step, action, step != 33, (step / 3).min(10), step as u64 * 30, Some(&json!(step)));
+        }
+        journal.record(35, "run", true, 10, 1080, None);
+        journal.record(34, "run", true, 10, 1110, None);
+        assert_eq!(journal.status()["steps_written"], 33);
+        assert_eq!(journal.status()["write_failed"], true);
+        let path = case.dir.join("report.jsonl");
+        assert!(create_journal(&case.dir).is_err());
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.ends_with('\n'));
+        let lines = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+        assert_eq!(lines.len(), 33);
+        assert!(lines.iter().all(|line| line["run"] == CURRENT && line["partial"] == true && line.get("ok").is_none()));
+        assert_eq!(lines[32]["step_ok"], false);
+        assert_eq!(lines[32]["frames"], 10);
+        assert_eq!(lines[32]["value"], 33);
+    }
+
+    #[test]
+    fn progress_never_replaces_a_link_or_creates_a_non_host_run() {
+        let case = Example::new();
+        let sentinel = case.root.join("sentinel");
+        fs::write(&sentinel, b"original").unwrap();
+        fs::hard_link(&sentinel, case.dir.join("report.jsonl")).unwrap();
+        assert!(create_journal(&case.dir).is_err());
+        assert!(create_journal(&case.dir.join("..").join(BASE)).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"original");
     }
 
     #[test]

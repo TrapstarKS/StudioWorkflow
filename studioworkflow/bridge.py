@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from urllib.parse import urlparse
 
+from . import sync_requires
 from .websocket_wakeup import Wakeups
 from .config import read_config
 from .config import RESERVED_NAMES
@@ -53,6 +54,7 @@ MAX_BODY = 768 * 1024
 REFUSED_BODY_SECONDS = 1.0  # time a refused request gets to send the body it announced
 OPERATION_CHUNK_CHARACTERS = 32000
 MAINTENANCE_BATCH_SIZE = 16
+REQUIRE_SCAN_CHARACTERS = 2_000_000  # a larger source is not searched for requires
 SNAPSHOT_WRITERS = 8
 OPERATION_TIMEOUT_SECONDS = 30
 MAX_RECORD_BYTES = 16_000_000
@@ -85,6 +87,27 @@ class _RecordTooLarge(ValueError):
 
 class DeliveryNeedsSync(Exception):
     """Handing out a queued operation or export must commit durably; receive() retries."""
+
+
+class IndexBusy(sqlite3.OperationalError):
+    """Another process holds the index write lock; nothing of the request was recorded."""
+
+
+def index_busy(error):
+    code = getattr(error, "sqlite_errorcode", 0) or 0
+    return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(error) == "database is locked"
+
+
+def closed_marker(state, place):
+    """Written by studio-close once the place has verifiably left Studio."""
+    return state / f"studio-closed-{place}"
+
+
+def _span(seconds):
+    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= 2 * size:
+            return f"{int(seconds // size)} {unit}"
+    return f"{int(seconds)} s"
 
 
 def source_diagnostic(base, local, studio, *, identity_changed=False):
@@ -338,6 +361,8 @@ class Workspace:
         self.active_requests = set()
         self.wakeup_generation = 0
         self.operation_hashes = {}
+        self.require_cache = {}
+        self.require_lock = threading.Lock()
         self.operation_columns = None
         self.read_only = read_only
         self.database = self.state / "index.sqlite3"
@@ -499,6 +524,20 @@ class Workspace:
                     self.idle_connections.append(connection)
             if not pooled:
                 connection.close()
+
+    @staticmethod
+    def _begin(connection):
+        """Takes the index write lock before a command reads or changes anything, so a busy index
+        refuses the whole command and a retry cannot repeat part of it."""
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            if not index_busy(error):
+                raise
+            raise WorkspaceUnavailable(
+                "The local index is busy: another StudioWorkflow process is holding its write lock. "
+                "Nothing was changed; retry in a few seconds",
+                code="index_busy", retry_after_seconds=2) from error
 
     def pool_connections(self, size=4):
         """For long-lived processes such as serve(); a new connection reparses the index.
@@ -1129,6 +1168,8 @@ class Workspace:
                 return self.busy_heartbeat_response(endpoint, payload)
             try:
                 return self.receive(endpoint, payload)
+            except IndexBusy:
+                return None
             finally:
                 self.lock.release()
         finally:
@@ -1139,12 +1180,20 @@ class Workspace:
 
     def receive(self, endpoint: str, payload: dict) -> dict:
         with self.lock:
-            cached = self.cached_response(endpoint, payload)
-            if cached is not None:
-                return cached
-            # Committed on its own, so rejecting a stale request cannot roll back the fact that the
-            # previous inventory is no longer usable.
-            self.observe_liveness(endpoint, payload)
+            try:
+                cached = self.cached_response(endpoint, payload)
+                if cached is not None:
+                    return cached
+                # Committed on its own, so rejecting a stale request cannot roll back the fact that the
+                # previous inventory is no longer usable.
+                self.observe_liveness(endpoint, payload)
+            except sqlite3.OperationalError as error:
+                if not index_busy(error):
+                    raise
+                # The observer did call in. Remember it, or a heartbeat that expires while another
+                # process holds the index would discard a current inventory on the next request.
+                self.note_busy_request(endpoint, payload)
+                raise IndexBusy("The local index is busy (database is locked); retry the request") from error
             try:
                 try:
                     return self.receive_transaction(endpoint, payload, durable=False)
@@ -1489,7 +1538,9 @@ class Workspace:
         age = time.time() - session["heartbeat"] if session else None
         if age is None or age >= self.config["heartbeat_timeout_seconds"]:
             state = "offline"
-            reason = "No observer session" if age is None else "Observer heartbeat expired"
+            reason = "No observer session" if age is None else self._offline_reason(place, session, age)
+            if session and not session["heartbeat"]:
+                age = None  # an ended session has no last heartbeat to date
         elif not session["complete"]:
             state = "refreshing"
             if session["mode"] != "Edit":
@@ -1510,6 +1561,27 @@ class Workspace:
             info["snapshot_progress"] = {"received_scripts": session["staged"],
                                          "expected_scripts": session["expected"]}
         return session, info
+
+    def _offline_reason(self, place, session, age):
+        """Says who was last connected and how its session ended, not what Studio is doing now."""
+        observer = "Team Create observer" if str(session["session"]).startswith("tc") else "Studio plugin"
+        if not session["heartbeat"]:
+            return f"Observer disconnected ({observer} session ended or was reset)"
+        with self.busy_activity_lock:
+            activity = self.busy_activity.get((place, session["session"], session["epoch"]))
+        if activity and time.time() - activity["last"] < self.config["heartbeat_timeout_seconds"]:
+            return (f"Observer heartbeat expired ({observer} is calling in, but the local index is busy and "
+                    "its heartbeat cannot be recorded)")
+        mode = session["mode"] if session["mode"] in ("Edit", "Play") else "unknown"
+        detail = f"{observer} last seen {_span(age)} ago in {mode} mode"
+        if observer == "Studio plugin":
+            try:
+                closed = float(closed_marker(self.state, place).read_text())
+            except (OSError, ValueError):
+                closed = 0.0
+            if closed >= session["heartbeat"]:
+                detail += "; studio-close confirmed that Studio left the place"
+        return f"Observer heartbeat expired ({detail})"
 
     @staticmethod
     def _not_ready(info, **extra):
@@ -1769,7 +1841,7 @@ class Workspace:
     def checkout(self, place, path):
         path = safe_relative(path)
         with self.lock, self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            self._begin(connection)
             self.require_ready(connection, place)
             record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             if not record:
@@ -1781,7 +1853,7 @@ class Workspace:
     def release(self, place, path):
         path = safe_relative(path)
         with self.lock, self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            self._begin(connection)
             local = read_text(self.work_file(place, path))
             if local is not None:
                 self.archive(connection, local)
@@ -1797,7 +1869,7 @@ class Workspace:
         if keep not in (None, "local", "studio"):
             raise ValueError("keep must be local or studio")
         with self.lock, self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            self._begin(connection)
             session = self.require_ready(connection, place)
             base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
             remote = connection.execute("SELECT source,metadata FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
@@ -1847,14 +1919,16 @@ class Workspace:
             return {"action": resolution["action"], "file": str(self.work_file(place, path)), "applied_to_studio": False, "held": True}
 
     def queue_apply(self, place, path, automatic=False, expected_hash=None, *, source=None, force=False,
-                    expected_studio_hash=None):
+                    expected_studio_hash=None, ignore_requires=False):
+        """`ignore_requires` sends a file whose required module is not settled in the place. `force`
+        does not: it only overrides a source conflict of the file itself."""
         path = safe_relative(path)
         if source is not None and not isinstance(source, str):
             raise ValueError("Source must be text")
-        if automatic and (source is not None or force):
-            raise ValueError("Automatic delivery cannot override source or conflict checks")
+        if automatic and (source is not None or force or ignore_requires):
+            raise ValueError("Automatic delivery cannot override source, conflict or require checks")
         with self.lock, self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            self._begin(connection)
             self.maintain_operations(connection, time.time(), place)
             if self.outbound_pause(connection, place)["paused"]:
                 if automatic:
@@ -1928,6 +2002,21 @@ class Workspace:
                     self.set_file_base(connection, place, path, record["source"], session["session"], metadata["instance_id"])
                 connection.execute("DELETE FROM leases WHERE place=? AND path=?", (place, path))
                 return {"state": "unchanged", "confirmed_sha256": record["hash"]}
+            if not ignore_requires and self.config.get("sync_hold_dependents", True):
+                # Read in this transaction, so the answer and the queued operation see one index state.
+                hold = self._required_hold(connection, place, path, source=content)
+                if hold and automatic:
+                    return {"state": "held", "module": hold[1]}
+                if hold:
+                    pending = hold[0] == "waiting"
+                    reason = (f"This file requires {hold[1]}, whose local edit has not reached the place yet: apply "
+                              f"{hold[1]}, wait for its confirmation and apply this file again" if pending
+                              else self._blocked_detail(hold) + ", then apply this file again")
+                    raise ApplyConflict(
+                        f"Not sent. {reason}. Nothing was queued and no other file was sent",
+                        code="required_module_pending" if pending else "required_module_blocked",
+                        place=place, path=path, module=hold[1],
+                        hint=f"apply --place {place} --path {hold[1]}" if pending else f"changes --place {place}")
             # The observer must be able to report the resulting inventory record.
             try:
                 self._validated_record({
@@ -1992,14 +2081,192 @@ class Workspace:
                 tuple(chain.from_iterable(batch))))
         return paths
 
+    def _unsettled(self, connection, place, path):
+        """False when auto_sync has nothing to record for a file: no status row, no delivery in flight,
+        and the file, its base and the place hold one source under one identity."""
+        row = connection.execute("""SELECT b.source,s.source AS remote,s.metadata,
+                EXISTS(SELECT 1 FROM autosync a WHERE a.place=b.place AND a.path=b.path) AS noted,
+                EXISTS(SELECT 1 FROM operations o WHERE o.place=b.place AND o.path=b.path AND
+                    (o.state IN ('queued','delivered','uncertain') OR (o.state='applied' AND o.observed=0))) AS pending
+            FROM file_bases b LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path
+            WHERE b.place=? AND b.path=?""", (place, path)).fetchone()
+        if row is None:
+            return False
+        if row["noted"] or row["pending"]:
+            return True
+        try:
+            local = read_text(self.work_file(place, path))
+        except (OSError, UnicodeError, ValueError):
+            return True
+        if local is None or local != row["source"] or local != row["remote"]:
+            return True
+        session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+        bound = connection.execute("SELECT session,instance_id FROM file_identities WHERE place=? AND path=?",
+                                   (place, path)).fetchone()
+        metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+        return bool(bound and session and (bound["session"] != session["session"]
+                                           or bound["instance_id"] != metadata.get("instance_id", "")))
+
+    def _spelled(self, place, path):
+        """Whether a local file has exactly this spelling. A file system may ignore case; Studio does not."""
+        folder = self.root / "studio" / place / "Files"
+        for part in path.split("/"):
+            try:
+                if part not in os.listdir(folder):
+                    return False
+            except OSError:
+                return False
+            folder = folder / part
+        return True
+
+    def _local_scripts(self, place):
+        """Relative paths of the .luau files under Files/. Links are left out: work_file refuses them."""
+        root = self.root / "studio" / place / "Files"
+        found, folders = [], [root]
+        while folders:
+            try:
+                with os.scandir(folders.pop()) as entries:
+                    for entry in entries:
+                        if entry.is_symlink() or (os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
+                                                  & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            folders.append(entry.path)
+                        elif entry.name.endswith(".luau"):
+                            found.append(Path(entry.path).relative_to(root).as_posix())
+            except OSError:
+                continue
+        return sorted(found)
+
+    def _inventory(self, connection, place, session, readiness):
+        """Whether the recorded place sources are being observed now. If not, `age_seconds` counts from
+        the last heartbeat of a complete inventory, else from the last full snapshot."""
+        if readiness["state"] == "ready":
+            return {"state": "current", "age_seconds": readiness["heartbeat_age_seconds"]}
+        seen = ((session["heartbeat"] if session["complete"] else 0) or session["last_snapshot"]) if session else 0
+        if not seen and not connection.execute("SELECT 1 FROM scripts WHERE place=? LIMIT 1", (place,)).fetchone():
+            return {"state": "absent", "age_seconds": None}
+        return {"state": "stale", "age_seconds": round(max(time.time() - seen, 0), 1) if seen else None}
+
+    def _requires(self, place, path, source=None):
+        """Files that a script requires statically, read from `source` or else from its local copy;
+        none when that cannot be read."""
+        if source is None:
+            try:
+                source = read_text(self.work_file(place, path))
+            except (OSError, UnicodeError, ValueError):
+                return ()
+        if source is None or len(source) > REQUIRE_SCAN_CHARACTERS:
+            return ()
+        version = digest(source)
+        with self.require_lock:
+            cached = self.require_cache.get((place, path))
+        if not cached or cached[0] != version:
+            cached = (version, sync_requires.targets(path, source))
+            with self.require_lock:
+                if len(self.require_cache) >= 512:
+                    self.require_cache.pop(next(iter(self.require_cache)))
+                self.require_cache[place, path] = cached
+        return cached[1]
+
+    def _pending_module(self, connection, place, target):
+        """None when `target` has no local edit that the place lacks, or that cannot be told. Otherwise
+        "" while the edit is on its way, or the reason it is not."""
+        try:
+            local = read_text(self.work_file(place, target))
+        except (OSError, UnicodeError, ValueError):
+            return None
+        if local is None:
+            return None
+        row = connection.execute("""SELECT s.source AS remote,b.source AS base,a.state,a.detail
+            FROM (SELECT ? AS place,? AS path) w
+            LEFT JOIN scripts s ON s.place=w.place AND s.path=w.path
+            LEFT JOIN file_bases b ON b.place=w.place AND b.path=w.path
+            LEFT JOIN autosync a ON a.place=w.place AND a.path=w.path""", (place, target)).fetchone()
+        if row["remote"] is None:
+            if not self._spelled(place, target):
+                return None
+            return "is no longer in the place" if row["base"] is not None else "exists only as a local file"
+        if local in (row["remote"], row["base"]):
+            return None
+        if row["base"] is None:
+            return "differs from the place and has no recorded base"
+        if row["state"] in ("blocked", "held", "package"):
+            return f"is {row['state']}" + (f" ({row['detail'][:160]})" if row["detail"] else "")
+        return ""
+
+    def _requires_back(self, connection, place, start, goal):
+        """Whether `start` requires `goal`, directly or through modules whose edits are on their way too.
+        Past 64 modules the answer is yes, so a long cycle cannot leave every file waiting for another."""
+        seen, pending = {start}, [start]
+        while pending:
+            for target in self._requires(place, pending.pop()):
+                if target == goal:
+                    return True
+                if target not in seen and self._pending_module(connection, place, target) == "":
+                    if len(seen) >= 64:
+                        return True
+                    seen.add(target)
+                    pending.append(target)
+        return False
+
+    def _required_hold(self, connection, place, path, trail=(), source=None):
+        """("blocked", module, why) when a required module cannot reach the place, ("waiting", module, "")
+        when one is on its way, else None. `trail` is the chain of files being asked about; `source`
+        is the text about to be sent for `path`, when it is not its local file."""
+        waiting = None
+        for target in self._requires(place, path, source):
+            why = self._pending_module(connection, place, target)
+            if why == "" and target not in trail and len(trail) < 16:
+                inner = self._required_hold(connection, place, target, (*trail, path))
+                if inner and inner[0] == "blocked":
+                    why = f"requires {inner[1]}, which {inner[2]}"
+            if why:
+                return "blocked", target, why
+            # In a require cycle the first path goes first; the others follow it.
+            if why == "" and waiting is None and not (
+                    path < target and self._requires_back(connection, place, target, path)):
+                waiting = target
+        return ("waiting", waiting, "") if waiting else None
+
+    @staticmethod
+    def _blocked_detail(hold):
+        return (f"Requires {hold[1]}, which {hold[2]}. Sent alone, this file would require a version the place "
+                f"does not have: settle {hold[1]} first")
+
+    def _required_holds(self, candidates):
+        """The candidates that statically require a module whose local edit is not in the place, with the
+        state and detail recorded for each. This orders deliveries; each delivery is still one file."""
+        holds = {}
+        if not candidates or not self.config.get("sync_hold_dependents", True):
+            return holds
+        with self.connect() as connection:
+            for place, path, _ in candidates:
+                hold = self._required_hold(connection, place, path)
+                if hold and hold[0] == "blocked":
+                    holds[place, path] = "blocked", self._blocked_detail(hold)
+                elif hold:
+                    holds[place, path] = "waiting", (f"Waiting for {hold[1]}, which this file requires, to reach "
+                                                     "the place first")
+        if holds:
+            with self.lock, self.connect() as connection:
+                connection.executemany("UPDATE autosync SET state=?,detail=? WHERE place=? AND path=?",
+                                       [(*hold, *identity) for identity, hold in holds.items()])
+        return holds
+
     @batch_paths
     def auto_sync(self, now=None, only=None):
         """`only` limits the scan to those (place, path) pairs plus files still in progress; None scans
         everything. A blocked file waits for a file change, an explicit action or the periodic full scan.
         Returns when a still-settling save's debounce ends, so the caller can scan again then."""
         now = time.time() if now is None else now
-        with self.lock, self.connect() as connection:
-            self.maintain_operations(connection, now)
+        with self.connect() as connection:
+            # An UPDATE takes the index write lock even when it matches nothing, so look first.
+            overdue = connection.execute("""SELECT 1 FROM operations WHERE state='delivered'
+                AND COALESCE(activity_at,delivered_at,created) < ? LIMIT 1""", (now - OPERATION_TIMEOUT_SECONDS,)).fetchone()
+        if overdue:
+            with self.lock, self.connect() as connection:
+                self.maintain_operations(connection, now)
         if not self.config.get("auto_sync", False):
             return None
         candidates = []
@@ -2008,9 +2275,16 @@ class Workspace:
         with self.connect() as connection:
             paths = self._sync_paths(connection, only)
         for offset in range(0, len(paths), MAINTENANCE_BATCH_SIZE):
+            # A settled file needs no write, so scanning an idle workspace never takes the index write lock.
+            with self.connect() as connection:
+                unsettled = [identity for identity in paths[offset:offset + MAINTENANCE_BATCH_SIZE]
+                             if self._unsettled(connection, identity["place"], identity["path"])]
+            if not unsettled:
+                time.sleep(0)
+                continue
             with self.lock, self.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                for identity in paths[offset:offset + MAINTENANCE_BATCH_SIZE]:
+                for identity in unsettled:
                     row = connection.execute("SELECT b.place,b.path,b.source,s.source AS remote,s.metadata FROM file_bases b LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=? AND b.path=?", (identity["place"], identity["path"])).fetchone()
                     if row is None:
                         continue
@@ -2095,8 +2369,9 @@ class Workspace:
             # Lets heartbeat and checkout writers in during a large scan.
             time.sleep(0)
         busy_places = set()
+        holds = self._required_holds(candidates)
         for place,path,observed_hash in candidates:
-            if place in busy_places:
+            if place in busy_places or (place, path) in holds:
                 continue
             try:
                 result = self.queue_apply(place,path,automatic=True,expected_hash=observed_hash)
@@ -2232,14 +2507,47 @@ class Workspace:
 
     @batch_paths
     def changes(self, place):
+        """Every file whose local copy is not known to equal the place. `state` says why: modified (differs
+        from its base), place_ahead or deleted_in_studio (the place moved, the file did not), unbased (differs
+        from the place and no base dates either), local_only (not in the place) or unknown (no inventory yet).
+        `inventory` says whether the place side is being observed now; when it is not, nothing here is current."""
         changes = []
         with self.connect() as connection:
+            session, readiness = self._readiness(connection, place)
+            inventory = self._inventory(connection, place, session, readiness)
+            current = inventory["state"] == "current"
+            based = set()
             for row in connection.execute("SELECT b.path,b.source,s.source AS remote FROM file_bases b LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=?", (place,)):
+                based.add(row["path"])
                 local = read_text(self.work_file(place, row["path"]))
+                if local == row["source"] == row["remote"]:
+                    continue
                 if local != row["source"]:
-                    changes.append({"path": row["path"], "local_hash": digest(local) if local is not None else None,
-                                    "baseline_hash": digest(row["source"]), "studio_changed": row["remote"] != row["source"]})
-        return {"status": self.status(place), "changes": changes}
+                    state = "modified"
+                else:
+                    state = "place_ahead" if row["remote"] is not None else "deleted_in_studio"
+                changes.append({"path": row["path"], "state": state,
+                                "local_hash": digest(local) if local is not None else None,
+                                "baseline_hash": digest(row["source"]),
+                                "studio_changed": (row["remote"] != row["source"]) if current else "unknown"})
+            observed = {row["path"] for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))}
+            for path in self._local_scripts(place):
+                if path in based:
+                    continue
+                try:
+                    local = read_text(self.work_file(place, path))
+                except (OSError, UnicodeError, ValueError):
+                    local = None
+                change = {"path": path, "state": "local_only", "local_hash": digest(local) if local is not None else None}
+                if path in observed:
+                    remote = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+                    if remote is None or local == remote["source"]:
+                        continue
+                    change.update(state="unbased", studio_hash=digest(remote["source"]))
+                elif inventory["state"] == "absent":
+                    change["state"] = "unknown"
+                changes.append(change)
+        return {"status": self.status(place), "inventory": inventory, "changes": changes}
 
     @batch_paths
     def verify(self, place, limit=20):
@@ -2247,10 +2555,12 @@ class Workspace:
         files = self.root / "studio" / place / "Files"
         with self.connect() as connection:
             status = self._status(connection, place, compact=True)[place]
+            inventory = self._inventory(connection, place, *self._readiness(connection, place))
             rows = connection.execute("SELECT path,source,metadata,instance_path FROM scripts WHERE place=? ORDER BY path",
                                       (place,)).fetchall()
             sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
+            based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
         matching, differing, missing_local, groups = 0, [], [], {}
         for row in rows:
             metadata = json.loads(row["metadata"]) if row["metadata"] else {}
@@ -2270,7 +2580,9 @@ class Workspace:
                 matching += 1
             else:
                 state, detail = sync.get(row["path"], (None, None))
-                differing.append({"path": row["path"], "sync": state or "not_scanned", **({"detail": detail} if detail else {})})
+                # Without a base nothing is ever sent or refreshed: only an explicit rebase binds the file.
+                state = state or ("not_scanned" if row["path"] in based else "unbased")
+                differing.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
         local_only = sorted(path.relative_to(files).as_posix() for path in files.rglob("*.luau")
                             if path.is_file() and path.relative_to(files).as_posix() not in observed) if files.is_dir() else []
@@ -2278,7 +2590,7 @@ class Workspace:
                       "name is unique (in Studio or with set_properties Name); until then these scripts do not sync"}
                      for group in groups.values()]
         return {
-            "place": place, "state": status.get("state"),
+            "place": place, "state": status.get("state"), "inventory": inventory,
             "in_sync": status.get("state") == "ready" and not differing and not local_only and not missing_local,
             "scripts": len(rows), "matching": matching,
             "differing": differing[:limit], "differing_count": len(differing),
@@ -2288,7 +2600,8 @@ class Workspace:
             "ambiguous": ambiguous[:limit], "ambiguous_groups": len(ambiguous),
             "ambiguous_scripts": sum(len(group["scripts"]) for group in groups.values()),
             "note": "Compared with the last observed place source; differing files that are waiting or pending are "
-                    "still being sent (wait_synced), blocked ones need rebase or resume.",
+                    "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
+                    "sent until a rebase binds them, and local_only files are not in the place at all.",
         }
 
     def history(self, place, path):

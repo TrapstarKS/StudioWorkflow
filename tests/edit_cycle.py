@@ -1,0 +1,139 @@
+"""Partial local feedback only. See CONTRIBUTING.md for release validation."""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from time import monotonic
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from studioworkflow import binaries
+
+
+SCOPES = {
+    "python": (),
+    "syntax": ("luau_check",),
+    "query": ("rbx_query",),
+    "tools": ("luau_check", "rbx_query"),
+    "play": ("play_test",),
+    "observer": ("studioworkflow-tc",),
+    "tc": ("play_test", "studioworkflow-tc"),
+    "all": ("luau_check", "rbx_query", "play_test", "studioworkflow-tc"),
+}
+SUITES = {
+    "luau_check": "test_syntax",
+    "rbx_query": "test_rbxl",
+    "play_test": "test_playtest",
+    "studioworkflow-tc": "test_transport_recovery",
+}
+
+
+@contextmanager
+def stage(label):
+    start = monotonic()
+    print(f"Starting {label}", flush=True)
+    try:
+        yield
+    finally:
+        print(f"{label} elapsed {monotonic() - start:.2f}s", flush=True)
+
+
+def artifacts(lines, manifest, folder, names):
+    selected = {}
+    for line in lines:
+        msg = json.loads(line)
+        if not isinstance(msg, dict):
+            raise RuntimeError("Invalid Cargo output")
+        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
+            continue
+        target = msg["target"]
+        name = target["name"]
+        if name not in names or target["kind"] != ["bin"]:
+            continue
+        path = folder / binaries.file_name(name)
+        if (name in selected or Path(msg["manifest_path"]) != manifest
+                or Path(msg["executable"]) != path or type(msg["fresh"]) is not bool
+                or path.resolve(strict=True) != path or not path.is_file() or not os.access(path, os.X_OK)):
+            raise RuntimeError(f"Unverified edit executable for {name}")
+        selected[name] = (path, msg["fresh"])
+    if set(selected) != set(names):
+        raise RuntimeError("Cargo did not report every requested edit executable")
+    return selected
+
+
+def build(crate, names, env, rust_tests):
+    manifest = ROOT / crate / "Cargo.toml"
+    target = (binaries.configured_target(ROOT) or ROOT / crate / "target").resolve()
+    folder = target / "edit"
+    if folder.resolve() != folder:
+        raise RuntimeError("Redirected edit output directory")
+    cache = "existing edit cache" if (folder / "deps").is_dir() else "cold edit cache"
+    cargo = binaries.on_path(binaries.file_name("cargo"))
+    if not cargo:
+        raise RuntimeError("Cargo is required on an absolute PATH entry")
+    options = ["--profile", "edit", "--locked", "-j", "1", "--manifest-path", str(manifest),
+               "--target-dir", str(target)]
+    for name in names:
+        options.extend(["--bin", name])
+
+    with stage(f"{crate} build ({cache})"):
+        command = [cargo, "build", *options, "--message-format=json-render-diagnostics"]
+        with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE) as process:
+            selected = artifacts(process.stdout, manifest, folder, names)
+            if process.wait():
+                raise RuntimeError(f"Cargo build failed for {crate}")
+        for name, (_, fresh) in selected.items():
+            print(name, "fresh" if fresh else "compiled", flush=True)
+    if rust_tests:
+        with stage(f"{crate} Rust tests"):
+            subprocess.run([cargo, "test", *options, "--", "--test-threads=1"], cwd=ROOT, env=env, check=True)
+    return {binaries.OVERRIDES[name]: str(path) for name, (path, _) in selected.items()}
+
+
+def cycle(scope, rust_tests):
+    env = dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1",
+               SW_TEST_GPU="0")
+    for key in binaries.OVERRIDES.values():
+        env.pop(key, None)
+    overrides = {}
+    for crate in ("tools", "tc"):
+        names = [name for name in SCOPES[scope] if binaries.CRATES[name] == crate]
+        if names:
+            overrides.update(build(crate, names, env, rust_tests))
+    suites = ["test_protocol_integration", *(SUITES[name] for name in SCOPES[scope])]
+    env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
+    with stage("Python " + " ".join(suites)):
+        subprocess.run([sys.executable, "-m", "unittest", *suites], cwd=ROOT, env=env, check=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scope", choices=SCOPES)
+    parser.add_argument("--rust-tests", action="store_true", help="also test the selected Rust binaries")
+    args = parser.parse_args(argv)
+    if args.scope == "python" and args.rust_tests:
+        parser.error("--rust-tests requires a native scope")
+    start = monotonic()
+    status = "incomplete"
+    try:
+        cycle(args.scope, args.rust_tests)
+        status = "completed"
+        return 0
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"Edit cycle failed ({error})", file=sys.stderr)
+        return 1
+    finally:
+        elapsed = monotonic() - start
+        budget = "exceeded 600s" if elapsed > 600 else "within 600s"
+        print(f"Partial development run ({args.scope}) {status}, total {elapsed:.2f}s, {budget}. "
+              "Never qualifies a release or performance baseline.", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

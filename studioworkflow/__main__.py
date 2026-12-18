@@ -1,6 +1,7 @@
 """Command-line entry point for StudioWorkflow."""
 
 import argparse
+import contextlib
 from functools import lru_cache
 import getpass
 from http.client import RemoteDisconnected
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import sys
+import time
 
 from . import __version__
 from .bridge import Workspace
@@ -22,6 +24,9 @@ def rbxl_command(args):
     request = {"file": str(args.file.resolve()), "action": args.action, "path": args.path, "name": args.name,
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
                "properties": args.property, "out": str(args.out.resolve()) if args.out else None}
+    for name in ("offset", "max_chars", "decode_attributes"):
+        if getattr(args, name, None) is not None:
+            request[name] = getattr(args, name)
     return rbxl_query(request)
 
 
@@ -38,6 +43,155 @@ def only_place(root):
         error.details = {"places": places}
         raise error
     return places[0]
+
+
+def play_command(args):
+    from types import SimpleNamespace
+    from . import mcp, playtest
+
+    if not args.file and args.source != "saved":
+        raise ValueError(f"{args.command} requires a local --file or --source saved")
+    options = {key: value for key in ("file", "source", "place", "asset_auth", "asset_account", "user", "seconds",
+                                      "real_seconds", "mode", "device", "report", "local_scripts", "probe",
+                                      "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http")
+               if (value := getattr(args, key, None)) is not None}
+    options = playtest.asset_options(options)
+    if getattr(args, "steps", None) is not None:
+        try:
+            options["steps"] = json.loads(args.steps)
+        except (ValueError, RecursionError):
+            raise ValueError("--steps must be a JSON array of actions") from None
+        if not isinstance(options["steps"], list):
+            raise ValueError("--steps must be a JSON array of actions")
+    if getattr(args, "script", None):
+        options["local_scripts"] = args.script
+    if getattr(args, "devices", None):
+        options["device"] = args.devices
+    speed = getattr(args, "speed", None)
+    if speed is not None:
+        if speed != "max":
+            try:
+                speed = float(speed)
+                if not 0.05 <= speed <= 1000:
+                    raise ValueError
+            except ValueError:
+                raise ValueError('--speed must be "max" or a number from 0.05 to 1000') from None
+        options["speed"] = speed
+    for field, kinds in (("players", (int, list)), ("watch", (dict,)), ("perf", (bool, dict)),
+                         ("replication", (dict,))):
+        raw = getattr(args, field, None)
+        if raw is not None:
+            try:
+                value = json.loads(raw)
+                if type(value) not in kinds:
+                    raise ValueError
+            except (ValueError, RecursionError):
+                raise ValueError(f"Invalid --{field} JSON. Use the play_test format.") from None
+            options[field] = value
+    root = args.root.resolve()
+    if args.source or args.place is not None:
+        game = mcp.Game(root)
+    else:
+        game = SimpleNamespace(root=root, state=root / ".studio-workflow")
+    origin = None
+    if args.command == "play-test":
+        job = mcp.start_kiu_play(game, options)
+    else:
+        if options.get("asset_auth") != "studio":
+            raise ValueError("seed-assets requires explicit --asset-auth studio or --asset-account studio")
+        if args.file:
+            playtest._replication_file(str(root / Path(args.file).expanduser()), "seed_assets")
+            mcp.project_file(game, args.file, "seed_assets")
+        held = []
+        try:
+            # Authorization cache keys include the absolute file path. Follow capture's saved-copy lookup order.
+            area = playtest.CaptureArea(game.state / "captures") if args.source == "saved" else None
+            path, _, origin, _, prepare = mcp.play_place(game, options, captures=area, hold=held)
+            request = {"file": str(path), "asset_auth": "studio"}
+            mcp.use_workspace_binary(root, request)
+            job = playtest.Job(request, prepare=prepare, seed_only=True, finish=lambda _: mcp.release_saved(held))
+        except BaseException:
+            mcp.release_saved(held)
+            raise
+    try:
+        while not job.wait(0.25):
+            pass
+    except KeyboardInterrupt:
+        job.cancel()
+        job.wait(5)
+        raise
+    if job.error:
+        raise job.error
+    if origin:
+        job.result["place_source"] = origin
+    if args.command == "play-test" and "replication" not in options:
+        mcp.play_hints(job.result)
+    return job.result
+
+
+def live_command(args):
+    from . import mcp
+
+    if args.timeout is not None and not .5 <= args.timeout <= 15:
+        raise ValueError("--timeout must be between 0.5 and 15 seconds")
+    code = sys.stdin.read(1_048_577) if args.stdin else args.code
+    if len(code.encode("utf-8")) > 1_048_576:
+        raise ValueError("live-luau code exceeds 1 MiB")
+    with contextlib.closing(mcp.Game(args.root)) as game:
+        result = mcp.tool_live_luau(game, {"code": code, "place": args.place, "timeout": args.timeout,
+                                           "read_only": args.read_only, "confirm": args.confirm})
+    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        raise RuntimeError("Incomplete live_luau reply. Inspect the observer before repeating any change.")
+    if args.read_only and result.get("read_only") is not True:
+        raise RuntimeError("The observer did not confirm a scratch copy. Inspect the session before retrying.")
+    return result
+
+
+def busy_details(error):
+    from .bridge import IndexBusy, index_busy
+
+    for _ in range(8):
+        fields = getattr(error, "details", None) or {}
+        if (fields.get("code") == "index_busy" or fields.get("reason") == "database_locked"
+                or isinstance(error, IndexBusy) or isinstance(error, sqlite3.OperationalError) and index_busy(error)):
+            return {"code": "index_busy", "state": "busy", "reason": "database_locked",
+                    "retry_after": 2, "retry_after_seconds": 2}
+        error = error.__cause__
+        if error is None:
+            break
+    return {}
+
+
+def saved_status(root, place):
+    from .bridge import WorkspaceUnavailable, index_busy
+    from .studio import save_status
+
+    deadline = time.monotonic() + 12
+    for attempt in range(3):
+        workspace = None
+        try:
+            workspace = Workspace(root, read_only=True)
+            if place not in workspace.config["places"]:
+                raise unknown_place(place, workspace.config["places"])
+            return save_status(workspace, place)
+        except WorkspaceUnavailable as error:
+            # The original first-use initialization is a write. Never retry it.
+            if attempt or workspace is not None or busy_details(error):
+                raise
+            Workspace(root).close()
+            continue
+        except sqlite3.OperationalError as error:
+            if not index_busy(error):
+                raise
+            if attempt == 2 or deadline - time.monotonic() < 10.5:
+                failure = RuntimeError("The local index is busy (database is locked). Retry the saved version lookup "
+                                       "after the bridge finishes syncing. No Play was started.")
+                failure.details = busy_details(error)
+                raise failure from error
+        finally:
+            if workspace is not None:
+                workspace.close()
+        time.sleep(0.15 * (attempt + 1))
 
 
 def readiness_option(command):
@@ -67,6 +221,53 @@ def parser():
                         help="game workspace or projects catalog directory (default: current directory); "
                              "also accepted after the command")
     commands = result.add_subparsers(dest="command", required=True)
+    play = commands.add_parser("play-test", help="run a headless Play on a local or saved copy", allow_abbrev=False)
+    seed = commands.add_parser("seed-assets", aliases=["seed_assets"], allow_abbrev=False,
+                               help="prepare authorized static assets without running scripts")
+    for target in (play, seed):
+        source = target.add_mutually_exclusive_group(required=True)
+        source.add_argument("--file", help="local place file, relative to --root or absolute")
+        source.add_argument("--source", choices=("saved",), help="use the saved version from Open Cloud")
+        target.add_argument("--place", help="configured place alias")
+        target.add_argument("--asset-auth", choices=("studio",), help="use Studio permission for assets only")
+        target.add_argument("--asset-account", choices=("studio",), help="alias of --asset-auth")
+    overlay = play.add_mutually_exclusive_group()
+    overlay.add_argument("--local-scripts", action="store_true", default=None,
+                         help="overlay the workspace scripts (with --file, give --place)")
+    overlay.add_argument("--script", action="append", help="overlay one script under studio/<place>/Files (repeatable)")
+    play.add_argument("--user", help="simulate a username or UserId without logging in")
+    play.add_argument("--seconds", type=float, help="game seconds")
+    play.add_argument("--real-seconds", type=float, help="wall-clock budget in seconds")
+    play.add_argument("--steps", help="JSON array of Play actions, including optional captures")
+    play.add_argument("--mode", choices=("play", "edit"))
+    devices = play.add_mutually_exclusive_group()
+    devices.add_argument("--device", help="device preset")
+    devices.add_argument("--devices", nargs="+", help="presets to run in order, without captures")
+    play.add_argument("--speed", help="max or game seconds per real second, between 0.05 and 1000")
+    play.add_argument("--on", choices=("server", "client"), help="where Luau conditions run")
+    play.add_argument("--allow-http", action="store_true", default=None,
+                      help="allow public game HTTP, incompatible with captures and Studio asset access")
+    play.add_argument("--report", choices=("short", "full"))
+    play.add_argument("--probe", help="Luau probe for the isolated copy")
+    play.add_argument("--probe-target", choices=("server", "client"))
+    play.add_argument("--strict-apis", action="store_true", default=None)
+    play.add_argument("--until", help="scripted stopping condition")
+    play.add_argument("--limit", type=int, help="log limit")
+    play.add_argument("--profile", help="explicit local profile for saves (without capture)")
+    play.add_argument("--watch", help="JSON object of Luau expressions to watch")
+    play.add_argument("--players", help="player count or JSON array of simulated players")
+    play.add_argument("--perf", nargs="?", const="true", help="collect performance data with optional JSON settings")
+    play.add_argument("--replication", help="JSON replication settings for isolated clients on a local file")
+    live = commands.add_parser("live-luau", aliases=["live_luau"], allow_abbrev=False,
+                               help="use an already connected Team Create observer, with the live_luau safeguards")
+    live.add_argument("--place", help=PLACE_HELP)
+    live.add_argument("--timeout", type=float, help="0.5 to 15 seconds (default 10)")
+    code = live.add_mutually_exclusive_group(required=True)
+    code.add_argument("--code")
+    code.add_argument("--stdin", action="store_true", help="read code from standard input")
+    intent = live.add_mutually_exclusive_group()
+    intent.add_argument("--read-only", action="store_true", help="run on a disposable copy")
+    intent.add_argument("--confirm", action="store_true", help="authorize live execution and replication")
     init = commands.add_parser("init", help="configure workspace and install a local Studio plugin")
     init.add_argument("--place", action="append", help="alias=PLACE_ID; repeat to add places, preserving existing mappings")
     init.add_argument("--port", type=int)
@@ -145,7 +346,10 @@ def parser():
     rbxl.add_argument("--under", help="find: only below this dotted path")
     rbxl.add_argument("--depth", type=int, help="tree: levels below path (default 2)")
     rbxl.add_argument("--limit", type=int, help="tree: max nodes (default 200); find: max matches (default 100)")
-    rbxl.add_argument("--property", action="append", help="get: only this property; repeatable")
+    rbxl.add_argument("--property", action="append", help="get: repeat to select properties. Select Source explicitly")
+    rbxl.add_argument("--offset", type=int, help="get: Unicode character offset from 0 to 2147483647 (default 0)")
+    rbxl.add_argument("--max-chars", type=int, help="get: 1 to 16000 characters per text value (default 2000)")
+    rbxl.add_argument("--decode-attributes", action="store_true", default=None, help="get: request typed attributes")
     rbxl.add_argument("--out", type=Path, help="export: .rbxm (or .rbxmx) file to write")
     history = commands.add_parser("history")
     history.add_argument("--place", help=PLACE_HELP)
@@ -200,15 +404,34 @@ def parser():
     studio_open = commands.add_parser("studio-open", help="open a configured place in Roblox Studio")
     studio_open.add_argument("--place", required=True)
     progress_option(studio_open)
-    studio_save = commands.add_parser("studio-save", help="save (never publish): Studio's own save_place on Windows (no focus change), File > Save to Roblox on macOS")
+    studio_save = commands.add_parser(
+        "studio-save", help="save without publishing, preferring save_place on Windows and macOS",
+        description=("With approval to save, a verified Edit session on Windows and macOS uses save_place once "
+                     "when available, without waiting for autosave. A lost reply never triggers a retry or fallback. "
+                     "If the session lacks save_place, macOS uses File > Save to Roblox and waits up to 90 seconds "
+                     "for a newer version. The Windows fallback checks Team Create autosave once and writes nothing. "
+                     "Without StudioMCP, Windows can still make that read-only check and macOS requires user action. "
+                     "--wait-ready waits only for the Edit inventory. Saving never publishes, closes Studio or "
+                     "reconnects the observer."))
     studio_save.add_argument("--place", required=True)
-    studio_save.add_argument("--notes", help="title for the saved version in the version history")
+    studio_save.add_argument("--notes", help="request a version history title through save_place")
     progress_option(studio_save)
     readiness_option(studio_save)
-    studio_saved = commands.add_parser("studio-saved", help="check that Team Create autosaved the place after the last edit")
+    studio_saved = commands.add_parser(
+        "studio-saved", help="check save timing for recorded script edits or verify script hashes with --path",
+        description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
+                     "Use --path to verify selected script contents by hash. Check instance changes separately."))
     studio_saved.add_argument("--place", required=True)
+    studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
+    studio_saved.add_argument("--version", type=int, help="specific saved version for --path (default latest)")
+    studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
     commands.add_parser("key-check", help="check the Open Cloud key: scopes and access to every configured place")
-    studio_close = commands.add_parser("studio-close", help="save if needed, then cleanly quit that place's Studio (never forced)")
+    studio_close = commands.add_parser(
+        "studio-close", help="save if needed, then cleanly quit that place's Studio (never forced)",
+        description=("Get separate approval to save and to close. If a save is needed, StudioWorkflow prefers "
+                     "save_place. For pending script edits in a verified Edit session without save_place, "
+                     "Windows may wait up to 300 seconds for Team Create autosave. An unconfirmed save blocks "
+                     "the close request. Reconnecting the observer is a separate action requiring its own approval."))
     studio_close.add_argument("--place", required=True)
     progress_option(studio_close)
     studio_publish = commands.add_parser("studio-publish",
@@ -237,7 +460,7 @@ def parser():
     refresh.add_argument("--package", required=True, help="package ID, root path or root name; 'all' for every package")
     refresh.add_argument("--wait", type=float, default=120, help="seconds to wait for the Studio download")
     # People often write `studioworkflow status --root GAME`, so accept --root after the command too.
-    for command in (*commands.choices.values(), *project_commands.choices.values()):
+    for command in dict.fromkeys((*commands.choices.values(), *project_commands.choices.values())):
         command.add_argument("--root", dest="command_root", type=Path, default=argparse.SUPPRESS,
                              help=argparse.SUPPRESS)
     return result
@@ -344,13 +567,34 @@ def execute(args):
         return doctor(args.root)
     if args.command == "rbxl":
         return rbxl_command(args)
+    if args.command in ("play-test", "seed-assets", "seed_assets"):
+        return play_command(args)
+    if args.command in ("live-luau", "live_luau"):
+        return live_command(args)
+    if args.command == "studio-saved":
+        if args.path is not None or args.version is not None or args.sha256 is not None:
+            from . import saved_content
+            return saved_content.verify(args.root, args.place, args.path, version=args.version, sha256=args.sha256)
+        return saved_status(args.root, args.place)
     if args.command in ONE_PLACE and not args.place:
         args.place = only_place(args.root)
     read_only = args.command in ("key-check", "status", "wait-ready", "search", "read", "changes", "history", "verify", "syntax", "console", "operation", "export-version", "packages", "payload-diff", "publish-history")
     waiting = args.command == "wait-ready" or (getattr(args, "wait_ready", None) is not None and args.place)
     # The observer can hold the writer lock for a while on a large snapshot, so waiting
     # commands poll through a read-only connection.
-    workspace = Workspace(args.root, read_only=read_only or bool(waiting))
+    with contextlib.ExitStack() as resources:
+        return workspace_command(args, resources, read_only, waiting)
+
+
+def workspace_command(args, resources, read_only, waiting):
+    def open_index(read_only):
+        workspace = Workspace(args.root, read_only=read_only)
+        if waiting or args.command in ("apply", "rebase", "checkout", "release", "resume"):
+            resources.callback(workspace.close)
+            workspace.pool_connections(size=1)
+        return workspace
+
+    workspace = open_index(read_only or bool(waiting))
     if getattr(args, "place", None) and args.place not in workspace.config["places"]:
         raise unknown_place(args.place, workspace.config["places"])
     if waiting:
@@ -360,7 +604,8 @@ def execute(args):
         if args.command == "wait-ready":
             return ready
         if not read_only:
-            workspace = Workspace(args.root)
+            resources.close()
+            workspace = open_index(False)
     if args.command == "serve":
         from .bridge import serve
         serve(workspace)
@@ -412,9 +657,6 @@ def execute(args):
     if args.command == "studio-save":
         from .studio import save_place
         return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args))
-    if args.command == "studio-saved":
-        from .studio import save_status
-        return save_status(workspace, args.place)
     if args.command == "key-check":
         from .studio import key_check
         return key_check(workspace)
@@ -457,8 +699,14 @@ def execute(args):
         if not math.isfinite(args.wait) or args.wait < 0:
             raise ValueError("Operation timeout must be a finite nonnegative number")
         result = workspace.queue_apply(args.place, args.path, force=args.force)
-        if result["state"] != "unchanged":
-            result = workspace.wait_operation(result["id"], args.wait)
+        if result["state"] in ("queued", "delivered", "applied") and result.get("id") is not None:
+            try:
+                result = workspace.wait_operation(result["id"], args.wait)
+            except (sqlite3.OperationalError, ValueError) as error:
+                busy = busy_details(error)
+                if not busy:
+                    raise
+                return {**result, **busy, "hint": f"Read operation {result['id']} before repeating apply."}
         return result
     method = getattr(workspace, args.command.replace("-", "_"))
     if args.command == "rebase":
@@ -482,6 +730,10 @@ def main(argv=None):
             print(text)
         if args.command in ("doctor", "key-check") and not result["ok"]:
             return 1
+        if args.command in ("play-test", "seed-assets", "seed_assets", "live-luau", "live_luau") and result.get("ok") is not True:
+            return 1
+        if args.command == "studio-saved" and args.path is not None and result.get("ok") is not True:
+            return 1
         if args.command == "projects" and result.get("ok") is False:
             return 1
         if args.command == "studio-publish" and result["state"] not in ("published", "dry_run"):
@@ -495,19 +747,22 @@ def main(argv=None):
                 return 1
             if result["state"] == "applied" and (not result.get("observed") or not result.get("source_matches_requested")):
                 return 1
-        if args.command == "rebase" and result.get("action") in ("conflict", "deleted_in_studio", "local_delete_requires_explicit_studio_action"):
+        if args.command == "rebase" and result.get("action") not in (
+                "equal", "take_studio", "keep_local", "merge", "kept_local", "kept_studio", "forgotten"):
             return 1
         return 0
     except KeyboardInterrupt:
         return 130
     except Exception as error:
-        details = getattr(error, "details", {})
+        details = {**(getattr(error, "details", None) or {}), **busy_details(error)}
+        if details.get("reason") == "database_locked":
+            details.setdefault("hint", "Check status, changes and pending operations before repeating a write.")
         if isinstance(error, RemoteDisconnected) and args.command in ("studio-save", "studio-publish"):
             details = {"code": "cloud_disconnected", "hint": "Check Open Cloud connectivity and the current saved or published version before retrying"}
             place = getattr(args, "source", None) or args.place
             try:
-                workspace = Workspace(args.root, read_only=True)
-                details["observer"] = workspace.status(place, compact=True)[place]
+                with contextlib.closing(Workspace(args.root, read_only=True)) as workspace:
+                    details["observer"] = workspace.status(place, compact=True)[place]
             except (OSError, ValueError, KeyError, sqlite3.Error):
                 pass
         print(json.dumps({"error": str(error), "type": type(error).__name__, **details}), file=sys.stderr)

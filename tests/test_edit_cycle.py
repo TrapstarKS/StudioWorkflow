@@ -1,0 +1,109 @@
+"""Tests of the checkout-only development command. No real child processes."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+
+SCRIPT = Path(__file__).with_name("edit_cycle.py")
+if not SCRIPT.exists() and (SCRIPT.parents[1] / "PKG-INFO").is_file():
+    raise unittest.SkipTest("edit_cycle.py is a Git checkout tool")
+SPEC = importlib.util.spec_from_file_location("edit_cycle", SCRIPT)
+edit = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(edit)
+
+
+class EditCycleTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "local edição"
+        self.enterContext(mock.patch.object(edit, "ROOT", self.root))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "STUDIOWORKFLOW_TC": "old", "STUDIOWORKFLOW_PLAY_TEST": "old",
+            "CARGO_TARGET_DIR": "shared target", "CARGO_BUILD_JOBS": "8", "SW_TEST_GPU": "1",
+        }, clear=True))
+        self.cargo = self.enterContext(mock.patch.object(edit.binaries, "on_path", return_value=self.root / "cargo"))
+        self.popen = self.enterContext(mock.patch.object(edit.subprocess, "Popen"))
+        self.process = self.popen.return_value.__enter__.return_value
+        self.process.wait.return_value = 0
+        self.run_child = self.enterContext(mock.patch.object(edit.subprocess, "run"))
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
+
+    def artifact(self, name, fresh=True):
+        crate = edit.binaries.CRATES[name]
+        path = self.root / "shared target" / "edit" / edit.binaries.file_name(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o700)
+        return {"reason": "compiler-artifact", "target": {"kind": ["bin"], "name": name},
+                "manifest_path": str(self.root / crate / "Cargo.toml"), "executable": str(path), "fresh": fresh}
+
+    def test_python_only_never_asks_for_cargo_or_inherits_overrides(self):
+        self.assertEqual(edit.main(["python"]), 0)
+        self.cargo.assert_not_called()
+        self.popen.assert_not_called()
+        command = self.run_child.call_args
+        self.assertEqual(command.args[0][1:], ["-m", "unittest", "test_protocol_integration"])
+        self.assertTrue(set(edit.binaries.OVERRIDES.values()).isdisjoint(command.kwargs["env"]))
+        self.assertIn("Partial", self.output.getvalue())
+
+    def test_tc_uses_both_cargo_outputs_only_in_python_and_runs_serially(self):
+        play = self.artifact("play_test")
+        observer = self.artifact("studioworkflow-tc", False)
+        self.process.stdout = [json.dumps(play), json.dumps(observer)]
+        self.assertEqual(edit.main(["tc", "--rust-tests"]), 0)
+        rust, python = self.run_child.call_args_list
+        for call in (self.popen.call_args, rust, python):
+            env = call.kwargs["env"]
+            for key in ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "RUST_TEST_THREADS"):
+                self.assertEqual(env[key], "1")
+            self.assertEqual(env["SW_TEST_GPU"], "0")
+        for call in (self.popen.call_args, rust):
+            args = call.args[0]
+            self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "1"])
+            self.assertEqual(args[args.index("--target-dir") + 1], str(self.root / "shared target"))
+            self.assertNotIn("--release", args)
+            self.assertNotIn("STUDIOWORKFLOW_TC", call.kwargs["env"])
+        self.assertEqual(rust.args[0][-2:], ["--", "--test-threads=1"])
+        self.assertEqual(python.kwargs["env"]["STUDIOWORKFLOW_PLAY_TEST"], play["executable"])
+        self.assertEqual(python.kwargs["env"]["STUDIOWORKFLOW_TC"], observer["executable"])
+        self.assertEqual(os.environ["STUDIOWORKFLOW_TC"], "old")
+        self.assertIn("play_test fresh", self.output.getvalue())
+        self.assertIn("studioworkflow-tc compiled", self.output.getvalue())
+
+    def test_query_rechecks_cargo_even_with_a_warm_cache(self):
+        query = self.artifact("rbx_query")
+        self.process.stdout = [json.dumps(query)]
+        for _ in range(2):
+            self.assertEqual(edit.main(["query"]), 0)
+            (Path(query["executable"]).parent / "deps").mkdir(exist_ok=True)
+        self.assertEqual(self.popen.call_count, 2)
+        args = self.popen.call_args.args[0]
+        self.assertEqual(args.count("--bin"), 1)
+        self.assertEqual(args[args.index("--bin") + 1], "rbx_query")
+        self.assertIn("cold edit cache", self.output.getvalue())
+        self.assertIn("existing edit cache", self.output.getvalue())
+
+    def test_unverified_or_failed_build_never_launches_python(self):
+        play = self.artifact("play_test")
+        for reports in ([], [play, play], [dict(play, fresh=1)], [dict(play, manifest_path="other")],
+                        [dict(play, executable=play["executable"].replace("edit", "release"))]):
+            with self.subTest(reports=reports):
+                self.process.stdout = list(map(json.dumps, reports))
+                self.assertEqual(edit.main(["play"]), 1)
+        self.process.stdout = [json.dumps(play)]
+        self.process.wait.return_value = 1
+        self.assertEqual(edit.main(["play"]), 1)
+        self.run_child.assert_not_called()
+
+    def test_budget_and_failure_are_independent(self):
+        self.run_child.side_effect = edit.subprocess.CalledProcessError(1, "unittest")
+        with mock.patch.object(edit, "monotonic", side_effect=[0, 1, 601, 602]):
+            self.assertEqual(edit.main(["python"]), 1)
+        self.assertIn("elapsed 600.00s", self.output.getvalue())
+        self.assertIn("incomplete, total 602.00s, exceeded 600s", self.output.getvalue())

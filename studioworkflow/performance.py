@@ -146,6 +146,7 @@ def track_executable(job, binary):
 
 
 def _scenario(game, args, options):
+    from .playtest import default_real_seconds
     if args.get("file"):
         path = Path(str(args["file"])).expanduser()
         origin = ["file", os.path.normcase(os.path.abspath(game.root / path)), args.get("place")]
@@ -153,12 +154,14 @@ def _scenario(game, args, options):
         origin = [args.get("source") or "live", game.place(args.get("place"))]
     defaults = {
         "seconds": 300 if args.get("steps") or args.get("until") else 10,
-        "real_seconds": 45, "speed": "max", "steps": [], "watch": None, "until": None,
+        "real_seconds": default_real_seconds(args), "speed": "max", "steps": [], "watch": None, "until": None,
         "on": "server", "probe": None, "probe_target": "server", "players": 1, "user": None,
         "profile": None, "reset_profile": False, "seed_from_real": False, "allow_http": False,
         "local_scripts": False, "strict_apis": False, "replication": False,
     }
     scenario = {k: args[k] if args.get(k) is not None else v for k, v in defaults.items()}
+    if "asset_auth" in args or "asset_account" in args:
+        scenario["asset_auth"] = args.get("asset_auth", args.get("asset_account"))
     for name in ("seconds", "real_seconds", "speed"):
         value = scenario[name]
         if isinstance(value, float) and value.is_integer():
@@ -550,6 +553,8 @@ def _compare(plan, runs, current):
 
 
 def _failure(run):
+    if isinstance(run.get("asset_access"), dict) and run["asset_access"].get("complete") is False:
+        return "incomplete saved asset access"
     if (run.get("ok") is not True or run.get("cancelled") or "error" in run or run.get("kicked")
             or run.get("failed_step") or run.get("steps_skipped")):
         return "run failed or incomplete"
@@ -585,6 +590,9 @@ def finish(plan: Plan | None, job):
     result.pop("perf_comparison", None)
     if job.cancelled or job.error is not None:
         result["perf_comparison"] = {"status": "inconclusive", "reason": "cancelled or failed job"}
+        return
+    if result.get("partial") is True and result.get("ok") is False:
+        result["perf_comparison"] = {"status": "inconclusive", "reason": "incomplete Play report"}
         return
     runs = _report_runs(job.request, result)
     reason = enforce_play_status(result, job.request) or _failure(result)

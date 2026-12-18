@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
 from . import packages, publication, studio_session
-from .bridge import lock_file
+from .bridge import closed_marker as _closed_marker, lock_file
 from .progress import Progress
 
 UNIVERSE_LOOKUP = "https://apis.roblox.com/universes/v1/places/{place_id}/universe"
@@ -52,7 +52,7 @@ PLUGIN_FRESH_SECONDS = 5
 
 
 def closed_marker(workspace, place):
-    return workspace.state / f"studio-closed-{place}"
+    return _closed_marker(workspace.state, place)
 
 
 def _closed_at(workspace, place):
@@ -287,6 +287,18 @@ def parse_time(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
+# By script_edits. Instance edits are on no record here: only the Team Create autosave saves them.
+_SAVE_NOTES = {
+    "saved": "Covers script edits sent by StudioWorkflow only: this version is newer than the last one. "
+             "It says nothing of instance edits",
+    "pending": "Wait for the next Team Create autosave (every few minutes) before closing Studio",
+    "unsettled": "A script edit sent by StudioWorkflow is still queued or unconfirmed in the place, so no saved "
+                 "version can be shown to hold it. Check changes before closing Studio",
+    "none": "No script edit sent by StudioWorkflow is on record, so nothing was compared with this version. "
+            "It says nothing of instance edits",
+}
+
+
 def save_status(workspace, place):
     place_id = workspace.config["places"][place]["place_id"]
     key = packages.read_key(workspace)
@@ -298,16 +310,23 @@ def save_status(workspace, place):
     latest = versions[0]
     saved_at = parse_time(latest["createTime"])
     with workspace.connect() as connection:
-        row = connection.execute("SELECT max(completed_at) AS at FROM operations WHERE place=? AND state='applied'",
-                                 (place,)).fetchone()
+        row = connection.execute(
+            "SELECT (SELECT max(completed_at) FROM operations WHERE place=:place AND state='applied') AS at,"
+            " EXISTS(SELECT 1 FROM operations WHERE place=:place AND state IN ('queued','delivered','uncertain'))"
+            " AS unsettled", {"place": place}).fetchone()
     last_edit = row["at"] if row and row["at"] else None
     safe = last_edit is None or saved_at > last_edit
+    # safe_to_close is the timing check alone, true even with nothing to compare. script_edits names its basis.
+    if row and row["unsettled"]:
+        edits = "unsettled"
+    elif last_edit is None:
+        edits = "none"
+    else:
+        edits = "saved" if safe else "pending"
     return {"place": place, "latest_version": int(latest["path"].rsplit("/", 1)[-1]),
             "saved_seconds_ago": round(time.time() - saved_at), "last_script_edit_seconds_ago":
             round(time.time() - last_edit) if last_edit else None,
-            "safe_to_close": safe,
-            "note": "Covers script edits sent by StudioWorkflow; instance edits made in Studio are saved by the same autosave"
-            if safe else "Wait for the next Team Create autosave (every few minutes) before closing Studio"}
+            "safe_to_close": safe, "script_edits": edits, "note": _SAVE_NOTES[edits]}
 
 
 def latest_saved_version(key, place_id, published=False):
@@ -396,6 +415,103 @@ def _validate_mcp_result(method, result):
             raise RuntimeError("Invalid StudioMCP tool content")
         if not isinstance(result.get("isError", False), bool):
             raise RuntimeError("Invalid StudioMCP tool error flag")
+
+
+_STATE_TEXT_LIMIT = 4096  # characters
+_STATE_LINE_LIMIT = 32
+_STATE_FIELD = re.compile(r"(?:[-*]\s*)?([A-Za-z][A-Za-z0-9 _/-]{0,47}?)\s*:\s*(.*)")
+_STATE_MODE = frozenset(("currentstudiomode", "studiomode", "currentmode", "mode"))
+_STATE_MODELS = frozenset(("availabledatamodels", "availabledatamodeltypes", "datamodels", "datamodeltypes"))
+_ENVELOPE_KEYS = frozenset(("content", "isError", "structuredContent", "_meta"))
+
+
+def _reply_shape(text):
+    """Describes a reply without quoting it: script source and paths can be in there."""
+    if not text.strip():
+        return "empty reply"
+    return f"text, {len(text)} characters on {len(text.splitlines())} lines"
+
+
+def _state_fields(text):
+    """Current Studio answers get_studio_state with "- Current Studio Mode: Play" and
+    "- Available DataModels: Client, Server". Both must appear exactly once. Other labelled lines
+    are passed on, so the session checks still see an identity or a Play flag they do not expect."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(text) > _STATE_TEXT_LIMIT or len(lines) > _STATE_LINE_LIMIT:
+        raise ValueError("reply too long")
+    if not all(line.isprintable() for line in lines):
+        raise ValueError("unprintable characters")
+    state, seen = {}, set()
+    for line in lines:
+        match = _STATE_FIELD.fullmatch(line)
+        if not match:
+            continue
+        words = re.findall("[A-Za-z0-9]+", match[1])
+        label, value = "".join(words).lower(), match[2].strip()
+        if label in _STATE_MODE:
+            key = "mode"
+            if not re.fullmatch("[A-Za-z][A-Za-z ]{0,31}", value):
+                raise ValueError("unrecognized Studio mode")
+        elif label in _STATE_MODELS:
+            key = "availableDataModels"
+            value = [item.strip() for item in value.split(",")]
+            if len(set(value)) != len(value) or any(item not in studio_session.MODELS for item in value):
+                raise ValueError("unrecognized data model list")
+        else:
+            if words[0].lower() == "current" and len(words) > 1:
+                words = words[1:]
+            key = words[0].lower() + "".join(word[:1].upper() + word[1:] for word in words[1:])
+            if value.lower() in ("true", "false"):
+                value = value.lower() == "true"
+            elif key == "pid" and re.fullmatch("[0-9]{1,10}", value):
+                value = int(value)
+        if key.lower() in seen:
+            raise ValueError("repeated field")
+        seen.add(key.lower())
+        state[key] = value
+    if "mode" not in state:
+        raise ValueError("no Studio mode line")
+    if "availableDataModels" not in state:
+        raise ValueError("no data model line")
+    return state
+
+
+def tool_value(name, result):
+    """One object from a tools/call result: structured content, JSON text, a result nested in the text,
+    or the bulleted get_studio_state text. Anything else is refused without quoting the reply."""
+    value, nested = result, False
+    for _ in range(6):  # the result, its text, one nested result and that result's text, with room for a wrapper
+        if isinstance(value, dict):
+            if not nested or (isinstance(value.get("content"), list) and value.keys() <= _ENVELOPE_KEYS):
+                if nested:
+                    _validate_mcp_result("tools/call", value)
+                text = "".join(part["text"] for part in value.get("content", []) if part.get("type") == "text")
+                if value.get("isError"):
+                    raise StudioMCPError(f"StudioMCP {name}: {text[:300]}")
+                structured = value.get("structuredContent")
+                value, nested = (structured if isinstance(structured, dict) else text), True
+                continue
+            if value.keys() == {"result"} and isinstance(value["result"], (str, dict)):
+                # MCP servers wrap a tool that returns text in an object with this one key.
+                value = value["result"]
+                continue
+            return value
+        try:
+            parsed = _json.loads(value)
+        except (ValueError, RecursionError) as error:
+            if name != "get_studio_state":
+                raise RuntimeError(f"Invalid StudioMCP tool JSON for {name} ({_reply_shape(value)})") from error
+            try:
+                return _state_fields(value)
+            except ValueError as reason:
+                raise RuntimeError(
+                    f"Cannot read get_studio_state ({reason}; {_reply_shape(value)}). Expected JSON or its "
+                    "\"Current Studio Mode\" and \"Available DataModels\" lines. The Studio state was not "
+                    "verified.") from None
+        if not isinstance(parsed, (dict, str)):
+            raise RuntimeError(f"Expected a StudioMCP object for {name}")
+        value = parsed
+    raise RuntimeError(f"Invalid StudioMCP tool JSON for {name} (nested too deeply)")
 
 
 class StudioMCP:
@@ -551,20 +667,7 @@ class StudioMCP:
             raise
 
     def call_tool(self, name, arguments):
-        result = self.request("tools/call", {"name": name, "arguments": arguments})
-        content = result.get("content", [])
-        text = "".join(part["text"] for part in content if part.get("type") == "text")
-        if result.get("isError"):
-            raise StudioMCPError(f"StudioMCP {name}: {text[:300]}")
-        if isinstance(result.get("structuredContent"), dict):
-            return result["structuredContent"]
-        try:
-            value = _json.loads(text)
-        except (ValueError, RecursionError) as error:
-            raise RuntimeError(f"Invalid StudioMCP tool JSON for {name}") from error
-        if not isinstance(value, dict):
-            raise RuntimeError(f"Expected a StudioMCP object for {name}")
-        return value
+        return tool_value(name, self.request("tools/call", {"name": name, "arguments": arguments}))
 
     def __enter__(self):
         deadline = time.monotonic() + self.timeout
@@ -804,10 +907,21 @@ def mcp_save(place, place_id, notes=None, *, progress=None, before_save=None, _a
     return result
 
 
-def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selection=None):
-    """Never publishes. Prefer StudioMCP, then the Mac file menu or a Team Create autosave."""
+def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selection=None, autosave_wait=None):
+    """Never publishes. Prefer StudioMCP, then the Mac file menu or a Team Create autosave.
+
+    A Studio in Edit with save_place is asked once and that answer is final, even after a lost reply: no
+    menu, autosave wait or second request follows. `wait` bounds the Mac menu save and never makes a
+    standalone save wait for an autosave. `autosave_wait` is how many seconds to block when only the Team
+    Create autosave can save. Without it the saved version is read once; a close, which passes its
+    selection, blocks max(wait, 300) s. That fallback writes nothing and compares script edits sent from
+    here only: saved when a saved version follows the last one, waiting_for_autosave (not_saved after a
+    block) while one is newer or unsettled, unverified when none is on record. It never covers instance
+    changes."""
     if not math.isfinite(wait) or wait < 0:
         raise ValueError("Studio save needs a finite, non-negative wait")
+    if autosave_wait is not None and (not math.isfinite(autosave_wait) or autosave_wait < 0):
+        raise ValueError("Studio save needs a finite, non-negative autosave wait")
     with Progress("studio-save", place, progress) as report, ExitStack() as stack:
         place_id = workspace.config["places"][place]["place_id"]
         report.update("connecting_studio_mcp")
@@ -827,9 +941,37 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
         if platform.system() != "Darwin":
             # Waiting for a Team Create version is read-only. It never authorizes a close by itself.
             fallback = "StudioMCP not found" if access is None else "StudioMCP has no save_place tool"
-            report.update("waiting_for_autosave", timeout_seconds=max(wait, 300))
-            result = wait_for_autosave(workspace, place, max(wait, 300))
-            result = {**result, "note": fallback + ". Waited for the Team Create autosave instead."}
+            block = (max(wait, 300) if _selection else 0) if autosave_wait is None else autosave_wait
+            if block:
+                report.update("waiting_for_autosave", timeout_seconds=block)
+            else:
+                report.update("checking_saved_version")
+            result = {**wait_for_autosave(workspace, place, block), "via": "autosave"}
+            status = result.get("save_status") or {}
+            if result["state"] == "saved":
+                note = (". Waited for the Team Create autosave instead." if block else
+                        ", so this call saved nothing: the saved version already follows the last script edit "
+                        "sent from here. It says nothing of instance changes.")
+            elif result["state"] == "unverified":
+                note = (", so this call saved nothing. No script edit sent from here is on record, so the saved "
+                        "version proves nothing: instance changes are on no record here and only the Team Create "
+                        "autosave saves them.")
+            else:
+                # Nothing was written. The version listed is only the latest one seen, so it is not reported as saved.
+                result.pop("version", None)
+                if block:
+                    note = ". Waited for the Team Create autosave instead."
+                else:
+                    result["state"] = "waiting_for_autosave"
+                    note = (", so this call saved nothing and did not wait. Team Create saves the place by itself "
+                            "every few minutes: check with studio-saved before closing or publishing.")
+                if status.get("script_edits") == "unsettled":
+                    note += (" A script edit sent from here is still queued or unconfirmed in the place: check "
+                             "changes first.")
+                elif type(status.get("latest_version")) is int:
+                    note += (f" Version {status['latest_version']} is only the latest one seen: it does not "
+                             "follow the last script edit sent from here.")
+            result["note"] = fallback + note
         elif access is None:
             result = {"place": place, "state": "needs_user_action", "message": _CHECK_PLAY}
         else:
@@ -879,14 +1021,26 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
             "note": "Check Studio dialogs and the saved version before retrying. No second save was sent."}
 
 
+def _script_edits(status):
+    # A status without the field carries the timing check alone.
+    return status.get("script_edits") or ("saved" if status["safe_to_close"] else "pending")
+
+
 def wait_for_autosave(workspace, place, wait=300):
+    """Read-only. Blocks up to `wait` seconds while a script edit sent from here has no saved version after
+    it; 0 reads the saved version once. With no such edit on record there is nothing to wait for or to
+    prove: unverified. Only saved names a version."""
     deadline = time.monotonic() + wait
     status = save_status(workspace, place)
-    while not status["safe_to_close"] and (remaining := deadline - time.monotonic()) > 0:
+    while _script_edits(status) in ("pending", "unsettled") and (remaining := deadline - time.monotonic()) > 0:
         time.sleep(min(15, remaining))
         status = save_status(workspace, place)
-    return {"place": place, "state": "saved" if status["safe_to_close"] else "not_saved",
-            "version": status["latest_version"], "save_status": status}
+    edits = _script_edits(status)
+    result = {"place": place, "state": {"saved": "saved", "none": "unverified"}.get(edits, "not_saved"),
+              "save_status": status}
+    if edits == "saved":
+        result["version"] = status["latest_version"]
+    return result
 
 
 def download_place(key, place_id, version):
@@ -1536,8 +1690,16 @@ def _wait_for_exit(workspace, place, selection, wait, report):
     return ended_empty
 
 
+_UNPROVEN_CLOSE = ("Not closed: nothing proves this place is saved. No script edit sent from here is on record, so the "
+                   "saved version was compared with nothing, and this Studio has no save_place tool to ask. Save "
+                   "it in Studio and close Studio by hand, or update Studio and close again.")
+
+
 def close_place(workspace, place, wait=45, *, progress=None):
-    """Only closed and not_open authorize an observer reconnect."""
+    """Only closed and not_open authorize an observer reconnect.
+
+    A saved version that follows the last script edit sent from here closes without a save. With no such
+    edit on record that version proves nothing: save_place is asked once, and without it nothing closes."""
     if not math.isfinite(wait) or wait < 0:
         raise ValueError("Studio close needs a finite, non-negative wait")
     result = {"place": place, "pids": []}
@@ -1561,7 +1723,12 @@ def close_place(workspace, place, wait=45, *, progress=None):
             selection = _Selection(target, original, access)
             report.update("checking_saved_version")
             status = save_status(workspace, place)
-            if status.get("safe_to_close") is not True:
+            edits = _script_edits(status) if status.get("safe_to_close") is True else "pending"
+            if edits == "none" and "save_place" not in access.tools:
+                # No autosave or menu save is started here: there is no edit whose saved version could be awaited.
+                result["save_status"] = status
+                raise _Unsaved(_UNPROVEN_CLOSE)
+            if edits != "saved":
                 report.update("saving_before_close")
                 selection.verify(workspace, place)
                 saved = save_place(workspace, place, progress=progress, _selection=selection)

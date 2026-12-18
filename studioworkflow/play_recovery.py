@@ -1,0 +1,127 @@
+"""Recover a bounded, untrusted prefix from a failed capture run. Never replay an action."""
+
+import json
+import math
+import os
+import stat
+
+
+MAX_LINE = 16_384
+MAX_STEPS = 200
+NAME = "report.jsonl"
+ACTIONS = {"capture", "click", "click_3d", "prompt", "fire", "key", "action", "text", "wait", "run", "layout"}
+KEYS = {"schema", "run", "partial", "i", "action", "step_ok", "frames", "simulation_tick"}
+
+
+def require_new(folder):
+    try:
+        (folder / NAME).lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError("Capture report.jsonl already exists")
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _finite(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
+    return value
+
+
+def _step(data, previous, index, folder, action, captures):
+    row = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite)
+    if (not isinstance(row, dict) or not KEYS <= row.keys() or row.keys() - KEYS - {"value", "value_omitted"}
+            or "value_omitted" in row and (row["value_omitted"] is not True or "value" in row)
+            or any(type(row[k]) is not int for k in ("schema", "i", "frames", "simulation_tick"))
+            or row["schema"] != 1 or row["run"] != folder.name or row["partial"] is not True
+            or row["i"] != index or type(row["step_ok"]) is not bool
+            or not isinstance(row["action"], str) or (ACTIONS & action.keys()) != {row["action"]}):
+        raise ValueError("unrecognized step")
+    before = previous["frames"] if previous else 0
+    tick = previous["simulation_tick"] if previous else 0
+    count = captures[index][0] if index in captures else 0
+    if (not tick <= row["simulation_tick"] <= 2**53 or not before <= row["frames"] <= before + count
+            or row["step_ok"] and row["frames"] != before + count):
+        raise ValueError("inconsistent step")
+    # Values, script text and arbitrary extensions must not pass through a crash diagnostic.
+    item = {key: row[key] for key in ("i", "action", "step_ok", "frames", "simulation_tick")}
+    if row.keys() & {"value", "value_omitted"}:
+        item["value_omitted"] = True
+    return item
+
+
+def _prefix(area, actions, captures, job):
+    folder = area.run
+    path = folder / NAME
+    prefix = []
+    with area.directory(folder) as parent:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("unsafe journal")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path if parent is None else NAME, flags, dir_fd=parent), "rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError("journal changed")
+            truncated = False
+            for i, action in enumerate(actions[:MAX_STEPS], 1):
+                if job is not None:
+                    job.raise_if_cancelled()
+                line = stream.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                    truncated = True
+                    break
+                try:
+                    entry = _step(line, prefix[-1] if prefix else None, i, folder, action, captures)
+                except (ValueError, RecursionError):
+                    truncated = True
+                    break
+                prefix.append(entry)
+                if not entry["step_ok"] and action.get("optional") is not True:
+                    break
+            truncated = truncated or bool(stream.read(1))
+            for current in (os.fstat(stream.fileno()), path.lstat()):
+                if (not os.path.samestat(info, current) or current.st_nlink != 1 or info.st_size != current.st_size
+                        or info.st_mtime_ns != current.st_mtime_ns):
+                    raise ValueError("journal changed")
+    return prefix, {"path": str(path), "truncated": truncated}
+
+
+def recover(area, actions, captures, job, exit_code, *, full, video):
+    try:
+        entries, journal = _prefix(area, actions, captures, job)
+    except FileNotFoundError:
+        entries, journal = [], {"reason": "missing"}
+    except (OSError, ValueError):
+        entries, journal = [], {"reason": "unsafe_or_unreadable"}
+    timed_out = exit_code is None
+    stopped = "time cap" if timed_out else "incomplete report" if exit_code == 0 else "abnormal exit"
+    last = entries[-1] if entries else None
+    report = {
+        "ok": False, "partial": True, "crashed": exit_code not in (None, 0), "exit_code": exit_code,
+        "stopped": stopped, "timed_out": timed_out, "last_step": last["i"] if last else None,
+        "summary": "Play ended without a complete report. Only complete step records are shown. No actions retried.",
+        "log_incomplete": True, "journal": {**journal, "steps_recovered": len(entries)}, "steps": entries,
+        "visual": {"directory": str(area.run), "png_pattern": "frame-%03d.png",
+                   "frames_at_last_step": last["frames"] if last else None},
+    }
+    if exit_code is not None:
+        report["exit_code_hex"] = f"0x{exit_code & 0xffffffff:08X}"
+    if video:
+        report["video"] = {"ok": False, "requested_fps": video.rate, "requested_frames": len(video.frames),
+                           "error": "Incomplete Play report. No video created. Check the remaining PNGs."}
+    log = area.run / "report.json"
+    area.publish(log, json.dumps(report, ensure_ascii=True, indent=2).encode(), job)
+    report["log"] = str(log)
+    if not full and len(entries) > 1:
+        report.update(steps=entries[-1:], steps_omitted=len(entries) - 1)
+    return report

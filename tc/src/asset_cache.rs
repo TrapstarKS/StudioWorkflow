@@ -1,0 +1,494 @@
+//! Fixed-size workspace cache. A fresh server grant must precede every lookup.
+use super::{Checked, INVALID, Kind, MAX_BYTES, TIMEOUT};
+use std::fs::{self, File, Metadata, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const UNSAFE: &str = "asset_auth: unsafe workspace cache path";
+const IO: &str = "asset_auth: private asset cache unavailable";
+const WAIT: Duration = Duration::from_millis(750);
+pub(super) const BUSY: &str = "asset_auth: busy private cache slot";
+// Per-workspace payload cap of 512 MiB, excluding headers and in-flight writes.
+const TIERS: [(usize, usize); 5] = [
+    (16 * 1024, 4096), (64 * 1024, 1024), (256 * 1024, 256),
+    (1024 * 1024, 64), (MAX_BYTES, 64),
+];
+
+fn redirected(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn direct_directory(dir: &Path) -> bool {
+    dir.ancestors().filter(|p| !p.as_os_str().is_empty()).all(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !redirected(&m))
+    })
+}
+
+pub(super) fn plain_file(path: &Path) -> bool {
+    path.parent().is_some_and(direct_directory)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !redirected(&m))
+}
+
+fn regular(path: &Path) -> Checked<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !redirected(&meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(UNSAFE);
+                }
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(UNSAFE),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(IO),
+    }
+}
+
+struct Directory {
+    path: PathBuf,
+    #[cfg(unix)]
+    handle: File,
+    #[cfg(windows)]
+    _handles: Vec<File>,
+}
+
+enum Mode { Read, Lock, Create }
+
+#[cfg(windows)]
+impl Directory {
+    fn pin(path: PathBuf) -> Checked<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_LIST_DIRECTORY: u32 = 0x01;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        let mut handles = Vec::new();
+        // Attribute-only opens do not enforce the denial of FILE_SHARE_DELETE.
+        for parent in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = File::options().access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                .share_mode(3).custom_flags(0x02200000)
+                .open(parent).map_err(|_| IO)?;
+            let meta = file.metadata().map_err(|_| IO)?;
+            if !meta.is_dir() || redirected(&meta) {
+                return Err(UNSAFE);
+            }
+            handles.push(file);
+        }
+        Ok(Self { path, _handles: handles })
+    }
+
+    fn open(&self, path: &Path, mode: Mode) -> Checked<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = File::options();
+        match mode {
+            Mode::Read => options.read(true).share_mode(1),
+            Mode::Lock => options.read(true).write(true).create(true).share_mode(3),
+            Mode::Create => options.write(true).create_new(true).share_mode(0),
+        };
+        let file = options.custom_flags(0x00200000).open(path).map_err(|_| IO)?;
+        let meta = file.metadata().map_err(|_| IO)?;
+        if redirected(&meta) || !meta.is_file() {
+            return Err(UNSAFE);
+        }
+        Ok(file)
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> { fs::remove_file(path) }
+    fn replace(&self, from: &Path, to: &Path) -> std::io::Result<()> { fs::rename(from, to) }
+}
+
+#[cfg(unix)]
+impl Directory {
+    fn pin(path: PathBuf) -> Checked<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let handle = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path).map_err(|_| IO)?;
+        let meta = handle.metadata().map_err(|_| IO)?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(UNSAFE);
+        }
+        Ok(Self { path, handle })
+    }
+
+    fn name(path: &Path) -> std::io::Result<std::ffi::CString> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::ffi::CString::new(path.file_name().ok_or(ErrorKind::InvalidInput)?.as_bytes())?)
+    }
+
+    fn open(&self, path: &Path, mode: Mode) -> Checked<File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        let name = Self::name(path).map_err(|_| UNSAFE)?;
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | match mode {
+            Mode::Read => libc::O_RDONLY,
+            Mode::Lock => libc::O_RDWR | libc::O_CREAT,
+            Mode::Create => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        };
+        // SAFETY: one NUL-terminated component and a borrowed directory descriptor.
+        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_int) };
+        if fd < 0 {
+            return Err(IO);
+        }
+        // SAFETY: openat transferred ownership of the new descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|_| IO)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(UNSAFE);
+        }
+        Ok(file)
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let name = Self::name(path)?;
+        // SAFETY: the borrowed descriptor and name outlive this call.
+        if unsafe { libc::unlinkat(self.handle.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = self.handle.as_raw_fd();
+        let (from, to) = (Self::name(from)?, Self::name(to)?);
+        // SAFETY: both names are single components in the same pinned directory.
+        if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+pub(super) struct Cache {
+    dir: Option<Directory>,
+    scope: blake3::Hasher,
+    seed: bool,
+}
+
+const WORKSPACE: &str = "seed_assets requires a saved file in a .studio-workflow workspace or beside it";
+
+fn workspace(file: &Path) -> Option<PathBuf> {
+    file.ancestors().skip(1).find(|p| p.file_name().is_some_and(|n| n == ".studio-workflow"))
+        .map(Path::to_path_buf)
+        .or_else(|| file.parent().map(|p| p.join(".studio-workflow")).filter(|p| p.exists()))
+        .or_else(|| file.ancestors().skip(2).find(|p| plain_file(&p.join("studio-workflow.json")))
+            .map(|p| p.join(".studio-workflow")).filter(|p| p.exists()))
+}
+
+pub(super) fn require_workspace(file: &Path) -> Checked<()> {
+    let state = workspace(&std::path::absolute(file).map_err(|_| IO)?).ok_or(WORKSPACE)?;
+    direct_directory(&state).then_some(()).ok_or(UNSAFE)
+}
+
+impl Cache {
+    pub(super) fn new(file: &Path, principal: u64) -> Checked<Self> {
+        let file = std::path::absolute(file).map_err(|_| IO)?;
+        let mut scope = blake3::Hasher::new();
+        scope.update(&principal.to_le_bytes());
+        let path = file.as_os_str().as_encoded_bytes();
+        scope.update(&(path.len() as u64).to_le_bytes());
+        scope.update(path);
+        // Never create a workspace beside an arbitrary input file.
+        let state = workspace(&file);
+        let Some(state) = state else { return Ok(Self { dir: None, scope, seed: false }) };
+        if !direct_directory(&state) {
+            return Err(UNSAFE);
+        }
+        let dir = state.join("private-play-assets-v1");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(e) = builder.create(&dir) && e.kind() != ErrorKind::AlreadyExists {
+            return Err(IO);
+        }
+        if !direct_directory(&dir) {
+            return Err(UNSAFE);
+        }
+        Ok(Self { dir: Some(Directory::pin(dir)?), scope, seed: false })
+    }
+
+    pub(super) fn require_disk(&mut self) -> Checked<()> {
+        if self.dir.is_none() {
+            return Err(WORKSPACE);
+        }
+        self.seed = true;
+        Ok(())
+    }
+
+    fn key(&self, id: u64, kind: Kind, url: &str) -> blake3::Hash {
+        let mut key = self.scope.clone();
+        key.update(&id.to_le_bytes());
+        key.update(&kind.target().2.to_le_bytes());
+        key.update(url.as_bytes());
+        key.finalize()
+    }
+
+    pub(super) fn content(
+        &self, id: u64, kind: Kind, url: &str, deadline: Instant, download: impl FnOnce() -> Checked<Vec<u8>>,
+    ) -> Checked<(Vec<u8>, bool)> {
+        let key = self.key(id, kind, url);
+        let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
+        let mut slots = [0; TIERS.len()];
+        let slot = |dir: &Directory, tier: usize, number: usize| dir.path.join(format!("{tier}-{number:03x}.bin"));
+        // The low six bits select the same lock for every colliding slot in all tiers.
+        let guard = if let Some(dir) = &self.dir {
+            if !direct_directory(&dir.path) {
+                return Err(UNSAFE);
+            }
+            let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", index % 64)), deadline)?;
+            if guard.is_some() {
+                for (tier, &(limit, count)) in TIERS.iter().enumerate() {
+                    slots[tier] = index % count;
+                    for offset in 0..(count / 64).min(4) {
+                        let number = (index + offset * 64) % count;
+                        let path = slot(dir, tier, number);
+                        if !regular(&path)? {
+                            slots[tier] = number;
+                            break;
+                        }
+                        match read(dir, &path, key, limit)? {
+                            Entry::Hit(bytes) if kind.accepts(&bytes) => return Ok((bytes, true)),
+                            Entry::Other => continue,
+                            _ => {
+                                slots[tier] = number;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if self.seed {
+                return Err(BUSY);
+            }
+            guard
+        } else {
+            None
+        };
+        let bytes = download()?;
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
+        if !kind.valid_download(&bytes) {
+            return Err(INVALID);
+        }
+        if guard.is_some() && let Some(dir) = &self.dir {
+            let tier = TIERS.iter().position(|&(limit, _)| bytes.len() <= limit).ok_or(INVALID)?;
+            publish(dir, &slot(dir, tier, slots[tier]), key, &bytes)?;
+        }
+        Ok((bytes, false))
+    }
+}
+
+fn lock(dir: &Directory, path: &Path, deadline: Instant) -> Checked<Option<File>> {
+    regular(path)?;
+    let file = dir.open(path, Mode::Lock)?;
+    let until = deadline.min(Instant::now() + WAIT);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    // A stalled writer cannot prevent an independently authorized, uncached read.
+                    return Ok(None);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(15)));
+            }
+            Err(TryLockError::Error(_)) => return Err(IO),
+        }
+    }
+}
+
+enum Entry {
+    Other,
+    Damaged,
+    Hit(Vec<u8>),
+}
+
+fn read(dir: &Directory, path: &Path, key: blake3::Hash, limit: usize) -> Checked<Entry> {
+    let mut file = dir.open(path, Mode::Read)?;
+    let mut header = [0u8; 64];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(Entry::Damaged);
+    }
+    if header[..32] != key.as_bytes()[..] {
+        return Ok(Entry::Other);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| IO)?;
+    if bytes.len() > limit || header[32..] != blake3::hash(&bytes).as_bytes()[..] {
+        return Ok(Entry::Damaged);
+    }
+    Ok(Entry::Hit(bytes))
+}
+
+fn publish(dir: &Directory, path: &Path, key: blake3::Hash, bytes: &[u8]) -> Checked<()> {
+    if !direct_directory(path.parent().ok_or(UNSAFE)?) {
+        return Err(UNSAFE);
+    }
+    regular(path)?;
+    let tmp = path.with_extension("tmp");
+    if regular(&tmp)? {
+        dir.remove(&tmp).map_err(|_| IO)?;
+    }
+    let mut file = dir.open(&tmp, Mode::Create)?;
+    let written = file.write_all(key.as_bytes())
+        .and_then(|_| file.write_all(blake3::hash(bytes).as_bytes()))
+        .and_then(|_| file.write_all(bytes));
+    drop(file);
+    if written.and_then(|_| dir.replace(&tmp, path)).is_err() {
+        let _ = dir.remove(&tmp);
+        return Err(IO);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+
+    const DATA: &[u8] = b"OggS test media payload";
+
+    fn fixture() -> (PathBuf, Cache) {
+        let root = crate::scratch().unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
+        fs::create_dir(root.join(".studio-workflow")).unwrap();
+        let cache = Cache::new(&root.join("local.rbxl"), 11).unwrap();
+        (root, cache)
+    }
+
+    #[test]
+    fn changing_the_directory_name_cannot_redirect_a_cache_publication() {
+        let (root, cache) = fixture();
+        let dir = cache.dir.as_ref().unwrap();
+        let moved = root.join("original");
+        let change = fs::rename(&dir.path, &moved);
+        #[cfg(windows)]
+        let (path, parent, moved_parent) = {
+            assert!(change.is_err());
+            let parent = dir.path.parent().unwrap().to_owned();
+            let moved_parent = root.join("moved-parent");
+            assert!(fs::rename(&parent, &moved_parent).is_err());
+            (dir.path.clone(), parent, moved_parent)
+        };
+        #[cfg(unix)]
+        {
+            change.unwrap();
+            fs::create_dir(&dir.path).unwrap();
+            let target = dir.path.join("00.bin");
+            publish(dir, &target, cache.key(1, Kind::Sound, "a"), DATA).unwrap();
+            assert!(!target.exists());
+            assert!(moved.join("00.bin").is_file());
+        }
+        drop(cache);
+        #[cfg(windows)]
+        {
+            fs::rename(path, &moved).unwrap();
+            fs::rename(parent, moved_parent).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn colliding_small_assets_can_both_be_seeded_and_reused() {
+        let (root, cache) = fixture();
+        let mut seen = std::collections::BTreeMap::new();
+        let (one, two) = (1..=TIERS[0].1 as u64 + 1).find_map(|id| {
+            let key = cache.key(id, Kind::Sound, "a");
+            let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
+            seen.insert(index % TIERS[0].1, id).map(|first| (first, id))
+        }).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        for id in [one, two] {
+            assert!(!cache.content(id, Kind::Sound, "a", until, || Ok(DATA.to_vec())).unwrap().1);
+        }
+        for id in [one, two] {
+            assert!(cache.content(id, Kind::Sound, "a", until, || unreachable!()).unwrap().1);
+        }
+        drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn five_concurrent_readers_publish_one_successful_download() {
+        let (root, cache) = fixture();
+        let downloads = AtomicUsize::new(0);
+        let ready = Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..5 {
+                scope.spawn(|| {
+                    ready.wait();
+                    let (bytes, _) = cache.content(1, Kind::Sound, "a", Instant::now() + Duration::from_secs(3), || {
+                        downloads.fetch_add(1, Ordering::SeqCst);
+                        Ok(DATA.to_vec())
+                    }).unwrap();
+                    assert_eq!(bytes, DATA);
+                });
+            }
+        });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_writes_digest_mismatches_and_failed_fetches_are_never_hits() {
+        let (root, cache) = fixture();
+        let dir = cache.dir.as_ref().unwrap();
+        let key = cache.key(1, Kind::Sound, "a");
+        let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
+        let slot = dir.path.join(format!("0-{:03x}.bin", index % TIERS[0].1));
+        let until = Instant::now() + Duration::from_secs(3);
+        let read = |bytes: &[u8]| cache.content(1, Kind::Sound, "a", until, || Ok(bytes.to_vec()));
+        assert!(read(b"<html>not authorized</html>").is_err());
+        assert!(!slot.exists());
+        fs::write(slot.with_extension("tmp"), b"interrupted").unwrap();
+        fs::write(&slot, b"truncated").unwrap();
+        assert!(!read(DATA).unwrap().1);
+        let mut payload = fs::read(&slot).unwrap();
+        *payload.last_mut().unwrap() ^= 1;
+        fs::write(&slot, payload).unwrap();
+        assert!(!read(DATA).unwrap().1);
+        assert!(read(b"").unwrap().1);
+        let guard = lock(dir, &slot.with_extension("lock"), until).unwrap().unwrap();
+        assert!(lock(dir, &slot.with_extension("lock"), Instant::now()).unwrap().is_none());
+        let other = lock(dir, &dir.path.join("different.lock"), until).unwrap().unwrap();
+        drop((guard, other));
+        drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_hardlink_cache_entries_are_refused() {
+        let (root, cache) = fixture();
+        let dir = cache.dir.as_ref().unwrap();
+        let target = root.join("other");
+        fs::write(&target, DATA).unwrap();
+        let entry = dir.path.join("00.bin");
+        std::os::unix::fs::symlink(&target, &entry).unwrap();
+        assert_eq!(regular(&entry), Err(UNSAFE));
+        fs::remove_file(&entry).unwrap();
+        fs::hard_link(&target, &entry).unwrap();
+        assert_eq!(regular(&entry), Err(UNSAFE));
+        assert_eq!(fs::read(target).unwrap(), DATA);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

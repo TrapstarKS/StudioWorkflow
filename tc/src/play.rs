@@ -15,6 +15,8 @@ mod perf;
 pub mod replication;
 #[path = "visual.rs"]
 mod visual;
+#[path = "video.rs"]
+mod video;
 
 use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
@@ -27,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const FRAME: f64 = 1.0 / 60.0;
+const FRAME: f64 = 1.0 / video::HZ as f64;
 // frames between output reads (0.1 s)
 const CHUNK: u32 = 6;
 // game time for handlers and remotes to run before the next action
@@ -144,6 +146,7 @@ impl Action {
 #[derive(Clone, Debug)]
 struct Step {
     action: Action,
+    video: Option<video::Schedule>,
     after: Option<Wait>,
     player: usize,
     times: u32,
@@ -162,6 +165,8 @@ pub struct Device {
 }
 
 pub struct Plan {
+    incomplete_assets: bool,
+    video: Option<video::Plan>,
     strict_apis: bool,
     perf: Option<perf::Options>,
     output: Option<PathBuf>,
@@ -285,8 +290,13 @@ impl Step {
         }
         let value = &item[*action];
         let hold = || if item["hold"].is_null() { Ok(0.0) } else { number_of(&item["hold"], "hold (seconds)", 0.0, 60.0) };
+        let mut video = None;
         let action = match *action {
-            "capture" => Action::Capture(visual::Shot::parse(value).map_err(&at)?),
+            "capture" => {
+                let mut shot = value.clone();
+                video = video::Schedule::parse(&mut shot, item).map_err(&at)?;
+                Action::Capture(visual::Shot::parse(&shot).map_err(&at)?)
+            }
             "click_3d" => Action::World(name_of(value, "click_3d", "Workspace.Model.Part").map_err(&at)?),
             "click" if value.is_array() => Action::Point(serde_json::from_value(value.clone()).map_err(|_| at("click coordinates are [x,y]".into()))?),
             "click" => Action::Click(name_of(value, "click", "a button's name, path or text, like \"Reroll\"").map_err(&at)?),
@@ -328,8 +338,8 @@ impl Step {
                 _ => return Err(at(format!("as is a player number from 1 to {MAX_PLAYERS}, not {value}"))),
             },
         };
-        let times = match &action {
-            Action::Capture(shot) if shot.compares() => {
+        let times = match (&action, video) {
+            (Action::Capture(shot), _) if shot.compares() => {
                 if item["optional"] == true {
                     return Err(at("capture.compare cannot be optional".into()));
                 }
@@ -341,6 +351,7 @@ impl Step {
                 shot.validate_repetitions(count).map_err(&at)?;
                 count
             }
+            (_, Some(schedule)) => schedule.count,
             _ if item["times"].is_null() => 1,
             _ => number_of(&item["times"], "times", 1.0, 1000.0).map_err(&at)? as u32,
         };
@@ -356,7 +367,7 @@ impl Step {
         if matches!(action, Action::Capture(_)) && (expect.is_some() || after.is_some()) {
             return Err(at("put wait or expect on the preceding step to check state before capture".into()));
         }
-        Ok(Step { action, after, player, times, every, expect, timeout, side, optional })
+        Ok(Step { action, video, after, player, times, every, expect, timeout, side, optional })
     }
 
     fn wait(value: &Value) -> Result<Wait, String> {
@@ -452,12 +463,16 @@ impl Plan {
             return Err("perf requires mode=play".into());
         }
         let side = side_of(&request["on"], "on")?.unwrap_or(Side::Server);
-        let steps = match &request["steps"] {
+        let mut steps = match &request["steps"] {
             Value::Null => Vec::new(),
             Value::Array(items) if items.len() <= 200 => items.iter().enumerate().map(|(i, item)| Step::parse(i, item, side)).collect::<Result<_, _>>()?,
             Value::Array(items) => return Err(format!("steps has {} steps; the most is 200 (use times to repeat one)", items.len())),
             other => return Err(format!("steps is a list of actions, like [{{\"click\": \"Play\"}}], not {other}")),
         };
+        let visual = steps.iter().any(|step| matches!(step.action, Action::Capture(_)));
+        if visual && (players != 1 || !request["players"].is_null() || steps.iter().any(|s| s.player > 0)) {
+            return Err("captures require a single camera. Omit players and multi-player as, use user for one simulated player".into());
+        }
         for (index, step) in steps.iter().enumerate() {
             if step.player >= players {
                 let number = step.player + 1;
@@ -472,7 +487,11 @@ impl Plan {
         };
         let scripted = !steps.is_empty() || until.is_some();
         let seconds = if request["seconds"].is_null() { if scripted { SCRIPTED_SECONDS } else { FREE_SECONDS } } else { number_of(&request["seconds"], "seconds (the most game time the run takes)", 0.5, MAX_SECONDS)? };
-        let real = if request["real_seconds"].is_null() { REAL_SECONDS } else { number_of(&request["real_seconds"], "real_seconds (the most real time the run takes)", 1.0, MAX_REAL_SECONDS)? };
+        let real = if request["real_seconds"].is_null() {
+            if steps.iter().any(|step| step.video.is_some()) { MAX_REAL_SECONDS } else { REAL_SECONDS }
+        } else {
+            number_of(&request["real_seconds"], "real_seconds (the most real time the run takes)", 1.0, MAX_REAL_SECONDS)?
+        };
         let watch: Vec<(String, String)> = match &request["watch"] {
             Value::Null => Vec::new(),
             Value::String(_) => vec![(request["watch"].as_str().unwrap_or("").to_string(), code_of(&request["watch"], "watch")?)],
@@ -500,27 +519,32 @@ impl Plan {
             None => None,
         };
         let limit = request["limit"].as_u64().unwrap_or(30).clamp(1, 500) as usize;
-        let captures: u64 = steps.iter().filter(|s| matches!(s.action, Action::Capture(_))).map(|s| u64::from(s.times)).sum();
-        if captures > 100 {
-            return Err("at most 100 captures per run".into());
-        }
-        let visual = captures > 0;
-        let can_edit = visual && perf.is_none() && until.is_none() && probe.is_none() && watch.is_empty() &&
+        let viewport = devices[0].as_ref().map_or([1280, 720], |d| d.view.map(|v| v as u32));
+        let video = video::plan(&mut steps, viewport)?;
+        let can_edit = visual && video.is_none() && perf.is_none() && until.is_none() && probe.is_none() && watch.is_empty() &&
             steps.iter().all(|s| matches!(&s.action, Action::Capture(shot) if shot.edit())
                 && s.expect.is_none() && s.after.is_none() && s.every.is_none() && !s.optional);
         let edit = match &request["mode"] {
             Value::Null => can_edit,
             mode if mode == "play" => false,
+            mode if mode == "edit" && video.is_some() => return Err("video requires mode=play to advance the simulation".into()),
             mode if mode == "edit" && can_edit => true,
             _ => return Err("mode must be play or edit (only focus or from/at captures without gameplay)".into()),
         };
         let output = if visual {
-            if players != 1 || devices.len() != 1 || request["allow_http"] == true || !request["profile_dir"].is_null() || !request["user"].is_null() || !request["players"].is_null() {
-                return Err("captures use one device and one signed-out player, without profiles or HTTP".into());
+            if devices.len() != 1 || !request["profile_dir"].is_null() || !request["profile"].is_null()
+                || !matches!(request["allow_http"], Value::Null | Value::Bool(false))
+                || !matches!(request["reset_profile"], Value::Null | Value::Bool(false))
+                || !matches!(request["seed_from_real"], Value::Null | Value::Bool(false))
+                || !(request["seed"].is_null() || request["seed"].as_array().is_some_and(Vec::is_empty))
+            {
+                return Err("captures use one device and one simulated player, without profiles, seeds or HTTP".into());
             }
             Some(PathBuf::from(request["capture_dir"].as_str().ok_or("capture_dir required; update StudioWorkflow")?))
         } else { None };
         Ok(Plan {
+            incomplete_assets: false,
+            video,
             strict_apis,
             perf,
             output, edit,
@@ -1546,8 +1570,28 @@ pub fn http_refused(line: &LogLine) -> bool {
 }
 
 // the line ends with e.g. "HTTP 403 (Forbidden)" or "Request failed"
-fn asset_reason(text: &str) -> &str {
-    text.rsplit_once("\": ").map_or("failed", |(_, reason)| reason.trim())
+fn asset_reason(text: &str) -> String {
+    let reason = text.rsplit_once("\": ").map_or(text, |(_, reason)| reason).trim();
+    let head = reason.get(..reason.len().min(512)).unwrap_or("").to_ascii_lowercase();
+    let cached = head.contains("cached") || head.contains("negative cache") || head.contains(".fail");
+    let prefix = if cached { "cached: " } else { "" };
+    let status = head.split_once("http ").map(|(_, code)| code).unwrap_or(&head)
+        .split(|ch: char| !ch.is_ascii_digit()).next().unwrap_or("");
+    if status.len() == 3 && status.starts_with(['4', '5']) {
+        return format!("{prefix}HTTP {status}");
+    }
+    let reason = if head.contains("empty body") || head.contains("empty response") || head.contains("empty asset") {
+        "empty"
+    } else if head == "forbidden" {
+        "forbidden"
+    } else if head.contains("timeout") || head.contains("timed out") {
+        "timeout"
+    } else if head == "request failed" {
+        "request failed"
+    } else {
+        "unknown"
+    };
+    format!("{prefix}{reason}")
 }
 
 enum LogMode<'a> {
@@ -1730,17 +1774,13 @@ impl PlayLog {
         }
         if asset_failure(line) {
             self.assets += 1;
-            if self.prints.is_some() && matches!(mode, LogMode::Scripted { .. }) {
-                let reason = asset_reason(&line.text);
-                if reason.len() > 512 {
-                    self.reasons_dropped += 1;
-                } else if let Some(count) = self.reasons.get_mut(reason) {
-                    *count = json!(count.as_u64().unwrap_or(0) + 1);
-                } else if self.reasons.len() < 64 {
-                    self.reasons.insert(reason.to_string(), json!(1));
-                } else {
-                    self.reasons_dropped += 1;
-                }
+            let reason = asset_reason(&line.text);
+            if let Some(count) = self.reasons.get_mut(&reason) {
+                *count = json!(count.as_u64().unwrap_or(0) + 1);
+            } else if self.reasons.len() < 64 {
+                self.reasons.insert(reason, json!(1));
+            } else {
+                self.reasons_dropped += 1;
             }
             return;
         }
@@ -1825,6 +1865,12 @@ impl PlayLog {
     }
 
     pub fn annotate(&self, report: &mut Value) {
+        if self.assets > 0 {
+            report["assets_failed_why"] = json!(self.reasons);
+            if self.reasons_dropped > 0 {
+                report["assets_failed_why_dropped"] = json!(self.reasons_dropped);
+            }
+        }
         if self.incomplete() {
             report["ok"] = json!(false);
             report["log_incomplete"] = json!({
@@ -2090,6 +2136,7 @@ impl<'a> Run<'a> {
         if !self.running() {
             return Err(self.stopped().unwrap());
         }
+        let started = Instant::now();
         let wrapped = engine::wrap_with(setup, code);
         let reply = REPLY.min(self.time_left());
         if reply.is_zero() {
@@ -2114,7 +2161,8 @@ impl<'a> Run<'a> {
                 return Err(plain(message));
             }
             if self.now() >= limit {
-                return Err(format!("it was still running after {patience} s of game time"));
+                let real_ms = started.elapsed().as_millis();
+                return Err(format!("it was still running after {patience} s of game time ({real_ms} ms real). For asynchronous work, adjust the step timeout or use speed=1"));
             }
             if !self.advance(1) {
                 return Err(self.stopped().unwrap_or_else(|| "the run stopped".into()));
@@ -2525,7 +2573,8 @@ impl<'a> Run<'a> {
             Action::Capture(spec) => {
                 let now = self.now();
                 let doc = self.shared.model.read();
-                match self.visual.as_mut().unwrap().capture(doc.active(), spec, index + 1, round, Some((&self.shared, now))) {
+                let tick = step.video.map(|_| self.frames);
+                match self.visual.as_mut().unwrap().capture(doc.active(), spec, index + 1, round, Some((&self.shared, now)), tick) {
                     Ok(frame) => Outcome { value: Some(frame), ..Outcome::done() },
                     Err(error) => Outcome::fail(error),
                 }
@@ -2615,6 +2664,11 @@ impl<'a> Run<'a> {
         let every = step.every.unwrap_or(if quiet { 0.0 } else { SETTLE });
         let mut outcome = Outcome::done();
         let mut done = 0;
+        let video_start = if step.video.is_some_and(|s| s.offset > 0) {
+            self.visual.as_ref().and_then(|v| v.recording.as_ref()?.next_tick)
+        } else {
+            Some(self.frames)
+        };
         for round in 0..step.times {
             if round > 0 {
                 self.sample();
@@ -2624,6 +2678,20 @@ impl<'a> Run<'a> {
                 outcome = Outcome::fail(self.stopped().unwrap());
                 break;
             }
+            if let Some(schedule) = step.video {
+                let Some(start) = video_start else {
+                    outcome = Outcome::fail("previous video interval is missing");
+                    break;
+                };
+                if let Err(why) = schedule.require_interval(start, round, self.frames, self.remaining()) {
+                    outcome = Outcome::fail(why);
+                    break;
+                }
+                if self.log.kicked.iter().any(|kick| kick.stops(step.player)) {
+                    outcome = Outcome::fail("player left during video");
+                    break;
+                }
+            }
             outcome = self.act(index, step, round);
             if outcome.ok && self.running() {
                 if let Some(after) = &step.after {
@@ -2631,7 +2699,25 @@ impl<'a> Run<'a> {
                 }
             }
             if outcome.ok && self.running() {
-                if let Some(expect) = &step.expect {
+                if let (Some(schedule), Some(start)) = (step.video, video_start) {
+                    // Include the last interval so the next step starts at the clip boundary.
+                    let target = schedule.deadline(start, round + 1);
+                    let result = video::advance_to(self.frames, target, |batch| {
+                        if !self.advance(batch) {
+                            return Err(self.stopped().unwrap_or_else(|| "video interrupted".into()));
+                        }
+                        if self.log.kicked.iter().any(|kick| kick.stops(step.player)) {
+                            return Err("player left during video".into());
+                        }
+                        Ok(self.frames)
+                    });
+                    if let Err(error) = result {
+                        outcome = Outcome::fail(error);
+                    } else if let Some(recording) = self.visual.as_mut().and_then(|v| v.recording.as_mut()) {
+                        recording.next_tick = Some(target);
+                        recording.completed += 1;
+                    }
+                } else if let Some(expect) = &step.expect {
                     if let Err(why) = self.until(expect, step.side, step.player, step.timeout.unwrap_or(STEP_TIMEOUT)) {
                         outcome.ok = false;
                         outcome.why = Some(format!("expect: {why}"));
@@ -2669,6 +2755,13 @@ impl<'a> Run<'a> {
         entry.insert("i".into(), json!(index + 1));
         entry.insert(step.action.field().into(), step.action.label());
         entry.insert("ok".into(), json!(outcome.ok));
+        if let Some(schedule) = step.video {
+            entry.insert("video".into(), json!({
+                "fps":schedule.fps, "requested":schedule.count, "start_tick":video_start,
+                "expected_end_tick":video_start.map(|t| schedule.deadline(t, schedule.count)),
+                "completed_intervals":done,
+            }));
+        }
         if step.player > 0 {
             entry.insert("as".into(), json!(step.player + 1));
         }
@@ -2866,9 +2959,10 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         }
         let start = Instant::now();
         let (ok, mut entry) = run.step(index, step);
-        if let Some(v) = &run.visual {
+        if let Some(v) = &mut run.visual {
             entry["ms"] = json!(start.elapsed().as_millis());
             entry["frames"] = json!(v.frames);
+            v.record_step(index + 1, step.action.field(), ok, run.frames, entry.get("value"));
         }
         let why = entry["why"].as_str().unwrap_or("it failed").to_string();
         steps.push(entry);
@@ -2938,15 +3032,16 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         _ if idle => format!("ran its {} s", plan.seconds),
         _ => "steps done".to_string(),
     };
-    if let Some(visual) = &mut run.visual
-        && plan.comparisons_requested() > 0
-        && (run.log.assets > 0 || run.log.incomplete())
-    {
-        let reason = if run.log.assets > 0 { "candidate_assets" } else { "incomplete_log" };
-        reconcile_comparisons(&mut visual.shots, &mut steps, &mut failed, &mut stopped, reason);
+    if let Some(visual) = &mut run.visual {
+        let incomplete = plan.incomplete_assets || run.log.assets > 0 || visual.shots.iter().any(|s| !visual::complete(s));
+        if incomplete || run.log.incomplete() {
+            let reason = if incomplete { "candidate_assets" } else { "incomplete_log" };
+            reconcile_comparisons(&mut visual.shots, &mut steps, &mut failed, &mut stopped, reason);
+        }
     }
     let snapshot = kiu_engine::gaps::snapshot(&shared);
     let ok = failed.is_none() && skipped == 0 && run.log.kicked.is_empty() && !run.log.incomplete()
+        && run.visual.as_ref().is_none_or(|v| !plan.incomplete_assets && run.log.assets == 0 && v.shots.iter().all(visual::complete))
         && !matches!(until, Some(Err(_))) && run.stop.is_none();
     let diagnostics = plan.strict_apis.then(|| {
         let complete = ok && probe.as_ref().is_none_or(api_diagnostics::probe_complete);
@@ -3063,6 +3158,11 @@ fn summary(plan: &Plan, played: &Played, errors: u64) -> String {
     if errors > 0 {
         parts.push(format!("{errors} error{} in the output", if errors == 1 { "" } else { "s" }));
     }
+    if plan.output.is_some() && played.log.assets > 0 {
+        parts.push(format!("capture incomplete: {} asset failures", played.log.assets));
+    } else if played.visual.as_ref().is_some_and(|v| v["render_incomplete"] == true) {
+        parts.push("capture incomplete: assets missing or pending".into());
+    }
     parts.join("; ")
 }
 
@@ -3078,6 +3178,10 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         out.insert("device".into(), json!(device));
     }
     out.insert("ok".into(), json!(played.ok));
+    if let Some(visual) = &mut played.visual && (assets > 0 || visual["render_incomplete"] == true) {
+        visual["render_incomplete"] = json!(true);
+        out.insert("render_incomplete".into(), json!(true));
+    }
     out.insert("summary".into(), json!(summary(plan, played, errors)));
     if !played.log.kicked.is_empty() {
         let kicked: Vec<Value> = played.log
@@ -3127,12 +3231,6 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         let (shown, dropped) = played.log.output();
         out.insert("played_seconds".into(), json!(round(played.played)));
         out.insert("assets_failed".into(), json!(assets));
-        if assets > 0 {
-            out.insert("assets_failed_why".into(), Value::Object(std::mem::take(&mut played.log.reasons)));
-            if played.log.reasons_dropped > 0 {
-                out.insert("assets_failed_why_dropped".into(), json!(played.log.reasons_dropped));
-            }
-        }
         if refused > 0 {
             out.insert(http_field.into(), json!(refused));
         }
@@ -3200,8 +3298,8 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
     if let Some(perf) = played.perf.take() {
         out.insert("perf".into(), perf);
     }
-    if let Some(visual) = &played.visual {
-        out.insert("visual".into(), visual.clone());
+    if let Some(visual) = played.visual.take() {
+        out.insert("visual".into(), visual);
     }
     if let Some((i, _)) = played.failed {
         out.insert("failed_step".into(), json!(i));
@@ -3217,10 +3315,12 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
 // what still needs a real Studio test
 fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
     let mut out = vec![
-        if plan.output.is_some() { "visuals: Kiu renderer, no Roblox CoreGui or audio; unavailable assets may be missing" } else { "visuals, sounds, animations: nothing is drawn or played" }.to_string(),
+        if plan.output.is_some() { "visuals: Kiu renderer, no Roblox CoreGui or audio. ForceField may appear flat. Unavailable assets may be missing" } else { "visuals, sounds, animations: nothing is drawn or played" }.to_string(),
         "replication: server and clients share one DataModel (what a client must not see or change, lag, network ownership)".to_string(),
         "Roblox services: real DataStores (local here), purchases, badges, teleports, chat filter".to_string(),
     ];
+    out.push("os.clock(): same-frame UI changes may share a timestamp. Use separate ticks for clock-dependent assertions".into());
+    out.push("PreloadAsync: completion is not guaranteed by a warm asset cache. Step timeouts use simulation time".into());
     let assets: usize = runs.iter().map(|r| r.log.assets).sum();
     if assets > 0 {
         out.push(format!("assets: {assets} did not load (see assets_failed): code that reads a mesh's size or a sound's length may act differently"));
@@ -3257,14 +3357,18 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
 }
 
 /// `load` must return a fresh copy of the place on each call.
-pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage) -> Result<Value, String> {
+pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, incomplete_assets: bool) -> Result<Value, String> {
     if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
-    let plan = Plan::parse(request, stage.players.len())?;
+    let mut plan = Plan::parse(request, stage.players.len())?;
+    plan.incomplete_assets = incomplete_assets;
     let started = Instant::now();
     if plan.edit {
         let mut report = plan.inspect(&load()?, started)?;
+        if request.get("asset_auth").is_none() {
+            visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
+        }
         if plan.strict_apis {
             api_diagnostics::attach(&mut report, api_diagnostics::no_play());
         }
@@ -3318,8 +3422,11 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
             names.join(", ")
         ));
     }
-    if plan.output.is_some() {
+    if let Some(dir) = &plan.output {
         report["visual"]["load_ms"] = json!(load_ms);
+        if request.get("asset_auth").is_none() {
+            visual::guest_markers(dir, &mut report);
+        }
     }
     report["not_covered"] = json!(not_covered(&plan, &runs, stage));
     Ok(report)
@@ -3333,11 +3440,27 @@ impl Plan {
     }
 
     fn visual_report(&self, session: visual::Session, ms: u128) -> Value {
-        let mut report = json!({"frames":session.frames, "captures":session.shots});
+        let mut report = json!({"frames":session.frames});
+        if let Some(status) = session.journal_status() {
+            report["journal"] = status;
+        }
+        if self.incomplete_assets || session.shots.iter().any(|s| !visual::complete(s)) {
+            report["render_incomplete"] = json!(true);
+        }
         let requested = self.comparisons_requested();
         if requested > 0 {
             report["comparisons_requested"] = json!(requested);
         }
+        if let (Some(video), Some(recording)) = (self.video, session.recording) {
+            report["simulation_hz"] = json!(video::HZ);
+            report["video_requested"] = json!(video.frames);
+            report["video_frames"] = json!(recording.count);
+            report["video_fps"] = json!(video.fps);
+            report["video_intervals"] = json!(recording.completed);
+            report["sampling_complete"] = json!(recording.completed == video.frames && recording.count == video.frames);
+            report["png_bytes"] = json!(recording.png_bytes);
+        }
+        report["captures"] = Value::Array(session.shots);
         report["mode"] = json!(if self.edit { "edit" } else { "play" });
         report[if self.edit { "load_ms" } else { "play_ms" }] = json!(ms);
         report
@@ -3347,7 +3470,10 @@ impl Plan {
         let dir = self.output.clone()?;
         let size = device.map_or([1280,720], |d| d.view.map(|v| v as u32));
         let insets = device.map_or([0.;4], |d| d.emulation.insets);
-        Some(visual::Session::new(dir, size, insets, started + Duration::from_secs_f64(self.real)))
+        let mut session = visual::Session::new(dir, size, insets, started + Duration::from_secs_f64(self.real));
+        session.incomplete_assets = self.incomplete_assets;
+        session.recording = self.video.map(|_| video::Recording::default());
+        Some(session)
     }
 
     fn inspect(&self, doc: &Doc, started: Instant) -> Result<Value, String> {
@@ -3355,17 +3481,30 @@ impl Plan {
         let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
         let mut failed = None;
         let mut reason = "Edit captures complete".to_string();
-        'steps: for (i, step) in self.steps.iter().enumerate() {
+        for (i, step) in self.steps.iter().enumerate() {
             let Action::Capture(spec) = &step.action else {unreachable!()};
             for round in 0..step.times {
-                if let Err(error) = session.capture(doc, spec, i + 1, round, None) {
+                if let Err(error) = session.capture(doc, spec, i + 1, round, None, None) {
                     failed = Some(i+1);
                     reason = error;
-                    break 'steps;
+                    break;
                 }
             }
+            session.record_step(i + 1, "capture", failed.is_none(), 0, None);
+            if failed.is_some() {
+                break;
+            }
         }
-        Ok(json!({"ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
+        let incomplete = self.incomplete_assets || session.shots.iter().any(|s| !visual::complete(s));
+        if incomplete {
+            reconcile_comparisons(&mut session.shots, &mut [], &mut None, &mut String::new(), "candidate_assets");
+        }
+        if incomplete && failed.is_none() {
+            reason = "Edit capture incomplete: assets missing or pending".into();
+        }
+        Ok(json!({"ok":failed.is_none() && !incomplete,"stopped":reason,"summary":reason,"failed_step":failed,
+            "render_incomplete":incomplete,
+            "not_covered":["visuals: Kiu renderer. ForceField may appear flat. Confirm material fidelity in Studio."],
             "time":{"real":round(started.elapsed().as_secs_f64()),"played":0},
             "visual":self.visual_report(session, load_ms)}))
     }
@@ -3532,15 +3671,31 @@ mod log_tests {
     }
 
     #[test]
+    fn asset_reasons_survive_short_and_plain_reports_without_raw_responses() {
+        for mode in [scripted(), LogMode::Plain { player:"Guest", probe:None }] {
+            let mut log = PlayLog::new(1, false);
+            for (index, reason) in ["http 401", "HTTP 403 (Forbidden)", "cached HTTP 404", "empty body", "private message"].iter().enumerate() {
+                let message = format!("Image \"id\" failed to load in \"Hud\": {reason}");
+                log.record(&line(index as u64 + 1, LogKind::Warn, "kiustudio", &message), &mode);
+            }
+            let mut report = json!({});
+            log.annotate(&mut report);
+            assert_eq!(report["assets_failed_why"], json!({
+                "HTTP 401":1, "HTTP 403":1, "cached: HTTP 404":1, "empty":1, "unknown":1,
+            }));
+        }
+    }
+
+    #[test]
     fn reason_samples_can_end_while_asset_totals_keep_growing() {
         let mut log = PlayLog::new(1, true);
         for seq in 1u64..=66 {
-            let text = format!("Image \"id\" failed to load in \"Hud\": reason {}", seq.min(65));
+            let text = format!("Image \"id\" failed to load in \"Hud\": HTTP {}", 400 + seq.min(65));
             log.record(&line(seq, LogKind::Print, "kiustudio", &text), &scripted());
         }
-        log.record(&line(67, LogKind::Error, "kiustudio", "Image \"id\" failed to load in \"Hud\": reason 1"), &scripted());
+        log.record(&line(67, LogKind::Error, "kiustudio", "Image \"id\" failed to load in \"Hud\": HTTP 401"), &scripted());
         assert_eq!((log.assets, log.reasons.len(), log.reasons_dropped), (67, 64, 2));
-        assert_eq!(log.reasons.get("reason 1"), Some(&json!(2)));
+        assert_eq!(log.reasons.get("HTTP 401"), Some(&json!(2)));
         assert_eq!(log.problems.errors, 0);
         assert!(!log.incomplete());
     }
@@ -3769,9 +3924,30 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let result = scripted(&request, &|| Ok(Doc::new(kiu_core::io::new_place(true))), &stage);
+        let result = scripted(&request, &|| Ok(Doc::new(kiu_core::io::new_place(true))), &stage, false);
         let _ = std::fs::remove_dir_all(&stage.temp);
         result.unwrap()
+    }
+
+    #[test]
+    fn ui_can_observe_equal_same_frame_clocks_and_a_later_explicit_tick() {
+        let code = r#"
+            local title = Instance.new("TextLabel")
+            title.Text = "first"
+            local first = os.clock()
+            title.Text = "second"
+            local second = os.clock()
+
+            task.wait()
+            local advanced = os.clock() > second
+            local visibleText = title.Text
+            title:Destroy()
+            return { sameFrame = first == second, advanced = advanced, text = visibleText }
+        "#;
+        let result = blank(json!({"steps":[{"run":code,"on":"client"}]}));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["steps"][0]["value"], json!({"sameFrame":true, "advanced":true, "text":"second"}));
+        assert!(result["not_covered"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().starts_with("os.clock()")));
     }
 
     #[test]
@@ -3911,6 +4087,38 @@ mod perf_tests {
         for mode in [json!("edit"), Value::Null, json!(false)] {
             let request = json!({"mode":mode,"perf":true});
             assert_eq!(Plan::parse(&request, 1).err().unwrap(), "perf requires mode=play");
+        }
+    }
+
+    #[test]
+    fn simulated_capture_user_keeps_http_profile_seed_and_player_guards() {
+        let mut request = json!({"steps":[{"capture":true}],"capture_dir":"unused","user":-8});
+        assert!(!Plan::parse(&request, 1).unwrap().edit);
+        assert!(Plan::parse(&request, 2).err().unwrap().contains("players"));
+        request["user"] = json!("Simulated");
+        assert!(Plan::parse(&request, 1).is_ok());
+        for (key, value) in [
+            ("allow_http", json!(true)), ("profile_dir", json!("unused")), ("reset_profile", json!(true)),
+            ("seed_from_real", json!(true)), ("seed", json!([{}])), ("players", json!([1])),
+        ] {
+            let mut bad = request.clone();
+            bad[key] = value;
+            assert!(Plan::parse(&bad, 1).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn ordinary_frames_also_need_complete_asset_evidence() {
+        let info = json!({
+            "ui_pending":0,"assets_pending":0,"fonts_pending":false,"sky_missing":false,
+            "missing":{"meshes":[],"textures":[],"loading":false,"pending":0}
+        });
+        assert!(visual::complete(&info));
+        for (field, value) in [("/assets_pending",json!(1)),("/fonts_pending",json!(true)),("/missing/meshes",json!([1])),
+            ("/ui_pending",json!(1)),("/missing/loading",json!(true)),("/sky_missing",json!(true))] {
+            let mut incomplete = info.clone();
+            *incomplete.pointer_mut(field).unwrap() = value;
+            assert!(!visual::complete(&incomplete));
         }
     }
 

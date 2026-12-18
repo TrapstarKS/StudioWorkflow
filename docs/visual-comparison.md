@@ -2,7 +2,7 @@
 
 Use a [play_test](play-test.md) capture step in a disposable place. Without a capture there is no GPU setup, image processing or baseline lookup. Comparison reuses the candidate's RGBA crop after the PNG is saved. It adds no render, extra simulation step, video, subprocess or replay.
 
-Start with a small stable region, one device and the same inputs in both runs. Keep the fixture, input sequence, engine build and device settings with your reproduction. Use a signed-out player, no profiles, no seeds and HTTP off.
+Start with a small stable region, one device and the same inputs in both runs. Keep the fixture, input sequence, engine build and device settings with your reproduction. Use the same simulated player and [asset access](play-test.md#asset-access-and-player-identity) on both sides. Leave profiles, seeds and in-game HTTP off. If permissions or content changed, record a fresh reference.
 
 ```json
 {

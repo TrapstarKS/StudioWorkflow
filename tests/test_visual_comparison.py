@@ -9,15 +9,16 @@ from unittest import mock
 from studioworkflow import playtest
 
 if __package__:
-    from .test_playtest import disposable_studio
+    from .test_playtest import disposable_studio, synthetic_sky
 else:
-    from test_playtest import disposable_studio
+    from test_playtest import disposable_studio, synthetic_sky
 
 
 class _VisualFixture(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(mock.patch.dict(os.environ, {"KIUSTUDIO_STUDIO_DIR": disposable_studio(root)}))
+        self.studio_dir = disposable_studio(root)
+        self.enterContext(mock.patch.dict(os.environ, {"KIUSTUDIO_STUDIO_DIR": self.studio_dir}))
         self.folder = root / ".studio-workflow" / "captures"
         self.folder.mkdir(parents=True)
         self.place = root / "empty.rbxlx"
@@ -76,6 +77,7 @@ class CaptureEnvironmentTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("SW_TEST_GPU") == "1", "requires explicit GPU capture")
 class VisualComparisonTest(_VisualFixture):
     def test_edit_reuses_static_crop_and_keeps_incompatible_candidate(self):
+        synthetic_sky(self.studio_dir)
         before, first = self.capture("edit", times=2)
         self.assertTrue(before["ok"], before)
         self.assertEqual(len(first), 2)

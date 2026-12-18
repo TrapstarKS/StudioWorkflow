@@ -1,4 +1,5 @@
 //! One viewport per scenario. The simulation is paused while a frame is collected.
+use super::video;
 use egui::{Pos2, Rect, Vec2};
 use glam::Vec3;
 use kiu_core::{Doc, Ref, Variant};
@@ -14,6 +15,8 @@ use std::{
 
 #[path = "visual_compare.rs"]
 mod compare;
+#[path = "play_progress.rs"]
+mod progress;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +69,14 @@ impl Shot {
     }
     pub fn compares(&self) -> bool {
         self.compare.is_some()
+    }
+    pub fn scaled_size(&self, viewport: [u32; 2]) -> Result<[u32; 2], String> {
+        let scale = self.scale.unwrap_or(1.);
+        let size = viewport.map(|v| (v as f32 * scale).round() as u32);
+        if size.iter().any(|v| !(16..=4096).contains(v)) {
+            return Err("scaled viewport must be 16–4096 pixels on each axis".into());
+        }
+        Ok(size)
     }
     pub fn validate_repetitions(&self, count: u32) -> Result<(), String> {
         if let Some(request) = &self.compare {
@@ -174,9 +185,62 @@ fn frame(points: &[Vec3], aspect: f32, yaw: f32, pitch: f32, padding: f32) -> Ca
     cam
 }
 
+pub(super) fn complete(info: &Value) -> bool {
+    info["ui_pending"] == 0 && info["assets_pending"] == 0
+        && info["fonts_pending"] == false && info["sky_missing"] == false
+        && compare::world_ready(&info["missing"])
+}
+
+fn asset_id(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let text = value.as_str()?;
+        let digits = text.strip_prefix("rbxassetid://").unwrap_or(text);
+        (digits.len() <= 20 && digits.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| digits.parse::<u64>().ok()).flatten()
+    })
+}
+
+pub(super) fn guest_markers(dir: &std::path::Path, report: &mut Value) {
+    if report["visual"]["render_incomplete"] != true {
+        return;
+    }
+    let Some(shots) = report["visual"]["captures"].as_array() else { return };
+    if let Some(evidence) = compare::guest_markers(dir, &kiu_mesh::fetch::cache_root(), shots) {
+        if report["assets_failed_why"].is_null() && evidence["reasons"].as_object().is_some_and(|m| !m.is_empty()) {
+            let mut reasons = serde_json::Map::new();
+            for (reason, count) in evidence["reasons"].as_object().unwrap() {
+                reasons.insert(format!("previous guest cache: {reason}"), count.clone());
+            }
+            report["assets_failed_why"] = Value::Object(reasons);
+        }
+        report["visual"]["negative_cache"] = evidence;
+    }
+}
+
+// A long clip can otherwise retain the same missing asset list thousands of times.
+fn compact_missing(missing: &mut Value) {
+    for key in ["meshes", "textures", "loading", "pending"] {
+        let Some(items) = missing[key].as_array() else { continue };
+        let total = items.len();
+        if total == 0 {
+            continue;
+        }
+        let sample: Vec<Value> = items.iter().filter_map(asset_id).take(8).map(Value::from).collect();
+        if sample.len() < total {
+            missing[format!("{key}_total")] = json!(total);
+            missing[format!("{key}_truncated")] = json!(true);
+        }
+        missing[key] = if sample.is_empty() { json!(total) } else { Value::Array(sample) };
+    }
+}
+
 pub struct Session {
     pub shots: Vec<Value>,
+    journal: Option<progress::Journal>,
     pub frames: u32,
+    pub(super) incomplete_assets: bool,
+    pub(super) recording: Option<video::Recording>,
+    pixels: Vec<u8>,
     size: [u32; 2],
     insets: [f32; 4],
     dir: PathBuf,
@@ -187,7 +251,11 @@ impl Session {
     pub fn new(dir: PathBuf, size: [u32; 2], insets: [f32; 4], deadline: Instant) -> Self {
         Self {
             shots: vec![],
+            journal: progress::Journal::open(&dir),
             frames: 0,
+            incomplete_assets: false,
+            recording: None,
+            pixels: Vec::new(),
             size,
             insets,
             dir,
@@ -195,8 +263,19 @@ impl Session {
             gpu: None,
         }
     }
+    pub(super) fn record_step(&mut self, step: usize, action: &str, ok: bool, tick: u64, value: Option<&Value>) {
+        if let Some(journal) = &mut self.journal {
+            journal.record(step, action, ok, self.shots.len(), tick, value);
+        }
+    }
+
+    pub(super) fn journal_status(&self) -> Option<Value> {
+        self.journal.as_ref().map(progress::Journal::status)
+    }
+
     pub fn capture(
         &mut self, doc: &Doc, spec: &Shot, step: usize, round: u32, play: Option<(&kiu_engine::Shared, f64)>,
+        video_tick: Option<u64>,
     ) -> Result<Value, String> {
         let time = play.map(|(_, t)| t);
         let start = Instant::now();
@@ -209,11 +288,7 @@ impl Session {
         }
         let [w, h] = self.size;
 
-        let scale = spec.scale.unwrap_or(1.);
-        let size = self.size.map(|v| (v as f32 * scale).round() as u32);
-        if size.iter().any(|v| !(16..=4096).contains(v)) {
-            return Err("scaled viewport must be 16–4096 pixels on each axis".into());
-        }
+        let size = spec.scaled_size(self.size)?;
         let cam = spec.camera(doc, size[0] as f32 / size[1] as f32)?;
         if self.gpu.is_none() {
             self.gpu = Some(Box::new(Gpu::new(self.insets, play.map(|(shared, _)| shared))?))
@@ -232,45 +307,80 @@ impl Session {
         } else {
             vec![]
         };
-        let budget = if self.frames == 0 { 1800 } else { 250 };
+        let stalled = self.shots.last().is_some_and(|last| last["assets_pending"].as_u64().unwrap_or(0) > 0);
+        let budget = if self.frames == 0 { 1800 } else if stalled { 32 } else { 250 };
         let until = self.deadline.min(Instant::now() + Duration::from_millis(budget));
-        let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until);
+        let mut missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until);
+        if self.recording.is_some() {
+            compact_missing(&mut missing);
+        }
+        if self.incomplete_assets {
+            missing["saved_assets"] = json!(true);
+        }
         let pending = gpu.pending();
         let build = start.elapsed().as_millis();
         if Instant::now() >= self.deadline {
             return Err("real_seconds expired building the scene".into());
         }
         let view = gpu.world.render(&gpu.device, &gpu.queue, size, &cam, &gpu.params);
-        self.frames += 1;
-        let (pixels, region, loading, fonts_pending) = gpu.compose(doc, view, area, size, &containers, spec, self.deadline)?;
+        let frame = self.frames + 1;
+        if self.recording.is_none() {
+            // Ordinary captures count attempts, including a failed optional crop.
+            self.frames = frame;
+        }
+        let video_time = if self.recording.is_some() { time } else { None };
+        let (region, loading, fonts_pending) = gpu.compose(
+            doc, view, area, size, &containers, spec, self.deadline, video_time, &mut self.pixels,
+        )?;
         let read = start.elapsed().as_millis();
         let [x, y, width, height] = region;
-        let path = self.dir.join(format!("frame-{:03}.png", self.frames));
+        if video_tick.is_some() {
+            if Instant::now() >= self.deadline {
+                return Err("real_seconds expired before writing video frame".into());
+            }
+            self.recording.as_mut().ok_or("missing Play video schedule")?.accept_size([width, height])?;
+        }
+        let path = self.dir.join(format!("frame-{frame:03}.png"));
         use image::ImageEncoder;
         let file = match &comparison {
-            Some(request) => request.create_candidate(&self.dir, self.frames)?,
+            Some(request) => request.create_candidate(&self.dir, frame)?,
+            None if self.journal.is_some() => compare::create_frame(&self.dir, frame)?,
             None => std::fs::File::create_new(&path).map_err(|e| e.to_string())?,
         };
         let mut writer = std::io::BufWriter::new(file);
-        image::codecs::png::PngEncoder::new_with_quality(
-            &mut writer,
+        let encode = |out: &mut dyn std::io::Write| image::codecs::png::PngEncoder::new_with_quality(
+            out,
             image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Adaptive,
+            if video_tick.is_some() {
+                image::codecs::png::FilterType::Sub
+            } else {
+                image::codecs::png::FilterType::Adaptive
+            },
         )
-        .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(|e| e.to_string())?;
+        .write_image(&self.pixels, width, height, image::ExtendedColorType::Rgba8);
+        if let Some(video) = &mut self.recording {
+            encode(&mut video::PngWriter { sink: &mut writer, used: &mut video.png_bytes })
+        } else {
+            encode(&mut writer)
+        }.map_err(|e| e.to_string())?;
         std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
         drop(writer);
+        self.frames = frame;
         let elapsed = start.elapsed().as_millis();
         let mut info = json!({"path":path,"width":width,"height":height,"origin":[x,y],"frame":self.frames,"game_time":time,
             "ms":{"init":init,"scene":build-init,"draw_read":read-build,"png":elapsed-read,"total":elapsed},
             "missing":missing,"ui_pending":loading,"fonts_pending":fonts_pending,
             "assets_pending":pending.max(gpu.pending()),"sky_missing":gpu.sky_missing,
-            "run":compare::run_id(&self.dir),
-            "view":compare::view(spec, &cam, self.size, self.insets, hud)});
+            "run":compare::run_id(&self.dir)});
+        if let Some(tick) = video_tick {
+            self.recording.as_mut().ok_or("missing Play video schedule")?.record(&mut info, step, tick);
+        } else {
+            info["view"] = json!(compare::view(spec, &cam, self.size, self.insets, hud));
+        }
+        // Retain the entire PNG sequence. Any incomplete frame disqualifies the run.
         let mut failure = None;
         if let Some(request) = comparison {
-            let result = request.evaluate(&self.dir, &self.shots, &info, &pixels, self.deadline);
+            let result = request.evaluate(&self.dir, &self.shots, &info, &self.pixels, self.deadline);
             let total = start.elapsed().as_millis();
             info["ms"]["compare"] = json!(total - elapsed);
             info["ms"]["total"] = json!(total);
@@ -312,6 +422,7 @@ struct Gpu {
     painter: egui_wgpu::Renderer,
     target: Option<wgpu::Texture>,
     readback: Option<wgpu::Buffer>,
+    stalled_hud: bool,
 }
 impl Gpu {
     fn new(insets: [f32; 4], shared: Option<&kiu_engine::Shared>) -> Result<Self, String> {
@@ -345,6 +456,7 @@ impl Gpu {
             queue,
             target: None,
             readback: None,
+            stalled_hud: false,
         })
     }
     fn build(&mut self, doc: &Doc) -> scene::SceneBuild {
@@ -393,12 +505,12 @@ impl Gpu {
         let waiting = self.pending();
         if generation(self) != before {
             b = self.build(doc);
+            if materials {
+                scene::request_material_textures(&self.textures, &mut self.world, &self.device, &self.queue, &b.items);
+            }
         }
         let d = &self.device;
         let q = &self.queue;
-        if materials {
-            scene::request_material_textures(&self.textures, &mut self.world, d, q, &b.items);
-        }
         self.params = scene::scene_params(&doc.dom);
         self.params.time = time;
         let faces = scene::sky_faces(&doc.dom);
@@ -461,11 +573,14 @@ impl Gpu {
         containers: &[Ref],
         spec: &Shot,
         deadline: Instant,
-    ) -> Result<(Vec<u8>, [u32; 4], usize, bool), String> {
+        video_time: Option<f64>,
+        pixels: &mut Vec<u8>,
+    ) -> Result<([u32; 4], usize, bool), String> {
         let d = &self.device;
         let q = &self.queue;
         let id = self.painter.register_native_texture(d, &view, wgpu::FilterMode::Linear);
-        let until = deadline.min(Instant::now() + Duration::from_secs(2));
+        let wait = if self.stalled_hud { 32 } else { 2000 };
+        let until = deadline.min(Instant::now() + Duration::from_millis(wait));
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
         let mut absolute = HashMap::new();
@@ -474,6 +589,7 @@ impl Gpu {
             pass += 1;
             let raw = egui::RawInput {
                 screen_rect: Some(area),
+                time: video_time,
                 ..Default::default()
             };
             let mut output = self.ctx.run_pass(raw, |ctx| {
@@ -498,9 +614,10 @@ impl Gpu {
                 break (self.ctx.tessellate(output.shapes, scale), pending, fonts_pending);
             }
             if pass > 1 {
-                std::thread::park_timeout(Duration::from_millis(16))
+                std::thread::park_timeout(Duration::from_millis(16).min(until.saturating_duration_since(Instant::now())))
             }
         };
+        self.stalled_hud = !containers.is_empty() && (pending > 0 || fonts_pending);
         let region = crop(doc, area, spec, &absolute, size);
         let region = match region {
             Ok(r) => r,
@@ -596,15 +713,20 @@ impl Gpu {
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        pixels.clear();
+        pixels.reserve_exact((w * h * 4) as usize);
         {
             let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
-            for line in mapped.chunks_exact(row as usize) {
-                pixels.extend_from_slice(&line[..(w * 4) as usize]);
+            if row == w * 4 {
+                pixels.extend_from_slice(&mapped);
+            } else {
+                for line in mapped.chunks_exact(row as usize) {
+                    pixels.extend_from_slice(&line[..(w * 4) as usize]);
+                }
             }
         }
         buffer.unmap();
-        Ok((pixels, region, pending, fonts_pending))
+        Ok((region, pending, fonts_pending))
     }
 }
 
@@ -642,6 +764,51 @@ fn crop(doc: &Doc, area: Rect, spec: &Shot, absolute: &HashMap<Ref, Rect>, size:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_second_at_sixty_projects_sixty_distinct_positions_without_a_gpu() {
+        let doc = Doc::new(kiu_core::io::new_place(true));
+        let mut shot = json!({"from":[0,0,12], "at":[0,0,0], "video":true, "fps":60, "duration":1});
+        let schedule = video::Schedule::parse(&mut shot, &json!({})).unwrap().unwrap();
+        let aspect = 16.0 / 9.0;
+        let projection = Shot::parse(&shot).unwrap().camera(&doc, aspect).unwrap().view_proj(aspect);
+        let mut tick = 30;
+        let mut x = -1.5;
+        let mut positions = Vec::new();
+        for i in 0..schedule.count {
+            schedule.require_tick(30, i, tick).unwrap();
+            let point = projection.project_point3(Vec3::new(x, 0., 0.));
+            positions.push((640.0 * (point.x + 1.0)).round() as i32);
+            video::advance_to(tick, schedule.deadline(30, i + 1), |n| {
+                x += n as f32 * 3.0 / video::HZ as f32;
+                tick += u64::from(n);
+                Ok(tick)
+            }).unwrap();
+        }
+        assert_eq!(positions.len(), 60);
+        assert!(positions.windows(2).all(|p| p[0] != p[1]));
+        assert_eq!(tick, 90);
+    }
+
+    #[test]
+    fn bounded_video_asset_samples_never_hide_an_incomplete_frame() {
+        let mut missing = json!({"meshes":[],"textures":0,"loading":false,"pending":0});
+        compact_missing(&mut missing);
+        assert!(compare::world_ready(&missing));
+        missing["textures"] = json!((1..=1373).collect::<Vec<_>>());
+        missing["meshes"] = json!(["rbxassetid://15", "untrusted"]);
+        compact_missing(&mut missing);
+        assert!(!compare::world_ready(&missing));
+        assert_eq!(missing["textures"].as_array().unwrap().len(), 8);
+        assert_eq!(missing["textures_total"], 1373);
+        assert_eq!(missing["textures_truncated"], true);
+        assert_eq!(missing["meshes"], json!([15]));
+        let mut invalid = json!({"meshes":["bad"],"textures":[],"loading":0,"pending":0});
+        compact_missing(&mut invalid);
+        assert_eq!(invalid["meshes"], 1);
+        assert!(!compare::world_ready(&invalid));
+    }
+
     #[test]
     fn camera_keeps_even_deep_corners_inside_padding() {
         let points = [Vec3::new(-4., -2., -12.), Vec3::new(2., 9., 8.), Vec3::new(12., 2., -8.)];

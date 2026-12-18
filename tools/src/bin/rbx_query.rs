@@ -4,7 +4,8 @@
 //! request: {"file": "...", "action": "tree"|"find"|"get"|"export", ...}
 //!   tree:   {path?, depth? (2), limit? (200)}
 //!   find:   {name? (case-insensitive substring), class? (exact ClassName), under?, limit? (100)}
-//!   get:    {path, properties?: [names]}
+//!   get:    {path, properties?: [names], offset?: 0, max_chars?: 2000, decode_attributes?: false}
+//!           Select Source explicitly. Text pages count Unicode scalar values, starting at zero.
 //!   export: {path, out}   (writes the subtree as .rbxm, or .rbxmx when out ends with .rbxmx)
 //! output: one JSON object on stdout; errors as {"error": "..."} with exit code 1.
 //!
@@ -17,7 +18,7 @@
 //! "Enum.Material.Neon". A property the file does not store under that name (deprecated, or computed
 //! like ClockTime) is answered from the stored one and named in stored_as.
 
-use rbx_dom_weak::types::{Content, ContentType, Matrix3, Ref, Variant};
+use rbx_dom_weak::types::{ContentType, Matrix3, Ref, Variant};
 use rbx_dom_weak::{Instance, WeakDom};
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization};
 use serde_json::{Map, Value, json};
@@ -27,6 +28,61 @@ use std::path::Path;
 use std::time::SystemTime;
 
 const STRING_LIMIT: usize = 2000;
+const MAX_CHARS: usize = 16_000;
+const MAX_OFFSET: usize = 2_147_483_647;
+
+#[path = "../attributes.rs"]
+mod attributes;
+
+#[derive(Clone, Copy)]
+struct GetOptions {
+    offset: usize,
+    max_chars: usize,
+    paged: bool,
+    decode_attributes: bool,
+}
+
+impl GetOptions {
+    fn parse(request: &Value) -> Result<Self, String> {
+        let number = |key: &str, default: usize, min: usize, max: usize| {
+            let Some(value) = request.get(key) else { return Ok(default) };
+            value.as_u64().and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(|| format!("{key} must be an integer from {min} to {max}"))
+        };
+        if let Some(names) = request.get("properties")
+            && !names.as_array().is_some_and(|list| list.iter().all(Value::is_string))
+        {
+            return Err("properties must be an array of names".into());
+        }
+        Ok(Self {
+            offset: number("offset", 0, 0, MAX_OFFSET)?,
+            max_chars: number("max_chars", STRING_LIMIT, 1, MAX_CHARS)?,
+            paged: request.get("offset").is_some() || request.get("max_chars").is_some(),
+            decode_attributes: match request.get("decode_attributes") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("decode_attributes must be a boolean")?,
+            },
+        })
+    }
+
+    fn page(self, text: &str) -> (Value, Option<Value>) {
+        let total = text.chars().count();
+        let count = total.saturating_sub(self.offset).min(self.max_chars);
+        let end = self.offset + count;
+        let more = end < total;
+        let page = (self.paged || more).then(|| json!({
+            "offset": self.offset, "returned_chars": count, "total_chars": total,
+            "truncated": more, "next_offset": more.then_some(end),
+        }));
+        let value = if count == 0 {
+            String::new()
+        } else {
+            text.chars().skip(self.offset).take(count).collect()
+        };
+        (Value::String(value), page)
+    }
+}
 
 // computed property -> the one files store
 const COMPUTED: &[(&str, &str)] = &[("ClockTime", "TimeOfDay"), ("Position", "CFrame"), ("Orientation", "CFrame"), ("Rotation", "CFrame")];
@@ -55,8 +111,8 @@ fn load(path: &str) -> Result<WeakDom, String> {
     let file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
     let reader = BufReader::new(file);
     match format {
-        Format::Binary => rbx_binary::from_reader(reader).map_err(|e| format!("cannot decode {path}: {e}")),
-        Format::Xml => rbx_xml::from_reader_default(reader).map_err(|e| format!("cannot decode {path}: {e}")),
+        Format::Binary => rbx_binary::from_reader(reader).map_err(|_| "cannot decode binary place or model".into()),
+        Format::Xml => rbx_xml::from_reader_default(reader).map_err(|_| "cannot decode XML place or model".into()),
     }
 }
 
@@ -102,6 +158,9 @@ fn enum_item(name: Option<&str>, value: u32) -> Value {
 
 fn stored_name(instance: &Instance, property: &str) -> Option<&'static str> {
     let stored = |name: &str| instance.properties.contains_key(&rbx_dom_weak::ustr(name));
+    if property == "AttributesSerialize" && stored("Attributes") {
+        return Some("Attributes");
+    }
     let known = descriptor(instance.class.as_str(), property).and_then(|descriptor| match &descriptor.kind {
         PropertyKind::Alias { alias_for } => Some(*alias_for),
         PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(name) } => Some(*name),
@@ -292,16 +351,19 @@ fn reference(dom: &WeakDom, referent: Ref) -> Value {
     }
 }
 
-fn content(dom: &WeakDom, value: &Content) -> Value {
-    match value.value() {
-        ContentType::Uri(uri) => Value::String(uri.clone()),
-        ContentType::Object(referent) => reference(dom, *referent),
-        _ => Value::String(String::new()),
+fn text_of(value: &Variant) -> Option<&str> {
+    match value {
+        Variant::String(text) => Some(text),
+        Variant::ContentId(id) => Some(id.as_str()),
+        Variant::Content(c) => match c.value() {
+            ContentType::Uri(uri) => Some(uri),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-// strings over STRING_LIMIT chars are cut and `long` gets the full count; `kind` is the enum name if any
-fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>, long: &mut Option<usize>) -> Value {
+fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>) -> Value {
     match value {
         Variant::Bool(v) => json!(v),
         Variant::Int32(v) => json!(v),
@@ -312,15 +374,6 @@ fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>, long: &mut Option<
                 json!(v)
             } else {
                 Value::Null
-            }
-        }
-        Variant::String(text) => {
-            let count = text.chars().count();
-            if count > STRING_LIMIT {
-                *long = Some(count);
-                Value::String(text.chars().take(STRING_LIMIT).collect())
-            } else {
-                Value::String(text.clone())
             }
         }
         Variant::Vector3(v) => vector3(v),
@@ -334,59 +387,78 @@ fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>, long: &mut Option<
         Variant::BrickColor(b) => short_debug(b),
         Variant::Enum(e) => enum_item(kind, e.to_u32()),
         Variant::EnumItem(e) => enum_item(Some(e.ty.as_str()), e.value),
-        Variant::ContentId(id) => Value::String(id.as_str().to_string()),
-        Variant::Content(c) => content(dom, c),
+        Variant::Content(c) => match c.value() {
+            ContentType::Object(referent) => reference(dom, *referent),
+            _ => Value::String(String::new()),
+        },
         Variant::Ref(r) => reference(dom, *r),
         Variant::UDim(u) => json!([float(u.scale), u.offset]),
         Variant::UDim2(u) => json!([[float(u.x.scale), u.x.offset], [float(u.y.scale), u.y.offset]]),
         Variant::NumberRange(r) => json!([float(r.min), float(r.max)]),
         Variant::Tags(tags) => json!(tags.iter().collect::<Vec<_>>()),
-        Variant::Attributes(attributes) => {
-            let mut map = Map::new();
-            for (name, value) in attributes.iter() {
-                let mut ignored = None;
-                map.insert(name.clone(), render(dom, value, None, &mut ignored));
-            }
-            Value::Object(map)
-        }
         Variant::BinaryString(b) => Value::String(format!("<{} bytes>", AsRef::<[u8]>::as_ref(b).len())),
         Variant::SharedString(s) => Value::String(format!("<{} bytes>", s.data().len())),
         other => short_debug(other),
     }
 }
 
-fn get(dom: &WeakDom, request: &Value) -> Result<Value, String> {
+fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, String> {
     let path = get_str(request, "path").ok_or("get needs path")?;
     let (referent, ambiguous) = resolve(dom, path)?;
     let instance = dom.get_by_ref(referent).unwrap();
-    let wanted: Option<Vec<String>> = request.get("properties").and_then(Value::as_array).map(|names| {
-        names.iter().filter_map(Value::as_str).map(str::to_string).collect()
-    });
-    let mut names: Vec<&str> = instance.properties.keys().map(|k| k.as_str()).collect();
-    names.sort_unstable();
+    let wanted = request.get("properties").and_then(Value::as_array);
+    let requested = |name: &str| wanted.is_some_and(|list| list.iter().any(|v| v == name));
     let mut properties = Map::new();
     let mut truncated = Map::new();
+    let mut pages = Map::new();
+    let mut attribute_info = Map::new();
+    let mut next_offset = None;
     let mut missing = Vec::new();
     let mut stored_as = Map::new();
     let mut select = |name: &str| {
+        if name.eq_ignore_ascii_case("Source") && !requested(name) {
+            return false;
+        }
+        if properties.contains_key(name) {
+            return true;
+        }
         if let Some(value) = instance.properties.get(&rbx_dom_weak::ustr(name)) {
+            if matches!(name, "Attributes" | "AttributesSerialize") || matches!(value, Variant::Attributes(_)) {
+                if !options.decode_attributes && wanted.is_none() {
+                    return false;
+                }
+                let output = attributes::read(dom, value, options, &mut attribute_info);
+                if attribute_info.get("attribute_next_offset").is_some_and(Value::is_number) {
+                    next_offset = Some(options.offset + options.max_chars);
+                }
+                properties.insert(name.to_string(), output);
+                return true;
+            }
+            if let Some(text) = text_of(value) {
+                let (slice, page) = options.page(text);
+                if let Some(page) = page {
+                    if page["truncated"] == true {
+                        next_offset = Some(options.offset + options.max_chars);
+                        truncated.insert(name.into(), page["total_chars"].clone());
+                    }
+                    pages.insert(name.into(), page);
+                }
+                properties.insert(name.into(), slice);
+                return true;
+            }
             let kind = match descriptor(instance.class.as_str(), name).map(|descriptor| &descriptor.data_type) {
                 Some(DataType::Enum(kind)) => Some(*kind),
                 _ => None,
             };
-            let mut long = None;
-            properties.insert(name.to_string(), render(dom, value, kind, &mut long));
-            if let Some(count) = long {
-                truncated.insert(name.to_string(), json!(count));
-            }
+            properties.insert(name.to_string(), render(dom, value, kind));
             true
         } else {
             false
         }
     };
-    match &wanted {
+    match wanted {
         Some(list) => {
-            for name in list {
+            for name in list.iter().filter_map(Value::as_str) {
                 if name == "Name" || name == "ClassName" {
                     continue;
                 }
@@ -395,15 +467,15 @@ fn get(dom: &WeakDom, request: &Value) -> Result<Value, String> {
                 }
                 match stored_name(instance, name) {
                     Some(stored) if select(stored) => {
-                        stored_as.insert(name.clone(), json!(stored));
+                        stored_as.insert(name.to_owned(), json!(stored));
                     }
-                    _ => missing.push(name.clone()),
+                    _ => missing.push(name),
                 }
             }
         }
         None => {
-            for name in &names {
-                select(name);
+            for name in instance.properties.keys() {
+                select(name.as_str());
             }
         }
     }
@@ -415,11 +487,22 @@ fn get(dom: &WeakDom, request: &Value) -> Result<Value, String> {
         "properties": properties,
     });
     if let Some(Variant::String(source)) = instance.properties.get(&rbx_dom_weak::ustr("Source")) {
-        result["source_length"] = json!(source.chars().count());
+        result["source_length"] = pages.get("Source")
+            .map(|page| page["total_chars"].clone())
+            .unwrap_or_else(|| json!(source.chars().count()));
+    }
+    if options.decode_attributes && attribute_info.is_empty() {
+        let selected = wanted.is_none() || requested("Attributes") || requested("AttributesSerialize");
+        result["attribute_status"] = json!(if selected { "missing" } else { "not_selected" });
+    }
+    result.as_object_mut().unwrap().extend(attribute_info);
+    if options.paged || next_offset.is_some() {
+        result["next_offset"] = json!(next_offset);
+        result["pages"] = Value::Object(pages);
     }
     if !truncated.is_empty() {
         result["truncated"] = Value::Object(truncated);
-        result["note"] = json!(format!("strings longer than {STRING_LIMIT} characters are cut; truncated maps them to their full length"));
+        result["note"] = json!("truncated maps properties to full character counts. Continue with offset=next_offset.");
     }
     if !stored_as.is_empty() {
         result["stored_as"] = Value::Object(stored_as);
@@ -470,11 +553,21 @@ fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     if !matches!(action, "tree" | "find" | "get" | "export") {
         return Err(format!("unknown action {action:?}: use tree, find, get or export"));
     }
+    let options = if action == "get" {
+        Some(GetOptions::parse(request)?)
+    } else {
+        if request.get("offset").is_some() || request.get("max_chars").is_some()
+            || request.get("decode_attributes").is_some_and(|v| v != false)
+        {
+            return Err("offset, max_chars and decode_attributes require action=get".into());
+        }
+        None
+    };
     let dom = cache.dom(file)?;
     let mut result = match action {
         "tree" => tree(dom, request)?,
         "find" => find(dom, request)?,
-        "get" => get(dom, request)?,
+        "get" => get(dom, request, options.unwrap())?,
         _ => export(dom, request)?,
     };
     result["file"] = json!(file);
@@ -533,7 +626,7 @@ fn main() {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
-    use rbx_dom_weak::types::{CFrame, Color3, Vector3};
+    use rbx_dom_weak::types::{Attributes, BinaryString, CFrame, Color3, ColorSequence, ColorSequenceKeypoint, Vector3};
 
     fn sample() -> WeakDom {
         let map = InstanceBuilder::new("Model")
@@ -632,10 +725,208 @@ mod tests {
         assert_eq!(some["properties"].as_object().unwrap().len(), 1);
         assert_eq!(some["missing"], json!(["Bogus"]));
 
-        let script = run(&json!({"file": file, "action": "get", "path": "Workspace.Map.Logic"})).unwrap();
+        let summary = run(&json!({"file":file, "action":"get", "path":"Workspace.Map.Logic"})).unwrap();
+        assert!(summary["properties"].get("Source").is_none());
+        assert_eq!(summary["source_length"], STRING_LIMIT + 5);
+        let script = run(&json!({"file":file, "action":"get", "path":"Workspace.Map.Logic","properties":["Source"]})).unwrap();
         assert_eq!(script["properties"]["Source"].as_str().unwrap().len(), STRING_LIMIT);
         assert_eq!(script["source_length"], json!(STRING_LIMIT + 5));
         assert_eq!(script["truncated"]["Source"], json!(STRING_LIMIT + 5));
+        assert_eq!(script["next_offset"], STRING_LIMIT);
+    }
+
+    #[test]
+    fn pages_reassemble_exact_source_on_the_cached_dom() {
+        let source = format!("{}🪐e\u{301}中文\r\nz", "á".repeat(STRING_LIMIT - 1));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("ModuleScript").with_name("Text").with_property("Source", source.clone()),
+        ));
+        let path = temp("unicode.rbxl");
+        rbx_binary::to_writer(File::create(&path).unwrap(), &dom, dom.root().children()).unwrap();
+        let mut cache = Cache::default();
+        let mut query = json!({"file":path,"action":"get","path":"Text","properties":["Source"]});
+        let mut combined = String::new();
+        loop {
+            let response = answer(&query, &mut cache).unwrap();
+            let page = &response["pages"]["Source"];
+            assert_eq!(page["offset"], combined.chars().count());
+            assert_eq!(page["total_chars"], source.chars().count());
+            let slice = response["properties"]["Source"].as_str().unwrap();
+            assert_eq!(page["returned_chars"], slice.chars().count());
+            combined.push_str(slice);
+            assert_eq!(page["next_offset"], response["next_offset"]);
+            if response["next_offset"].is_null() {
+                assert_eq!(page["truncated"], false);
+                break;
+            }
+            assert_eq!(page["truncated"], true);
+            assert_eq!(response["next_offset"], combined.chars().count());
+            assert!(!slice.is_empty());
+            query["offset"] = response["next_offset"].clone();
+            query["max_chars"] = json!(1);
+        }
+        assert_eq!(cache.loads, 1);
+        assert_eq!(combined, source);
+        for offset in [source.chars().count(), MAX_OFFSET] {
+            query["offset"] = json!(offset);
+            let page = answer(&query, &mut cache).unwrap();
+            assert_eq!(page["properties"]["Source"], "");
+            assert_eq!(page.get("next_offset"), Some(&Value::Null));
+        }
+        query["properties"] = json!([]);
+        let summary = answer(&query, &mut cache).unwrap();
+        assert_eq!(summary["properties"], json!({}));
+        assert_eq!(summary["pages"], json!({}));
+    }
+
+    #[test]
+    fn paging_is_per_string_and_respects_stored_names() {
+        let file = settings("paged-alias.rbxl", "12:34:56");
+        let result = run(&json!({"file":file, "path":"Lighting", "action":"get", "properties":["ClockTime"],
+            "offset":3, "max_chars":2})).unwrap();
+        assert_eq!(result["properties"]["TimeOfDay"], "34");
+        assert_eq!(result["stored_as"]["ClockTime"], "TimeOfDay");
+        assert_eq!(result["truncated"]["TimeOfDay"], 8);
+        assert_eq!(result["next_offset"], 5);
+        let options = GetOptions::parse(&json!({"max_chars":MAX_CHARS})).unwrap();
+        let (_, page) = options.page(&"é".repeat(MAX_CHARS));
+        assert_eq!(page.unwrap()["truncated"], false);
+
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("Folder").with_name("Test")
+                .with_property("First", "🐱ab")
+                .with_property("Second", "βçde")
+                .with_property("Source", "hidden"),
+        ));
+        let first = inspect(&dom, json!({"offset":1,"max_chars":2,"decode_attributes":true}));
+        assert_eq!(first["properties"], json!({"First":"ab","Second":"çd"}));
+        assert_eq!(first["truncated"], json!({"Second":4}));
+        assert_eq!(first["pages"]["First"]["truncated"], false);
+        assert_eq!(first["pages"]["Second"]["next_offset"], 3);
+        assert_eq!(first["attribute_status"], "missing");
+        let last = inspect(&dom, json!({"offset":first["next_offset"],"max_chars":2}));
+        assert_eq!(last["properties"], json!({"First":"","Second":"e"}));
+        assert_eq!(last.get("next_offset"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn invalid_controls_are_rejected_before_opening_or_exporting() {
+        for (key, invalid) in [
+            ("offset", json!([-1,MAX_OFFSET+1,false,0.5,null,"10"])),
+            ("max_chars", json!([0,-1,MAX_CHARS+1,true,1.0,null,"1"])),
+            ("decode_attributes", json!([0,1,"true",{},[],null])),
+            ("properties", json!(["Source",[1],[null],{},false])),
+        ] {
+            for v in invalid.as_array().unwrap() {
+                let mut request = json!({"action":"get","file":"absent.rbxl","path":"Test"});
+                request[key] = v.clone();
+                assert!(run(&request).unwrap_err().contains(key));
+            }
+        }
+        for action in ["tree", "find", "export"] {
+            let request = json!({"file":"absent.rbxl","action":action,"offset":0});
+            assert!(run(&request).unwrap_err().contains("require action=get"));
+        }
+    }
+
+    fn attribute_dom(value: impl Into<Variant>) -> WeakDom {
+        WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("Folder").with_name("Test").with_property("Attributes", value),
+        ))
+    }
+
+    fn inspect(dom: &WeakDom, args: Value) -> Value {
+        let mut request = json!({"path":"Test","action":"get"});
+        request.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        get(dom, &request, GetOptions::parse(&request).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_requested_attributes_decode_and_utf8_text_can_continue() {
+        let attrs = Attributes::new()
+            .with("Label", "🌎ábc")
+            .with("Visible", true)
+            .with("Size", Vector3::new(1., 2., 3.))
+            .with("Colors", ColorSequence { keypoints: vec![
+                ColorSequenceKeypoint::new(0., Color3::new(1., 0., 0.)),
+                ColorSequenceKeypoint::new(1., Color3::new(0., 1., 0.)),
+            ] });
+        let dom = attribute_dom(attrs);
+        let mut binary = Vec::new();
+        rbx_binary::to_writer(&mut binary, &dom, dom.root().children()).unwrap();
+        let mut xml = Vec::new();
+        rbx_xml::to_writer_default(&mut xml, &dom, dom.root().children()).unwrap();
+        for saved in [rbx_binary::from_reader(binary.as_slice()).unwrap(), rbx_xml::from_reader_default(xml.as_slice()).unwrap()] {
+            assert!(inspect(&saved, json!({}))["properties"].get("Attributes").is_none());
+            let skipped = inspect(&saved, json!({"properties":["Name"],"decode_attributes":true}));
+            assert_eq!(skipped["attribute_status"], "not_selected");
+            let raw = inspect(&saved, json!({"properties":["Attributes"]}));
+            assert_eq!(raw["properties"]["Attributes"]["Label"], "<8 bytes>");
+            let first = inspect(&saved, json!({"properties":["AttributesSerialize"],"decode_attributes":true,"max_chars":2}));
+            assert_eq!(first["stored_as"]["AttributesSerialize"], "Attributes");
+            assert_eq!(first["attribute_status"], "ok");
+            let values = &first["properties"]["Attributes"];
+            assert_eq!(values["Label"], json!({"type":"String","value":"🌎á"}));
+            assert_eq!(values["Visible"], json!({"type":"Bool","value":true}));
+            assert_eq!(values["Size"], json!({"type":"Vector3","value":[1.0,2.0,3.0]}));
+            assert_eq!(values["Colors"]["type"], "ColorSequence");
+            assert_eq!(values["Colors"]["value"]["keypoints"][1]["color"], json!([0.0,1.0,0.0]));
+            assert_eq!(first["attribute_pages"]["Label"]["total_chars"], 4);
+            assert_eq!(first["next_offset"], 2);
+            let last = inspect(&saved, json!({"decode_attributes":true,"offset":first["next_offset"]}));
+            assert_eq!(last["properties"]["Attributes"]["Label"]["value"], "bc");
+            assert_eq!(last.get("next_offset"), Some(&Value::Null));
+        }
+    }
+
+    #[test]
+    fn unknown_or_malformed_attributes_do_not_expose_binary_data() {
+        // Truncated count and an unknown type byte after a one-character key.
+        for blob in ["AQ==", "AQAAAAEAAABB/w=="] {
+            let xml = format!(r#"<roblox version="4"><Item class="Folder" referent="RBX1">
+                <Properties><string name="Name">Test</string>
+                <BinaryString name="AttributesSerialize">{blob}</BinaryString></Properties>
+                </Item></roblox>"#);
+            let dom = rbx_xml::from_str_default(&xml).unwrap();
+            let result = inspect(&dom, json!({"decode_attributes":true}));
+            assert_eq!(result["attribute_status"], "invalid_or_unsupported");
+            assert_eq!(result["properties"].get("Attributes"), Some(&Value::Null));
+            assert!(!result.to_string().contains(blob));
+        }
+        let attrs = Attributes::new().with("Reference", Ref::none()).with("Broken", BinaryString::from(vec![255]))
+            .with("InvalidNumber", f64::NAN).with("Valid", true);
+        let result = inspect(&attribute_dom(attrs), json!({"decode_attributes":true}));
+        assert_eq!(result["attribute_status"], "partial");
+        let entries = &result["properties"]["Attributes"];
+        assert_eq!(entries["Reference"]["error"], "unsupported_type");
+        assert_eq!(entries["Broken"]["error"], "invalid_utf8");
+        assert!(entries["Broken"].get("value").is_none());
+        assert_eq!(entries["InvalidNumber"]["error"], "non_finite");
+        assert_eq!(entries["Valid"]["value"], true);
+    }
+
+    #[test]
+    fn attribute_limits_are_reported_without_returning_a_misleading_prefix() {
+        let mut many = Attributes::new();
+        for index in 0..65 {
+            many.insert(format!("A{index}"), true.into());
+        }
+        for attrs in [
+            many,
+            Attributes::new().with("a".repeat(257), true),
+            Attributes::new().with("A", "🧭".repeat(9000)),
+        ] {
+            let reply = inspect(&attribute_dom(attrs), json!({"decode_attributes":true,"max_chars":16000}));
+            assert_eq!(reply["attribute_status"], "limit_exceeded");
+            assert_eq!(reply["properties"]["Attributes"], Value::Null);
+        }
+        let points = vec![ColorSequenceKeypoint::new(0., Color3::new(1., 0., 0.)); 65];
+        let attrs = Attributes::new().with("Long", "a".repeat(1_048_577)).with("Seq", ColorSequence { keypoints:points });
+        let result = inspect(&attribute_dom(attrs), json!({"decode_attributes":true}));
+        assert_eq!(result["attribute_status"], "partial");
+        for name in ["Long", "Seq"] {
+            assert_eq!(result["properties"]["Attributes"][name]["error"], "limit_exceeded");
+        }
     }
 
     #[test]

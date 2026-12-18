@@ -41,14 +41,16 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |
 | `syntax [--place lobby] [--path PATH ...]` | Compile every local script like `loadstring` and list syntax errors. Needs `luau_check` from `tools/`. |
-| `rbxl --file FILE [--action tree\|find\|get\|export]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. Needs `rbx_query` from `tools/`. |
+| `rbxl --file FILE [--action tree\|find\|get\|export]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
 | `checkout --place lobby --path PATH` | Hold the base before reading and editing. |
 | `apply --place lobby --path PATH [--wait [SECONDS]]` | Queue one compare-and-swap update and wait for matching source observation. The default is 20 seconds, a bare flag gives 60 seconds and zero returns immediately. |
 | `apply --places lobby,arena --path PATH` | Deliver the first alias's local source to each listed place. Open offline places as needed and report each confirmed hash or failure. |
 | `operation ID` | Inspect the actual delivery outcome. |
 | `rebase --place lobby --path PATH` | Prepare a three-way merge; a clean result stays held for review. |
 | `rebase --place lobby --path PATH --keep local\|studio` | Settle a reviewed conflict with one whole version (also binds a changed Studio identity); `local` then needs `apply`. |
-| `update` | Reinstall this game's Studio plugin and skill copy from the current code and restart its bridge. |
+| `play-test --file sample.rbxl --seconds 3` | Run a [headless test](play-test.md#asset-access-and-player-identity) and print JSON. Use `--source saved --place lobby` instead of `--file` only for an authorized Open Cloud download. |
+| `seed-assets --file sample.rbxl --asset-auth studio` | [Prepare static assets](recording.md#prepare-assets-without-play) without running scripts. Requires explicit permission, a matching native tool and a workspace cache. CLI alias `seed_assets`. |
+| `update [--no-restart]` | Reinstall the Studio plugin and owned skills. The flag leaves the bridge running its current code. [Stage separately](setup.md#stage-a-separate-installation) to avoid workspace changes. |
 | `release --place lobby --path PATH` | Release a hold without sending. Local changes are reconciled/preserved. |
 | `resume --place lobby --path PATH` | Clear an investigated autosync block; normal identity/base checks still apply. |
 | `pause-outbound [--place lobby] [--reason TEXT]` | Block outbound delivery; inbound observations continue. |
@@ -59,7 +61,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `payload-diff --place DEST --from SOURCE` | Compare complete observed script inventories by path, source and selected metadata. |
 | `studio-publish --place DEST [--from SOURCE] [--only PATH ...] [--confirm]` | Preview or explicitly publish the entire saved cloud version. Cross-place confirmation requires the expected script paths. |
 | `publish-history [--place DEST] [--limit N] [--offset N]` | Read workspace publication receipts and the last cloud version observed by this workspace. |
-| `studio-open`, `studio-save`, `studio-saved`, `studio-close` | Open, save and close a place's Studio. See [Studio control](studio.md#open-save-and-close). |
+| `studio-open`, `studio-save`, `studio-saved`, `studio-close` | [Studio control and save status](studio.md#open-save-and-close). Add `--path PATH` to `studio-saved` for [saved script verification](#verify-a-saved-script). |
 | `servers-restart --place lobby [--confirm]` | Dry run by default; `--confirm` restarts the live servers. |
 | `key-check` | Check the Open Cloud key: scopes and access to every configured place. |
 | `claude-plugin [--install] [--config-dir DIR ...]` | Generate, and with `--install` install, the Claude Code plugin. |
@@ -75,7 +77,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `package-refresh --place lobby --package NAME\|all` | With Studio open, cache the published version of a package as the offline edit base. |
 | `package-create --file FILE --name NAME --group ID\|--user ID [--confirm]` | Dry run by default; `--confirm` uploads a `.rbxm` as a new package. |
 
-Use `--wait-ready [SECONDS]` on `apply`, `rebase`, `changes`, `checkpoint`, `studio-save` or `studio-publish` to wait before doing the work. A bare flag waits up to 120 seconds. For publication the flag selects the source observer. Omitting it preserves headless cloud operations and offline inspection. An unavailable observer reports its state, reason, heartbeat age and a recovery command.
+Use `--wait-ready [SECONDS]` on `apply`, `rebase`, `changes`, `checkpoint`, `studio-save` or `studio-publish` to wait for a fresh Edit inventory before doing the work. A bare flag waits up to 120 seconds. It has no effect on the [autosave fallback](studio.md#interpret-the-windows-autosave-fallback). For publication the flag selects the source observer. Omitting it preserves headless cloud operations and offline inspection. An unavailable observer reports its state, reason, heartbeat age and a recovery command.
 
 Open, save, close, batch apply and wait-ready stream progress events to interactive stderr. Pass `--progress` to receive these events through a pipe. Stdout contains the final JSON result.
 
@@ -108,6 +110,96 @@ The service check tells apart:
 
 `latency` holds `health_round_trip_ms` and each place's `heartbeat_age_seconds`; a reachable service check also has `round_trip_ms`. `warnings` lists slowness that does not fail a check: a `/health` reply over 1 second, or a ready place whose last plugin heartbeat is more than 15 seconds old. Shorter silences are normal while the plugin rescans or backs off; a place goes offline after `heartbeat_timeout_seconds`. On Windows, doctor reads the TCP listener table, so a stopped bridge is reported at once instead of after a connection timeout.
 
+## Recover without interrupting other sessions
+
+Use the launcher's own environment and the project's workspace. Replace `demo` with the configured alias. These commands inspect different parts of the system.
+
+```sh
+studioworkflow --version
+studioworkflow --root "WORKSPACE" doctor
+studioworkflow --root "WORKSPACE" status --place demo
+studioworkflow --root "WORKSPACE" changes --place demo
+studioworkflow --root "WORKSPACE" verify --place demo --limit 20
+```
+
+| Symptom | What to inspect |
+| --- | --- |
+| A healthy bridge with offline sync | MCP `bridge_running` concerns the listener. For the selected alias inspect `places[alias].observer` and `places[alias].sync` separately. CLI `status` reports heartbeat age when known. A missing sync report, an active process or a cached Studio record cannot establish Edit readiness. Follow [heartbeat recovery](#recover-an-expired-heartbeat). |
+| A window vanished, changed ID or shows `responsive: false` | Preserve the old identity for investigation. Wait for responsiveness, then repeat only the [StudioWorkflow list and state reads](mcp.md#target-a-running-studio). Match the configured place, responsive window, ID, mode and available targets again. A busy window can lack identity information. If the choice remains ambiguous, leave the action pending. |
+| MCP session expired | Preserve pending paths, holds, operation IDs, exact Play IDs and existing reports privately. A connector failure says nothing about the outcome of a submitted write. Use the CLI reads above if available. Ask the session owner to restore that connection when safe. Recheck versions, workspace and inventory. A new server may no longer recognize old job IDs. Never restart a shared server, connect a second proxy or resend a mutation to test recovery. |
+| Local index busy | CLI `index_busy` / `database_locked` suggests `retry_after_seconds` (2 seconds). The MCP server has a 3-second retry budget for selected reads, including `status` and `changes`. Let the writer finish. Check `history` and any returned operation ID before deciding what remains. A write may have reached the queue before the reply failed. Never delete SQLite files or retry a write blindly. |
+| A capture rejects the player or source | Omit `players` entirely, even for one player. Use an optional simulated `user` and an explicit local `file` or authorized `source: "saved"`. Split multiplayer behavior checks from [single-player recording](recording.md#pick-the-input-and-the-player). Never switch the source silently. |
+
+Keep the observer, bridge and Studio session intact. A suggested `connect`, `update` or `studio` action `open` can affect other users or deliver pending work. A CLI version identifies only that launcher. Check the loaded connector's tool list and schemas separately. When in doubt, continue on a disposable file outside the mirror.
+
+## What the evidence proves
+
+Use one record per intended path or property. Include the place, session and observation time in the private record. Recheck after a disconnect or edit.
+
+| Evidence | What it establishes | What to check next |
+| --- | --- | --- |
+| Local file in `Files/` | Bytes on disk. A new file may have no observed instance or base. | Inspect `changes` and `verify_sync` together. Check `local_only`, `missing_local`, `differing`, ambiguity and their counts. A bounded list can omit the requested path. Treat a stale `Source/` or `studio_changed` value as unknown. |
+| `queued` or `delivered` | The bridge accepted work or handed it to the observer. | Use `history` with `operation` or CLI `operation ID`. Resolve [uncertain writes](#investigate-an-uncertain-write) before further action. |
+| `applied` operation | The bridge recorded an application result. A direct MCP `apply` can return `confirmed: false` while observation is missing. | Read the operation by ID. Leave it unconfirmed until the intended source is observed. Never apply again to check. |
+| Observed operation | Require `observed`, `current_identity_matches` and `source_matches_requested`. Compare both `requested_sha256` and `confirmed_sha256` with the intended bytes. | `historical_confirmed_sha256` can outlive a later change. Recheck the current session, epoch, instance and dependencies. |
+| Current sync | [`wait_synced`](mcp.md#waiting-for-a-save) with explicit `paths` compares stable local text with the observed `Source/` copy for `in_sync`. Check each `sha256` and `inventory_age_seconds` against a fresh, complete Edit inventory. | `applied` refers to an operation. `local_matches_place` reflects the difference list. Verify each expected file still exists. Even equal text cannot establish which write produced it. |
+| Live instance operation | `local_ok` describes the observer's copy. A batch can be `partial` or `unconfirmed` with `server_confirmed: false` and `save_confirmed: false`. | Inspect `delivery.status`, warnings and `not_replicated`. Verify each property independently against authorized remote and saved observations. Do not replay the batch. |
+| Saved version | Plain `studio-saved` reports `script_edits` and `latest_version`. `safe_to_close` can be true even without an applied operation. | [Interpret the timing evidence](studio.md#interpret-the-windows-autosave-fallback), [verify script content](#verify-a-saved-script) and inspect intended instance properties independently in the same version. Publication is a separate action. |
+
+For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `inventory.state` and `inventory.age_seconds`. Only `current` represents active observation. `stale`, `absent` or missing inventory data needs a fresh inventory. Age refers to contact or the last snapshot. In a change entry, `studio_changed: "unknown"` cannot settle a conflict.
+
+| Change state | What to do |
+| --- | --- |
+| `unknown` | Wait for the first complete inventory. |
+| `local_only` | Check the exact path and whether an instance needs a separate, authorized creation. |
+| `unbased` | Compare the local and observed versions. Review identity, then [rebase](#resolve-a-conflict) before any delivery. |
+| `modified` | Check the local change, base and any Studio change before delivery. |
+| `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
+
+### Deliver linked edits
+
+Hold the affected files **before editing**. By default, automatic sync can keep a consumer `waiting` or `blocked` when it recognizes a static `require` of a module with outstanding local edits. Manual `apply` can also refuse the consumer, even with `force`. A `required_module_pending` or `required_module_blocked` refusal queues nothing for that attempt and does not submit the dependency.
+
+1. Inspect the reported `module` in `changes`, `verify_sync` and history. For a pending operation, wait for confirmation. For a held local edit, keep the hold until review and authorization. Never follow an `apply` hint blindly.
+2. Resolve a missing instance, changed identity, missing base or conflict separately. A new local file alone cannot create the required module. Review any [rebase](#resolve-a-conflict) before delivery.
+3. Check the module's identity and observed source in a current Edit inventory. Recheck the consumer and its history before considering a manual delivery. Automatic sync may already have resumed.
+
+The scan recognizes simple paths and some local names. Dynamic references, entirely absent modules, unreadable sources and scripts over 2,000,000 characters can escape detection. Traversal is bounded and one path can go first in a cycle. Each write stands alone. Verify all intended paths even after a successful delivery.
+
+### Verify a saved script
+
+Use a version number from the intended cloud save. The following CLI example assumes permission to read version 42, a configured `demo` alias and a matching `rbx_query`. Replace the version, alias and path with the ones you verified.
+
+```sh
+studioworkflow --root "WORKSPACE" studio-saved --place demo --version 42 --path ReplicatedStorage/Inventory.luau
+```
+
+For the same read through MCP `studio` in that workspace, use the following arguments.
+
+```json
+{"action":"saved","place":"demo","version":42,"paths":["ReplicatedStorage/Inventory.luau"]}
+```
+
+Both read a separate copy of that Open Cloud version and compare complete UTF-8 `Source` bytes against a snapshot of local scripts from `studio/demo/Files/`. Repeat `--path` or list up to 32 canonical script paths in `paths`, with at most 256 path segments in total. For a single path, `--sha256` (MCP `sha256`) accepts the full 64-digit hexadecimal digest of the intended bytes in place of a local snapshot. Preserve line endings. Omitting `--version` (MCP `version`) selects the latest save at lookup time. The version and digest options both require paths.
+
+The saved file can be up to 512 MiB. The reader allows up to 4,000,000 characters per script and shares a budget of 1,024 queries and 120 seconds across the inspection. For a large selection, compare smaller batches against the same version and keep the expected bytes unchanged.
+
+Require `ok: true`, the intended `version` and `contained: true` for every requested entry in `scripts`. Check `expected_sha` and `saved_sha`. A `false` result means different bytes. A `null` result means unverified. Inspect `reason`. If the reader times out or loses its reply, pending paths can stay null while earlier comparisons remain available. Missing or ambiguous paths, unsupported pages, exceeded limits and failures before a report also leave affected content unverified. Resolve the cause and repeat a read against the **same version**. Never send a write as a diagnostic.
+
+This comparison only covers those script bodies. Check instance properties separately. For saved Play, compare `place_source.version` and omit overlays. A cached filename, clipped property, successful Play or autosave timestamp cannot establish persistence.
+
+## Recover an expired heartbeat
+
+The observer process and the sync inventory have separate health checks. An observer can still be `live` while the bridge reports `offline`. A prior `studio-open` record can also outlive the window. Neither state proves that a write reached Studio.
+
+Read `reason` alongside `heartbeat_age_seconds`. The bridge distinguishes no session, disconnection and an expired heartbeat. For expiry it can identify the Studio plugin or Team Create observer, last mode and age. If the observer is calling in but the index is busy, let the current write finish. Once contact resumes, `refreshing` still means the bridge needs a fresh inventory. Keep independent file-based recordings separate from recovery.
+
+1. Record the workspace and alias. Inspect MCP `status` for the bridge, observer, sync state and reason. A stopped bridge can yield a top-level `next` suggestion. For an offline place with a reachable bridge, look for `places[alias].next`. Review suggestions before acting. Run `studioworkflow --root "WORKSPACE" doctor` in the matching environment. Check the listener, heartbeat age, version warnings and whether the intended session is in Edit. Do not infer that Studio closed from a missed heartbeat.
+2. If Studio rejects a private or reserved address, check the installed plugin's permission for the configured local bridge and its exact host and port. A healthy local CLI or a different plugin's connection does not establish this plugin's access. Keep the listener local. Do not disable Studio protections, expose a port, share the bridge key or change accounts.
+3. Preserve pending files and holds. For a brief gap with a running bridge, [`offline_wait`](mcp.md#waiting-for-a-save) can keep an existing sync check open. An offline checkout cannot establish a fresh base. A file saved without a hold can be sent when contact resumes. Do not force an apply, retry a possibly delivered write or assume a hold succeeded. Continue independent [local Play](play-test.md#which-place-it-plays) on an immutable file with overlays off.
+4. Coordinate recovery with the existing session's owner. Check whether the bridge is reachable and which observer, if any, owns that place. A repeated `connect` can just join a running process. Avoid takeover, forced disconnect, restarting shared processes or opening Studio as a repair. Never remove lock, database, lease or status files to clear an error.
+5. After authorized recovery, use `studioworkflow --root "WORKSPACE" wait-ready --place demo --timeout 60` with the correct alias. Require a fresh, complete Edit inventory. Recheck `changes`, holds, conflicts and [uncertain operations](#investigate-an-uncertain-write) before resuming. Use `verify_sync` to compare the observed inventory with local files. Check [saved content separately](#what-the-evidence-proves). If the heartbeat expires again, report the state and timing without sensitive logs.
+
 ## Recover an incomplete inventory
 
 A snapshot can show the expected script count while a record is still arriving in chunks. `Incomplete snapshot: record transfer still in progress` means activation was refused. Keep the last observed tree and pending edits intact. Do not apply, publish from that evidence, clear the database or combine chunks from different sessions.
@@ -126,6 +218,18 @@ Before queuing a write, the bridge checks that the complete script record fits i
 With a fresh, complete Edit inventory, hold the file before shortening the source in `Files/`. Automatic sync can try again on the next save. Review `changes`, the base and the instance identity before an authorized `apply`. Use `resume --place ALIAS --path PATH` only to clear an investigated autosync block. It preserves the checkout and normal conflict checks. For a size error in the observer's inventory, see [Team Create observer transport](#team-create-observer-transport).
 
 ## Resolve a conflict
+
+When a diagnostic says “run rebase”, the StudioWorkflow MCP tool is `hold`. Both forms below can change local files and the base. Choose one only after authorization, a fresh Edit inventory and a review of the affected file. Replace the sample path with the exact relative path you verified.
+
+```json
+{"action":"rebase","place":"demo","path":"ReplicatedStorage/Inventory.luau"}
+```
+
+```sh
+studioworkflow --root "WORKSPACE" rebase --place demo --path ReplicatedStorage/Inventory.luau
+```
+
+Start without `keep`. If a replacement instance has the same text, verify its identity and ownership independently. Never rebind based on a matching hash alone. For a reviewed choice of one whole version, MCP accepts `"keep":"local"` or `"keep":"studio"`. The corresponding CLI switch is `--keep local` or `--keep studio`.
 
 1. Read `changes --place lobby` and inspect the affected local file plus observed `Source/`. A failed write leaves local work intact.
 2. Run `rebase --place lobby --path PATH` while the observer is ready. A clean merge updates `Files/`, advances the base and holds the file. Inspect the result, then `apply`.

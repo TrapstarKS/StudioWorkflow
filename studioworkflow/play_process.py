@@ -3,6 +3,7 @@
 from contextlib import suppress
 import os
 import select
+import signal
 import subprocess
 import threading
 import time
@@ -14,6 +15,57 @@ MAX_STDOUT = 64 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
 BLOCK = 64 * 1024
 CLEANUP_SECONDS = 2
+
+
+class MissingReport(RuntimeError):
+    def __init__(self, message, exit_code):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _windows_job(process):
+    """Assign before writing stdin. Closing the last job handle terminates the tree."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Limits(c.Structure):
+        _fields_ = [("process_time", c.c_int64), ("job_time", c.c_int64), ("flags", w.DWORD),
+                    ("min_working_set", c.c_size_t), ("max_working_set", c.c_size_t),
+                    ("active", w.DWORD), ("affinity", c.c_size_t), ("priority", w.DWORD),
+                    ("scheduling", w.DWORD)]
+
+    class Extended(c.Structure):
+        _fields_ = [("limits", Limits), ("counters", c.c_uint64 * 6), ("memory", c.c_size_t * 4)]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = (w.LPVOID, w.LPCWSTR)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.SetInformationJobObject.argtypes = (w.HANDLE, c.c_int, w.LPVOID, w.DWORD)
+    kernel.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    handle = kernel.CreateJobObjectW(None, None)
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    try:
+        config = Extended()
+        config.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(handle, 9, c.byref(config), c.sizeof(config)):
+            raise c.WinError(c.get_last_error())
+        if not kernel.AssignProcessToJobObject(handle, int(process._handle)):
+            raise c.WinError(c.get_last_error())
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    return lambda: kernel.CloseHandle(handle)
+
+
+def _kill_group(process):
+    # Only the owner reaps the leader. Until then its group ID cannot be reused.
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            kill_child(process)
 
 
 def kill_child(process):
@@ -35,26 +87,32 @@ def _pipe_ready(stream, writing, wake):
     return lambda: all(fd != wake for fd, _ in poll.poll())
 
 
-def _transfer(stream, channel, payload, output, stop, wake):
+def _transfer(stream, channel, payload, output, stop, wake, stdout_limit=None, fail_on_stderr=False):
     writing = channel == "stdin"
     ready = _pipe_ready(stream, writing, wake)
     if writing:
         # A POSIX writable pipe guarantees space for PIPE_BUF bytes only.
         size = select.PIPE_BUF if wake is not None else BLOCK
-        pending = memoryview(payload)
-        while pending and not stop.is_set() and ready():
-            sent = stream.write(pending[:size])
-            if not sent:
-                raise BrokenPipeError
-            pending = pending[sent:]
+        blocks = (payload,) if isinstance(payload, (bytes, bytearray, memoryview)) else payload
+        for block in blocks:
+            pending = memoryview(block)
+            while pending:
+                if stop.is_set() or not ready():
+                    return
+                sent = stream.write(pending[:size])
+                if not sent:
+                    raise BrokenPipeError
+                pending = pending[sent:]
         return
 
-    limit = MAX_STDOUT if channel == "stdout" else MAX_STDERR
+    limit = min(MAX_STDOUT, stdout_limit or MAX_STDOUT) if channel == "stdout" else MAX_STDERR
     remaining = limit
     while not stop.is_set() and ready():
         chunk = stream.read(min(BLOCK, remaining + 1))
         if chunk == b"":
             return
+        if channel == "stderr" and fail_on_stderr:
+            return "Media process reported an error."
         remaining -= len(chunk)
         if remaining < 0:
             return f"play_test {channel} exceeded {limit} bytes. Reduce report size or split the run."
@@ -62,14 +120,17 @@ def _transfer(stream, channel, payload, output, stop, wake):
             output.extend(chunk)
 
 
-def _cleanup(process, workers, stop, wake):
+def _cleanup(process, workers, stop, wake, close_tree):
     deadline = time.monotonic() + CLEANUP_SECONDS
     stop.set()
     if wake:
         with suppress(OSError):
             os.close(wake[1])
-    if process.returncode is None:
+    if close_tree is not None:
+        close_tree()
+    elif process.returncode is None:
         kill_child(process)
+    if process.returncode is None:
         with suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=CLEANUP_SECONDS / 2)
     if os.name == "nt":
@@ -98,9 +159,9 @@ def _cleanup(process, workers, stop, wake):
         raise RuntimeError("play_test did not finish cleanup. Check the binary before retrying.")
 
 
-def run(command, *, input, timeout, env, creationflags, job=None):
+def run(command, *, input, timeout, env, creationflags, job=None, stdout_limit=None, fail_on_stderr=False):
     deadline = time.monotonic() + timeout
-    payload = input.encode("utf-8")
+    payload = input.encode("utf-8") if isinstance(input, str) else input
     output = bytearray()
     stop = threading.Event()
     ready = job._io_ready if job is not None else threading.Event()
@@ -118,7 +179,8 @@ def run(command, *, input, timeout, env, creationflags, job=None):
     def pump(channel, stream):
         try:
             with stream:
-                error = _transfer(stream, channel, payload, output, stop, wake[0] if wake else None)
+                error = _transfer(stream, channel, payload, output, stop, wake[0] if wake else None,
+                                  stdout_limit, fail_on_stderr)
         except Exception:
             error = f"play_test {channel} communication failed. Check the binary and retry."
         with lock:
@@ -128,17 +190,30 @@ def run(command, *, input, timeout, env, creationflags, job=None):
 
     if job is not None:
         job.raise_if_cancelled()
+    # Both Play modes supply a private temporary directory and absolute input paths.
+    scratch = env and env.get("TMPDIR")
+    options = {"cwd": scratch, "start_new_session": os.name != "nt"} if scratch else {}
+    close_tree = None
     try:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   bufsize=0, env=env, creationflags=creationflags)
+                                   bufsize=0, env=env, creationflags=creationflags, **options)
     except (OSError, ValueError):
         if job is not None:
             job.raise_if_cancelled()
         raise RuntimeError("Could not start play_test. Check the binary and its execute permissions.") from None
     try:
+        if scratch:
+            try:
+                if os.name == "nt":
+                    close_tree = _windows_job(process)
+                else:
+                    close_tree = lambda: _kill_group(process)
+            except OSError:
+                raise RuntimeError("Could not isolate the play_test process tree. No request was sent.") from None
         if job is not None:
             with job.lock:
                 job.process = process
+                job.owns_tree = close_tree is not None
                 job.raise_if_cancelled()
         remaining()
         if os.name != "nt":
@@ -158,14 +233,23 @@ def run(command, *, input, timeout, env, creationflags, job=None):
             for error in finished:
                 if error:
                     raise RuntimeError(error)
-        process.wait(timeout=remaining())
+        if close_tree is not None and job is not None:
+            while True:
+                job.raise_if_cancelled()
+                try:
+                    process.wait(timeout=min(0.1, remaining()))
+                    break
+                except subprocess.TimeoutExpired:
+                    remaining()
+        else:
+            process.wait(timeout=remaining())
         remaining()
         try:
             text = output.decode("utf-8")
         except UnicodeDecodeError:
             text = None
         if text is None:
-            raise RuntimeError("play_test stdout is not valid UTF-8. Check the binary.")
+            raise MissingReport("play_test stdout is not valid UTF-8. Check the binary.", process.returncode)
         return subprocess.CompletedProcess(command, process.returncode, text, "")
     except subprocess.TimeoutExpired:
         raise subprocess.TimeoutExpired("play_test", timeout) from None
@@ -173,7 +257,7 @@ def run(command, *, input, timeout, env, creationflags, job=None):
         raise RuntimeError("Could not communicate with play_test. Check the binary and retry.") from None
     finally:
         try:
-            _cleanup(process, workers, stop, wake)
+            _cleanup(process, workers, stop, wake, close_tree)
         finally:
             output.clear()
         if job is not None:

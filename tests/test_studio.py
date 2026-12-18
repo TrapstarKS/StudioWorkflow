@@ -342,13 +342,44 @@ class SaveTest(unittest.TestCase):
         autosave.assert_not_called()
 
     def test_falls_back_to_autosave_without_studio_mcp(self):
+        report = studio.Progress.return_value.__enter__.return_value
+        # The saved version is older than the last script edit, so nothing proves a save.
+        older = {"safe_to_close": False, "latest_version": 4}
+        clock = SimpleNamespace(monotonic=lambda: 100.0, sleep=mock.Mock())
+        with mock.patch.object(studio, "studio_mcp_command", return_value=None), \
+                mock.patch.object(studio.platform, "system", return_value="Windows"), \
+                mock.patch.object(studio, "time", clock), \
+                mock.patch.object(studio, "StudioMCP") as client, \
+                mock.patch.object(studio, "_mac_action") as menu, \
+                mock.patch.object(studio.packages, "call") as cloud, \
+                mock.patch.object(studio, "save_status", return_value=older) as status, \
+                mock.patch.object(studio, "wait_for_autosave", wraps=studio.wait_for_autosave) as autosave:
+            result = studio.save_place(self.workspace, "main")
+        autosave.assert_called_once_with(self.workspace, "main", 0)
+        status.assert_called_once_with(self.workspace, "main")
+        clock.sleep.assert_not_called()
+        for write in (client, menu, cloud):
+            write.assert_not_called()
+        note = result.pop("note")
+        self.assertEqual(result, {"place": "main", "via": "autosave", "state": "waiting_for_autosave",
+                                  "save_status": older})
+        self.assertIn("StudioMCP not found", note)
+        self.assertIn("saved nothing and did not wait", note)
+        self.assertEqual(report.update.call_args_list, [mock.call("connecting_studio_mcp"),
+                                                        mock.call("checking_saved_version"),
+                                                        mock.call("waiting_for_autosave")])
+        # Asked for explicitly, the long wait and its result are what they were.
+        report.update.reset_mock()
         with mock.patch.object(studio, "studio_mcp_command", return_value=None), \
                 mock.patch.object(studio.platform, "system", return_value="Windows"), \
                 mock.patch.object(studio, "wait_for_autosave", return_value={"state": "saved"}) as autosave:
-            result = studio.save_place(self.workspace, "main")
+            result = studio.save_place(self.workspace, "main", autosave_wait=300)
         autosave.assert_called_once_with(self.workspace, "main", 300)
         self.assertEqual(result["state"], "saved")
         self.assertIn("StudioMCP not found", result["note"])
+        self.assertEqual(report.update.call_args_list, [mock.call("connecting_studio_mcp"),
+                                                        mock.call("waiting_for_autosave", timeout_seconds=300),
+                                                        mock.call("saved")])
 
 
 class StudioMCPTest(unittest.TestCase):

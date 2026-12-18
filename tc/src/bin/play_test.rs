@@ -1,9 +1,9 @@
 //! Headless Play test of a place file on kiu-engine, without Roblox Studio.
 //!
-//! usage: play_test < request.json
+//! usage: play_test [--seed-assets] [--asset-auth studio] < request.json
 //! request: {"file": "place.rbxl", "seconds": 10 (of game time), "probe": "Luau", "probe_target": "server"|"client",
 //!           "allow_http": false, "strict_apis": false, "limit": 30, "profile_dir": "...", "reset_profile": false,
-//!           "user": "name" | 123, "local_scripts": "folder of script files played over the place's"}
+//!           "user": "name" | 123, "asset_auth": "studio", "local_scripts": "folder of script files played over the place's"}
 //!          plus the fields of a scripted run (`play::FIELDS`) and optional "perf".
 //!          True or an options object selects scripted Play. False keeps the original clock.
 //!          Or only {"replication_v1": {"file": "place.rbxl", "replication": {"mode": "isolated",
@@ -14,6 +14,8 @@
 //! universe, HTTP is off unless allow_http (then public addresses only), and nothing is saved or
 //! published. Each run is its own process with its own temp folder, so runs can overlap.
 
+#[path = "../asset_auth.rs"]
+mod asset_auth;
 #[path = "../engine.rs"]
 mod engine;
 #[path = "../overlay.rs"]
@@ -57,7 +59,11 @@ fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
         if path.extension().is_some_and(|e| e == "tmp") {
             continue;
         }
-        let copied = if entry.file_type()?.is_dir() { copy_folder(&path, &target) } else { std::fs::copy(&path, target).map(|_| ()) };
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || !kind.is_dir() && !kind.is_file() {
+            return Err(std::io::Error::other("invalid entry in local profile"));
+        }
+        let copied = if kind.is_dir() { copy_folder(&path, &target) } else { std::fs::copy(&path, target).map(|_| ()) };
         match copied {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             other => other?,
@@ -73,13 +79,18 @@ fn open_profile(dir: &Path, reset: bool, temp: &Path) -> Result<Profile, String>
     match lock.try_lock() {
         Ok(()) => {
             if reset {
-                let _ = std::fs::remove_dir_all(&data);
-                let _ = std::fs::remove_file(dir.join("identity.json"));
+                let clear = |result: std::io::Result<()>| match result {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(_) => Err("cannot reset the local profile"),
+                };
+                clear(std::fs::remove_dir_all(&data))?;
+                clear(std::fs::remove_file(dir.join("identity.json")))?;
             }
             std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
             Ok(Profile { dir: dir.to_path_buf(), data, mode: "write", reset, _lock: Some(lock) })
         }
-        Err(_) => {
+        Err(std::fs::TryLockError::WouldBlock) => {
             let copy = temp.join("profile-snapshot");
             if data.is_dir() && !reset {
                 copy_folder(&data, &copy).map_err(|e| format!("cannot copy the profile: {e}"))?;
@@ -87,6 +98,7 @@ fn open_profile(dir: &Path, reset: bool, temp: &Path) -> Result<Profile, String>
             std::fs::create_dir_all(&copy).map_err(|e| e.to_string())?;
             Ok(Profile { dir: dir.to_path_buf(), data: copy, mode: "snapshot", reset, _lock: None })
         }
+        Err(std::fs::TryLockError::Error(_)) => Err("cannot lock the local profile".into()),
     }
 }
 
@@ -143,50 +155,80 @@ struct Identity {
     source: &'static str,
 }
 
-fn public_json(request: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Option<Value> {
-    let text = request.header("Accept", "application/json").call().ok()?.body_mut().read_to_string().ok()?;
-    serde_json::from_str(&text).ok()
+fn user_api() -> ureq::Agent {
+    ureq::Agent::config_builder().max_redirects(0).timeout_global(Some(Duration::from_secs(4))).build().into()
+}
+
+fn public_json(mut response: ureq::http::Response<ureq::Body>) -> Option<Value> {
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let bytes = response.body_mut().with_config().limit(16384).read_to_vec().ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn username(name: &str) -> bool {
+    (1..=20).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn simulated_id(user: &Value) -> Option<i64> {
+    user.as_i64().or_else(|| {
+        let text = user.as_str()?.trim();
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    })
 }
 
 // public, unauthenticated users API; a UserId <= 0 is a local test player
 fn resolve_user(user: &Value) -> Result<Identity, String> {
-    let id = user.as_i64().or_else(|| user.as_str().and_then(|s| s.trim().parse().ok()));
-    if let Some(id) = id {
+    if let Some(id) = simulated_id(user) {
         if id <= 0 {
             return Ok(Identity { name: format!("Player{}", -id.max(-99)), user_id: id, source: "user" });
         }
-        let name = public_json(ureq::get(format!("https://users.roblox.com/v1/users/{id}"))).and_then(|v| v["name"].as_str().map(str::to_string));
+        let name = user_api().get(format!("https://users.roblox.com/v1/users/{id}")).call().ok()
+            .and_then(public_json).filter(|v| v["id"] == id)
+            .and_then(|v| v["name"].as_str().filter(|s| username(s)).map(str::to_string));
         return Ok(Identity { name: name.unwrap_or_else(|| format!("User{id}")), user_id: id, source: "user" });
     }
-    let name = user.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("user is a Roblox username or UserId")?;
+    let name = user.as_str().map(str::trim).filter(|s| username(s)).ok_or("user is a Roblox username or UserId")?;
     let body = json!({ "usernames": [name], "excludeBannedUsers": false }).to_string();
-    let found = ureq::post("https://users.roblox.com/v1/usernames/users")
+    let found = user_api().post("https://users.roblox.com/v1/usernames/users")
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .send(body)
         .ok()
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(public_json)
         .and_then(|v| v["data"].get(0).cloned())
-        .ok_or_else(|| format!("no Roblox user named {name:?} (or the users API is unreachable); pass the UserId instead"))?;
-    Ok(Identity { name: found["name"].as_str().unwrap_or(name).to_string(), user_id: found["id"].as_i64().ok_or("the users API returned no id")?, source: "user" })
+        .filter(|v| v["name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+        .ok_or("Roblox username unavailable; pass the UserId instead")?;
+    Ok(Identity { name: found["name"].as_str().unwrap_or(name).to_string(), user_id: found["id"].as_i64().filter(|id| *id > 0).ok_or("the users API returned no id")?, source: "user" })
 }
 
 fn default_identity() -> Identity {
     Identity { name: "Player1".into(), user_id: -1, source: "default" }
 }
 
-// Saves are keyed by UserId, so a profile belongs to its first player (or the Studio sign-in),
+// Saves are keyed by UserId, so a profile belongs to its first simulated player,
 // kept in identity.json. Another UserId is refused until reset_profile.
 fn identity(request: &Value, profile: Option<&Profile>) -> Result<Identity, String> {
-    let saved = profile.and_then(|p| {
+    let saved = profile.filter(|p| !p.reset).and_then(|p| {
         let saved = serde_json::from_str::<Value>(&std::fs::read_to_string(p.dir.join("identity.json")).ok()?).ok()?;
         Some(Identity { name: saved["name"].as_str()?.to_string(), user_id: saved["user_id"].as_i64()?, source: "profile" })
     });
-    let remember = |me: &Identity| {
+    let remember = |me: &Identity| -> Result<(), String> {
         if let Some(p) = profile.filter(|p| p.mode == "write") {
-            let _ = std::fs::write(p.dir.join("identity.json"), json!({ "name": me.name, "user_id": me.user_id }).to_string());
+            let tmp = p.dir.join("identity.tmp");
+            let bytes = json!({ "name": me.name, "user_id": me.user_id }).to_string();
+            let _ = std::fs::remove_file(&tmp);
+            File::create_new(&tmp).and_then(|mut f| f.write_all(bytes.as_bytes()))
+                .and_then(|_| std::fs::rename(&tmp, p.dir.join("identity.json")))
+                .map_err(|_| "cannot save the local profile identity")?;
         }
+        Ok(())
     };
     if !request["user"].is_null() {
         let me = resolve_user(&request["user"])?;
@@ -198,25 +240,16 @@ fn identity(request: &Value, profile: Option<&Profile>) -> Result<Identity, Stri
                 ));
             }
             Some(_) => {}
-            None => remember(&me),
+            None => remember(&me)?,
         }
         return Ok(me);
     }
-    let Some(profile) = profile else { return Ok(default_identity()) };
     if let Some(saved) = saved {
         return Ok(saved);
     }
-    // Studio's own Play uses the signed-in account; only its name and id are read
-    match kiu_avatar::identity() {
-        Ok(me) => {
-            let me = Identity { name: me.name, user_id: me.user_id, source: "studio sign-in" };
-            if profile.mode == "write" {
-                remember(&me);
-            }
-            Ok(me)
-        }
-        Err(_) => Ok(default_identity()),
-    }
+    let guest = default_identity();
+    remember(&guest)?;
+    Ok(guest)
 }
 
 // `players` is a count (2) or a list including player 1 (["Builderman", 156, null]; null is a
@@ -268,7 +301,16 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     if play::replication::wanted(request) {
         return play::replication::run(request, temp);
     }
+    let authorized = asset_auth::requested(request)?;
+    for user in std::iter::once(&request["user"]).chain(request["players"].as_array().into_iter().flatten()) {
+        if !user.is_null() && simulated_id(user).is_none() && !user.as_str().is_some_and(|s| username(s.trim())) {
+            return Err("user is a Roblox username or UserId".into());
+        }
+    }
     let file = PathBuf::from(request["file"].as_str().ok_or("file is required")?);
+    if authorized {
+        asset_auth::local_file(&file)?;
+    }
     if !file.is_file() {
         return Err(format!("no place file {}", file.display()));
     }
@@ -297,6 +339,19 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         other => return Err(format!("local_scripts is the folder of the place's script files, and there is no folder {other}")),
     };
 
+    let read_doc = || io::load_place(&file).map(Doc::new).map_err(|e| {
+        if authorized { "cannot read saved place".to_string() } else { format!("cannot read {}: {e:#}", file.display()) }
+    });
+    let initial = std::cell::RefCell::new(None);
+    let access = if authorized {
+        let doc = read_doc()?;
+        let access = asset_auth::prepare(&doc, &file, false)?;
+        initial.replace(Some(doc));
+        Some(access)
+    } else {
+        kiu_mesh::use_account_cache(0);
+        None
+    };
     let profile = match request["profile_dir"].as_str() {
         Some(dir) => Some(open_profile(Path::new(dir), request["reset_profile"].as_bool() == Some(true), temp)?),
         None => None,
@@ -315,8 +370,16 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     // a multi-device run loads the place once per device; the overlay report is the same each time
     let overlaid = OnceLock::new();
     let load = || -> Result<Doc, String> {
-        let dom = io::load_place(&file).map_err(|e| format!("cannot read {}: {e:#}", file.display()))?;
-        let mut doc = Doc::new(dom);
+        let mut doc = match initial.take() {
+            Some(doc) => doc,
+            None => {
+                let doc = read_doc()?;
+                if let Some(access) = &access {
+                    access.check_scope(&doc)?;
+                }
+                doc
+            }
+        };
         doc.record_history = false;
         if let Some(folder) = &local_scripts {
             let applied = overlay::apply(&mut doc, folder)?;
@@ -352,13 +415,18 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
             players,
             allow_http,
         };
-        let mut result = play::scripted(request, &load, &stage)?;
+        let mut result = play::scripted(request, &load, &stage, access.as_ref().is_some_and(|a| !a.complete()))?;
+        if let Some(access) = &access {
+            access.report(&mut result);
+        }
+        if access.is_some() || !request["capture_dir"].is_null() || request["report"] == "full" {
+            result["player"] = json!({ "name": player.name, "user_id": player.user_id, "from": player.source });
+        }
         if let Some(applied) = overlaid.get() {
             result["local_scripts"] = applied.clone();
         }
         if request["report"] == "full" {
             result["file"] = json!(file);
-            result["player"] = json!({ "name": player.name, "user_id": player.user_id, "from": player.source });
             result["datastores"] = json!({ "mode": "local", "folder": datastores });
             result["http"] = json!(if allow_http { "public internet only" } else { "off" });
             result["seeded"] = json!(seeded);
@@ -465,40 +533,100 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         };
     }
     log.annotate(&mut result);
+    if let Some(access) = &access {
+        access.report(&mut result);
+    }
     if let Some(diagnostics) = diagnostics {
         api_diagnostics::attach(&mut result, diagnostics);
     }
     Ok(result)
 }
 
-fn main() {
-    let temp = std::env::temp_dir().join(format!("studioworkflow-play-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
-    let _ = std::fs::create_dir_all(temp.join("support"));
+fn scratch() -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, RandomState};
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let root = std::env::temp_dir();
+    for _ in 0..8 {
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let dir = root.join(format!("studioworkflow-play-{}-{nonce:016x}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    Err("cannot reserve a private Play folder".into())
+}
+
+fn execute(temp: &Path) -> Result<Value, String> {
+    std::fs::create_dir(temp.join("support")).map_err(|_| "cannot create the Play support folder")?;
     // set before any engine code runs; the engine reads these once, on first use
     unsafe {
         std::env::set_var("KIU_LOCAL_STORES", "1");
         std::env::remove_var("KIU_REAL_STORES");
+        std::env::remove_var("KIU_PLACE_ID");
+        std::env::remove_var("KIU_UNIVERSE_ID");
         std::env::remove_var("KIUSTUDIO_GAPS");
         std::env::set_var("KIUSTUDIO_SUPPORT_DIR", temp.join("support"));
     }
     let mut input = String::new();
-    let result = match std::io::stdin().read_to_string(&mut input).map_err(|e| e.to_string()).and_then(|_| serde_json::from_str::<Value>(&input).map_err(|e| format!("invalid request: {e}"))) {
-        Ok(request) if play::replication::wanted(&request) => {
-            unsafe { play::replication::go_offline() };
-            play(&request, &temp)
-        },
-        Ok(request) => {
-            if let Some(parent) = request["capture_dir"].as_str().and_then(|p| Path::new(p).parent()) {
-                // The stores and layered clothing must see the same cache. Saves use data_dir under temp.
-                unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", parent.join("assets")) };
-            }
-            if request["profile_dir"].is_null() {
-                kiu_mesh::use_account_cache(0);
-            }
-            play(&request, &temp)
-        },
-        Err(error) => Err(error),
-    };
+    std::io::stdin().read_to_string(&mut input).map_err(|_| "invalid Play input")?;
+    let mut request: Value = serde_json::from_str(&input).map_err(|e| format!("invalid request: {e}"))?;
+    let mut args = std::env::args_os().skip(1);
+    let mut seed = false;
+    let mut auth = false;
+    let mut account = false;
+    let usage = "usage: play_test [--seed-assets] [--asset-auth studio] < request.json";
+    while let Some(arg) = args.next() {
+        if arg == "--seed-assets" && !seed {
+            seed = true;
+        } else if arg == "--asset-auth" && !auth && args.next().is_some_and(|v| v == "studio") {
+            auth = true;
+        } else if arg == "--asset-account" && !account && args.next().is_some_and(|v| v == "studio") {
+            account = true;
+        } else {
+            return Err(usage.into());
+        }
+    }
+    if let Some(alias) = request.as_object_mut().and_then(|m| m.remove("asset_account")) {
+        if request.get("asset_auth").is_some_and(|v| v != &alias) {
+            return Err("asset_account conflicts with asset_auth".into());
+        }
+        request["asset_auth"] = alias;
+    }
+    if auth || account {
+        if !request.is_object() || request.get("asset_auth").is_some_and(|v| v != "studio") {
+            return Err(usage.into());
+        }
+        request["asset_auth"] = json!("studio");
+    }
+    if seed {
+        return asset_auth::seed(&request);
+    }
+    if ["video", "fps", "duration"].iter().any(|&field| request.get(field).is_some()) {
+        return Err("video, fps and duration belong inside steps[].capture".into());
+    }
+    if play::replication::wanted(&request) {
+        unsafe { play::replication::go_offline() };
+    } else if request.get("asset_auth").is_none() {
+        if let Some(parent) = request["capture_dir"].as_str().and_then(|p| Path::new(p).parent()) {
+            unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", parent.join("assets")) };
+        }
+    }
+    play(&request, temp)
+}
+
+fn main() {
+    let result = scratch().and_then(|temp| {
+        let result = execute(&temp);
+        let _ = std::fs::remove_dir_all(&temp);
+        result
+    });
     let (code, value) = match result {
         Ok(value) => (0, value),
         Err(error) => (1, json!({ "error": error })),
@@ -506,7 +634,6 @@ fn main() {
     let mut stdout = std::io::stdout();
     let _ = writeln!(stdout, "{value}");
     let _ = stdout.flush();
-    let _ = std::fs::remove_dir_all(&temp);
     // engine threads are never joined; exit here
     std::process::exit(code);
 }
@@ -514,6 +641,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn five_temp_roots_and_reset_snapshots_keep_the_writer_and_its_player() {
+        let dirs = (0..5).map(|_| scratch().unwrap()).collect::<Vec<_>>();
+        let profile = dirs[0].join("local");
+        let owner = open_profile(&profile, false, &dirs[0]).unwrap();
+        let user = identity(&json!({"user":-7}), Some(&owner)).unwrap();
+        assert_eq!(user.user_id, -7);
+        std::fs::write(owner.data.join("writer"), "keep").unwrap();
+        for dir in &dirs[1..] {
+            let copy = open_profile(&profile, true, dir).unwrap();
+            assert_eq!(copy.mode, "snapshot");
+            assert!(copy.data.starts_with(dir));
+            assert!(!copy.data.join("writer").exists());
+            let guest = identity(&json!({"asset_auth":"studio"}), Some(&copy)).unwrap();
+            assert_eq!((guest.user_id, guest.source), (-1, "default"));
+            File::create_new(copy.data.join("new")).unwrap();
+        }
+        assert!(!owner.data.join("new").exists());
+        assert_eq!(identity(&json!({}), Some(&owner)).unwrap().user_id, -7);
+        drop(owner);
+        for dir in dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn plain_diagnostics_follow_the_probe_window_or_the_unprobed_duration() {

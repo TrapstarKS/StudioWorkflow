@@ -220,13 +220,39 @@ class LifecycleProgressTest(unittest.TestCase):
 
     def test_save_reports_autosave_fallback_without_changing_its_result(self):
         events = []
+        proxy = studio.StudioMCP.return_value.__enter__.return_value
+        # The saved version is older than the last script edit, so nothing proves a save.
+        older = {"safe_to_close": False, "latest_version": 1}
+        with mock.patch.object(studio, "mcp_save", return_value=None), \
+                mock.patch.object(studio.platform, "system", return_value="Windows"), \
+                mock.patch.object(studio, "save_status", return_value=older) as status, \
+                mock.patch.object(studio, "wait_for_autosave", wraps=studio.wait_for_autosave) as wait:
+            result = studio.save_place(self.workspace, "main", progress=events.append)
+        wait.assert_called_once_with(self.workspace, "main", 0)
+        status.assert_called_once_with(self.workspace, "main")
+        self.assertEqual(self.now, 100.0)
+        proxy.call_tool.assert_not_called()
+        self.assertEqual(studio.packages.mock_calls, [])
+        note = result.pop("note")
+        self.assertEqual(result, {"place": "main", "via": "autosave", "state": "waiting_for_autosave",
+                                  "save_status": older})
+        self.assertIn("StudioMCP has no save_place tool", note)
+        phases = [event["phase"] for event in events]
+        self.assertIn("waiting_for_autosave", phases)
+        self.assertEqual(phases[-2:], ["checking_saved_version", result["state"]])
+        self.assertFalse(any("timeout_seconds" in event for event in events))
+        # Asked for explicitly, the long wait is announced and its result is reported as it is.
+        events.clear()
         with mock.patch.object(studio, "mcp_save", return_value=None), \
                 mock.patch.object(studio.platform, "system", return_value="Windows"), \
                 mock.patch.object(studio, "wait_for_autosave", return_value={"state": "not_saved"}) as wait:
-            result = studio.save_place(self.workspace, "main", progress=events.append)
+            result = studio.save_place(self.workspace, "main", progress=events.append, autosave_wait=300)
         wait.assert_called_once_with(self.workspace, "main", 300)
         self.assertEqual(result["state"], "not_saved")
         self.assertIn("waiting_for_autosave", [event["phase"] for event in events])
+        self.assertEqual([event.get("timeout_seconds") for event in events if event["phase"] == "waiting_for_autosave"],
+                         [300])
+        self.assertEqual(events[-1]["phase"], "not_saved")
 
     def prepare_close(self):
         self.db = sqlite3.connect(":memory:")
@@ -288,6 +314,108 @@ class LifecycleProgressTest(unittest.TestCase):
         self.assertIn("saved", [e["phase"] for e in self.events if e["action"] == "studio-save"])
         self.assertNotIn("requesting_close", self.phases())
         self.quit.assert_not_called()
+
+    SENT = [{"studio_id": "selected"}]  # one save_place request, for the session the close selected
+    # The timing check passes with nothing compared: no script edit sent from here is on record.
+    UNRECORDED = {"safe_to_close": True, "latest_version": 7, "script_edits": "none"}
+
+    def direct_close(self, reply, *statuses):
+        """A close whose save runs the real StudioMCP path and never waits for an autosave. self.saves holds
+        the save_place requests. A callable status runs when the saved version is read."""
+        direct = studio.mcp_save
+        self.prepare_close()
+        self.mcp_save.side_effect = direct
+        self.quit.side_effect = lambda target: self.windows.pop(target.pid)
+        self.saves = []
+        unread = list(statuses)
+
+        def status(*_):
+            item = unread.pop(0)
+            return item() if callable(item) else item
+
+        def tool(name, arguments):
+            if name != "save_place":
+                return self.studio_list(name, arguments)
+            self.saves.append(arguments)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.status.side_effect = status
+        studio.StudioMCP.return_value.__enter__.return_value.call_tool.side_effect = tool
+        with mock.patch.object(studio, "wait_for_autosave") as autosave:
+            result = self.close()
+        autosave.assert_not_called()
+        self.assertEqual(unread, [])
+        return result
+
+    def test_close_saves_once_through_save_place_and_never_waits_for_an_autosave(self):
+        older, newer = {"safe_to_close": False, "latest_version": 7}, {"safe_to_close": True, "latest_version": 8}
+        result = self.direct_close({"status": "Saved", "version": 8}, older, newer)
+        self.assertEqual((result["state"], result["latest_version"], self.saves), ("closed", 8, self.SENT))
+        self.assertNotIn("save", result)
+        self.assertEqual([e["phase"] for e in self.events if e["action"] == "studio-save"][-2:], ["saving", "saved"])
+        self.quit.assert_called_once_with(self.target)
+
+    def test_close_accepts_nothing_new_from_studio_when_the_saved_version_follows(self):
+        older, newer = {"safe_to_close": False, "latest_version": 7}, {"safe_to_close": True, "latest_version": 8}
+        result = self.direct_close({"status": "NotNeeded"}, older, newer)
+        self.assertEqual((result["state"], self.saves), ("closed", self.SENT))
+        self.quit.assert_called_once_with(self.target)
+
+    def lost_save_stays_open(self, status):
+        result = self.direct_close(TimeoutError("lost"), status)
+        self.assertEqual((result["state"], result["save"]["state"], result["save"]["via"], self.saves),
+                         ("not_saved", "unconfirmed", "studio-mcp", self.SENT))
+        self.assertEqual({call.args[0] for call in self.action.call_args_list}, {"inspect"})
+        self.quit.assert_not_called()
+
+    def test_close_never_repeats_a_save_whose_reply_was_lost(self):
+        self.lost_save_stays_open({"safe_to_close": False, "latest_version": 7})
+
+    def test_close_with_no_script_edit_on_record_never_repeats_a_lost_save(self):
+        self.lost_save_stays_open(self.UNRECORDED)
+
+    def test_close_with_no_script_edit_on_record_asks_studio_to_save_once(self):
+        result = self.direct_close({"status": "Saved", "version": 8}, self.UNRECORDED,
+                                   dict(self.UNRECORDED, latest_version=8))
+        self.assertEqual((result["state"], result["latest_version"], self.saves), ("closed", 8, self.SENT))
+        self.assertIn("saving_before_close", self.phases())
+        self.quit.assert_called_once_with(self.target)
+
+    def test_close_with_no_script_edit_on_record_takes_nothing_new_from_studio(self):
+        result = self.direct_close({"status": "NotNeeded"}, self.UNRECORDED, self.UNRECORDED)
+        self.assertEqual((result["state"], result["latest_version"], self.saves), ("closed", 7, self.SENT))
+
+    def test_close_with_no_script_edit_on_record_and_no_save_tool_stays_open_and_writes_nothing(self):
+        proxy = studio.StudioMCP.return_value.__enter__.return_value
+        proxy.request.return_value = {"tools": [{"name": "list_roblox_studios"}]}
+        with mock.patch.object(studio, "save_place") as save:
+            result = self.direct_close({"status": "Saved"}, self.UNRECORDED)
+        self.assertEqual((result["state"], result["save_status"], self.saves), ("not_saved", self.UNRECORDED, []))
+        self.assertIn("no save_place tool", result["note"])
+        self.assertNotIn("save", result)
+        # No direct save, menu save or quit: the windows were only listed.
+        save.assert_not_called()
+        self.assertEqual({call.args[0] for call in self.action.call_args_list}, {"inspect"})
+        self.assertNotIn("saving_before_close", self.phases())
+
+    def test_close_with_no_script_edit_on_record_sends_no_save_after_the_session_changed(self):
+        def switched():
+            self.db.execute("UPDATE sessions SET session='session-b'")
+            return self.UNRECORDED
+
+        result = self.direct_close({"status": "Saved", "version": 8}, switched)
+        self.assertEqual((result["state"], self.saves), ("still_open", []))
+        self.assertNotIn("requesting_close", self.phases())
+        self.quit.assert_not_called()
+
+    def test_close_with_a_saved_version_after_the_last_script_edit_sends_no_save(self):
+        proven = {"safe_to_close": True, "latest_version": 7, "script_edits": "saved"}
+        result = self.direct_close({"status": "Saved", "version": 8}, proven)
+        self.assertEqual((result["state"], result["latest_version"], self.saves), ("closed", 7, []))
+        self.mcp_save.assert_not_called()
+        self.assertNotIn("saving_before_close", self.phases())
 
     def test_close_reports_waiting_and_closes_only_matching_pids(self):
         self.prepare_close()

@@ -23,7 +23,7 @@ Set `perf` in the [play_test](play-test.md) request to get a cost report of the 
 
 It plays the game on the simulated clock, like a request with `steps`. With no step and no `until`, it plays `seconds` of game time (10 by default) and reports that.
 
-`mode` must be absent or `"play"`. `"edit"` is an error, because nothing runs in Edit. A sequence of `capture` steps that would open in Edit plays the game instead, and the limits of a capture run still hold: one device, one signed-out player, no profile and no HTTP. The renderer works on the test host between engine steps, so a capture is in no time of this report. It still shares the machine, so compare runs that take the same captures, and leave them out when timing is what you want.
+`mode` must be absent or `"play"`. `"edit"` is an error, because nothing runs in Edit. A sequence of `capture` steps that would open in Edit plays the game instead. Capture limits still apply. Use one device and one simulated player with no profile, seeds or in-game HTTP. Keep [asset access](play-test.md#asset-access-and-player-identity) the same on both sides. The renderer works between engine steps and shares the host. Omit captures and avoid concurrent runs when measuring timing.
 
 Each device gets its own report: `perf` at the root of the result for one device, inside each element of `runs` for several.
 
@@ -211,7 +211,7 @@ Other reasons include different frame counts, measurement limitations, sets of m
 
 Failures, cancellation, script errors, lost log evidence, skipped or incomplete actions, an unfinished `probe` or `scripts_unavailable` on any device prevent a new `perf_id`. Available measurements remain in the report. A legacy `time cap` stop with requested steps also fails Play even if the binary marked the steps successful. A run without steps can finish normally at its requested duration.
 
-- `baseline` must be a `perf_id` of the same workspace, source, devices, players, profile and scenario options. Anything else is an error before the run starts. Keep `top` the same to reduce changes in the list of sites.
+- `baseline` must be a `perf_id` of the same workspace, source, devices, players, profile and scenario options including `asset_auth`. Anything else is an error before the run starts. The same access mode cannot guarantee identical permissions or cache state. Keep `top` the same to reduce changes in the list of sites.
 - The workspace keeps up to 32 references for seven days. They contain measurements and opaque identifiers, without script names or paths.
 - `perf` and `baseline` are for a new run. They are refused with `run_id`, `report_offset` and `cancel`.
 - `baseline` works in the MCP tool only. Other callers have no workspace to keep a reference in, and it is refused there.

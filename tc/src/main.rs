@@ -279,6 +279,13 @@ struct Observer {
     last_heartbeat: Instant,
     pause_until: Option<Instant>,
     read_only: bool,
+    api_writable: bool,
+}
+
+fn api_write_ready(heartbeat: &Value) -> bool {
+    heartbeat["ok"] == true && heartbeat["complete"] == true
+        && heartbeat["outbound_paused"] == false && heartbeat["restart_required"] == false
+        && heartbeat["snapshot_required"] == false
 }
 
 struct Script<'s> {
@@ -411,6 +418,7 @@ impl Observer {
     fn heartbeat(&mut self, session: &mut Session, status: &mut Status, stop: &Path) -> Result<Option<Ended>, Failure> {
         let response = self.bridge.post("/heartbeat", json!({ "operation_chunks": true, "package_exports": false }))?;
         self.last_heartbeat = Instant::now();
+        self.api_writable = api_write_ready(&response);
         if let Some(issues) = response.get("sync_issues").and_then(Value::as_array) {
             status.set("sync_issues", Value::Array(issues.clone()));
         }
@@ -523,6 +531,7 @@ fn confirm_source(session: &mut Session, r: Ref, source: &str, stop: Option<&Pat
 // --- main loop ---
 
 fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop: &Path, api: Option<&api::Api>) -> Ended {
+    let mut joined = Instant::now();
     let mut failures = 0u32;
     let mut last_flush = Instant::now();
     status.set("state", json!("live"));
@@ -537,10 +546,6 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
             return end;
         }
         log_messages(&mut session.client, status);
-        if let Some(api) = api {
-            api.drain(session, observer.read_only);
-        }
-
         if observer.pause_until.is_some_and(|t| Instant::now() < t) {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -549,7 +554,9 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
 
         let result: Result<Option<Ended>, Failure> = (|| {
             if !observer.initialized {
+                observer.api_writable = false;
                 let count = observer.snapshot(session)?;
+                joined = Instant::now();
                 eprintln!("[sync] snapshot sent: {count} scripts");
                 status.set("scripts", json!(count));
                 status.write(true);
@@ -566,7 +573,18 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
 
         match result {
             Ok(Some(end)) => return end,
-            Ok(None) => failures = 0,
+            Ok(None) => {
+                failures = 0;
+                if let Some(api) = api && observer.last_heartbeat.elapsed() < Duration::from_secs(1) {
+                    if stop.exists() {
+                        return Ended::Stopped;
+                    }
+                    api.drain(session, observer.read_only || !observer.api_writable, joined);
+                    if let State::Ended(reason) = &session.client.state {
+                        return ended(reason);
+                    }
+                }
+            }
             Err(Failure::Paused(seconds)) => {
                 observer.initialized = false;
                 observer.pause_until = Some(Instant::now() + Duration::from_secs_f64(seconds.clamp(1.0, 15.0)));
@@ -660,6 +678,7 @@ fn main() {
         last_heartbeat: Instant::now() - Duration::from_secs(10),
         pause_until: None,
         read_only: options.read_only,
+        api_writable: false,
     };
     let mode = if options.read_only { Mode::ReadOnly } else { Mode::Edit };
     let drafts = workspace.state.join("tc-drafts").join(workspace.place_id.to_string());
