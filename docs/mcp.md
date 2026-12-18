@@ -79,7 +79,7 @@ For a MeshPart in a trusted file, ask `rbxl_query` for `{"file":"sample.rbxl","a
 studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --property MeshId --property TextureID
 ```
 
-Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` takes a saved document, never arbitrary IDs or URLs.
+Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow static references with explicit authorization. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
 
 ### Read long text and attributes
 
@@ -276,7 +276,7 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 
 - Files that differ, with their sync state.
 - Files that exist only locally and scripts with no local file.
-- Ambiguous scripts (siblings that share a name and never sync), grouped by the duplicated name with a rename suggestion. `ambiguous_groups` counts the names and `ambiguous_scripts` the scripts in them.
+- Unresolved ambiguous scripts, grouped by the duplicated name with a rename suggestion. `ambiguous_groups` counts the names and `ambiguous_scripts` the scripts in them. Inspect `ambiguous_by_category` and `guid_identified_scripts` for [duplicate name handling](workflow.md#review-duplicate-names).
 
 ## Team Create observer
 
@@ -303,7 +303,7 @@ How it behaves:
 - The observer is shared. Every session that calls `connect` is counted in `users`, and `disconnect` stops it only once no other running session uses it. `force` stops it for everyone, and so does `studio action=open`.
 - `connect` accepts a join `timeout` (default 45 seconds). A join can continue after the call returns. Check `status` before trying to connect again.
 - While Roblox Studio has the place open `connect` refuses, because `take_over` disconnects that Studio.
-- `status` checks observer freshness without building. A packaged observer or explicit override skips source age checks. For a stale local build, `connect` can [rebuild before joining](#source-builds). `rebuild: false` allows the existing binary. Check `observer_build_error` even after a successful join.
+- `status` inspects both [native tools](#binary-diagnostics-and-repair) without building. Automatic rebuild on `connect` applies only to a local observer build. For a stale local build, `connect` can [rebuild before joining](#source-builds). `rebuild: false` allows the existing binary. Check `observer_build_error` even after a successful join.
 - Process identity includes PID and available executable and start information. Resolve uncertainty about an active process before taking over. Joining an existing observer records your use without changing its mode.
 - `connect` and `disconnect` report `waited_seconds`. A `disconnect` whose observer is still running after 30 s returns an `error` with the next step.
 - Errors from the live DataModel tools include the observer's state and its last error. Those tools reach the local observer directly even when `HTTP_PROXY` or a system proxy is set.
@@ -329,9 +329,21 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-Use the matching 1.3.0 host and native Play for the new options. Windows x64 and macOS arm64 qualification is pending. Intel is experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+Use the matching 1.4.0 host and native Play for the new options. Windows x64 and macOS arm64 qualification is pending. Intel is experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
+
+### Binary diagnostics and repair
+
+Read MCP `status.binaries.play_test` and `status.binaries["studioworkflow-tc"]` independently. The top-level `version` identifies the Python server. For each tool check `available`, `source`, `path`, `mtime` (Unix seconds), `age_seconds`, `sha256`, `stale` and `reason`. An unavailable tool can lack file details. Discovery never executes a binary or starts a download.
+
+- A verified package or matching release hash identifies a release. A known older release stays stale even after copying it today.
+- A local build stamp records the checkout, source fingerprint and separate output hashes. A different checkout, changed source or changed output requires review. The legacy stamp covers only the observer.
+- Without a matching hash or stamp, `source_mtime` compares the effective file with the newest source. This is a heuristic. `stale: null` means unknown or unavailable. Check the executable and feature probe independently. A new timestamp alone cannot prove support.
+
+After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs all four tools. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
+
+If `rebuilding: true`, wait about a minute and repeat the same authorized binary update. Check `ok`, `method` and any `blocked` tools. Overrides, workspace copies or a newer file in another target can still take precedence. Review selection without replacing active files, then check status in the intended launcher. The separate `encoder` field reports [FFmpeg discovery](setup.md#optional-recording-tools).
 
 ### Source builds
 

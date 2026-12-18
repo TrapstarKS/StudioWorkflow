@@ -4,10 +4,13 @@ A machine that changed CARGO_TARGET_DIR has builds in both places, so pick the n
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import time
 
 from . import prebuilt
 
@@ -29,6 +32,7 @@ PRIVATE_ENGINE = ("tc/ builds only with read access to kiustudio, a private repo
 # Names the checkout our last build came from. cargo does not touch a binary whose sources did not change, so its
 # mtime alone would keep looking older than the checkout.
 STAMP = ".studioworkflow-built"
+TC_TOOLS = ("play_test", "studioworkflow-tc")
 
 
 def on_path(name):
@@ -91,22 +95,65 @@ def checkout(repository=None):
     return str(Path(repository or REPOSITORY).resolve())
 
 
-def checked(path, repository=None):
-    """mtime of our stamp next to path, or 0 when another checkout wrote it. Checkouts sharing CARGO_TARGET_DIR
-    build over each other."""
-    marker = Path(path).parent / STAMP
+def _source(repository):
+    tc = Path(repository or REPOSITORY) / "tc"
+    digest = hashlib.sha256()
+    latest = 0
+    for pattern in ("Cargo.toml", "Cargo.lock", "build.rs", "src/**/*.rs", "src/**/*.luau"):
+        for path in sorted(tc.glob(pattern)):
+            info = path.stat()
+            latest = max(latest, info.st_mtime_ns)
+            digest.update(path.relative_to(tc).as_posix().encode() + b"\0")
+            if not stat.S_ISREG(info.st_mode) or info.st_size > prebuilt.MEMBER_LIMIT:
+                raise ValueError("Invalid source file")
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return (digest.hexdigest(), latest) if latest else (None, None)
+
+
+def _receipt(path):
+    marker = path.parent / STAMP
     try:
-        if marker.read_text(encoding="utf-8").strip() != checkout(repository):
-            return 0.0
-        return marker.stat().st_mtime
-    except OSError:
+        info = marker.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+            return {}, 0
+        data = marker.read_text(encoding="utf-8").strip()
+        record = json.loads(data) if data.startswith("{") else {"checkout": data}
+        if isinstance(record, dict) and isinstance(record.get("files", {}), dict):
+            return record, info.st_mtime
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}, 0
+
+
+def checked(path, repository=None):
+    """Legacy checkout stamps apply only to the observer. New stamps identify each output."""
+    path = Path(path)
+    receipt, mtime = _receipt(path)
+    if receipt.get("checkout") != checkout(repository):
         return 0.0
+    if "files" not in receipt:
+        return mtime if path.name == file_name("studioworkflow-tc") else 0.0
+    try:
+        if receipt["files"].get(path.name) == prebuilt.probe_hash(path, path.stat()):
+            return mtime
+    except (OSError, ValueError):
+        pass
+    return 0.0
 
 
 def stamp(repository=None):
+    folder = build_folder(repository)
     try:
-        (build_folder(repository) / STAMP).write_text(checkout(repository) + "\n", encoding="utf-8")
-    except OSError:
+        files = {}
+        for name in TC_TOOLS:
+            path = folder / file_name(name)
+            if path.is_file():
+                files[path.name] = prebuilt.probe_hash(path, path.stat())
+        record = {"checkout": checkout(repository), "source": _source(repository)[0], "files": files}
+        from .bridge import atomic_write
+        atomic_write(folder / STAMP, json.dumps(record) + "\n")
+    except (OSError, ValueError):
         pass
 
 
@@ -118,26 +165,104 @@ def build_hint(repository=None, binary=None):
             f"(builds into {build_folder(repository, crate)})")
 
 
-def cargo_binary(name, repository=None, search=on_path, hint=None):
+def _resolve(name, repository, search, *, fresh, root=None):
     variable = OVERRIDES[name]
     override = os.environ.get(variable)
     if override:
         path = Path(override)
         if not path.is_absolute():
             raise RuntimeError(f"Set {variable} to an absolute path to the executable or unset it for automatic discovery.")
-        return path
-    packaged = prebuilt.installed(file_name(name), fresh=True)
+        return path, "override"
+    if root is not None and name == "play_test":
+        from .playtest import workspace_binary
+        staged = workspace_binary(root)
+        if staged.is_file():
+            return staged, "workspace"
+    packaged = prebuilt.installed(file_name(name), fresh=fresh)
     if packaged:
-        return packaged
+        return packaged, "prebuilt"
     found = built(name, repository)
     if found:
-        return found[0]
+        return found[0], "cargo"
     # shutil.which may implicitly consider the current directory on Windows.
     found = (on_path if search is shutil.which else search)(file_name(name))
-    if found:
-        return Path(found)
+    return (Path(found), "path") if found else (None, "missing")
+
+
+def cargo_binary(name, repository=None, search=on_path, hint=None):
+    path, _ = _resolve(name, repository, search, fresh=True)
+    if path:
+        return path
     needs = f". {PRIVATE_ENGINE}" if CRATES[name] == "tc" else ""
     setup = ""
     if prebuilt.host_target():
         setup = "Run python -m studioworkflow.prebuilt in the setup venv for available tools. "
     raise RuntimeError(f"{name} is not built; {setup}{hint or build_hint(repository, name)}{needs}")
+
+
+def _freshness(name, path, origin, digest, mtime, source, latest):
+    if origin == "prebuilt":
+        return False, "verified_package"
+    filename = file_name(name)
+    target = prebuilt.host_target()
+    if os.environ.get(prebuilt.MANIFEST_ENV):
+        try:
+            local = prebuilt.selected(target)
+        except (OSError, ValueError, RecursionError):
+            local = None
+        if local and (local.files or {}).get(filename) == digest:
+            return False, "release_hash"
+    versions = {version for (version, platform), release in prebuilt.RELEASES.items()
+                if platform == target and (release.files or {}).get(filename) == digest}
+    if prebuilt.__version__ in versions:
+        return False, "release_hash"
+    if versions:
+        return True, "older_release"
+    if origin == "cargo":
+        receipt, stamped = _receipt(path)
+        if receipt and receipt.get("checkout") != checkout():
+            return True, "other_checkout"
+        if "files" in receipt:
+            if receipt["files"].get(filename) != digest:
+                return True, "changed_output"
+            if source:
+                return (False, "build_stamp") if receipt.get("source") == source else (True, "changed_source")
+        elif name == "studioworkflow-tc":
+            mtime = max(mtime, int(stamped * 1e9))
+    if latest is None:
+        return None, "unknown_version"
+    return latest > mtime, "source_mtime"
+
+
+def _status(name, root, source, latest):
+    row = {"path": None, "source": None, "stale": None, "available": False}
+    try:
+        path, origin = _resolve(name, REPOSITORY, on_path, fresh=False, root=root)
+        row["source"] = origin
+        if not path:
+            return dict(row, reason="missing")
+        row["path"] = str(path)
+        info = path.stat()
+        row.update(mtime=info.st_mtime, age_seconds=max(0, int(time.time() - info.st_mtime)))
+        digest = prebuilt.probe_hash(path, info)
+        stale, reason = _freshness(name, path, origin, digest, info.st_mtime_ns, source, latest)
+        if source and origin != "prebuilt":
+            row.update(source_fingerprint=source, source_mtime=latest / 1e9)
+        executable = os.access(path, os.X_OK)
+        return dict(row, available=executable, sha256=digest, stale=stale,
+                    reason=reason if executable else "not_executable")
+    except RuntimeError:
+        if os.environ.get(OVERRIDES[name]):
+            return dict(row, source="override", reason="invalid_override")
+        return dict(row, source="prebuilt", reason="verification_failed")
+    except (OSError, ValueError):
+        return dict(row, reason="unreadable")
+
+
+def binary_status(root=None) -> dict:
+    """Inspect both tc executables without launching anything. Pass root for workspace-specific Play."""
+    try:
+        source, latest = _source(REPOSITORY)
+    except (OSError, ValueError):
+        source, latest = None, None
+    return {name: _status(name, root, source, latest) for name in TC_TOOLS}

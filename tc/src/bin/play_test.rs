@@ -3,8 +3,12 @@
 //! usage: play_test [--seed-assets] [--asset-auth studio] < request.json
 //! request: {"file": "place.rbxl", "seconds": 10 (of game time), "probe": "Luau", "probe_target": "server"|"client",
 //!           "allow_http": false, "strict_apis": false, "limit": 30, "profile_dir": "...", "reset_profile": false,
-//!           "user": "name" | 123, "asset_auth": "studio", "local_scripts": "folder of script files played over the place's"}
+//!           "user": "name" | 123, "asset_auth": "studio", "local_scripts": "folder of script files played over the place's",
+//!           "asset_limit": 1..16384 and "asset_place_id": the host's own id of the saved place (both with asset_auth),
+//!           "reset_failed_assets": false}
 //!          plus the fields of a scripted run (`play::FIELDS`) and optional "perf".
+//!          --seed-assets takes only "file", "asset_auth", "asset_limit", "asset_place_id", "reset_failed_assets"
+//!          and "ids": [positive ids], which choose among the place's own assets.
 //!          True or an options object selects scripted Play. False keeps the original clock.
 //!          Or only {"replication_v1": {"file": "place.rbxl", "replication": {"mode": "isolated",
 //!          "clients": 1..8, "latency_frames": 0..120}, "steps": [...]}}: see `play::replication`.
@@ -302,6 +306,7 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         return play::replication::run(request, temp);
     }
     let authorized = asset_auth::requested(request)?;
+    let reset = asset_auth::reset_requested(request)?;
     for user in std::iter::once(&request["user"]).chain(request["players"].as_array().into_iter().flatten()) {
         if !user.is_null() && simulated_id(user).is_none() && !user.as_str().is_some_and(|s| username(s.trim())) {
             return Err("user is a Roblox username or UserId".into());
@@ -343,15 +348,18 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         if authorized { "cannot read saved place".to_string() } else { format!("cannot read {}: {e:#}", file.display()) }
     });
     let initial = std::cell::RefCell::new(None);
-    let access = if authorized {
+    let live = if authorized {
         let doc = read_doc()?;
-        let access = asset_auth::prepare(&doc, &file, false)?;
+        let live = asset_auth::prepare(&doc, &file, request)?;
         initial.replace(Some(doc));
-        Some(access)
+        Some(live)
     } else {
         kiu_mesh::use_account_cache(0);
         None
     };
+    // Only a run without an account keeps refusals: the Studio account is asked again every time.
+    let forgotten = reset.then(|| if authorized { 0 } else { asset_auth::forget_denials(&kiu_mesh::fetch::cache_root()) });
+    let assets_failed = || live.as_ref().is_some_and(asset_auth::Live::failed);
     let profile = match request["profile_dir"].as_str() {
         Some(dir) => Some(open_profile(Path::new(dir), request["reset_profile"].as_bool() == Some(true), temp)?),
         None => None,
@@ -374,8 +382,8 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
             Some(doc) => doc,
             None => {
                 let doc = read_doc()?;
-                if let Some(access) = &access {
-                    access.check_scope(&doc)?;
+                if let Some(live) = &live {
+                    live.check_scope(&doc)?;
                 }
                 doc
             }
@@ -415,11 +423,14 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
             players,
             allow_http,
         };
-        let mut result = play::scripted(request, &load, &stage, access.as_ref().is_some_and(|a| !a.complete()))?;
-        if let Some(access) = &access {
-            access.report(&mut result);
+        let mut result = play::scripted_with(request, &load, &stage, &assets_failed)?;
+        if let Some(live) = &live {
+            live.finish()?.report(&mut result);
         }
-        if access.is_some() || !request["capture_dir"].is_null() || request["report"] == "full" {
+        if let Some(count) = forgotten {
+            result["asset_failures_reset"] = json!(count);
+        }
+        if live.is_some() || !request["capture_dir"].is_null() || request["report"] == "full" {
             result["player"] = json!({ "name": player.name, "user_id": player.user_id, "from": player.source });
         }
         if let Some(applied) = overlaid.get() {
@@ -533,8 +544,12 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         };
     }
     log.annotate(&mut result);
-    if let Some(access) = &access {
-        access.report(&mut result);
+    play::asset_failures([&log], &mut result);
+    if let Some(live) = &live {
+        live.finish()?.report(&mut result);
+    }
+    if let Some(count) = forgotten {
+        result["asset_failures_reset"] = json!(count);
     }
     if let Some(diagnostics) = diagnostics {
         api_diagnostics::attach(&mut result, diagnostics);
@@ -616,6 +631,17 @@ fn execute(temp: &Path) -> Result<Value, String> {
     } else if request.get("asset_auth").is_none() {
         if let Some(parent) = request["capture_dir"].as_str().and_then(|p| Path::new(p).parent()) {
             unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", parent.join("assets")) };
+        }
+    } else {
+        // The engine asks this process for the authorized assets: that address is never proxied.
+        let mut direct = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
+        if !direct.is_empty() {
+            direct.push(',');
+        }
+        direct.push_str("127.0.0.1");
+        unsafe {
+            std::env::set_var("NO_PROXY", &direct);
+            std::env::set_var("no_proxy", &direct);
         }
     }
     play(&request, temp)

@@ -69,7 +69,14 @@ WINDOWS_130 = Manifest("1.3.0", "windows-x64",
                            "rbx_query.exe": "ad7b196b1c435b404ed1bce4f5a3664d736e88bb5ef641e7eea430b8f6aa975a",
                            "studioworkflow-tc.exe": "6512d0af26697d1f85f22a992dc3161aa3979e414cfe4f5022d2ec49fd339c5f",
                        })
-RELEASES = {(release.version, release.target): release for release in (WINDOWS_110, WINDOWS_120, WINDOWS_130)}
+WINDOWS_140 = Manifest("1.4.0", "windows-x64",
+                       "5cb102279742fce0b9102daa3d6db96694b8de3eef8a6c859232dfc1bd1eacdc", {
+                           "luau_check.exe": "7f5fbae28aaa82563bbc56c76aab7446f0283f1832ef6fc1b62a54025f91e3c1",
+                           "play_test.exe": "22248cb63253538695f110691199e3c6ccee81da671e55e04bf01601db2ffe81",
+                           "rbx_query.exe": "ad7b196b1c435b404ed1bce4f5a3664d736e88bb5ef641e7eea430b8f6aa975a",
+                           "studioworkflow-tc.exe": "f8222545e0baeb6d2f583ccdf8fa52c50e66a0946597496fef94675750ced753",
+                       })
+RELEASES = {(release.version, release.target): release for release in (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140)}
 
 
 def host_target():
@@ -161,6 +168,13 @@ def _probe_hash(path, fingerprint):
     return _file_hash(path)
 
 
+def probe_hash(path, info):
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEMBER_LIMIT:
+        raise ValueError("Invalid file for checksum probe")
+    fingerprint = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _probe_hash(path, fingerprint)
+
+
 def _verify(folder, release, names, *, fresh=True):
     files = release.files
     if files is None:
@@ -176,8 +190,7 @@ def _verify(folder, release, names, *, fresh=True):
             raise ValueError(f"Invalid installed file: {name}")
         if release.target.startswith("macos-") and not os.access(path, os.X_OK):
             raise ValueError(f"Tool lacks execute permission: {path}")
-        fingerprint = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        actual = _file_hash(path) if fresh else _probe_hash(path, fingerprint)
+        actual = _file_hash(path) if fresh else probe_hash(path, info)
         if actual != files[name]:
             raise ValueError(f"Installed SHA-256 mismatch for {name}")
 
@@ -321,17 +334,23 @@ def install(release, archive=None):
     return folder
 
 
+def configured_archive():
+    value = os.environ.get(ZIP_ENV)
+    if not value:
+        return None
+    archive = Path(value)
+    if not archive.is_absolute():
+        raise ValueError(f"{ZIP_ENV} must be an absolute path")
+    return archive
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", type=Path, help="local ZIP matching the selected manifest")
     args = parser.parse_args(argv)
     target = host_target()
     try:
-        archive = args.archive
-        if not archive and os.environ.get(ZIP_ENV):
-            archive = Path(os.environ[ZIP_ENV])
-            if not archive.is_absolute():
-                raise ValueError(f"{ZIP_ENV} must be an absolute path")
+        archive = args.archive or configured_archive()
         release = selected(target)
         if not release:
             reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."

@@ -81,12 +81,14 @@ class Interrupted(Case):
         self.assertNotIn("unstructured", json.dumps(complete))
 
     def test_crash_even_after_all_steps_cannot_publish_a_reference(self):
-        report = self.launch(lambda path: path.write_bytes(self.line(1) + self.line(2) + self.line(3, value="private")),
+        sentinel = "SW_TEST_SECRET_OMITTED_STEP_VALUE"
+        report = self.launch(lambda path: path.write_bytes(self.line(1) + self.line(2) + self.line(3, value=sentinel)),
                              output='{"ok":true}', report="full")
         self.assertFalse(report["ok"])
         self.assertEqual(report["last_step"], 3)
         self.assertTrue(report["steps"][-1]["value_omitted"])
-        self.assertNotIn("private", json.dumps(report))
+        self.assertNotIn(sentinel, json.dumps(report))
+        self.assertNotIn(sentinel, Path(report["log"]).read_text(encoding="utf-8"))
         with mock.patch.object(performance, "_save") as save:
             performance.finish(object(), SimpleNamespace(result=report, error=None, cancelled=False))
         self.assertEqual(report["perf_comparison"]["status"], "inconclusive")

@@ -32,6 +32,8 @@ pub struct Shot {
     element: Option<String>,
     scale: Option<f32>,
     #[serde(skip)]
+    wait_assets: Option<Duration>,
+    #[serde(skip)]
     compare: Option<compare::Request>,
 }
 
@@ -43,8 +45,17 @@ impl Shot {
             let mut options = value.clone();
             let compare = options.as_object_mut().ok_or("capture needs true or camera options")?
                 .remove("compare").map(compare::Request::parse).transpose()?;
+            let wait = match options.as_object_mut().unwrap().remove("wait_assets") {
+                None | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(Duration::from_secs(30)),
+                Some(value) => Some(Duration::from_secs_f64(
+                    value.as_f64().filter(|v| *v > 0. && *v <= 30.)
+                        .ok_or("capture.wait_assets must be boolean or seconds in (0, 30]")?,
+                )),
+            };
             let mut shot: Self = serde_json::from_value(options).map_err(|e| format!("capture needs true or camera options: {e}"))?;
             shot.compare = compare;
+            shot.wait_assets = wait;
             shot
         };
         if spec.from.is_some() != spec.at.is_some() || spec.from.is_some() && spec.focus.is_some() {
@@ -191,6 +202,45 @@ pub(super) fn complete(info: &Value) -> bool {
         && compare::world_ready(&info["missing"])
 }
 
+pub(super) fn summarize(report: &mut Value) {
+    let Some(shots) = report["captures"].as_array() else { return };
+    let video = report.get("video_requested").is_some();
+    let first = if video {
+        shots.iter().find(|shot| shot["video_index"] == 1)
+    } else {
+        shots.first()
+    };
+    let ready = first.is_some_and(complete);
+    if video {
+        let mut totals = [0_u64; 5];
+        let mut initial = totals;
+        let mut frames = 0;
+        let mut reused = 0;
+        let mut items = 0;
+        let fields = ["init", "scene", "draw_read", "png", "total"];
+        for shot in shots.iter().filter(|s| s["video_index"].is_u64()) {
+            frames += 1;
+            for (total, field) in totals.iter_mut().zip(fields) {
+                *total += shot["ms"][field].as_u64().unwrap_or(0);
+            }
+            if frames == 1 {
+                initial = totals;
+            }
+            reused += u32::from(shot["scene_reused"] == true);
+            items += shot["items_reused"].as_u64().unwrap_or(0);
+        }
+        let mut costs = json!({"frames":frames,"scene_reused_frames":reused,"items_reused":items});
+        for (index, field) in fields.into_iter().enumerate() {
+            costs[field] = json!(totals[index]);
+            if frames > 1 {
+                costs["mean_after_first"][field] = json!((totals[index] - initial[index]) as f64 / f64::from(frames - 1));
+            }
+        }
+        report["video_cost_ms"] = costs;
+    }
+    report["first_frame_complete"] = json!(ready);
+}
+
 fn asset_id(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let text = value.as_str()?;
@@ -309,8 +359,9 @@ impl Session {
         };
         let stalled = self.shots.last().is_some_and(|last| last["assets_pending"].as_u64().unwrap_or(0) > 0);
         let budget = if self.frames == 0 { 1800 } else if stalled { 32 } else { 250 };
-        let until = self.deadline.min(Instant::now() + Duration::from_millis(budget));
-        let mut missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until);
+        let wait = spec.wait_assets.filter(|_| round == 0);
+        let until = self.deadline.min(Instant::now() + wait.unwrap_or(Duration::from_millis(budget)));
+        let mut missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, wait.is_some(), video_tick.is_some());
         if self.recording.is_some() {
             compact_missing(&mut missing);
         }
@@ -330,7 +381,7 @@ impl Session {
         }
         let video_time = if self.recording.is_some() { time } else { None };
         let (region, loading, fonts_pending) = gpu.compose(
-            doc, view, area, size, &containers, spec, self.deadline, video_time, &mut self.pixels,
+            doc, view, area, size, &containers, spec, self.deadline, wait.map(|_| until), video_time, &mut self.pixels,
         )?;
         let read = start.elapsed().as_millis();
         let [x, y, width, height] = region;
@@ -372,7 +423,12 @@ impl Session {
             "missing":missing,"ui_pending":loading,"fonts_pending":fonts_pending,
             "assets_pending":pending.max(gpu.pending()),"sky_missing":gpu.sky_missing,
             "run":compare::run_id(&self.dir)});
+        if round == 0 {
+            info["complete"] = json!(complete(&info));
+        }
         if let Some(tick) = video_tick {
+            info["scene_reused"] = json!(gpu.scene_reused);
+            info["items_reused"] = json!(gpu.items_reused);
             self.recording.as_mut().ok_or("missing Play video schedule")?.record(&mut info, step, tick);
         } else {
             info["view"] = json!(compare::view(spec, &cam, self.size, self.insets, hud));
@@ -403,6 +459,41 @@ impl Session {
     }
 }
 
+type Generations = [u64; 4];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneKey {
+    document: u64,
+    revision: u64,
+    tree: u64,
+    assets: Generations,
+}
+
+impl SceneKey {
+    fn new(doc: &Doc, assets: Generations) -> Self {
+        Self { document: doc.serial, revision: doc.version, tree: doc.tree_version, assets }
+    }
+}
+
+// Only retain the draw list, never a second copy of terrain or texture data.
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> Option<Vec<usize>> {
+    if old.len() != new.len() || old.is_empty() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    for (index, (a, b)) in old.iter().zip(new).enumerate() {
+        if a != b {
+            changed.push(index);
+            if changed.len() > old.len() / 4 {
+                return None;
+            }
+        }
+    }
+    Some(changed)
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -423,6 +514,11 @@ struct Gpu {
     target: Option<wgpu::Texture>,
     readback: Option<wgpu::Buffer>,
     stalled_hud: bool,
+    installed: Option<SceneKey>,
+    items: Vec<kiu_render::DrawItem>,
+    refs: Vec<Ref>,
+    scene_reused: bool,
+    items_reused: usize,
 }
 impl Gpu {
     fn new(insets: [f32; 4], shared: Option<&kiu_engine::Shared>) -> Result<Self, String> {
@@ -457,6 +553,11 @@ impl Gpu {
             target: None,
             readback: None,
             stalled_hud: false,
+            installed: None,
+            items: Vec::new(),
+            refs: Vec::new(),
+            scene_reused: false,
+            items_reused: 0,
         })
     }
     fn build(&mut self, doc: &Doc) -> scene::SceneBuild {
@@ -474,51 +575,110 @@ impl Gpu {
     fn pending(&self) -> usize {
         self.meshes.pending() + self.textures.pending() + self.csg.pending() + kiu_render::layered::pending()
     }
-    fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant) -> Value {
-        let generation = |g: &Self| {
-            (
-                g.meshes.generation(),
-                g.textures.generation(),
-                g.csg.generation(),
-                kiu_render::layered::generation(),
-            )
-        };
-        let before = generation(self);
-        let mut b = self.build(doc);
-        let d = &self.device;
-        let q = &self.queue;
-        let materials = scene::uses_2022_materials(&doc.dom);
-        if materials {
-            scene::request_material_textures(&self.textures, &mut self.world, d, q, &b.items);
-        }
-        // A stalled remote asset must not consume the whole budget on every shot.
-        let mut last = generation(self);
+    fn generations(&self) -> Generations {
+        [self.meshes.generation(), self.textures.generation(), self.csg.generation(), kiu_render::layered::generation()]
+    }
+
+    fn wait_for_assets(&self, until: Instant, explicit: bool) {
+        let mut last = self.generations();
         let mut progress = Instant::now();
-        while self.pending() > 0 && Instant::now() < until && progress.elapsed() < Duration::from_millis(350) {
+        while self.pending() > 0 && Instant::now() < until
+            && (explicit || progress.elapsed() < Duration::from_millis(350))
+        {
             std::thread::park_timeout(Duration::from_millis(12).min(until.saturating_duration_since(Instant::now())));
-            let current = generation(self);
+            let current = self.generations();
             if current != last {
                 progress = Instant::now();
                 last = current;
             }
         }
-        let waiting = self.pending();
-        if generation(self) != before {
-            b = self.build(doc);
+    }
+
+    fn assemble(&mut self, doc: &Doc, until: Instant, explicit: bool, video: bool) -> Value {
+        let mut key = SceneKey::new(doc, self.generations());
+        self.items_reused = 0;
+        self.scene_reused = video && self.installed == Some(key) && self.pending() == 0;
+        self.installed = None;
+        if self.scene_reused {
+            if self.world.update_items(&self.device, &self.queue, &self.items, &[], &[]) {
+                self.items_reused = self.items.len();
+            } else {
+                self.world.set_items(&self.device, &self.queue, &self.items);
+            }
+            self.installed = Some(key);
+            return json!({"meshes":0,"textures":0,"loading":0,"pending":0});
+        }
+
+        let materials = scene::uses_2022_materials(&doc.dom);
+        let mut pass = 0;
+        let mut b = loop {
+            pass += 1;
+            key.assets = self.generations();
+            let mut b = self.build(doc);
             if materials {
                 scene::request_material_textures(&self.textures, &mut self.world, &self.device, &self.queue, &b.items);
             }
+            if !b.terrain.indices.is_empty() {
+                if let Some((slots, layers)) = scene::terrain_materials(&self.textures, &doc.dom, &b.terrain.used_materials()) {
+                    self.world.set_terrain_materials(&self.device, &self.queue, &slots, &layers);
+                } else {
+                    b.loading += 1;
+                }
+            }
+            // The first refresh incorporates arrivals during the initial build. Further waves
+            // (such as textures discovered through meshes) share the explicit deadline.
+            if pass > 1 && (!explicit || Instant::now() >= until) {
+                break b;
+            }
+            self.wait_for_assets(until, explicit);
+            if self.generations() == key.assets || pass > 1 && Instant::now() >= until {
+                break b;
+            }
+        };
+
+        let d = &self.device;
+        let q = &self.queue;
+        b.items.extend(b.garments.into_iter().map(|g| g.item));
+        if video && let Some(changes) = changed_items(&self.items, &b.items)
+            && self.world.update_items(d, q, &b.items, &changes, &[])
+        {
+            self.items_reused = b.items.len() - changes.len();
+        } else {
+            self.world.set_items(d, q, &b.items);
         }
+        self.world.set_water_mesh(d, &b.water.0, &b.water.1, &b.water.2);
+        self.world.set_water_cells(&b.water_cells);
+        self.world.set_terrain_mesh(d, &b.terrain);
+        self.world.set_decals(d, q, &b.decals);
+        self.world.set_lights(d, q, &b.lights);
+        let waiting = self.pending();
+        let missing = json!({"meshes":b.missing_meshes,"textures":b.missing_textures,"loading":b.loading,"pending":waiting});
+        self.refs = b.refs;
+        let bytes = b.items.capacity() * size_of::<kiu_render::DrawItem>() + self.refs.capacity() * size_of::<Ref>();
+        self.items = if video && bytes <= CACHE_BYTES {
+            if compare::world_ready(&missing) && self.generations() == key.assets {
+                self.installed = Some(key);
+            }
+            b.items
+        } else {
+            Vec::new()
+        };
+        missing
+    }
+
+    fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant, explicit: bool, video: bool) -> Value {
+        let missing = self.assemble(doc, until, explicit, video);
         let d = &self.device;
         let q = &self.queue;
         self.params = scene::scene_params(&doc.dom);
         self.params.time = time;
         let faces = scene::sky_faces(&doc.dom);
         if self.sky.as_ref() != Some(&faces) {
+            let remaining = until.saturating_duration_since(Instant::now());
             let sky = scene::load_sky_faces(
                 &self.textures,
                 &faces,
-                until.saturating_duration_since(Instant::now()).min(Duration::from_millis(500)),
+                if explicit { remaining } else { remaining.min(Duration::from_millis(500)) },
             );
             self.world.set_sky_faces(d, q, sky.as_ref());
             self.sky_missing = sky.is_none() && faces.iter().any(|face| !face.is_empty());
@@ -528,18 +688,6 @@ impl Gpu {
                 self.sky = None;
             }
         }
-        b.items.extend(b.garments.into_iter().map(|g| g.item));
-        self.world.set_items(d, q, &b.items);
-        self.world.set_water_mesh(d, &b.water.0, &b.water.1, &b.water.2);
-        self.world.set_water_cells(&b.water_cells);
-        self.world.set_terrain_mesh(d, &b.terrain);
-        if !b.terrain.indices.is_empty()
-            && let Some((slots, layers)) = scene::terrain_materials(&self.textures, &doc.dom, &b.terrain.used_materials())
-        {
-            self.world.set_terrain_materials(d, q, &slots, &layers);
-        }
-        self.world.set_decals(d, q, &b.decals);
-        self.world.set_lights(d, q, &b.lights);
         self.effects.collect(&doc.dom);
         let mut assets = scene::StoreAssets {
             meshes: &self.meshes,
@@ -558,10 +706,13 @@ impl Gpu {
             (time - self.last_time).clamp(0., 0.1),
         );
         self.last_time = time;
-        self.effects.upload(d, q, &mut self.world, &b.refs);
+        self.effects.upload(d, q, &mut self.world, &self.refs);
+        if self.installed.is_none() {
+            self.refs = Vec::new();
+        }
         self.guis.collect(doc);
         self.guis.frame(d, q, &mut self.world, doc, cam, size, &self.params);
-        json!({"meshes":b.missing_meshes,"textures":b.missing_textures,"loading":b.loading,"pending":waiting})
+        missing
     }
 
     fn compose(
@@ -573,6 +724,7 @@ impl Gpu {
         containers: &[Ref],
         spec: &Shot,
         deadline: Instant,
+        assets_until: Option<Instant>,
         video_time: Option<f64>,
         pixels: &mut Vec<u8>,
     ) -> Result<([u32; 4], usize, bool), String> {
@@ -580,7 +732,7 @@ impl Gpu {
         let q = &self.queue;
         let id = self.painter.register_native_texture(d, &view, wgpu::FilterMode::Linear);
         let wait = if self.stalled_hud { 32 } else { 2000 };
-        let until = deadline.min(Instant::now() + Duration::from_millis(wait));
+        let until = assets_until.unwrap_or_else(|| deadline.min(Instant::now() + Duration::from_millis(wait)));
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
         let mut absolute = HashMap::new();
@@ -764,6 +916,89 @@ fn crop(doc: &Doc, area: Rect, spec: &Shot, absolute: &HashMap<Ref, Rect>, size:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_budget_is_strict_and_does_not_change_the_clock() {
+        for (value, ms) in [(json!(false), None), (json!(true), Some(30000)),
+                            (json!(30), Some(30000)), (json!(0.125), Some(125))] {
+            let mut shot = json!({"wait_assets":value, "video":true, "fps":60, "duration":1});
+            let schedule = video::Schedule::parse(&mut shot, &json!({})).unwrap().unwrap();
+            assert_eq!(Shot::parse(&shot).unwrap().wait_assets, ms.map(Duration::from_millis));
+            assert_eq!(schedule.deadline(123, 0), 123);
+            assert_eq!(schedule.deadline(123, schedule.count), 183);
+        }
+        for bad in [json!(null), json!(-1), json!(0), json!(30.001), json!("5"), json!([])] {
+            assert!(Shot::parse(&json!({"wait_assets":bad})).is_err());
+        }
+    }
+
+    #[test]
+    fn first_video_frame_and_cost_exclude_surrounding_pngs() {
+        let ready = json!({"ui_pending":0, "fonts_pending":false, "sky_missing":false, "assets_pending":0,
+            "missing":{"textures":0, "meshes":0, "pending":0, "loading":0}});
+        let mut a = ready.clone();
+        a["video_index"] = json!(1);
+        a["ms"] = json!({"scene":90,"draw_read":20,"png":10,"total":120});
+        let mut b = a.clone();
+        b["video_index"] = json!(2);
+        b["scene_reused"] = json!(true);
+        b["items_reused"] = json!(20);
+        b["ms"] = json!({"scene":6,"draw_read":4,"png":2,"total":12});
+        let mut report = json!({"video_requested":2,"captures":[ready,a,b,ready]});
+        summarize(&mut report);
+        assert_eq!(report["first_frame_complete"], true);
+        let costs = &report["video_cost_ms"];
+        assert_eq!(costs["frames"], 2);
+        assert_eq!(costs["scene"], 96);
+        assert_eq!(costs["draw_read"], 24);
+        assert_eq!(costs["png"], 12);
+        assert_eq!(costs["scene_reused_frames"], 1);
+        assert_eq!(costs["items_reused"], 20);
+        assert_eq!(costs["mean_after_first"]["scene"], 6.);
+        for (key, value) in [("assets_pending", json!(1)), ("ui_pending", json!(1)), ("sky_missing", json!(true)),
+                             ("fonts_pending", json!(true)), ("missing", json!({"textures":1}))] {
+            let mut affected = report.clone();
+            affected["captures"][1][key] = value;
+            summarize(&mut affected);
+            assert_eq!(affected["first_frame_complete"], false);
+        }
+        report["captures"] = json!([ready]);
+        summarize(&mut report);
+        assert_eq!(report["first_frame_complete"], false);
+        assert!(report["video_cost_ms"].get("mean_after_first").is_none());
+    }
+
+    #[test]
+    fn cache_requires_the_same_document_revision_and_asset_generations() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let key = SceneKey::new(&doc, [0; 4]);
+        assert_eq!(key, SceneKey::new(&doc, [0; 4]));
+        for i in 0..4 {
+            let mut assets = [0; 4];
+            assets[i] = 1;
+            assert_ne!(key, SceneKey::new(&doc, assets));
+        }
+        let ws = doc.service("Workspace").unwrap();
+        let part = doc.create("Part", ws);
+        let inserted = SceneKey::new(&doc, [0; 4]);
+        assert_ne!(key, inserted);
+        doc.set_prop(part, "Transparency", Some(Variant::Float32(0.5)));
+        assert_ne!(inserted, SceneKey::new(&doc, [0; 4]));
+        assert_ne!(key, SceneKey::new(&Doc::new(kiu_core::io::new_place(true)), [0; 4]));
+    }
+
+    #[test]
+    fn incremental_upload_compares_every_item_and_falls_back_on_large_changes() {
+        let old = [kiu_render::DrawItem::default(); 8];
+        let mut new = old;
+        assert_eq!(changed_items(&old, &new), Some(vec![]));
+        new[1].position.x += 2.;
+        new[7].texture = 123;
+        assert_eq!(changed_items(&old, &new), Some(vec![1, 7]));
+        new[5].transparency = 0.25;
+        assert_eq!(changed_items(&old, &new), None);
+        assert_eq!(changed_items(&old, &old[..7]), None);
+    }
 
     #[test]
     fn one_second_at_sixty_projects_sixty_distinct_positions_without_a_gpu() {

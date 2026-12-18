@@ -61,11 +61,11 @@ Both scripts run `python -m studioworkflow.prebuilt` inside the setup venv. It s
 
 | Host | What to expect |
 | --- | --- |
-| Windows x64 | 1.3.0 pins the ZIP and all four tools. A verified installation prints `Windows tools ready` and the directory on stderr. |
+| Windows x64 | The 1.4.0 host verifies its pinned ZIP and four tool hashes. The 1.3.0 pin belongs to that older version. A verified installation prints `Windows tools ready` and the directory on stderr. |
 | macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet. |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 
-A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. The 1.3.0 native release covers Windows x64 only. macOS validation is pending. An older package does not supply the new Play contract.
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.4.0.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
 Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
 
@@ -100,6 +100,8 @@ Clear executable overrides and set aside any workspace Play copy you own before 
 - A public Rust build can supply the two offline tools. Building `tc/` needs authorized private engine access. Neither build is required for plugin sync.
 
 ## Optional recording tools
+
+Setup reports `Video encoder: found`, `missing` or `invalid_override` on stderr. The same discovery runs under MCP `status` in `encoder`. It does not run FFmpeg or verify codecs. Set `STUDIOWORKFLOW_FFMPEG` to a trusted absolute local executable outside the workspace in the launcher environment. An invalid override blocks PATH discovery. Unset it to use PATH again.
 
 Headless Play, `seed-assets` and PNG capture require no video encoder. The [MP4 integration](recording.md#choose-png-or-mp4) is optional and separate from the ZIP and Python dependencies. It uses an external FFmpeg build with `libx264`. Check for `ffmpeg.exe` on Windows or executable `ffmpeg` on macOS in a trusted absolute local directory on the launcher's PATH, outside the workspace. A GUI client can inherit a different environment from the terminal. Do not change the global PATH, disable platform protections or fetch tools automatically. Missing encoder support should leave ordinary Play and PNG capture usable.
 
@@ -181,18 +183,18 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 
 ## Stage a separate installation
 
-Use this path to prepare 1.3.0 alongside a working 1.2.0. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
+Use this path to prepare 1.4.0 alongside a working 1.3.0. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
 
 1. Record the current interpreter and module directory from `.studio-workflow/installation.json` and the actual MCP launch command, working directory and workspace route. A shared connector can serve other projects. Check [overrides and the workspace Play copy](mcp.md#binaries) under the connector's OS user. Keep a private backup of owned skills, instructions, staged executable, their permissions and the previous launch settings. Record hashes before switching. Keep credentials, plugin contents and game data out of reports and release files.
 2. Obtain the reviewed wheel and native ZIP for the host. Verify both against independently approved release hashes before use. Use `Get-FileHash -Algorithm SHA256 -LiteralPath PATH` on Windows or `shasum -a 256 "PATH"` on macOS. Check the wheel's version and the ZIP's architecture. For an unpublished candidate, configure the [approved local manifest](#qualify-an-offline-package) for this process only. A ZIP alone cannot establish trust.
 3. In a new private folder containing just the approved artifacts, choose one example. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
 
 ```powershell
-if (Test-Path -LiteralPath .\sw-130) { throw "Use a fresh destination" }
-py -3 -I -m venv .\sw-130
+if (Test-Path -LiteralPath .\sw-140) { throw "Use a fresh destination" }
+py -3 -I -m venv .\sw-140
 if ($LASTEXITCODE) { throw "venv failed" }
-$python = (Get-Item -LiteralPath .\sw-130\Scripts\python.exe).FullName
-& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.3.0-py3-none-any.whl
+$python = (Get-Item -LiteralPath .\sw-140\Scripts\python.exe).FullName
+& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.4.0-py3-none-any.whl
 if ($LASTEXITCODE) { throw "wheel failed" }
 & $python -I -m studioworkflow.prebuilt .\StudioWorkflow-windows-x64.zip
 if ($LASTEXITCODE) { throw "native tools failed" }
@@ -202,16 +204,16 @@ if ($LASTEXITCODE) { throw "native tools failed" }
 ```sh
 (
   set -e
-  mkdir sw-130
-  python3 -I -m venv sw-130
-  python="$PWD/sw-130/bin/python"
-  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.3.0-py3-none-any.whl
+  mkdir sw-140
+  python3 -I -m venv sw-140
+  python="$PWD/sw-140/bin/python"
+  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.4.0-py3-none-any.whl
   "$python" -I -m studioworkflow.prebuilt ./StudioWorkflow-macos-arm64.zip
   "$python" -I -m studioworkflow --version
 )
 ```
 
-Expect `1.3.0` and a verified tool directory under `sw-130/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
+Expect `1.4.0` and a verified tool directory under `sw-140/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
 
 ### Activate and roll back
 
@@ -222,6 +224,8 @@ Expect `1.3.0` and a verified tool directory under `sw-130/studioworkflow-bin/<t
 - To roll back a staged switch, drain the new session, restore the old launcher, override and manifest settings and any owned copies changed during activation. Recheck paths, hashes and schema in a fresh client. A full workspace update also requires a coordinated return to the old installation via its own `update`. Never replace workspace history, save data or the live SQLite database to revert the tool.
 
 ## Update
+
+For **native tools only**, use [MCP binary repair](mcp.md#binary-diagnostics-and-repair) with explicit approval. It leaves the Studio plugin, bridge and workspace configuration alone. CLI `update` and the following procedure are for a full workspace update.
 
 Coordinate with active sessions first. From the checkout, use `git pull --ff-only` only on a clean branch intended for that update. Use the setup venv for the following steps, one at a time.
 

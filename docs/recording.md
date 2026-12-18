@@ -1,6 +1,6 @@
 # Record a local Play
 
-This procedure covers **1.3.0 on Windows x64**. macOS validation is pending. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.4.0**. Confirm [native qualification](release-1.4.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 
@@ -39,7 +39,13 @@ This operation prepares supported static references without starting the simulat
 
 Both hosts require a local seed file to be inside the selected workspace. Use a trusted copy directly beside the existing `.studio-workflow` directory or in a [supported workspace subdirectory](play-test.md#asset-scope-and-diagnostics). With `source: "saved"`, compare `place_source.version` on preparation and recording. A newer save may have appeared between them.
 
-Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated run cannot inherit private access from preparation. A cache hit still requires a new access check. Changing the account, absolute path, saved version or content location can prevent reuse. A successful seed cannot warm a GPU or guarantee a complete frame.
+Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated run cannot inherit private access from preparation. A cache hit still requires a new access check. For a local file keep the same absolute path. For trusted saved downloads, the same workspace, account and place can reuse authorized content across versions. Check the version to confirm the input. A successful seed cannot warm a GPU or guarantee a complete frame.
+
+## Retry a subset
+
+With authorization, send `{"file":"sample.rbxl","asset_auth":"studio","from_run":"ASSET_FAILURE_RUN"}` to MCP `seed_assets` using the exact `asset_failure_run` returned by the previous request in this workspace. This identifier is separate from the job's polling `run_id`. Keep the original input. The Python host reads the private failure log. Alternatively, supply `"ids":[123,456]` using positive JSON integers for references in that document. Choose one filter. A filter can only narrow the supported static references. Never pass a URL, log path or place ID as authorization.
+
+Check `asset_failures_truncated` when present. A bounded failure list may miss items. Keep the per-ID reasons in the private run log. Treat `http_429` as rate limiting and wait before retrying. With permission, `reset_failed_assets: true` on public Play clears only identifiable cached HTTP 401/403 failures. `asset_failures_reset` counts removed entries. Studio Play and seed reauthorize each request and report zero removals. Compare `asset_scope.asked` with `asset_scope.static` and check `time_limit` and `byte_limit` before treating coverage as complete.
 
 ## Investigate missing content
 
@@ -79,7 +85,7 @@ Inspect the overlay report for actual changes and skips. Keep the selected files
 
 ## Choose PNG or MP4
 
-For a short PNG sequence call `play_test` with an explicitly authorized capture. Here the guest has Studio asset access only during preparation.
+For a short PNG sequence call `play_test` with an explicitly authorized capture. Here the native tool checks Studio access on demand for eligible saved references. The player stays a guest.
 
 ```json
 {"file":"sample.rbxl","mode":"play","asset_auth":"studio","steps":[{"capture":{"region":[0,0,320,180]},"times":4,"every":0.25}]}
@@ -87,9 +93,15 @@ For a short PNG sequence call `play_test` with an explicitly authorized capture.
 
 For a movie, use a matching Python host and native Play binary, a supported GPU and a [trusted FFmpeg with libx264](setup.md#optional-recording-tools). Ordinary Play and PNG capture work without an encoder. Each recording below uses one device, a guest and a disposable local file. For restricted content add `"asset_auth":"studio"` at the top level or `--asset-auth studio` on the CLI only when authorized. Keep the simulated player separate.
 
+## Preview and first frame
+
+For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"video":true,"preview":true,"duration":1,"wait_assets":5}}]}`. Preview defaults to 15 fps and scale 0.5. Explicit cadence and scale take precedence. For a production clip set the desired options directly. Check MCP `status.encoder` or the [setup diagnostic](setup.md#optional-recording-tools) first. Discovery alone cannot establish codec support.
+
+`capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` to skip the extra wait. The wait applies to the first round of each capture step within the real-time deadline. `visual.first_frame_complete` checks the first video frame when recording, otherwise the first capture. Check the full report for missing or pending content even after the wait. The renderer does not reproduce the Roblox client's texture streaming delays. A complete first frame covers the measured work only. In `visual.video_cost_ms`, compare `scene`, `draw_read` and `png` totals and `mean_after_first` when available at the same resolution and frame rate before attributing a slowdown to encoding.
+
 ## Record at 60 fps
 
-Start with a one-second sample. Confirm that the loaded versions support `capture.duration` and schedule frames in Play. A host that changes only the encoder rate cannot make this recording. Stop if duration is rejected, the sample count is off or the game timestamps are missing. See the [Windows recording results](release-1.3.0.md#release-evidence).
+Start with a one-second sample. Confirm that the loaded versions support `capture.duration` and schedule frames in Play. A host that changes only the encoder rate cannot make this recording. Stop if duration is rejected, the sample count is off or the game timestamps are missing. See the [historical 1.3.0 Windows recording results](release-1.3.0.md#release-evidence).
 
 For one simulated second at 1280×720 send this to `play_test`. One step requests 60 renders, starting at the current simulation time.
 

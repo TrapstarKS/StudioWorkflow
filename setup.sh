@@ -13,4 +13,5 @@ cd "$(dirname "$0")"
 if [ "${STUDIOWORKFLOW_SKIP_BINARIES:-}" != "1" ]; then
     .venv/bin/python -m studioworkflow.prebuilt
 fi
+.venv/bin/python -c "import sys; from pathlib import Path; from studioworkflow.play_video import encoder_status; print('Video encoder:', encoder_status(Path(sys.argv[1]))['status'], file=sys.stderr)" "$root"
 .venv/bin/python -m studioworkflow --root "$root" init "$@"

@@ -8,12 +8,19 @@ use std::time::{Duration, Instant};
 const UNSAFE: &str = "asset_auth: unsafe workspace cache path";
 const IO: &str = "asset_auth: private asset cache unavailable";
 const WAIT: Duration = Duration::from_millis(750);
+// A seed must publish, so it waits for the parallel worker or the other run holding its lock.
+const SEED_WAIT: Duration = Duration::from_secs(30);
+const LOCKS: usize = 256;
 pub(super) const BUSY: &str = "asset_auth: busy private cache slot";
-// Per-workspace payload cap of 512 MiB, excluding headers and in-flight writes.
+// (largest payload, slots), for the 16384 assets one place may name. Slot counts are multiples of
+// LOCKS, so every probe of a key shares its lock. A file is as large as its payload, so the bound
+// (about 6.6 GiB if every slot were full) is far above what a place uses.
 const TIERS: [(usize, usize); 5] = [
-    (16 * 1024, 4096), (64 * 1024, 1024), (256 * 1024, 256),
-    (1024 * 1024, 64), (MAX_BYTES, 64),
+    (16 * 1024, 8192), (64 * 1024, 8192), (256 * 1024, 8192),
+    (1024 * 1024, 2048), (MAX_BYTES, 512),
 ];
+// v1 keyed entries by file path and CDN host, and is left untouched.
+const FOLDER: &str = "private-play-assets-v2";
 
 fn redirected(meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -109,12 +116,21 @@ impl Directory {
 #[cfg(unix)]
 impl Directory {
     fn pin(path: PathBuf) -> Checked<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = Self::pin_owned(path)?;
+        if dir.handle.metadata().map_err(|_| IO)?.mode() & 0o077 != 0 {
+            return Err(UNSAFE);
+        }
+        Ok(dir)
+    }
+
+    fn pin_owned(path: PathBuf) -> Checked<Self> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let handle = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&path).map_err(|_| IO)?;
         let meta = handle.metadata().map_err(|_| IO)?;
         // SAFETY: geteuid has no preconditions.
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if meta.uid() != unsafe { libc::geteuid() } {
             return Err(UNSAFE);
         }
         Ok(Self { path, handle })
@@ -194,20 +210,32 @@ pub(super) fn require_workspace(file: &Path) -> Checked<()> {
 }
 
 impl Cache {
-    pub(super) fn new(file: &Path, principal: u64) -> Checked<Self> {
+    /// `place` is the published place the host vouches for: its saved versions share entries, per
+    /// workspace and account. Without it an entry belongs to one file path.
+    pub(super) fn new(file: &Path, principal: u64, place: Option<u64>) -> Checked<Self> {
         let file = std::path::absolute(file).map_err(|_| IO)?;
         let mut scope = blake3::Hasher::new();
         scope.update(&principal.to_le_bytes());
-        let path = file.as_os_str().as_encoded_bytes();
-        scope.update(&(path.len() as u64).to_le_bytes());
-        scope.update(path);
+        match place {
+            Some(place) => {
+                // No path is this long, so a place can never collide with a file.
+                scope.update(&u64::MAX.to_le_bytes());
+                scope.update(b"place");
+                scope.update(&place.to_le_bytes());
+            }
+            None => {
+                let path = file.as_os_str().as_encoded_bytes();
+                scope.update(&(path.len() as u64).to_le_bytes());
+                scope.update(path);
+            }
+        }
         // Never create a workspace beside an arbitrary input file.
         let state = workspace(&file);
         let Some(state) = state else { return Ok(Self { dir: None, scope, seed: false }) };
         if !direct_directory(&state) {
             return Err(UNSAFE);
         }
-        let dir = state.join("private-play-assets-v1");
+        let dir = state.join(FOLDER);
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -231,32 +259,34 @@ impl Cache {
         Ok(())
     }
 
-    fn key(&self, id: u64, kind: Kind, url: &str) -> blake3::Hash {
+    // `content` is the CDN's name for the bytes: never the host, and never the signed query.
+    fn key(&self, id: u64, kind: Kind, content: &str) -> blake3::Hash {
         let mut key = self.scope.clone();
         key.update(&id.to_le_bytes());
         key.update(&kind.target().2.to_le_bytes());
-        key.update(url.as_bytes());
+        key.update(content.as_bytes());
         key.finalize()
     }
 
     pub(super) fn content(
-        &self, id: u64, kind: Kind, url: &str, deadline: Instant, download: impl FnOnce() -> Checked<Vec<u8>>,
+        &self, id: u64, kind: Kind, content: &str, deadline: Instant, download: impl FnOnce() -> Checked<Vec<u8>>,
     ) -> Checked<(Vec<u8>, bool)> {
-        let key = self.key(id, kind, url);
+        let key = self.key(id, kind, content);
         let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
         let mut slots = [0; TIERS.len()];
-        let slot = |dir: &Directory, tier: usize, number: usize| dir.path.join(format!("{tier}-{number:03x}.bin"));
-        // The low six bits select the same lock for every colliding slot in all tiers.
+        let slot = |dir: &Directory, tier: usize, number: usize| dir.path.join(format!("{tier}-{number:04x}.bin"));
+        // The low eight bits select the same lock for every colliding slot in all tiers.
         let guard = if let Some(dir) = &self.dir {
             if !direct_directory(&dir.path) {
                 return Err(UNSAFE);
             }
-            let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", index % 64)), deadline)?;
+            let wait = if self.seed { SEED_WAIT } else { WAIT };
+            let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", index % LOCKS)), deadline, wait)?;
             if guard.is_some() {
                 for (tier, &(limit, count)) in TIERS.iter().enumerate() {
                     slots[tier] = index % count;
-                    for offset in 0..(count / 64).min(4) {
-                        let number = (index + offset * 64) % count;
+                    for offset in 0..(count / LOCKS).min(4) {
+                        let number = (index + offset * LOCKS) % count;
                         let path = slot(dir, tier, number);
                         if !regular(&path)? {
                             slots[tier] = number;
@@ -294,10 +324,10 @@ impl Cache {
     }
 }
 
-fn lock(dir: &Directory, path: &Path, deadline: Instant) -> Checked<Option<File>> {
+fn lock(dir: &Directory, path: &Path, deadline: Instant, wait: Duration) -> Checked<Option<File>> {
     regular(path)?;
     let file = dir.open(path, Mode::Lock)?;
-    let until = deadline.min(Instant::now() + WAIT);
+    let until = deadline.min(Instant::now() + wait);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
@@ -312,6 +342,53 @@ fn lock(dir: &Directory, path: &Path, deadline: Instant) -> Checked<Option<File>
             Err(TryLockError::Error(_)) => return Err(IO),
         }
     }
+}
+
+/// Forgets the refusals (HTTP 401 and 403) the engine recorded under one of its cache roots, so
+/// the next run asks again. Any other reason, name or kind of file stays.
+pub(super) fn forget_denials(root: &Path) -> usize {
+    if !direct_directory(root) {
+        return 0;
+    }
+    let mut removed = 0;
+    let Ok(kinds) = fs::read_dir(root) else { return 0 };
+    for kind in kinds.flatten() {
+        let folder = kind.path();
+        if !direct_directory(&folder) {
+            continue;
+        }
+        #[cfg(unix)]
+        let Ok(dir) = Directory::pin_owned(folder) else { continue };
+        #[cfg(windows)]
+        let Ok(dir) = Directory::pin(folder) else { continue };
+        let Ok(entries) = fs::read_dir(&dir.path) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|name| name.strip_suffix(".fail")).unwrap_or("");
+            if id.len() > 19 || !id.bytes().all(|b| b.is_ascii_digit()) || !id.parse::<i64>().is_ok_and(|v| v > 0) {
+                continue;
+            }
+            let path = entry.path();
+            if regular(&path) == Ok(true) && denial(&dir, &path) && dir.remove(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+// The engine writes the reason, then "place-context <id>" when the request named a place.
+fn denial(dir: &Directory, path: &Path) -> bool {
+    let Ok(file) = dir.open(path, Mode::Read) else { return false };
+    let mut text = String::new();
+    if file.take(257).read_to_string(&mut text).is_err() || text.len() > 256 {
+        return false;
+    }
+    let mut lines = text.lines();
+    let reason = lines.next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(reason.as_str(), "http 401" | "http 403")
+        && lines.all(|line| line.trim().is_empty() || line.strip_prefix("place-context ")
+            .is_some_and(|place| !place.trim().is_empty() && place.trim().bytes().all(|b| b.is_ascii_digit())))
 }
 
 enum Entry {
@@ -370,7 +447,7 @@ mod tests {
         #[cfg(unix)]
         let root = root.canonicalize().unwrap();
         fs::create_dir(root.join(".studio-workflow")).unwrap();
-        let cache = Cache::new(&root.join("local.rbxl"), 11).unwrap();
+        let cache = Cache::new(&root.join("local.rbxl"), 11, None).unwrap();
         (root, cache)
     }
 
@@ -454,7 +531,7 @@ mod tests {
         let dir = cache.dir.as_ref().unwrap();
         let key = cache.key(1, Kind::Sound, "a");
         let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
-        let slot = dir.path.join(format!("0-{:03x}.bin", index % TIERS[0].1));
+        let slot = dir.path.join(format!("0-{:04x}.bin", index % TIERS[0].1));
         let until = Instant::now() + Duration::from_secs(3);
         let read = |bytes: &[u8]| cache.content(1, Kind::Sound, "a", until, || Ok(bytes.to_vec()));
         assert!(read(b"<html>not authorized</html>").is_err());
@@ -467,11 +544,71 @@ mod tests {
         fs::write(&slot, payload).unwrap();
         assert!(!read(DATA).unwrap().1);
         assert!(read(b"").unwrap().1);
-        let guard = lock(dir, &slot.with_extension("lock"), until).unwrap().unwrap();
-        assert!(lock(dir, &slot.with_extension("lock"), Instant::now()).unwrap().is_none());
-        let other = lock(dir, &dir.path.join("different.lock"), until).unwrap().unwrap();
+        let guard = lock(dir, &slot.with_extension("lock"), until, WAIT).unwrap().unwrap();
+        assert!(lock(dir, &slot.with_extension("lock"), Instant::now(), SEED_WAIT).unwrap().is_none());
+        let other = lock(dir, &dir.path.join("different.lock"), until, WAIT).unwrap().unwrap();
         drop((guard, other));
         drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_versions_of_one_place_share_entries_but_files_accounts_and_places_do_not() {
+        let (root, _) = fixture();
+        let until = Instant::now() + Duration::from_secs(3);
+        let open = |name: &str, principal, place| Cache::new(&root.join(name), principal, place).unwrap();
+        let hit = |cache: &Cache| cache.content(1, Kind::Sound, "a", until, || Ok(DATA.to_vec())).unwrap().1;
+        assert!(!hit(&open("game-saved-v1.rbxl", 11, Some(5))));
+        assert!(hit(&open("game-saved-v2.rbxl", 11, Some(5))));
+        assert!(hit(&open("renamed.rbxl", 11, Some(5))));
+        // The file name never stands in for the place the host named.
+        assert!(!hit(&open("game-saved-v2.rbxl", 11, None)));
+        assert!(!hit(&open("game-saved-v3.rbxl", 11, None)));
+        assert!(!hit(&open("game-saved-v2.rbxl", 12, Some(5))));
+        assert!(!hit(&open("game-saved-v2.rbxl", 11, Some(6))));
+        // The signed query is not part of an entry: only the content name is.
+        let cache = open("game-saved-v9.rbxl", 11, Some(5));
+        assert!(!cache.content(1, Kind::Sound, "b", until, || Ok(DATA.to_vec())).unwrap().1);
+        assert_eq!(cache.key(1, Kind::Sound, "a"), open("other.rbxl", 11, Some(5)).key(1, Kind::Sound, "a"));
+        drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_slot_count_keeps_the_probes_of_a_key_under_one_lock() {
+        for (limit, count) in TIERS {
+            assert!(count % LOCKS == 0 && count <= usize::from(u16::MAX) + 1 && limit <= MAX_BYTES);
+        }
+        assert!(TIERS.iter().map(|tier| tier.1).sum::<usize>() >= 16384);
+    }
+
+    #[test]
+    fn only_recorded_http_401_and_403_refusals_are_forgotten() {
+        let root = crate::scratch().unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
+        let folder = root.join("textures");
+        fs::create_dir(&folder).unwrap();
+        for (name, text) in [
+            ("1.fail", "http 403"), ("2.fail", "HTTP 401\n"), ("3.fail", "http 403\nplace-context 77"),
+            ("4.fail", "http 404"), ("5.fail", "bad mesh"), ("6.fail", "http 403\nsecond line"),
+            ("7.img", "http 403"), ("name.fail", "http 403"), ("8.fail", ""), ("9.clipfail", "http 403"),
+        ] {
+            fs::write(folder.join(name), text).unwrap();
+        }
+        fs::write(root.join("10.fail"), "http 403").unwrap();
+        fs::write(folder.join("11.fail"), "http 403 ".repeat(40)).unwrap();
+        assert_eq!(forget_denials(&root), 3);
+        let mut left: Vec<_> = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["11.fail", "4.fail", "5.fail", "6.fail", "7.img", "8.fail", "9.clipfail", "name.fail"]);
+        assert!(root.join("10.fail").exists());
+        for name in ["0.fail", "9223372036854775808.fail"] {
+            fs::write(folder.join(name), "http 403").unwrap();
+        }
+        fs::write(folder.join("12.fail"), "http 403\nplace-context   ").unwrap();
+        assert_eq!(forget_denials(&root), 0);
+        assert_eq!(forget_denials(&root.join("missing")), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -482,6 +619,14 @@ mod tests {
         let dir = cache.dir.as_ref().unwrap();
         let target = root.join("other");
         fs::write(&target, DATA).unwrap();
+        let public = root.join("public");
+        fs::create_dir_all(public.join("textures")).unwrap();
+        let denied = public.join("textures/1.fail");
+        fs::write(&denied, "http 403").unwrap();
+        let link = root.join("redirected");
+        std::os::unix::fs::symlink(&public, &link).unwrap();
+        assert_eq!(forget_denials(&link), 0);
+        assert!(denied.exists());
         let entry = dir.path.join("00.bin");
         std::os::unix::fs::symlink(&target, &entry).unwrap();
         assert_eq!(regular(&entry), Err(UNSAFE));

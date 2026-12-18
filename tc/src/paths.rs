@@ -1,5 +1,4 @@
-//! Script discovery and file paths. Mirrors `observer.luau` so Studio and the observer name
-//! every script the same way.
+//! Studio naming, with a Team Create and saved-place identity for verifiable duplicates.
 
 // play_test uses only the naming part
 #![allow(dead_code)]
@@ -175,9 +174,43 @@ fn instance_path(doc: &Doc, r: Ref) -> (String, bool) {
     (segments.join("/"), ambiguous)
 }
 
-/// Relative path such as `ServerScriptService/Main.server.luau`, and whether a sibling shares a name.
+// Read only the serialized property. A default or a generated GUID cannot identify a saved script.
+fn script_guid(doc: &Doc, r: Ref) -> Option<String> {
+    let Variant::String(raw) = doc.get_raw(r, "ScriptGuid")? else { return None };
+    let raw = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(raw);
+    if raw.len() != 36 || !raw.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    }) {
+        return None;
+    }
+    let guid = raw.replace('-', "").to_ascii_lowercase();
+    guid.bytes().any(|b| b != b'0').then_some(guid)
+}
+
+fn unique_guids(doc: &Doc, refs: impl Iterator<Item = Ref>) -> HashMap<Ref, String> {
+    let mut owners = HashMap::new();
+    for r in refs {
+        if let Some(guid) = script_guid(doc, r) {
+            owners.entry(guid).and_modify(|owner| *owner = None).or_insert(Some(r));
+        }
+    }
+    owners.into_iter().filter_map(|(guid, r)| Some((r?, guid))).collect()
+}
+
+fn identified_base(base: &str, guid: &str) -> String {
+    // Literal tildes are percent-escaped. No ordinal, including an ancestor's, is part of identity.
+    let plain = base.split('/').map(|part| part.split('~').next().unwrap_or_default()).collect::<Vec<_>>().join("/");
+    format!("{plain}~g{guid}")
+}
+
+/// Relative file and whether the target is still ambiguous. Recomputed before a write.
 pub fn file_path(doc: &Doc, r: Ref) -> (String, bool) {
     let (base, ambiguous) = instance_path(doc, r);
+    if ambiguous && package_link(doc, r).is_none() && script_guid(doc, r).is_some()
+        && let Some(guid) = unique_guids(doc, scripts(doc).into_iter()).get(&r)
+    {
+        return (identified_base(&base, guid) + &extension(doc, r), false);
+    }
     (base + &extension(doc, r), ambiguous)
 }
 
@@ -234,7 +267,6 @@ fn package_link_of(doc: &Doc, holder: Ref) -> Option<Ref> {
 }
 
 // package root: the nearest ancestor (or `r`) holding a PackageLink
-#[cfg(test)]
 fn package_link(doc: &Doc, r: Ref) -> Option<(Ref, Ref)> {
     let root = doc.root();
     let mut current = r;
@@ -315,6 +347,7 @@ pub struct Placed {
     // file path without its extension
     base: String,
     ambiguous: bool,
+    guid: Option<String>,
     pub full_name: String,
     children: Value,
     package: Option<(String, Ref)>,
@@ -322,12 +355,20 @@ pub struct Placed {
 
 impl Placed {
     pub fn file(&self, doc: &Doc) -> (String, bool) {
+        if let Some(guid) = &self.guid {
+            return (identified_base(&self.base, guid) + &extension(doc, self.r), false);
+        }
         (self.base.clone() + &extension(doc, self.r), self.ambiguous)
     }
 
     pub fn record(&self, doc: &Doc, identity: &str) -> (String, Value) {
         let package = self.package.as_ref().map(|(root, link)| (root.as_str(), *link));
-        (self.base.clone() + &extension(doc, self.r), script_metadata(doc, self.r, identity, self.ambiguous, &self.children, package))
+        let (file, ambiguous) = self.file(doc);
+        let mut metadata = script_metadata(doc, self.r, identity, ambiguous, &self.children, package);
+        if let Some(guid) = &self.guid {
+            metadata["script_guid"] = json!(guid);
+        }
+        (file, metadata)
     }
 }
 
@@ -344,13 +385,22 @@ impl Layout {
     /// True when the tree had changed.
     pub fn refresh(&mut self, doc: &Doc) -> bool {
         let stamp = (doc.serial, doc.tree_version);
-        if self.stamp == Some(stamp) {
-            return false;
+        let changed = self.stamp != Some(stamp);
+        if changed {
+            let mut walk = Walk { doc, ordinals: HashMap::new(), paths: HashMap::new(), links: HashMap::new() };
+            self.scripts = scripts(doc).into_iter().map(|r| walk.place(r)).collect();
+            self.stamp = Some(stamp);
         }
-        let mut walk = Walk { doc, ordinals: HashMap::new(), paths: HashMap::new(), links: HashMap::new() };
-        self.scripts = scripts(doc).into_iter().map(|r| walk.place(r)).collect();
-        self.stamp = Some(stamp);
-        true
+        // Property changes need not advance tree_version. Count even scripts with no readable Source.
+        if self.scripts.iter().any(|s| s.ambiguous && s.package.is_none()) {
+            let mut unique = unique_guids(doc, self.scripts.iter().map(|s| s.r));
+            for script in &mut self.scripts {
+                if script.ambiguous && script.package.is_none() {
+                    script.guid = unique.remove(&script.r);
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -369,7 +419,7 @@ impl Walk<'_> {
     fn place(&mut self, r: Ref) -> Placed {
         let (base, ambiguous, full_name) = self.path(r);
         let package = self.package(r);
-        Placed { r, base, ambiguous, full_name, children: non_script_children(self.doc, r), package }
+        Placed { r, base, ambiguous, guid: None, full_name, children: non_script_children(self.doc, r), package }
     }
 
     fn path(&mut self, r: Ref) -> (String, bool, String) {

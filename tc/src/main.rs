@@ -19,7 +19,10 @@ use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EXIT_STUDIO_TOOK_OVER: i32 = 3;
@@ -73,6 +76,11 @@ struct Workspace {
 }
 
 fn workspace(root: &Path, alias: &str) -> Result<Workspace, String> {
+    if !alias.as_bytes().first().is_some_and(u8::is_ascii_lowercase) || alias.len() > 32
+        || !alias.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err("invalid place alias".into());
+    }
     let config: Value = std::fs::read_to_string(root.join("studio-workflow.json"))
         .map_err(|e| format!("cannot read studio-workflow.json in {}: {e}", root.display()))
         .and_then(|t| serde_json::from_str(&t).map_err(|e| format!("invalid studio-workflow.json: {e}")))?;
@@ -104,6 +112,49 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+const LOG_BYTES: u64 = 1_048_576;
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+fn stopping(stop: &Path) -> bool {
+    SIGNAL.load(Ordering::Relaxed) != 0 || stop.exists()
+}
+
+#[cfg(unix)]
+extern "C" fn signal_received(number: i32) {
+    SIGNAL.store(number, Ordering::Relaxed);
+}
+
+fn timestamp() -> String {
+    let seconds = now() as u64;
+    format!("[{seconds} {:02}:{:02}:{:02} UTC]", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60)
+}
+
+fn append_event(path: &Path, line: &str) -> std::io::Result<()> {
+    if let Ok(meta) = path.symlink_metadata() {
+        if !meta.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+        }
+        if meta.len() + line.len() as u64 > LOG_BYTES {
+            fs::rename(path, path.with_extension("previous.log"))?;
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+}
+
 struct Status {
     file: PathBuf,
     value: Value,
@@ -114,6 +165,7 @@ impl Status {
     fn new(state: &Path, alias: &str, place: u64, read_only: bool) -> Self {
         let value = json!({
             "alias": alias, "place_id": place, "pid": std::process::id(), "started": now(),
+            "lifetime_lock": true,
             // with pid and started, lets the MCP server spot a reused PID
             "exe": std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
             "mode": if read_only { "read-only" } else { "edit" }, "state": "starting",
@@ -125,6 +177,35 @@ impl Status {
         self.value[key] = value;
     }
 
+    fn session(&mut self, bridge: &Bridge) {
+        self.set("session", json!(bridge.session()));
+        self.set("epoch", json!(bridge.epoch()));
+        self.write(true);
+    }
+
+    fn event(&self, message: &str) {
+        let session = self.value["session"].as_str().unwrap_or("starting");
+        let line = format!("{} pid={} session={session} {message}\n", timestamp(), std::process::id());
+        // An inherited Windows stderr handle can deny renaming the original log.
+        if append_event(&self.file.with_extension("log"), &line).is_err() {
+            let _ = append_event(&self.file.with_extension("recent.log"), &line);
+        }
+    }
+
+    fn finish(&mut self, state: &str, reason: &str, code: i32) -> i32 {
+        self.set("state", json!(state));
+        self.set("exit_reason", json!(reason));
+        self.set("exit_code", json!(code));
+        self.set("ended", json!(now()));
+        if state == "exited" {
+            self.set("last_error", json!(reason));
+        }
+        self.set("collaborators", json!([]));
+        self.write(true);
+        self.event(&format!("exit_reason={reason} exit_code={code}"));
+        code
+    }
+
     fn due(&self) -> bool {
         self.written.elapsed() >= Duration::from_secs(2)
     }
@@ -134,25 +215,31 @@ impl Status {
             return;
         }
         self.value["updated"] = json!(now());
-        let temporary = self.file.with_extension("json.tmp");
-        if std::fs::write(&temporary, serde_json::to_vec_pretty(&self.value).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&temporary, &self.file);
+        let temporary = self.file.with_extension(format!("{}-{}.tmp", std::process::id(), self.value["updated"]));
+        if let Ok(mut file) = File::create_new(&temporary) {
+            let wrote = serde_json::to_vec_pretty(&self.value).is_ok_and(|bytes| file.write_all(&bytes).is_ok());
+            drop(file);
+            if !wrote || fs::rename(&temporary, &self.file).is_err() {
+                let _ = fs::remove_file(temporary);
+            }
         }
         self.written = Instant::now();
     }
 }
 
 fn log_messages(client: &mut Client, status: &mut Status) {
-    for (level, text) in std::mem::take(&mut client.messages) {
-        let tag = match level {
-            Level::Info => "info",
-            Level::Warn => "warn",
-            Level::Error => "error",
-        };
-        eprintln!("[{tag}] {text}");
-        if !matches!(level, Level::Info) {
-            status.set("last_warning", json!(text));
+    let mut warning = None;
+    for (level, _) in std::mem::take(&mut client.messages) {
+        match level {
+            Level::Info => {}
+            Level::Warn if warning.is_none() => warning = Some("team_create_warning"),
+            Level::Warn => {}
+            Level::Error => warning = Some("team_create_error"),
         }
+    }
+    if let Some(tag) = warning && status.value["last_warning"] != tag {
+        status.event(tag);
+        status.set("last_warning", json!(tag));
     }
 }
 
@@ -166,13 +253,13 @@ struct Session {
 enum Ended {
     StudioTookOver,
     Stopped,
-    Lost(String),
+    Lost(&'static str),
 }
 
 fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Status, stop: &Path) -> Result<Session, Ended> {
     status.set("state", json!("joining"));
     status.write(true);
-    let session = LiveSession::connect(universe, place, mode).map_err(|e| Ended::Lost(format!("join refused: {e}")))?;
+    let session = LiveSession::connect(universe, place, mode).map_err(|_| Ended::Lost("join_failed"))?;
     let mut client = Client::with_session(session, universe, place, "studioworkflow".into(), DraftStore::new(drafts));
     let mut scratch = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
     let started = Instant::now();
@@ -191,14 +278,14 @@ fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Sta
         if let Some(dom) = client.take_ready_dom() {
             let mut doc = Doc::new(dom);
             doc.record_bridge = true;
-            eprintln!("[info] joined in {:.1} s: {} instances", started.elapsed().as_secs_f32(), client.model.instance_count());
+            status.event(&format!("joined in {:.1} s", started.elapsed().as_secs_f32()));
             return Ok(Session { client, doc });
         }
-        if stop.exists() {
+        if stopping(stop) {
             return Err(Ended::Stopped);
         }
         if started.elapsed() > Duration::from_secs(300) {
-            return Err(Ended::Lost("join timed out".into()));
+            return Err(Ended::Lost("join_timeout"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -208,7 +295,7 @@ fn ended(reason: &str) -> Ended {
     if kiu_net::client::is_duplicate_login(reason) {
         Ended::StudioTookOver
     } else {
-        Ended::Lost(reason.to_string())
+        Ended::Lost("session_lost")
     }
 }
 
@@ -402,12 +489,10 @@ impl Observer {
         if !fits {
             // Nothing was sent. The bridge keeps every path until it has taken the snapshot whole,
             // and drops then what the snapshot leaves out.
-            eprintln!("[sync] {} deletions do not fit one request; sending a snapshot", deleted.len());
             self.snapshot(session)?;
             return Ok(count);
         }
         for (path, script) in changed {
-            eprintln!("[sync] Team Create -> files: {path}");
             self.acknowledge(path, script);
         }
         // only a flush the bridge took whole counts as this version scanned
@@ -455,19 +540,24 @@ impl Observer {
         let mut ended_during = None;
         let (outcome, message) = match self.by_identity.get(&instance_id).copied() {
             _ if self.read_only => ("rejected", "This Team Create observer is read-only".to_string()),
-            Some(r) if session.doc.exists(r) && paths::file_path(&session.doc, r).0 == path => {
+            Some(r) if session.doc.exists(r) && paths::file_path(&session.doc, r) == (path.clone(), false)
+                && (!path.contains('~') || (self.api_writable && session.client.model.server_id(r).is_some()
+                    && operation["session"].as_str() == Some(self.bridge.session())
+                    && operation["epoch"].as_u64() == Some(self.bridge.epoch())
+                    && self.sent.get(&path).is_some_and(|(_, meta)| meta["instance_id"] == instance_id
+                        && meta["script_guid"].is_string() && meta["script_guid"] == operation["script_guid"]))) => {
                 if session.source(r).as_deref() != Some(baseline.as_str()) {
                     ("rejected", "Team Create source changed after the local edit began".to_string())
                 } else {
                     write_attempted = true;
-                    let (outcome, message, end) = commit(session, r, &source, stop);
+                    let (outcome, message, end) = commit(session, r, &source, &path, stop);
                     ended_during = end;
                     (outcome, message)
                 }
             }
             _ => ("rejected", "Script identity or path changed".to_string()),
         };
-        eprintln!("[sync] files -> Team Create: {path}: {outcome} ({message})");
+        status.event(&format!("source_write={outcome}"));
         status.set("last_write", json!({ "path": path, "outcome": outcome, "message": message, "at": now() }));
         if ended_during.is_none() {
             self.flush(session, true)?;
@@ -480,7 +570,8 @@ impl Observer {
     }
 }
 
-fn commit(session: &mut Session, r: Ref, source: &str, stop: &Path) -> (&'static str, String, Option<Ended>) {
+fn commit(session: &mut Session, r: Ref, source: &str, path: &str, stop: &Path) -> (&'static str, String, Option<Ended>) {
+    let target = session.client.model.server_id(r);
     // script writes are LiveScripting commits, not undoable DataModel edits
     let recording = session.doc.record_history;
     session.doc.record_history = false;
@@ -489,21 +580,29 @@ fn commit(session: &mut Session, r: Ref, source: &str, stop: &Path) -> (&'static
     if let Some(end) = session.pump(Duration::from_millis(30)) {
         return ("rejected", "Team Create session ended before the write".into(), Some(end));
     }
+    if path.contains('~') && (target.is_none() || target != session.client.model.server_id(r)
+        || !session.doc.exists(r) || paths::file_path(&session.doc, r) != (path.to_string(), false))
+    {
+        if session.doc.exists(r) && target == session.client.model.server_id(r) {
+            session.client.discard_draft(&mut session.doc, r);
+        }
+        return ("rejected", "Script identity changed before commit".into(), None);
+    }
     confirm_source(session, r, source, Some(stop))
 }
 
 // `source` must already have gone out as a draft through `pump`
 fn confirm_source(session: &mut Session, r: Ref, source: &str, stop: Option<&Path>) -> (&'static str, String, Option<Ended>) {
-    if let Err(error) = session.client.commit_draft(&session.doc, r, false) {
+    if session.client.commit_draft(&session.doc, r, false).is_err() {
         session.client.discard_draft(&mut session.doc, r);
-        return ("rejected", format!("Team Create refused the commit: {error}"), None);
+        return ("rejected", "Team Create refused the commit".into(), None);
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if let Some(end) = session.pump(Duration::from_millis(30)) {
             return ("rejected", "Team Create session ended during the write".into(), Some(end));
         }
-        if stop.is_some_and(Path::exists) {
+        if stop.is_some_and(stopping) {
             break;
         }
         match session.client.has_draft(&session.doc, r) {
@@ -539,7 +638,7 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
     status.set("join_stage", Value::Null);
     status.set("last_error", Value::Null);
     loop {
-        if stop.exists() {
+        if stopping(stop) {
             return Ended::Stopped;
         }
         if let Some(end) = session.pump(Duration::from_millis(40)) {
@@ -557,7 +656,7 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
                 observer.api_writable = false;
                 let count = observer.snapshot(session)?;
                 joined = Instant::now();
-                eprintln!("[sync] snapshot sent: {count} scripts");
+                status.event(&format!("snapshot sent: {count} scripts"));
                 status.set("scripts", json!(count));
                 status.write(true);
             }
@@ -576,7 +675,7 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
             Ok(None) => {
                 failures = 0;
                 if let Some(api) = api && observer.last_heartbeat.elapsed() < Duration::from_secs(1) {
-                    if stop.exists() {
+                    if stopping(stop) {
                         return Ended::Stopped;
                     }
                     api.drain(session, observer.read_only || !observer.api_writable, joined);
@@ -596,11 +695,17 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
                 // the bridge fences a session to one epoch; recover with a fresh session
                 let _ = observer.bridge.post_quiet("/disconnect", json!({}));
                 observer.bridge.new_session();
-                let message = error.to_string();
+                status.session(&observer.bridge);
+                let message = match error {
+                    Failure::Transport(_) => "bridge_unreachable",
+                    Failure::Protocol(ref detail) if detail.contains("16 MB bridge limit") => "record_too_large",
+                    _ => "bridge_protocol_error",
+                };
                 if failures == 1 || failures % 12 == 0 {
-                    eprintln!("[warn] bridge: {message}");
+                    status.event(message);
                 }
                 status.set("bridge_error", json!(message));
+                status.write(true);
                 observer.pause_until = Some(Instant::now() + Duration::from_secs(2u64.pow(failures.min(3))));
             }
         }
@@ -620,50 +725,77 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
 fn main() {
     let options = match options() {
         Ok(o) => o,
-        Err(message) => {
-            eprintln!("{message}");
+        Err(_) => {
+            eprintln!("{} {USAGE}", timestamp());
             std::process::exit(EXIT_CONFIG);
         }
     };
     let workspace = match workspace(&options.root, &options.alias) {
         Ok(w) => w,
-        Err(message) => {
-            eprintln!("{message}");
+        Err(_) => {
+            eprintln!("{} invalid workspace configuration or key", timestamp());
             std::process::exit(EXIT_CONFIG);
         }
     };
+    let path = workspace.state.join(format!("tc-{}.observer.lock", options.alias));
+    let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path) else {
+        eprintln!("{} observer lock unavailable", timestamp());
+        std::process::exit(EXIT_CONFIG);
+    };
+    let acquired = (0..=10).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        lock.try_lock().is_ok()
+    });
+    if !acquired {
+        eprintln!("{} observer lock busy", timestamp());
+        std::process::exit(EXIT_CONFIG);
+    }
+    #[cfg(unix)]
+    unsafe {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(signal, signal_received as *const () as libc::sighandler_t);
+        }
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = fs::remove_file(workspace.state.join(format!("tc-{}.stop", options.alias)));
+    let mut status = Status::new(&workspace.state, &options.alias, workspace.place_id, options.read_only);
+    let session_tag = format!("tc{:x}{:x}", std::process::id(), (now() * 1000.0) as u64);
+    status.set("session", json!(format!("{session_tag}-s0")));
+    status.set("epoch", json!(0));
+    status.write(true);
+    status.event("starting");
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        observe(options, workspace, session_tag, &mut status)
+    })).unwrap_or_else(|_| status.finish("exited", "panic", 101));
+    std::process::exit(code);
+}
+
+fn observe(options: Options, workspace: Workspace, session_tag: String, status: &mut Status) -> i32 {
     let universe = match options.universe.map(Ok).unwrap_or_else(|| universe_of(workspace.place_id, &workspace.state)) {
         Ok(u) => u,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(EXIT_CONFIG);
-        }
+        Err(_) => return status.finish("exited", "universe_lookup_failed", EXIT_CONFIG),
     };
     let stop = workspace.state.join(format!("tc-{}.stop", options.alias));
-    let _ = std::fs::remove_file(&stop);
-    let mut status = Status::new(&workspace.state, &options.alias, workspace.place_id, options.read_only);
     let api = match api::Api::start(workspace.key.clone()) {
         Ok(api) => {
             status.set("api_port", json!(api.port));
             Some(api)
         }
-        Err(error) => {
-            eprintln!("[warn] instance API unavailable: {error}");
+        Err(_) => {
+            status.event("instance_api_unavailable");
             None
         }
     };
     status.set("universe_id", json!(universe));
 
     if !options.take_over {
-        if let Some(conflict) = kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()) {
-            eprintln!("Roblox Studio has this place open ({conflict}); joining would disconnect it. Close Studio or pass --take-over.");
-            status.set("state", json!("studio-open"));
-            status.write(true);
-            std::process::exit(EXIT_STUDIO_OPEN);
+        if kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()).is_some() {
+            return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN);
         }
     }
 
-    let session_tag = format!("tc{:x}{:x}", std::process::id(), (now() * 1000.0) as u64);
     let bridge = Bridge::new(workspace.port, workspace.key.clone(), workspace.place_id, session_tag.clone());
     let mut observer = Observer {
         bridge,
@@ -685,54 +817,143 @@ fn main() {
     let mut retry = 0u32;
 
     let code = loop {
-        let end = match join(universe, workspace.place_id, mode, drafts.clone(), &mut status, &stop) {
+        if stopping(&stop) {
+            break 0;
+        }
+        let end = match join(universe, workspace.place_id, mode, drafts.clone(), status, &stop) {
             Ok(mut session) => {
                 retry = 0;
                 observer.identities.clear();
                 observer.by_identity.clear();
                 observer.initialized = false;
                 observer.bridge.new_session();
-                run(&mut session, &mut observer, &mut status, &stop, api.as_ref())
+                status.session(&observer.bridge);
+                run(&mut session, &mut observer, status, &stop, api.as_ref())
             }
             Err(end) => end,
         };
         let _ = observer.bridge.post_quiet("/disconnect", json!({}));
         match end {
-            Ended::Stopped => {
-                status.set("state", json!("stopped"));
-                break 0;
-            }
-            Ended::StudioTookOver => {
-                eprintln!("[info] Roblox Studio joined this place with the same account; handing over to the Studio plugin");
-                status.set("state", json!("handed-over-to-studio"));
-                break EXIT_STUDIO_TOOK_OVER;
-            }
+            Ended::Stopped => break 0,
+            Ended::StudioTookOver => break EXIT_STUDIO_TOOK_OVER,
             Ended::Lost(reason) => {
                 retry += 1;
                 let wait = Duration::from_secs((5 * 2u64.pow(retry.min(4))).min(60));
-                eprintln!("[warn] Team Create session lost: {reason}; rejoining in {} s", wait.as_secs());
+                status.event(&format!("{reason} retry_in={}s", wait.as_secs()));
                 status.set("state", json!("reconnecting"));
                 status.set("last_error", json!(reason));
                 status.write(true);
                 let until = Instant::now() + wait;
                 while Instant::now() < until {
-                    if stop.exists() {
+                    if stopping(&stop) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                if stop.exists() {
-                    status.set("state", json!("stopped"));
-                    break 0;
-                }
             }
         }
     };
-    status.set("collaborators", json!([]));
-    status.write(true);
     let _ = std::fs::remove_file(&stop);
-    std::process::exit(code);
+    let signal = SIGNAL.load(Ordering::Relaxed);
+    if code == EXIT_STUDIO_TOOK_OVER {
+        status.finish("handed-over-to-studio", "duplicate_login", code)
+    } else if signal != 0 {
+        status.set("signal", json!(signal));
+        status.finish("stopped", "signal", 128 + signal)
+    } else {
+        status.finish("stopped", "stop_requested", code)
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    const GUID: &str = "{ABCDEF01-1111-2222-3333-444455556666}";
+
+    fn twins(reverse: bool) -> (Doc, Ref, Ref) {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+        let mut insert = |guid: &str| {
+            let folder = dom.insert(service, InstanceBuilder::new("Folder").with_name("Shared"));
+            dom.insert(folder, InstanceBuilder::new("ModuleScript").with_name("Main")
+                .with_property("ScriptGuid", Variant::String(guid.into()))
+                .with_property("Source", Variant::String("return 1".into())))
+        };
+        let a = insert(if reverse { "" } else { GUID });
+        let b = insert(if reverse { GUID } else { "" });
+        let doc = Doc::new(dom);
+        if reverse { (doc, b, a) } else { (doc, a, b) }
+    }
+
+    #[test]
+    fn ancestor_order_changes_neither_file_nor_saved_overlay_target() {
+        let (doc, script, sibling) = twins(false);
+        let (file, ambiguous) = paths::file_path(&doc, script);
+        assert!(!ambiguous);
+        assert_eq!(file, "ReplicatedStorage/Shared/Main~gabcdef01111122223333444455556666.luau");
+        assert!(paths::file_path(&doc, sibling).1);
+        let mut layout = paths::Layout::default();
+        layout.refresh(&doc);
+        let (path, meta) = layout.scripts.iter().find(|s| s.r == script).unwrap().record(&doc, "binding");
+        assert_eq!(file, path);
+        assert_eq!(meta["script_guid"], "abcdef01111122223333444455556666");
+        let (mut other, target, untouched) = twins(true);
+        assert_eq!(paths::file_path(&other, target).0, file);
+        let dir = fixture("overlay");
+        let dest = dir.join(&file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest, "return 2").unwrap();
+        let applied = crate::overlay::apply(&mut other, &dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(applied.changed, [file]);
+        assert_eq!(other.get_prop(target, "Source"), Some(Variant::String("return 2".into())));
+        assert_eq!(other.get_prop(untouched, "Source"), Some(Variant::String("return 1".into())));
+    }
+
+    #[test]
+    fn property_only_collision_invalidates_the_cache_and_the_write_target() {
+        let (mut doc, script, sibling) = twins(false);
+        let mut layout = paths::Layout::default();
+        layout.refresh(&doc);
+        doc.set_prop(sibling, "ScriptGuid", Some(Variant::String(GUID.to_ascii_lowercase())));
+        layout.refresh(&doc);
+        for placed in &layout.scripts {
+            assert!(placed.file(&doc).1);
+            assert!(placed.record(&doc, "binding").1.get("script_guid").is_none());
+        }
+        assert!(paths::file_path(&doc, script).1);
+        doc.set_prop(script, "ScriptGuid", Some(Variant::String("00000000-0000-0000-0000-000000000000".into())));
+        assert!(paths::file_path(&doc, script).1);
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tc-{name}-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn terminal_status_and_log_keep_pid_session_and_bounded_events() {
+        let dir = fixture("exit");
+        let mut status = Status::new(&dir, "main", 1, false);
+        status.set("session", json!("tc123-s1"));
+        let log = dir.join("tc-main.log");
+        fs::write(&log, vec![b'x'; LOG_BYTES as usize]).unwrap();
+        status.finish("exited", "panic", 101);
+        let terminal: Value = serde_json::from_slice(&fs::read(&status.file).unwrap()).unwrap();
+        assert_eq!(terminal["pid"], json!(std::process::id()));
+        assert_eq!(terminal["session"], "tc123-s1");
+        assert_eq!(terminal["exit_reason"], "panic");
+        assert_eq!(terminal["last_error"], "panic");
+        let line = fs::read_to_string(log).unwrap();
+        assert!(line.contains("UTC] pid=") && line.contains("session=tc123-s1 exit_reason=panic"));
+        assert!(line.len() < 256);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -26,6 +26,14 @@ impl Schedule {
             Some(Value::Bool(true)) => true,
             _ => return Err("capture.video must be a boolean".into()),
         };
+        let preview = match fields.remove("preview") {
+            None => false,
+            Some(Value::Bool(value)) if enabled => value,
+            _ => return Err("capture.preview must be boolean and requires video=true".into()),
+        };
+        if preview && fields.get("scale").is_none_or(Value::is_null) {
+            fields.insert("scale".into(), json!(0.5));
+        }
         if !enabled {
             if fields.contains_key("fps") || fields.contains_key("duration") {
                 return Err("capture.fps and capture.duration require video=true".into());
@@ -42,7 +50,7 @@ impl Schedule {
         let fps = match fields.remove("fps") {
             Some(value) => value.as_f64().filter(|v| (0.1..=f64::from(HZ)).contains(v))
                 .ok_or("capture.fps must be between 0.1 and 60")?,
-            None => period.map_or(30.0, |t| 1.0 / t),
+            None => period.map_or(if preview { 15.0 } else { 30.0 }, |t| 1.0 / t),
         };
         if period.is_some_and(|t| (fps * t - 1.0).abs() > 1e-8) {
             return Err(format!("capture.fps={fps} conflicts with every. Remove every or set it to {}", 1.0 / fps));
@@ -220,6 +228,23 @@ mod tests {
     }
 
     #[test]
+    fn preview_only_defaults_unspecified_video_settings() {
+        for (step, fps, size) in [
+            (json!({"capture":{"video":true,"preview":true,"duration":1}}), 15., [640, 360]),
+            (json!({"capture":{"video":true,"preview":true,"duration":1,"scale":1,"fps":60}}), 60., [1280, 720]),
+            (json!({"capture":{"video":true,"preview":true,"duration":1},"every":0.05}), 20., [640, 360]),
+            (json!({"capture":{"video":true,"preview":false,"duration":1}}), 30., [1280, 720]),
+        ] {
+            let plan = parse(json!([step])).unwrap();
+            let schedule = plan.steps[0].video.unwrap();
+            assert_eq!(schedule.fps, fps);
+            assert_eq!(schedule.deadline(42, schedule.count), 102);
+            let Action::Capture(shot) = &plan.steps[0].action else { panic!() };
+            assert_eq!(shot.scaled_size([1280, 720]).unwrap(), size);
+        }
+    }
+
+    #[test]
     fn hd_video_has_exact_ticks_with_half_open_duration() {
         let plan = parse(json!([{"capture":{"video":true,"duration":21.6,"fps":60}}])).unwrap();
         assert!(!plan.edit);
@@ -299,6 +324,10 @@ mod tests {
     fn bad_options_fail_before_play_or_gpu_initialization() {
         for step in [
             json!({"capture":{"video":1}}),
+            json!({"capture":{"preview":true}}),
+            json!({"capture":{"preview":false}}),
+            json!({"capture":{"video":true,"preview":1}}),
+            json!({"capture":{"video":true,"wait_assets":31}}),
             json!({"capture":{"fps":30}}),
             json!({"capture":{"video":false,"duration":1}}),
             json!({"capture":{"video":true,"fps":61}}),

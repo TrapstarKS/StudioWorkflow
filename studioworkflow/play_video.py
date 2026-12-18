@@ -22,6 +22,7 @@ MAX_FRAMES = 1800
 MAX_PIXELS = 1_500_000_000
 HZ = 60
 VERIFY_SECONDS = 30
+ENCODER_SECONDS = 5
 MAX_METADATA = 2 * 1024 * 1024
 
 
@@ -39,14 +40,20 @@ def schedule(step):
     shot = step.get("capture")
     if not isinstance(shot, dict):
         return None
+    wait = shot.get("wait_assets", False)
+    if type(wait) is not bool and (type(wait) not in (int, float) or not 0 < wait <= 30):
+        raise ValueError("capture.wait_assets must be boolean or seconds in (0, 30]")
     enabled = shot.get("video", False)
+    preview = shot.get("preview", False)
+    if type(preview) is not bool or ("preview" in shot and enabled is not True):
+        raise ValueError("capture.preview must be boolean and requires video=true")
     if type(enabled) is not bool or not enabled and shot.keys() & {"fps", "duration"}:
         raise ValueError("capture.video must be boolean and capture.fps and duration require video=true")
     if not enabled:
         return None
     if "compare" in shot or step.get("optional", False) is not False:
         raise ValueError("Video requires non-optional captures without compare")
-    every = step.get("every", 1 / 30)
+    every = step.get("every", 1 / (15 if preview else 30))
     if type(every) not in (int, float) or not 1 / HZ <= every <= 10 or not math.isfinite(every):
         raise ValueError("Video every must be finite and between 1/60 and 10 seconds")
     fps = shot.get("fps", 1 / every)
@@ -110,8 +117,25 @@ def native_steps(steps):
     return cleaned
 
 
-def encoder(workspace):
-    return _find(workspace, "ffmpeg")
+def encoder_status(root):
+    """Discovery only. Exercise the codec only for a requested recording."""
+    override = "STUDIOWORKFLOW_FFMPEG" in os.environ
+    found = _find(root, "ffmpeg") is not None
+    return {"found": found, "source": "STUDIOWORKFLOW_FFMPEG" if override else "PATH",
+            "status": "found" if found else "invalid_override" if override else "missing",
+            "libx264": None}
+
+
+def encoder(workspace, job=None):
+    binary = _find(workspace, "ffmpeg")
+    if not binary:
+        return None
+    with tempfile.TemporaryDirectory(prefix="sw-codecs-") as scratch:
+        result = _media([str(binary), "-nostdin", "-hide_banner", "-loglevel", "error", "-encoders"],
+                        scratch, b"", ENCODER_SECONDS, job)
+    if result.returncode or not re.search(r"(?m)^[ \t]*V[A-Z.]{5}[ \t]+libx264[ \t]+", result.stdout):
+        raise ScheduleError("Local FFmpeg did not list the libx264 video encoder.")
+    return binary
 
 
 def _find(workspace, tool, sibling=None):
@@ -120,24 +144,43 @@ def _find(workspace, tool, sibling=None):
         import ctypes
         drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
         drive_type.argtypes = (ctypes.c_wchar_p,)
-    entries = os.environ.get("PATH", "").split(os.pathsep)
-    if sibling is not None:
-        entries.insert(0, str(sibling.parent))
+    override = os.environ.get("STUDIOWORKFLOW_FFMPEG") if tool == "ffmpeg" else None
+    workspace = Path(workspace).absolute()
+    try:
+        resolved_root = workspace.resolve()
+        root_info = resolved_root.stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if override is not None:
+        entries = [Path(override)]
+    else:
+        entries = [Path(entry) / name for entry in os.environ.get("PATH", "").split(os.pathsep)]
+        if sibling is not None:
+            entries.insert(0, sibling.parent / name)
+
+    def local(path):
+        if (not path.is_absolute() or path.as_posix().startswith("//") or ".." in path.parts
+                or path.is_relative_to(workspace) or path.is_relative_to(resolved_root)):
+            return False
+        if os.name == "nt":
+            return (path.suffix.lower() == ".exe" and ":" not in str(path)[2:]
+                    and drive_type(path.anchor) in (2, 3, 5, 6))
+        return True
+
     for entry in entries:
-        directory = Path(entry)
-        if (not directory.is_absolute() or entry.replace("\\", "/").startswith("//")
-                or directory.is_relative_to(workspace)):
-            continue
-        if os.name == "nt" and drive_type(directory.anchor) not in (2, 3, 5, 6):
-            continue
         try:
-            path = (directory / name).resolve(strict=True)
-            if os.name == "nt" and drive_type(path.anchor) not in (2, 3, 5, 6):
+            if not local(entry):
                 continue
-            if (path.name.lower() == name and not path.is_relative_to(workspace)
-                    and path.is_file() and os.access(path, os.X_OK)):
-                return path
-        except (OSError, RuntimeError):
+            path = entry.resolve(strict=True)
+            if not local(path) or (override is None and path.name.lower() != name):
+                continue
+            if not path.is_file() or not os.access(path, os.X_OK):
+                continue
+            # macOS can resolve a different spelling to the same workspace.
+            if os.name != "nt" and any(os.path.samestat(root_info, p.stat()) for p in path.parents):
+                continue
+            return path
+        except (OSError, RuntimeError, ValueError):
             continue
     return None
 
@@ -409,12 +452,26 @@ def _verify(binary, workspace, scratch, video, size, file_bytes, job):
         raise ScheduleError(f"{tool} could not confirm the MP4 frame count, presentation times and duration.") from error
 
 
+def _recovery(video, size):
+    pad = ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"] if any(n % 2 for n in size) else []
+    return {"instructions": "In the PNG directory replace argv[0] with a trusted absolute FFmpeg path. "
+                            "Run these arguments without a shell. The manual MP4 is unverified.",
+            "argv": ["<absolute-ffmpeg>", "-nostdin", "-n", "-filter_threads", "1", "-xerror",
+                     "-protocol_whitelist", "file", "-f", "image2", "-framerate", str(video.fps),
+                     "-start_number", str(video.frames[0]), "-start_number_range", "1", "-c:v", "png",
+                     "-threads", "1", "-max_pixels", "4194304", "-i", "frame-%03d.png",
+                     "-frames:v", str(len(video.frames)), "-an", *pad, "-fps_mode", "passthrough",
+                     "-c:v", "libx264", "-threads", "1", "-bf", "0", "-preset", "veryfast",
+                     "-pix_fmt", "yuv420p", "-crf", "20", "-maxrate", "16M", "-bufsize", "24M",
+                     "-movflags", "+faststart", "video-manual.mp4"]}
+
+
 def publish(area, visual, video, job, steps):
     captured = visual.get("video_frames") if isinstance(visual, dict) else None
     result = {"ok": False, "requested_fps": video.rate, "requested_frames": len(video.frames),
               "captured_frames": captured if type(captured) is int and 0 <= captured <= MAX_FRAMES else None}
     output = area.run / "video.mp4"
-    phase = "FFmpeg"
+    phase, timeout = "FFmpeg codec discovery", ENCODER_SECONDS
     try:
         with area.directory(area.run) as fd, tempfile.TemporaryDirectory(prefix="sw-video-") as scratch:
             area.inspect(assets=False)
@@ -428,9 +485,13 @@ def publish(area, visual, video, job, steps):
             files, size = _frames(visual, area.run, video, job, metrics=timing)
             _intervals(steps, visual, video, timing)
             result.update(timing)
-            binary = encoder(area.root)
+            result["recovery"] = _recovery(video, size)
+            binary = encoder(area.root, job)
             if not binary:
-                raise ScheduleError("FFmpeg unavailable. Install FFmpeg with libx264 on the local PATH.")
+                raise ScheduleError("FFmpeg unavailable. Set STUDIOWORKFLOW_FFMPEG to a trusted absolute "
+                                    "local executable outside the workspace or use PATH with libx264.")
+            result.pop("recovery")
+            phase = "FFmpeg"
             timeout = min(300, max(90, 30 + math.ceil(len(files) * math.prod(size) / 6_000_000)))
             frames = _blocks(files, size, fd)
             started = time.monotonic()
@@ -457,7 +518,8 @@ def publish(area, visual, video, job, steps):
             result.update(ok=True, path=str(output), frames=verified["frames"], fps=verified["fps"],
                           duration_seconds=verified["duration_seconds"], verification=verified)
     except subprocess.TimeoutExpired:
-        result["error"] = f"{phase} exceeded {timeout} seconds. PNGs kept. Reduce frame size or count."
+        hint = "Check local FFmpeg with libx264." if "recovery" in result else "Reduce frame size or count."
+        result["error"] = f"{phase} exceeded {timeout} seconds. PNGs kept. {hint}"
     except ScheduleError as error:
         result["error"] = f"{error} PNGs kept."
     except (RuntimeError, ValueError, OSError):

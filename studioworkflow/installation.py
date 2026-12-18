@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -11,12 +12,15 @@ import plistlib
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import time
 from types import SimpleNamespace
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 
 from .bridge import Workspace, atomic_write, lock_file, read_text
 from .config import CONFIG_NAME, read_config, validate_config, validate_places
@@ -753,6 +757,63 @@ def restart_bridge(workspace, timeout=20):
             return {"restarted": True, "current": current}
         time.sleep(0.5)
     return {"restarted": False, "reason": "The bridge did not come back; see .studio-workflow/supervisor.log"}
+
+
+def _rebuild_tc(root):
+    from . import binaries
+    # Keep the running server's job table when launched with python -m.
+    mcp = sys.modules.get("__main__")
+    if getattr(getattr(mcp, "__spec__", None), "name", None) != "studioworkflow.mcp":
+        from . import mcp
+    repo = binaries.REPOSITORY
+    inputs = ("pyproject.toml", "tc/Cargo.toml", "tc/Cargo.lock", "tc/src/main.rs", "tc/src/bin/play_test.rs")
+    if repo != mcp.REPOSITORY or not all((repo / name).is_file() for name in inputs):
+        return "failed", "No matching package or tc source installation. See docs/prebuilt.md."
+    state = Path(root).resolve() / ".studio-workflow"
+    log = state / "tc-build.log"
+    if not state.is_dir() or state.resolve() != state or log.resolve() != log:
+        return "failed", "Expected a local workspace state folder and build log."
+    if log.exists():
+        info = log.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return "failed", "Invalid build log. Check .studio-workflow/tc-build.log locally."
+    try:
+        return mcp.rebuild_observer(log)
+    except mcp.ToolError:
+        return "failed", "Cannot track Cargo. Check the target directory and build log locally."
+
+
+def update_binaries(root) -> dict:
+    """Native-only repair. The MCP caller must require binaries=true and confirm=true."""
+    from . import binaries, prebuilt
+    try:
+        archive = prebuilt.configured_archive()
+        release = prebuilt.selected(prebuilt.host_target())
+        if release and sys.prefix != sys.base_prefix:
+            folder = prebuilt.install(release, archive)
+            method = "prebuilt"
+        elif archive or os.environ.get(prebuilt.MANIFEST_ENV) or os.environ.get(prebuilt.PIN_ENV):
+            return {"ok": False, "error": "Use a matching pinned ZIP in the setup venv. See docs/prebuilt.md."}
+        else:
+            outcome, detail = _rebuild_tc(root)
+            if outcome == "running":
+                return {"ok": False, "rebuilding": True, "build_seconds": detail,
+                        "next": "Repeat update with binaries=true and confirm=true in about a minute."}
+            if outcome != "built":
+                return {"ok": False, "error": detail}
+            method = "cargo"
+            folder = binaries.build_folder()
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile, zlib.error):
+        return {"ok": False, "error": "Native update failed. Check permissions, pins and docs/prebuilt.md locally."}
+
+    status = binaries.binary_status(root)
+    blocked = [name for name, row in status.items()
+               if not row["available"] or row["stale"] is not False or row["source"] != method
+               or Path(row["path"]) != folder / binaries.file_name(name)]
+    result = {"ok": not blocked, "method": method, "binaries": status}
+    if blocked:
+        result.update(blocked=blocked, next="Check effective paths, overrides and workspace copies in status.binaries.")
+    return result
 
 
 def update(root, *, restart=True):

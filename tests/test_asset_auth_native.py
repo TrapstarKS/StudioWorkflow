@@ -86,6 +86,58 @@ class NativeAssetPolicy(unittest.TestCase):
         self.assertFalse(profile.exists())
         self.assertFalse(list(self.root.glob("*.png")))
 
+    def test_capability_probes_keep_their_exact_answers(self):
+        self.assertEqual(self.refusal({"asset_auth": None}), "asset_auth must be studio or omitted")
+        self.assertEqual(self.refusal({"asset_auth": "studio", "asset_limit": 0}),
+                         "asset_limit must be an integer from 1 to 16384")
+
+    def test_limit_place_identity_and_reset_are_checked_before_the_place_is_read(self):
+        plain = {"file": str(self.invalid)}
+        base = {**plain, "asset_auth": "studio"}
+        for limit in (0, 16385, -1, 1.5, "8", True, None, [8]):
+            with self.subTest(asset_limit=limit):
+                self.assertEqual(self.refusal({**base, "asset_limit": limit}),
+                                 "asset_limit must be an integer from 1 to 16384")
+        for place in (0, -1, 1.5, "1", True, None, 2**63):
+            with self.subTest(asset_place_id=place):
+                self.assertEqual(self.refusal({**base, "asset_place_id": place}),
+                                 "asset_place_id must be a positive integer")
+        for reset in (0, 1, "true", None, []):
+            for request in (base, plain):
+                with self.subTest(reset_failed_assets=reset, authorized=request is base):
+                    self.assertEqual(self.refusal({**request, "reset_failed_assets": reset}),
+                                     "reset_failed_assets must be true or false")
+        for field in ("asset_limit", "asset_place_id"):
+            self.assertEqual(self.refusal({**plain, field: 1}), field + " requires asset_auth studio")
+        # A list of ids belongs to seed_assets: a Play asks only for what it comes to need.
+        self.assertEqual(self.refusal({**base, "ids": [1]}), "asset_auth accepts only native Play options")
+        accepted = {**base, "asset_limit": 16384, "asset_place_id": 2**63 - 1, "reset_failed_assets": True}
+        self.assertEqual(self.refusal(accepted), "cannot read saved place")
+        self.assertFalse((self.root / ".studio-workflow").exists())
+
+    def test_seed_selection_only_narrows_and_is_checked_before_the_place_is_read(self):
+        flags = ("--seed-assets", "--asset-auth", "studio")
+        base = {"file": str(self.invalid)}
+        many = list(range(1, 16386))
+        for ids in ([], [0], [-1], [1.5], ["1"], [True], [None], 1, "1", None, {"1": 1}, [2**63], many):
+            with self.subTest(ids=len(ids) if ids is many else ids):
+                self.assertEqual(self.refusal({**base, "ids": ids}, *flags),
+                                 "ids must list 1 to 16384 positive asset ids")
+        for option, error in (({"asset_limit": 0}, "asset_limit must be an integer from 1 to 16384"),
+                              ({"asset_place_id": 0}, "asset_place_id must be a positive integer"),
+                              ({"reset_failed_assets": "yes"}, "reset_failed_assets must be true or false")):
+            with self.subTest(option=option):
+                self.assertEqual(self.refusal({**base, **option}, *flags), error)
+        # The host turns a failure log into ids. The native tool takes no log, address or account.
+        for key, value in (("from_run", "run-" + "0" * 24), ("url", "https://example.invalid/discard-me"),
+                           ("source", "saved"), ("account", 1)):
+            with self.subTest(option=key):
+                self.assertIn("seed_assets requires only", self.refusal({**base, key: value}, *flags))
+        accepted = {**base, "ids": [1, 2, 2**63 - 1], "asset_limit": 16384, "asset_place_id": 7,
+                    "reset_failed_assets": False}
+        self.assertIn("cannot read", self.refusal(accepted, *flags))
+        self.assertFalse((self.root / ".studio-workflow").exists())
+
     def test_refuse_ambiguous_paths_before_reading_the_place(self):
         for name in ("../sample.rbxl", "invalid.txt", "missing.rbxl", str(self.root)):
             self.assertIn("asset_auth", self.refusal({"asset_auth": "studio", "file": name}))

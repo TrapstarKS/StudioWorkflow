@@ -32,9 +32,9 @@ The bridge uses only the Python standard library and calls no model and no cloud
 
 Both setup scripts check for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Setup verifies its SHA-256 before extraction. Without a matching pin, setup warns and continues with the plugin. Intel Mac builds are experimental. See [installation and repair](docs/setup.md#native-tools).
 
-The [1.3.0 release notes](docs/release-1.3.0.md) cover Windows x64 only. Setup verifies the Windows ZIP and all four executables. macOS has no 1.3.0 native package or validation. Pair the Python host with the corresponding `play_test`. The 1.2.0 tools predate the asset option. Using verified binaries needs no Rust or private repository access. Only building `tc/` from source needs the private kiustudio repository.
+Read the [1.4.0 release notes](docs/release-1.4.0.md) before pairing the Python host with native tools. The 1.4.0 installer pins the Windows x64 package. macOS still needs native qualification. Only source builds of `tc/` need the private kiustudio repository. The [1.3.0 Windows package](docs/release-1.3.0.md) belongs to the older host.
 
-Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Restart MCP after changing tools or environment variables. MCP `status` checks observer freshness without building or joining.
+Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Restart MCP after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
 ## Install
 
@@ -202,6 +202,8 @@ If a device reports [`scripts_unavailable`](docs/performance.md#script-data-that
 
 For a saved copy with restricted content, [inspect the stored references](docs/mcp.md#inspect-an-asset-reference) offline. Both MCP `rbxl_query` and CLI `rbxl` can [page text and decode attributes](docs/mcp.md#read-long-text-and-attributes) with `get`. With authorization, use `seed_assets` with `{"file":"sample.rbxl","asset_auth":"studio"}` to prepare supported assets without running scripts. `asset_account` is an alias of `asset_auth`. Use one spelling. Check the [preparation report](docs/recording.md#investigate-missing-content) for partial access and request permission explicitly again on the recording. PNG capture needs no video encoder.
 
+For authorized static references, `asset_limit` defaults to 16,384. Supported CDN paths can have multiple segments. Authorization is checked on every request. Saved versions can share cached content within one workspace, account and place. To [retry a subset](docs/recording.md#retry-a-subset), choose `ids` or `from_run` in `seed_assets`. Check `asset_scope` for partial coverage. With permission, `reset_failed_assets: true` clears identifiable public 401/403 failures only on public Play. Studio requests reauthorize without clearing public entries. Pause on HTTP 429.
+
 A game with a Shop button and a ShopPanel directly under PlayerGui can check the transition in one `play_test` call.
 
 ```json
@@ -216,7 +218,9 @@ For a Part or Model already in the file, this call frames it in Edit.
 
 Inspect the full report at `log` for each `visual.captures[].path`. A large short reply shows a sample. Use `mode: "play"` for a runtime target. Ordinary PNG steps share a 100-frame limit even in a video run. Run [pixel comparisons](docs/visual-comparison.md) separately from video using each reference capture's `run` and `frame`. The MCP `run_id` is for reading or cancelling jobs. For [MP4](docs/recording.md#choose-png-or-mp4), check `video.ok` and `video.path` separately. If the optional encoder is unavailable, check `video.error` and keep the PNGs.
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.3.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. Set `STUDIOWORKFLOW_FFMPEG` to a trusted absolute local executable if needed. See [preview limits](docs/recording.md#preview-and-first-frame).
+
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.4.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 
@@ -249,12 +253,14 @@ After a `bridge_error`, wait for a fresh, complete Edit inventory: `wait-ready -
 
 ## Update
 
+Review [duplicate names](docs/workflow.md#review-duplicate-names) in `verify_sync` by category and distinguish unresolved scripts from those identified by the observer. For an [offline observer](docs/workflow.md#recover-an-expired-heartbeat) check `last_error` and `exit_reason` when present. A missing reason leaves the cause unknown.
+
 For active projects, [stage a separate installation](docs/setup.md#stage-a-separate-installation) before changing a connector or workspace. For a coordinated in-place upgrade follow [Update](docs/setup.md#update). [Uninstall](docs/setup.md#uninstall) removes the owned plugin and login startup and keeps your files.
 
 ## Limits
 
 - It is a source bridge. It is not a full place exporter, a backup or a Rojo project generator.
-- Two scripts with the same name under the same parent cannot be told apart, so they are reported as ambiguous and never written.
+- Duplicate names remain blocked when identity is ambiguous. The Team Create observer can identify eligible duplicates outside packages by a unique saved `ScriptGuid`. Use the exact path from the current inventory.
 - Each script record is limited to 16,000,000 bytes of UTF-8 JSON, including metadata and escapes. Before queuing a write the bridge uses the edited source and last observed fields. Leave room for metadata changes.
 - With automatic sync, eligible local changes can reach Studio quickly. Use `checkout` before editing when you want to review first.
 - Mocked services cannot verify native permissions, login startup or Team Create. Use only mocks or a disposable place for testing.

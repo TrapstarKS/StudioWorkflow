@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import binaries, replication, studio_session
+from . import binaries, play_assets, replication, studio_session
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -553,13 +553,44 @@ class SimpleWorkspace:
         self.root = game.root
 
 
+def windows_breakaway_allowed():
+    if os.name != "nt":
+        return False
+    try:
+        class Limits(ctypes.Structure):
+            _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                        ("flags", wintypes.DWORD), ("minimum", ctypes.c_size_t), ("maximum", ctypes.c_size_t),
+                        ("processes", wintypes.DWORD), ("affinity", ctypes.c_size_t),
+                        ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+
+        member = wintypes.BOOL()
+        if not _kernel32.IsProcessInJob(_kernel32.GetCurrentProcess(), None, ctypes.byref(member)) or not member.value:
+            return False
+        limits = Limits()
+        # JobObjectBasicLimitInformation. Silent breakaway needs no creation flag.
+        if _kernel32.QueryInformationJobObject(None, 2, ctypes.byref(limits), ctypes.sizeof(limits), None):
+            return bool(limits.flags & 0x0800) and not limits.flags & 0x1000
+    except (AttributeError, OSError):
+        pass
+    return False
+
+
 def spawn(command, log):
     options = {}
-    if command[1:2] == ["build"] and Path(command[0]).stem.lower() == "cargo":
+    building = command[1:2] == ["build"] and Path(command[0]).stem.lower() == "cargo"
+    if building:
         command = [*command, "-j", "1"]
         options.update(cwd=REPOSITORY, env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"))
     if os.name == "nt":
         options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW
+        if not building and windows_breakaway_allowed():
+            try:
+                return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
+                                        creationflags=options["creationflags"] | 0x01000000)
+            except OSError as error:
+                # An outer job may still refuse CREATE_BREAKAWAY_FROM_JOB.
+                if getattr(error, "winerror", None) not in (5, 87, 1314):
+                    raise
     else:
         options["start_new_session"] = True
     return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, **options)
@@ -571,6 +602,10 @@ if os.name == "nt":
 
     # Own WinDLL so these argtypes do not leak into other users of ctypes.windll.
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+    _kernel32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+                                                    ctypes.POINTER(wintypes.DWORD))
     _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.GetProcessId.argtypes = (wintypes.HANDLE,)
@@ -966,14 +1001,23 @@ def require_confirm(arguments, what):
 
 def summarize_observer(status):
     keys = ("state", "mode", "scripts", "instances", "collaborators", "last_write", "bridge_error", "last_error",
-            "last_warning", "join_stage")
+            "last_warning", "join_stage", "exit_reason")
     return {key: status[key] for key in keys if status.get(key) not in (None, [], "")}
 
 
 def tool_update(game, a):
-    from .installation import update
+    from . import installation
     try:
-        return update(game.root, restart=a.get("restart", True))
+        if flag(a, "binaries"):
+            require_confirm(a, "Updating the native binaries may download or build executables.")
+            if "restart" in a:
+                raise ToolError("Omit restart for a binaries-only update.")
+            return installation.update_binaries(game.root)
+        if "confirm" in a:
+            raise ToolError("For binaries only, set binaries=true and confirm=true.")
+        if "restart" in a:
+            flag(a, "restart")
+        return installation.update(game.root, restart=a.get("restart", True))
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
 
@@ -1048,17 +1092,23 @@ def issue_line(issue):
 
 
 def tool_status(game, a):
-    from . import __version__
+    from . import __version__, play_video
     places = [game.place(a.get("place"))] if a.get("place") else list(game.config["places"])
     health = game.bridge_health()
+    warnings = game.version_warnings(health)
     bridge_up = health is not None
     bridge = {}
     if bridge_up:
         bridge = reusable_status(health, places)
         if bridge is None:
             bridge = game.cli("status")
-    result = {"version": __version__, "bridge_running": bridge_up, "places": {}}
-    warnings = game.version_warnings(health)
+    result = {"version": __version__, "bridge_running": bridge_up, "places": {},
+              "binaries": binaries.binary_status(game.root), "encoder": play_video.encoder_status(game.root)}
+    for name, info in result["binaries"].items():
+        if info.get("stale") is True:
+            warnings.append(f"{name} is stale. After approval use update with binaries=true and confirm=true.")
+    if result["encoder"].get("found") is False:
+        warnings.append("Video encoder unavailable. Set STUDIOWORKFLOW_FFMPEG to a trusted local FFmpeg with libx264.")
     if warnings:
         result["warnings"] = warnings
     if not bridge_up:
@@ -1075,7 +1125,9 @@ def tool_status(game, a):
                       else "studio-plugin" if fresh else "none")
         advice = (offline_advice(observer, info) or sync_advice(info, issues)) if bridge_up else None
         if observer.get("state") != "live":
-            observer = {k: observer[k] for k in ("state", "last_error") if observer.get(k)}
+            if observer.get("state") == "exited" and not observer.get("exit_reason"):
+                result.setdefault("warnings", []).append(f"{place}: the observer exited without recording a reason.")
+            observer = {k: observer[k] for k in ("state", "last_error", "exit_reason") if observer.get(k)}
         sync = {k: info.get(k) for k in ("state", "reason", "scripts", "outbound_paused", "pause_reason")
                 if info.get(k) not in (None, "")}
         if info.get("state") == "offline" and isinstance(heartbeat, (int, float)):
@@ -2195,8 +2247,9 @@ def play_request(a, path):
                "limit": a.get("limit"), "user": a.get("user")}
     if a.get("strict_apis") is True:
         request["strict_apis"] = True
-    if "asset_auth" in a:
-        request["asset_auth"] = a["asset_auth"]
+    for field in playtest.ASSET_FIELDS:
+        if field in a:
+            request[field] = a[field]
     for field in playtest.SCRIPTED + ("on",):
         if a.get(field) is not None:
             request[field] = a[field]
@@ -2364,7 +2417,16 @@ def play_place(game, a, *, captures=None, hold=None):
     key = game.place(a.get("place"))
     if source == "saved":
         path, origin, download = saved_place(game, key, captures=captures, hold=hold)
-        return path, key, origin, None, download
+        place_id = game.config["places"][key]["place_id"]
+        if not play_assets.positive_id(place_id):
+            raise ToolError("Invalid saved place identity")
+
+        def prepare_saved(job):
+            if download is not None:
+                download(job)
+            job.saved_asset_place_id = place_id
+
+        return path, key, origin, None, prepare_saved
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
     if source == "last":
@@ -2619,7 +2681,8 @@ FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
 PREVIEW_FIELDS = ("summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out", "last_step",
                   "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed", "asset_auth",
                   "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
-                  "place_source", "perf_id")
+                  "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_failures_truncated",
+                  "asset_scope", "asset_failures_reset")
 VIDEO_FIELDS = ("ok", "path", "frames", "fps", "duration_seconds", "requested_fps", "requested_frames",
                 "captured_frames", "error")
 PREVIEW_VALUE = 1500
@@ -2639,7 +2702,7 @@ def refused_assets(report):
                 counts[code] = detail["count"]
         elif isinstance(why, dict):
             counts[code] = sum(count for reason, count in list(why.items())[:64]
-                               if type(count) is int and re.search(rf"\b{code}\b", str(reason)[:200]))
+                               if type(count) is int and re.search(rf"(?<![0-9]){code}(?![0-9])", str(reason)[:200]))
     return counts
 
 
@@ -2662,6 +2725,8 @@ def play_hints(report, preload_steps=()):
         hints.append(PRELOAD_HINT)
     refused = refused_assets(report)
     if report.get("asset_auth") == "studio":
+        if report.get("asset_access", {}).get("reasons", {}).get("http_429"):
+            hints.append("Asset requests were rate limited (HTTP 429). Wait before retrying.")
         if refused["403"]:
             hints.append(ASSET_403_HINT.format(count=refused["403"]))
         if refused["401"]:
@@ -2669,6 +2734,13 @@ def play_hints(report, preload_steps=()):
     elif any(refused.values()) or report.get("render_incomplete") is True or (
             report.get("assets_failed") and isinstance(report.get("visual"), dict)):
         hints.append(ASSET_GUEST_HINT)
+        if report.get("asset_failure_run"):
+            hints.append('Use seed_assets with the same source, asset_auth="studio" and from_run=asset_failure_run. '
+                         'Only matching static assets are eligible. Keep asset_auth="studio" on the next Play.')
+    if report.get("asset_failures_truncated"):
+        hints.append("The failure log is partial. from_run selects only the recorded assets.")
+    if isinstance(report.get("visual"), dict) and report["visual"].get("first_frame_complete") is False:
+        hints.append("The first frame is incomplete. Try capture.wait_assets=true and inspect asset failures.")
     hints += video_hints(report)
     if hints:
         report["hints"] = hints
@@ -2726,7 +2798,7 @@ def capture_advice(steps):
                     f"takes {1 / every:.6g} a second. Both set the cadence, and no frame is repeated, dropped or "
                     f"interpolated to reconcile them. Remove every to record {fps:g} frames a second, or remove fps "
                     "to keep the cadence of every.")
-        rate = fps if real(fps) else 1 / every if real(every) else 30
+        rate = fps if real(fps) else 1 / every if real(every) else 15 if shot.get("preview") is True else 30
         count = times
         if real(duration):
             exact = duration * rate
@@ -2803,7 +2875,8 @@ def play_preview(report):
     visual = report.get("visual")
     if isinstance(visual, dict):
         brief = {key: visual[key] for key in ("frames", "frames_at_last_step", "directory", "png_pattern",
-                                              "captures_omitted", "missing", "comparison_counts")
+                                              "captures_omitted", "missing", "comparison_counts",
+                                              "first_frame_complete", "video_cost_ms")
                  if visual.get(key) is not None and len(compact_json(visual[key])) <= PREVIEW_VALUE}
         shots = visual.get("captures")
         if isinstance(shots, list) and shots:
@@ -2923,6 +2996,8 @@ def play_arguments(a):
     if "run_id" in a or "report_offset" in a or a.get("cancel") is True:
         if captures:
             raise ToolError("capture steps are only available when starting a new play_test")
+        if "asset_limit" in a or "reset_failed_assets" in a:
+            raise ToolError("Asset options are only available when starting a new play_test")
         for field in ("perf", "strict_apis", "asset_auth"):
             if a.get(field, False) is not False:
                 raise ToolError(f"{field} is only available when starting a new play_test")
@@ -3002,16 +3077,19 @@ def tool_play_test(game, a):
 
 def use_workspace_binary(root, request):
     from . import playtest
+    if os.environ.get("STUDIOWORKFLOW_PLAY_TEST"):
+        return
     binary = playtest.workspace_binary(root)
-    if binary.is_file() and not os.environ.get("STUDIOWORKFLOW_PLAY_TEST"):
+    if binary.is_file():
         request["_binary"] = str(binary)
 
 
-def start_play(request, finish=None, prepare=None, *, captures=None, seed_only=False):
+def start_play(request, finish=None, prepare=None, *, captures=None, seed_only=False, workspace=None):
     from . import playtest
     options = {"seed_only": True} if seed_only else {"captures": captures}
     # A cancellation during export or seeding must reach the job before its thread starts.
-    return playtest.Job(request, finish, prepare, before_start=lambda job: CALLS.on_give_up(job.abandon), **options)
+    return playtest.Job(request, finish, prepare, before_start=lambda job: CALLS.on_give_up(job.abandon),
+                        workspace=workspace, **options)
 
 
 def project_file(game, value, tool):
@@ -3033,7 +3111,7 @@ def tool_seed_assets(game, a):
     unknown = a.keys() - TOOLS["seed_assets"][2].keys()
     if unknown:
         raise ToolError(f"Unsupported seed_assets field: {min(map(str, unknown))}. It prepares assets and nothing else: "
-                        "no player, steps, scripts or asset IDs.")
+                        "no player, steps or scripts.")
     wait = play_wait(a)
     cancel = flag(a, "cancel")
     if "run_id" in a:
@@ -3058,16 +3136,19 @@ def tool_seed_assets(game, a):
         raise ToolError('seed_assets needs an explicit asset_auth="studio" (or asset_account="studio"): it reads the '
                         "assets with the access of the Studio account signed in on this computer")
     file, source = options.get("file"), options.get("source")
-    if (file is None) == (source is None) or (file is None and source != "saved"):
+    if ("file" in options) == ("source" in options) or (file is None and source != "saved"):
         raise ToolError('seed_assets needs one source: file (a place file inside this workspace) or source="saved" '
                         "(the version last saved to Roblox)")
+    try:
+        selection = play_assets.selection(game.root, options)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
     area = None
     if file is not None:
         project_file(game, file, "seed_assets")
     else:
         if game.state != Path(game.root) / ".studio-workflow":
             raise ToolError("Capture state must belong to this workspace")
-        # Authorized assets are cached by the file's path, so this prepares the copy a capture run plays.
         area = playtest.CaptureArea(game.state / "captures")
     root = Path(game.root).resolve()
     with play_slot(root) as started:
@@ -3079,7 +3160,7 @@ def tool_seed_assets(game, a):
             path, _, origin, _, prepare = play_place(game, place, captures=area, hold=held)
             if CALLS.gave_up():
                 raise ToolError("seed_assets was cancelled")
-            request = {"file": str(path), "asset_auth": "studio"}
+            request = {"file": str(path), **selection, **{k: options[k] for k in playtest.ASSET_FIELDS if k in options}}
             use_workspace_binary(game.root, request)
 
             def finish(job):
@@ -3087,7 +3168,7 @@ def tool_seed_assets(game, a):
                 if origin is not None and job.result is not None:
                     job.result["place_source"] = origin
 
-            job = start_play(request, finish, prepare, seed_only=True)
+            job = start_play(request, finish, prepare, seed_only=True, workspace=root)
         except (ValueError, RuntimeError, OSError) as error:
             raise ToolError(str(error)) from error
         finally:
@@ -3217,7 +3298,7 @@ def start_kiu_play(game, a, *, visual=None):
         recording = video_request(a) if captures else None
         if captures:
             request["capture_dir"] = str(captures.new_run())
-        job = start_play(request, finish, prepare, captures=captures)
+        job = start_play(request, finish, prepare, captures=captures, workspace=game.root)
         if recording:
             job.recording = {**recording, "folder": request["capture_dir"]}
         return job
@@ -3786,6 +3867,11 @@ PLACE = {"place": {**S, "description": "place alias (optional with one place); w
 CONFIRM = {"confirm": {**B, "description": "true only when the user explicitly asked for this action"}}
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
+ASSET_OPTIONS = {
+    "asset_limit": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ASSETS,
+                    "description": "Maximum static assets for asset_auth=studio. Defaults to 16384."},
+    "reset_failed_assets": {**B, "description": "Clear identifiable cached public HTTP 401/403 failures only. Studio reauthorizes and reports zero removals."},
+}
 REPLICATION = {
     **O, "required": ["mode", "clients"], "additionalProperties": False,
     "description": "Start with file, replication and steps. Only a catalog accepts place for workspace routing. "
@@ -3849,14 +3935,16 @@ TOOLS = {
                "startup": {**B, "description": "also start the sync bridge at login"}}),
     "update": (tool_update, "After a version warning, an authorized update reinstalls this game's Studio plugin and "
                "skill copy and restarts the sync bridge. A changed plugin loads on the next place open. "
-               "Leave active Play running.", {**PLACE, "restart": B}),
+               "Leave active Play running. For native binaries only, use binaries=true and confirm=true after "
+               "explicit approval. This can download or build executables and leaves the plugin, skills and bridge alone.",
+               {**PLACE, "restart": B, "binaries": B, "confirm": B}),
     "status": (tool_status, "Start here. Per place: connection (Team Create observer / Studio plugin / none), sync state, "
                "collaborators with the script and line each is editing, last write, sync issues. connection reads the "
                "observer's own state and sync reads the bridge's heartbeat, so an observer can be live while the sync "
                "is offline: next then says which of the two it is and what to call, and sync.heartbeat_age_seconds how "
                "long ago anything called in. next also says why a connected sync sends nothing (Play, inventory still "
                "arriving, paused, blocked files); sync_issues end with the call that settles each file; version is "
-               "this server's and warnings name an older bridge, plugin or observer.", {**PLACE}),
+               "this server's. Check binaries for stale executables and encoder for local FFmpeg discovery.", {**PLACE}),
     "connect": (tool_connect, "Join the place's Team Create session WITHOUT Roblox Studio (light observer): scripts sync to "
                 "local files and the live DataModel tools work. Uses the account signed in to Studio. Refuses while Roblox "
                 "Studio has the place open: take_over=true DISCONNECTS that Studio (the user loses their session there), so "
@@ -4067,8 +4155,8 @@ TOOLS = {
                   "run: local DataStores only, HTTP off unless allow_http (public internet only), never saves or "
                   "publishes. profile keeps one player's local saves between runs (reset_profile wipes it; another user "
                   "needs another profile); user = Roblox username or UserId to simulate (nobody is signed in). "
-                  'asset_auth="studio" loads assets with the access of the Studio account signed in on this computer, '
-                  "for assets only: the player stays the guest or that simulated user, and it refuses allow_http and "
+                  'asset_auth="studio" checks saved static assets on demand with the local Studio account. '
+                  "The player stays the guest or that simulated user. This option refuses allow_http and "
                   'seeds (asset_account="studio" is the same option; give one). Without it assets load without an '
                   "account and private ones are refused: asset_note, asset_access and hints say what was missing and "
                   "what to do. seed_from_real (with profile + user) first "
@@ -4088,10 +4176,11 @@ TOOLS = {
                   "add up to at most 1.5 billion pixels (27 s of 1280x720 "
                   "at 60 fps), counted on the scaled viewport before a region is cropped. "
                   "Without fps the step's every sets the cadence (fps = 1/every, 30 "
-                  "by default). An fps and an every that disagree are refused with the numbers: no frame is repeated, "
+                  "by default or 15 in preview). An fps and an every that disagree are refused with the numbers: no frame is repeated, "
                   "dropped or interpolated. Video steps are adjacent, share one fps and take one device, mode play and "
                   "no compare (a comparison is its own run, against frame 1 to 100 of its reference). With a video "
-                  "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default. wait (45 s "
+                  "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default unless "
+                  "wait_assets adds a first-frame wait. Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
                   "by default) is how long this call waits, not a limit of the run. A render can outlast wait: poll "
                   "the run_id, whose "
                   "video.png_files counts the frames written so far. In a run that also takes ordinary PNGs that "
@@ -4144,9 +4233,10 @@ TOOLS = {
                    "allow_http": B, "profile": S, "reset_profile": B, "limit": N, "seed_from_real": B,
                    "user": {**S, "description": "Roblox username or UserId to simulate (a negative ID is a local test "
                                                 "player). Nobody is signed in."},
+                   **ASSET_OPTIONS,
                    "asset_auth": {**S, "enum": ["studio"],
-                                  "description": "New run only. Assets load with the access of the Studio account signed "
-                                                 "in on this computer. The player is not signed in. Not with allow_http, "
+                                  "description": "New run only. Checks saved static IDs on demand with local Studio access. "
+                                                 "Scripts cannot extend the scope. The player stays signed out. Not with allow_http, "
                                                  "seed or seed_from_real."},
                    "asset_account": {**S, "enum": ["studio"],
                                      "description": "Another name for asset_auth. Give one of them. Two values that "
@@ -4157,7 +4247,9 @@ TOOLS = {
                    "steps": {"type": "array", "items": O, "description": 'With replication, use only run or numeric wait as described there. '
                              'Shared Play actions include click (text, path or [x,y]), click_3d (Workspace path), '
                              'capture: true or {focus, yaw, pitch, padding, from, at, hud, region:[x,y,w,h], element, scale, compare, '
-                             'video, fps, duration}. Use file or source=saved. PNG-only steps take up to 100 frames a run. '
+                             'video, fps, duration, preview, wait_assets}. Use file or source=saved. PNG-only steps take up to 100 frames a run. '
+                             'wait_assets is boolean (true allows 30 seconds) or seconds in (0,30]. For video, preview=true '
+                             'defaults to 15 fps and scale 0.5 while preserving explicit cadence and scale. '
                              'capture.video=true with fps (0.1–60 per second of game time) and duration (game seconds, up to 30) '
                              'or step times (frames, up to 1800) also writes an MP4; every must equal 1/fps or be left out. '
                              'A run holds up to 1800 frames and 30 s of video in all, its PNG-only frames '
@@ -4172,8 +4264,9 @@ TOOLS = {
                    "until": {**S, "description": "Luau condition that ends the run, e.g. workspace:GetAttribute('Wave') >= 5"},
                    "speed": {"description": '"max" (default) or game seconds per real second (1 = real time)'},
                    "real_seconds": {**N, "description": "scripted run: the most real time each run takes (default 45, also "
-                                                        "for PNG-only captures, or 600 when a step records video; max 600); "
-                                                        "the report then comes by run_id when it outlasts wait"},
+                                                        "for PNG-only captures, or 600 when a step records video; max 600). "
+                                                        "Explicit wait_assets extends the PNG default up to that cap. "
+                                                        "Poll by run_id if it outlasts wait."},
                    "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
                             "description": "seconds this call waits for the report before answering run_id (default 45, "
                                                 "for PNG and video runs alike; it does not limit the run, real_seconds "
@@ -4194,9 +4287,11 @@ TOOLS = {
                     "file names with the access of the Studio account signed in on this computer and keeps them in this "
                     'workspace\'s cache. Needs an explicit asset_auth="studio" and one source: file, a place file inside '
                     'this workspace, or source="saved", the version last saved to Roblox (needs the Open Cloud key). '
-                    "Takes no player, steps, scripts or asset IDs. Reply: ok (false when some assets stayed out), "
+                    "Use ids or from_run to select a subset. Each selected asset still requires static membership and "
+                    "current permission. Takes no player, steps or scripts. Reply: ok (false when some assets stayed out), "
                     "asset_access (total, authorized, failed, and per reason such as http_403 a count with up to 8 "
-                    "sample IDs; truncated when there are more), asset_note and hints saying what to do. Then run "
+                    "sample IDs; truncated when there are more), asset_scope (time_limit and byte_limit counts), "
+                    "asset_note and hints saying what to do. Then run "
                     'play_test on the same file or source with asset_auth="studio": the preparation gives a guest run '
                     "no access. Waits up to wait s, then answers running + run_id: call again with that run_id (and the "
                     "same place) for the report, or with cancel=true.",
@@ -4204,6 +4299,12 @@ TOOLS = {
                      "source": {**S, "enum": ["saved"], "description": "the version last saved to Roblox"},
                      "asset_auth": {**S, "enum": ["studio"], "description": "Required: this or asset_account."},
                      "asset_account": {**S, "enum": ["studio"], "description": "Another name for asset_auth. Give one of them."},
+                     **ASSET_OPTIONS,
+                     "ids": {**A, "minItems": 1, "maxItems": play_assets.MAX_ASSETS,
+                             "items": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ID},
+                             "description": "Positive static asset IDs. Omit from_run."},
+                     "from_run": {**S, "pattern": "^run-[a-f0-9]{24}$",
+                                  "description": "Exact asset_failure_run from this workspace. Omit ids."},
                      "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
                               "description": "seconds this call waits for the report before answering run_id (default 45)"},
                      "run_id": {**S, "description": "the ID a seed_assets call answered: read its report or cancel it"},

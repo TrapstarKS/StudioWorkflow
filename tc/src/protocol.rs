@@ -176,6 +176,14 @@ impl Bridge {
         Ok(())
     }
 
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     // each Team Create connection is a new observer session for the bridge
     pub fn new_session(&mut self) {
         self.sessions += 1;

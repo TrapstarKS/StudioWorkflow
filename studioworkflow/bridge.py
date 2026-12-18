@@ -196,6 +196,29 @@ def path_collision_key(path: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", path).casefold())
 
 
+def _script_guid(path, metadata):
+    guid = metadata.get("script_guid")
+    if "~g" not in path and "script_guid" not in metadata:
+        return None
+    match = re.fullmatch(r"[^~]+~g([0-9a-f]{32})\.(?:(?:local|legacy|server|client|plugin)\.)?luau", path)
+    if (not match or guid != match[1] or guid == "0" * 32 or metadata.get("ambiguous") is not False
+            or not isinstance(metadata.get("instance_id"), str) or not metadata["instance_id"]
+            or "package" in metadata):
+        raise ValueError("Unverified script GUID or filename")
+    return guid
+
+
+def _delivery_guid(connection, operation):
+    if "~g" not in operation["path"]:
+        return None
+    record = connection.execute("SELECT metadata,source FROM scripts WHERE place=? AND path=?",
+                                (operation["place"], operation["path"])).fetchone()
+    metadata = json.loads(record["metadata"]) if record else {}
+    if not record or metadata.get("instance_id") != operation["instance_id"] or record["source"] != operation["baseline"]:
+        raise ValueError("Script identity or baseline changed before delivery")
+    return _script_guid(operation["path"], metadata)
+
+
 def inside(root: Path, relative: str, directories: dict | None = None) -> Path:
     """Refused when a symlink or junction resolves it outside root.
 
@@ -306,6 +329,98 @@ def read_mirror(path: Path) -> str | None:
         return read_text(path)
     except UnicodeDecodeError:
         return None
+
+
+_TC_EXITS = {"stop_requested", "signal", "duplicate_login", "studio_open", "universe_lookup_failed",
+             "panic", "unrecorded"}
+_TC_ERRORS = {"join_failed", "join_timeout", "session_lost", "panic", "universe_lookup_failed",
+              "observer_exited_without_reason"}
+
+
+def _observer_record(state, alias, place_id):
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate observer field")
+        return result
+
+    path = state / f"tc-{alias}.json"
+    if is_link(state) or is_link(path):
+        return None
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1_048_576:
+        return None
+    raw = read_text(path)
+    record = json.loads(raw, object_pairs_hook=unique_fields) if raw else None
+    if (not isinstance(record, dict) or record.get("alias") != alias or record.get("place_id") != place_id
+            or type(record.get("place_id")) is not int or record.get("lifetime_lock") is not True
+            or type(record.get("pid")) is not int or not 0 < record["pid"] <= 0xffffffff
+            or type(record.get("started")) not in (int, float) or not 0 < record["started"] < math.inf
+            or type(record.get("epoch")) is not int or record["epoch"] < 0
+            or not isinstance(record.get("session"), str)
+            or not re.fullmatch(rf"tc{record['pid']:x}[0-9a-f]{{1,16}}-s[0-9]{{1,20}}", record["session"])):
+        return None
+    return path, raw, record
+
+
+def _observer_diagnostics(state, alias, place_id, session):
+    if not session or not session["session"].startswith("tc"):
+        return {}
+    try:
+        found = _observer_record(state, alias, place_id)
+        if found:
+            record = found[2]
+            if record["session"] == session["session"] and record["epoch"] == session["epoch"]:
+                return {key: record[key] for key, choices in (("last_error", _TC_ERRORS), ("exit_reason", _TC_EXITS))
+                        if isinstance(record.get(key), str) and record[key] in choices}
+    except (OSError, ValueError, RecursionError, OverflowError):
+        pass
+    return {}
+
+
+def _record_unexpected_exit(state, alias, place_id):
+    """A stale heartbeat alone cannot establish that the observer exited."""
+    guard = state / f"tc-{alias}.observer.lock"
+    if is_link(state) or is_link(guard) or not guard.is_file() or not (state / f"tc-{alias}.json").is_file():
+        return
+    with guard.open("r+b") as stream:
+        try:
+            lock_file(stream, blocking=False)
+        except BlockingIOError:
+            return
+        found = _observer_record(state, alias, place_id)
+        if not found:
+            return
+        path, raw, record = found
+        if record.get("state") not in ("live", "joining", "starting", "reconnecting"):
+            return
+        from .mcp import process_matches, valid_process_record
+        if not valid_process_record(record) or process_matches(record):
+            return
+        detected = time.time()
+        terminal = {key: record[key] for key in ("alias", "place_id", "pid", "started", "exe", "mode",
+                                                "session", "epoch", "lifetime_lock", "updated") if key in record}
+        terminal.update(state="exited", exit_reason="unrecorded", last_error="observer_exited_without_reason",
+                        exit_detected_at=detected)
+        atomic_write(path, json.dumps(terminal, indent=2), previous=raw)
+        stamp = time.strftime("%H:%M:%S UTC", time.gmtime(detected))
+        line = (f"[{int(detected)} {stamp}] pid={record['pid']} session={record['session']} "
+                "exit_reason=unrecorded (detected)\n").encode("ascii")
+        for log in (path.with_suffix(".log"), path.with_suffix(".recent.log")):
+            if is_link(log):
+                continue
+            try:
+                if log.exists():
+                    info = log.stat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        continue
+                    if info.st_size + len(line) > 1_048_576:
+                        log.replace(log.with_suffix(".previous.log"))
+                with log.open("ab") as target:
+                    target.write(line)
+                break
+            except OSError:
+                continue
 
 
 def read_ahead(pool, reads, window=64):
@@ -673,6 +788,7 @@ class Workspace:
                 raise ValueError("Stale observer epoch; start a fresh snapshot")
             if epoch > current["epoch"]:
                 self.invalidate_inventory(connection, place, "Observer epoch advanced")
+                connection.execute("UPDATE file_identities SET session='' WHERE place=? AND path LIKE '%~g%'", (place,))
                 connection.execute("UPDATE sessions SET epoch=? WHERE place=?", (epoch, place))
             now = time.time()
             self.maintain_operations(connection, now, place)
@@ -833,13 +949,15 @@ class Workspace:
         if operations and self.outbound_pause(connection, place)["paused"]:
             raise ValueError("Outbound delivery is paused")
         for job in operations:
-            valid = connection.execute("""SELECT 1 FROM operations
+            valid = connection.execute("""SELECT place,path,instance_id,
+                    CASE WHEN path LIKE '%~g%' THEN baseline END AS baseline FROM operations
                 WHERE id=? AND place=? AND session=? AND epoch=? AND state='delivered'
                 AND COALESCE(activity_at,delivered_at,created)>=?""", (
                     job["id"], place, current["session"], current["epoch"], now - OPERATION_TIMEOUT_SECONDS,
                 )).fetchone()
             if not valid:
                 raise ValueError("Unknown or expired operation transfer")
+            _delivery_guid(connection, valid)
         # As on the first heartbeat, the write pause does not block read-only exports.
         for export in response.get("package_exports", ()):
             valid = connection.execute("""SELECT 1 FROM package_exports
@@ -883,7 +1001,7 @@ class Workspace:
         session = connection.execute("SELECT session,epoch,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
         if not session or record["metadata"].get("ambiguous"):
             return
-        if snapshot and session["protocol_version"] >= 2:
+        if snapshot and session["protocol_version"] >= 2 and not record["metadata"].get("script_guid"):
             obsolete = connection.execute("""SELECT id FROM operations WHERE place=? AND path=? AND session<>?
                 AND (state='uncertain' OR (state='applied' AND observed=0))""",
                 (place, record["path"], session["session"])).fetchall()
@@ -896,6 +1014,8 @@ class Workspace:
             AND instance_id=? AND (state IN ('delivered','uncertain','expired') OR (state='applied' AND observed=0)) ORDER BY created""",
             (place, record["path"], session["session"], record["metadata"].get("instance_id", ""))).fetchall()
         for operation in operations:
+            if record["metadata"].get("script_guid") and operation["epoch"] != session["epoch"]:
+                continue
             if operation["state"] == "expired" and json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced"):
                 continue
             if record["source"] == operation["source"]:
@@ -939,6 +1059,11 @@ class Workspace:
         path = safe_relative(record["path"])
         if not path.endswith(".luau") or not isinstance(record["source"], str):
             raise ValueError("Expected a Luau source record")
+        metadata = record.get("metadata", {})
+        if "~" in path and not _script_guid(path, metadata) and not metadata.get("ambiguous"):
+            raise ValueError("Ordinal paths must remain ambiguous")
+        if "script_guid" in metadata and "~" not in path:
+            raise ValueError("Script GUID requires an identified filename")
         native = record.get("native_path")
         return {
             "path": path, "source": record["source"],
@@ -981,6 +1106,10 @@ class Workspace:
         replaced_identity = bool(identity and session and identity["session"] == session["session"]
                                  and identity["instance_id"] != record["metadata"].get("instance_id", "")
                                  and (held or (base and local != base["source"])))
+        if record["metadata"].get("script_guid") and (held or (base and local != base["source"])):
+            # Even identical sources cannot establish a pending edit's owner after reconnect.
+            replaced_identity = (not identity or not session or identity["session"] != session["session"]
+                                 or identity["instance_id"] != record["metadata"]["instance_id"])
         if local is not None and local != record["source"]:
             self.archive(connection, local)
         if not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
@@ -1211,6 +1340,17 @@ class Workspace:
     def validate_records(self, connection, place, records, deleted=(), snapshot=False):
         # SQLite rollback cannot undo file writes if a later record grows past the limit.
         normalized = [self._validated_record(record) for record in records]
+        guids = set()
+        for record in normalized:
+            guid = record["metadata"].get("script_guid")
+            if guid:
+                if guid in guids:
+                    raise ValueError("Duplicate script GUID")
+                guids.add(guid)
+        if guids:
+            session = connection.execute("SELECT session,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
+            if not session or not session["session"].startswith("tc") or session["protocol_version"] < 3:
+                raise ValueError("Identified scripts require a Team Create observer")
         incoming = {}
         for path in chain((record["path"] for record in normalized), deleted):
             if incoming.setdefault(path_collision_key(path), path) != path:
@@ -1220,8 +1360,11 @@ class Workspace:
         if incoming and not snapshot:
             for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,)):
                 path = row["path"]
-                if incoming.get(path_collision_key(path), path) != path:
+                replacement = incoming.get(path_collision_key(path))
+                if replacement is not None and replacement != path:
                     raise ValueError("Case-insensitive file collision; batch not activated")
+                if guids and replacement is None and "~g" in path and path.split("~g", 1)[1].split(".", 1)[0] in guids:
+                    raise ValueError("Duplicate script GUID")
         return normalized
 
     def apply_changes(self, connection, place, records, deleted=()):
@@ -1396,6 +1539,14 @@ class Workspace:
                         raise DeliveryNeedsSync()
                     if row:
                         job = dict(row)
+                        try:
+                            guid = _delivery_guid(connection, row)
+                        except ValueError:
+                            connection.execute("UPDATE operations SET state='rejected',completed_at=?,result=? WHERE id=?",
+                                               (time.time(), json.dumps({"write_attempted": False,
+                                                "message": "Script identity or baseline changed"}), row["id"]))
+                            job = None
+                    if row and job is not None:
                         large = len(json.dumps(job, ensure_ascii=False).encode()) > 600000
                         if large and payload.get("operation_chunks") is not True:
                             transport_issues.append(row["path"] + ": Reopen Studio to load the installed plugin with large-source support")
@@ -1407,6 +1558,8 @@ class Workspace:
                                 serialized = json.dumps({"baseline": row["baseline"], "source": row["source"]}, ensure_ascii=False)
                                 job = {key: row[key] for key in ("id", "path", "instance_id")}
                                 job["chunks"] = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
+                            if guid:
+                                job.update(script_guid=guid, session=session_id, epoch=current["epoch"])
                             jobs.append(job)
                             connection.execute("UPDATE operations SET state='delivered',delivered_at=?,activity_at=? WHERE id=?",
                                                (time.time(), time.time(), row["id"]))
@@ -1436,11 +1589,12 @@ class Workspace:
                     raise ValueError("Operation transfer requires a complete snapshot in Edit mode")
                 if current["protocol_version"] < self.config.get("minimum_observer_protocol", 1):
                     raise ValueError("Restart Studio to load the required observer protocol")
-                operation = connection.execute("SELECT baseline,source FROM operations WHERE id=? AND place=? AND session=? AND epoch=? AND state='delivered'",
+                operation = connection.execute("SELECT * FROM operations WHERE id=? AND place=? AND session=? AND epoch=? AND state='delivered'",
                                                (payload["id"], place, session_id, current["epoch"])).fetchone()
                 if not operation:
                     raise ValueError("Unknown or expired operation transfer")
-                serialized = json.dumps(dict(operation), ensure_ascii=False)
+                _delivery_guid(connection, operation)
+                serialized = json.dumps({key: operation[key] for key in ("baseline", "source")}, ensure_ascii=False)
                 total = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
                 position = payload["position"]
                 if type(position) is not int or not 1 <= position <= total:
@@ -1454,6 +1608,8 @@ class Workspace:
                                                (payload["id"], place, session_id)).fetchone()
                 if not operation or operation["state"] not in ("delivered", "uncertain", "applied", "rejected", "expired"):
                     return reply({"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])})
+                if "~g" in operation["path"] and operation["epoch"] != current["epoch"]:
+                    return reply({"ok": True, "terminal": True, "snapshot_required": True})
                 if operation["state"] == "expired" and (json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced") or not operation["delivered_at"]):
                     return reply({"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])})
                 outcome = payload["outcome"]
@@ -1689,6 +1845,7 @@ class Workspace:
                            for metadata in (json.loads(row["metadata"]) for row in rows))
             result[name] = {
                 **readiness, "scripts": len(rows), "transport": "local-plugin",
+                **_observer_diagnostics(self.state, name, self.config["places"][name]["place_id"], session),
                 "editable_scripts": eligible if state == "ready" and not pause["paused"] else 0,
                 "ambiguous_scripts": len(rows) - eligible,
                 "last_full_snapshot": session["last_snapshot"] if session else None,
@@ -1986,6 +2143,10 @@ class Workspace:
                                     hint=f"rebase --place {place} --path {path}")
             identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?", (place, path)).fetchone()
             identity_changed = bool(identity and (identity["session"] != session["session"] or identity["instance_id"] != metadata["instance_id"]))
+            if "~" in path:
+                if (not _script_guid(path, metadata) or not identity or identity_changed
+                        or not session["session"].startswith("tc") or session["protocol_version"] < 3):
+                    raise ValueError("Script identity changed; verify the duplicate and rebase explicitly")
             source_changed = base["source"] != record["source"]
             if (identity_changed or source_changed) and not force:
                 diagnostic = source_diagnostic(base["source"], local, record["source"], identity_changed=identity_changed)
@@ -2454,8 +2615,9 @@ class Workspace:
             if self.operation_columns is None:
                 self.operation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(operations)")}
             hash_column = "source_hash" if "source_hash" in self.operation_columns else "NULL AS source_hash"
+            epoch_column = "epoch" if "epoch" in self.operation_columns else "NULL AS epoch"
             row = connection.execute("SELECT id,place,path,state,result,delivered_at,activity_at,completed_at,observed,session,instance_id,"
-                                     + hash_column + " FROM operations WHERE id=?", (operation_id,)).fetchone()
+                                     + epoch_column + "," + hash_column + " FROM operations WHERE id=?", (operation_id,)).fetchone()
             if not row:
                 raise ValueError("Unknown operation")
             result = dict(row)
@@ -2468,9 +2630,11 @@ class Workspace:
                 self.operation_hashes[operation_id] = requested_hash
             result["requested_sha256"] = requested_hash
             session, instance_id = result.pop("session"), result.pop("instance_id")
+            operation_epoch = result.pop("epoch")
             result["result"] = json.loads(result["result"])
             if result["state"] == "applied" and result["observed"]:
-                remote = connection.execute("""SELECT s.hash,s.updated,s.metadata,c.session FROM scripts s
+                epoch = ",c.epoch" if "~g" in result["path"] else ""
+                remote = connection.execute(f"""SELECT s.hash,s.updated,s.metadata,c.session{epoch} FROM scripts s
                     LEFT JOIN sessions c ON c.place=s.place WHERE s.place=? AND s.path=?""",
                                             (result["place"], result["path"])).fetchone()
                 metadata = json.loads(remote["metadata"]) if remote else {}
@@ -2478,6 +2642,7 @@ class Workspace:
                     result["current_sha256"] = remote["hash"]
                     result["current_observed_at"] = remote["updated"]
                 same_identity = bool(remote and remote["session"] == session and
+                                     (not epoch or remote["epoch"] == operation_epoch) and
                                      not metadata.get("ambiguous") and metadata.get("instance_id") == instance_id)
                 result["current_identity_matches"] = same_identity
                 if same_identity:
@@ -2562,13 +2727,22 @@ class Workspace:
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
         matching, differing, missing_local, groups = 0, [], [], {}
+        identified = 0
         for row in rows:
             metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+            if metadata.get("script_guid"):
+                identified += 1
             if metadata.get("ambiguous"):
-                segment = next((part for part in row["path"].split("/") if re.search(r"~\d+(\.|$)", part)), None)
-                prefix = row["path"].split(segment)[0] if segment else ""
-                name = re.sub(r"~\d+(\..*)?$", "", segment or row["path"])
-                group = groups.setdefault(prefix + name, {"name": name, "parent": prefix.rstrip("/") or "(root)", "scripts": []})
+                parts = row["path"].split("/")
+                index = next((i for i, part in enumerate(parts) if re.search(r"~\d+(\.|$)", part)), len(parts) - 1)
+                parent = "/".join(parts[:index]) or "(root)"
+                name = re.sub(r"~\d+(\..*)?$", "", parts[index])
+                root = parts[0].split("~", 1)[0]
+                category = ("active_code" if root in {"ReplicatedStorage", "ServerScriptService", "ReplicatedFirst",
+                                                       "StarterPlayer", "StarterGui", "StarterPack", "Workspace"}
+                            else "storage" if root == "ServerStorage" else "other")
+                group = groups.setdefault((parent, name), {"name": name, "parent": parent, "category": category,
+                                                          "scripts": []})
                 group["scripts"].append(row["path"])
             try:
                 local = read_text(self.work_file(place, row["path"]))
@@ -2586,9 +2760,18 @@ class Workspace:
         observed = {row["path"] for row in rows}
         local_only = sorted(path.relative_to(files).as_posix() for path in files.rglob("*.luau")
                             if path.is_file() and path.relative_to(files).as_posix() not in observed) if files.is_dir() else []
-        ambiguous = [{**group, "suggestion": f"Rename the siblings named {group['name']!r} under {group['parent']} so each "
-                      "name is unique (in Studio or with set_properties Name); until then these scripts do not sync"}
-                     for group in groups.values()]
+        categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
+        ambiguous = []
+        for category, totals in categories.items():
+            for group in groups.values():
+                if category != group["category"]:
+                    continue
+                totals["groups"] += 1
+                totals["scripts"] += len(group["scripts"])
+                if len(ambiguous) < limit:
+                    ambiguous.append({**group, "scripts": group["scripts"][:limit], "script_count": len(group["scripts"]),
+                                      "suggestion": f"Rename the siblings named {group['name']!r} under {group['parent']} "
+                                      "in Studio after checking their references. Ordinal paths cannot receive edits."})
         return {
             "place": place, "state": status.get("state"), "inventory": inventory,
             "in_sync": status.get("state") == "ready" and not differing and not local_only and not missing_local,
@@ -2597,8 +2780,11 @@ class Workspace:
             "local_only": local_only[:limit], "local_only_count": len(local_only),
             "missing_local": missing_local[:limit], "missing_local_count": len(missing_local),
             # The list has one entry per group of same-named siblings, hence two counts.
-            "ambiguous": ambiguous[:limit], "ambiguous_groups": len(ambiguous),
+            "ambiguous": ambiguous, "ambiguous_groups": len(groups),
             "ambiguous_scripts": sum(len(group["scripts"]) for group in groups.values()),
+            "ambiguous_by_category": categories, "guid_identified_scripts": identified,
+            "category_note": "Location suggests review priority only. Active code may be unused. ServerStorage can "
+                             "contain live dependencies as well as possible backups.",
             "note": "Compared with the last observed place source; differing files that are waiting or pending are "
                     "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
                     "sent until a rebase binds them, and local_only files are not in the place at all.",
@@ -2806,11 +2992,19 @@ def serve(workspace: Workspace):
     workspace.pool_connections()
     def maintenance():
         fingerprints = {}
+        observer_check = 0
         last_checkpoint = 0
         last_full_scan = 0
         live = False
         while True:
             settling = None
+            if time.monotonic() >= observer_check:
+                observer_check = time.monotonic() + 5
+                for alias, config in workspace.config["places"].items():
+                    try:
+                        _record_unexpected_exit(workspace.state, alias, config["place_id"])
+                    except (OSError, ValueError, RuntimeError, ImportError, OverflowError):
+                        pass
             try:
                 changed = workspace.archive_local_changes(fingerprints)
                 # Hashing every script each second takes about a CPU core on large games. Changed and

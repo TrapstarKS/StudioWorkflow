@@ -24,7 +24,7 @@ use kiu_engine::Emulation;
 use kiu_engine::PlayIdentity;
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -165,7 +165,6 @@ pub struct Device {
 }
 
 pub struct Plan {
-    incomplete_assets: bool,
     video: Option<video::Plan>,
     strict_apis: bool,
     perf: Option<perf::Options>,
@@ -543,7 +542,6 @@ impl Plan {
             Some(PathBuf::from(request["capture_dir"].as_str().ok_or("capture_dir required; update StudioWorkflow")?))
         } else { None };
         Ok(Plan {
-            incomplete_assets: false,
             video,
             strict_apis,
             perf,
@@ -1594,6 +1592,38 @@ fn asset_reason(text: &str) -> String {
     format!("{prefix}{reason}")
 }
 
+// The ids one report lists as failed. A place names at most this many.
+const MAX_FAILED: usize = 16384;
+
+// `Image "rbxassetid://123" failed to load in "Hud": http 403`
+fn failed_asset(text: &str) -> Option<u64> {
+    let (head, _) = text.split_once("\" failed to load in \"")?;
+    kiu_mesh::asset_id(head.split_once('"')?.1).filter(|id| (1..=i64::MAX as u64).contains(id))
+}
+
+/// The failed asset ids of a Play that asked without an account, at the top of its report, for a
+/// later request of only those. Absent when none failed.
+pub fn asset_failures<'a>(logs: impl IntoIterator<Item = &'a PlayLog>, report: &mut Value) {
+    let mut failed = BTreeMap::new();
+    let mut lost = false;
+    for log in logs {
+        lost |= log.failed_lost;
+        for (&id, reason) in &log.failed {
+            if failed.len() < MAX_FAILED || failed.contains_key(&id) {
+                failed.entry(id).or_insert(reason.as_str());
+            } else {
+                lost = true;
+            }
+        }
+    }
+    if failed.is_empty() && !lost {
+        return;
+    }
+    let rows: Vec<Value> = failed.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect();
+    report["asset_failures"] = Value::Array(rows);
+    report["asset_failures_truncated"] = json!(lost);
+}
+
 enum LogMode<'a> {
     Plain { player: &'a str, probe: Option<&'a engine::Wrapped> },
     Scripted { players: &'a [Player], now: f64 },
@@ -1639,6 +1669,9 @@ pub struct PlayLog {
     pub assets: usize,
     reasons: Map<String, Value>,
     reasons_dropped: usize,
+    // Each failed asset id with its first reason.
+    failed: BTreeMap<u64, String>,
+    failed_lost: bool,
     pub refused: usize,
     pub problems: engine::Problems,
     prints: Option<Prints>,
@@ -1691,6 +1724,7 @@ impl PlayLog {
         Self {
             cursor: 0, gap: false, signals: Vec::new(), signal_bytes: 0, signals_lost: 0,
             kicked: Vec::new(), kicks_seen: 0, kicks_lost: 0, assets: 0, reasons: Map::new(), reasons_dropped: 0,
+            failed: BTreeMap::new(), failed_lost: false,
             refused: 0, problems: engine::Problems::new(limit), prints: full.then(Prints::default),
             muted: None, fault: None,
         }
@@ -1775,6 +1809,13 @@ impl PlayLog {
         if asset_failure(line) {
             self.assets += 1;
             let reason = asset_reason(&line.text);
+            if let Some(id) = failed_asset(&line.text) {
+                if self.failed.len() < MAX_FAILED || self.failed.contains_key(&id) {
+                    self.failed.entry(id).or_insert_with(|| reason.clone());
+                } else {
+                    self.failed_lost = true;
+                }
+            }
             if let Some(count) = self.reasons.get_mut(&reason) {
                 *count = json!(count.as_u64().unwrap_or(0) + 1);
             } else if self.reasons.len() < 64 {
@@ -2898,7 +2939,9 @@ fn reconcile_comparisons(
     }
 }
 
-fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage) -> Result<Played, String> {
+fn play_once(
+    plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage, assets_failed: &dyn Fn() -> bool,
+) -> Result<Played, String> {
     let startup = Instant::now();
     let shared = Shared::new(Model::new(doc, None));
     {
@@ -2930,8 +2973,12 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         ..Default::default()
     })?;
     let play_ms = startup.elapsed().as_millis();
+    let mut visual = plan.session(device, startup);
+    if let Some(session) = &mut visual {
+        session.incomplete_assets = assets_failed();
+    }
     let mut run = Run {
-        visual: plan.session(device, startup),
+        visual,
         plan,
         players: &stage.players,
         shared: shared.clone(),
@@ -3032,8 +3079,11 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
         _ if idle => format!("ran its {} s", plan.seconds),
         _ => "steps done".to_string(),
     };
+    // Asked once the Play is over: an asset can fail at any point of it.
+    let incomplete_assets = assets_failed();
     if let Some(visual) = &mut run.visual {
-        let incomplete = plan.incomplete_assets || run.log.assets > 0 || visual.shots.iter().any(|s| !visual::complete(s));
+        visual.incomplete_assets = incomplete_assets;
+        let incomplete = incomplete_assets || run.log.assets > 0 || visual.shots.iter().any(|s| !visual::complete(s));
         if incomplete || run.log.incomplete() {
             let reason = if incomplete { "candidate_assets" } else { "incomplete_log" };
             reconcile_comparisons(&mut visual.shots, &mut steps, &mut failed, &mut stopped, reason);
@@ -3041,7 +3091,7 @@ fn play_once(plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, st
     }
     let snapshot = kiu_engine::gaps::snapshot(&shared);
     let ok = failed.is_none() && skipped == 0 && run.log.kicked.is_empty() && !run.log.incomplete()
-        && run.visual.as_ref().is_none_or(|v| !plan.incomplete_assets && run.log.assets == 0 && v.shots.iter().all(visual::complete))
+        && run.visual.as_ref().is_none_or(|v| !incomplete_assets && run.log.assets == 0 && v.shots.iter().all(visual::complete))
         && !matches!(until, Some(Err(_))) && run.stop.is_none();
     let diagnostics = plan.strict_apis.then(|| {
         let complete = ok && probe.as_ref().is_none_or(api_diagnostics::probe_complete);
@@ -3356,16 +3406,22 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
     out
 }
 
-/// `load` must return a fresh copy of the place on each call.
+/// `scripted_with` for a host that knows beforehand whether its assets are complete.
+#[cfg(test)]
 pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, incomplete_assets: bool) -> Result<Value, String> {
+    scripted_with(request, load, stage, &|| incomplete_assets)
+}
+
+/// `load` must return a fresh copy of the place on each call. `assets_failed` tells whether an
+/// asset the host answers for itself has failed so far: it is asked as the run goes.
+pub fn scripted_with(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool) -> Result<Value, String> {
     if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
-    let mut plan = Plan::parse(request, stage.players.len())?;
-    plan.incomplete_assets = incomplete_assets;
+    let plan = Plan::parse(request, stage.players.len())?;
     let started = Instant::now();
     if plan.edit {
-        let mut report = plan.inspect(&load()?, started)?;
+        let mut report = plan.inspect(&load()?, started, assets_failed)?;
         if request.get("asset_auth").is_none() {
             visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
         }
@@ -3389,7 +3445,7 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
         }
         let doc = load()?;
         load_ms = started.elapsed().as_millis();
-        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage)?);
+        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed)?);
     }
     let mut report = if let [only] = runs.as_mut_slice() {
         run_json(&plan, only, stage)
@@ -3429,6 +3485,7 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
         }
     }
     report["not_covered"] = json!(not_covered(&plan, &runs, stage));
+    asset_failures(runs.iter().map(|run| &run.log), &mut report);
     Ok(report)
 }
 
@@ -3444,7 +3501,7 @@ impl Plan {
         if let Some(status) = session.journal_status() {
             report["journal"] = status;
         }
-        if self.incomplete_assets || session.shots.iter().any(|s| !visual::complete(s)) {
+        if session.incomplete_assets || session.shots.iter().any(|s| !visual::complete(s)) {
             report["render_incomplete"] = json!(true);
         }
         let requested = self.comparisons_requested();
@@ -3461,6 +3518,7 @@ impl Plan {
             report["png_bytes"] = json!(recording.png_bytes);
         }
         report["captures"] = Value::Array(session.shots);
+        visual::summarize(&mut report);
         report["mode"] = json!(if self.edit { "edit" } else { "play" });
         report[if self.edit { "load_ms" } else { "play_ms" }] = json!(ms);
         report
@@ -3471,14 +3529,14 @@ impl Plan {
         let size = device.map_or([1280,720], |d| d.view.map(|v| v as u32));
         let insets = device.map_or([0.;4], |d| d.emulation.insets);
         let mut session = visual::Session::new(dir, size, insets, started + Duration::from_secs_f64(self.real));
-        session.incomplete_assets = self.incomplete_assets;
         session.recording = self.video.map(|_| video::Recording::default());
         Some(session)
     }
 
-    fn inspect(&self, doc: &Doc, started: Instant) -> Result<Value, String> {
+    fn inspect(&self, doc: &Doc, started: Instant, assets_failed: &dyn Fn() -> bool) -> Result<Value, String> {
         let load_ms = started.elapsed().as_millis();
         let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
+        session.incomplete_assets = assets_failed();
         let mut failed = None;
         let mut reason = "Edit captures complete".to_string();
         for (i, step) in self.steps.iter().enumerate() {
@@ -3495,7 +3553,8 @@ impl Plan {
                 break;
             }
         }
-        let incomplete = self.incomplete_assets || session.shots.iter().any(|s| !visual::complete(s));
+        session.incomplete_assets = assets_failed();
+        let incomplete = session.incomplete_assets || session.shots.iter().any(|s| !visual::complete(s));
         if incomplete {
             reconcile_comparisons(&mut session.shots, &mut [], &mut None, &mut String::new(), "candidate_assets");
         }
@@ -3684,6 +3743,39 @@ mod log_tests {
                 "HTTP 401":1, "HTTP 403":1, "cached: HTTP 404":1, "empty":1, "unknown":1,
             }));
         }
+    }
+
+    #[test]
+    fn failed_asset_ids_are_listed_once_at_the_top_of_the_report() {
+        let record = |log: &mut PlayLog, seq: u64, text: &str| log.record(&line(seq, LogKind::Error, "kiustudio", text), &scripted());
+        let mut first = PlayLog::new(1, false);
+        record(&mut first, 1, "Image \"rbxassetid://11\" failed to load in \"Hud\": http 403");
+        record(&mut first, 2, "Mesh \"rbxassetid://12\" failed to load in \"Workspace.Part\": http 404");
+        record(&mut first, 3, "Image \"rbxassetid://11\" failed to load in \"Other\": http 401");
+        record(&mut first, 4, "Image \"rbxasset://textures/face.png\" failed to load in \"Hud\": request failed");
+        let mut second = PlayLog::new(1, false);
+        record(&mut second, 1, "Image \"rbxassetid://12\" failed to load in \"Hud\": cached http 404");
+        record(&mut second, 2, "Image \"rbxassetid://9\" failed to load in \"Hud\": empty body");
+        assert_eq!((first.assets, second.assets), (4, 2));
+        let mut report = json!({});
+        asset_failures([&first, &second], &mut report);
+        assert_eq!(report, json!({
+            "asset_failures":[{"id":9,"reason":"empty"}, {"id":11,"reason":"HTTP 403"}, {"id":12,"reason":"HTTP 404"}],
+            "asset_failures_truncated":false,
+        }));
+        let mut none = json!({});
+        asset_failures([&PlayLog::new(1, false)], &mut none);
+        assert_eq!(none, json!({}));
+
+        let mut full = PlayLog::new(1, false);
+        for id in 1..=MAX_FAILED as u64 + 1 {
+            record(&mut full, id, &format!("Image \"rbxassetid://{id}\" failed to load in \"Hud\": http 403"));
+        }
+        record(&mut full, MAX_FAILED as u64 + 2, "Image \"rbxassetid://1\" failed to load in \"Hud\": http 403");
+        let mut report = json!({});
+        asset_failures([&full], &mut report);
+        assert_eq!(report["asset_failures"].as_array().unwrap().len(), MAX_FAILED);
+        assert_eq!(report["asset_failures_truncated"], true);
     }
 
     #[test]
@@ -4163,7 +4255,7 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage);
+        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());
         let mut played = result.unwrap();

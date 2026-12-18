@@ -188,9 +188,17 @@ Require `ok: true`, the intended `version` and `contained: true` for every reque
 
 This comparison only covers those script bodies. Check instance properties separately. For saved Play, compare `place_source.version` and omit overlays. A cached filename, clipped property, successful Play or autosave timestamp cannot establish persistence.
 
+## Review duplicate names
+
+Use `verify_sync` or CLI `verify` with a current inventory. Compare `ambiguous_groups` and `ambiguous_scripts` with the bounded `ambiguous` examples. `ambiguous_by_category` breaks the counts down by `active_code`, `storage` and `other`. Location helps prioritize review. A script in ServerStorage can be a live dependency.
+
+The Team Create observer can identify a duplicate outside packages using a unique saved `ScriptGuid`. Check `guid_identified_scripts` and the current returned path. Keep the generated suffix intact. The Studio plugin can still report ambiguity. Never address a duplicate by ordinal, guess its identity across sessions, or rename mirror files. For unresolved siblings, review references with the owner before an authorized rename in Studio. Refresh the inventory and verify again.
+
 ## Recover an expired heartbeat
 
 The observer process and the sync inventory have separate health checks. An observer can still be `live` while the bridge reports `offline`. A prior `studio-open` record can also outlive the window. Neither state proves that a write reached Studio.
+
+Inspect optional `last_error` and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations before retrying.
 
 Read `reason` alongside `heartbeat_age_seconds`. The bridge distinguishes no session, disconnection and an expired heartbeat. For expiry it can identify the Studio plugin or Team Create observer, last mode and age. If the observer is calling in but the index is busy, let the current write finish. Once contact resumes, `refreshing` still means the bridge needs a fresh inventory. Keep independent file-based recordings separate from recovery.
 
@@ -207,7 +215,7 @@ A snapshot can show the expected script count while a record is still arriving i
 1. Check `status --place ALIAS` and `doctor`. Wait once with `wait-ready --place ALIAS --timeout 120` for a fresh, complete Edit inventory. The observer must finish or submit a fresh snapshot. A previous session or epoch cannot supply the missing piece.
 2. If the problem repeats, inspect the relevant bridge or observer diagnostic for transport, encoding and size errors. Coordinate a fresh connection only when safe. Preserve history and local changes across the reconnect.
 3. For a file collision, compare the original instance names and ancestors. Different spellings can resolve to the same path after Unicode normalization or case folding. Even replacing the spelling of one observed name can block activation. Preserve both sources. Have the owner choose a clearly distinct instance name in Studio, then request a fresh inventory. Do not rename mirror files or normalize their paths by hand.
-4. After `ready`, run `verify --place ALIAS` and inspect `changes` and any prior operations before resuming. Identical sibling names appear as ambiguous scripts. Review the rename suggestion with the owner.
+4. After `ready`, run `verify --place ALIAS` and inspect `changes` and any prior operations before resuming. Check [unresolved sibling names](#review-duplicate-names). Review the rename suggestion with the owner.
 
 ## Reduce an oversized local edit
 
@@ -282,7 +290,7 @@ The service periodically archives local changes and checkpoints ready observed i
 
 - This is a source bridge. It is not a complete DataModel exporter, a game backup or a Rojo project generator.
 - The Studio session has to receive a Team Create change before the bridge can observe it. A reconnect refreshes the complete inventory. Private Drafts stay under Roblox's own workflow.
-- Scripts that share a name under one parent are marked ambiguous and cannot be written through the bridge. Case or Unicode collisions can stop activation. See [inventory recovery](#recover-an-incomplete-inventory). Reserved Windows names and trailing spaces are percent-encoded.
+- Scripts with [unresolved duplicate names](#review-duplicate-names) cannot be written through the bridge. Case or Unicode collisions can stop activation. See [inventory recovery](#recover-an-incomplete-inventory). Reserved Windows names and trailing spaces are percent-encoded.
 - A script record allows 16,000,000 bytes of UTF-8 JSON in at most 100 inbound chunks. Outbound operations allow at most 1,000 chunks of 32,000 characters. See [local size refusals](#reduce-an-oversized-local-edit) and [observer inventory errors](#team-create-observer-transport).
 - Readiness and Studio observations describe one point in time. A save alone is not proof of delivery, so use the operation result when confirmation matters.
 - What the observer reports (heartbeats, snapshots, operation results, console lines) is committed without a disk sync. A power loss can drop the latest reports, and the observer's next full snapshot rebuilds them. Copies into `Files/`, handing out a queued operation and user actions keep the full sync.

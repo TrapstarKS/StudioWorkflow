@@ -47,11 +47,12 @@ def only_place(root):
 
 def play_command(args):
     from types import SimpleNamespace
-    from . import mcp, playtest
+    from . import mcp, play_assets, playtest
 
     if not args.file and args.source != "saved":
         raise ValueError(f"{args.command} requires a local --file or --source saved")
     options = {key: value for key in ("file", "source", "place", "asset_auth", "asset_account", "user", "seconds",
+                                      "asset_limit", "reset_failed_assets", "from_run",
                                       "real_seconds", "mode", "device", "report", "local_scripts", "probe",
                                       "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http")
                if (value := getattr(args, key, None)) is not None}
@@ -78,7 +79,7 @@ def play_command(args):
                 raise ValueError('--speed must be "max" or a number from 0.05 to 1000') from None
         options["speed"] = speed
     for field, kinds in (("players", (int, list)), ("watch", (dict,)), ("perf", (bool, dict)),
-                         ("replication", (dict,))):
+                         ("replication", (dict,)), ("ids", (list,))):
         raw = getattr(args, field, None)
         if raw is not None:
             try:
@@ -99,17 +100,18 @@ def play_command(args):
     else:
         if options.get("asset_auth") != "studio":
             raise ValueError("seed-assets requires explicit --asset-auth studio or --asset-account studio")
+        selection = play_assets.selection(root, options)
         if args.file:
             playtest._replication_file(str(root / Path(args.file).expanduser()), "seed_assets")
             mcp.project_file(game, args.file, "seed_assets")
         held = []
         try:
-            # Authorization cache keys include the absolute file path. Follow capture's saved-copy lookup order.
             area = playtest.CaptureArea(game.state / "captures") if args.source == "saved" else None
             path, _, origin, _, prepare = mcp.play_place(game, options, captures=area, hold=held)
-            request = {"file": str(path), "asset_auth": "studio"}
+            request = {"file": str(path), **selection, **{k: options[k] for k in playtest.ASSET_FIELDS if k in options}}
             mcp.use_workspace_binary(root, request)
-            job = playtest.Job(request, prepare=prepare, seed_only=True, finish=lambda _: mcp.release_saved(held))
+            job = playtest.Job(request, prepare=prepare, seed_only=True, workspace=root,
+                               finish=lambda _: mcp.release_saved(held))
         except BaseException:
             mcp.release_saved(held)
             raise
@@ -124,7 +126,7 @@ def play_command(args):
         raise job.error
     if origin:
         job.result["place_source"] = origin
-    if args.command == "play-test" and "replication" not in options:
+    if "replication" not in options:
         mcp.play_hints(job.result)
     return job.result
 
@@ -231,6 +233,12 @@ def parser():
         target.add_argument("--place", help="configured place alias")
         target.add_argument("--asset-auth", choices=("studio",), help="use Studio permission for assets only")
         target.add_argument("--asset-account", choices=("studio",), help="alias of --asset-auth")
+        target.add_argument("--asset-limit", type=int, help="maximum static assets with Studio access (1-16384)")
+        target.add_argument("--reset-failed-assets", action="store_true", default=None,
+                            help="clear public 401/403 failures only. Studio reauthorizes without clearing entries")
+    selection = seed.add_mutually_exclusive_group()
+    selection.add_argument("--ids", help="JSON array of positive integer IDs from the authorized source")
+    selection.add_argument("--from-run", help="asset_failure_run from an earlier run in this workspace")
     overlay = play.add_mutually_exclusive_group()
     overlay.add_argument("--local-scripts", action="store_true", default=None,
                          help="overlay the workspace scripts (with --file, give --place)")
@@ -285,7 +293,9 @@ def parser():
                         help="Claude Code configuration directory (CLAUDE_CONFIG_DIR) to install into; repeat for several")
     for name in ("serve", "run", "stop", "doctor", "uninstall"):
         commands.add_parser(name)
-    update = commands.add_parser("update", help="reinstall the Studio plugin and workspace skill from this copy and restart the bridge on it")
+    update = commands.add_parser("update", allow_abbrev=False, help="refresh the plugin and skill or just native binaries")
+    update.add_argument("--binaries", action="store_true", help="only install or build the native binaries")
+    update.add_argument("--confirm", action="store_true", help="authorize the binaries-only operation")
     update.add_argument("--no-restart", action="store_true", help="leave the running bridge alone")
     projects = commands.add_parser("projects", help="manage a collection of independent game workspaces")
     project_commands = projects.add_subparsers(dest="projects_command", required=True)
@@ -303,6 +313,7 @@ def parser():
         command.add_argument("--all", action="store_true", help="explicitly select every registered project")
     status = commands.add_parser("status")
     status.add_argument("--place")
+    status.add_argument("--tools", action="store_true", help="include native binary and encoder diagnostics as in MCP")
     ready = commands.add_parser("wait-ready", help="wait for the observer to finish an Edit-mode inventory")
     ready.add_argument("--place", help=PLACE_HELP)
     ready.add_argument("--timeout", type=float, default=120, metavar="SECONDS")
@@ -560,8 +571,16 @@ def execute(args):
     if args.command == "init":
         return initialize(args)
     if args.command == "update":
-        from .installation import update
-        return update(args.root, restart=not args.no_restart)
+        from . import installation
+        if args.binaries or args.confirm:
+            if not (args.binaries and args.confirm) or args.no_restart:
+                raise ValueError("For binaries only, specify update --binaries --confirm without --no-restart")
+            return installation.update_binaries(args.root)
+        return installation.update(args.root, restart=not args.no_restart)
+    if args.command == "status" and args.tools:
+        from . import mcp
+        with contextlib.closing(mcp.Game(args.root)) as game:
+            return mcp.tool_status(game, {"place": args.place})
     if args.command == "doctor":
         from .diagnostics import doctor
         return doctor(args.root)
@@ -729,6 +748,8 @@ def main(argv=None):
                 text = json.dumps(result, indent=2)
             print(text)
         if args.command in ("doctor", "key-check") and not result["ok"]:
+            return 1
+        if args.command == "update" and args.binaries and result.get("ok") is not True:
             return 1
         if args.command in ("play-test", "seed-assets", "seed_assets", "live-luau", "live_luau") and result.get("ok") is not True:
             return 1
