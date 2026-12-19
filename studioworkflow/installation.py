@@ -126,7 +126,7 @@ def _plugin_xml(config, key):
     if source.count("__WORKFLOW_CONFIGURATION__") != 1:
         raise ValueError("Observer template must contain exactly one configuration token")
     embedded = {
-        "endpoint": f"http://127.0.0.1:{config['port']}",
+        "endpoint": f"http://localhost:{config['port']}",
         "key": key,
         "places": {str(place["place_id"]): name for name, place in config["places"].items()},
         "controller_key": "StudioWorkflow_" + config["installation_id"],
@@ -178,7 +178,7 @@ def _installed_plugin_metadata(path):
                 or not isinstance(configuration.get("endpoint"), str)
                 or not isinstance(configuration.get("places"), dict)):
             return None
-        endpoint = re.fullmatch(r"http://127\.0\.0\.1:([0-9]+)", configuration["endpoint"])
+        endpoint = re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):([0-9]+)", configuration["endpoint"])
         if endpoint is None:
             return None
         places = {}
@@ -410,25 +410,40 @@ def _gitignore_content(root, plugin):
     return content + separator + block + "\n"
 
 
-def _write_transaction(changes, after=None):
+def _write_transaction(changes, after=None, *, expected=None):
     previous = {}
     for path in changes:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError(f"Installation destination is not a regular file: {path}")
         previous[path] = (read_text(path), path.stat().st_mode & 0o777) if path.exists() else None
+        if expected is not None and expected[path] != (previous[path][0] if previous[path] else None):
+            raise ValueError("Installation changed during startup preparation")
+    written = []
     try:
         for path, content in changes.items():
-            atomic_write(path, content)
+            if expected is None:
+                atomic_write(path, content)
+            elif content is None:
+                if path.is_symlink() or read_text(path) != expected[path]:
+                    raise ValueError("Startup launcher changed during migration")
+                path.unlink()
+            else:
+                atomic_write(path, content, previous=expected[path])
+            written.append(path)
         return after() if after is not None else None
-    except BaseException:
-        for path, old in reversed(list(previous.items())):
+    except BaseException as error:
+        for path in reversed(written):
+            old = previous[path]
             try:
+                if path.is_symlink() or read_text(path) != changes[path]:
+                    error.add_note("Installation changed during rollback. Check installed files.")
+                    continue
                 if old is None:
                     path.unlink(missing_ok=True)
                 else:
                     atomic_write(path, old[0], old[1])
-            except OSError:
-                pass
+            except (OSError, UnicodeError):
+                error.add_note("Installation rollback failed. Check installed files.")
         raise
 
 
@@ -536,15 +551,31 @@ def module_environment():
     return environment
 
 
+def _windows_startup_folder():
+    import ctypes
+    folder_id = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID("B97D20BB-F46A-4C97-BA10-5E3608430854").bytes_le)
+    get_folder = ctypes.WinDLL("shell32").SHGetKnownFolderPath
+    get_folder.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    get_folder.restype = ctypes.c_long
+    free = ctypes.WinDLL("ole32").CoTaskMemFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = None
+    path = ctypes.c_wchar_p()
+    try:
+        status = get_folder(folder_id, 0, None, ctypes.byref(path))
+        if status or not path.value or not Path(path.value).is_absolute():
+            raise ValueError(f"Cannot resolve Windows Startup folder (HRESULT 0x{status & 0xffffffff:08X})")
+        return Path(path.value)
+    finally:
+        free(path)
+
+
 def _startup_path(workspace):
     identity = workspace.config["installation_id"]
     if sys.platform == "darwin":
         return Path.home() / "Library/LaunchAgents" / f"local.studioworkflow.{identity}.plist"
     if sys.platform == "win32":
-        app_data = os.environ.get("APPDATA")
-        if not app_data:
-            raise ValueError("APPDATA is unavailable; cannot configure login startup")
-        return Path(app_data) / "Microsoft/Windows/Start Menu/Programs/Startup" / f"StudioWorkflow-{identity}.vbs"
+        return _windows_startup_folder() / f"StudioWorkflow-{identity}.vbs"
     raise ValueError("Login startup supports macOS and Windows")
 
 
@@ -566,8 +597,8 @@ def _vbs_string(value):
     return " & ".join(fragments)
 
 
-def _launcher_source(workspace):
-    arguments = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
+def _launcher_source(workspace, *, python_path=None, executable=None):
+    arguments = [executable or sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
     if sys.platform == "darwin":
         return plistlib.dumps({
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
@@ -580,26 +611,140 @@ def _launcher_source(workspace):
     command = subprocess.list2cmdline(arguments)
     return ("Set shell = CreateObject(\"WScript.Shell\")\n"
             f"shell.CurrentDirectory = {_vbs_string(workspace.root)}\n"
-            f"shell.Environment(\"PROCESS\")(\"PYTHONPATH\") = {_vbs_string(module_environment()['PYTHONPATH'])}\n"
+            f"shell.Environment(\"PROCESS\")(\"PYTHONPATH\") = {_vbs_string(python_path or PACKAGE_ROOT.parent)}\n"
             f"shell.Run {_vbs_string(command)}, 0, False\n")
 
 
-def install_startup(workspace):
-    intended = _startup_path(workspace).expanduser()
-    if intended.is_symlink():
-        raise ValueError("Startup destination must be a regular file")
-    destination = intended.resolve()
+def _launcher_text(path):
+    if not path.is_absolute() or path.is_symlink() or path.resolve() != path:
+        raise ValueError("Startup path must be absolute and cannot redirect to another file")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 131072:
+        raise ValueError("Startup launcher must be a regular, unlinked file under 128 KiB")
+    try:
+        return read_text(path)
+    except UnicodeError:
+        raise ValueError("Startup destination contains an unrecognized file") from None
+
+
+def _verified_launcher(path, record):
+    text = _launcher_text(path)
+    if text is not None and hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256"):
+        raise ValueError("Startup launcher was replaced or changed; refusing to overwrite or delete it")
+    return text
+
+
+def _launcher_module(workspace, record, text):
+    # Match generated launchers byte for byte without evaluating VBScript or importing their modules.
+    if sys.platform == "darwin":
+        if text == _launcher_source(workspace):
+            return PACKAGE_ROOT.parent
+        return None
+    for executable in {sys.executable, record.get("python_executable")}:
+        if not executable or not Path(executable).is_absolute():
+            continue
+        paths = [PACKAGE_ROOT.parent]
+        if record.get("module_directory"):
+            paths.append(Path(record["module_directory"]))
+        venv = Path(executable).parent.parent
+        if venv.name == ".venv" and Path(executable).parent.name.lower() == "scripts":
+            paths.extend([venv.parent, venv / "Lib/site-packages"])
+        for module in paths:
+            if not module.is_absolute():
+                continue
+            if text == _launcher_source(workspace, python_path=module, executable=executable):
+                return module
+    return None
+
+
+def startup_status(workspace):
+    """Report the actual login target. Never start a process or load code from it."""
+    from . import __version__
+    result = {"path": None, "python_path": None, "version": None, "current": False}
+    try:
+        record = _read_record(workspace)
+        _record_matches(record, workspace.root, workspace.config["installation_id"])
+        if not record.get("startup"):
+            return dict(result, configured=False)
+        result["configured"] = True
+        path = _startup_path(workspace)
+        result["path"] = str(path)
+        text = _launcher_text(path)
+        if text is None:
+            return dict(result, warning="Login launcher is missing from the system startup folder")
+        module = _launcher_module(workspace, record, text)
+        if module is None:
+            return dict(result, warning="Cannot identify the login launcher. Check its ownership and Python path.")
+        result["python_path"] = str(module)
+        if not module.drive.startswith("\\\\") and module.resolve() == module:
+            init = module / "studioworkflow/__init__.py"
+            if init.is_file() and init.resolve() == init:
+                with init.open("rb") as stream:
+                    version = re.search(rb"""(?m)^__version__ = ["']([0-9.]{1,32})["']\r?$""", stream.read(8192))
+                if version:
+                    result["version"] = version[1].decode("ascii")
+        if (path != Path(record["startup"]) or record.get("startup_platform") != sys.platform
+                or hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256")):
+            result["warning"] = "The login launcher differs from the installation record"
+        elif text != _launcher_source(workspace) or result["version"] != __version__:
+            result["warning"] = "The login launcher uses different or unverified Python code"
+        else:
+            result["current"] = True
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+        result["warning"] = "Cannot verify the login launcher or its package version"
+    return result
+
+
+def _startup_plan(workspace, *, refresh=False):
+    destination = _startup_path(workspace)
+    record_path = workspace.state / "installation.json"
+    record_text = read_text(record_path)
     record = _read_record(workspace)
     _record_matches(record, workspace.root, workspace.config["installation_id"])
+    if record_text != read_text(record_path):
+        raise ValueError("Installation record changed during startup preparation")
+    prior = Path(record["startup"]) if record.get("startup") else None
+    if prior and (record.get("startup_platform") != sys.platform or prior.name != destination.name):
+        raise ValueError("Startup path differs from its recorded installation destination")
     source = _launcher_source(workspace)
-    if destination.exists() and str(destination) != record.get("startup"):
-        raise ValueError("Startup destination already contains an unowned file")
-    if destination.exists() and hashlib.sha256(destination.read_bytes()).hexdigest() != record.get("startup_sha256"):
-        raise ValueError("Startup launcher was replaced or changed; refusing to overwrite it")
     next_record = {**record, "root": str(workspace.root), "installation_id": workspace.config["installation_id"],
                    "startup": str(destination), "startup_platform": sys.platform,
-                   "startup_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest()}
+                   "startup_sha256": hashlib.sha256(source.encode()).hexdigest()}
+    changes = {destination: source, record_path: json.dumps(next_record, indent=2) + "\n"}
+    expected = {record_path: record_text}
+    if prior == destination:
+        expected[destination] = _verified_launcher(destination, record)
+        if refresh and expected[destination] is None:
+            raise ValueError("Recorded login launcher is missing. Use init --startup to explicitly enable login again.")
+    else:
+        existing = expected[destination] = _launcher_text(destination)
+        if prior:
+            legacy = Path("Microsoft/Windows/Start Menu/Programs/Startup")
+            if sys.platform != "win32" or prior.parent.parts[-len(legacy.parts):] != legacy.parts:
+                raise ValueError("Recorded launcher is outside the legacy Startup folder")
+            old = _verified_launcher(prior, record)
+            if old is None or _launcher_module(workspace, record, old) is None:
+                raise ValueError("Cannot verify the legacy launcher for this workspace")
+            changes[prior] = None
+            expected[prior] = old
+        if existing is not None and (not prior or _launcher_module(workspace, record, existing) is None):
+            raise ValueError("Startup destination already contains an unowned file")
+    return destination, changes, expected
+
+
+def install_startup(workspace, *, before_launch=None, after_launch=None):
+    destination, changes, expected = _startup_plan(workspace, refresh=before_launch is not None)
+
     def activate():
+        if _launcher_text(destination) != changes[destination]:
+            raise ValueError("Login launcher changed after restart preparation")
+        if before_launch:
+            before_launch()
+            if _launcher_text(destination) != changes[destination]:
+                raise ValueError("Login launcher changed during bridge shutdown")
         if sys.platform == "darwin":
             domain = f"gui/{os.getuid()}"
             service = domain + f"/local.studioworkflow.{workspace.config['installation_id']}"
@@ -611,8 +756,10 @@ def install_startup(workspace):
                     time.sleep(0.2)
             subprocess.run(["launchctl", "bootstrap", domain, str(destination)], check=True)
         else:
-            subprocess.run(["wscript.exe", str(destination)], check=True)
-    _write_transaction({destination: source, workspace.state / "installation.json": json.dumps(next_record, indent=2) + "\n"}, after=activate)
+            subprocess.run(["wscript.exe", "//B", str(destination)], check=True, timeout=10)
+        if after_launch:
+            after_launch()
+    _write_transaction(changes, after=activate, expected=expected)
     return destination
 
 
@@ -620,14 +767,14 @@ def remove_startup(workspace):
     from .supervisor import request_stop
     record = _read_record(workspace)
     _record_matches(record, workspace.root, workspace.config["installation_id"])
-    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
     if not record.get("startup"):
+        request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="uninstall")
         return
     destination = Path(record["startup"])
-    if record.get("startup_platform") != sys.platform or destination != _startup_path(workspace).expanduser().resolve() or destination.is_symlink():
+    if record.get("startup_platform") != sys.platform or destination != _startup_path(workspace):
         raise ValueError("Startup path differs from its recorded installation destination")
-    if destination.exists() and hashlib.sha256(destination.read_bytes()).hexdigest() != record.get("startup_sha256"):
-        raise ValueError("Startup launcher was replaced or changed; refusing to delete it")
+    _verified_launcher(destination, record)
+    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="uninstall")
     if sys.platform == "darwin":
         service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
         if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
@@ -660,7 +807,9 @@ def plugin_state(root):
     installed = plugin is not None and plugin.is_file()
     expected = hashlib.sha256(_plugin_xml(config, (state / "key").read_text(encoding="utf-8").strip())
                               .encode("utf-8")).hexdigest()
-    return {"installed": installed, "current": installed and record.get("plugin_sha256") == expected,
+    current = (installed and not plugin.is_symlink() and record.get("plugin_sha256") == expected
+               and hashlib.sha256(plugin.read_bytes()).hexdigest() == expected)
+    return {"installed": installed, "current": current,
             "installed_from": record.get("module_directory")}
 
 
@@ -725,38 +874,96 @@ def _supervisor_running(workspace):
     return False
 
 
-def restart_bridge(workspace, timeout=20):
-    from . import code_fingerprint
-    record = _read_record(workspace)
-    running = bridge_health(workspace) is not None or _supervisor_running(workspace)
-    startup = bool(record.get("startup")) and Path(record["startup"]).exists()
-    if not running and not startup:
-        return {"restarted": False, "reason": "The bridge was not running; it starts with run or the MCP server"}
-    if running:
-        from .supervisor import request_stop
-        request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and (_supervisor_running(workspace) or bridge_health(workspace, 1) is not None):
-            time.sleep(0.5)
-        if _supervisor_running(workspace) or bridge_health(workspace, 1) is not None:
-            return {"restarted": False, "reason": "The bridge did not stop in time; stop its process and start run again"}
-    if startup:
-        install_startup(workspace)
-    else:
-        log = (workspace.state / "update-bridge.log").open("ab")
-        flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
+def _start_direct(workspace):
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
+    with (workspace.state / "update-bridge.log").open("ab") as log:
         subprocess.Popen([sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"],
                          cwd=workspace.root, env=module_environment(), stdin=subprocess.DEVNULL, stdout=log,
                          stderr=log, creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
-        log.close()
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        health = bridge_health(workspace, 1)
-        if health is not None:
-            current = (health.get("code") or {}).get("fingerprint") == code_fingerprint()
-            return {"restarted": True, "current": current}
-        time.sleep(0.5)
-    return {"restarted": False, "reason": "The bridge did not come back; see .studio-workflow/supervisor.log"}
+
+
+def _restart_error(phase, error):
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        detail = "timed out"
+    elif isinstance(error, subprocess.CalledProcessError):
+        detail = f"exit code {error.returncode}"
+    elif type(error) is ValueError:
+        detail = str(error)
+    else:
+        detail = type(error).__name__
+    if getattr(error, "__notes__", None):
+        detail += ". Check files after incomplete rollback"
+    return f"{phase} failed ({detail})"
+
+
+def restart_bridge(workspace, timeout=20):
+    from . import code_fingerprint
+    from .supervisor import request_stop
+
+    phase = "Startup validation"
+    requested = stopped = False
+    current = False
+
+    def stop():
+        nonlocal phase, requested, stopped
+        if running:
+            phase = "Supervisor stop request"
+            request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="update")
+            requested = True
+            phase = "Waiting for bridge shutdown"
+            deadline = time.monotonic() + timeout
+            while _supervisor_running(workspace) or bridge_health(workspace, 1) is not None:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                time.sleep(0.5)
+            stopped = True
+        phase = "Login launcher activation"
+
+    def verify():
+        nonlocal phase, current
+        phase = "Waiting for bridge health"
+        deadline = time.monotonic() + timeout
+        while True:
+            health = bridge_health(workspace, 1)
+            if isinstance(health, dict) and health.get("ok") is True:
+                code = health.get("code")
+                current = isinstance(code, dict) and code.get("fingerprint") == code_fingerprint()
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            time.sleep(0.5)
+
+    failures = (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError)
+    try:
+        record = _read_record(workspace)
+        _record_matches(record, workspace.root, workspace.config["installation_id"])
+        running = bridge_health(workspace) is not None or _supervisor_running(workspace)
+        if record.get("startup"):
+            # Commit the launcher, record and migration under rollback before requesting a stop.
+            install_startup(workspace, before_launch=stop, after_launch=verify)
+        elif running:
+            stop()
+            phase = "Direct bridge launch"
+            _start_direct(workspace)
+            verify()
+        else:
+            return {"restarted": False, "status": "offline",
+                    "reason": "The bridge was not running. Start it with run or the MCP server."}
+        return {"restarted": True, "current": current, "status": "restarted"}
+    except failures as error:
+        reason = _restart_error(phase, error)
+        if not requested:
+            return {"restarted": False, "status": "kept", "error": reason}
+        if not stopped:
+            return {"restarted": False, "status": "stop_unconfirmed", "error": reason}
+        try:
+            phase = "Direct bridge recovery"
+            _start_direct(workspace)
+            verify()
+        except failures as recovery:
+            return {"restarted": False, "status": "recovery_failed", "error": reason,
+                    "recovery_error": _restart_error(phase, recovery), "next": "Check .studio-workflow/supervisor.log"}
+        return {"restarted": True, "current": current, "status": "restarted_without_startup", "error": reason}
 
 
 def _rebuild_tc(root):
@@ -827,6 +1034,8 @@ def update(root, *, restart=True):
     result = {"plugin": str(plugin), "plugin_updated": not before["current"], "skills_updated": owned}
     if restart:
         result["bridge"] = restart_bridge(workspace)
+        if "error" in result["bridge"]:
+            result.update(ok=False, error=result["bridge"]["error"])
     if result["plugin_updated"]:
         result["next"] = "Reopen the place in Studio so it loads the updated plugin"
     return result

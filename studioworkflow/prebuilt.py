@@ -76,7 +76,14 @@ WINDOWS_140 = Manifest("1.4.0", "windows-x64",
                            "rbx_query.exe": "ad7b196b1c435b404ed1bce4f5a3664d736e88bb5ef641e7eea430b8f6aa975a",
                            "studioworkflow-tc.exe": "f8222545e0baeb6d2f583ccdf8fa52c50e66a0946597496fef94675750ced753",
                        })
-RELEASES = {(release.version, release.target): release for release in (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140)}
+WINDOWS_150 = Manifest("1.5.0", "windows-x64",
+                       "3879222c942f4317bab775503115af83d0458d81ae5a99036152b7fb85d41bab", {
+                           "luau_check.exe": "7f5fbae28aaa82563bbc56c76aab7446f0283f1832ef6fc1b62a54025f91e3c1",
+                           "play_test.exe": "1e25f8eab56ae50e017953ee99c14a6dfd9a6165905af7de043117d9f7809625",
+                           "rbx_query.exe": "ad7b196b1c435b404ed1bce4f5a3664d736e88bb5ef641e7eea430b8f6aa975a",
+                           "studioworkflow-tc.exe": "afeecaffc321ecafbf9a3bfc3e9aa75b2116c16a81b30c92f3c82d03e80ddecf",
+                       })
+RELEASES = {(release.version, release.target): release for release in (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150)}
 
 
 def host_target():

@@ -57,6 +57,16 @@ class NotLive(ToolError):
 
 # --- workspace access ---
 
+def observer_port(status):
+    port = status.get("api_port")
+    return port if status.get("state") == "live" and type(port) is int and 1 <= port <= 65535 else None
+
+
+def offline_read(operation, fields):
+    """Keep this allowlist in step with tc/src/api.rs::offline_read."""
+    return operation in ("tree", "get", "find", "history") or (operation == "run" and fields.get("read_only") is True)
+
+
 class Game:
     def __init__(self, root: Path):
         self.root = root.resolve()
@@ -173,24 +183,40 @@ class Game:
 
     def live(self, place, operation, **fields):
         status = self.observer_status(place)
-        if status.get("state") == "live" and not status.get("api_port"):
-            raise ToolError(f"The Team Create observer is live but its instance API did not start (see "
-                            f".studio-workflow/tc-{place}.log); call disconnect, then connect again.")
         if status.get("state") != "live":
             raise NotLive(", ".join(f"{key}: {status[key]}" for key in ("state", "last_error") if status.get(key)))
+        port = observer_port(status)
+        if port is None:
+            raise ToolError(f"The Team Create observer is live but its instance API did not start with a valid port (see "
+                            f".studio-workflow/tc-{place}.log); check status before reconnecting.")
+        if "op" in fields:
+            raise ToolError("Cannot override the observer operation.")
+        if status.get("bridge_error") is not None and not (
+                status.get("offline_reads") is True and offline_read(operation, fields)):
+            reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
+            raise ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
+                            "Call connect without take_over to restore the bridge, then check status.")
         body = json.dumps({"op": operation, **{k: v for k, v in fields.items() if v is not None}}).encode()
-        request = urllib.request.Request(f"http://127.0.0.1:{status['api_port']}/", data=body, method="POST",
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/", data=body, method="POST",
                                          headers={"X-Studio-Workflow-Key": self.key(), "Content-Type": "application/json"})
+        started = time.monotonic()
         try:
-            with loopback_opener().open(request, timeout=70) as response:
+            with loopback_opener().open(request, timeout=45) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as error:
             try:
-                message = json.loads(error.read()).get("error")
+                detail = json.loads(error.read())
+                message = detail.get("error") if isinstance(detail, dict) else None
+                if isinstance(message, str) and type(detail.get("elapsed_ms")) is int:
+                    message += f" Observer elapsed: {detail['elapsed_ms']} ms."
             except ValueError:
                 message = None
             raise ToolError(message or f"observer API returned {error.code}") from error
         except OSError as error:
+            if isinstance(getattr(error, "reason", error), TimeoutError):
+                elapsed = round((time.monotonic() - started) * 1000)
+                raise ToolError(f"Observer queue or operation timed out after {elapsed} ms. Delivery unknown. "
+                                "Check status and inspect the target before retrying.") from error
             raise ToolError(f"observer API unreachable: {error}. Call status (the observer may have exited), "
                             "then connect again") from error
 
@@ -250,11 +276,16 @@ class Game:
                 proxy.close()
 
 
+class _NoObserverRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 @functools.lru_cache(maxsize=1)
 def loopback_opener():
     """No proxies, or urlopen sends loopback calls to HTTP_PROXY. Cached because building an opener loads the
     system certificates, about 30 ms on Windows."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoObserverRedirect())
 
 
 # CLI commands that open the index read-only. Only these are repeated while another process writes to it.
@@ -1002,7 +1033,10 @@ def require_confirm(arguments, what):
 def summarize_observer(status):
     keys = ("state", "mode", "scripts", "instances", "collaborators", "last_write", "bridge_error", "last_error",
             "last_warning", "join_stage", "exit_reason")
-    return {key: status[key] for key in keys if status.get(key) not in (None, [], "")}
+    summary = {key: status[key] for key in keys if status.get(key) not in (None, [], "")}
+    if "offline_reads" in status:
+        summary["offline_reads"] = status["offline_reads"] is True and observer_port(status) is not None
+    return summary
 
 
 def tool_update(game, a):
@@ -1092,7 +1126,7 @@ def issue_line(issue):
 
 
 def tool_status(game, a):
-    from . import __version__, play_video
+    from . import __version__, installation, play_video
     places = [game.place(a.get("place"))] if a.get("place") else list(game.config["places"])
     health = game.bridge_health()
     warnings = game.version_warnings(health)
@@ -1104,11 +1138,16 @@ def tool_status(game, a):
             bridge = game.cli("status")
     result = {"version": __version__, "bridge_running": bridge_up, "places": {},
               "binaries": binaries.binary_status(game.root), "encoder": play_video.encoder_status(game.root)}
+    if hasattr(game, "state"):
+        result["startup"] = installation.startup_status(game)
+        if result["startup"].get("warning"):
+            warnings.append(result["startup"]["warning"])
     for name, info in result["binaries"].items():
         if info.get("stale") is True:
             warnings.append(f"{name} is stale. After approval use update with binaries=true and confirm=true.")
     if result["encoder"].get("found") is False:
-        warnings.append("Video encoder unavailable. Set STUDIOWORKFLOW_FFMPEG to a trusted local FFmpeg with libx264.")
+        warnings.append("Video encoder unavailable. Configure a trusted local FFmpeg with libx264 via video.ffmpeg "
+                        "or STUDIOWORKFLOW_FFMPEG.")
     if warnings:
         result["warnings"] = warnings
     if not bridge_up:
@@ -1123,11 +1162,19 @@ def tool_status(game, a):
         fresh = isinstance(heartbeat, (int, float)) and heartbeat < game.config.get("heartbeat_timeout_seconds", 20)
         connection = ("team-create-observer" if observer.get("state") == "live"
                       else "studio-plugin" if fresh else "none")
-        advice = (offline_advice(observer, info) or sync_advice(info, issues)) if bridge_up else None
+        summary = summarize_observer(observer)
+        advice = sync_advice(info, issues) if bridge_up else None
+        if summary.get("offline_reads") and observer.get("bridge_error") is not None:
+            local = ("Only local observer reads are available: explorer, get_instance, find_instances, undo "
+                     "action=history and live_luau read_only=true on a scratch copy. Writes and exports are blocked. "
+                     "A local read does not confirm sync. Check the bridge and inventory before editing.")
+            advice = f"{local} {advice}" if advice else local
+        elif bridge_up:
+            advice = offline_advice(observer, info) or advice
         if observer.get("state") != "live":
             if observer.get("state") == "exited" and not observer.get("exit_reason"):
                 result.setdefault("warnings", []).append(f"{place}: the observer exited without recording a reason.")
-            observer = {k: observer[k] for k in ("state", "last_error", "exit_reason") if observer.get(k)}
+            summary = {k: summary[k] for k in ("state", "last_error", "exit_reason") if summary.get(k)}
         sync = {k: info.get(k) for k in ("state", "reason", "scripts", "outbound_paused", "pause_reason")
                 if info.get(k) not in (None, "")}
         if info.get("state") == "offline" and isinstance(heartbeat, (int, float)):
@@ -1138,7 +1185,7 @@ def tool_status(game, a):
             "files": str(game.root / "studio" / place / "Files"),
             "sync": sync if bridge_up else None,
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
-            "observer": summarize_observer(observer),
+            "observer": summary,
         }
         if advice:
             result["places"][place]["next"] = advice
@@ -1186,14 +1233,22 @@ def tool_connect(game, a):
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
+    ensure_observer_start(game, place, current)
     if current.get("state") in LIVE_STATES:
-        result = {"already_running": True, "observer": summarize_observer(current), "users": hold_lease(game, place),
+        started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
+        if started_bridge:
+            refreshed = game.observer_status(place)
+            if (refreshed.get("state") not in LIVE_STATES
+                    or any(refreshed.get(k) != current.get(k) for k in ("pid", "started", "exe"))):
+                raise ToolError("Observer changed while restoring the bridge. Check status before reconnecting.")
+            current = refreshed
+        result = {"already_running": True, "bridge_started": started_bridge,
+                  "observer": summarize_observer(current), "users": hold_lease(game, place),
                   "note": "Shared with every session that connected: do not disconnect it while others work"}
         outdated = observer_outdated(current)
         if outdated:
             result["observer_outdated"] = outdated
         return result
-    ensure_observer_start(game, place, current)
     began = time.monotonic()
     rebuild = {}
     if a.get("rebuild", True) and (REBUILD or observer_binary_stale()):
@@ -2154,7 +2209,7 @@ def live_write(game, place, operation, **fields):
         return result
     delivery = result.get("delivery")
     status = delivery.get("status") if isinstance(delivery, dict) else None
-    scratch = fields.get("read_only") is True and result.get("read_only") is True
+    scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
     if status not in ("not_needed", "failed") and not scratch:
         LIVE_EDITS[key] = time.time()
     if status not in DELIVERY_NOTES:
@@ -2202,7 +2257,8 @@ def tool_live_luau(game, a):
     if read_only and isinstance(result, dict) and result.get("read_only") is not True:
         said = result.get("note")
         note = " ".join(filter(None, (SCRATCH_NOTE, said if isinstance(said, str) else None)))
-        return {"scratch_confirmed": False, "note": note, **{key: value for key, value in result.items() if key != "note"}}
+        return {"scratch_confirmed": False, "note": note,
+                **{key: value for key, value in result.items() if key not in ("note", "scratch_confirmed")}}
     return result
 
 
@@ -2681,8 +2737,9 @@ FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
 PREVIEW_FIELDS = ("summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out", "last_step",
                   "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed", "asset_auth",
                   "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
-                  "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_failures_truncated",
-                  "asset_scope", "asset_failures_reset")
+                  "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
+                  "asset_failures_truncated", "asset_access",
+                  "asset_scope", "asset_failures_reset", "asset_report", "error")
 VIDEO_FIELDS = ("ok", "path", "frames", "fps", "duration_seconds", "requested_fps", "requested_frames",
                 "captured_frames", "error")
 PREVIEW_VALUE = 1500
@@ -2702,7 +2759,8 @@ def refused_assets(report):
                 counts[code] = detail["count"]
         elif isinstance(why, dict):
             counts[code] = sum(count for reason, count in list(why.items())[:64]
-                               if type(count) is int and re.search(rf"(?<![0-9]){code}(?![0-9])", str(reason)[:200]))
+                               if type(count) is int and count > 0 and isinstance(reason, str)
+                               and re.fullmatch(rf"(?i)(?:cached: |cached_)?http[ _]{code}", reason))
     return counts
 
 
@@ -2724,9 +2782,30 @@ def play_hints(report, preload_steps=()):
     if report.get("failed_step") in preload_steps or any("PreloadAsync" in text for text in failed):
         hints.append(PRELOAD_HINT)
     refused = refused_assets(report)
+    retry = report.get("asset_failure_run") and report.get("asset_retry_count")
+    excluded = False
     if report.get("asset_auth") == "studio":
-        if report.get("asset_access", {}).get("reasons", {}).get("http_429"):
+        reasons = report.get("asset_access", {}).get("reasons", {})
+        scope = report.get("asset_scope", {})
+        if reasons.get("http_429"):
             hints.append("Asset requests were rate limited (HTTP 429). Wait before retrying.")
+        if scope.get("byte_limit") or reasons.get("byte_limit"):
+            hints.append("byte_limit reached. Narrow asset_paths or increase asset_bytes within 2 GiB.")
+        if scope.get("time_limit") or reasons.get("time_limit"):
+            hints.append("time_limit reached. Seed a smaller selection or adjust asset_timeout (up to 900 s).")
+        if reasons.get("timeout"):
+            hints.append("An individual asset request timed out. Check the connection before retrying.")
+        if reasons.get("pending"):
+            hints.append("Some assets were still pending at capture time.")
+        if scope.get("outside") or reasons.get("outside"):
+            excluded = True
+            hints.append("IDs outside the saved scope were not requested. Check asset_scope and the saved source.")
+        if report.get("asset_report", {}).get("by_tier", {}).get("skipped") or reasons.get("not_selected"):
+            excluded = True
+            hints.append("not_selected IDs were excluded by the selection. Check asset_paths and asset_rest.")
+        if retry:
+            hints.append('Resume with seed_assets, from_run=asset_failure_run and asset_auth="studio". '
+                         'Repeat the same source and selection. Access is verified again.')
         if refused["403"]:
             hints.append(ASSET_403_HINT.format(count=refused["403"]))
         if refused["401"]:
@@ -2734,13 +2813,20 @@ def play_hints(report, preload_steps=()):
     elif any(refused.values()) or report.get("render_incomplete") is True or (
             report.get("assets_failed") and isinstance(report.get("visual"), dict)):
         hints.append(ASSET_GUEST_HINT)
-        if report.get("asset_failure_run"):
-            hints.append('Use seed_assets with the same source, asset_auth="studio" and from_run=asset_failure_run. '
-                         'Only matching static assets are eligible. Keep asset_auth="studio" on the next Play.')
+    if retry and report.get("asset_auth") != "studio":
+        hints.append('Retry transient failures with seed_assets, the same source, asset_auth="studio" and '
+                     'from_run=asset_failure_run. Only authorized assets in scope are eligible.')
     if report.get("asset_failures_truncated"):
-        hints.append("The failure log is partial. from_run selects only the recorded assets.")
+        hints.append("The failure log is partial. Only recorded recoverable failures can be retried.")
     if isinstance(report.get("visual"), dict) and report["visual"].get("first_frame_complete") is False:
-        hints.append("The first frame is incomplete. Try capture.wait_assets=true and inspect asset failures.")
+        visual = report["visual"]
+        if play_assets.waited_for_assets(visual):
+            hints.append("The first frame stayed incomplete after waiting. Inspect missing_visible and asset_scope "
+                         "for pending downloads, exclusions, access errors or exhausted budgets.")
+        elif excluded or any(refused.values()):
+            hints.append("The first frame is incomplete. Resolve excluded or refused assets before capturing again.")
+        else:
+            hints.append("The first frame is incomplete. Try capture.wait_assets=true and inspect asset failures.")
     hints += video_hints(report)
     if hints:
         report["hints"] = hints
@@ -2866,6 +2952,18 @@ def play_preview(report):
     """What a caller needs before paging a large report. Small values are copied whole, never cut."""
     preview = {key: report[key] for key in PREVIEW_FIELDS
                if report.get(key) is not None and len(compact_json(report[key])) <= PREVIEW_VALUE}
+    assets = report.get("asset_report")
+    if isinstance(assets, dict) and "asset_report" not in preview and isinstance(assets.get("failed"), list):
+        preview["asset_report"] = play_assets.short_report(assets, limit=0)
+    access = report.get("asset_access")
+    if isinstance(access, dict) and "asset_access" not in preview:
+        preview["asset_access"] = {key: access[key] for key in ("scope", "total", "authorized", "failed",
+                                    "complete", "bytes", "cache_hits", "downloaded") if key in access}
+    gaps = report.get("engine_gaps")
+    if isinstance(gaps, dict):
+        brief = play_assets.short_gaps(gaps)
+        if brief:
+            preview["engine_gaps"] = brief
     video = report.get("video")
     if isinstance(video, dict) and "video" not in preview:
         brief = {key: video[key] for key in VIDEO_FIELDS
@@ -2875,15 +2973,26 @@ def play_preview(report):
     visual = report.get("visual")
     if isinstance(visual, dict):
         brief = {key: visual[key] for key in ("frames", "frames_at_last_step", "directory", "png_pattern",
-                                              "captures_omitted", "missing", "comparison_counts",
-                                              "first_frame_complete", "video_cost_ms")
+                                              "captures_omitted", "missing", "comparison_counts", "video_cost_ms")
                  if visual.get(key) is not None and len(compact_json(visual[key])) <= PREVIEW_VALUE}
+        for key in ("waited_ms", "viewport_frames_not_rendered"):
+            if type(visual.get(key)) is int and 0 <= visual[key] < 2**32:
+                brief[key] = visual[key]
+        for key in ("first_frame_complete", "wait_timed_out", "wait_assets_requested"):
+            if type(visual.get(key)) is bool:
+                brief[key] = visual[key]
         shots = visual.get("captures")
         if isinstance(shots, list) and shots:
             omitted = visual.get("captures_omitted")
             brief["capture_count"] = len(shots) + (omitted if type(omitted) is int else 0)
             paths = [shot.get("path") for shot in (shots[0], shots[-1]) if isinstance(shot, dict)]
             brief["first_and_last"] = [path for path in paths if isinstance(path, str) and len(path) <= 400]
+            for shot in shots:
+                if isinstance(shot, dict) and shot.get("missing_visible"):
+                    samples = shot["missing_visible"][:3]
+                    if len(compact_json(samples)) <= PREVIEW_VALUE:
+                        brief["missing_visible"] = samples
+                    break
         if brief:
             preview["visual"] = brief
     return preview
@@ -2996,7 +3105,7 @@ def play_arguments(a):
     if "run_id" in a or "report_offset" in a or a.get("cancel") is True:
         if captures:
             raise ToolError("capture steps are only available when starting a new play_test")
-        if "asset_limit" in a or "reset_failed_assets" in a:
+        if a.keys() & ASSET_OPTIONS.keys():
             raise ToolError("Asset options are only available when starting a new play_test")
         for field in ("perf", "strict_apis", "asset_auth"):
             if a.get(field, False) is not False:
@@ -3868,8 +3977,24 @@ CONFIRM = {"confirm": {**B, "description": "true only when the user explicitly a
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
+    "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,
+                    "items": {**S, "minLength": 1, "maxLength": 512},
+                    "description": "Prioritize saved instance subtrees including script literals. Dot or slash paths, "
+                                   "up to 512 UTF-8 bytes each. All asset options require explicit Studio access."},
+    "asset_rest": {**S, "enum": ["lazy", "skip", "all"], "default": "lazy",
+                   "description": "Handle other assets on demand, skip (requires asset_paths), or include all."},
+    "asset_bytes": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_BYTES,
+                    "default": play_assets.DEFAULT_BYTES, "description": "Download budget in bytes."},
+    "asset_timeout": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_TIMEOUT,
+                      "default": play_assets.DEFAULT_TIMEOUT, "description": "Seconds allowed for asset preparation."},
+    "asset_cache": {**S, "enum": ["use", "refresh", "off"], "default": "use"},
+    "asset_scope": {**S, "enum": ["saved_static", "place"], "default": "saved_static",
+                    "description": "place also considers saved script literals. Inclusion never grants permission."},
+    "follow_requires": {"type": "integer", "enum": [0, 1], "default": 0,
+                        "description": "Follow one level of saved module references."},
+    "preload_ui": {**B, "default": False, "description": "Prioritize UI assets before capture."},
     "asset_limit": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ASSETS,
-                    "description": "Maximum static assets for asset_auth=studio. Defaults to 16384."},
+                    "description": "Maximum assets for asset_auth=studio. Defaults to 16384."},
     "reset_failed_assets": {**B, "description": "Clear identifiable cached public HTTP 401/403 failures only. Studio reauthorizes and reports zero removals."},
 }
 REPLICATION = {
@@ -3944,9 +4069,13 @@ TOOLS = {
                "is offline: next then says which of the two it is and what to call, and sync.heartbeat_age_seconds how "
                "long ago anything called in. next also says why a connected sync sends nothing (Play, inventory still "
                "arriving, paused, blocked files); sync_issues end with the call that settles each file; version is "
-               "this server's. Check binaries for stale executables and encoder for local FFmpeg discovery.", {**PLACE}),
+                "this server's. Check startup for the login launcher, binaries for stale executables and encoder for "
+                 "local FFmpeg discovery. With bridge_error, observer.offline_reads=true permits local reads only. "
+                 "Check sync before editing. If Studio closes manually, reconnect without "
+                "take_over when offline.", {**PLACE}),
     "connect": (tool_connect, "Join the place's Team Create session WITHOUT Roblox Studio (light observer): scripts sync to "
-                "local files and the live DataModel tools work. Uses the account signed in to Studio. Refuses while Roblox "
+                "local files and the live DataModel tools work. Restores a stopped bridge without replacing a live "
+                "observer (bridge_started). Uses the account signed in to Studio. Refuses while Roblox "
                 "Studio has the place open: take_over=true DISCONNECTS that Studio (the user loses their session there), so "
                 "pass it only when explicitly requested. Leave active Play running. For separate work without connect use "
                 'play_test source="saved" or rbxl_query on a file. Waits up to timeout s for the join, which goes on by '
@@ -4155,7 +4284,8 @@ TOOLS = {
                   "run: local DataStores only, HTTP off unless allow_http (public internet only), never saves or "
                   "publishes. profile keeps one player's local saves between runs (reset_profile wipes it; another user "
                   "needs another profile); user = Roblox username or UserId to simulate (nobody is signed in). "
-                  'asset_auth="studio" checks saved static assets on demand with the local Studio account. '
+                  'asset_auth="studio" checks saved assets with the local Studio account. Use asset_paths to prioritize '
+                  'a screen. Inspect asset_report, missing_visible and engine_gaps for rendering limitations. '
                   "The player stays the guest or that simulated user. This option refuses allow_http and "
                   'seeds (asset_account="studio" is the same option; give one). Without it assets load without an '
                   "account and private ones are refused: asset_note, asset_access and hints say what was missing and "
@@ -4235,8 +4365,8 @@ TOOLS = {
                                                 "player). Nobody is signed in."},
                    **ASSET_OPTIONS,
                    "asset_auth": {**S, "enum": ["studio"],
-                                  "description": "New run only. Checks saved static IDs on demand with local Studio access. "
-                                                 "Scripts cannot extend the scope. The player stays signed out. Not with allow_http, "
+                                  "description": "New run only. Checks eligible saved IDs with local Studio access. "
+                                                 "The player stays signed out. Not with allow_http, "
                                                  "seed or seed_from_real."},
                    "asset_account": {**S, "enum": ["studio"],
                                      "description": "Another name for asset_auth. Give one of them. Two values that "
@@ -4282,12 +4412,13 @@ TOOLS = {
                    "players": {"description": "how many players (2) or their usernames/UserIds, the first included"},
                    "report": {**S, "enum": ["short", "full"]},
                    "on": {**S, "enum": ["server", "client"], "description": "where Luau conditions run (default server)"}}),
-    "seed_assets": (tool_seed_assets, "Prepare a place's static assets for an authorized capture, without Play: no "
+    "seed_assets": (tool_seed_assets, "Prepare a place's assets for an authorized capture, without Play: no "
                     "script runs, no player joins, no GPU, nothing is saved or published. It reads the assets the place "
                     "file names with the access of the Studio account signed in on this computer and keeps them in this "
                     'workspace\'s cache. Needs an explicit asset_auth="studio" and one source: file, a place file inside '
                     'this workspace, or source="saved", the version last saved to Roblox (needs the Open Cloud key). '
-                    "Use ids or from_run to select a subset. Each selected asset still requires static membership and "
+                    "Use asset_paths to prioritize a screen. asset_report shows budgets and failures. Use ids or "
+                    "from_run to select a subset. Each selected asset still requires scope membership and "
                     "current permission. Takes no player, steps or scripts. Reply: ok (false when some assets stayed out), "
                     "asset_access (total, authorized, failed, and per reason such as http_403 a count with up to 8 "
                     "sample IDs; truncated when there are more), asset_scope (time_limit and byte_limit counts), "
@@ -4300,11 +4431,13 @@ TOOLS = {
                      "asset_auth": {**S, "enum": ["studio"], "description": "Required: this or asset_account."},
                      "asset_account": {**S, "enum": ["studio"], "description": "Another name for asset_auth. Give one of them."},
                      **ASSET_OPTIONS,
+                     "asset_cache": {**ASSET_OPTIONS["asset_cache"], "enum": ["use", "refresh"]},
                      "ids": {**A, "minItems": 1, "maxItems": play_assets.MAX_ASSETS,
                              "items": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ID},
-                             "description": "Positive static asset IDs. Omit from_run."},
+                             "description": "Positive asset IDs in the authorized scope. Omit from_run."},
                      "from_run": {**S, "pattern": "^run-[a-f0-9]{24}$",
-                                  "description": "Exact asset_failure_run from this workspace. Omit ids."},
+                                  "description": "Exact local asset_failure_run. Retry recoverable failures only. "
+                                                 "Omit ids. Rechecks the source, selection and Studio access."},
                      "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
                               "description": "seconds this call waits for the report before answering run_id (default 45)"},
                      "run_id": {**S, "description": "the ID a seed_assets call answered: read its report or cancel it"},

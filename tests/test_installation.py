@@ -188,7 +188,7 @@ class InstallationTests(unittest.TestCase):
         embedded = json.loads(match.group(2))
         self.assertEqual(embedded["key"], key.strip())
         self.assertEqual(embedded["places"], {"123": "lobby", "456": "arena"})
-        self.assertEqual(embedded["endpoint"], "http://127.0.0.1:12345")
+        self.assertEqual(embedded["endpoint"], "http://localhost:12345")
         self.assertEqual(embedded["controller_key"], "StudioWorkflow_" + workspace.config["installation_id"])
         self.assertNotIn("__WORKFLOW_CONFIGURATION__", source)
         self.assertNotIn("websocket_wakeup", embedded)
@@ -493,6 +493,7 @@ class InstallationTests(unittest.TestCase):
         self.root = self.directory / "workspace with space & name"
         workspace, plugin = self.configure()
         with patch.object(installation.sys, "platform", "win32"), patch.dict(installation.os.environ, {"APPDATA": str(self.directory / "app data")}), \
+                patch.object(installation, "_windows_startup_folder", return_value=self.directory / "Startup"), \
                 patch.object(installation.subprocess, "run") as execute:
             path = installation.install_startup(workspace)
             launcher = path.read_text()
@@ -500,7 +501,7 @@ class InstallationTests(unittest.TestCase):
             command = subprocess.list2cmdline([installation.sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"])
             self.assertIn('shell.Run "' + command.replace('"', '""') + '", 0, False', launcher)
             self.assertIn('("PYTHONPATH")', launcher)
-            execute.assert_called_once_with(["wscript.exe", str(path)], check=True)
+            execute.assert_called_once_with(["wscript.exe", "//B", str(path)], check=True, timeout=10)
             installation.uninstall(workspace)
             self.assertFalse(path.exists())
             self.assertFalse(plugin.exists())

@@ -1,10 +1,10 @@
 # Native tools
 
-Both setup scripts run `python -m studioworkflow.prebuilt` in the checkout's virtual environment after upgrading Python code and before initializing the workspace. The installer never invokes Cargo. Set `STUDIOWORKFLOW_SKIP_BINARIES=1` to skip this step for plugin-only setup. The [manual setup guide](setup.md) covers the plugin and workspace.
+Both setup scripts run `python -I -m studioworkflow.prebuilt` in the checkout's virtual environment after upgrading Python code and before initializing the workspace. The installer never invokes Cargo. Set `STUDIOWORKFLOW_SKIP_BINARIES=1` to skip this step for plugin-only setup. The [manual setup guide](setup.md) covers the plugin and workspace.
 
-| Package target | 1.4.0 setup |
+| Package target | 1.5.0 setup |
 | --- | --- |
-| `windows-x64` | The 1.4.0 host pins its ZIP and all four executables. The Windows v1.3.0 ZIP is only for v1.3.0. |
+| `windows-x64` | [1.5.0 for Windows x64](release-1.5.0.md). The installer pins SHA-256 for the ZIP and all four executables. |
 | `macos-arm64` | Local qualification only. No published pin or native validation yet |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
 
@@ -103,7 +103,7 @@ export STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256="${TRUSTED_MANIFEST_SHA256:?trust
 
 Keep the manifest available and both manifest variables set for the trial CLI and MCP server. Restart the trial server. Before any smoke test, confirm that all four effective paths are under `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/` and that each file's SHA-256 matches the approved manifest. Stop on any mismatch. A missing local installation must fail lookup. Use a temporary `--plugins-dir` for setup tests, never Studio's actual plugins folder. The ZIP is only needed during installation. Unset both manifest variables to return to published pins.
 
-For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.3.0 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.4.0 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
+For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.4.0 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.5.0 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
 
 ## Preparing a release
 

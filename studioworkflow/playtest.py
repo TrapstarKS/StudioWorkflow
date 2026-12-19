@@ -41,8 +41,8 @@ MAX_SCRIPTED_SECONDS = 3600
 # Same default as the binary. Most MCP clients give up on a call after a minute.
 REAL_SECONDS = 45
 MAX_REAL_SECONDS = 600
-ASSET_SECONDS = 315
-ASSET_FIELDS = ("asset_auth", "asset_limit", "reset_failed_assets")
+ASSET_OVERHEAD = 45
+ASSET_FIELDS = ("asset_auth", "asset_limit", "reset_failed_assets", *play_assets.OPTIONS)
 UPDATE_PLAY = ("Update the binary after approval by calling update with binaries=true and confirm=true "
                "or running studioworkflow update --binaries --confirm.")
 
@@ -1067,15 +1067,16 @@ def seed_assets(request, job=None):
         payload = {k: v for k, v in request.items() if k != "_binary"}
         payload["file"] = file
         play_assets.wire(payload, job)
-        result = _invoke(job, command, payload, ASSET_SECONDS, _environment(scratch, True))
+        timeout = request.get("asset_timeout", play_assets.DEFAULT_TIMEOUT) + ASSET_OVERHEAD
+        result = _invoke(job, command, payload, timeout, _environment(scratch, True))
     _asset_reset(request, result)
-    access = _asset_access(result, seed=True, limit=request.get("asset_limit", play_assets.MAX_ASSETS))
+    access = _asset_access(result, seed=True, request=request)
     if (result.get("seed_assets") is not True or "player" in result
             or result["ok"] is not access["complete"]):
         raise RuntimeError("play_test did not confirm seed_assets without Play. " + UPDATE_PLAY)
     play_assets.collect(result, job)
-    fields = ("ok", "seed_assets", "asset_auth", "asset_access", "asset_note", "asset_failure_run",
-              "asset_failure_count", "asset_failures_truncated", "asset_scope", "asset_failures_reset")
+    fields = ("ok", "seed_assets", "asset_auth", "asset_access", "asset_note", "asset_failure_run", "asset_report",
+              "asset_failure_count", "asset_retry_count", "asset_failures_truncated", "asset_scope", "asset_failures_reset")
     return {k: result[k] for k in fields if k in result}
 
 
@@ -1089,18 +1090,24 @@ def _asset_reset(request, result):
         raise RuntimeError("Unexpected asset_failures_reset. " + UPDATE_PLAY)
 
 
-def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS):
+def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS, request=None):
+    request = request or {}
+    limit = request.get("asset_limit", limit)
+    budget = request.get("asset_bytes", play_assets.DEFAULT_BYTES)
     access = result.get("asset_access")
     invalid = "play_test did not confirm asset_auth or report valid asset_access. " + UPDATE_PLAY
     counts = {"authorized", "cache_hits", "downloaded"}
     base = {"scope", "bytes", *counts}
     if (type(result.get("ok")) is not bool or result.get("asset_auth") != "studio"
-            or not isinstance(access, dict) or access.get("scope") != "saved_static"
+            or not isinstance(access, dict) or access.get("scope") != request.get("asset_scope", "saved_static")
             or not all(_integer(access.get(k), 0, limit) for k in counts)
             or access["cache_hits"] + access["downloaded"] != access["authorized"]
-            or not _integer(access.get("bytes"), 0, 256 * 1024 * 1024)):
+            or not _integer(access.get("bytes"), 0, budget)):
         raise RuntimeError(invalid)
-    if not seed and access.keys() == base and "asset_scope" not in result:
+    result.pop("asset_note", None)
+    if "asset_report" not in result and request.keys() & set(play_assets.OPTIONS):
+        raise RuntimeError("play_test did not confirm asset_report for the requested options. " + UPDATE_PLAY)
+    if not seed and access.keys() == base and not result.keys() & {"asset_scope", "asset_report"}:
         return access
     reasons = access.get("reasons")
     if (access.keys() != base | {"total", "failed", "complete", "reasons", "truncated"}
@@ -1124,41 +1131,53 @@ def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS):
             if (not isinstance(item, dict) or item.keys() - {"id", "related_id", "kind", "stage"}
                     or not play_assets.positive_id(item.get("id"))
                     or not play_assets.positive_id(item.get("related_id", 1))
-                    or item.get("kind") not in ("mesh", "texture", "decal", "sound", "animation")
-                    or item.get("stage") not in ("permission", "cdn", "content")):
+                    or item.get("kind") not in play_assets.KINDS
+                    or item.get("stage") not in ("permission", "cdn", "content", "scope", "budget", "cache")):
                 raise RuntimeError(invalid)
     if failed != access["failed"] or access["truncated"] is not truncated:
         raise RuntimeError(invalid)
     if "asset_scope" in result:
         scope = result["asset_scope"]
         counts = {"static", "asked", "time_limit", "byte_limit"}
+        limits = {k: reasons.get(k, {}).get("count", 0) for k in ("time_limit", "byte_limit")}
         if (not isinstance(scope, dict) or scope.keys() != counts | {"mode", "outside"}
                 or scope["mode"] != ("batch" if seed else "on_demand")
                 or not all(_integer(scope[k], 0, limit) for k in counts)
                 or not _integer(scope["outside"], 0, play_assets.MAX_ASSETS)
                 or not access["total"] == scope["asked"] <= scope["static"]
-                or scope["time_limit"] + scope["byte_limit"] > reasons.get("network", {}).get("count", 0)):
+                or any(scope[k] < limits[k] for k in limits)
+                or sum(scope[k] - limits[k] for k in limits) > reasons.get("network", {}).get("count", 0)):
             raise RuntimeError("Invalid asset_scope from play_test. " + UPDATE_PLAY)
-    result.pop("asset_note", None)
+    if "asset_report" in result:
+        play_assets.validate_report(result, budget)
+        if seed and result["asset_report"].get("cache") == "off":
+            raise RuntimeError("seed_assets did not confirm an active cache. " + UPDATE_PLAY)
     if failed:
         denied = reasons.get("http_403", {}).get("count", 0)
         result["asset_note"] = (f'WARNING: {failed} of {access["total"]} saved assets unavailable. '
                                 + (f'{denied} returned HTTP 403. Check Studio account permissions. ' if denied else '')
                                 + "See asset_access.reasons for sample IDs. Rendering may be incomplete.")
+    scope = result.get("asset_scope", {})
+    for key in ("byte_limit", "time_limit", "outside", "not_selected", "timeout", "pending"):
+        count = scope.get(key) or reasons.get(key, {}).get("count")
+        if key == "not_selected":
+            count = count or result.get("asset_report", {}).get("by_tier", {}).get("skipped")
+        if count:
+            result["asset_note"] = (result.get("asset_note", "") + f" {key}: {count}.").strip()
     return access
 
 
 def _asset_report(request, result):
     _asset_reset(request, result)
     authorized = request.get("asset_auth") == "studio"
-    if not authorized and "asset_scope" in result:
+    if not authorized and result.keys() & {"asset_scope", "asset_report", "asset_auth", "asset_access"}:
         raise RuntimeError("Unexpected asset_scope without Studio authorization. " + UPDATE_PLAY)
     player = result.get("player")
     user = request.get("user")
     if user is None and isinstance(request.get("players"), list) and request["players"]:
         user = request["players"][0]
     if authorized:
-        _asset_access(result, limit=request.get("asset_limit", play_assets.MAX_ASSETS))
+        _asset_access(result, request=request)
         if user is None:
             known_id = isinstance(player, dict) and type(player.get("user_id")) is int
             guest = known_id and player.get("from") == "default" and player["user_id"] == -1
@@ -1186,6 +1205,7 @@ def _asset_report(request, result):
                 report["probe_note"] = ("Script.Source requires PluginOrOpenCloud. Play probes cannot read it. "
                                         "Use the workspace's script files or rbxl_query export on an authorized local copy.")
         visual = report.get("visual")
+        play_assets.capture_details(report, visual, request)
         shots = visual.get("captures") if isinstance(visual, dict) else None
         incomplete = isinstance(shots, list) and any(
             any(shot.get(k) for k in ("assets_pending", "ui_pending", "fonts_pending", "sky_missing"))
@@ -1232,9 +1252,19 @@ def _short_visual(visual, folder):
         if isinstance(comparison, dict) and comparison.get("status") in ("pass", "fail", "inconclusive"):
             key = comparison["status"]
             comparisons[key] = comparisons.get(key, 0) + 1
-    fields = ("run", "frame", "game_time", "path", "width", "height", "simulation_tick", "video_index", "video_step")
-    sample = [{k: shot[k] for k in fields if k in shot}
-              for shot in (shots[:1] + shots[-1:] if len(shots) > 1 else shots) if isinstance(shot, dict)]
+    fields = ("run", "frame", "game_time", "path", "width", "height", "simulation_tick", "video_index", "video_step",
+              "waited_ms", "wait_timed_out", "viewport_frames", "viewport_frames_not_rendered")
+    sample = []
+    for shot in (shots[:1] + shots[-1:] if len(shots) > 1 else shots):
+        if not isinstance(shot, dict):
+            continue
+        item = {k: shot[k] for k in fields if k in shot}
+        if "missing_visible" in shot:
+            item["missing_visible"] = shot["missing_visible"][:3]
+            omitted = shot.get("missing_visible_omitted", 0) + max(0, len(shot["missing_visible"]) - 3)
+            if omitted:
+                item["missing_visible_omitted"] = omitted
+        sample.append(item)
     return dict(visual, captures=sample, captures_omitted=max(0, len(shots) - len(sample)), missing=issues,
                 comparison_counts=comparisons, directory=str(folder), png_pattern="frame-%03d.png")
 
@@ -1301,7 +1331,7 @@ def play_test(request: dict, job: Job | None = None) -> dict:
         request["report"] = "full"
         timeout = float(request.get("real_seconds", REAL_SECONDS)) + 10
     if "asset_auth" in request:
-        timeout += ASSET_SECONDS
+        timeout += request.get("asset_timeout", play_assets.DEFAULT_TIMEOUT) + ASSET_OVERHEAD
     with tempfile.TemporaryDirectory(prefix="sw-play-") as scratch, contextlib.ExitStack() as stack:
         environment = _environment(scratch, request.get("asset_auth") == "studio")
         if "asset_auth" in request and "profile_dir" in request:
@@ -1328,6 +1358,14 @@ def play_test(request: dict, job: Job | None = None) -> dict:
             stack.enter_context(performance.track_executable(job, command[0]))
         try:
             result = _invoke(job, command, request, timeout, environment, comparing=comparing)
+        except ValueError as error:
+            if (not recoverable or request.get("asset_auth") != "studio"
+                    or str(error) not in ("asset_auth: Studio account could not be verified",
+                                          "asset_auth: HTTP 401, Studio session no longer verified",
+                                          "asset_auth: Studio account changed or signed out")):
+                raise
+            return play_recovery.recover(captures, request["steps"], plan, job, 1, full=full, video=video,
+                                         asset_error=str(error))
         except (play_process.MissingReport, subprocess.TimeoutExpired) as error:
             code = error.exit_code if isinstance(error, play_process.MissingReport) else None
             # A successful exit must return the complete comparison contract.
@@ -1356,8 +1394,9 @@ def play_test(request: dict, job: Job | None = None) -> dict:
         if not full:
             fields = ("ok", "summary", "failed_step", "stopped", "time", "steps", "steps_skipped", "visual", "video", "assets_failed",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
-                      "asset_failure_count", "asset_failure_run", "asset_failures_truncated",
-                      "asset_scope", "asset_failures_reset",
+                      "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",
+                      "asset_scope", "asset_failures_reset", "asset_report", "error",
+                      "engine_gaps", "partial",
                       "http_off", "local_scripts", "watch", "kicked", "api_diagnostics", "log_incomplete", "probe_note",
                       "render_incomplete", "probe")
             if request.get("user") is not None or "asset_auth" in request:
@@ -1374,10 +1413,12 @@ def play_test(request: dict, job: Job | None = None) -> dict:
                     result["probe"]["ok"] = probe["ok"]
             if "visual" in result:
                 result["visual"] = _short_visual(result["visual"], folder)
+            if "asset_report" in result:
+                result["asset_report"] = play_assets.short_report(result["asset_report"])
             if isinstance(result.get("problems"), dict):
                 result["problems"] = {k: v for k, v in result["problems"].items() if k != "groups"}
-            if isinstance(result.get("engine_gaps"), dict) and "total" in result["engine_gaps"]:
-                result["engine_gaps"] = {"total": result["engine_gaps"]["total"]}
+            if isinstance(result.get("engine_gaps"), dict):
+                result["engine_gaps"] = play_assets.short_gaps(result["engine_gaps"])
             if isinstance(result.get("steps"), list):
                 for step in result["steps"]:
                     if isinstance(step, dict) and len(json.dumps(step.get("value"))) > 600:
@@ -1411,10 +1452,21 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
         result = None
     finally:
         del output
-    failed_capture = code in (0, 1) and comparing and isinstance(result, dict) and result.get("ok") is False
+    studio = request.get("asset_auth") == "studio"
+    if studio and isinstance(result, dict):
+        result.pop("asset_error", None)
+        result.pop("asset_auth_error", None)
+        message = result.get("error")
+        if "error" in result and ("--seed-assets" in command or result.get("asset_auth") == "studio"
+                                  or isinstance(message, str) and message.startswith(("asset_auth:", "asset_paths:"))):
+            result["error"] = play_assets.public_error(message)
+    # A late account error leaves a complete Play report, even without a capture.
+    failed_report = (code in (0, 1) and isinstance(result, dict) and result.get("ok") is False
+                     and (comparing or (studio and "--seed-assets" not in command and "asset_access" in result
+                                        and ("error" in result or isinstance(result.get("visual"), dict)))))
     if isolated and code == 0 and isinstance(result, dict) and result.get("ok") is False:
         return result
-    if isinstance(result, dict) and "error" in result and not failed_capture:
+    if isinstance(result, dict) and "error" in result and not failed_report:
         message = result["error"]
         del result
         if isinstance(message, str) and message:
@@ -1434,7 +1486,7 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
                     raise ValueError(prefix + ". Check the input file or directory.")
             raise ValueError(message.partition(", not ")[0])
         raise RuntimeError(f"play_test returned an invalid error (exit {code}). Check the binary.")
-    if (code != 0 and not failed_capture) or not isinstance(result, dict):
+    if (code != 0 and not failed_report) or not isinstance(result, dict):
         if comparing:
             message = (f"play_test returned no complete capture.compare report (exit {code}). "
                        "Check the process or rebuild the binary.")
@@ -1450,7 +1502,7 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
     if request.get("strict_apis") and "api_diagnostics" not in result:
         raise RuntimeError("play_test is older than this request and returned no api_diagnostics for strict_apis; "
                            + build_hint(REPOSITORY, "play_test"))
-    if failed_capture:
+    if failed_report and (comparing or request.get("capture_dir")):
         return result
     if comparing and "visual" not in result:
         raise RuntimeError("play_test did not return a capture.compare report. Rebuild the binary.")

@@ -13,10 +13,10 @@ if (-not (Test-Path .venv\Scripts\python.exe)) {
 .\.venv\Scripts\python.exe -m pip install --quiet --upgrade .
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($env:STUDIOWORKFLOW_SKIP_BINARIES -ne "1") {
-    .\.venv\Scripts\python.exe -m studioworkflow.prebuilt
+    .\.venv\Scripts\python.exe -I -m studioworkflow.prebuilt
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
-.\.venv\Scripts\python.exe -c "import sys; from pathlib import Path; from studioworkflow.play_video import encoder_status; print('Video encoder:', encoder_status(Path(sys.argv[1]))['status'], file=sys.stderr)" $Root
+.\.venv\Scripts\python.exe -I -c "import sys; from pathlib import Path; from studioworkflow.play_video import encoder_status; print('Video encoder:', encoder_status(Path(sys.argv[1]))['status'], file=sys.stderr)" $Root
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-.\.venv\Scripts\python.exe -m studioworkflow --root $Root init @Rest
+.\.venv\Scripts\python.exe -I -m studioworkflow --root $Root init @Rest
 exit $LASTEXITCODE

@@ -7,12 +7,19 @@
 //!           "asset_limit": 1..16384 and "asset_place_id": the host's own id of the saved place (both with asset_auth),
 //!           "reset_failed_assets": false}
 //!          plus the fields of a scripted run (`play::FIELDS`) and optional "perf".
-//!          --seed-assets takes only "file", "asset_auth", "asset_limit", "asset_place_id", "reset_failed_assets"
-//!          and "ids": [positive ids], which choose among the place's own assets.
+//!          With asset_auth: "asset_paths": ["StarterGui/Hud", ...] (1..128 instance paths, split at `.` or at `/`:
+//!          their assets, and the ids their properties, attributes and scripts write out, are fetched first),
+//!          "asset_rest": "lazy" | "skip" | "all" (what the paths do not reach), "asset_bytes": 1..2147483648 downloaded,
+//!          "asset_timeout": 1..900 s, "asset_cache": "use" | "refresh" | "off", "asset_scope": "saved_static" | "place"
+//!          (place also reads the text of every script), "follow_requires": 0 | 1 (the modules the scripts of the
+//!          paths require by a written path) and "preload_ui": false (the images of the interface, fetched ahead).
+//!          --seed-assets takes only "file", "asset_auth", "asset_limit", "asset_place_id", "reset_failed_assets",
+//!          those options and "ids": [positive ids], which choose among the assets the place names.
 //!          True or an options object selects scripted Play. False keeps the original clock.
 //!          Or only {"replication_v1": {"file": "place.rbxl", "replication": {"mode": "isolated",
 //!          "clients": 1..8, "latency_frames": 0..120}, "steps": [...]}}: see `play::replication`.
-//! output: one JSON object on stdout (see `play`), or {"error": "..."} with exit code 1.
+//! output: one JSON object on stdout (see `play`), or {"error": "..."} with exit code 1. A Play whose last check
+//!         of the Studio account fails keeps its report, with "ok": false and "error", and exit code 1.
 //!
 //! DataStores, MemoryStores and MessagingService are always local, the place is never linked to its
 //! universe, HTTP is off unless allow_http (then public addresses only), and nothing is saved or
@@ -298,6 +305,15 @@ fn plain_complete(ok: bool, probe: bool, finished: Option<&engine::Finished>, pl
     }
 }
 
+// What the Play produced stays with its report when the last check of the account fails: the
+// frames are already written, and the caller needs them to see what went wrong.
+fn close_assets(live: &asset_auth::Live, result: &mut Value) {
+    if let Err(error) = live.report(result) {
+        result["ok"] = json!(false);
+        result["error"] = json!(error);
+    }
+}
+
 fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     if !kiu_engine::online::local_stores_forced() {
         return Err("local DataStores are not forced; refusing to play".into());
@@ -351,6 +367,8 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     let live = if authorized {
         let doc = read_doc()?;
         let live = asset_auth::prepare(&doc, &file, request)?;
+        // Before any capture: it asks why an image is missing, and says which ones it shows.
+        play::register_asset_callbacks(asset_auth::capture_reason, asset_auth::prioritize_visible);
         initial.replace(Some(doc));
         Some(live)
     } else {
@@ -425,7 +443,7 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         };
         let mut result = play::scripted_with(request, &load, &stage, &assets_failed)?;
         if let Some(live) = &live {
-            live.finish()?.report(&mut result);
+            close_assets(live, &mut result);
         }
         if let Some(count) = forgotten {
             result["asset_failures_reset"] = json!(count);
@@ -546,7 +564,7 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     log.annotate(&mut result);
     play::asset_failures([&log], &mut result);
     if let Some(live) = &live {
-        live.finish()?.report(&mut result);
+        close_assets(live, &mut result);
     }
     if let Some(count) = forgotten {
         result["asset_failures_reset"] = json!(count);
@@ -654,6 +672,8 @@ fn main() {
         result
     });
     let (code, value) = match result {
+        // A kept report of a Play whose account check failed (`close_assets`).
+        Ok(value) if value["asset_auth"] == "studio" && value["error"].is_string() => (1, value),
         Ok(value) => (0, value),
         Err(error) => (1, json!({ "error": error })),
     };

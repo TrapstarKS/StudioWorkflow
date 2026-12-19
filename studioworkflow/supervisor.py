@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import signal
@@ -47,11 +48,35 @@ def _stop_guard(path, *, wait=True):
         yield True
 
 
-def request_stop(path, installation_id):
+STOP_COMMANDS = ("stop", "update", "uninstall")
+
+
+def request_stop(path, installation_id, *, command="stop"):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _stop_guard(path):
+        # Older supervisors expect the marker to contain only the installation ID.
         atomic_write(path, installation_id)
+        try:
+            marker = _matching_stop(path, installation_id)
+            if marker and command in STOP_COMMANDS:
+                atomic_write(path.with_suffix(".origin"), f"{marker[0]} {marker[1]} {os.getpid()} {command}")
+        except OSError:
+            pass
+
+
+def _log_stop(log, path, marker):
+    origin = "pid=unknown command=unknown"
+    try:
+        with path.with_suffix(".origin").open("rb") as stream:
+            inode, modified, pid, command = stream.read(128).decode("ascii").split()
+        if ((inode, modified) == tuple(map(str, marker)) and pid.isdecimal()
+                and len(pid) <= 10 and command in STOP_COMMANDS):
+            origin = f"pid={pid} command={command}"
+    except (OSError, ValueError):
+        pass
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log.write(f"{stamp} Accepted stop request {origin}.\n")
 
 
 def _matching_stop(path, installation_id):
@@ -255,6 +280,7 @@ def run(workspace, *, stopped=None):
                             break
                         if marker is not None:
                             accepted = marker
+                            _log_stop(supervisor_log, stop_path, marker)
                             break
             if child is not None and child.poll() is not None:
                 exit_code = child.returncode

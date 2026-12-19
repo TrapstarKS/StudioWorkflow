@@ -1,7 +1,6 @@
 """Bounded private failure records. A retry is always filtered against the newly authorized source."""
 
 import contextlib
-import hashlib
 import hmac
 import json
 import os
@@ -12,10 +11,20 @@ from . import play_recovery
 
 
 MAX_ASSETS = 16_384
+DEFAULT_BYTES = 256 * 1024 * 1024
+MAX_BYTES = 2**31
+DEFAULT_TIMEOUT = 270
+MAX_TIMEOUT = 900
+OPTIONS = ("asset_paths", "asset_rest", "asset_bytes", "asset_timeout", "asset_cache", "asset_scope",
+           "follow_requires", "preload_ui")
 MAX_ID = 2**63 - 1
 MAX_LOG = 2 * 1024 * 1024
 RUN = re.compile(r"run-[0-9a-f]{24}")
+KINDS = ("mesh", "texture", "decal", "sound", "animation", "image", "clothing", "sky", "script", "unknown")
 ACCESS_REASONS = {"http_401", "http_403", "http_404", "http_429", "empty", "invalid", "redirect", "network", "cache_busy"}
+ACCESS_REASONS.update(("outside", "not_selected", "byte_limit", "time_limit", "timeout", "pending"))
+RETRYABLE = {"time_limit", "byte_limit", "timeout", "pending", "network", "cache_busy", "request_failed",
+             "http_408", "http_429", "http_500", "http_502", "http_503", "http_504"}
 FAILURE_REASON = re.compile(r"(?:cached: )?(?:HTTP [45][0-9]{2}|request failed|forbidden|timeout|empty|unknown)"
                             r"|(?:cached_)?(?:http_[45][0-9]{2}|request_failed|forbidden|timeout|unknown|other)")
 
@@ -24,16 +33,72 @@ def positive_id(value):
     return type(value) is int and 0 < value <= MAX_ID
 
 
+def public_error(message):
+    # Only native, fixed diagnostics may accompany the final account check.
+    if message in ("seed_assets: cannot read saved place",
+                   "seed_assets: none of the ids is a static asset of the saved place",
+                   "seed_assets requires a saved file in a .studio-workflow workspace or beside it",
+                   "seed_assets needs asset_cache use or refresh",
+                   "seed_assets requires only file and asset_auth studio"):
+        return message
+    if isinstance(message, str) and message.startswith("asset_paths:"):
+        return "asset_paths: saved instance not found. Check the paths in the saved place."
+    if isinstance(message, str) and message.startswith("asset_auth: "):
+        detail = message.removeprefix("asset_auth: ")
+        if detail in (
+                "Studio account could not be verified", "Studio account verification got no answer",
+                "Studio account changed or signed out", "Studio session unavailable or unverified",
+                "HTTP 401, Studio session no longer verified", "HTTP 403, Studio account verification denied",
+                "HTTP 429, asset rate limit reached", "Studio asset time limit reached", "no active Studio account",
+                "private asset cache unavailable", "unsafe workspace cache path", "cannot start asset preparation",
+                "cannot open the local asset channel", "saved asset list changed between devices",
+        ) or re.fullmatch(r"saved place exceeds asset_limit of [0-9]{1,5} distinct static assets", detail):
+            return message
+        code = re.match(r"HTTP ([45][0-9]{2})\b", detail)
+        if code:
+            return "asset_auth: " + code[0]
+    return "asset_auth: asset access failed. Check Studio access and the local cache."
+
+
 def validate(options, *, seed=False):
     limit = options.get("asset_limit", MAX_ASSETS)
     if type(limit) is not int or not 1 <= limit <= MAX_ASSETS:
         raise ValueError("asset_limit must be an integer from 1 to 16384")
-    if "asset_limit" in options and options.get("asset_auth") != "studio":
-        raise ValueError('asset_limit requires asset_auth="studio"')
+    for field in ("asset_limit", *OPTIONS):
+        if field in options and options.get("asset_auth") != "studio":
+            raise ValueError(f'{field} requires asset_auth="studio"')
+    for field, low, high in (("asset_bytes", 1, MAX_BYTES), ("asset_timeout", 1, MAX_TIMEOUT),
+                             ("follow_requires", 0, 1)):
+        value = options.get(field, low)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{field} must be an integer from {low} to {high}")
+    for field, choices in (("asset_rest", ("lazy", "skip", "all")), ("asset_cache", ("use", "refresh", "off")),
+                           ("asset_scope", ("saved_static", "place"))):
+        if field in options and options[field] not in choices:
+            raise ValueError(f"{field} must be one of {', '.join(choices)}")
+    if type(options.get("preload_ui", False)) is not bool:
+        raise ValueError("preload_ui must be a boolean")
+    if "asset_paths" in options:
+        paths = options["asset_paths"]
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 128:
+            raise ValueError("asset_paths needs 1 to 128 saved instance paths")
+        seen = set()
+        for path in paths:
+            if (not isinstance(path, str) or len(path) > 512 or re.search(r"[\x00-\x1f\x7f\\\ud800-\udfff]", path)
+                    or len(path.encode("utf-8")) > 512 or "." in path and "/" in path):
+                raise ValueError("asset_paths needs . or / paths of at most 512 UTF-8 bytes each")
+            parts = tuple(re.split(r"[./]", path))
+            if any(not part or part.strip() != part for part in parts) or parts in seen:
+                raise ValueError("asset_paths cannot contain empty or padded segments or duplicate paths")
+            seen.add(parts)
+    elif options.get("asset_rest") == "skip":
+        raise ValueError("asset_rest=skip requires asset_paths")
     if type(options.get("reset_failed_assets", False)) is not bool:
         raise ValueError("reset_failed_assets must be a boolean")
     if not seed:
         return
+    if options.get("asset_cache") == "off":
+        raise ValueError("seed_assets needs asset_cache use or refresh")
     if "ids" in options:
         ids = options["ids"]
         if not isinstance(ids, list) or not 1 <= len(ids) <= limit or not all(map(positive_id, ids)):
@@ -62,6 +127,217 @@ def _validate_rows(rows, truncated):
                 or not isinstance(row["reason"], str) or len(row["reason"]) > 48
                 or row["reason"] not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(row["reason"])):
             raise ValueError("Invalid asset failure entry")
+
+
+def _sample(row, *, visible=False):
+    keys = {"id", "reason", "where"}
+    if not visible:
+        keys.update(("kind", "visible_in_captures", "tier"))
+    if not isinstance(row, dict) or row.keys() - keys:
+        raise ValueError("Invalid asset sample")
+    _validate_rows([{"id": row.get("id"), "reason": row.get("reason")}], False)
+    where = row.get("where", None if visible else "")
+    frames = row.get("visible_in_captures", [])
+    if (not isinstance(where, str) or len(where) > 512 or not where.isprintable()
+            or row.get("kind", "unknown") not in KINDS
+            or row.get("tier", "lazy") not in ("paths", "visible", "lazy")
+            or not isinstance(frames, list) or len(frames) > 2048
+            or any(not positive_id(i) or i > 2048 for i in frames)):
+        raise ValueError("Invalid asset sample details")
+    if where and (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", where)
+                  or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", where)):
+        row["where"] = "(redacted)"
+
+
+def validate_report(result, budget):
+    report = result["asset_report"]
+    access = result["asset_access"]
+    invalid = "Invalid asset_report from play_test"
+
+    def count(value, high=MAX_ASSETS):
+        return type(value) is int and 0 <= value <= high
+
+    if not isinstance(report, dict):
+        raise ValueError(invalid)
+    tiers, failed = report.get("by_tier"), report.get("failed")
+    if (type(report.get("budget_bytes")) is not int or report["budget_bytes"] != budget
+            or not count(report.get("used_bytes"), budget) or report["used_bytes"] != access["bytes"]
+            or not count(report.get("cache_hits")) or report["cache_hits"] != access["cache_hits"]
+            or not isinstance(tiers, dict) or tiers.keys() - {"paths", "visible", "lazy", "skipped"}
+            or not count(tiers.get("skipped", 0))
+            or not isinstance(failed, list) or len(failed) > 32
+            or type(report.get("failed_truncated", False)) is not bool
+            or report.get("cache", "use") not in ("off", "refresh", "use")):
+        raise ValueError(invalid)
+    groups = tiers.keys() - {"skipped"}
+    for key in groups:
+        stats = tiers[key]
+        if (not isinstance(stats, dict) or stats.keys() - {"asked", "loaded", "bytes", "failed", "cache_hits"}
+                or not all(count(stats.get(k)) for k in ("asked", "loaded", "failed"))
+                or stats["asked"] != stats["loaded"] + stats["failed"]
+                or not count(stats.get("cache_hits", 0), stats["loaded"]) or not count(stats.get("bytes"), budget)):
+            raise ValueError(invalid)
+    for field, total in (("asked", "total"), ("failed", "failed"), ("loaded", "authorized"),
+                         ("cache_hits", "cache_hits")):
+        if (all(field in tiers[key] for key in groups)
+                and sum(tiers[key][field] for key in groups) != access.get(total)):
+            raise ValueError(invalid)
+    if (len(failed) > access["failed"]
+            or report.get("failed_truncated", False) != (len(failed) < access["failed"])):
+        raise ValueError(invalid)
+    for key, high in (("reserve_bytes", budget), ("cache_bytes", 2**53 - 1), ("cache_evicted", 2**32 - 1)):
+        if key in report and not count(report[key], high):
+            raise ValueError(invalid)
+    for key, fields in (("place_context", {"asked", "authorized"}),
+                        ("selection", {"instances", "scripts", "followed_modules"})):
+        if key not in report:
+            continue
+        block = report[key]
+        if (not isinstance(block, dict) or block.keys() != fields
+                or not all(count(value, 2**32 - 1) for value in block.values())
+                or key == "place_context" and block["authorized"] > block["asked"]
+                or key == "selection" and block["followed_modules"] > 512):
+            raise ValueError(invalid)
+    for row in failed:
+        _sample(row)
+        if row["reason"] not in access["reasons"] or row.get("tier", "lazy") not in groups:
+            raise ValueError(invalid)
+    fields = ("budget_bytes", "used_bytes", "reserve_bytes", "cache_hits", "cache_bytes", "cache", "cache_evicted",
+              "by_tier", "failed", "failed_truncated", "place_context", "selection")
+    result["asset_report"] = {key: report[key] for key in fields if key in report}
+
+
+def short_report(report, limit=8):
+    if len(report["failed"]) <= limit:
+        return report
+    return dict(report, failed=report["failed"][:limit], failed_truncated=True)
+
+
+IMAGE_GAP = "ContentProvider:GetAssetFetchStatus and ImageLabel.IsLoaded may disagree with rendered images."
+
+
+def _viewport_gap(count):
+    noun = "ViewportFrame" if count == 1 else "ViewportFrames"
+    return f"The most affected capture omitted 3D content for {count} visible {noun}."
+
+
+def _viewport_count(rows):
+    if isinstance(rows, list) and len(rows) == 1:
+        row = rows[0]
+        if isinstance(row, dict) and row.keys() == {"class", "visible"} and row["class"] == "ViewportFrame":
+            count = row["visible"]
+            if type(count) is int and 1 <= count <= 2**32 - 1:
+                return count
+    return None
+
+
+def short_gaps(gaps):
+    """Only project bounded diagnostics. Rendering omissions do not count as API calls."""
+    result = {}
+    total = gaps.get("total")
+    if type(total) is int and 0 <= total < 2**64:
+        result["total"] = total
+    count = _viewport_count(gaps.get("not_rendered"))
+    if count is not None:
+        result["not_rendered"] = [{"class": "ViewportFrame", "visible": count}]
+    notes = gaps.get("capture")
+    if isinstance(notes, list):
+        allowed = (_viewport_gap(count), IMAGE_GAP) if count else (IMAGE_GAP,)
+        safe = [note for note in allowed if note in notes[:2]]
+        if safe:
+            result["capture"] = safe
+    return result
+
+
+def _first_frame(visual):
+    shots = visual.get("captures")
+    if not isinstance(shots, list) or not shots:
+        return {}
+    if "video_requested" in visual:
+        return next((shot for shot in shots if isinstance(shot, dict)
+                     and type(shot.get("video_index")) is int and shot["video_index"] == 1), {})
+    return shots[0] if isinstance(shots[0], dict) else {}
+
+
+def waited_for_assets(visual):
+    first = _first_frame(visual)
+    return visual.get("wait_assets_requested") is True or any(
+        (type(frame.get("waited_ms")) is int and 0 <= frame["waited_ms"] < 2**32)
+        or type(frame.get("wait_timed_out")) is bool
+        for frame in (visual, first))
+
+
+def capture_details(report, visual, request):
+    engine = report.get("engine_gaps")
+    declared = None
+    if isinstance(engine, dict) and "not_rendered" in engine:
+        declared = _viewport_count(engine["not_rendered"])
+        if declared is None:
+            raise ValueError("Invalid engine_gaps.not_rendered")
+    if not isinstance(visual, dict):
+        return
+    shots = visual.get("captures", [])
+    if not isinstance(shots, list):
+        return
+    specs = (step["capture"] for step in request.get("steps") or [] if isinstance(step, dict) and "capture" in step)
+    if "video_requested" in visual:
+        spec = next((s for s in specs if isinstance(s, dict) and s.get("video") is True), None)
+    else:
+        spec = next(specs, None)
+    if isinstance(spec, dict) and spec.get("wait_assets"):
+        visual["wait_assets_requested"] = True
+    visible = {}
+    viewports = None
+    for frame in [visual, *shots]:
+        if not isinstance(frame, dict):
+            continue
+        count = frame.get("viewport_frames_not_rendered", 0)
+        drawn = frame.get("viewport_frames", 0)
+        wait = frame.get("waited_ms", 0)
+        rows = frame.get("missing_visible", [])
+        if (type(count) is not int or not 0 <= count <= 2**32 - 1
+                or type(drawn) is not int or not 0 <= drawn <= 2**32 - 1
+                or type(wait) is not int or not 0 <= wait <= 2**32 - 1
+                or type(frame.get("wait_timed_out", False)) is not bool
+                or type(frame.get("missing_visible_omitted", 0)) is not int
+                or not 0 <= frame.get("missing_visible_omitted", 0) <= 2**32 - 1
+                or not isinstance(rows, list) or len(rows) > MAX_ASSETS):
+            raise ValueError("Invalid capture asset diagnostics")
+        if "viewport_frames_not_rendered" in frame:
+            viewports = max(viewports or 0, count)
+        for row in rows:
+            _sample(row, visible=True)
+            if len(visible) < 3:
+                visible.setdefault(row["id"], row["reason"])
+        if len(rows) > 32:
+            frame["missing_visible"] = rows[:32]
+            frame["missing_visible_omitted"] = frame.get("missing_visible_omitted", 0) + len(rows) - 32
+    first = _first_frame(visual)
+    for key in ("waited_ms", "wait_timed_out"):
+        if key in first:
+            visual[key] = first[key]
+    if declared is not None and viewports is not None and declared != viewports:
+        raise ValueError("Inconsistent engine_gaps.not_rendered")
+    viewports = declared or viewports
+    gaps = []
+    if viewports:
+        visual["viewport_frames_not_rendered"] = viewports
+        gaps.append(_viewport_gap(viewports))
+    if visible:
+        sample = ", ".join(f"{key} ({reason})" for key, reason in visible.items())
+        report["asset_note"] = (f"Missing visible images: {sample}. A placeholder may be blank in Roblox. "
+                                + report.get("asset_note", "")).strip()
+        visual["render_incomplete"] = True
+    if visible or request.get("preload_ui") or shots and (
+            request.get("asset_auth") == "studio" or any(
+                isinstance(shot, dict) and "missing_visible" in shot for shot in shots)):
+        gaps.append(IMAGE_GAP)
+    if gaps:
+        if not isinstance(report.get("engine_gaps"), dict):
+            report["engine_gaps"] = {}
+        if viewports:
+            report["engine_gaps"]["not_rendered"] = [{"class": "ViewportFrame", "visible": viewports}]
+        report["engine_gaps"]["capture"] = gaps
 
 
 def _read(area, path, maximum):
@@ -112,6 +388,16 @@ def _save(root, run, rows, truncated, job):
         area.publish(folder / (run + ".json"), json.dumps(record, separators=(",", ":")).encode("ascii"), job)
 
 
+def _retry_ids(rows):
+    def recoverable(row):
+        reason = row["reason"].removeprefix("cached: ").removeprefix("cached_")
+        return reason.lower().replace(" ", "_") in RETRYABLE
+
+    # A conflicting refusal for the same id takes precedence over a transient failure.
+    excluded = {row["id"] for row in rows if not recoverable(row)}
+    return list(dict.fromkeys(row["id"] for row in rows if row["id"] not in excluded))
+
+
 def selection(root, options):
     if options.get("asset_auth") != "studio":
         raise ValueError('seed_assets requires explicit asset_auth="studio"')
@@ -133,27 +419,31 @@ def selection(root, options):
             raise ValueError
     except (ValueError, OSError, RecursionError):
         raise ValueError("from_run requires an intact local failure log from this workspace") from None
-    ids = list(dict.fromkeys(row["id"] for row in rows))
-    if not ids or len(ids) > options.get("asset_limit", MAX_ASSETS):
-        raise ValueError("from_run contains no usable failures or exceeds asset_limit")
+    ids = _retry_ids(rows)
+    if not ids:
+        raise ValueError("from_run contains no recoverable asset failures")
+    if len(ids) > options.get("asset_limit", MAX_ASSETS):
+        raise ValueError("from_run exceeds asset_limit after selecting recoverable failures")
     return {"ids": ids}
 
 
 def collect(result, job, *, captures=None):
     """Remove private rows before a full, short or paged report can escape."""
-    fields = {"asset_failures", "asset_failures_truncated", "asset_scope", "asset_failures_reset"}
+    fields = {"asset_failures", "asset_failures_truncated", "asset_scope", "asset_failures_reset", "asset_report",
+              "asset_access", "asset_auth", "asset_failure_run", "asset_retry_count", "asset_failure_count"}
     if isinstance(result.get("runs"), list) and any(
             isinstance(run, dict) and run.keys() & fields
             for run in result["runs"]):
         raise ValueError("Asset failures require a top-level report")
-    for key in ("asset_failure_run", "asset_failure_count"):
+    for key in ("asset_failure_run", "asset_failure_count", "asset_retry_count"):
         result.pop(key, None)
     if not result.keys() & {"asset_failures", "asset_failures_truncated"}:
         return
     rows = result.pop("asset_failures", None)
     truncated = result.pop("asset_failures_truncated", None)
     _validate_rows(rows, truncated)
-    result.update(asset_failure_count=len(rows), asset_failures_truncated=truncated)
+    result.update(asset_failure_count=len(rows), asset_retry_count=len(_retry_ids(rows)),
+                  asset_failures_truncated=truncated)
     if rows:
         root = getattr(job, "workspace", None)
         if root is None and captures is not None and captures.standard:

@@ -138,6 +138,45 @@ class NativeAssetPolicy(unittest.TestCase):
         self.assertIn("cannot read", self.refusal(accepted, *flags))
         self.assertFalse((self.root / ".studio-workflow").exists())
 
+    def test_asset_choice_options_are_checked_before_the_place_is_read(self):
+        flags = ("--seed-assets", "--asset-auth", "studio")
+        plain = {"file": str(self.invalid)}
+        base = {**plain, "asset_auth": "studio"}
+        cases = (
+            ("asset_bytes", (0, 2**31 + 1, -1, 1.5, "1", True, None),
+             "asset_bytes must be an integer from 1 to 2147483648"),
+            ("asset_timeout", (0, 901, 1.5, "30", None), "asset_timeout must be an integer from 1 to 900"),
+            ("follow_requires", (2, -1, "1", True, None), "follow_requires must be an integer from 0 to 1"),
+            ("asset_rest", ("Lazy", "", 1, None, ["lazy"]), "asset_rest must be one of lazy, skip, all"),
+            ("asset_cache", ("USE", 1, True, None), "asset_cache must be one of use, refresh, off"),
+            ("asset_scope", ("static", 1, None), "asset_scope must be one of saved_static, place"),
+            ("preload_ui", (0, 1, "true", None), "preload_ui must be true or false"),
+            ("asset_paths", ([], "StarterGui", None, ["A"] * 129), "asset_paths needs 1 to 128 saved instance paths"),
+            ("asset_paths", ([1], ["A.B/C"], ["A\\B"], ["A\nB"], ["a" * 513], ["é" * 257]),
+             "asset_paths needs . or / paths of at most 512 UTF-8 bytes each"),
+            ("asset_paths", ([""], ["A..B"], ["/A"], ["A/ B"], ["A/B", "A.B"]),
+             "asset_paths cannot contain empty or padded segments or duplicate paths"),
+            ("asset_rest", ("skip",), "asset_rest=skip requires asset_paths"),
+        )
+        for field, values, error in cases:
+            for index, value in enumerate(values):
+                with self.subTest(field=field, index=index):
+                    self.assertEqual(self.refusal({**base, field: value}), error)
+                    self.assertEqual(self.refusal({**base, field: value}, *flags), error)
+        for field in ("asset_paths", "asset_rest", "asset_bytes", "asset_timeout", "asset_cache", "asset_scope",
+                      "follow_requires", "preload_ui"):
+            self.assertEqual(self.refusal({**plain, field: 1}), field + " requires asset_auth studio")
+        accepted = {**base, "asset_paths": ["StarterGui/Hud", "ReplicatedStorage.UI"], "asset_rest": "skip",
+                    "asset_bytes": 2**31, "asset_timeout": 900, "asset_cache": "refresh", "asset_scope": "place",
+                    "follow_requires": 1, "preload_ui": True}
+        self.assertEqual(self.refusal(accepted), "cannot read saved place")
+        self.assertIn("cannot read", self.refusal({**accepted, "ids": [1]}, *flags))
+        # A seed has to store what it downloads.
+        self.assertEqual(self.refusal({**base, "asset_cache": "off"}, *flags),
+                         "seed_assets needs asset_cache use or refresh")
+        self.assertEqual(self.refusal({**base, "asset_cache": "off", "preload_ui": False}), "cannot read saved place")
+        self.assertFalse((self.root / ".studio-workflow").exists())
+
     def test_refuse_ambiguous_paths_before_reading_the_place(self):
         for name in ("../sample.rbxl", "invalid.txt", "missing.rbxl", str(self.root)):
             self.assertIn("asset_auth", self.refusal({"asset_auth": "studio", "file": name}))

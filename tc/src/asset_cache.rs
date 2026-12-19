@@ -1,8 +1,10 @@
 //! Fixed-size workspace cache. A fresh server grant must precede every lookup.
-use super::{Checked, INVALID, Kind, MAX_BYTES, TIMEOUT};
+use super::{Checked, INVALID, Kind, MAX_BYTES, TIMEOUT, held};
+use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const UNSAFE: &str = "asset_auth: unsafe workspace cache path";
@@ -21,6 +23,18 @@ const TIERS: [(usize, usize); 5] = [
 ];
 // v1 keyed entries by file path and CDN host, and is left untouched.
 const FOLDER: &str = "private-play-assets-v2";
+// What the folder may hold once a request is over. The entries stored first go first.
+const DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// What a request does with the entries of the folder. None of them replaces a grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Policy {
+    Use,
+    /// Downloads again and replaces what was stored.
+    Refresh,
+    /// Reads and writes nothing.
+    Off,
+}
 
 fn redirected(meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -192,6 +206,10 @@ pub(super) struct Cache {
     dir: Option<Directory>,
     scope: blake3::Hasher,
     seed: bool,
+    policy: Policy,
+    // What this request stored: under Refresh, the only entries it reads.
+    fresh: Mutex<BTreeSet<[u8; 32]>>,
+    limit: u64,
 }
 
 const WORKSPACE: &str = "seed_assets requires a saved file in a .studio-workflow workspace or beside it";
@@ -229,9 +247,10 @@ impl Cache {
                 scope.update(path);
             }
         }
+        let made = |dir| Self { dir, scope, seed: false, policy: Policy::Use, fresh: Mutex::new(BTreeSet::new()), limit: DISK_BYTES };
         // Never create a workspace beside an arbitrary input file.
         let state = workspace(&file);
-        let Some(state) = state else { return Ok(Self { dir: None, scope, seed: false }) };
+        let Some(state) = state else { return Ok(made(None)) };
         if !direct_directory(&state) {
             return Err(UNSAFE);
         }
@@ -248,7 +267,28 @@ impl Cache {
         if !direct_directory(&dir) {
             return Err(UNSAFE);
         }
-        Ok(Self { dir: Some(Directory::pin(dir)?), scope, seed: false })
+        Ok(made(Some(Directory::pin(dir)?)))
+    }
+
+    pub(super) fn with(mut self, policy: Policy) -> Self {
+        if policy == Policy::Off {
+            self.dir = None;
+        }
+        self.policy = policy;
+        self
+    }
+
+    /// Whether what is downloaded stays for a later request.
+    pub(super) fn keeps(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    pub(super) fn label(&self) -> &'static str {
+        match (&self.dir, self.policy) {
+            (None, _) => "off",
+            (Some(_), Policy::Refresh) => "refresh",
+            (Some(_), _) => "use",
+        }
     }
 
     pub(super) fn require_disk(&mut self) -> Checked<()> {
@@ -257,6 +297,43 @@ impl Cache {
         }
         self.seed = true;
         Ok(())
+    }
+
+    /// Brings the folder back under its size. Returns how many entries were removed. An entry
+    /// another request is using is left for the next time.
+    pub(super) fn trim(&self) -> usize {
+        let Some(dir) = &self.dir else { return 0 };
+        let Ok(entries) = fs::read_dir(&dir.path) else { return 0 };
+        let mut stored = Vec::new();
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(slot) = path.file_stem().and_then(|name| name.to_str()).and_then(|name| name.split_once('-')) else { continue };
+            let Ok(number) = usize::from_str_radix(slot.1, 16) else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            if path.extension().is_none_or(|kind| kind != "bin") || !meta.is_file() {
+                continue;
+            }
+            total += meta.len();
+            stored.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), number, path));
+        }
+        if total <= self.limit {
+            return 0;
+        }
+        stored.sort();
+        let mut removed = 0;
+        for (_, size, number, path) in stored {
+            if total <= self.limit {
+                break;
+            }
+            // The lock of the slot's key, as `content` takes it.
+            let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", number % LOCKS)), Instant::now() + WAIT, WAIT);
+            if matches!(guard, Ok(Some(_))) && regular(&path) == Ok(true) && dir.remove(&path).is_ok() {
+                total -= size;
+                removed += 1;
+            }
+        }
+        removed
     }
 
     // `content` is the CDN's name for the bytes: never the host, and never the signed query.
@@ -275,6 +352,7 @@ impl Cache {
         let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
         let mut slots = [0; TIERS.len()];
         let slot = |dir: &Directory, tier: usize, number: usize| dir.path.join(format!("{tier}-{number:04x}.bin"));
+        let reuse = self.policy != Policy::Refresh || held(&self.fresh).contains(key.as_bytes());
         // The low eight bits select the same lock for every colliding slot in all tiers.
         let guard = if let Some(dir) = &self.dir {
             if !direct_directory(&dir.path) {
@@ -293,7 +371,7 @@ impl Cache {
                             break;
                         }
                         match read(dir, &path, key, limit)? {
-                            Entry::Hit(bytes) if kind.accepts(&bytes) => return Ok((bytes, true)),
+                            Entry::Hit(bytes) if reuse && kind.accepts(&bytes) => return Ok((bytes, true)),
                             Entry::Other => continue,
                             _ => {
                                 slots[tier] = number;
@@ -319,6 +397,9 @@ impl Cache {
         if guard.is_some() && let Some(dir) = &self.dir {
             let tier = TIERS.iter().position(|&(limit, _)| bytes.len() <= limit).ok_or(INVALID)?;
             publish(dir, &slot(dir, tier, slots[tier]), key, &bytes)?;
+            if self.policy == Policy::Refresh {
+                held(&self.fresh).insert(*key.as_bytes());
+            }
         }
         Ok((bytes, false))
     }
@@ -609,6 +690,60 @@ mod tests {
         fs::write(folder.join("12.fail"), "http 403\nplace-context   ").unwrap();
         assert_eq!(forget_denials(&root), 0);
         assert_eq!(forget_denials(&root.join("missing")), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refresh_downloads_again_once_and_off_keeps_nothing() {
+        const OTHER: &[u8] = b"OggS other media payload";
+        let (root, cache) = fixture();
+        let file = root.join("local.rbxl");
+        let until = Instant::now() + Duration::from_secs(3);
+        let fetched = |cache: &Cache, data: &[u8]| cache.content(1, Kind::Sound, "a", until, || Ok(data.to_vec())).unwrap();
+        assert!(!fetched(&cache, DATA).1);
+        assert!(cache.keeps() && cache.label() == "use");
+        drop(cache);
+        let fresh = Cache::new(&file, 11, None).unwrap().with(Policy::Refresh);
+        // What was stored is not read. What this request stores is.
+        assert_eq!(fetched(&fresh, OTHER), (OTHER.to_vec(), false));
+        assert_eq!(fetched(&fresh, DATA), (OTHER.to_vec(), true));
+        assert_eq!(fresh.label(), "refresh");
+        drop(fresh);
+        let reader = Cache::new(&file, 11, None).unwrap();
+        assert_eq!(fetched(&reader, DATA), (OTHER.to_vec(), true));
+        drop(reader);
+        let off = Cache::new(&file, 11, None).unwrap().with(Policy::Off);
+        assert!(!off.keeps() && off.label() == "off" && off.trim() == 0);
+        assert_eq!(fetched(&off, DATA), (DATA.to_vec(), false));
+        assert_eq!(fetched(&off, DATA), (DATA.to_vec(), false));
+        drop(off);
+        assert_eq!(fetched(&Cache::new(&file, 11, None).unwrap(), DATA), (OTHER.to_vec(), true));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_folder_is_brought_back_under_its_size_by_removing_what_was_stored_first() {
+        let (root, mut cache) = fixture();
+        let until = Instant::now() + Duration::from_secs(3);
+        for id in 1..=3 {
+            assert!(!cache.content(id, Kind::Sound, "a", until, || Ok(DATA.to_vec())).unwrap().1);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(cache.trim(), 0);
+        // Room for two entries: a 64-byte header and the payload each.
+        cache.limit = 2 * (64 + DATA.len() as u64);
+        assert_eq!(cache.trim(), 1);
+        assert_eq!(cache.trim(), 0);
+        let hit = |id: u64| cache.content(id, Kind::Sound, "a", until, || Ok(DATA.to_vec())).unwrap().1;
+        assert_eq!((hit(2), hit(3), hit(1)), (true, true, false));
+        // Locks and unfinished writes are not entries, and stay.
+        let folder = cache.dir.as_ref().unwrap().path.clone();
+        fs::write(folder.join("0-ffff.tmp"), [0u8; 4096]).unwrap();
+        cache.limit = 0;
+        assert_eq!(cache.trim(), 3);
+        assert!(folder.join("0-ffff.tmp").exists());
+        assert!(fs::read_dir(&folder).unwrap().flatten().any(|entry| entry.path().extension().is_some_and(|kind| kind == "lock")));
+        drop(cache);
         fs::remove_dir_all(root).unwrap();
     }
 

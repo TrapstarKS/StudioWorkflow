@@ -335,6 +335,9 @@ _TC_EXITS = {"stop_requested", "signal", "duplicate_login", "studio_open", "univ
              "panic", "unrecorded"}
 _TC_ERRORS = {"join_failed", "join_timeout", "session_lost", "panic", "universe_lookup_failed",
               "observer_exited_without_reason"}
+_TC_BRIDGE_ERRORS = {"bridge_unreachable", "record_too_large", "bridge_protocol_error"}
+_PLUGIN_ERRORS = {"private_ip_blocked", "timeout", "connect_failed", "http_disabled",
+                  "transport_failed", "authentication_failed", "http_error", "invalid_response"}
 
 
 def _observer_record(state, alias, place_id):
@@ -371,11 +374,20 @@ def _observer_diagnostics(state, alias, place_id, session):
         if found:
             record = found[2]
             if record["session"] == session["session"] and record["epoch"] == session["epoch"]:
-                return {key: record[key] for key, choices in (("last_error", _TC_ERRORS), ("exit_reason", _TC_EXITS))
-                        if isinstance(record.get(key), str) and record[key] in choices}
+                details = {key: record[key] for key, choices in (("last_error", _TC_ERRORS), ("exit_reason", _TC_EXITS),
+                                                                ("bridge_error", _TC_BRIDGE_ERRORS))
+                           if isinstance(record.get(key), str) and record[key] in choices}
+                if _observer_version(record):
+                    details["observer_version"] = record["version"]
+                return details
     except (OSError, ValueError, RecursionError, OverflowError):
         pass
     return {}
+
+
+def _observer_version(record):
+    version = record.get("version")
+    return isinstance(version, str) and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version)
 
 
 def _record_unexpected_exit(state, alias, place_id):
@@ -400,6 +412,10 @@ def _record_unexpected_exit(state, alias, place_id):
         detected = time.time()
         terminal = {key: record[key] for key in ("alias", "place_id", "pid", "started", "exe", "mode",
                                                 "session", "epoch", "lifetime_lock", "updated") if key in record}
+        if _observer_version(record):
+            terminal["version"] = record["version"]
+        if isinstance(record.get("bridge_error"), str) and record["bridge_error"] in _TC_BRIDGE_ERRORS:
+            terminal["bridge_error"] = record["bridge_error"]
         terminal.update(state="exited", exit_reason="unrecorded", last_error="observer_exited_without_reason",
                         exit_detected_at=detected)
         atomic_write(path, json.dumps(terminal, indent=2), previous=raw)
@@ -594,7 +610,8 @@ class Workspace:
             connection.execute("BEGIN IMMEDIATE")
             for table, additions in {
                 "sessions": {"protocol_version": "INTEGER NOT NULL DEFAULT 1", "epoch": "INTEGER NOT NULL DEFAULT 0",
-                             "snapshot_id": "TEXT NOT NULL DEFAULT ''"},
+                             "snapshot_id": "TEXT NOT NULL DEFAULT ''", "plugin_transport_error": "TEXT",
+                             "plugin_error_reported": "REAL"},
                 "operations": {"delivered_at": "REAL", "activity_at": "REAL", "completed_at": "REAL",
                                "observed": "INTEGER NOT NULL DEFAULT 0", "epoch": "INTEGER NOT NULL DEFAULT 0",
                                "local_base_hash": "TEXT", "source_hash": "TEXT"},
@@ -1401,6 +1418,15 @@ class Workspace:
                     connection.execute("UPDATE sessions SET heartbeat=? WHERE place=? AND session=? AND epoch=?", (
                         now, place, session_id, epoch,
                     ))
+                    code = payload.get("plugin_transport_error")
+                    if (protocol_version == 3 and not session_id.startswith("tc")
+                            and isinstance(code, str) and code in _PLUGIN_ERRORS):
+                        saved = connection.execute("""
+                            UPDATE sessions SET plugin_transport_error=?,plugin_error_reported=?
+                            WHERE place=? AND session=? AND epoch=?
+                        """, (code, now, place, session_id, epoch))
+                        if saved.rowcount:
+                            body["plugin_error_recorded"] = True
                 body["epoch"] = epoch
                 if endpoint.startswith("/snapshot/") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch"):
                     body["snapshot_id"] = snapshot_id
@@ -1431,6 +1457,9 @@ class Workspace:
                 connection.execute("INSERT OR REPLACE INTO sessions(place,session,heartbeat,complete,mode,expected,last_snapshot,protocol_version,epoch,snapshot_id) VALUES(?,?,?,0,?,?,0,?,?,?)", (
                     place, session_id, time.time(), mode, count, protocol_version, epoch, snapshot_id,
                 ))
+                if current and current["session"] == session_id and current["plugin_transport_error"] in _PLUGIN_ERRORS:
+                    connection.execute("UPDATE sessions SET plugin_transport_error=?,plugin_error_reported=? WHERE place=?",
+                                       (current["plugin_transport_error"], current["plugin_error_reported"], place))
                 return reply({"ok": True, "place": place})
             if not current or current["session"] != session_id:
                 if endpoint == "/operation/result":
@@ -1856,11 +1885,29 @@ class Workspace:
                 "sync_issues": self._sync_issues(connection, name),
                 "sync_pending": sync_pending,
             }
+            if session and not session["session"].startswith("tc") and "plugin_transport_error" in session.keys():
+                code, reported = session["plugin_transport_error"], session["plugin_error_reported"]
+                if code in _PLUGIN_ERRORS and type(reported) in (int, float) and 0 < reported <= time.time():
+                    result[name]["plugin_transport_error"] = code
+                    since = int(time.time() - reported)
+                    result[name]["plugin_error_reported_seconds_ago"] = since
+                    result[name]["reason"] += f". Last plugin transport error reported {_span(since)} ago: {code}"
         return result
 
     def status(self, place: str | None = None, *, compact: bool = False) -> dict:
         with self.connect() as connection:
-            return self._status(connection, place, compact=compact)
+            result = self._status(connection, place, compact=compact)
+        if not compact and any(item["state"] == "offline" for item in result.values()):
+            from .studio import launch_ages
+            ages = launch_ages()
+            for name, item in result.items():
+                age = ages.get(str(self.config["places"][name]["place_id"]))
+                if item["state"] == "offline" and age is not None:
+                    silence = min(age, int(item.get("heartbeat_age_seconds") or age))
+                    item["plugin_no_contact_seconds"] = silence
+                    item["reason"] += (f". Studio launch detected for this place, no recent plugin contact ({silence} s). "
+                                       "Check plugin HTTP permissions and localhost. Leave any active Studio session intact.")
+        return result
 
     def query(self, query: str, place: str | None, limit: int, *, full: bool = False, observed: bool = False) -> dict:
         terms = re.findall(r"[\w]+", query)
@@ -2849,10 +2896,12 @@ def make_server(workspace: Workspace, wake=None):
     from . import code_identity
     code = code_identity()
 
-    class Server(ThreadingHTTPServer):
+    class Loopback(ThreadingHTTPServer):
         allow_reuse_address = os.name != "nt"
 
         def server_bind(self):
+            if self.address_family == socket.AF_INET6:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             if os.name == "nt":
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             # HTTPServer.server_bind also resolves the host's name, and that reverse lookup can take
@@ -2860,7 +2909,14 @@ def make_server(workspace: Workspace, wake=None):
             TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address[:2]
 
+    class IPv6Loopback(Loopback):
+        address_family = socket.AF_INET6
+
+    class Server(Loopback):
+        ipv6 = None
+
         def __init__(self, address, handler):
+            self.listeners_stopped = threading.Event()
             self.workspace_lock = (workspace.state / "bridge.lock").open("a+b")
             try:
                 try:
@@ -2870,13 +2926,42 @@ def make_server(workspace: Workspace, wake=None):
                         f"StudioWorkflow bridge is already running for workspace {workspace.root}"
                     ) from error
                 super().__init__(address, handler)
+                if socket.has_ipv6:
+                    try:
+                        self.ipv6 = IPv6Loopback(("::1", self.server_port), handler)
+                    except OSError as error:
+                        # Only tolerate a missing IPv6 stack. A port conflict could expose the key.
+                        if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+                            raise
             except BaseException:
-                self.workspace_lock.close()
+                if hasattr(self, "socket"):
+                    self.server_close()
+                else:
+                    self.workspace_lock.close()
                 raise
+
+        def serve_forever(self, poll_interval=0.5):
+            if self.ipv6 is None:
+                return super().serve_forever(poll_interval)
+            worker = threading.Thread(target=self.ipv6.serve_forever, args=(poll_interval,), daemon=True)
+            worker.start()
+            try:
+                super().serve_forever(poll_interval)
+            finally:
+                self.ipv6.shutdown()
+                worker.join()
+                self.listeners_stopped.set()
+
+        def shutdown(self):
+            super().shutdown()
+            if self.ipv6 is not None:
+                self.listeners_stopped.wait()
 
         def server_close(self):
             wakeups.stopped.set()
             try:
+                if self.ipv6 is not None:
+                    self.ipv6.server_close()
                 super().server_close()
             finally:
                 self.workspace_lock.close()
@@ -3035,4 +3120,5 @@ def serve(workspace: Workspace):
     try:
         server.serve_forever()
     finally:
+        server.server_close()
         workspace.close()

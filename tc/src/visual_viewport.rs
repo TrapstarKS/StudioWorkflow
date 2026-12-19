@@ -1,0 +1,600 @@
+//! The HUD's ViewportFrames: each visible frame's own world, drawn with its camera and light into
+//! a texture the 2D GUI composites and clips like an image.
+use super::assets::{Lacking, Tracked};
+use glam::Vec3;
+use kiu_core::{Doc, Ref, Variant};
+use kiu_render::{Camera, GuiScene, SceneParams, SceneRenderer, Shape, scene, wgpu};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+// Studio's ViewportFrameMaxSize.
+const MAX_SIDE: u32 = 1024;
+// Visible frames past this many are reported, not drawn.
+const MAX_FRAMES: usize = 32;
+// Instances read under one frame before it is reported instead.
+const MAX_INSTANCES: usize = 50_000;
+// Instances read looking for GUIs placed in the world.
+const MAX_WORLD: usize = 400_000;
+const MAX_WORLD_FRAMES: usize = 256;
+
+pub(super) struct Host<'a> {
+    pub(super) device: &'a wgpu::Device,
+    pub(super) queue: &'a wgpu::Queue,
+    pub(super) main: &'a mut SceneRenderer,
+    pub(super) meshes: &'a kiu_mesh::MeshStore,
+    pub(super) textures: &'a kiu_texture::TextureStore,
+    pub(super) csg: &'a kiu_csg::CsgStore,
+    pub(super) bounds: &'a mut HashMap<u64, (Vec3, Vec3)>,
+    pub(super) painter: &'a mut egui_wgpu::Renderer,
+}
+
+struct Slot {
+    texture: wgpu::Texture,
+    id: egui::TextureId,
+    /// Document, revision and size the picture was drawn from.
+    key: (u64, u64, [u32; 2]),
+    lacking: Lacking,
+    /// How many of `lacking` had arrived, and how many could still, when it was drawn.
+    here: usize,
+    coming: usize,
+    /// Unions or fitted clothing were not ready, as of these generations of their makers.
+    unmade: Option<[u64; 2]>,
+    /// The main renderer's uploads and material maps the picture sampled.
+    assets: (u64, u64),
+    meshes: Vec<u64>,
+    capture: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Frames {
+    renderer: Option<SceneRenderer>,
+    slots: HashMap<Ref, Slot>,
+    capture: u64,
+    settled: [u64; 2],
+    /// World GUIs holding a ViewportFrame, as of a document and tree version.
+    world: Option<((u64, u64), Instant, Vec<(Ref, Ref)>)>,
+    /// Of the frames the last layout shows: drawn, left without their world, assets still coming.
+    pub(super) drawn: usize,
+    pub(super) not_rendered: usize,
+    pub(super) coming: usize,
+}
+
+impl Frames {
+    pub(super) fn begin(&mut self) {
+        self.capture += 1;
+        self.drawn = 0;
+        self.not_rendered = 0;
+        self.coming = 0;
+    }
+
+    fn release(&mut self, frame: Ref, painter: &mut egui_wgpu::Renderer, shown: &mut HashMap<Ref, egui::TextureId>) -> bool {
+        shown.remove(&frame);
+        match self.slots.remove(&frame) {
+            Some(slot) => {
+                painter.free_texture(&slot.id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Draws the frames the prepared layout lists whose picture is stale and names their textures
+    /// in `shown`. Returns whether a picture changed: the GUI composites it on its next pass.
+    pub(super) fn update(
+        &mut self, doc: &Doc, listed: &[(Ref, [u32; 2])], host: Host<'_>, shown: &mut HashMap<Ref, egui::TextureId>,
+    ) -> bool {
+        let Host { device, queue, main, meshes, textures, csg, bounds, painter } = host;
+        self.drawn = 0;
+        self.not_rendered = 0;
+        self.coming = 0;
+        let settled = [meshes.generation(), textures.generation()];
+        let arrivals = settled != self.settled;
+        self.settled = settled;
+        let made = [csg.generation(), kiu_render::layered::generation()];
+        let materials = scene::uses_2022_materials(&doc.dom);
+        let mut changed = false;
+        let mut variants = None;
+        let mut ready = false;
+        let mut sizes = Vec::new();
+        for (index, &(frame, size)) in listed.iter().enumerate() {
+            // No CurrentCamera: Studio shows only the frame's background.
+            let Some((camera, light)) = view(doc, frame) else {
+                changed |= self.release(frame, painter, shown);
+                continue;
+            };
+            if index >= MAX_FRAMES {
+                self.not_rendered += 1;
+                changed |= self.release(frame, painter, shown);
+                continue;
+            }
+            let size = clamp(size);
+            sizes.push(size);
+            let key = (doc.serial, doc.version, size);
+            if let Some(slot) = self.slots.get_mut(&frame)
+                && slot.key == key
+                && slot.unmade.is_none_or(|at| at == made)
+                && slot.assets == main.asset_state()
+            {
+                let status = (arrivals && !slot.lacking.is_empty()).then(|| slot.lacking.status(meshes, textures));
+                if status.as_ref().is_none_or(|status| status.here == slot.here) {
+                    if let Some(status) = status {
+                        slot.coming = status.coming;
+                    }
+                    slot.capture = self.capture;
+                    self.drawn += 1;
+                    self.coming += slot.coming;
+                    continue;
+                }
+            }
+            if !ready {
+                // The shared tables must hold their contents before a frame samples them.
+                main.ensure_ready(device, queue);
+                ready = true;
+            }
+            let variants = variants.get_or_insert_with(|| scene::Variants::collect(&doc.dom));
+            let mut lacking = Lacking::default();
+            let build = {
+                let mut assets = Tracked {
+                    inner: scene::StoreAssets {
+                        meshes,
+                        textures,
+                        csg: Some(csg),
+                        mesh_bounds: &mut *bounds,
+                        device,
+                        queue,
+                        renderer: &mut *main,
+                    },
+                    lacking: &mut lacking,
+                };
+                build_under(doc, frame, variants, &mut assets)
+            };
+            let Some(build) = build else {
+                self.not_rendered += 1;
+                changed |= self.release(frame, painter, shown);
+                continue;
+            };
+            let status = lacking.status(meshes, textures);
+            let unmade = (build.loading > 0 || lacking.unions).then_some(made);
+            let mut items = build.items;
+            items.extend(build.garments.into_iter().map(|g| g.item));
+            let decals = build.decals;
+            let (texture, id) = match self.slots.remove(&frame) {
+                Some(slot) if [slot.texture.width(), slot.texture.height()] == size => (slot.texture, slot.id),
+                old => {
+                    let (format, view_format) = SceneRenderer::output_formats();
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("viewport frame"),
+                        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[view_format],
+                    });
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
+                    let id = match old {
+                        Some(slot) => {
+                            painter.update_egui_texture_from_wgpu_texture(device, &view, wgpu::FilterMode::Linear, slot.id);
+                            slot.id
+                        }
+                        None => painter.register_native_texture(device, &view, wgpu::FilterMode::Linear),
+                    };
+                    (texture, id)
+                }
+            };
+            let params = SceneParams { show_grid: false, global_shadows: false, gui_scene: Some(light), ..SceneParams::default() };
+            let renderer = self.renderer.get_or_insert_with(|| {
+                let mut renderer = main.new_sharing(device);
+                renderer.pool_targets();
+                renderer
+            });
+            // The maps of a material only a frame draws are asked for here. They land in the main
+            // renderer, whose state then differs from the one this picture records.
+            let maps = if materials { scene::request_material_textures(textures, main, device, queue, &items) } else { 0 };
+            main.load_studs(device, queue, &items);
+            let assets = main.asset_state();
+            renderer.share_assets(main, &items, &decals);
+            renderer.set_items(device, queue, &items);
+            renderer.set_lights(device, queue, &[]);
+            renderer.set_decals(device, queue, &decals);
+            renderer.render_into(device, queue, &camera, &params, &texture);
+            let meshes_drawn: Vec<u64> =
+                items.iter().filter_map(|item| if let Shape::Mesh(key) = item.shape { Some(key) } else { None }).collect();
+            self.drawn += 1;
+            self.coming += status.coming + maps;
+            self.slots.insert(frame, Slot {
+                texture,
+                id,
+                key,
+                lacking,
+                here: status.here,
+                coming: status.coming + maps,
+                unmade,
+                assets,
+                meshes: meshes_drawn,
+                capture: self.capture,
+            });
+            shown.insert(frame, id);
+            changed = true;
+        }
+        // A frame the HUD stopped showing gives its texture back.
+        let capture = self.capture;
+        self.slots.retain(|frame, slot| {
+            if slot.capture == capture {
+                return true;
+            }
+            painter.free_texture(&slot.id);
+            shown.remove(frame);
+            changed = true;
+            false
+        });
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.retain_targets(&sizes);
+        }
+        // The main scene's own item list must not drop the posed meshes only a frame draws.
+        main.keep_skins(self.slots.values().flat_map(|slot| slot.meshes.iter().copied()));
+        changed
+    }
+
+    /// ViewportFrames holding a world inside a BillboardGui or SurfaceGui the camera faces. This
+    /// engine revision draws none of them.
+    pub(super) fn in_world(&mut self, doc: &Doc, camera: &Camera, aspect: f32, video: bool) -> usize {
+        let key = (doc.serial, doc.tree_version);
+        // A clip walks the tree again at most twice a second.
+        let fresh = self.world.as_ref().is_some_and(|(at, when, _)| {
+            *at == key || video && when.elapsed() < Duration::from_millis(500)
+        });
+        if !fresh {
+            self.world = Some((key, Instant::now(), world_frames(doc)));
+        }
+        let Some((_, _, frames)) = &self.world else { return 0 };
+        if frames.is_empty() {
+            return 0;
+        }
+        let projection = camera.view_proj(aspect);
+        frames
+            .iter()
+            .filter(|&&(gui, frame)| {
+                let Some(at) = anchor(doc, gui) else { return false };
+                let far = match doc.get_prop(gui, "MaxDistance") {
+                    Some(Variant::Float32(limit)) if limit > 0. && limit.is_finite() => camera.position.distance(at) > limit,
+                    _ => false,
+                };
+                let ahead = (at - camera.position).dot(camera.forward()) > 0.1;
+                let point = projection.project_point3(at);
+                !far && ahead && point.x.abs() <= 1. && point.y.abs() <= 1.
+                    && displayed(doc, gui, frame)
+                    && view(doc, frame).is_some()
+                    && has_part(doc, frame)
+            })
+            .count()
+    }
+}
+
+fn clamp(size: [u32; 2]) -> [u32; 2] {
+    let long = size[0].max(size[1]).max(1);
+    if long <= MAX_SIDE {
+        return size.map(|side| side.max(1));
+    }
+    size.map(|side| (u64::from(side) * u64::from(MAX_SIDE)).div_ceil(u64::from(long)).clamp(1, u64::from(MAX_SIDE)) as u32)
+}
+
+// Studio lights a GuiScene with the square of the colour property.
+fn squared(doc: &Doc, r: Ref, name: &str, default: f32) -> [f32; 3] {
+    let rgb = match doc.get_prop(r, name) {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+        Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b].map(|v| f32::from(v) / 255.),
+        _ => [default; 3],
+    };
+    rgb.map(|v| v * v)
+}
+
+/// The frame's camera and light, or None without a CurrentCamera.
+fn view(doc: &Doc, frame: Ref) -> Option<(Camera, GuiScene)> {
+    let Some(Variant::Ref(camera)) = doc.get_prop(frame, "CurrentCamera") else { return None };
+    if camera.is_none() || !doc.is_a(camera, "Camera") {
+        return None;
+    }
+    let (position, rotation) = scene::cframe_of(&doc.dom, camera, "CFrame").unwrap_or((Vec3::ZERO, glam::Mat3::IDENTITY));
+    let fov = match doc.get_prop(camera, "FieldOfView") {
+        Some(Variant::Float32(v)) if v.is_finite() => v,
+        _ => 70.,
+    };
+    let light_direction = match doc.get_prop(frame, "LightDirection") {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => Vec3::splat(-1.),
+    };
+    Some((
+        Camera::from_cframe(position, rotation, fov.clamp(1., 120.)),
+        GuiScene {
+            ambient: squared(doc, frame, "Ambient", 200. / 255.),
+            light_color: squared(doc, frame, "LightColor", 140. / 255.),
+            light_direction,
+        },
+    ))
+}
+
+/// Everything under `frame`, or None past the instance bound.
+fn build_under(doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut dyn scene::Assets) -> Option<scene::SceneBuild> {
+    let mut out = scene::SceneBuild::default();
+    let mut stack = doc.children_of(frame).to_vec();
+    let mut read = 0;
+    while let Some(r) = stack.pop() {
+        read += 1;
+        if read > MAX_INSTANCES {
+            return None;
+        }
+        stack.extend_from_slice(doc.children_of(r));
+        scene::build_instance(&doc.dom, r, variants, assets, &mut out);
+    }
+    Some(out)
+}
+
+fn world_frames(doc: &Doc) -> Vec<(Ref, Ref)> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(Ref, Ref)> = ["Workspace", "Players"].iter().filter_map(|name| doc.service(name)).map(|r| (r, Ref::none())).collect();
+    let mut read = 0;
+    while let Some((r, gui)) = stack.pop() {
+        read += 1;
+        if read > MAX_WORLD || found.len() >= MAX_WORLD_FRAMES {
+            break;
+        }
+        // A frame's own world holds no GUI of the place's.
+        if doc.is_a(r, "ViewportFrame") {
+            if gui.is_some() {
+                found.push((gui, r));
+            }
+            continue;
+        }
+        let gui = if gui.is_none() && (doc.is_a(r, "BillboardGui") || doc.is_a(r, "SurfaceGui")) { r } else { gui };
+        stack.extend(doc.children_of(r).iter().map(|&child| (child, gui)));
+    }
+    found
+}
+
+/// Where a world GUI stands: its Adornee, else its parent, when that is a part or sits on one.
+fn anchor(doc: &Doc, gui: Ref) -> Option<Vec3> {
+    let mut host = match doc.get_prop(gui, "Adornee") {
+        Some(Variant::Ref(r)) if r.is_some() => r,
+        _ => doc.parent_of(gui),
+    };
+    if doc.is_a(host, "Attachment") {
+        host = doc.parent_of(host);
+    }
+    if !doc.is_a(host, "BasePart") {
+        return None;
+    }
+    scene::cframe_of(&doc.dom, host, "CFrame").map(|(position, _)| position)
+}
+
+fn off(doc: &Doc, r: Ref, name: &str) -> bool {
+    matches!(doc.get_prop(r, name), Some(Variant::Bool(false)))
+}
+
+fn displayed(doc: &Doc, gui: Ref, frame: Ref) -> bool {
+    if off(doc, gui, "Enabled") || matches!(doc.get_prop(frame, "ImageTransparency"), Some(Variant::Float32(t)) if t >= 1.) {
+        return false;
+    }
+    let mut at = frame;
+    for _ in 0..256 {
+        if at == gui {
+            return true;
+        }
+        if at.is_none() || off(doc, at, "Visible") {
+            return false;
+        }
+        at = doc.parent_of(at);
+    }
+    false
+}
+
+fn has_part(doc: &Doc, frame: Ref) -> bool {
+    let mut stack = doc.children_of(frame).to_vec();
+    let mut read = 0;
+    while let Some(r) = stack.pop() {
+        read += 1;
+        if read > 4096 {
+            return false;
+        }
+        if doc.is_a(r, "BasePart") {
+            return true;
+        }
+        stack.extend_from_slice(doc.children_of(r));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiu_core::InstanceBuilder;
+
+    struct NoAssets;
+    impl scene::Assets for NoAssets {
+        fn mesh(&mut self, _id: u64) -> Option<scene::MeshInfo> {
+            None
+        }
+        fn texture(&mut self, _content: &str) -> Option<u64> {
+            None
+        }
+    }
+
+    fn cframe(x: f32, y: f32, z: f32) -> Variant {
+        Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, y, z), rbx_types::Matrix3::identity()))
+    }
+
+    /// A ViewportFrame under `parent` whose camera at +Z looks at a red cube on the origin.
+    fn red_cube(doc: &mut Doc, parent: Ref) -> (Ref, Ref) {
+        let frame = doc.insert_builder(InstanceBuilder::new("ViewportFrame").with_name("Preview"), parent);
+        let camera = doc.insert_builder(InstanceBuilder::new("Camera").with_property("CFrame", cframe(0., 0., 8.)), frame);
+        doc.set_prop(frame, "CurrentCamera", Some(Variant::Ref(camera)));
+        let cube = doc.create("Part", frame);
+        doc.set_prop(cube, "CFrame", Some(cframe(0., 0., 0.)));
+        doc.set_prop(cube, "Size", Some(Variant::Vector3(rbx_types::Vector3::new(2., 2., 2.))));
+        doc.set_prop(cube, "Color", Some(Variant::Color3(rbx_types::Color3::new(1., 0., 0.))));
+        (frame, cube)
+    }
+
+    #[test]
+    fn a_frame_is_seen_through_its_own_camera_and_light() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui"), root);
+        let (frame, _) = red_cube(&mut doc, gui);
+        let (camera, light) = view(&doc, frame).unwrap();
+        assert!(camera.position.distance(Vec3::new(0., 0., 8.)) < 1e-4);
+        assert!(camera.forward().dot(Vec3::NEG_Z) > 0.999);
+        // Studio's defaults: Ambient 200, LightColor 140, LightDirection (-1, -1, -1).
+        assert!((light.ambient[0] - (200.0f32 / 255.).powi(2)).abs() < 1e-5);
+        assert!((light.light_color[1] - (140.0f32 / 255.).powi(2)).abs() < 1e-5);
+        assert_eq!(light.light_direction, Vec3::splat(-1.));
+        doc.set_prop(frame, "Ambient", Some(Variant::Color3(rbx_types::Color3::new(0.5, 1., 0.))));
+        doc.set_prop(frame, "LightDirection", Some(Variant::Vector3(rbx_types::Vector3::new(0., -1., 0.))));
+        let (_, light) = view(&doc, frame).unwrap();
+        assert_eq!(light.ambient, [0.25, 1., 0.]);
+        assert_eq!(light.light_direction, Vec3::NEG_Y);
+        doc.set_prop(frame, "CurrentCamera", Some(Variant::Ref(Ref::none())));
+        assert!(view(&doc, frame).is_none());
+    }
+
+    #[test]
+    fn the_red_cube_under_a_frame_becomes_its_scene() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui"), root);
+        let (frame, cube) = red_cube(&mut doc, gui);
+        let model = doc.create("WorldModel", frame);
+        let nested = doc.create("Part", model);
+        doc.set_prop(nested, "CFrame", Some(cframe(4., 0., 0.)));
+        let variants = scene::Variants::collect(&doc.dom);
+        let build = build_under(&doc, frame, &variants, &mut NoAssets).unwrap();
+        assert_eq!(build.items.len(), 2);
+        let index = build.refs.iter().position(|r| *r == cube).unwrap();
+        let item = &build.items[index];
+        assert!(item.color[0] > 0.9 && item.color[1] < 0.1 && item.color[2] < 0.1);
+        assert!(item.position.length() < 1e-4);
+        // The baseplate of the place is not part of the frame's world.
+        assert!(build.refs.iter().all(|r| *r == cube || *r == nested));
+    }
+
+    #[test]
+    fn sizes_follow_studio_s_limit_and_keep_the_shape() {
+        assert_eq!(clamp([0, 0]), [1, 1]);
+        assert_eq!(clamp([640, 360]), [640, 360]);
+        assert_eq!(clamp([2048, 1024]), [1024, 512]);
+        assert_eq!(clamp([4096, 1]), [1024, 1]);
+        assert_eq!(clamp([u32::MAX, u32::MAX]), [1024, 1024]);
+    }
+
+    #[test]
+    fn a_frame_in_a_world_gui_is_counted_as_not_drawn_only_when_it_would_show() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let ws = doc.service("Workspace").unwrap();
+        let post = doc.create("Part", ws);
+        doc.set_prop(post, "CFrame", Some(cframe(0., 0., 0.)));
+        let gui = doc.insert_builder(InstanceBuilder::new("BillboardGui"), post);
+        let (frame, cube) = red_cube(&mut doc, gui);
+        let mut camera = Camera { position: Vec3::new(0., 0., 20.), ..Default::default() };
+        camera.look_at(Vec3::ZERO);
+        let mut frames = Frames::default();
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 1);
+        // Behind the camera, hidden, empty or without a camera of its own it would not show in Studio.
+        let mut away = Camera { position: Vec3::new(0., 0., 20.), ..Default::default() };
+        away.look_at(Vec3::new(0., 0., 40.));
+        assert_eq!(frames.in_world(&doc, &away, 1., false), 0);
+        doc.set_prop(gui, "Enabled", Some(Variant::Bool(false)));
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        doc.set_prop(gui, "Enabled", Some(Variant::Bool(true)));
+        doc.set_prop(gui, "MaxDistance", Some(Variant::Float32(5.)));
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        doc.set_prop(gui, "MaxDistance", Some(Variant::Float32(0.)));
+        doc.set_prop(frame, "Visible", Some(Variant::Bool(false)));
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        doc.set_prop(frame, "Visible", Some(Variant::Bool(true)));
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 1);
+        doc.set_parent(cube, ws);
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        // A HUD frame is drawn by `update`, never counted here.
+        let hud = doc.insert_builder(InstanceBuilder::new("ScreenGui"), ws);
+        red_cube(&mut doc, hud);
+        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+    }
+
+    // Needs a GPU adapter: `cargo test -- --ignored the_red_cube_is_drawn`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_red_cube_is_drawn_into_the_frame_s_texture() {
+        let Some((device, queue)) = kiu_render::headless_device() else { return };
+        let cache = std::env::temp_dir().join(format!("sw-viewport-{}", std::process::id()));
+        let meshes = kiu_mesh::MeshStore::new(cache.join("meshes"));
+        let textures = kiu_texture::TextureStore::new(cache.join("textures"));
+        let csg = kiu_csg::CsgStore::new(cache.join("csg"));
+        let mut main = SceneRenderer::new(&device);
+        let mut painter = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+        let mut bounds = HashMap::new();
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        // Plain materials: the built-in maps would be fetched.
+        let materials = doc.service("MaterialService").unwrap_or_else(|| doc.create("MaterialService", root));
+        doc.set_prop(materials, "Use2022Materials", Some(Variant::Bool(false)));
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui"), root);
+        let (frame, _) = red_cube(&mut doc, gui);
+        let mut frames = Frames::default();
+        let mut shown = HashMap::new();
+        let mut draw = |frames: &mut Frames, doc: &Doc, shown: &mut HashMap<Ref, egui::TextureId>| {
+            frames.begin();
+            let host = Host {
+                device: &device,
+                queue: &queue,
+                main: &mut main,
+                meshes: &meshes,
+                textures: &textures,
+                csg: &csg,
+                bounds: &mut bounds,
+                painter: &mut painter,
+            };
+            frames.update(doc, &[(frame, [64, 64])], host, shown)
+        };
+        assert!(draw(&mut frames, &doc, &mut shown));
+        assert_eq!((frames.drawn, frames.not_rendered, frames.coming), (1, 0, 0));
+        assert!(shown.contains_key(&frame));
+        // The same document draws nothing again.
+        assert!(!draw(&mut frames, &doc, &mut shown));
+        let texture = &frames.slots[&frame].texture;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64 * 64 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: None },
+            },
+            wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(30)) }).unwrap();
+        rx.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range().unwrap().to_vec();
+        let at = (32 * 64 + 32) * 4;
+        let [r, g, b] = [pixels[at], pixels[at + 1], pixels[at + 2]].map(i32::from);
+        assert!(r > g + 40 && r > b + 40, "centre pixel {r},{g},{b} is not the red cube");
+        // The corner shows no cube.
+        let [r, g, b] = [pixels[0], pixels[1], pixels[2]].map(i32::from);
+        assert!(r <= g + 40 || r <= b + 40, "corner pixel {r},{g},{b}");
+        drop(pixels);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+}

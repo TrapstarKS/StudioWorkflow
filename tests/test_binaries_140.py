@@ -177,12 +177,21 @@ class NativeToolsTest(unittest.TestCase):
     def test_package_and_setup_contract(self):
         with (ROOT / "pyproject.toml").open("rb") as project:
             self.assertEqual(tomllib.load(project)["project"]["version"], __version__)
-        self.assertEqual(__version__, "1.4.0")
+        self.assertEqual(__version__, "1.5.0")
         old = prebuilt.RELEASES["1.3.0", "windows-x64"]
         self.assertEqual(old.sha256, "8e68a68717c8944b368f41d878fcfe80511b3d9dfde341c132041a648d823c7d")
-        current = prebuilt.selected("windows-x64")
-        self.assertIsNotNone(current)
-        self.assertEqual(current.version, __version__)
+        current = prebuilt.RELEASES["1.4.0", "windows-x64"]
+        self.assertEqual(current.sha256, "5cb102279742fce0b9102daa3d6db96694b8de3eef8a6c859232dfc1bd1eacdc")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            selected = prebuilt.selected("windows-x64")
+            self.assertIs(selected, prebuilt.WINDOWS_150)
+            self.assertEqual(selected.version, __version__)
+            self.assertEqual(selected.sha256, "3879222c942f4317bab775503115af83d0458d81ae5a99036152b7fb85d41bab")
+            self.assertEqual(set(selected.files), set(current.files))
+            for name in ("play_test.exe", "studioworkflow-tc.exe"):
+                self.assertNotEqual(current.files[name], selected.files[name])
+            self.assertIsNone(prebuilt.selected("macos-arm64"))
+            self.assertIsNone(prebuilt.selected("macos-x64"))
         self.assertEqual(set(current.files), set(old.files))
         self.assertNotEqual(old.files["play_test.exe"], current.files["play_test.exe"])
         self.assertNotEqual(old.files["studioworkflow-tc.exe"], current.files["studioworkflow-tc.exe"])

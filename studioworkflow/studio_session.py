@@ -122,7 +122,7 @@ def normalized(key):
 
 
 def check_local(root, row, state, local):
-    paths = [source[k] for source in (state, row) if isinstance(source, dict)
+    paths = [source[k] for source in (session_fields(state), session_fields(row))
              for k in ("filePath", "file_path", "file") if k in source]
     if not paths or any(local_path(root, path) != local for path in paths):
         raise ValueError("Studio must report the exact local file path. A matching name alone is insufficient.")
@@ -146,8 +146,97 @@ def permission_ids(args):
                     pending.append(value)
 
 
+_STATE_TEXT_LIMIT = 4096  # characters
+_STATE_LINE_LIMIT = 32
+_STATE_FIELD = re.compile(r"(?:[-*]\s*)?([A-Za-z][A-Za-z0-9 _/-]{0,47}?)\s*:\s*(.*)")
+_STATE_MODE = frozenset(("currentstudiomode", "studiomode", "currentmode", "mode"))
+_STATE_MODELS = frozenset(("availabledatamodels", "availabledatamodeltypes", "datamodels", "datamodeltypes"))
+
+
+def state_fields(text, *, listing=False):
+    """Current Studio answers get_studio_state with "- Current Studio Mode: Play" and
+    "- Available DataModels: Client, Server". Both must appear exactly once. Other labelled lines
+    are passed on, so the session checks still see an identity or a Play flag they do not expect."""
+    if len(text) > _STATE_TEXT_LIMIT:
+        raise ValueError("reply too long")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) > _STATE_LINE_LIMIT:
+        raise ValueError("reply too long")
+    if not all(line.isprintable() for line in lines):
+        raise ValueError("unprintable characters")
+    state, seen = {}, set()
+    for line in lines:
+        match = _STATE_FIELD.fullmatch(line)
+        if not match:
+            if listing and (line.startswith(("-", "*")) or ":" in line):
+                raise ValueError("malformed listing field")
+            continue
+        words = re.findall("[A-Za-z0-9]+", match[1])
+        label, value = "".join(words).lower(), match[2].strip()
+        if label in _STATE_MODE:
+            key = "mode"
+            if not re.fullmatch("[A-Za-z][A-Za-z ]{0,31}", value):
+                raise ValueError("unrecognized Studio mode")
+        elif label in _STATE_MODELS:
+            key = "availableDataModels"
+            value = [item.strip() for item in value.split(",")]
+            if len(set(value)) != len(value) or any(item not in MODELS for item in value):
+                raise ValueError("unrecognized data model list")
+        else:
+            if words[0].lower() == "current" and len(words) > 1:
+                words = words[1:]
+            key = words[0].lower() + "".join(word[:1].upper() + word[1:] for word in words[1:])
+            if value.lower() in ("true", "false"):
+                value = value.lower() == "true"
+            elif key == "pid" and re.fullmatch("[0-9]{1,10}", value):
+                value = int(value)
+        if key.lower() in seen:
+            raise ValueError("repeated field")
+        seen.add(key.lower())
+        state[key] = value
+    if "mode" not in state:
+        raise ValueError("no Studio mode line")
+    if "availableDataModels" not in state:
+        raise ValueError("no data model line")
+    return state
+
+
+def session_fields(source):
+    """Preserve outer fields and reject conflicting evidence from the bulleted listing."""
+    if not isinstance(source, dict):
+        raise ValueError("Cannot verify Studio session fields.")
+    text = source.get("state")
+    if not isinstance(text, str) or not ("\n" in text or "\r" in text):
+        return source
+    try:
+        fields = state_fields(text, listing=True)
+    except ValueError:
+        raise ValueError("Cannot verify the current Play state. Inspect the Studio listing.") from None
+    for key in fields.keys() & source.keys():
+        if type(fields[key]) is not type(source[key]) or fields[key] != source[key]:
+            raise ValueError("Conflicting Studio state fields.")
+    result = source.copy()
+    del result["state"]
+    result.update(fields)
+    return result
+
+
+def window_name(name, place_id):
+    if not place_id or not isinstance(name, str) or " (placeId:" not in name:
+        return name
+    match = re.fullmatch(r"(.+) \(placeId: ([1-9][0-9]*)\)", name)
+    if (not match or match[2] != str(place_id) or not match[1].strip()
+            or " (placeId:" in match[1]):
+        raise ValueError("Studio window name does not identify the selected place.")
+    return match[1]
+
+
 def check_identity(state, row, place_id):
-    if (not isinstance(state, dict) or state.get("error") or state.get("isError", False) is not False
+    if not isinstance(state, dict):
+        raise ValueError("Could not verify get_studio_state.")
+    cloud = place_id(row["placeId"]) if "placeId" in row else None
+    row, state = session_fields(row), session_fields(state)
+    if (state.get("error") or state.get("isError", False) is not False
             or state.get("ok", True) is not True or state.get("success", True) is not True):
         raise ValueError("Could not verify get_studio_state.")
     if "placeId" in row:
@@ -161,9 +250,13 @@ def check_identity(state, row, place_id):
             raise ValueError("Studio session changed during the request.")
         if field == "pid" and (type(value) is not int or value <= 0):
             raise ValueError("Invalid Studio process ID.")
-        if field == "placeid" and ("placeId" not in row or place_id(value) != place_id(row["placeId"])):
+        if field == "placeid" and (cloud is None or place_id(value) != cloud):
             raise ValueError("Studio place changed during the request.")
-        if key in ("name", "pid") and key in row and row[key] != value:
+        if field == "name":
+            name = window_name(value, cloud)
+            if "name" in row and name != window_name(row["name"], cloud):
+                raise ValueError("Studio identity changed during the request.")
+        if field == "pid" and "pid" in row and row["pid"] != value:
             raise ValueError("Studio identity changed during the request.")
         if "placeId" in row and (field in ("file", "filepath") and value
                                  or field == "persistedtocloud" and value is not True):
@@ -176,7 +269,7 @@ def play_state(row, state, *, requested=None):
     """An available Edit model does not imply that Play has stopped."""
     error = "Cannot verify the current Play state. Inspect get_studio_state and the selected Studio session."
     listed, listed_models = set(), None
-    for index, source in enumerate((row, state)):
+    for index, source in enumerate((session_fields(row), session_fields(state))):
         flags = set()
         models = None
         for key, value in source.items():

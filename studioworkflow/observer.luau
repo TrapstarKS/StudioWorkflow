@@ -144,6 +144,7 @@ local outboundPaused = false
 local serverPaused = false
 local pauseUntil = 0
 local failures = 0
+local pendingTransportError
 local obsoleteWork = {}
 local pausedWork = {}
 local incompleteSnapshot = {}
@@ -219,6 +220,21 @@ local function markDeleted(path)
     deleted[path] = changeVersion
 end
 
+local function transportCode(message)
+    local text = string.lower(string.sub(tostring(message), 1, 512))
+    if string.find(text, "private/reserved", 1, true) then
+        return "private_ip_blocked"
+    elseif string.find(text, "timeout", 1, true) or string.find(text, "timed out", 1, true) then
+        return "timeout"
+    elseif string.find(text, "connect", 1, true) then
+        return "connect_failed"
+    elseif string.find(text, "permission", 1, true) or string.find(text, "not enabled", 1, true) then
+        return "http_disabled"
+    end
+
+    return "transport_failed"
+end
+
 local function post(endpoint, payload, expectedEpoch, requireEdit)
     checkEpoch(expectedEpoch, requireEdit)
     payload.place_id = game.PlaceId
@@ -227,6 +243,9 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
     payload.request_id = HttpService:GenerateGUID(false)
     payload.epoch = expectedEpoch
     payload.mode = if canEdit() then "Edit" else "Play"
+    -- Keep retries byte-identical. Report a failure on the next distinct request.
+    local reporting = pendingTransportError
+    payload.plugin_transport_error = if reporting then reporting.code else nil
 
     local requestTimeout = if endpoint == "/snapshot/finish" then 55 else 8
     local requestDeadline = if endpoint == "/snapshot/finish" then 120 else 55
@@ -262,7 +281,8 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
         checkEpoch(expectedEpoch, requireEdit)
 
         if not requestSucceeded then
-            lastTransportError = tostring(response)
+            lastTransportError = transportCode(response)
+            pendingTransportError = { code = lastTransportError }
             task.wait(math.min(0.2, math.max(0, deadline - os.clock())))
             continue
         end
@@ -270,12 +290,18 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
         lastTransportError = nil
 
         if not response.Success then
-            error("Studio workflow: " .. tostring(response.StatusCode) .. " " .. response.Body)
+            local code = if response.StatusCode == 401 then "authentication_failed" else "http_error"
+            pendingTransportError = { code = code }
+            error("Studio workflow: " .. code)
         end
 
-        decoded = HttpService:JSONDecode(response.Body)
+        local valid, body = pcall(function()
+            return HttpService:JSONDecode(response.Body)
+        end)
+        decoded = body
 
-        if typeof(decoded) ~= "table" then
+        if not valid or typeof(decoded) ~= "table" then
+            pendingTransportError = { code = "invalid_response" }
             error("Studio workflow: invalid server response")
         end
 
@@ -309,6 +335,10 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
 
     if decoded.outbound_paused ~= nil then
         outboundPaused = decoded.outbound_paused == true
+    end
+
+    if reporting and pendingTransportError == reporting and decoded.ok == true and decoded.plugin_error_recorded == true then
+        pendingTransportError = nil
     end
 
     if endpoint == "/operation/result" and decoded.terminal == true and decoded.ok == true then
@@ -1223,6 +1253,7 @@ local controller = {
             transport = "http",
             heartbeatInterval = 1,
             retryFailures = failures,
+            pendingTransportError = if pendingTransportError then pendingTransportError.code else nil,
         }
     end,
 }

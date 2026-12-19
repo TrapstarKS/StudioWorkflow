@@ -129,6 +129,17 @@ class ObserverTermination(unittest.TestCase):
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     @patch("studioworkflow.mcp.process_matches", return_value=False)
+    def test_exit_preserves_only_a_numeric_observer_version(self, matches):
+        for version, reason in (("1.5.0", "bridge_unreachable"), ("private-marker", "private-marker"), ({"invalid": 1}, [])):
+            self.path.write_text(json.dumps(dict(self.record, version=version, bridge_error=reason)), encoding="utf-8")
+            status = self.inspect()
+            self.assertEqual(status.get("version"), "1.5.0" if version == "1.5.0" else None)
+            details = bridge._observer_diagnostics(self.state, "main", 1, self.record)
+            self.assertEqual(details.get("observer_version"), status.get("version"))
+            self.assertEqual(details.get("bridge_error"), "bridge_unreachable" if reason == "bridge_unreachable" else None)
+            self.assertNotIn("private-marker", json.dumps(status))
+
+    @patch("studioworkflow.mcp.process_matches", return_value=False)
     def test_gone_process_has_a_bounded_sanitized_terminal_record(self, matches):
         log = self.path.with_suffix(".log")
         log.write_bytes(b"x" * 1_048_576)

@@ -33,7 +33,8 @@ class ObserverIdentityTests(WorkspaceTest):
         directory.mkdir()
         lease = directory / f"{record['pid']}.json"
         lease.write_text(json.dumps(record), encoding="utf-8")
-        with mock.patch.object(mcp, "observer_build_age", return_value=None), mock.patch.object(mcp, "spawn") as spawn:
+        with (mock.patch.object(mcp, "observer_build_age", return_value=None), mock.patch.object(mcp, "spawn") as spawn,
+              mock.patch.object(self.game, "bridge_alive", return_value=True)):
             joined = mcp.tool_connect(self.game, {"place": "main"})
             self.assertTrue(joined["already_running"])
             self.assertEqual(joined["users"], 2)
@@ -100,6 +101,7 @@ class ObserverLeaseTests(WorkspaceTest):
         self.spawn = self.enterContext(mock.patch.object(mcp, "spawn"))
         self.rebuild = self.enterContext(mock.patch.object(mcp, "rebuild_observer"))
         self.bridge = self.enterContext(mock.patch.object(self.game, "ensure_bridge"))
+        self.probe = self.enterContext(mock.patch.object(self.game, "bridge_alive", return_value=False))
         self.cli = self.enterContext(mock.patch.object(self.game, "cli"))
         self.enterContext(mock.patch.object(mcp, "observer_binary_stale", return_value=True))
         self.enterContext(mock.patch.object(mcp, "observer_binary", return_value=Path("tc")))
@@ -112,6 +114,7 @@ class ObserverLeaseTests(WorkspaceTest):
         self.assertFalse(self.stop.exists())
         self.spawn.assert_not_called()
         self.rebuild.assert_not_called()
+        self.probe.assert_not_called()
         self.bridge.assert_not_called()
 
     def test_invalid_observer_identity_never_becomes_an_exit(self):

@@ -61,7 +61,7 @@ class ReleaseContractTest(unittest.TestCase):
         lines = (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
         included = {item for line in lines if line.startswith("include ") for item in line.split()[1:]}
         self.assertIn("tools/src/attributes.rs", included)
-        for name in ("recording", "release-1.3.0", "release-1.4.0", "play-test", "workflow", "mcp"):
+        for name in ("recording", "release-1.3.0", "release-1.4.0", "release-1.5.0", "play-test", "workflow", "mcp"):
             self.assertIn(f"docs/{name}.md", included)
 
     def test_sdist_matches_rbx_query_sources(self):
@@ -73,7 +73,7 @@ class ReleaseContractTest(unittest.TestCase):
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
             for source in ("tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
-                           "docs/release-1.3.0.md", "docs/release-1.4.0.md"):
+                           "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md"):
                 with self.subTest(source=source):
                     matches = [m for m in members if m.name == f"{prefix}/{source}"]
                     self.assertEqual(len(matches), 1)

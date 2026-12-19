@@ -9,6 +9,36 @@ CONFIG_NAME = "studio-workflow.json"
 MAX_PLACE_ID = 2**53 - 1
 RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
                   *(f"lpt{i}" for i in range(1, 10))}
+MAX_CONFIG = 1024 * 1024
+
+
+def validate_video(video):
+    """Checks the shape only. play_video decides whether this machine may run the file."""
+    if not isinstance(video, dict) or video.keys() - {"ffmpeg"}:
+        raise ValueError('video accepts only "ffmpeg": an absolute path to a local FFmpeg outside the workspace')
+    path = video.get("ffmpeg")
+    if path is not None and (not isinstance(path, str) or not 0 < len(path) <= 1024 or path != path.strip()
+                             or re.search(r"[\x00-\x1f\x7f]", path)):
+        raise ValueError("video.ffmpeg must be an absolute path to a local FFmpeg executable")
+    return video
+
+
+def configured_ffmpeg(root):
+    """(set, path) of video.ffmpeg, whatever else the file holds. A malformed entry is set without a
+    path: it is reported and never run."""
+    try:
+        with open(Path(root) / CONFIG_NAME, "rb") as source:
+            data = source.read(MAX_CONFIG + 1)
+        config = json.loads(data.decode("utf-8")) if len(data) <= MAX_CONFIG else None
+    except (OSError, ValueError, RecursionError):
+        return False, None
+    if not isinstance(config, dict) or "video" not in config:
+        return False, None
+    try:
+        path = validate_video(config["video"]).get("ffmpeg")
+    except ValueError:
+        return True, None
+    return path is not None, path
 
 
 def validate_places(places):
@@ -66,6 +96,8 @@ def validate_config(config):
     key_file = config.get("package_api_key_file")
     if key_file is not None and (not isinstance(key_file, str) or not key_file.strip()):
         raise ValueError("package_api_key_file must be a file path")
+    if "video" in config:
+        validate_video(config["video"])
     return config
 
 

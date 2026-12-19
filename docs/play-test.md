@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.4.0 host and native Play for these options. See [release scope](release-1.4.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.5.0 host and native Play for these options. See [release scope](release-1.5.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -40,16 +40,16 @@ The public alias `asset_account: "studio"` (CLI `--asset-account studio`) has th
 
 ### Asset scope and diagnostics
 
-Use a regular local `.rbxl` or `.rbxlx` file, without links, network paths or `..`. Before scripts run, the native tool looks for numeric IDs in supported mesh, texture, image, sound and animation properties in the saved document. This includes ID references such as `rbxassetid://123`. IDs introduced only by scripts, including local overlays, receive no Studio authorization. The account must already have access. An experience's own grants can differ.
+Use a regular local `.rbxl` or `.rbxlx` file without links, network paths or `..`. By default, the native tool looks for IDs in supported mesh, texture, image, sound and animation properties in the saved document. Selecting [specific paths](#select-assets-for-one-screen) can also identify literal references in saved scripts. A candidate still needs authorization. Local overlays cannot grant access.
 
-With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,384 distinct static IDs (default 16,384). Each request allows 4 MiB per item and 256 MiB in aggregate, including cache hits. A seed has 270 seconds for the batch within the host’s 315-second process timeout. Play checks access on demand with up to 45 seconds per delivery. The overall deadline and service limits can cut coverage short. Prefer a small representative fixture. Check [partial coverage](recording.md#investigate-missing-content) even if the simulation starts. Unsupported formats, conflicting types, redirects or changes to the Studio session can prevent loading. See [`seed_assets`](recording.md#prepare-assets-without-play) to prepare content without executing scripts.
+With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,384 distinct IDs (default 16,384). Start with a small representative fixture. The process deadline, per-item limits, unsupported formats, conflicting types, redirects or a changed Studio session can cut coverage short. Check [partial coverage](recording.md#investigate-missing-content) even if simulation starts. See [`seed_assets`](recording.md#prepare-assets-without-play) to prepare content without executing scripts.
 
 Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. An ordinary file stays isolated by absolute path, even when its name resembles a downloaded save. A cache hit never grants access. The broker checks authorization on each request for a saved reference. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
 
 | Evidence | Interpretation |
 | --- | --- |
 | `asset_auth: "studio"` and `asset_access.scope: "saved_static"` | The requested preparation ran. Inspect `authorized`, `cache_hits`, `downloaded` and `bytes`. A hit still requires a fresh permission check. Zero recognized IDs proves no asset coverage. |
-| `asset_scope` | Compare `asked` with `static`. `batch` prepares the seed selection and `on_demand` covers requests during Play. `outside` counts IDs outside the saved scope. `time_limit` and `byte_limit` count failures included in `asset_access.reasons.network`. `complete` covers only the IDs asked for. |
+| `asset_scope` | Compare `asked` with `static`. `batch` prepares the seed selection and `on_demand` covers requests during Play. `outside` counts IDs outside the saved scope. Read `time_limit` and `byte_limit` separately from `network`. `complete` covers only the IDs asked for. |
 | `player` | Inspect the simulated identity separately. With a fresh guest expect `Player1` and ID `-1`. |
 | HTTP 401, 403, 404 or 429 during preparation | Check [individual failures and session verification](recording.md#investigate-missing-content) separately. A single 401 cannot establish that a session expired. Report the specific failure without exposing private details. |
 | `assets_failed`, `asset_note` or incomplete capture counters | Check loading, format support and timing. Missing content alone cannot prove denial. A successful simulation does not establish visual fidelity or live permissions. |
@@ -69,6 +69,41 @@ studioworkflow --root "WORKSPACE" play-test --source saved --place demo --asset-
 ```
 
 Choose exactly one of `--file` and `--source saved`. Supply `--place demo` when overlaying scripts on a file. Use [`--script PATH`](recording.md#overlay-selected-scripts) for individual files or `--local-scripts` for the entire mirror. `--steps` takes a JSON array as one argument. The CLI waits for a JSON result and exits nonzero on failure. Check the result for script errors even after exit zero. For asynchronous jobs, see [independent Plays](mcp.md#independent-plays). The lower-level native `play_test` reads one JSON request with `file` from standard input. It also accepts `--asset-auth studio`. Use the Python host for workspace routing and saved-place retrieval.
+
+## Select assets for one screen
+
+Check that the loaded `seed_assets` and `play_test` schemas and native tool implement the [1.5.0 contract](release-1.5.0.md). Use only a trusted copy and explicit permission for Studio asset access. First send this to `seed_assets` to prepare a small screen without running game code.
+
+```json
+{"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216}
+```
+
+Then request one frame with `play_test` on a GPU-capable host. Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
+
+```json
+{"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216,"mode":"play","steps":[{"capture":{"wait_assets":5}}]}
+```
+
+| Option | Meaning |
+| --- | --- |
+| `asset_paths` | 1–128 distinct, unambiguous saved instance paths, 1–512 UTF-8 bytes each. Use one separator per path, `/` or `.`. Empty or padded segments are invalid. Include modules that define the icons. These are instance names, separate from mirror filenames. |
+| `asset_rest` | `lazy` by default for deferred demand, `skip` to exclude the rest (paths required), `all` for broader preparation. Start narrow. |
+| `asset_bytes` | Download budget of 1–2,147,483,648 bytes, default 268,435,456. Compare `used_bytes` across cold and warm runs. Reused data requires fresh authorization. |
+| `asset_timeout` | 1–900 whole seconds. Seed defaults to 270. Other deadlines still apply. |
+| `asset_cache` | `use` by default, `refresh` to request fresh data, `off` to opt out during Play. `seed_assets` requires `use` or `refresh`. |
+| `asset_scope` | Input defaults to `saved_static`. Use `place` only with trusted place context and supported permission checks. Output `asset_scope` remains a coverage report. |
+| `follow_requires` | Integer 0 by default. Use 1 for one level of supported static module references. Dynamic requires may be missed. |
+| `preload_ui` | Boolean, default false. Request UI preparation when supported. This cannot guarantee that a screen is open or visible. |
+
+For CLI `seed-assets` and `play-test` use `--asset-auth studio` and pass `--asset-paths` as one JSON array argument, for example `'["StarterGui/Menu","ReplicatedStorage/UI"]'` in a POSIX shell. Use `--asset-rest skip`, `--asset-bytes`, `--asset-timeout`, `--asset-cache`, `--asset-scope`, `--follow-requires 1` and `--preload-ui` as needed.
+
+Selected saved scripts can contribute literal candidates. Discovery never grants access. Neither a literal, group ownership, a request header nor a cache hit establishes that the place and account can use an asset. If the tool cannot verify access, keep the denial. Never supply arbitrary identity data or replay a signed URL.
+
+Compare `asset_report.budget_bytes`, `used_bytes`, `cache_hits`, `by_tier` and the bounded `failed` sample with `asset_access` and `asset_scope`. An eligible text reference identified as a texture or decal during a request can use the UI reserve even before a capture sees it. Treat `asset_report.by_tier.visible` as a priority category. It cannot establish visibility on screen or expand authorization.
+
+For a matching ID in `asset_access.reasons.byte_limit.samples`, `stage: "budget"` means the run exhausted its download budget. `stage: "scope"` means the remaining bytes were protected for selected paths and UI assets. Distinguish both from `outside`, `not_selected` and HTTP failures. Leave the stage unknown if the sample is missing. Captures, private retry records and older binaries need not include it.
+
+Check [capture evidence](recording.md#investigate-missing-content) before raising limits. Prioritize the screen and its modules with `asset_paths` on a new authorized request. The engine may retain a refusal throughout the current Play. Keep private failures local for [targeted retries](recording.md#retry-a-subset).
 
 ## Test local edits
 
@@ -107,11 +142,24 @@ For a Part or Model already in the file, this call frames it in Edit.
 - `{"click":[320,180]}` uses viewport coordinates. `{"click_3d":"Workspace.Map.Switch","expect":"workspace:GetAttribute('Enabled')"}` projects the center through the actual player camera, checks the first ray hit, sends pointer input and checks the hit again at input delivery. A hollow model may need a specific Part. Offscreen, blocked or UI-consumed clicks fail. Use `expect` on the action or a separate condition before taking a screenshot. A hit alone cannot prove the handler ran.
 - Ordinary PNG capture is limited to 100 frames. Only [explicit video](recording.md#record-at-60-fps) has a larger, [separately bounded budget](recording.md#cost-and-limits). Video needs Play mode and one device. Use a separate run for `capture.compare`.
 - `visual.frames` counts rendered world frames, also reported after each Play step. `failed_step` is one-based. Large [short replies](recording.md#keep-other-sessions-independent) can omit frame details. Read the JSON at `log` for the selected binary and all `visual.captures` with PNG paths, dimensions, phase times in milliseconds and missing or pending assets. Request `report: "full"` at launch to include details in the response. Images and reports stay under `.studio-workflow/captures/run-*`. Keep the reference run while comparing. Remove only disposable runs you own when done.
-- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, nested ViewportFrame worlds, audio and exact particle history are outside this check. Asset loading is bounded. Downloads can fail or still be pending, especially on a cold cache. Inspect `missing`, `ui_pending` and the log when fidelity matters.
+- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, audio and exact particle history remain outside this check.
 
 An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
 
 For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the test host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. Keep images and logs private.
+
+### 3D previews
+
+With the Play HUD enabled, a visible `ViewportFrame` uses its own `CurrentCamera` and lighting to draw its descendants. Without a valid camera, only the background remains and neither counter includes the frame. The renderer considers the first 32 HUD viewport entries, allows up to 50,000 descendants per preview and scales each preview texture to at most 1,024 pixels on its longest side.
+
+Read `visual.captures[]` in the full report. When the renderer counts any previews, it reports both fields.
+
+- `viewport_frames` counts HUD previews drawn, including reused textures. Inspect the PNG to confirm the model is in view.
+- `viewport_frames_not_rendered` counts HUD previews skipped at the entry or descendant limit plus detected in-view previews inside `BillboardGui` or `SurfaceGui`. Their nested 3D content remains undrawn. Detection uses a bounded scan and the world GUI's anchor, so the count can miss previews.
+
+For a positive count, `engine_gaps.not_rendered` lists the highest number skipped in a single capture. For example, counts of 2 and 1 yield `[{"class":"ViewportFrame","visible":2}]`. A short reply may show only a general warning under `engine_gaps.capture`. Other previews in the same frame may still have rendered.
+
+[Waiting for assets](recording.md#preview-and-first-frame) cannot fix a rendering limit. Capture updates skinned mesh poses each frame. Parity with Studio remains untested.
 
 ### Timing and permissions
 

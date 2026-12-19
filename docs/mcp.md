@@ -79,7 +79,7 @@ For a MeshPart in a trusted file, ask `rbxl_query` for `{"file":"sample.rbxl","a
 studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --property MeshId --property TextureID
 ```
 
-Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow static references with explicit authorization. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
+Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow the current authorized selection. `from_run` selects only eligible transient failures from an intact local record. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
 
 ### Read long text and attributes
 
@@ -109,6 +109,28 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 
 An explicit page request (even `offset: 0`) requires valid paging metadata. Decoding requires an attribute status. If the reader ignores either request, check the [effective binary](#binaries) and update it. MCP refuses an entire page over 60,000 JSON characters. Retry the read at the same offset with a smaller `max_chars`, or read fewer properties in separate sequences.
 
+## Login and connection diagnostics
+
+Inspect `status.startup` for `configured`, `path`, `python_path`, `version`, `current` and any `warning`. Compare with the running bridge and MCP interpreter. A login launcher can be stale even while the bridge is healthy. See [recovery](setup.md#login-and-bridge-recovery). For a session opened by the owner, follow [shared Studio precautions](studio.md#work-alongside-the-owner).
+
+### Read the observer during a bridge error
+
+Before restoring a stopped bridge for a live observer, `connect` checks the shared session leases. An unreadable or inconsistent lease blocks recovery. Check the workspace and coordinate with the other sessions before retrying.
+
+With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use this fallback when the observer is still `live`, its process identity and API port are verified, and `offline_reads` is the boolean `true`. If any check fails, stop. The observer needs an active Team Create session even while bridge sync is unavailable.
+
+| MCP request | Observer operation | What it reads |
+| --- | --- | --- |
+| `explorer` | `tree` | Instance hierarchy |
+| `get_instance` | `get` | Instance properties |
+| `find_instances` | `find` | Matching instances |
+| `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
+| `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
+
+Require a boolean `true` for the scratch run and verify `read_only: true` in the reply. Stop if the copy is unconfirmed. Never omit `action` on `undo`, which defaults to a mutation. Writes, undo, redo and exports remain blocked even with confirmation. Recheck status after an expired request or session change.
+
+The observer's local view can lag behind collaborators. A successful read cannot confirm bridge recovery, delivery or persistence. When authorized and Studio is closed, `connect` without `take_over` can start a missing bridge even for an existing observer. Check `bridge_started` and refresh `status`. Before editing, require a fresh, complete Edit inventory and [reconcile operations](workflow.md#team-create-observer-transport). Preserve session, epoch, identity, conflict, history and confirmation checks. Never replay an uncertain write.
+
 ## Target a running Studio
 
 Use StudioWorkflow's proxy and an authorized disposable session. Leave the playtest running. **Edit may be unavailable during Play.** Call `studio_tools` with `{"names_only":true}` to refresh the catalog. Then use `{"tool":"multi_edit"}` to read `tools[0].inputSchema`. Repeat for each tool you need. A schema describes possible inputs. The selected window's current state determines which targets exist.
@@ -127,7 +149,7 @@ Match the intended window in `studios` and its `placeId` to the configured place
 
 Check that the intended test is still running and that Studio offers the DataModel you need. The proxy rechecks state and session identity before `multi_edit` and `execute_luau`. During Play both require an explicit `datamodel_type`. Missing or conflicting evidence can block the call. An active Team Create observer on that place blocks both calls. Coordinate with its users and never disconnect it automatically.
 
-For `get_studio_state` the 1.3.0 proxy accepts structured content, JSON and a labelled text response with the Studio mode and available DataModels. Each field must appear once in text. Identity, mode and target checks still apply. If the installed proxy cannot interpret the reply, preserve the session and check the schema and selected window again. Never treat a parse error as evidence that Play stopped, guess the DataModel, route through another account or repeat an uncertain edit. Local Play on a trusted file remains available independently.
+For `get_studio_state` the proxy accepts structured content, JSON and a labelled text response with the Studio mode and available DataModels. Each field must appear once in text. Identity, mode and target checks still apply. If the installed proxy cannot interpret the reply, preserve the session and check the schema and selected window again. Never treat a parse error as evidence that Play stopped, guess the DataModel, route through another account or repeat an uncertain edit. Local Play on a trusted file remains available independently.
 
 ### Choose and verify one DataModel
 
@@ -329,7 +351,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-Use the matching 1.4.0 host and native Play for the new options. Windows x64 and macOS arm64 qualification is pending. Intel is experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.5.0 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.5.0 native package is for Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 

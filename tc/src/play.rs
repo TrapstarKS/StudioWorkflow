@@ -1567,10 +1567,58 @@ pub fn http_refused(line: &LogLine) -> bool {
     line.kind != LogKind::Print && line.source != "kiustudio" && line.text.contains("HttpError: Aborted")
 }
 
+type AssetHooks = (fn(u64) -> Option<&'static str>, fn(&[u64]));
+
+// Set once by the host of an authorized Play. Neither call waits or fetches.
+static ASSET_HOOKS: std::sync::OnceLock<AssetHooks> = std::sync::OnceLock::new();
+
+/// `reason` names why an asset is missing in the words of the run's report ("pending" while it is
+/// being fetched, None once delivered or when nothing asked for it). `prioritize` receives the ids
+/// a capture shows. Without them a capture knows only what the engine's stores tell.
+#[allow(dead_code)]
+pub(crate) fn register_asset_callbacks(reason: fn(u64) -> Option<&'static str>, prioritize: fn(&[u64])) {
+    let _ = ASSET_HOOKS.set((reason, prioritize));
+}
+
+// A reason is a short word of the report. Anything else from a hook is not passed on.
+fn reason_word(name: &'static str) -> &'static str {
+    let word = !name.is_empty() && name.len() <= 24
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if word { name } else { "unknown" }
+}
+
+fn asset_state(id: u64) -> Option<&'static str> {
+    let (reason, _) = ASSET_HOOKS.get()?;
+    reason(id).map(reason_word)
+}
+
+fn prefer_assets(ids: &[u64]) {
+    if let Some((_, prioritize)) = ASSET_HOOKS.get()
+        && !ids.is_empty()
+    {
+        prioritize(ids);
+    }
+}
+
+// The host's verdict on the asset, when it has one, instead of the status its channel answered with.
+fn asset_cause(known: Option<&'static str>, text: &str) -> String {
+    match known {
+        Some(reason) if reason != "pending" => reason.to_string(),
+        _ => asset_reason(text),
+    }
+}
+
 // the line ends with e.g. "HTTP 403 (Forbidden)" or "Request failed"
 fn asset_reason(text: &str) -> String {
     let reason = text.rsplit_once("\": ").map_or(text, |(_, reason)| reason).trim();
     let head = reason.get(..reason.len().min(512)).unwrap_or("").to_ascii_lowercase();
+    // Refused before any request: what an authorized Play left out, not an answer of the network.
+    if head.contains("outside the saved play scope") {
+        return "outside".into();
+    }
+    if head.contains("not selected for this play") {
+        return "not_selected".into();
+    }
     let cached = head.contains("cached") || head.contains("negative cache") || head.contains(".fail");
     let prefix = if cached { "cached: " } else { "" };
     let status = head.split_once("http ").map(|(_, code)| code).unwrap_or(&head)
@@ -1808,8 +1856,9 @@ impl PlayLog {
         }
         if asset_failure(line) {
             self.assets += 1;
-            let reason = asset_reason(&line.text);
-            if let Some(id) = failed_asset(&line.text) {
+            let id = failed_asset(&line.text);
+            let reason = asset_cause(id.and_then(asset_state), &line.text);
+            if let Some(id) = id {
                 if self.failed.len() < MAX_FAILED || self.failed.contains_key(&id) {
                     self.failed.entry(id).or_insert_with(|| reason.clone());
                 } else {
@@ -3349,6 +3398,11 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         out.insert("perf".into(), perf);
     }
     if let Some(visual) = played.visual.take() {
+        let unrendered = visual::unrendered(&visual);
+        if unrendered > 0 {
+            let gaps = out.entry("engine_gaps").or_insert_with(|| json!({ "total": 0 }));
+            gaps["not_rendered"] = unrendered_gap(unrendered);
+        }
         out.insert("visual".into(), visual);
     }
     if let Some((i, _)) = played.failed {
@@ -3360,6 +3414,11 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         api_diagnostics::attach(&mut report, diagnostics.clone());
     }
     report
+}
+
+// Visible content the renderer left out, listed beside the APIs the game touched.
+fn unrendered_gap(count: u64) -> Value {
+    json!([{ "class": "ViewportFrame", "visible": count }])
 }
 
 // what still needs a real Studio test
@@ -3484,7 +3543,12 @@ pub fn scripted_with(request: &Value, load: &dyn Fn() -> Result<Doc, String>, st
             visual::guest_markers(dir, &mut report);
         }
     }
-    report["not_covered"] = json!(not_covered(&plan, &runs, stage));
+    let mut uncovered = not_covered(&plan, &runs, stage);
+    let unrendered = visual::unrendered(&report["visual"]);
+    if unrendered > 0 {
+        uncovered.push(format!("ViewportFrame: {unrendered} visible in a capture were not drawn (viewport_frames_not_rendered); an empty frame there is not the game's"));
+    }
+    report["not_covered"] = json!(uncovered);
     asset_failures(runs.iter().map(|run| &run.log), &mut report);
     Ok(report)
 }
@@ -3561,11 +3625,17 @@ impl Plan {
         if incomplete && failed.is_none() {
             reason = "Edit capture incomplete: assets missing or pending".into();
         }
-        Ok(json!({"ok":failed.is_none() && !incomplete,"stopped":reason,"summary":reason,"failed_step":failed,
+        let visual = self.visual_report(session, load_ms);
+        let unrendered = visual::unrendered(&visual);
+        let mut report = json!({"ok":failed.is_none() && !incomplete,"stopped":reason,"summary":reason,"failed_step":failed,
             "render_incomplete":incomplete,
             "not_covered":["visuals: Kiu renderer. ForceField may appear flat. Confirm material fidelity in Studio."],
             "time":{"real":round(started.elapsed().as_secs_f64()),"played":0},
-            "visual":self.visual_report(session, load_ms)}))
+            "visual":visual});
+        if unrendered > 0 {
+            report["engine_gaps"] = json!({ "total": 0, "not_rendered": unrendered_gap(unrendered) });
+        }
+        Ok(report)
     }
 }
 
@@ -3743,6 +3813,23 @@ mod log_tests {
                 "HTTP 401":1, "HTTP 403":1, "cached: HTTP 404":1, "empty":1, "unknown":1,
             }));
         }
+    }
+
+    #[test]
+    fn refusals_of_an_authorized_play_are_named_apart_from_network_answers() {
+        assert_eq!(asset_reason("asset outside the saved Play scope"), "outside");
+        assert_eq!(asset_reason("Image \"id\" failed to load in \"Hud\": asset not selected for this Play"), "not_selected");
+        // The channel answers a refusal with a status of its own. The host's word wins.
+        for known in ["outside", "not_selected", "time_limit", "byte_limit", "timeout", "http_403"] {
+            assert_eq!(asset_cause(Some(known), "HTTP 403 (Forbidden)"), known);
+        }
+        assert_eq!(asset_cause(Some("pending"), "HTTP 408"), "HTTP 408");
+        assert_eq!(asset_cause(None, "request failed"), "request failed");
+        assert_eq!(reason_word("byte_limit"), "byte_limit");
+        for odd in ["", "HTTP 403", "https://example.invalid/a", "a-very-long-reason-that-is-not-a-word"] {
+            assert_eq!(reason_word(odd), "unknown");
+        }
+        assert_eq!(unrendered_gap(3), json!([{"class":"ViewportFrame","visible":3}]));
     }
 
     #[test]

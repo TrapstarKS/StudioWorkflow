@@ -1,6 +1,6 @@
 # Record a local Play
 
-These examples target **1.4.0**. Confirm [native qualification](release-1.4.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.5.0**. Confirm [native qualification](release-1.5.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 
@@ -43,11 +43,25 @@ Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated ru
 
 ## Retry a subset
 
-With authorization, send `{"file":"sample.rbxl","asset_auth":"studio","from_run":"ASSET_FAILURE_RUN"}` to MCP `seed_assets` using the exact `asset_failure_run` returned by the previous request in this workspace. This identifier is separate from the job's polling `run_id`. Keep the original input. The Python host reads the private failure log. Alternatively, supply `"ids":[123,456]` using positive JSON integers for references in that document. Choose one filter. A filter can only narrow the supported static references. Never pass a URL, log path or place ID as authorization.
+For an authorized `seed_assets` request, select a trusted saved source and specify `asset_auth: "studio"` again. Use `asset_cache: "use"` or `"refresh"`. Choose one filter.
 
-Check `asset_failures_truncated` when present. A bounded failure list may miss items. Keep the per-ID reasons in the private run log. Treat `http_429` as rate limiting and wait before retrying. With permission, `reset_failed_assets: true` on public Play clears only identifiable cached HTTP 401/403 failures. `asset_failures_reset` counts removed entries. Studio Play and seed reauthorize each request and report zero removals. Compare `asset_scope.asked` with `asset_scope.static` and check `time_limit` and `byte_limit` before treating coverage as complete.
+- `from_run` takes the exact `asset_failure_run` returned in this workspace. For example, replace the placeholder in `{"file":"sample.rbxl","asset_auth":"studio","from_run":"ASSET_FAILURE_RUN"}`. The polling `run_id` serves a different purpose. The host verifies the private record's integrity against the workspace and run. The host rejects missing logs, logs copied from another workspace and records with missing or invalid integrity tags. Keep the records and key private.
+- `ids` takes a nonempty list of positive integer IDs within `asset_limit`. Use it for a separately chosen, authorized subset. Never use it to bypass a refusal.
+
+`asset_failure_count` counts recorded rows. `asset_retry_count` counts distinct IDs eligible for `from_run`. Eligible reasons are `byte_limit`, `time_limit`, `timeout`, `pending`, `network`, `cache_busy`, `request_failed` and HTTP 408, 429, 500, 502, 503 or 504. Wait after 429. A single nonrecoverable reason for an ID excludes it, even alongside a transient failure. HTTP 401/403, cached refusals, `forbidden`, `outside` and `not_selected` all exclude the ID. An empty selection or one exceeding `asset_limit` is rejected.
+
+Only the selected IDs carry over. Specify the intended [paths and scope](play-test.md#select-assets-for-one-screen) on the new request. The current saved document, selection and permissions determine eligibility. An intact log conveys no access.
+
+Check `asset_failures_truncated` when present. A bounded failure list may miss items. Keep the per-ID reasons in the private run log. With permission, `reset_failed_assets: true` on public Play clears only identifiable cached HTTP 401/403 failures. `asset_failures_reset` counts removed entries. Studio Play and seed reauthorize each request and report zero removals. Compare `asset_scope.asked` with `asset_scope.static` and check `time_limit` and `byte_limit` before treating coverage as complete.
 
 ## Investigate missing content
+
+For a [targeted screen](play-test.md#select-assets-for-one-screen), compare `asset_report.by_tier` with each capture's `missing_visible` entries (`id`, `where`, `reason`). The renderer checks up to 4,096 distinct image IDs on visible HUD `ImageLabel` and `ImageButton` objects intersecting the crop. It reports up to 32 missing IDs with one location each. `missing_visible_omitted` counts additional detected rows left out. Compact samples can show only three rows. Read the full private log before diagnosing an icon. An empty sample cannot establish coverage of the whole image.
+
+- `outside` or `not_selected` calls for checking the saved scope, instance names and module paths. A permission denial still applies.
+- For `byte_limit`, match the ID in `asset_access.reasons.byte_limit.samples`. A sample with `stage: "budget"` means the run exhausted its download budget. With `stage: "scope"`, the remaining bytes were reserved for selected paths and UI assets when this request was refused. Both count toward `byte_limit`. Keep these separate from `outside`, `not_selected` and HTTP responses.
+- If the ID has no matching sample, the cause of the byte cutoff is unknown. Private retry rows, capture entries and older binaries may omit `stage`. Check `time_limit` separately from individual `timeout` and `network` errors or a `pending` image at capture time.
+- For a blank [3D preview](play-test.md#3d-previews), check the HUD frame's `CurrentCamera` and compare `viewport_frames` (drawn) with `viewport_frames_not_rendered` (skipped). The latter includes detected previews in `BillboardGui` and `SurfaceGui`. In `engine_gaps.not_rendered`, `visible` is the highest skipped count in any one capture. Compare known skinned mesh poses across frames. Capture updates poses each frame, but Studio parity remains untested.
 
 | Signal | Action |
 | --- | --- |
@@ -55,7 +69,9 @@ Check `asset_failures_truncated` when present. A bounded failure list may miss i
 | 403 | The requesting identity may lack access. Check the affected IDs privately with the asset owner. Retrying with another simulated `user` cannot grant access. |
 | 404, empty or invalid data | Check availability and the supported type separately. |
 | 429 or a deadline | Stop repeated requests, reduce the fixture and respect rate limits. |
-| Gaps after preparation | Compare the [static ID scope](play-test.md#asset-scope-and-diagnostics) with runtime references. Inspect missing and pending counters for each frame. A log line alone cannot identify which part of the image is affected. |
+| Gaps after preparation | Compare the [saved ID scope](play-test.md#asset-scope-and-diagnostics) with runtime references. Inspect missing and pending counters for each frame. A log line alone cannot identify which part of the image is affected. |
+
+To prioritize a missing icon, include its saved screen and defining module in `asset_paths` on a new authorized request. The engine may remember an earlier refusal, so waiting in the same Play cannot guarantee another attempt. An eligible text reference identified as a texture or decal at request time can use the UI reserve. `asset_report.by_tier.visible` tracks priority. It neither proves that the image appeared on screen nor grants access.
 
 Read `asset_access.total`, `authorized`, `failed` and `complete`. A mix of accessible and inaccessible assets means **partial coverage**. If `asset_note` warns of unavailable content, inspect `asset_access.reasons.http_403.count` and `samples` when present. A sample can identify the ID, stage, kind and related ID. Each reason retains at most eight samples. `truncated` means the list is incomplete. [Compare the stored reference](mcp.md#inspect-an-asset-reference) in the same file. Keep these details local.
 
@@ -91,13 +107,19 @@ For a short PNG sequence call `play_test` with an explicitly authorized capture.
 {"file":"sample.rbxl","mode":"play","asset_auth":"studio","steps":[{"capture":{"region":[0,0,320,180]},"times":4,"every":0.25}]}
 ```
 
+Check `status.encoder.source` under the recording launcher. [Discovery](setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG` first, then `video.ffmpeg` in the workspace configuration, then PATH. A bad environment override stops discovery. An unusable configured path can fall through to PATH with `video_ffmpeg: "ignored"`. Verify the chosen executable before recording.
+
 For a movie, use a matching Python host and native Play binary, a supported GPU and a [trusted FFmpeg with libx264](setup.md#optional-recording-tools). Ordinary Play and PNG capture work without an encoder. Each recording below uses one device, a guest and a disposable local file. For restricted content add `"asset_auth":"studio"` at the top level or `--asset-auth studio` on the CLI only when authorized. Keep the simulated player separate.
 
 ## Preview and first frame
 
+For scene reuse, compare `scene_reused_frames`, `items_reused` and timings on matched stationary and moving scenes when reported. A zero count alone cannot explain invalidation. Treat missing counters as unknown. Verify animated meshes and UI independently.
+
 For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"video":true,"preview":true,"duration":1,"wait_assets":5}}]}`. Preview defaults to 15 fps and scale 0.5. Explicit cadence and scale take precedence. For a production clip set the desired options directly. Check MCP `status.encoder` or the [setup diagnostic](setup.md#optional-recording-tools) first. Discovery alone cannot establish codec support.
 
-`capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` to skip the extra wait. The wait applies to the first round of each capture step within the real-time deadline. `visual.first_frame_complete` checks the first video frame when recording, otherwise the first capture. Check the full report for missing or pending content even after the wait. The renderer does not reproduce the Roblox client's texture streaming delays. A complete first frame covers the measured work only. In `visual.video_cost_ms`, compare `scene`, `draw_read` and `png` totals and `mean_after_first` when available at the same resolution and frame rate before attributing a slowdown to encoding.
+`capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` for the default bounded loading behavior. An explicit wait applies to the first round of each capture step within the real-time deadline. Only that round reports `waited_ms` (time spent waiting) and `wait_timed_out` (work still pending). A refused image can remain missing even when the wait ends early with `wait_timed_out: false`.
+
+`visual.first_frame_complete` measures tracked asset readiness for the first video frame when recording, otherwise the first capture. It can be true with undrawn 3D previews. Check [missing content](#investigate-missing-content) separately. The renderer does not reproduce the Roblox client's texture streaming delays. In `visual.video_cost_ms`, compare `scene`, `draw_read` and `png` totals and `mean_after_first` when available at the same resolution and frame rate before attributing a slowdown to encoding.
 
 ## Record at 60 fps
 

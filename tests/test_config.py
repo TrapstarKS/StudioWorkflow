@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from studioworkflow.config import read_config, validate_config
+from studioworkflow.config import configured_ffmpeg, read_config, validate_config
 from studioworkflow.installation import configure
 
 
@@ -54,6 +54,36 @@ class ConfigTest(unittest.TestCase):
             (Path(directory) / "studio-workflow.json").write_text("{")
             with self.assertRaisesRegex(ValueError, "Invalid JSON"):
                 read_config(directory)
+
+    def test_video_names_only_one_local_encoder(self):
+        path = "C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe" if os.name == "nt" else "/opt/ffmpeg/bin/ffmpeg"
+        for video in ({"ffmpeg": path}, {"ffmpeg": None}, {}):
+            with self.subTest(video=video):
+                self.assertEqual(validate_config({**self.config(), "video": video})["video"], video)
+        self.assertNotIn("video", validate_config(self.config()))
+        for video in (None, [], "ffmpeg", {"ffprobe": path}, {"ffmpeg": path, "args": ["-y"]}, {"ffmpeg": ""},
+                      {"ffmpeg": 1}, {"ffmpeg": [path]}, {"ffmpeg": " " + path}, {"ffmpeg": path + "\n"},
+                      {"ffmpeg": "a\x00b"}, {"ffmpeg": "x" * 1025}):
+            with self.subTest(video=video), self.assertRaisesRegex(ValueError, "video"):
+                validate_config({**self.config(), "video": video})
+
+    def test_configured_encoder_is_read_without_trusting_the_rest_of_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "studio-workflow.json"
+            self.assertEqual(configured_ffmpeg(root), (False, None))
+            for text in ("{", "[]", json.dumps(self.config()), json.dumps({"video": {}}),
+                         json.dumps({"video": {"ffmpeg": None}})):
+                target.write_text(text)
+                self.assertEqual(configured_ffmpeg(root), (False, None), text)
+            # A path is returned as written. Whether this machine may run it is decided elsewhere.
+            target.write_text(json.dumps({"places": "broken", "video": {"ffmpeg": "/opt/ffmpeg"}}))
+            self.assertEqual(configured_ffmpeg(root), (True, "/opt/ffmpeg"))
+            for video in ("ffmpeg", {"ffmpeg": 7}, {"ffmpeg": "/opt/ffmpeg", "args": []}):
+                target.write_text(json.dumps({"video": video}))
+                self.assertEqual(configured_ffmpeg(root), (True, None), video)
+            target.write_text(" " * (1024 * 1024) + json.dumps({"video": {"ffmpeg": "/opt/ffmpeg"}}))
+            self.assertEqual(configured_ffmpeg(root), (False, None))
 
     @unittest.skipIf(os.name == "nt", "POSIX directory permissions")
     def test_setup_keeps_private_state_unreadable_to_other_users(self):

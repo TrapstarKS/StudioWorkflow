@@ -16,20 +16,61 @@ use std::time::{Duration, Instant};
 mod delivery;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
+const QUEUE_LIMIT: Duration = Duration::from_millis(1500);
+const BRIDGE_UNAVAILABLE: &str = "Sync bridge unavailable or refreshing. Check status and connect without take_over. No operation started.";
 
 pub struct Request {
     pub body: Value,
     accepted: Instant,
+    started: Sender<()>,
     reply: Sender<(u16, Value)>,
 }
 
 pub struct Api {
     pub port: u16,
+    bridge_port: u16,
     requests: Receiver<Request>,
 }
 
+fn offline_read(body: &Value) -> bool {
+    matches!(body["op"].as_str(), Some("tree" | "find" | "get" | "history"))
+        || (body["op"] == "run" && body["read_only"] == true)
+}
+
+pub type Reads<'a> = Option<(&'a Api, Instant)>;
+
+// Only the transport leaves this thread. The session remains borrowed here, even on a retry.
+pub fn exchange<T: Send>(reads: Reads<'_>, session: &Session, send: impl FnOnce() -> T + Send) -> T {
+    let Some((api, joined)) = reads else { return send() };
+    while_waiting(send, || {
+        api.dispatch(joined, |body| {
+            if !matches!(&session.client.state, kiu_net::client::State::Live) {
+                return Err("Team Create session unavailable; no operation started".into());
+            }
+            local_read(session, body)
+        });
+    })
+}
+
+fn while_waiting<T: Send>(send: impl FnOnce() -> T + Send, mut drain: impl FnMut()) -> T {
+    std::thread::scope(|scope| {
+        let (done, pending) = sync_channel(1);
+        let worker = scope.spawn(move || {
+            let result = send();
+            let _ = done.send(());
+            result
+        });
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            pending.recv_timeout(Duration::from_millis(75))
+        {
+            drain();
+        }
+        worker.join().unwrap_or_else(|error| std::panic::resume_unwind(error))
+    })
+}
+
 impl Api {
-    pub fn start(key: String) -> std::io::Result<Api> {
+    pub fn start(key: String, bridge_port: u16) -> std::io::Result<Api> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let (sender, requests) = sync_channel(8);
@@ -41,20 +82,39 @@ impl Api {
                 std::thread::spawn(move || serve_connection(stream, &key, sender, accepted));
             }
         });
-        Ok(Api { port, requests })
+        Ok(Api { port, requests, bridge_port })
     }
 
-    pub fn drain(&self, session: &mut Session, read_only: bool, joined: Instant) {
+    // Avoid entering the bridge's long receipt retry window when no listener exists.
+    pub fn bridge_listening(&self) -> bool {
+        TcpStream::connect_timeout(&([127, 0, 0, 1], self.bridge_port).into(), Duration::from_millis(200)).is_ok()
+    }
+
+    pub fn drain(&self, session: &mut Session, read_only: bool, joined: Instant, heartbeat: Option<Instant>) {
+        self.dispatch(joined, |body| {
+            if !offline_read(body) && !heartbeat.is_some_and(|stamp| {
+                self.bridge_listening() && stamp.elapsed() < Duration::from_secs(1)
+            }) {
+                return Err(BRIDGE_UNAVAILABLE.into());
+            }
+            // Leave time for the next heartbeat even when scripts need individual echoes.
+            handle(session, read_only || heartbeat.is_none(), body, Instant::now() + Duration::from_secs(17))
+        });
+    }
+
+    fn dispatch(&self, joined: Instant, process: impl FnOnce(&Value) -> Result<Value, String>) {
         if let Ok(request) = self.requests.try_recv() {
-            let result = if request.accepted < joined || request.accepted.elapsed() >= Duration::from_secs(40) {
+            if request.started.send(()).is_err() {
+                return;
+            }
+            let result = if request.accepted < joined || request.accepted.elapsed() >= QUEUE_LIMIT {
                 Err("Expired request or changed Team Create session; no operation started".into())
             } else {
-                // Leave time for the next heartbeat even when scripts need individual echoes.
-                handle(session, read_only, &request.body, Instant::now() + Duration::from_secs(17))
+                process(&request.body)
             };
             let reply = match result {
                 Ok(value) => (200, value),
-                Err(message) => (400, json!({ "error": message })),
+                Err(message) => (400, json!({ "error": message, "elapsed_ms": request.accepted.elapsed().as_millis() })),
             };
             let _ = request.reply.send(reply);
         }
@@ -96,11 +156,18 @@ fn serve_connection(stream: TcpStream, key: &str, sender: SyncSender<Request>, a
             None => (400, json!({ "error": "Invalid JSON" })),
             Some(body) => {
                 let (reply, answer) = channel();
-                if sender.try_send(Request { body, accepted, reply }).is_err() {
+                let (started, queued) = channel();
+                if sender.try_send(Request { body, accepted, started, reply }).is_err() {
                     (503, json!({ "error": "Observer queue full or closed; no operation started" }))
+                } else if queued.recv_timeout(Duration::from_millis(1800).saturating_sub(accepted.elapsed())).is_err() {
+                    (503, json!({
+                        "error": "Observer queue timed out. Check the sync bridge and observer status before retrying.",
+                        "elapsed_ms": accepted.elapsed().as_millis()
+                    }))
                 } else {
-                    answer.recv_timeout(Duration::from_secs(60)).unwrap_or((504, json!({
-                        "error": "Observer timed out. Delivery unknown. Inspect server state before any retry."
+                    answer.recv_timeout(Duration::from_secs(41).saturating_sub(accepted.elapsed())).unwrap_or((504, json!({
+                        "error": "Observer queue or operation timed out. Check bridge status. Delivery unknown. Inspect server state before any retry.",
+                        "elapsed_ms": accepted.elapsed().as_millis()
                     })))
                 }
             }
@@ -110,6 +177,64 @@ fn serve_connection(stream: TcpStream, key: &str, sender: SyncSender<Request>, a
     let reason = if status == 200 { "OK" } else { "Error" };
     let mut stream = stream;
     let _ = write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
+
+    #[test]
+    fn an_exchange_can_wait_for_a_queued_read_without_blocking_it() {
+        let (sender, requests) = sync_channel(1);
+        let api = Api { port: 0, bridge_port: 0, requests };
+        let joined = Instant::now();
+        let (started, _queued) = channel();
+        let (reply, answer) = channel();
+        sender.send(Request { body: json!({"op": "tree"}), accepted: joined, started, reply }).unwrap();
+        let (status, _) = while_waiting(
+            move || answer.recv_timeout(Duration::from_secs(3)).unwrap(),
+            || api.dispatch(joined, |body| {
+                assert!(offline_read(body));
+                Ok(json!({}))
+            }),
+        );
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn old_or_abandoned_requests_never_reach_the_session() {
+        let (sender, requests) = sync_channel(1);
+        let api = Api { port: 0, bridge_port: 0, requests };
+        let now = Instant::now();
+        for (joined, accepted) in [(now, now - Duration::from_millis(1)), (now - QUEUE_LIMIT, now - QUEUE_LIMIT)] {
+            let (started, _queued) = channel();
+            let (reply, answer) = channel();
+            sender.send(Request { body: json!({"op": "set"}), accepted, started, reply }).unwrap();
+            api.dispatch(joined, |_| panic!("late write"));
+            assert_eq!(answer.recv().unwrap().0, 400);
+        }
+        let (started, queued) = channel();
+        drop(queued);
+        let (reply, answer) = channel();
+        sender.send(Request { body: json!({"op": "set"}), accepted: now, started, reply }).unwrap();
+        api.dispatch(now, |_| panic!("abandoned write"));
+        assert!(answer.recv().is_err());
+    }
+
+    #[test]
+    fn offline_access_is_explicitly_read_only() {
+        for op in ["tree", "get", "find", "history"] {
+            assert!(offline_read(&json!({"op": op})));
+        }
+        assert!(offline_read(&json!({"op": "run", "read_only": true})));
+        for op in ["set", "delete", "create", "undo", "redo", "export", "unknown"] {
+            assert!(!offline_read(&json!({"op": op, "read_only": true})));
+        }
+        for flag in [json!(false), json!(1), json!("true"), Value::Null] {
+            assert!(!offline_read(&json!({"op": "run", "read_only": flag})));
+        }
+        assert!(!offline_read(&json!({"op": "run"})));
+    }
 }
 
 // --- paths ---
@@ -357,6 +482,22 @@ fn attribute_value(value: &Value) -> Result<Variant, String> {
 
 // --- operations ---
 
+fn local_read(session: &Session, body: &Value) -> Result<Value, String> {
+    match body["op"].as_str() {
+        Some("tree") => tree(session, body),
+        Some("get") => get(session, body),
+        Some("find") => find(session, body),
+        Some("history") => Ok(json!({ "undo": session.doc.undo_label(), "redo": session.doc.redo_label() })),
+        Some("run") if body["read_only"] == true => {
+            let (code, timeout) = run_arguments(body)?;
+            let (_, mut report) = crate::engine::run_edit(crate::engine::scratch_copy(&session.doc), code, timeout);
+            report["read_only"] = json!(true);
+            Ok(report)
+        }
+        _ => Err(BRIDGE_UNAVAILABLE.into()),
+    }
+}
+
 pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadline: Instant) -> Result<Value, String> {
     let op = body["op"].as_str().ok_or("missing op")?;
     if op == "run" && body.get("read_only").is_some_and(|v| !v.is_boolean()) {
@@ -375,19 +516,18 @@ pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadl
     {
         return Err("Team Create session unavailable or request expired; no operation started".into());
     }
+    if offline_read(body) {
+        return local_read(session, body);
+    }
     let warnings_before = session.client.messages.len();
     let mut result = match op {
-        "tree" => tree(session, body),
-        "get" => get(session, body),
-        "find" => find(session, body),
         "set" => set(session, body),
         "create" => create(session, body),
         "delete" => delete(session, body),
         "undo" => step(session, true),
         "redo" => step(session, false),
-        "run" => run(session, body, scratch_run),
+        "run" => run(session, body),
         "export" => export(session, body),
-        "history" => Ok(json!({ "undo": session.doc.undo_label(), "redo": session.doc.redo_label() })),
         _ => Err(format!("unknown op {op}")),
     }?;
     if matches!(op, "set" | "create" | "delete") {
@@ -745,15 +885,15 @@ fn send_edits(session: &mut Session, scripts: bool, deadline: Instant) -> delive
     delivery
 }
 
-// A live run records one undo waypoint, even if the code fails after a mutation.
-fn run(session: &mut Session, body: &Value, scratch: bool) -> Result<Value, String> {
+fn run_arguments(body: &Value) -> Result<(&str, Duration), String> {
     let code = body["code"].as_str().filter(|c| !c.trim().is_empty()).ok_or("code is required")?;
     let timeout = Duration::from_secs_f64(body["timeout"].as_f64().unwrap_or(10.0).clamp(0.5, MAX_RUN_SECONDS));
-    if scratch {
-        let (_, mut report) = crate::engine::run_edit(crate::engine::scratch_copy(&session.doc), code, timeout);
-        report["read_only"] = json!(true);
-        return Ok(report);
-    }
+    Ok((code, timeout))
+}
+
+// A live run records one undo waypoint, even if the code fails after a mutation.
+fn run(session: &mut Session, body: &Value) -> Result<Value, String> {
+    let (code, timeout) = run_arguments(body)?;
     let placeholder = kiu_core::Doc::new(kiu_core::WeakDom::new(kiu_core::InstanceBuilder::new("DataModel")));
     let doc = std::mem::replace(&mut session.doc, placeholder);
     let (doc, mut report) = crate::engine::run_edit(doc, code, timeout);

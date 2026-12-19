@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from . import play_process
+from . import config, play_process
 
 
 MAX_MP4 = 64 * 1024 * 1024
@@ -119,11 +119,14 @@ def native_steps(steps):
 
 def encoder_status(root):
     """Discovery only. Exercise the codec only for a requested recording."""
-    override = "STUDIOWORKFLOW_FFMPEG" in os.environ
-    found = _find(root, "ffmpeg") is not None
-    return {"found": found, "source": "STUDIOWORKFLOW_FFMPEG" if override else "PATH",
-            "status": "found" if found else "invalid_override" if override else "missing",
-            "libx264": None}
+    path, source, ignored = _locate(root, "ffmpeg")
+    status = {"found": path is not None, "source": source,
+              "status": ("found" if path else "invalid_override" if source == "STUDIOWORKFLOW_FFMPEG"
+                         else "invalid_config" if ignored else "missing"),
+              "libx264": None}
+    if ignored:
+        status["video_ffmpeg"] = "ignored"
+    return status
 
 
 def encoder(workspace, job=None):
@@ -139,24 +142,27 @@ def encoder(workspace, job=None):
 
 
 def _find(workspace, tool, sibling=None):
+    return _locate(workspace, tool, sibling)[0]
+
+
+def _locate(workspace, tool, sibling=None):
+    """(path, source, ignored). STUDIOWORKFLOW_FFMPEG, then the workspace's video.ffmpeg, then PATH.
+    A bad STUDIOWORKFLOW_FFMPEG ends the search. A video.ffmpeg this machine cannot use is ignored
+    and the search goes on to PATH. The workspace only names a file: it must be called ffmpeg, be
+    local and lie outside the workspace, so a project never selects a binary of its own."""
     name = tool + (".exe" if os.name == "nt" else "")
     if os.name == "nt":
         import ctypes
         drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
         drive_type.argtypes = (ctypes.c_wchar_p,)
     override = os.environ.get("STUDIOWORKFLOW_FFMPEG") if tool == "ffmpeg" else None
+    source = "PATH" if override is None else "STUDIOWORKFLOW_FFMPEG"
     workspace = Path(workspace).absolute()
     try:
         resolved_root = workspace.resolve()
         root_info = resolved_root.stat()
     except (OSError, RuntimeError, ValueError):
-        return None
-    if override is not None:
-        entries = [Path(override)]
-    else:
-        entries = [Path(entry) / name for entry in os.environ.get("PATH", "").split(os.pathsep)]
-        if sibling is not None:
-            entries.insert(0, sibling.parent / name)
+        return None, source, False
 
     def local(path):
         if (not path.is_absolute() or path.as_posix().startswith("//") or ".." in path.parts
@@ -167,22 +173,40 @@ def _find(workspace, tool, sibling=None):
                     and drive_type(path.anchor) in (2, 3, 5, 6))
         return True
 
-    for entry in entries:
+    def usable(entry, named):
         try:
             if not local(entry):
-                continue
+                return None
             path = entry.resolve(strict=True)
-            if not local(path) or (override is None and path.name.lower() != name):
-                continue
+            if not local(path) or (named and path.name.lower() != name):
+                return None
             if not path.is_file() or not os.access(path, os.X_OK):
-                continue
+                return None
             # macOS can resolve a different spelling to the same workspace.
             if os.name != "nt" and any(os.path.samestat(root_info, p.stat()) for p in path.parents):
-                continue
+                return None
             return path
         except (OSError, RuntimeError, ValueError):
-            continue
-    return None
+            return None
+
+    if override is not None:
+        return usable(Path(override), False), source, False
+    ignored = False
+    if tool == "ffmpeg":
+        configured, chosen = config.configured_ffmpeg(workspace)
+        if configured:
+            path = usable(Path(chosen), True) if chosen else None
+            if path is not None:
+                return path, "video.ffmpeg", False
+            ignored = True
+    entries = [Path(entry) / name for entry in os.environ.get("PATH", "").split(os.pathsep)]
+    if sibling is not None:
+        entries.insert(0, sibling.parent / name)
+    for entry in entries:
+        path = usable(entry, True)
+        if path is not None:
+            return path, source, ignored
+    return None, source, ignored
 
 
 class ScheduleError(ValueError):
@@ -488,8 +512,9 @@ def publish(area, visual, video, job, steps):
             result["recovery"] = _recovery(video, size)
             binary = encoder(area.root, job)
             if not binary:
-                raise ScheduleError("FFmpeg unavailable. Set STUDIOWORKFLOW_FFMPEG to a trusted absolute "
-                                    "local executable outside the workspace or use PATH with libx264.")
+                raise ScheduleError("FFmpeg unavailable. Set video.ffmpeg in studio-workflow.json or "
+                                    "STUDIOWORKFLOW_FFMPEG to a trusted absolute local FFmpeg outside the "
+                                    "workspace or use PATH with libx264.")
             result.pop("recovery")
             phase = "FFmpeg"
             timeout = min(300, max(90, 30 + math.ceil(len(files) * math.prod(size) / 6_000_000)))

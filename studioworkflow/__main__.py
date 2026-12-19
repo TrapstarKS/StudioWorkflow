@@ -52,7 +52,8 @@ def play_command(args):
     if not args.file and args.source != "saved":
         raise ValueError(f"{args.command} requires a local --file or --source saved")
     options = {key: value for key in ("file", "source", "place", "asset_auth", "asset_account", "user", "seconds",
-                                      "asset_limit", "reset_failed_assets", "from_run",
+                                      "asset_limit", "reset_failed_assets", "from_run", "asset_rest", "asset_scope",
+                                      "asset_timeout", "asset_bytes", "asset_cache", "follow_requires", "preload_ui",
                                       "real_seconds", "mode", "device", "report", "local_scripts", "probe",
                                       "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http")
                if (value := getattr(args, key, None)) is not None}
@@ -79,7 +80,7 @@ def play_command(args):
                 raise ValueError('--speed must be "max" or a number from 0.05 to 1000') from None
         options["speed"] = speed
     for field, kinds in (("players", (int, list)), ("watch", (dict,)), ("perf", (bool, dict)),
-                         ("replication", (dict,)), ("ids", (list,))):
+                         ("replication", (dict,)), ("ids", (list,)), ("asset_paths", (list,))):
         raw = getattr(args, field, None)
         if raw is not None:
             try:
@@ -87,7 +88,7 @@ def play_command(args):
                 if type(value) not in kinds:
                     raise ValueError
             except (ValueError, RecursionError):
-                raise ValueError(f"Invalid --{field} JSON. Use the play_test format.") from None
+                raise ValueError(f"Invalid --{field.replace('_', '-')} JSON. Use the play_test format.") from None
             options[field] = value
     root = args.root.resolve()
     if args.source or args.place is not None:
@@ -225,7 +226,7 @@ def parser():
     commands = result.add_subparsers(dest="command", required=True)
     play = commands.add_parser("play-test", help="run a headless Play on a local or saved copy", allow_abbrev=False)
     seed = commands.add_parser("seed-assets", aliases=["seed_assets"], allow_abbrev=False,
-                               help="prepare authorized static assets without running scripts")
+                               help="prepare authorized assets without running scripts")
     for target in (play, seed):
         source = target.add_mutually_exclusive_group(required=True)
         source.add_argument("--file", help="local place file, relative to --root or absolute")
@@ -233,12 +234,25 @@ def parser():
         target.add_argument("--place", help="configured place alias")
         target.add_argument("--asset-auth", choices=("studio",), help="use Studio permission for assets only")
         target.add_argument("--asset-account", choices=("studio",), help="alias of --asset-auth")
-        target.add_argument("--asset-limit", type=int, help="maximum static assets with Studio access (1-16384)")
+        target.add_argument("--asset-limit", type=int, help="maximum assets with Studio access (1-16384)")
+        target.add_argument("--asset-paths", help='JSON array of 1-128 saved paths, e.g. ["StarterGui/HUD"]. '
+                            "Includes script literals subject to authorization. Requires --asset-auth studio")
+        target.add_argument("--asset-rest", choices=("lazy", "skip", "all"),
+                            help="handling of other assets (default lazy, skip requires --asset-paths)")
+        target.add_argument("--asset-bytes", type=int, help="download budget in bytes (1-2147483648, default 268435456)")
+        target.add_argument("--asset-timeout", type=int, help="asset preparation seconds (1-900, default 270)")
+        policies = ("use", "refresh") if target is seed else ("use", "refresh", "off")
+        target.add_argument("--asset-cache", choices=policies, help="cache policy (default use)")
+        target.add_argument("--asset-scope", choices=("saved_static", "place"),
+                            help="place includes saved script literals subject to authorization (default saved_static)")
+        target.add_argument("--follow-requires", type=int, choices=(0, 1), help="follow one level of saved requires")
+        target.add_argument("--preload-ui", action="store_true", default=None, help="prioritize UI assets")
         target.add_argument("--reset-failed-assets", action="store_true", default=None,
                             help="clear public 401/403 failures only. Studio reauthorizes without clearing entries")
     selection = seed.add_mutually_exclusive_group()
     selection.add_argument("--ids", help="JSON array of positive integer IDs from the authorized source")
-    selection.add_argument("--from-run", help="asset_failure_run from an earlier run in this workspace")
+    selection.add_argument("--from-run", help="retry recoverable failures from a local asset_failure_run. "
+                           "The current source, selection and Studio permissions are checked again")
     overlay = play.add_mutually_exclusive_group()
     overlay.add_argument("--local-scripts", action="store_true", default=None,
                          help="overlay the workspace scripts (with --file, give --place)")

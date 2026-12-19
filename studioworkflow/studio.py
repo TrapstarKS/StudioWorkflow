@@ -417,11 +417,7 @@ def _validate_mcp_result(method, result):
             raise RuntimeError("Invalid StudioMCP tool error flag")
 
 
-_STATE_TEXT_LIMIT = 4096  # characters
-_STATE_LINE_LIMIT = 32
-_STATE_FIELD = re.compile(r"(?:[-*]\s*)?([A-Za-z][A-Za-z0-9 _/-]{0,47}?)\s*:\s*(.*)")
-_STATE_MODE = frozenset(("currentstudiomode", "studiomode", "currentmode", "mode"))
-_STATE_MODELS = frozenset(("availabledatamodels", "availabledatamodeltypes", "datamodels", "datamodeltypes"))
+_state_fields = studio_session.state_fields
 _ENVELOPE_KEYS = frozenset(("content", "isError", "structuredContent", "_meta"))
 
 
@@ -430,50 +426,6 @@ def _reply_shape(text):
     if not text.strip():
         return "empty reply"
     return f"text, {len(text)} characters on {len(text.splitlines())} lines"
-
-
-def _state_fields(text):
-    """Current Studio answers get_studio_state with "- Current Studio Mode: Play" and
-    "- Available DataModels: Client, Server". Both must appear exactly once. Other labelled lines
-    are passed on, so the session checks still see an identity or a Play flag they do not expect."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(text) > _STATE_TEXT_LIMIT or len(lines) > _STATE_LINE_LIMIT:
-        raise ValueError("reply too long")
-    if not all(line.isprintable() for line in lines):
-        raise ValueError("unprintable characters")
-    state, seen = {}, set()
-    for line in lines:
-        match = _STATE_FIELD.fullmatch(line)
-        if not match:
-            continue
-        words = re.findall("[A-Za-z0-9]+", match[1])
-        label, value = "".join(words).lower(), match[2].strip()
-        if label in _STATE_MODE:
-            key = "mode"
-            if not re.fullmatch("[A-Za-z][A-Za-z ]{0,31}", value):
-                raise ValueError("unrecognized Studio mode")
-        elif label in _STATE_MODELS:
-            key = "availableDataModels"
-            value = [item.strip() for item in value.split(",")]
-            if len(set(value)) != len(value) or any(item not in studio_session.MODELS for item in value):
-                raise ValueError("unrecognized data model list")
-        else:
-            if words[0].lower() == "current" and len(words) > 1:
-                words = words[1:]
-            key = words[0].lower() + "".join(word[:1].upper() + word[1:] for word in words[1:])
-            if value.lower() in ("true", "false"):
-                value = value.lower() == "true"
-            elif key == "pid" and re.fullmatch("[0-9]{1,10}", value):
-                value = int(value)
-        if key.lower() in seen:
-            raise ValueError("repeated field")
-        seen.add(key.lower())
-        state[key] = value
-    if "mode" not in state:
-        raise ValueError("no Studio mode line")
-    if "availableDataModels" not in state:
-        raise ValueError("no data model line")
-    return state
 
 
 def tool_value(name, result):
@@ -806,13 +758,16 @@ class _StudioAccess:
         if self.studio_id is not None and row["id"] != self.studio_id:
             raise _StudioBlocked(_CHANGED)
         self.studio_id = row["id"]
-        return row.copy()
+        return studio_session.session_fields(row).copy()
 
     def bind(self, row, state):
+        state = studio_session.session_fields(state)
         identity = {key: row.get(key, state.get(key)) for key in ("name", "universeId", "pid")
                     if key in row or key in state}
         if "name" in identity and (not isinstance(identity["name"], str) or not identity["name"].strip()):
             raise _StudioBlocked(_FIRST_SAVE)
+        if "name" in identity:
+            identity["name"] = studio_session.window_name(identity["name"], self.place_id)
         if self.identity is not None and self.identity != identity:
             raise _StudioBlocked(_CHANGED)
         self.identity = identity
@@ -1167,6 +1122,40 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
     return {**result, "state": "restart_requested"}
 
 
+def launch_ages():
+    """Diagnostic hints only. Never use a launch argument to select or control a window."""
+    return _launch_ages(int(time.monotonic() // 2)).copy()
+
+
+@lru_cache(maxsize=1)
+def _launch_ages(_interval):
+    ages = {}
+    try:
+        if os.name == "nt":
+            commands = windows_processes(FocusGuard.STUDIO)
+        elif sys.platform == "darwin":
+            commands = _mac_commands(timeout=0.4)
+        else:
+            return ages
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return ages
+    for pid, command in list(commands.items())[:32]:
+        ids = set(re.findall(r"\bplaceId[:\s]+([1-9][0-9]{0,19})\b", command[:32768], re.I))
+        if len(ids) != 1:
+            continue
+        try:
+            started = _started(pid)
+        except (OSError, _StudioUnsafe, RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+        if os.name == "nt":
+            started = started / 1e7 - 11644473600
+        age = time.time() - started
+        if 0 <= age < 365 * 86400:
+            key = ids.pop()
+            ages[key] = min(int(age), ages.get(key, int(age)))
+    return ages
+
+
 def studio_pids(place_id, title=None):
     """Read-only launch hints. A command line alone never authorizes a save or quit."""
     place_argument = re.compile(rf"\bplaceId[:\s]+{place_id}\b", re.I)
@@ -1178,10 +1167,10 @@ def studio_pids(place_id, title=None):
             if (title in windows[pid] if windows and pid in windows else place_argument.search(command))]
 
 
-def _mac_commands(*, names_only=False):
+def _mac_commands(*, names_only=False, timeout=4):
     columns = "pid=,comm=" if names_only else "pid=,command="
     listing = subprocess.run(["/bin/ps", "-axww", "-o", columns], capture_output=True, text=True,
-                             timeout=4, check=True).stdout
+                             timeout=timeout, check=True).stdout
     commands = {}
     for line in listing.splitlines():
         fields = line.split(None, 1)

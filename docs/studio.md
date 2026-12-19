@@ -2,6 +2,13 @@
 
 These instructions describe the Windows and macOS paths in this checkout. Native validation of the new session and shutdown behavior is pending. For local tests start with a disposable [headless Play](play-test.md) file. Studio control is a separate action on an actual session. Use only an authorized place and account. StudioWorkflow's separate saved-version checks and Open Cloud operations require the [configured key](setup.md#open-cloud-key).
 
+## Work alongside the owner
+
+1. Check `status`, `changes`, the configured place and the intended scripts before editing. Coordinate ownership and use holds. Opening Studio can displace Team Create and leave an interval with no connection while the plugin inventories the place. Wait for fresh Edit inventory, `studio-plugin` and ready sync. During Play, wait for the owner to finish.
+2. For an independent run, use a trusted disposable `file` or authorized `source: "saved"` with no takeover. Saved content excludes unsaved changes. Use a narrow [local overlay](recording.md#overlay-selected-scripts) for your edits. Do not call open, save, close, `start_stop_play`, `execute_luau`, disconnect, takeover or update as a side effect of a test.
+3. If Studio closes manually, check status again. An observer can show `live` while delivery is blocked. Check `bridge_running`, `bridge_error` and inventory age. Only when authorized and Studio is closed, use `connect` without takeover to restore the observer. Verify `wait_synced` and `verify_sync` before reporting delivery.
+4. For a multi-line Studio state or a name ending in `(placeId: N)`, match an unambiguous configured place and selected Studio ID. Stop on conflicting IDs, unknown mode or unavailable targets. A display name alone cannot authorize save or close.
+
 ## StudioMCP discovery
 
 | Host | Launcher searched by StudioWorkflow |

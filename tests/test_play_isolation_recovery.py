@@ -155,6 +155,20 @@ class Interrupted(Case):
             self.launch(lambda p: p.write_bytes(self.line(1)), code=1, output='{"error":"access revoked"}')
         self.assertFalse((self.area.run / "report.json").exists())
 
+    def test_late_studio_verification_failure_keeps_completed_frame_evidence(self):
+        message = "asset_auth: Studio account could not be verified"
+        output = json.dumps({"error": message})
+        with self.assertRaisesRegex(ValueError, "could not be verified"):
+            self.launch(lambda p: p.write_bytes(self.line(1)), code=1, output=output, asset_auth="studio")
+        report = self.launch(lambda p: p.write_bytes(self.line(1) + self.line(2)),
+                             code=1, output=output, asset_auth="studio")
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["crashed"])
+        self.assertTrue(report["partial"])
+        self.assertEqual(report["visual"]["frames_at_last_step"], 1)
+        self.assertEqual(json.loads(Path(report["log"]).read_bytes())["error"], message)
+        self.encode.assert_not_called()
+
     def test_short_report_keeps_small_probe_and_points_to_large_probe(self):
         for value in ("answer", "z" * 5000):
             output = json.dumps({"ok": True, "stopped": "completed", "steps": [], "visual": {"frames": 1},

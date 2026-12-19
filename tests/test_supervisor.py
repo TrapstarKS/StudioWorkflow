@@ -33,7 +33,7 @@ class WindowsShutdownTests(unittest.TestCase):
         threads = self.enterContext(patch.object(supervisor, "threading", Mock(wraps=threading)))
         threads.Thread.side_effect = inline_thread
         self.enterContext(patch.object(supervisor, "time", SimpleNamespace(monotonic=lambda: self.now)))
-        self.enterContext(patch.object(supervisor, "os", SimpleNamespace(name="nt")))
+        self.enterContext(patch.object(supervisor, "os", SimpleNamespace(name="nt", getpid=lambda: 65432)))
         self.enterContext(patch.object(supervisor, "subprocess", SimpleNamespace(
             run=self.taskkill, Popen=Mock(return_value=self.child), CREATE_NEW_PROCESS_GROUP=512,
             PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT, DEVNULL=subprocess.DEVNULL,
@@ -138,6 +138,7 @@ class WindowsShutdownTests(unittest.TestCase):
         self.workers[0].join.assert_called_once_with(timeout=2)
         self.assertTrue(self.child.stdout.closed)
         self.assertEqual((state / "serve.log").read_bytes(), b"bridge log\n")
+        self.assertIn("Accepted stop request pid=65432 command=stop.", (state / "supervisor.log").read_text("utf-8"))
         self.assertFalse((state / "supervisor.stop").exists())
         with (state / "supervisor.lock").open("r+b") as lock:
             supervisor.lock_file(lock, blocking=False)

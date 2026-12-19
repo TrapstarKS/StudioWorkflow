@@ -22,7 +22,8 @@ AUTH = {"asset_auth": "studio"}
 ACCESS = {"scope": "saved_static", "total": 1, "failed": 0, "complete": True, "authorized": 1,
           "cache_hits": 1, "downloaded": 0, "bytes": 512, "truncated": False, "reasons": {}}
 SEED = reply({"ok": True, "seed_assets": True, "asset_access": ACCESS, **AUTH})
-FAILURES = {"asset_failures": [{"id": 7, "reason": "http_403"}, {"id": 8, "reason": "HTTP 401"}],
+REFUSALS = [{"id": 7, "reason": "http_403"}, {"id": 8, "reason": "HTTP 401"}]
+FAILURES = {"asset_failures": [{"id": 9, "reason": "timeout"}, {"id": 10, "reason": "HTTP 503"}],
             "asset_failures_truncated": False}
 
 
@@ -47,56 +48,100 @@ class Host(unittest.TestCase):
     def payload(self):
         return json.loads(self.run.call_args.kwargs["input"])
 
-    def test_guest_failures_are_private_and_retry_resolves_only_ids(self):
-        self.run.side_effect = [reply({"ok": True, "assets_failed_why": {"HTTP 403": 1}, **FAILURES}), PROBE, SEED]
+    def test_guest_refusals_stay_private_and_never_start_a_seed(self):
+        self.run.return_value = reply({"ok": True, "assets_failed_why": {"HTTP 403": 1, "HTTP 401": 1},
+                                       "asset_failures": REFUSALS, "asset_failures_truncated": False})
         with mock.patch.dict(os.environ, {"ROBLOX_COOKIE": "SW_TEST_COOKIE_SENTINEL"}):
             report = mcp.tool_play_test(self.game, {"file": self.file.name})
             self.assertNotIn("asset_failures", report)
             self.assertEqual(report["asset_failure_count"], 2)
-            self.assertIn("from_run", str(report["hints"]))
-            self.assertTrue(self.seed(from_run=report["asset_failure_run"])["ok"])
-        self.assertEqual(self.payload(), {"file": str(self.file), **AUTH, "ids": [7, 8]})
+            self.assertEqual(report["asset_retry_count"], 0)
+            self.assertIn(mcp.ASSET_GUEST_HINT, report["hints"])
+            self.assertNotIn("from_run", str(report["hints"]))
+            run = report["asset_failure_run"]
+            log = self.game.state / "asset-failures" / (run + ".json")
+            self.assertEqual(json.loads(log.read_bytes())["asset_failures"], REFUSALS)
+            with mock.patch.object(mcp, "play_place") as source:
+                with self.assertRaisesRegex(mcp.ToolError, "no recoverable asset failures"):
+                    self.seed(from_run=run)
+                source.assert_not_called()
+        self.run.assert_called_once()
+        self.assertNotIn("SW_TEST_COOKIE_SENTINEL", str(report))
         self.assertNotIn("SW_TEST_COOKIE_SENTINEL", str(self.run.call_args_list))
 
-    def test_failure_record_is_workspace_bound_and_tamper_evident(self):
+    def test_guest_failures_are_private_and_retry_resolves_only_ids(self):
+        rows = REFUSALS + FAILURES["asset_failures"]
+        guest = reply({"ok": True, "assets_failed_why": {"HTTP 403": 1, "HTTP 401": 1, "timeout": 1, "HTTP 503": 1},
+                       "asset_failures": rows, "asset_failures_truncated": False})
+        access = dict(ACCESS, total=2, authorized=2, downloaded=1)
+        self.run.side_effect = [guest, PROBE, reply({"ok": True, "seed_assets": True, "asset_access": access, **AUTH})]
+        with mock.patch.dict(os.environ, {"ROBLOX_COOKIE": "SW_TEST_COOKIE_SENTINEL"}):
+            report = mcp.tool_play_test(self.game, {"file": self.file.name})
+            self.assertNotIn("asset_failures", report)
+            self.assertEqual(report["asset_failure_count"], 4)
+            self.assertEqual(report["asset_retry_count"], 2)
+            self.assertIn("from_run", str(report["hints"]))
+            run = report["asset_failure_run"]
+            with self.assertRaisesRegex(mcp.ToolError, "explicit asset_auth"):
+                mcp.tool_seed_assets(self.game, {"file": self.file.name, "from_run": run})
+            self.run.assert_called_once()
+            self.assertTrue(self.seed(from_run=run)["ok"])
+        self.assertEqual(self.payload(), {"file": str(self.file), **AUTH, "ids": [9, 10]})
+        self.assertNotIn("SW_TEST_COOKIE_SENTINEL", str(report))
+        self.assertNotIn("SW_TEST_COOKIE_SENTINEL", str(self.run.call_args_list))
+
+    def retry_record(self):
         report = dict(FAILURES)
         play_assets.collect(report, SimpleNamespace(workspace=self.root, raise_if_cancelled=lambda: None))
         run = report["asset_failure_run"]
-        folder = self.game.state / "asset-failures"
-        path = folder / (run + ".json")
-        with self.assertRaises(mcp.ToolError):
+        self.assertEqual(play_assets.selection(self.root, dict(AUTH, from_run=run)), {"ids": [9, 10]})
+        return run, self.game.state / "asset-failures" / (run + ".json")
+
+    def test_failure_record_is_workspace_bound_and_tamper_evident(self):
+        run, path = self.retry_record()
+        with self.assertRaisesRegex(mcp.ToolError, "exceeds asset_limit"):
             self.seed(from_run=run, asset_limit=1)
         other = "run-" + "e" * 24
-        (folder / (other + ".json")).write_bytes(path.read_bytes())
-        with self.assertRaises(mcp.ToolError):
+        path.with_name(other + ".json").write_bytes(path.read_bytes())
+        with self.assertRaisesRegex(mcp.ToolError, "intact local failure log"):
             self.seed(from_run=other)
         record = json.loads(path.read_bytes())
         record["asset_failures"][0]["id"] = 123
         path.write_text(json.dumps(record), encoding="ascii")
-        with self.assertRaises(mcp.ToolError):
+        with self.assertRaisesRegex(mcp.ToolError, "intact local failure log"):
             self.seed(from_run=run)
         self.run.assert_not_called()
 
+    def test_moving_the_whole_failure_folder_does_not_transfer_access(self):
+        run, path = self.retry_record()
+        other = self.root / "other"
+        state = other / ".studio-workflow"
+        state.mkdir(parents=True)
+        path.parent.rename(state / "asset-failures")
+        with self.assertRaisesRegex(ValueError, "intact local failure log"):
+            play_assets.selection(other, dict(AUTH, from_run=run))
+        self.run.assert_not_called()
+
     def test_even_valid_logs_cannot_be_linked(self):
-        report = dict(FAILURES)
-        play_assets.collect(report, SimpleNamespace(workspace=self.root, raise_if_cancelled=lambda: None))
-        run = report["asset_failure_run"]
-        folder = self.game.state / "asset-failures"
-        path = folder / (run + ".json")
+        run, path = self.retry_record()
         try:
             os.link(path, self.root / "alias")
         except OSError:
             self.skipTest("hard links unavailable")
-        with self.assertRaises(mcp.ToolError):
+        with self.assertRaisesRegex(mcp.ToolError, "intact local failure log"):
             self.seed(from_run=run)
-        (self.root / "alias").unlink()
+        self.run.assert_not_called()
+
+    def test_even_valid_logs_cannot_use_a_linked_directory(self):
+        run, path = self.retry_record()
+        folder = path.parent
         other = self.root / "other"
         folder.rename(other)
         try:
             folder.symlink_to(other, target_is_directory=True)
         except OSError:
             self.skipTest("directory links unavailable")
-        with self.assertRaises(mcp.ToolError):
+        with self.assertRaisesRegex(mcp.ToolError, "intact local failure log"):
             self.seed(from_run=run)
         self.run.assert_not_called()
 

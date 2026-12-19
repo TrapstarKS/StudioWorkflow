@@ -96,7 +96,7 @@ def _prefix(area, actions, captures, job):
     return prefix, {"path": str(path), "truncated": truncated}
 
 
-def recover(area, actions, captures, job, exit_code, *, full, video):
+def recover(area, actions, captures, job, exit_code, *, full, video, asset_error=None):
     try:
         entries, journal = _prefix(area, actions, captures, job)
     except FileNotFoundError:
@@ -106,6 +106,8 @@ def recover(area, actions, captures, job, exit_code, *, full, video):
     timed_out = exit_code is None
     stopped = "time cap" if timed_out else "incomplete report" if exit_code == 0 else "abnormal exit"
     last = entries[-1] if entries else None
+    if asset_error and (not last or not last["frames"]):
+        raise ValueError(asset_error)
     report = {
         "ok": False, "partial": True, "crashed": exit_code not in (None, 0), "exit_code": exit_code,
         "stopped": stopped, "timed_out": timed_out, "last_step": last["i"] if last else None,
@@ -116,6 +118,9 @@ def recover(area, actions, captures, job, exit_code, *, full, video):
     }
     if exit_code is not None:
         report["exit_code_hex"] = f"0x{exit_code & 0xffffffff:08X}"
+    if asset_error:
+        report.update(crashed=False, stopped="asset authorization failed", error=asset_error)
+        report["summary"] = "Studio access could not be confirmed. PNGs kept. No actions retried."
     if video:
         report["video"] = {"ok": False, "requested_fps": video.rate, "requested_frames": len(video.frames),
                            "error": "Incomplete Play report. No video created. Check the remaining PNGs."}

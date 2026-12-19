@@ -78,6 +78,10 @@ def service_problem(root, port, problem):
 
 
 def studio_fix(root, places):
+    for name, item in places.items():
+        if "plugin_no_contact_seconds" in item:
+            return (f"Studio launched for {name}, but no recent plugin contact. Check localhost and HTTP permissions. "
+                    "Wait for the owner to finish before changing the Studio session.")
     by_state = {}
     for name, item in places.items():
         by_state.setdefault(item.get("state"), name)
@@ -86,7 +90,7 @@ def studio_fix(root, places):
     if "restart_required" in by_state:
         return f"Close and reopen {by_state['restart_required']} in Studio so it loads the current plugin"
     if "play" in by_state:
-        return f"Stop the Play test in Studio: {by_state['play']} needs Edit mode"
+        return f"Wait for the owner to finish the Play test in Studio. {by_state['play']} needs Edit mode."
     first = next(iter(places))
     return (f"Open a configured place in Edit mode ({command(root, 'studio-open', '--place', first)} or by hand) and "
             "accept the plugin's HTTP and script permissions")

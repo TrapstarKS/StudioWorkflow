@@ -1000,6 +1000,30 @@ test("server busy retries preserve the exact snapshot payload until acknowledged
     assert(fixture.requests[3].payload.epoch == 0 and #fixture.warnings == 0)
 end)
 
+test("only a bounded transport code crosses the next request, until acknowledged", function(fixture)
+    local first = true
+    fixture.beforeRequest = function()
+        if first then
+            first = false
+            error("private/reserved IP addresses are blocked: synthetic-marker")
+        end
+    end
+    fixture.responseHook = function(_, payload, response)
+        if payload.plugin_transport_error then
+            response.plugin_error_recorded = true
+        end
+    end
+    fixture:start()
+    fixture:advance(2)
+    assert(fixture.complete and #fixture.warnings == 0)
+    assert(fixture.requests[1].body == fixture.requests[2].body)
+    assert(fixture.requests[3].payload.plugin_transport_error == "private_ip_blocked")
+    assert(fixture.requests[4].payload.plugin_transport_error == nil)
+    for _, request in fixture.requests do
+        assert(not string.find(request.body, "synthetic-marker", 1, true))
+    end
+end)
+
 test("transport timeout retries the exact request without restarting inventory", function(fixture)
     fixture.holdRoute = "/snapshot/batch"
     fixture:start()

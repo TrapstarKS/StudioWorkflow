@@ -32,7 +32,7 @@ The bridge uses only the Python standard library and calls no model and no cloud
 
 Both setup scripts check for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Setup verifies its SHA-256 before extraction. Without a matching pin, setup warns and continues with the plugin. Intel Mac builds are experimental. See [installation and repair](docs/setup.md#native-tools).
 
-Read the [1.4.0 release notes](docs/release-1.4.0.md) before pairing the Python host with native tools. The 1.4.0 installer pins the Windows x64 package. macOS still needs native qualification. Only source builds of `tc/` need the private kiustudio repository. The [1.3.0 Windows package](docs/release-1.3.0.md) belongs to the older host.
+Use the [1.5.0 Windows x64 tools](docs/release-1.5.0.md) with this version. The installer verifies the matching ZIP and each executable. Keep the [1.4.0 Windows environment](docs/release-1.4.0.md) for rollback. macOS is deferred. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Restart MCP after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
@@ -200,9 +200,11 @@ If a device reports [`scripts_unavailable`](docs/performance.md#script-data-that
 
 [Visual steps](docs/play-test.md#viewport-captures) reuse the same `play_test` process throughout a run. Only a capture initializes the GPU. No window or desktop input is involved.
 
+In Play, the HUD can draw a [3D preview](docs/play-test.md#3d-previews) inside a `ViewportFrame` with a valid `CurrentCamera`. Previews inside `BillboardGui` and `SurfaceGui` remain undrawn. Even with `visual.first_frame_complete: true`, check `viewport_frames` and `viewport_frames_not_rendered` for each capture. The first-frame flag measures asset readiness.
+
 For a saved copy with restricted content, [inspect the stored references](docs/mcp.md#inspect-an-asset-reference) offline. Both MCP `rbxl_query` and CLI `rbxl` can [page text and decode attributes](docs/mcp.md#read-long-text-and-attributes) with `get`. With authorization, use `seed_assets` with `{"file":"sample.rbxl","asset_auth":"studio"}` to prepare supported assets without running scripts. `asset_account` is an alias of `asset_auth`. Use one spelling. Check the [preparation report](docs/recording.md#investigate-missing-content) for partial access and request permission explicitly again on the recording. PNG capture needs no video encoder.
 
-For authorized static references, `asset_limit` defaults to 16,384. Supported CDN paths can have multiple segments. Authorization is checked on every request. Saved versions can share cached content within one workspace, account and place. To [retry a subset](docs/recording.md#retry-a-subset), choose `ids` or `from_run` in `seed_assets`. Check `asset_scope` for partial coverage. With permission, `reset_failed_assets: true` clears identifiable public 401/403 failures only on public Play. Studio requests reauthorize without clearing public entries. Pause on HTTP 429.
+For [a specific screen](docs/play-test.md#select-assets-for-one-screen), use `asset_paths` with the same explicit Studio access on `seed_assets` and `play_test`. Choose `asset_rest: "skip"` to restrict selection. Compare `asset_report.used_bytes`, `cache_hits` and per-tier failures with each capture’s `missing_visible` and `viewport_frames_not_rendered`. A script literal, selected path or cached file cannot grant permission. Keep failure logs private. [Targeted retries](docs/recording.md#retry-a-subset) with `from_run` use only transient failures from an intact workspace log. They skip 401/403 and require fresh authorization.
 
 A game with a Shop button and a ShopPanel directly under PlayerGui can check the transition in one `play_test` call.
 
@@ -218,9 +220,9 @@ For a Part or Model already in the file, this call frames it in Edit.
 
 Inspect the full report at `log` for each `visual.captures[].path`. A large short reply shows a sample. Use `mode: "play"` for a runtime target. Ordinary PNG steps share a 100-frame limit even in a video run. Run [pixel comparisons](docs/visual-comparison.md) separately from video using each reference capture's `run` and `frame`. The MCP `run_id` is for reading or cancelling jobs. For [MP4](docs/recording.md#choose-png-or-mp4), check `video.ok` and `video.path` separately. If the optional encoder is unavailable, check `video.error` and keep the PNGs.
 
-For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. Set `STUDIOWORKFLOW_FFMPEG` to a trusted absolute local executable if needed. See [preview limits](docs/recording.md#preview-and-first-frame).
+For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.4.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.5.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 
@@ -246,14 +248,18 @@ The observer connects directly to the local bridge on `127.0.0.1`, bypassing pro
 
 The [Team Create observer](docs/mcp.md#team-create-observer) reports `bridge_error`, its last failed exchange with the bridge. The Studio plugin has no such field. The MCP tools `status` and `connect` show it under `observer`, and the observer records it in `.studio-workflow/tc-ALIAS.json`. CLI `status` omits `bridge_error`. The next successful exchange clears it.
 
+With `bridge_error`, a verified live observer advertising `offline_reads: true` still supports [limited session reads](docs/mcp.md#read-the-observer-during-a-bridge-error) and disposable Luau probes with `read_only: true`. Writes and exports stay blocked. A local result cannot prove bridge recovery or delivery.
+
 - **A message naming a script and the 16 MB limit.** That script's record is over 16,000,000 bytes. The observer sent no inventory request, but it can still end its bridge session, so the place is not `ready` until the owner splits or shortens the script in Studio.
 - **Removed paths that do not fit one 768 KiB request** are not an error. The observer sends a complete inventory in the same session instead, and nothing is removed before it is complete.
 
-After a `bridge_error`, wait for a fresh, complete Edit inventory: `wait-ready --place ALIAS` on the CLI, or `ready` in MCP `status`. Then check the operation, the observed source and the instance identity (CLI `operation ID`, MCP `history` with `operation`) before any `apply`. A write that expired as `not_delivered` may already have a new operation from automatic sync, listed in the file's `history`: inspect that one instead of applying again. Never resend an `uncertain` write, force it or remove history. See [observer transport](docs/workflow.md#team-create-observer-transport).
+If the observer has an invalid session lease, resolve it with the other sessions before reconnecting. After a `bridge_error`, wait for a fresh, complete Edit inventory: `wait-ready --place ALIAS` on the CLI, or `ready` in MCP `status`. Then check the operation, the observed source and the instance identity (CLI `operation ID`, MCP `history` with `operation`) before any `apply`. A write that expired as `not_delivered` may already have a new operation from automatic sync, listed in the file's `history`: inspect that one instead of applying again. Never resend an `uncertain` write, force it or remove history. See [observer transport](docs/workflow.md#team-create-observer-transport).
 
 ## Update
 
 Review [duplicate names](docs/workflow.md#review-duplicate-names) in `verify_sync` by category and distinguish unresolved scripts from those identified by the observer. For an [offline observer](docs/workflow.md#recover-an-expired-heartbeat) check `last_error` and `exit_reason` when present. A missing reason leaves the cause unknown.
+
+The plugin uses `localhost`. Check `status.startup` for the Windows login path, Python module directory and version. During [shared Studio sessions](docs/studio.md#work-alongside-the-owner), wait for a fresh inventory and coordinate before changing any service. Review [bridge recovery](docs/setup.md#login-and-bridge-recovery) if an update reports an error.
 
 For active projects, [stage a separate installation](docs/setup.md#stage-a-separate-installation) before changing a connector or workspace. For a coordinated in-place upgrade follow [Update](docs/setup.md#update). [Uninstall](docs/setup.md#uninstall) removes the owned plugin and login startup and keeps your files.
 

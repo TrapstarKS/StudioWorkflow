@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 [ -x .venv/bin/python ] || python3 -m venv .venv
 .venv/bin/python -m pip install --quiet --upgrade .
 if [ "${STUDIOWORKFLOW_SKIP_BINARIES:-}" != "1" ]; then
-    .venv/bin/python -m studioworkflow.prebuilt
+    .venv/bin/python -I -m studioworkflow.prebuilt
 fi
-.venv/bin/python -c "import sys; from pathlib import Path; from studioworkflow.play_video import encoder_status; print('Video encoder:', encoder_status(Path(sys.argv[1]))['status'], file=sys.stderr)" "$root"
-.venv/bin/python -m studioworkflow --root "$root" init "$@"
+.venv/bin/python -I -c "import sys; from pathlib import Path; from studioworkflow.play_video import encoder_status; print('Video encoder:', encoder_status(Path(sys.argv[1]))['status'], file=sys.stderr)" "$root"
+.venv/bin/python -I -m studioworkflow --root "$root" init "$@"

@@ -1,10 +1,14 @@
 //! Studio grants are asked per asset and never reused. A seed asks for the saved place's assets in
-//! a bounded parallel batch; a Play asks when the engine first needs one of them.
+//! a bounded parallel batch; a Play asks first for what its request chose, then for each other
+//! asset when the engine comes to need it.
 #[path = "asset_cache.rs"]
 mod cache;
+#[path = "asset_select.rs"]
+mod select;
 
-use kiu_core::{Doc, Variant};
+use kiu_core::Doc;
 use kiu_net::account::Session;
+use select::{Scope, Tier};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -16,10 +20,15 @@ use std::time::{Duration, Instant};
 
 pub const MAX_ASSETS: usize = 16384;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-// The request shares one allowance across downloads and private cache reads.
+// What a request may download without asset_bytes. A read of the private cache costs none of it.
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
-// A seed stops asking here and lists the rest as timeout. Callers give the process 315 s.
+const MOST_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+// Without paths, what the lazy assets leave for the images of the interface.
+const VISIBLE_BYTES: usize = 32 * 1024 * 1024;
+// Without asset_timeout, a seed stops asking here and lists the rest as time_limit, and a Play
+// stops fetching ahead. Callers give the process 45 s more.
 const DEADLINE: Duration = Duration::from_secs(270);
+const MOST_SECONDS: u64 = 900;
 // One delivery to a running Play, under the 60 s the engine waits for an asset.
 const WINDOW: Duration = Duration::from_secs(45);
 const REQUEST: Duration = Duration::from_secs(4);
@@ -29,12 +38,19 @@ const WORKERS: usize = 8;
 // Sends of one request while Roblox answers HTTP 429: 1, 2, 4 and 8 s apart.
 const ATTEMPTS: u32 = 5;
 const SAMPLES: usize = 8;
+// Rows of asset_report.failed. asset_failures lists every id.
+const LISTED: usize = 32;
 const BYTE_LIMIT: &str = "asset_auth: authorized content exceeds the byte limit";
-const SPENT: &str = "asset_auth: the byte budget of this request is spent";
+// Definitive: every byte of the request is downloaded, and asking again cannot change it.
+const SPENT: &str = "asset_auth: the byte budget of this request is spent, nothing more is downloaded";
+// Not the end of the budget: what is left is kept for what the request chose and for the interface.
+const KEPT: &str = "asset_auth: the bytes left are kept for the chosen and the visible assets";
 const EMPTY: &str = "asset_auth: empty asset";
 const UNAVAILABLE: &str = "asset_auth: HTTP 404, asset unavailable";
 const REDIRECT: &str = "asset_auth: redirect refused";
 const NETWORK: &str = "asset_auth: asset request failed";
+// One request that got no answer in time. TIMEOUT is the time limit of the whole request.
+const SLOW: &str = "asset_auth: asset request timed out";
 const REVOKED: &str = "asset_auth: HTTP 401, Studio session no longer verified";
 const TIMEOUT: &str = "asset_auth: Studio asset time limit reached";
 const CHANGED: &str = "asset_auth: Studio account changed or signed out";
@@ -42,8 +58,14 @@ const EXPIRED: &str = "asset_auth: HTTP 401, Studio authorization expired or una
 const DENIED: &str = "asset_auth: HTTP 403, access denied for this account";
 const LIMITED: &str = "asset_auth: HTTP 429, asset rate limit reached";
 const INVALID: &str = "asset_auth: unsupported or invalid asset delivery response";
+const UNVERIFIED: &str = "asset_auth: Studio account could not be verified";
+// The verification got no answer, or a server error: it says nothing about the session yet.
+const UNSURE: &str = "asset_auth: Studio account verification got no answer";
 const OUTSIDE: &str = "asset outside the saved Play scope";
+const NOT_SELECTED: &str = "asset not selected for this Play";
 const CHANNEL: &str = "asset_auth: cannot open the local asset channel";
+const OPTIONS: [&str; 8] = ["asset_paths", "asset_rest", "asset_bytes", "asset_timeout", "asset_cache", "asset_scope",
+    "follow_requires", "preload_ui"];
 type Checked<T> = Result<T, &'static str>;
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -51,7 +73,8 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct Gate {
-    free: Mutex<usize>,
+    // Free turns, and how many urgent callers wait for one.
+    state: Mutex<(usize, usize)>,
     wake: Condvar,
 }
 
@@ -59,52 +82,114 @@ struct Turn<'a>(&'a Gate);
 
 impl Gate {
     const fn new(turns: usize) -> Self {
-        Self { free: Mutex::new(turns), wake: Condvar::new() }
+        Self { state: Mutex::new((turns, 0)), wake: Condvar::new() }
     }
 
-    fn enter(&self) -> Turn<'_> {
-        let mut free = held(&self.free);
-        while *free == 0 {
-            free = self.wake.wait(free).unwrap_or_else(|poisoned| poisoned.into_inner());
+    // An urgent caller takes the next free turn before any other that waits.
+    fn enter(&self, urgent: bool) -> Turn<'_> {
+        let mut state = held(&self.state);
+        state.1 += usize::from(urgent);
+        while state.0 == 0 || !urgent && state.1 > 0 {
+            state = self.wake.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *free -= 1;
+        state.0 -= 1;
+        state.1 -= usize::from(urgent);
+        if urgent && state.1 == 0 && state.0 > 0 {
+            // The others went back to waiting when they saw an urgent caller.
+            self.wake.notify_all();
+        }
         Turn(self)
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        *held(&self.0.free) += 1;
-        self.0.wake.notify_one();
+        held(&self.0.state).0 += 1;
+        self.0.wake.notify_all();
     }
 }
 
 // A decoded 4096 x 4096 image takes 64 MiB: the parallel workers take turns.
 static DECODES: Gate = Gate::new(2);
 
+/// What happens to the assets the paths of a request do not reach.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Rest {
+    /// Asked for when the engine needs them.
+    Lazy,
+    /// Never asked for.
+    Skip,
+    /// Fetched ahead too, after the chosen ones.
+    All,
+}
+
 struct Options {
     limit: usize,
     place: Option<u64>,
+    paths: Vec<Vec<String>>,
+    rest: Rest,
+    bytes: usize,
+    timeout: Duration,
+    cache: cache::Policy,
+    // asset_scope place: the text of every script and attribute names assets, not only the paths'.
+    whole: bool,
+    follow: bool,
+    // preload_ui: the images of the interface are fetched ahead with the paths.
+    wide: bool,
+}
+
+fn number(request: &Value, field: &str, low: u64, high: u64) -> Result<Option<u64>, String> {
+    match request.get(field) {
+        None => Ok(None),
+        Some(value) => value.as_u64().filter(|number| (low..=high).contains(number)).map(Some)
+            .ok_or_else(|| format!("{field} must be an integer from {low} to {high}")),
+    }
+}
+
+fn choice<T: Copy>(request: &Value, field: &str, choices: &[(&str, T)]) -> Result<Option<T>, String> {
+    let Some(value) = request.get(field) else { return Ok(None) };
+    choices.iter().find(|named| value.as_str() == Some(named.0)).map(|named| Some(named.1)).ok_or_else(|| {
+        let names: Vec<&str> = choices.iter().map(|named| named.0).collect();
+        format!("{field} must be one of {}", names.join(", "))
+    })
 }
 
 fn options(request: &Value) -> Result<Options, String> {
-    let limit = match request.get("asset_limit") {
-        None => MAX_ASSETS,
-        Some(value) => value.as_u64().filter(|limit| (1..=MAX_ASSETS as u64).contains(limit))
-            .ok_or("asset_limit must be an integer from 1 to 16384")? as usize,
-    };
+    let limit = number(request, "asset_limit", 1, MAX_ASSETS as u64)?.map_or(MAX_ASSETS, |limit| limit as usize);
     // Only the host sets this, from the place it downloaded itself. A file name is never read.
     let place = match request.get("asset_place_id") {
         None => None,
         Some(value) => Some(value.as_u64().filter(|place| (1..=i64::MAX as u64).contains(place))
             .ok_or("asset_place_id must be a positive integer")?),
     };
-    Ok(Options { limit, place })
+    let paths = match request.get("asset_paths") {
+        None => Vec::new(),
+        Some(value) => select::paths(value)?,
+    };
+    let rest = choice(request, "asset_rest", &[("lazy", Rest::Lazy), ("skip", Rest::Skip), ("all", Rest::All)])?
+        .unwrap_or(Rest::Lazy);
+    if rest == Rest::Skip && paths.is_empty() {
+        return Err("asset_rest=skip requires asset_paths".into());
+    }
+    let wide = match request.get("preload_ui") {
+        None => false,
+        Some(Value::Bool(wide)) => *wide,
+        Some(_) => return Err("preload_ui must be true or false".into()),
+    };
+    let policies = [("use", cache::Policy::Use), ("refresh", cache::Policy::Refresh), ("off", cache::Policy::Off)];
+    Ok(Options {
+        limit, place, paths, rest, wide,
+        bytes: number(request, "asset_bytes", 1, MOST_BYTES)?.map_or(TOTAL_BYTES, |bytes| bytes as usize),
+        timeout: number(request, "asset_timeout", 1, MOST_SECONDS)?.map_or(DEADLINE, Duration::from_secs),
+        cache: choice(request, "asset_cache", &policies)?.unwrap_or(cache::Policy::Use),
+        whole: choice(request, "asset_scope", &[("saved_static", false), ("place", true)])?.unwrap_or(false),
+        follow: number(request, "follow_requires", 0, 1)? == Some(1),
+    })
 }
 
 fn checked(request: &Value, seed: bool) -> Result<bool, String> {
     let Some(mode) = request.get("asset_auth") else {
-        for field in ["asset_limit", "asset_place_id"] {
+        for field in ["asset_limit", "asset_place_id"].into_iter().chain(OPTIONS) {
             if request.get(field).is_some() {
                 return Err(format!("{field} requires asset_auth studio"));
             }
@@ -124,7 +209,8 @@ fn checked(request: &Value, seed: bool) -> Result<bool, String> {
         "user", "on", "asset_auth", "profile_dir", "reset_profile", "seed", "perf", "local_scripts", "capture_dir",
         "asset_limit", "asset_place_id", "reset_failed_assets"];
     if request.as_object().is_none_or(|fields| fields.keys().any(|k| {
-        !known.contains(&k.as_str()) && !crate::play::FIELDS.contains(&k.as_str()) && !(seed && k == "ids")
+        !known.contains(&k.as_str()) && !OPTIONS.contains(&k.as_str()) && !crate::play::FIELDS.contains(&k.as_str())
+            && !(seed && k == "ids")
     })) {
         return Err("asset_auth accepts only native Play options".into());
     }
@@ -216,6 +302,12 @@ impl Kind {
         }
     }
 
+    // The kind a delivery says it is, for an id that only text names.
+    fn delivered(type_id: u64) -> Option<Self> {
+        [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation].into_iter()
+            .find(|kind| kind.target().2 == type_id)
+    }
+
     fn accepts(self, bytes: &[u8]) -> bool {
         if !(16..=MAX_BYTES).contains(&bytes.len()) {
             return false;
@@ -248,7 +340,7 @@ impl Kind {
         limits.max_image_height = Some(4096);
         limits.max_alloc = Some(80 * 1024 * 1024);
         reader.limits(limits);
-        let _turn = DECODES.enter();
+        let _turn = DECODES.enter(false);
         reader.decode().is_ok_and(|image| image.width() > 0 && image.height() > 0)
     }
 }
@@ -263,43 +355,21 @@ fn numeric_id(value: &str) -> Option<u64> {
     digits.parse().ok().filter(|&id| id > 0 && id <= i64::MAX as u64)
 }
 
-type Assets = BTreeMap<u64, Kind>;
-
-/// The assets the saved place names in its own properties. Nothing else is ever asked for.
-#[derive(Debug, Default, Eq, PartialEq)]
-struct Scope {
-    assets: Assets,
-    // Named as two kinds of asset: neither can be checked, so the id is never asked for.
-    conflicts: BTreeSet<u64>,
+// The assets the saved place names where this request reads: its properties, and the text under
+// the paths it chose. A script file played over the place never adds to them.
+fn scope(doc: &Doc, options: &Options) -> Result<Scope, String> {
+    select::scan(doc, &select::Wanted {
+        paths: &options.paths, whole: options.whole, follow: options.follow, limit: options.limit,
+    })
 }
 
-fn scope(doc: &Doc, limit: usize) -> Result<Scope, String> {
-    let mut found = Scope::default();
-    for instance in doc.dom.descendants() {
-        for (name, value) in instance.properties.iter() {
-            let Some(kind) = Kind::property(instance.class.as_str(), name.as_str()) else { continue };
-            let text = match value {
-                Variant::ContentId(id) => id.as_str(),
-                Variant::Content(content) => content.as_uri().unwrap_or_default(),
-                Variant::String(text) => text,
-                _ => continue,
-            };
-            let Some(id) = numeric_id(text) else { continue };
-            match found.assets.get(&id) {
-                Some(&known) if known != kind => {
-                    found.conflicts.insert(id);
-                }
-                Some(_) => {}
-                None if found.assets.len() >= limit => {
-                    return Err(format!("asset_auth: saved place exceeds asset_limit of {limit} distinct static assets"));
-                }
-                None => {
-                    found.assets.insert(id, kind);
-                }
-            }
-        }
+// What a request fetches before anything else: its paths, and the interface when it says so.
+fn chosen(scope: &Scope, wide: bool, id: u64) -> bool {
+    match scope.tier(id) {
+        Tier::Paths => true,
+        Tier::Visible => wide,
+        Tier::Lazy => false,
     }
-    Ok(found)
 }
 
 fn status(code: u16) -> Checked<()> {
@@ -331,8 +401,10 @@ impl std::fmt::Debug for Location {
 }
 
 // https://<label>.rbxcdn.com/[up to 3 short folders/]<32 or 64 hex>[?signature]. No userinfo,
-// port, other host, dot segment or escape can pass.
-fn location(text: &str, kind: Kind) -> Checked<(Location, Kind)> {
+// port, other host, dot segment or escape can pass. `kind` is what a property of the place says
+// the id is; without one the delivery must say it.
+fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kind)> {
+    let kind = kind.into();
     if text.len() > 64 * 1024 {
         return Err(INVALID);
     }
@@ -347,10 +419,11 @@ fn location(text: &str, kind: Kind) -> Checked<(Location, Kind)> {
             return Err(INVALID);
         }
     }
-    let actual = match body.get("assetTypeId") {
-        None => kind,
-        Some(v) if v.as_u64() == Some(kind.target().2) => kind,
-        Some(v) if kind == Kind::Texture && v.as_u64() == Some(13) => Kind::Decal,
+    let actual = match (kind, body.get("assetTypeId").map(Value::as_u64)) {
+        (Some(kind), None) => kind,
+        (Some(kind), Some(told)) if told == Some(kind.target().2) => kind,
+        (Some(Kind::Texture), Some(Some(13))) => Kind::Decal,
+        (None, Some(Some(told))) => Kind::delivered(told).ok_or(INVALID)?,
         _ => return Err(INVALID),
     };
     let address = match (body.get("location"), body.get("locations")) {
@@ -443,7 +516,8 @@ fn download(agent: &ureq::Agent, location: &Location, limit: usize, deadline: In
         return Err(BYTE_LIMIT);
     }
     let mut response = agent.get(location.url.as_str()).header("Accept-Encoding", "identity")
-        .config().timeout_global(Some(left)).build().call().map_err(|_| NETWORK)?;
+        .config().timeout_global(Some(left)).build().call()
+        .map_err(|error| if matches!(error, ureq::Error::Timeout(_)) { SLOW } else { NETWORK })?;
     status(response.status().as_u16())?;
     if response.headers().contains_key("Content-Encoding") {
         return Err(INVALID);
@@ -453,12 +527,12 @@ fn download(agent: &ureq::Agent, location: &Location, limit: usize, deadline: In
     if bytes.len() > limit {
         return Err(BYTE_LIMIT);
     }
-    read.map_err(|_| NETWORK)?;
+    read.map_err(|error| if error.kind() == std::io::ErrorKind::TimedOut { SLOW } else { NETWORK })?;
     Ok(bytes)
 }
 
-// The asset_access reason of an asset. Any other error ends the whole request. The host accepts
-// only these names, so a spent time or byte budget has none of its own here.
+// The reason of an asset in asset_access and asset_failures. Any other error ends the whole
+// request. A limit of the request is never named as a failure of the network.
 fn reason(error: &'static str) -> Option<&'static str> {
     Some(match error {
         EXPIRED => "http_401",
@@ -468,19 +542,13 @@ fn reason(error: &'static str) -> Option<&'static str> {
         EMPTY => "empty",
         INVALID | BYTE_LIMIT => "invalid",
         REDIRECT => "redirect",
-        NETWORK | TIMEOUT | SPENT => "network",
+        NETWORK => "network",
+        SLOW => "timeout",
+        TIMEOUT => "time_limit",
+        SPENT | KEPT => "byte_limit",
         cache::BUSY => "cache_busy",
         _ => return None,
     })
-}
-
-// The same in the list of failed ids, which tells a spent budget from a failed request.
-fn listed(error: &'static str) -> &'static str {
-    match error {
-        TIMEOUT => "timeout",
-        SPENT => "other",
-        _ => reason(error).unwrap_or("other"),
-    }
 }
 
 #[derive(Default)]
@@ -493,10 +561,23 @@ struct Failure {
 struct Outcome {
     error: Option<&'static str>,
     stage: &'static str,
-    kind: Kind,
+    // None while only text names the id and no delivery has told its kind.
+    kind: Option<Kind>,
     // The decal's image, when that is what failed.
     related: u64,
     hit: bool,
+    tier: Tier,
+    // Downloaded for it by this request. A read of the private cache counts none.
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Share {
+    asked: usize,
+    loaded: usize,
+    failed: usize,
+    hits: usize,
+    bytes: usize,
 }
 
 /// What one request asked of the Studio account, for the report.
@@ -514,6 +595,21 @@ pub struct Access {
     statics: usize,
     outside: usize,
     on_demand: bool,
+    whole: bool,
+    budget: usize,
+    kept: usize,
+    // Read from the private cache.
+    read: usize,
+    shares: [Share; 3],
+    rows: Vec<Value>,
+    // Ids the request left out or the place does not name: never asked for, listed with the failed.
+    left: Vec<(u64, &'static str)>,
+    skipped: usize,
+    // Refusals asked again in the context of the place, and how many Roblox then granted.
+    contexts: [usize; 2],
+    cache: &'static str,
+    evicted: usize,
+    chosen: [usize; 3],
 }
 
 impl Access {
@@ -523,18 +619,24 @@ impl Access {
 
     fn count(&mut self, id: u64, outcome: &Outcome) {
         self.total += 1;
+        let share = &mut self.shares[outcome.tier as usize];
+        share.asked += 1;
+        share.bytes += outcome.bytes;
         let Some((error, reason)) = outcome.error.and_then(|error| Some((error, reason(error)?))) else {
+            share.loaded += 1;
+            share.hits += usize::from(outcome.hit);
             self.hits += usize::from(outcome.hit);
             return;
         };
+        share.failed += 1;
         self.failed += 1;
         self.late += usize::from(error == TIMEOUT);
-        self.spent += usize::from(error == SPENT);
-        self.failures.push((id, listed(error)));
+        self.spent += usize::from(matches!(error, SPENT | KEPT));
+        self.failures.push((id, reason));
         let entries = self.reasons.entry(reason).or_default();
         entries.count += 1;
         if entries.samples.len() < SAMPLES {
-            let mut sample = json!({"id":id, "stage":outcome.stage, "kind":outcome.kind.label()});
+            let mut sample = json!({"id":id, "stage":outcome.stage, "kind":outcome.kind.map_or("unknown", Kind::label)});
             if outcome.related != id {
                 sample["related_id"] = json!(outcome.related);
             }
@@ -554,18 +656,33 @@ impl Access {
         let authorized = total - self.failed;
         result["asset_auth"] = json!("studio");
         result["asset_access"] = json!({
-            "scope":"saved_static", "authorized":authorized, "cache_hits":self.hits,
+            "scope":if self.whole { "place" } else { "saved_static" }, "authorized":authorized, "cache_hits":self.hits,
             "downloaded":authorized-self.hits, "bytes":self.bytes, "total":total,
             "complete":self.complete(), "failed":self.failed, "truncated":truncated, "reasons":reasons,
         });
-        // Every failed id, for a later seed of only those. One entry per asset of the scope at most.
-        let failures: Vec<Value> = self.failures.iter().map(|&(id, reason)| json!({"id":id, "reason":reason})).collect();
+        // Every failed id, then the ids never asked for, for a later seed of only those.
+        let failures: Vec<Value> = self.failures.iter().chain(&self.left).take(MAX_ASSETS)
+            .map(|&(id, reason)| json!({"id":id, "reason":reason})).collect();
         result["asset_failures"] = json!(failures);
-        result["asset_failures_truncated"] = json!(false);
+        result["asset_failures_truncated"] = json!(self.failures.len() + self.left.len() > MAX_ASSETS);
         result["asset_scope"] = json!({
             "static":self.statics, "asked":total, "outside":self.outside,
             "time_limit":self.late, "byte_limit":self.spent,
             "mode":if self.on_demand { "on_demand" } else { "batch" },
+        });
+        let mut tiers = json!({"skipped":self.skipped});
+        for (tier, share) in Tier::ALL.into_iter().zip(&self.shares) {
+            tiers[tier.label()] = json!({
+                "asked":share.asked, "loaded":share.loaded, "failed":share.failed,
+                "cache_hits":share.hits, "bytes":share.bytes,
+            });
+        }
+        result["asset_report"] = json!({
+            "budget_bytes":self.budget, "used_bytes":self.bytes, "reserve_bytes":self.kept,
+            "cache_hits":self.hits, "cache_bytes":self.read, "cache":self.cache, "cache_evicted":self.evicted,
+            "by_tier":tiers, "failed":self.rows, "failed_truncated":self.failed > self.rows.len(),
+            "place_context":{"asked":self.contexts[0], "authorized":self.contexts[1]},
+            "selection":{"instances":self.chosen[0], "scripts":self.chosen[1], "followed_modules":self.chosen[2]},
         });
         if !self.complete() {
             result["asset_note"] = json!(format!(
@@ -588,8 +705,9 @@ fn verify_principal(code: u16, text: &str, principal: u64) -> Checked<()> {
         401 => return Err(REVOKED),
         403 => return Err("asset_auth: HTTP 403, Studio account verification denied"),
         429 => return Err(LIMITED),
+        408 | 500..=599 => return Err(UNSURE),
         200 if text.len() <= 64 * 1024 => {}
-        _ => return Err("asset_auth: Studio account could not be verified"),
+        _ => return Err(UNVERIFIED),
     }
     if principal == 0 || serde_json::from_str::<Value>(text).ok().and_then(|v| v["id"].as_u64()) != Some(principal) {
         return Err(CHANGED);
@@ -600,15 +718,52 @@ fn verify_principal(code: u16, text: &str, principal: u64) -> Checked<()> {
 trait Source: Send + Sync {
     /// Whether the Studio account is still the one that started. `verify` asks Roblox.
     fn check(&self, verify: bool) -> Checked<()>;
-    fn grant(&self, id: u64, budget: Duration) -> Checked<String>;
+    /// The experience of `place`, when Roblox says this account edits it: only then does Studio
+    /// ask for assets in the place's name. None is a refusal. An error got no answer.
+    fn context(&self, _place: u64, _budget: Duration) -> Checked<Option<u64>> {
+        Ok(None)
+    }
+    /// `place` puts the request in the context of a place `context` confirmed.
+    fn grant(&self, id: u64, budget: Duration, place: Option<u64>) -> Checked<String>;
     fn content(&self, location: &Location, limit: usize, deadline: Instant) -> Checked<Vec<u8>>;
 }
 
 struct Studio {
-    session: Session,
+    session: Arc<Session>,
     principal: u64,
     cdn: ureq::Agent,
     seen: Mutex<Option<Instant>>,
+    // The place and the experience Roblox confirmed for this account.
+    edits: Mutex<Option<(u64, u64)>>,
+}
+
+fn unanswered(error: impl std::fmt::Display) -> &'static str {
+    if error.to_string().contains("timed out") { SLOW } else { NETWORK }
+}
+
+impl Studio {
+    // The session sends headers without a time limit of its own, so the wait is bounded here.
+    fn in_place(&self, endpoint: String, place: u64, universe: u64, budget: Duration) -> Checked<(u16, String)> {
+        let session = self.session.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("asset-auth".into()).spawn(move || {
+            let (place, universe) = (place.to_string(), universe.to_string());
+            let headers = [("Roblox-Place-Id", place.as_str()), ("Roblox-Universe-Id", universe.as_str())];
+            let answer = session.get_with_headers(&endpoint, &headers);
+            let _ = tx.send(answer.map_err(unanswered));
+        }).map_err(|_| NETWORK)?;
+        rx.recv_timeout(budget).map_err(|_| SLOW)?
+    }
+
+    // A small JSON answer of Roblox. None is a refusal, an error is no answer yet.
+    fn read(&self, url: &str, budget: Duration) -> Checked<Option<Value>> {
+        let (code, text) = self.session.get_with_timeout(url, budget).map_err(|_| UNSURE)?;
+        match code {
+            200 if text.len() <= 64 * 1024 => Ok(serde_json::from_str(&text).ok()),
+            408 | 429 | 500..=599 => Err(UNSURE),
+            _ => Ok(None),
+        }
+    }
 }
 
 impl Source for Studio {
@@ -625,15 +780,34 @@ impl Source for Studio {
         }
         if verify {
             let (code, text) = self.session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", REQUEST)
-                .map_err(|_| "asset_auth: Studio account could not be verified")?;
+                .map_err(|_| UNSURE)?;
             verify_principal(code, &text, self.principal)?;
         }
         Ok(())
     }
 
-    fn grant(&self, id: u64, budget: Duration) -> Checked<String> {
+    fn context(&self, place: u64, budget: Duration) -> Checked<Option<u64>> {
+        let found = self.read(&format!("https://apis.roblox.com/universes/v1/places/{place}/universe"), budget)?;
+        let Some(universe) = found.and_then(|found| found["universeId"].as_u64()).filter(|&universe| universe > 0) else {
+            return Ok(None);
+        };
+        let rights = self.read(&format!("https://develop.roblox.com/v1/universes/{universe}/permissions"), budget)?;
+        if !rights.is_some_and(|rights| rights["canCloudEdit"] == true || rights["canManage"] == true) {
+            return Ok(None);
+        }
+        *held(&self.edits) = Some((place, universe));
+        Ok(Some(universe))
+    }
+
+    fn grant(&self, id: u64, budget: Duration, place: Option<u64>) -> Checked<String> {
         let endpoint = format!("https://assetdelivery.roblox.com/v2/assetId/{id}");
-        let (code, text) = self.session.get_with_timeout(&endpoint, budget).map_err(|_| NETWORK)?;
+        let edits = *held(&self.edits);
+        let (code, text) = match (place, edits) {
+            (None, _) => self.session.get_with_timeout(&endpoint, budget).map_err(unanswered)?,
+            (Some(place), Some((confirmed, universe))) if confirmed == place => self.in_place(endpoint, place, universe, budget)?,
+            // A place Roblox did not confirm is never named.
+            _ => return Err(DENIED),
+        };
         status(code)?;
         Ok(text)
     }
@@ -659,7 +833,7 @@ fn studio() -> Checked<Studio> {
     kiu_mesh::use_account_cache(0);
     let cdn: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
         .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into();
-    Ok(Studio { session, principal, cdn, seen: Mutex::new(None) })
+    Ok(Studio { session: Arc::new(session), principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) })
 }
 
 fn connect() -> Result<Studio, String> {
@@ -670,16 +844,57 @@ fn connect() -> Result<Studio, String> {
     Ok(rx.recv_timeout(Duration::from_secs(30)).map_err(|_| TIMEOUT)??)
 }
 
+#[derive(Default)]
 struct Bytes {
     left: usize,
+    // Reserved by downloads in flight. What they do not use comes back.
+    out: usize,
     spent: usize,
+    // Spent by the chosen and the visible, out of what is kept for them.
+    first: usize,
+    // Read from the private cache.
+    read: usize,
 }
 
-// Where a delivery stopped, for its report.
+// Where a delivery stopped and what it downloaded, for its report.
 struct Trace {
     source: u64,
-    kind: Kind,
+    kind: Option<Kind>,
     stage: &'static str,
+    bytes: usize,
+    // The tier it was served in: an asset shown while it waits is no longer lazy.
+    tier: Tier,
+}
+
+// Whether the place of the request may put a refused asset in its context.
+#[derive(Clone, Copy)]
+enum Vouched {
+    // Not confirmed yet, and the questions that got no answer so far.
+    Unknown(u8),
+    Refused,
+    Confirmed,
+}
+
+// An id being fetched, for a capture that asks why its image is not there yet.
+struct Flight<'a>(&'a Mutex<BTreeMap<u64, usize>>, u64);
+
+impl<'a> Flight<'a> {
+    fn new(flying: &'a Mutex<BTreeMap<u64, usize>>, id: u64) -> Self {
+        *held(flying).entry(id).or_default() += 1;
+        Self(flying, id)
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut flying = held(self.0);
+        if flying.get_mut(&self.1).is_some_and(|count| {
+            *count -= 1;
+            *count == 0
+        }) {
+            flying.remove(&self.1);
+        }
+    }
 }
 
 struct Broker<S> {
@@ -690,12 +905,30 @@ struct Broker<S> {
     deadline: Option<Instant>,
     // The first pause after an HTTP 429. It doubles on every further one.
     pace: Duration,
+    total: usize,
+    // What the lazy assets leave for the chosen and the visible.
+    keep: usize,
+    rest: Rest,
+    wide: bool,
+    whole: bool,
+    // The place the host vouches for. It is named only once Roblox confirmed it for this account.
+    place: Option<u64>,
+    vouched: Mutex<Vouched>,
+    // Refused in the place too: not asked for again in this run.
+    denied: Mutex<BTreeSet<u64>>,
     bytes: Mutex<Bytes>,
+    // Wakes who waits for bytes: a download gave back what it did not use, or a capture showed an image.
+    freed: Condvar,
     pause: Mutex<Instant>,
     verified: Mutex<Option<Instant>>,
     fatal: Mutex<Option<&'static str>>,
     outcomes: Mutex<BTreeMap<u64, Outcome>>,
     outside: Mutex<BTreeSet<u64>>,
+    skipped: Mutex<BTreeSet<u64>>,
+    // Shown by a capture, or an image only script text names: served with the visible from then on.
+    shown: Mutex<BTreeSet<u64>>,
+    flying: Mutex<BTreeMap<u64, usize>>,
+    contexts: [AtomicUsize; 2],
 }
 
 impl<S: Source> Broker<S> {
@@ -703,24 +936,70 @@ impl<S: Source> Broker<S> {
         Self {
             source, store, scope, deadline,
             pace: Duration::from_secs(1),
-            bytes: Mutex::new(Bytes { left: TOTAL_BYTES, spent: 0 }),
+            total: TOTAL_BYTES,
+            keep: 0,
+            rest: Rest::Lazy,
+            wide: false,
+            whole: false,
+            place: None,
+            vouched: Mutex::new(Vouched::Unknown(0)),
+            denied: Mutex::new(BTreeSet::new()),
+            bytes: Mutex::new(Bytes { left: TOTAL_BYTES, ..Bytes::default() }),
+            freed: Condvar::new(),
             pause: Mutex::new(Instant::now()),
             verified: Mutex::new(None),
             fatal: Mutex::new(None),
             outcomes: Mutex::new(BTreeMap::new()),
             outside: Mutex::new(BTreeSet::new()),
+            skipped: Mutex::new(BTreeSet::new()),
+            shown: Mutex::new(BTreeSet::new()),
+            flying: Mutex::new(BTreeMap::new()),
+            contexts: [AtomicUsize::new(0), AtomicUsize::new(0)],
         }
+    }
+
+    // A Play keeps half of the budget for what its request chose, since the engine asks for
+    // the rest at any moment. A seed asks in its own order and keeps nothing.
+    fn with(mut self, options: &Options, live: bool) -> Self {
+        self.total = options.bytes;
+        self.bytes = Mutex::new(Bytes { left: options.bytes, ..Bytes::default() });
+        self.rest = options.rest;
+        self.wide = options.wide;
+        self.whole = options.whole;
+        self.place = options.place;
+        self.keep = match (live && options.rest != Rest::Skip, options.paths.is_empty() && !options.wide) {
+            (false, _) => 0,
+            (true, false) => options.bytes / 2,
+            (true, true) => (options.bytes / 8).min(VISIBLE_BYTES),
+        };
+        self
     }
 
     fn fatal(&self) -> Option<&'static str> {
         *held(&self.fatal)
     }
 
-    // An id the saved place does not name is counted and never asked for.
-    fn refuse(&self, id: u64) {
-        let mut outside = held(&self.outside);
-        if outside.len() < MAX_ASSETS {
-            outside.insert(id);
+    // Why an id is never asked for, when it is not: counted, with no question to Roblox and no
+    // byte of the budget.
+    fn refusal(&self, id: u64) -> Option<&'static str> {
+        if !self.scope.names(id) {
+            let mut outside = held(&self.outside);
+            if outside.len() < MAX_ASSETS {
+                outside.insert(id);
+            }
+            return Some(OUTSIDE);
+        }
+        if self.rest == Rest::Skip && !chosen(&self.scope, self.wide, id) {
+            held(&self.skipped).insert(id);
+            return Some(NOT_SELECTED);
+        }
+        None
+    }
+
+    fn tier(&self, id: u64) -> Tier {
+        match self.scope.tier(id) {
+            Tier::Lazy if held(&self.shown).contains(&id) => Tier::Visible,
+            tier => tier,
         }
     }
 
@@ -749,22 +1028,81 @@ impl<S: Source> Broker<S> {
         Err(LIMITED)
     }
 
-    // Reserved whole, so parallel downloads cannot pass the total together.
-    fn reserve(&self) -> Checked<usize> {
+    // Reserved whole, so parallel downloads cannot pass the total together. A lazy asset leaves
+    // what is still kept for the chosen and the visible. What a download does not use comes
+    // back: a request that finds too little waits for those in flight, and is refused only when
+    // none of them can give it more.
+    fn reserve(&self, id: u64, until: Instant) -> Checked<(Tier, usize)> {
         let mut bytes = held(&self.bytes);
-        let take = bytes.left.min(MAX_BYTES);
-        if take == 0 {
-            return Err(SPENT);
+        loop {
+            // Read after each wait: a capture may have shown the image meanwhile.
+            let tier = self.tier(id);
+            let kept = if tier == Tier::Lazy { self.keep.saturating_sub(bytes.first) } else { 0 };
+            let free = bytes.left.saturating_sub(kept);
+            if free >= MAX_BYTES || free > 0 && bytes.out == 0 {
+                let take = free.min(MAX_BYTES);
+                bytes.left -= take;
+                bytes.out += take;
+                return Ok((tier, take));
+            }
+            if bytes.out == 0 {
+                return Err(if bytes.left == 0 { SPENT } else { KEPT });
+            }
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(TIMEOUT);
+            }
+            bytes = self.freed.wait_timeout(bytes, wait).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
-        bytes.left -= take;
-        Ok(take)
     }
 
-    fn settle(&self, reserved: usize, used: usize) {
+    // Whether the whole budget is gone with it.
+    fn settle(&self, tier: Tier, reserved: usize, used: usize) -> bool {
         let mut bytes = held(&self.bytes);
         let used = used.min(reserved);
+        bytes.out -= reserved;
         bytes.left += reserved - used;
         bytes.spent += used;
+        if tier != Tier::Lazy {
+            bytes.first += used;
+        }
+        let gone = bytes.left == 0 && bytes.out == 0;
+        drop(bytes);
+        self.freed.notify_all();
+        gone
+    }
+
+    // Images served with the visible from now on. One that waits for bytes is told at once.
+    fn show(&self, ids: &[u64]) {
+        {
+            let mut shown = held(&self.shown);
+            for &id in ids {
+                if self.scope.names(id) && shown.len() < MAX_ASSETS {
+                    shown.insert(id);
+                }
+            }
+        }
+        // Under the lock of who waits, so none misses it between its check and its wait.
+        let _bytes = held(&self.bytes);
+        self.freed.notify_all();
+    }
+
+    // Whether the place of the request may be named. Asked of Roblox once, and a few times more
+    // only while no answer came: a refusal is final, and without an answer the place is not used.
+    fn vouched(&self, until: Instant) -> Option<u64> {
+        let place = self.place?;
+        let mut vouched = held(&self.vouched);
+        let tries = match *vouched {
+            Vouched::Confirmed => return Some(place),
+            Vouched::Unknown(tries) if tries < 3 => tries,
+            _ => return None,
+        };
+        *vouched = match budget(until).and_then(|budget| self.source.context(place, budget)) {
+            Ok(Some(_)) => Vouched::Confirmed,
+            Ok(None) => Vouched::Refused,
+            Err(_) => Vouched::Unknown(tries + 1),
+        };
+        matches!(*vouched, Vouched::Confirmed).then_some(place)
     }
 
     // A single 401 or 403 cannot distinguish a denied asset from a revoked session.
@@ -778,32 +1116,75 @@ impl<S: Source> Broker<S> {
         Ok(())
     }
 
-    fn attempt(&self, id: u64, kind: Kind, until: Instant, trace: &mut Trace) -> Checked<(Vec<u8>, bool)> {
+    // A grant and the address it gives. Roblox serves some assets of an experience only to a
+    // request that names its place, as Studio's own requests do: a refused asset is asked for
+    // once more that way. Only the place the host vouches for is named, only after Roblox
+    // confirmed that this account edits its experience, and Roblox still decides each asset.
+    fn granted(&self, source: u64, kind: Option<Kind>, until: Instant) -> Checked<(Location, Kind)> {
+        if held(&self.denied).contains(&source) {
+            return Err(DENIED);
+        }
+        let ask = |place: Option<u64>| -> Checked<(Location, Kind)> {
+            let text = self.retry(until, || {
+                self.source.check(false)?;
+                self.source.grant(source, budget(until)?, place)
+            })?;
+            location(&text, kind)
+        };
+        let refused = match ask(None) {
+            Err(DENIED) => DENIED,
+            other => return other,
+        };
+        let Some(place) = self.vouched(until) else { return Err(refused) };
+        self.contexts[0].fetch_add(1, Ordering::Relaxed);
+        let found = ask(Some(place));
+        match found {
+            Ok(_) => {
+                self.contexts[1].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(DENIED) => {
+                let mut denied = held(&self.denied);
+                if denied.len() < MAX_ASSETS {
+                    denied.insert(source);
+                }
+            }
+            Err(_) => {}
+        }
+        found
+    }
+
+    fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace) -> Checked<(Vec<u8>, bool)> {
         let mut all_hits = true;
+        let mut expected = kind;
         loop {
             let source = trace.source;
             trace.stage = "permission";
-            trace.kind = kind;
-            let text = self.retry(until, || {
-                self.source.check(false)?;
-                self.source.grant(source, budget(until)?)
-            })?;
-            let (found, delivered) = location(&text, kind)?;
-            trace.kind = delivered;
+            trace.kind = expected;
+            let (found, delivered) = self.granted(source, expected, until)?;
+            trace.kind = Some(delivered);
             if delivered == Kind::Decal && source != id {
                 return Err(INVALID);
             }
+            if source == id && matches!(delivered, Kind::Texture | Kind::Decal) && self.scope.loose.contains(&id) {
+                // An image only script text names is most often an icon a script puts on the
+                // interface: it is served with the visible, as one a capture shows.
+                self.show(&[id]);
+            }
             self.source.check(false)?;
             trace.stage = "cdn";
-            let stage = &mut trace.stage;
+            let (stage, fetched, served) = (&mut trace.stage, &mut trace.bytes, &mut trace.tier);
             let (data, hit) = self.store.content(source, delivered, &found.content, until, || {
-                let reserved = self.reserve()?;
+                let (tier, reserved) = self.reserve(id, until)?;
+                *served = tier;
                 let received = self.retry(until, || self.source.content(&found, reserved, until));
                 // Content cut at the limit was transferred too.
                 let over = received.as_ref().is_err_and(|&error| error == BYTE_LIMIT);
-                self.settle(reserved, if over { reserved } else { received.as_ref().map_or(0, Vec::len) });
-                // Under a whole reservation it is the request's budget that ended, not the asset's.
-                let data = received.map_err(|error| if over && reserved < MAX_BYTES { SPENT } else { error })?;
+                let used = if over { reserved } else { received.as_ref().map_or(0, Vec::len).min(reserved) };
+                let gone = self.settle(tier, reserved, used);
+                *fetched += used;
+                // Under a partial reservation it is the request's budget that ended, not the asset's.
+                let ended = if gone { SPENT } else { KEPT };
+                let data = received.map_err(|error| if over && reserved < MAX_BYTES { ended } else { error })?;
                 // An account that changed during the download must not publish.
                 self.source.check(false)?;
                 *stage = "content";
@@ -813,37 +1194,53 @@ impl<S: Source> Broker<S> {
                 Ok(data)
             })?;
             if hit {
-                // Downloads already settled their reservation. Only a hit bypasses the callback.
-                let mut bytes = held(&self.bytes);
-                bytes.left = bytes.left.checked_sub(data.len()).ok_or(SPENT)?;
-                bytes.spent += data.len();
+                // A read of the private cache downloads nothing: it costs none of the budget.
+                held(&self.bytes).read += data.len();
             }
             all_hits &= hit;
             self.source.check(false)?;
             budget(until)?;
             if delivered == Kind::Decal {
                 trace.source = decal_id(&data).filter(|&child| child != id).ok_or(INVALID)?;
+                expected = Some(Kind::Texture);
                 continue;
             }
             return Ok((data, all_hits));
         }
     }
 
+    fn record(&self, id: u64, mut outcome: Outcome) {
+        let mut outcomes = held(&self.outcomes);
+        if let Some(before) = outcomes.get(&id) {
+            outcome.bytes += before.bytes;
+            // What this request downloaded earlier, the cache only repeats.
+            outcome.hit &= before.bytes == 0;
+        }
+        outcomes.insert(id, outcome);
+    }
+
     /// One asset of the scope, freshly granted: from the private cache or the CDN.
     fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
-        let Some(&kind) = self.scope.assets.get(&id) else {
-            self.refuse(id);
-            return Err(OUTSIDE);
-        };
+        self.fetch(id, self.deadline.unwrap_or_else(|| Instant::now() + WINDOW))
+    }
+
+    fn fetch(&self, id: u64, until: Instant) -> Checked<Vec<u8>> {
+        if let Some(error) = self.refusal(id) {
+            return Err(error);
+        }
         if let Some(error) = self.fatal() {
             return Err(error);
         }
-        let until = self.deadline.unwrap_or_else(|| Instant::now() + WINDOW);
-        let mut trace = Trace { source: id, kind, stage: "permission" };
+        let kind = self.scope.assets.get(&id).copied();
+        let _flight = Flight::new(&self.flying, id);
+        let mut trace = Trace { source: id, kind, stage: "permission", bytes: 0, tier: self.tier(id) };
         let result = if self.scope.conflicts.contains(&id) { Err(INVALID) } else { self.attempt(id, kind, until, &mut trace) };
+        // A cache hit reserves nothing: it is counted in the tier the asset has now.
+        let tier = if trace.bytes == 0 { self.tier(id) } else { trace.tier };
         let error = match result {
             Ok((data, hit)) => {
-                held(&self.outcomes).insert(id, Outcome { error: None, stage: trace.stage, kind, related: id, hit });
+                let kind = kind.or(trace.kind);
+                self.record(id, Outcome { error: None, stage: trace.stage, kind, related: id, hit, tier, bytes: trace.bytes });
                 return Ok(data);
             }
             Err(error) => error,
@@ -851,7 +1248,7 @@ impl<S: Source> Broker<S> {
         let error = match (error, trace.stage) {
             (EXPIRED | DENIED, "permission") => match self.reverify() {
                 // Being unable to ask is not proof that the session is gone.
-                Err(lost) if reason(lost).is_none() => lost,
+                Err(lost) if lost != UNSURE && reason(lost).is_none() => lost,
                 _ => error,
             },
             _ => error,
@@ -860,20 +1257,26 @@ impl<S: Source> Broker<S> {
             held(&self.fatal).get_or_insert(error);
             return Err(error);
         }
-        let outcome = Outcome { error: Some(error), stage: trace.stage, kind: trace.kind, related: trace.source, hit: false };
-        held(&self.outcomes).insert(id, outcome);
+        // byte_limit at "budget" is the end of the budget. At "scope" the rest is kept for the
+        // chosen and the visible, and the asset loads once a path or a capture names it.
+        let stage = match error {
+            SPENT | TIMEOUT => "budget",
+            KEPT => "scope",
+            _ => trace.stage,
+        };
+        self.record(id, Outcome {
+            error: Some(error), stage, kind: trace.kind, related: trace.source, hit: false, tier, bytes: trace.bytes,
+        });
         Err(error)
     }
 
-    /// Every asset of the scope, a few at a time. The deadline and the byte limit leave the rest
-    /// reported as failures, never as a success.
-    fn batch(&self) -> Checked<Access> {
-        let ids: Vec<u64> = self.scope.assets.keys().copied().collect();
+    // A few assets at a time, in the order given.
+    fn each(&self, ids: &[u64], until: Instant) {
         let next = AtomicUsize::new(0);
         let work = || {
             while self.fatal().is_none() {
                 let Some(&id) = ids.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                let _ = self.deliver(id);
+                let _ = self.fetch(id, until);
             }
         };
         std::thread::scope(|threads| {
@@ -882,48 +1285,172 @@ impl<S: Source> Broker<S> {
             }
             work();
         });
+    }
+
+    // The chosen first, then the visible, then the rest.
+    fn ordered(&self, mut ids: Vec<u64>) -> Vec<u64> {
+        ids.sort_by_key(|&id| (self.scope.tier(id), id));
+        ids
+    }
+
+    #[cfg(test)]
+    fn batch(&self) -> Checked<Access> {
+        self.batch_of(self.scope.ids().collect())
+    }
+
+    /// The assets a seed asks for, a few at a time. The deadline and the byte limit leave the
+    /// rest reported as failures, never as a success.
+    fn batch_of(&self, ids: Vec<u64>) -> Checked<Access> {
+        self.each(&self.ordered(ids), self.deadline.unwrap_or_else(|| Instant::now() + WINDOW));
         self.finish(false)
     }
 
-    /// The final account check, then what was asked and how it went.
-    fn finish(&self, on_demand: bool) -> Checked<Access> {
+    /// Before a Play starts: what its request chose goes to the private cache, in its order. The
+    /// engine still asks for each asset afterwards, and each is granted again then.
+    fn warm(&self, limit: Duration) {
+        if !self.store.keeps() {
+            return;
+        }
+        let ahead = self.scope.ids().filter(|&id| self.rest == Rest::All || chosen(&self.scope, self.wide, id)).collect();
+        self.each(&self.ordered(ahead), Instant::now() + limit);
+    }
+
+    // The last question of a request. One that gets no answer is asked again, briefly: a lost
+    // connection is not a lost session, and must not discard what a whole Play produced.
+    fn confirm(&self) -> Checked<()> {
         if let Some(error) = self.fatal() {
             return Err(error);
         }
         // The deadline bounds the assets, not this last question.
-        self.retry(Instant::now() + WINDOW, || self.source.check(true))?;
+        let until = Instant::now() + WINDOW;
+        let mut wait = self.pace / 2;
+        for last in [false, false, false, true] {
+            match self.retry(until, || self.source.check(true)) {
+                Err(UNSURE) if !last => std::thread::sleep(wait),
+                Err(UNSURE) => break,
+                other => return other,
+            }
+            wait *= 2;
+        }
+        Err(UNVERIFIED)
+    }
+
+    /// What was asked and how it went.
+    fn access(&self, on_demand: bool) -> Access {
+        let (spent, read) = {
+            let bytes = held(&self.bytes);
+            (bytes.spent, bytes.read)
+        };
         let mut access = Access {
-            bytes: held(&self.bytes).spent,
-            statics: self.scope.assets.len(),
-            outside: held(&self.outside).len(),
+            bytes: spent,
+            read,
+            statics: self.scope.len(),
             on_demand,
+            whole: self.whole,
+            budget: self.total,
+            kept: self.keep,
+            cache: self.store.label(),
+            contexts: [self.contexts[0].load(Ordering::Relaxed), self.contexts[1].load(Ordering::Relaxed)],
+            chosen: [self.scope.chosen.instances, self.scope.chosen.scripts, self.scope.chosen.followed],
             ..Default::default()
         };
-        for (&id, outcome) in held(&self.outcomes).iter() {
+        let outcomes = held(&self.outcomes);
+        let mut failed = Vec::new();
+        for (&id, outcome) in outcomes.iter() {
             access.count(id, outcome);
+            if let Some(reason) = outcome.error.and_then(reason) {
+                failed.push((outcome.tier, id, reason, outcome.kind));
+            }
         }
-        Ok(access)
+        drop(outcomes);
+        // The chosen first: they are what the request was made for.
+        failed.sort_by_key(|row| (row.0, row.1));
+        for (tier, id, reason, kind) in failed.into_iter().take(LISTED) {
+            let mut row = json!({"id":id, "reason":reason, "tier":tier.label(), "kind":kind.map_or("unknown", Kind::label)});
+            if let Some(place) = self.scope.named.get(&id).filter(|place| !place.is_empty()) {
+                row["where"] = json!(place);
+            }
+            access.rows.push(row);
+        }
+        let skipped: Vec<u64> = held(&self.skipped).iter().copied().collect();
+        let outside: Vec<u64> = held(&self.outside).iter().copied().collect();
+        access.skipped = skipped.len();
+        access.outside = outside.len();
+        access.left = skipped.into_iter().map(|id| (id, "not_selected"))
+            .chain(outside.into_iter().map(|id| (id, "outside"))).collect();
+        access
+    }
+
+    /// The final account check, then what was asked and how it went.
+    fn finish(&self, on_demand: bool) -> Checked<Access> {
+        self.confirm()?;
+        Ok(self.access(on_demand))
+    }
+
+    // What a capture may tell of an image it shows: why it is missing, or that it is on its way.
+    fn state(&self, id: u64) -> Option<&'static str> {
+        if !self.scope.names(id) {
+            return Some("outside");
+        }
+        if self.rest == Rest::Skip && !chosen(&self.scope, self.wide, id) {
+            return Some("not_selected");
+        }
+        if held(&self.flying).contains_key(&id) {
+            return Some("pending");
+        }
+        match held(&self.outcomes).get(&id) {
+            Some(outcome) => outcome.error.and_then(reason),
+            // Nothing more is asked once the session is gone.
+            None => self.fatal().map(|_| "http_401"),
+        }
     }
 }
 
 // The engine side of a Play: ids in, bytes out. No address, signature or session crosses it.
 trait Deliver: Send + Sync {
-    fn names(&self, id: u64) -> bool;
-    fn refuse(&self, id: u64);
+    fn refusal(&self, id: u64) -> Option<&'static str>;
     fn deliver(&self, id: u64) -> Checked<Vec<u8>>;
+    // Whether a request for it passes ahead of the lazy ones that wait.
+    fn urgent(&self, id: u64) -> bool;
+    fn state(&self, id: u64) -> Option<&'static str>;
+    fn prefer(&self, ids: &[u64]);
 }
 
 impl<S: Source> Deliver for Broker<S> {
-    fn names(&self, id: u64) -> bool {
-        self.scope.assets.contains_key(&id)
-    }
-
-    fn refuse(&self, id: u64) {
-        Broker::refuse(self, id);
+    fn refusal(&self, id: u64) -> Option<&'static str> {
+        Broker::refusal(self, id)
     }
 
     fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
         Broker::deliver(self, id)
+    }
+
+    fn urgent(&self, id: u64) -> bool {
+        self.tier(id) != Tier::Lazy
+    }
+
+    fn state(&self, id: u64) -> Option<&'static str> {
+        Broker::state(self, id)
+    }
+
+    // An id the request may not ask for stays where it was: showing it grants nothing.
+    fn prefer(&self, ids: &[u64]) {
+        self.show(ids);
+    }
+}
+
+/// Why an image a capture shows is missing, as this run's report names it, or "pending" while it
+/// is being fetched. None when it was delivered, or when nothing has asked for it. It only reads.
+pub(crate) fn capture_reason(id: u64) -> Option<&'static str> {
+    LIVE.get()?.assets.state(id)
+}
+
+/// Images a capture shows. Asked for from now on, they pass ahead of the lazy assets and may
+/// spend what is kept for the interface: one that waits for bytes goes on at once. Nothing is
+/// fetched here and no id enters the scope. Told before the capture draws, none is refused first.
+pub(crate) fn prioritize_visible(ids: &[u64]) {
+    if let Some(channel) = LIVE.get() {
+        channel.assets.prefer(ids);
     }
 }
 
@@ -946,11 +1473,10 @@ fn token() -> String {
 }
 
 fn resolve(id: u64) -> Result<String, kiu_mesh::fetch::FetchError> {
-    let refused = || kiu_mesh::fetch::FetchError::Account(OUTSIDE.into());
-    let channel = LIVE.get().ok_or_else(refused)?;
-    if !channel.assets.names(id) {
-        channel.assets.refuse(id);
-        return Err(refused());
+    let refused = |why: &str| kiu_mesh::fetch::FetchError::Account(why.into());
+    let channel = LIVE.get().ok_or_else(|| refused(OUTSIDE))?;
+    if let Some(why) = channel.assets.refusal(id) {
+        return Err(refused(why));
     }
     Ok(format!("{}{id}", channel.base))
 }
@@ -962,10 +1488,10 @@ fn http_code(error: &'static str) -> u16 {
         EXPIRED => 401,
         UNAVAILABLE => 404,
         TIMEOUT => 408,
-        BYTE_LIMIT | SPENT => 413,
+        BYTE_LIMIT | SPENT | KEPT => 413,
         EMPTY | INVALID | REDIRECT => 422,
         LIMITED => 429,
-        NETWORK | cache::BUSY => 503,
+        NETWORK | SLOW | cache::BUSY => 503,
         _ => 403,
     }
 }
@@ -996,7 +1522,7 @@ fn answer(mut stream: TcpStream, channel: &Channel) {
     }
     let outcome = match asked(&head, channel) {
         Some(id) => {
-            let _turn = channel.turns.enter();
+            let _turn = channel.turns.enter(channel.assets.urgent(id));
             channel.assets.deliver(id)
         }
         None => Err(OUTSIDE),
@@ -1037,12 +1563,12 @@ fn serve(listener: TcpListener) {
 /// A Play's access to the saved place's assets, granted as the engine asks for them.
 pub struct Live {
     broker: Arc<Broker<Studio>>,
-    limit: usize,
+    options: Options,
 }
 
 impl Live {
     pub fn check_scope(&self, doc: &Doc) -> Result<(), String> {
-        if self.broker.scope != scope(doc, self.limit)? {
+        if self.broker.scope != scope(doc, &self.options)? {
             return Err("asset_auth: saved asset list changed between devices".into());
         }
         Ok(())
@@ -1053,18 +1579,23 @@ impl Live {
         self.broker.fatal().is_some() || held(&self.broker.outcomes).values().any(|outcome| outcome.error.is_some())
     }
 
-    /// Call when the Play is over: the account is checked once more before anything is reported.
-    pub fn finish(&self) -> Result<Access, String> {
-        Ok(self.broker.finish(true)?)
+    /// Call when the Play is over. The account is checked once more, and what was asked is
+    /// written either way: a check that fails is returned for the run to carry beside its report.
+    pub fn report(&self, result: &mut Value) -> Result<(), String> {
+        let end = self.broker.confirm();
+        let mut access = self.broker.access(true);
+        access.evicted = self.broker.store.trim();
+        access.report(result);
+        Ok(end?)
     }
 }
 
 pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> {
     let options = options(request)?;
-    let scope = scope(doc, options.limit)?;
+    let scope = scope(doc, &options)?;
     let studio = connect()?;
-    let store = cache::Cache::new(file, studio.principal, options.place)?;
-    let broker = Arc::new(Broker::new(studio, store, scope, None));
+    let store = cache::Cache::new(file, studio.principal, options.place)?.with(options.cache);
+    let broker = Arc::new(Broker::new(studio, store, scope, None).with(&options, true));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| CHANNEL)?;
     let port = listener.local_addr().map_err(|_| CHANNEL)?.port();
     let token = token();
@@ -1081,7 +1612,11 @@ pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> 
     std::thread::Builder::new().name("asset-auth".into()).spawn(move || serve(listener)).map_err(|_| CHANNEL)?;
     // Ids outside the saved place are refused, and the engine never holds a signed address.
     kiu_mesh::fetch::set_cloud_asset_resolver(resolve);
-    Ok(Live { broker, limit: options.limit })
+    broker.warm(options.timeout);
+    if let Some(error) = broker.fatal() {
+        return Err(error.into());
+    }
+    Ok(Live { broker, options })
 }
 
 fn selection(request: &Value) -> Result<Option<BTreeSet<u64>>, String> {
@@ -1097,34 +1632,43 @@ fn selection(request: &Value) -> Result<Option<BTreeSet<u64>>, String> {
 
 pub fn seed(request: &Value) -> Result<Value, String> {
     let fields = ["asset_auth", "file", "asset_limit", "asset_place_id", "ids", "reset_failed_assets"];
-    if request.as_object().is_none_or(|m| m.keys().any(|k| !fields.contains(&k.as_str()))) || !checked(request, true)? {
+    if request.as_object().is_none_or(|m| m.keys().any(|k| !fields.contains(&k.as_str()) && !OPTIONS.contains(&k.as_str())))
+        || !checked(request, true)?
+    {
         return Err("seed_assets requires only file and asset_auth studio".into());
     }
     let options = options(request)?;
+    if options.cache == cache::Policy::Off {
+        return Err("seed_assets needs asset_cache use or refresh".into());
+    }
     let wanted = selection(request)?;
     let reset = reset_requested(request)?;
     let file = Path::new(request["file"].as_str().ok_or("file is required")?);
     local_file(file)?;
     let doc = kiu_core::io::load_place(file).map(Doc::new).map_err(|_| "seed_assets: cannot read saved place")?;
     cache::require_workspace(file)?;
-    let mut scope = scope(&doc, options.limit)?;
+    let scope = scope(&doc, &options)?;
     drop(doc);
-    let statics = scope.assets.len();
-    let mut outside = 0;
-    if let Some(wanted) = &wanted {
-        // The ids only choose among the place's own assets: they never add one.
-        outside = wanted.iter().filter(|id| !scope.assets.contains_key(id)).count();
-        scope.assets.retain(|id, _| wanted.contains(id));
-        if scope.assets.is_empty() {
-            return Err("seed_assets: none of the ids is a static asset of the saved place".into());
-        }
+    // With paths, a seed asks for what they chose unless the request says all. The ids only
+    // choose among the assets the place names: they never add one.
+    let narrow = !options.paths.is_empty() && options.rest != Rest::All;
+    let asked: Vec<u64> = scope.ids().filter(|id| match &wanted {
+        Some(wanted) => wanted.contains(id),
+        None => !narrow || chosen(&scope, options.wide, *id),
+    }).collect();
+    if wanted.is_some() && asked.is_empty() {
+        return Err("seed_assets: none of the ids is a static asset of the saved place".into());
     }
+    let outside: Vec<u64> = wanted.iter().flatten().copied().filter(|&id| !scope.names(id)).collect();
     let studio = connect()?;
-    let mut store = cache::Cache::new(file, studio.principal, options.place)?;
+    let mut store = cache::Cache::new(file, studio.principal, options.place)?.with(options.cache);
     store.require_disk()?;
-    let mut access = Broker::new(studio, store, scope, Some(Instant::now() + DEADLINE)).batch()?;
-    access.statics = statics;
-    access.outside = outside;
+    let broker = Broker::new(studio, store, scope, Some(Instant::now() + options.timeout)).with(&options, false);
+    for id in outside {
+        broker.refusal(id);
+    }
+    let mut access = broker.batch_of(asked)?;
+    access.evicted = broker.store.trim();
     let mut result = json!({"seed_assets":true,"ok":access.complete()});
     access.report(&mut result);
     if reset {
@@ -1137,13 +1681,14 @@ pub fn seed(request: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiu_core::{InstanceBuilder, WeakDom};
+    use kiu_core::{InstanceBuilder, Variant, WeakDom};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
 
     const HASH: &str = "0123456789abcdef0123456789abcdef";
     const SOUND: &[u8] = b"OggS synthetic sound fixture";
+    type Assets = BTreeMap<u64, Kind>;
 
     struct Fake<C, G, D> {
         check: C,
@@ -1161,12 +1706,38 @@ mod tests {
             (self.check)(verify)
         }
 
-        fn grant(&self, id: u64, _: Duration) -> Checked<String> {
+        fn grant(&self, id: u64, _: Duration, _: Option<u64>) -> Checked<String> {
             (self.grant)(id)
         }
 
         fn content(&self, location: &Location, limit: usize, _: Instant) -> Checked<Vec<u8>> {
             (self.content)(location, limit)
+        }
+    }
+
+    // A source that is told the place a grant is asked in, with what Roblox says of that place.
+    struct Placed<G> {
+        grant: G,
+        edits: Checked<Option<u64>>,
+        asked: AtomicUsize,
+    }
+
+    impl<G: Fn(u64, Option<u64>) -> Checked<String> + Send + Sync> Source for Placed<G> {
+        fn check(&self, _: bool) -> Checked<()> {
+            Ok(())
+        }
+
+        fn context(&self, _: u64, _: Duration) -> Checked<Option<u64>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.edits
+        }
+
+        fn grant(&self, id: u64, _: Duration, place: Option<u64>) -> Checked<String> {
+            (self.grant)(id, place)
+        }
+
+        fn content(&self, _: &Location, _: usize, _: Instant) -> Checked<Vec<u8>> {
+            Ok(SOUND.to_vec())
         }
     }
 
@@ -1211,13 +1782,48 @@ mod tests {
         if seed {
             store.require_disk().unwrap();
         }
-        let mut broker = Broker::new(source, store, Scope { assets, conflicts: BTreeSet::new() }, Some(deadline));
+        let mut broker = Broker::new(source, store, Scope { assets, ..Default::default() }, Some(deadline));
         broker.pace = Duration::from_millis(1);
         broker
     }
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(60)
+    }
+
+    // The scope of a request without options: what the properties of the place name.
+    fn statics(doc: &Doc, limit: usize) -> Result<Scope, String> {
+        select::scan(doc, &select::Wanted { paths: &[], whole: false, follow: false, limit })
+    }
+
+    fn with(key: &str, value: Value) -> Value {
+        let mut request = json!({"asset_auth":"studio"});
+        request[key] = value;
+        request
+    }
+
+    fn options_of(request: Value) -> Options {
+        options(&request).unwrap()
+    }
+
+    // A source that counts its grants and its downloads. Asset 2 is unavailable.
+    fn counting<'a>(grants: &'a AtomicUsize, downloads: &'a AtomicUsize) -> impl Source + 'a {
+        Fake {
+            check: signed_in,
+            grant: move |id: u64| -> Checked<String> {
+                grants.fetch_add(1, Ordering::SeqCst);
+                if id == 2 { Err(UNAVAILABLE) } else { Ok(reply()) }
+            },
+            content: move |_: &Location, _: usize| -> Checked<Vec<u8>> {
+                downloads.fetch_add(1, Ordering::SeqCst);
+                Ok(SOUND.to_vec())
+            },
+        }
+    }
+
+    // Sounds 1..=last, the first `chosen` of them under the paths of the request.
+    fn tiered(last: u64, chosen: u64) -> Scope {
+        Scope { assets: sounds(1..=last), tiers: (1..=chosen).map(|id| (id, Tier::Paths)).collect(), ..Default::default() }
     }
 
     fn reported(access: &Access) -> Value {
@@ -1315,11 +1921,13 @@ mod tests {
         ] {
             doc.insert_builder(InstanceBuilder::new(class).with_property(name, Variant::String(url.into())), top);
         }
-        assert_eq!(scope(&doc, MAX_ASSETS).unwrap(), Scope { assets: assets(), conflicts: BTreeSet::new() });
+        // A script or a value names nothing unless the request reads text there.
+        let found = statics(&doc, MAX_ASSETS).unwrap();
+        assert_eq!((&found.assets, found.conflicts.len(), found.loose.len(), found.tiers.len()), (&assets(), 0, 0, 0));
         // One id named as two kinds stays in the list, and is refused without a request.
         doc.insert_builder(InstanceBuilder::new("Animation").with_property("AnimationId", Variant::String("rbxassetid://12".into())), top);
-        let found = scope(&doc, MAX_ASSETS).unwrap();
-        assert_eq!(found, Scope { assets: assets(), conflicts: BTreeSet::from([12]) });
+        let found = statics(&doc, MAX_ASSETS).unwrap();
+        assert_eq!((&found.assets, &found.conflicts, found.loose.len()), (&assets(), &BTreeSet::from([12]), 0));
         let root = workspace();
         let requests = AtomicUsize::new(0);
         let source = Fake {
@@ -1345,10 +1953,10 @@ mod tests {
             doc.insert_builder(InstanceBuilder::new("ImageLabel").with_property("ImageContent", Variant::Content(url)), doc.root());
         }
         // A place of this size was refused before asset_limit existed.
-        assert_eq!(scope(&doc, MAX_ASSETS).unwrap().assets.len(), 2049);
-        assert_eq!(scope(&doc, 2049).unwrap().assets.len(), 2049);
-        assert_eq!(scope(&doc, 2048).unwrap_err(), "asset_auth: saved place exceeds asset_limit of 2048 distinct static assets");
-        assert!(scope(&doc, 1).is_err());
+        assert_eq!(statics(&doc, MAX_ASSETS).unwrap().assets.len(), 2049);
+        assert_eq!(statics(&doc, 2049).unwrap().assets.len(), 2049);
+        assert_eq!(statics(&doc, 2048).unwrap_err(), "asset_auth: saved place exceeds asset_limit of 2048 distinct static assets");
+        assert!(statics(&doc, 1).is_err());
     }
 
     #[test]
@@ -1444,7 +2052,8 @@ mod tests {
         let (bytes, access) = run("one.rbxl", 7, true);
         assert_eq!((bytes, access.failed), (Err(DENIED), 1));
         let (bytes, access) = run("one.rbxl", 7, false);
-        assert_eq!((bytes.unwrap(), access.hits, access.bytes), (SOUND.to_vec(), 1, SOUND.len()));
+        // A hit downloads nothing, so it costs none of the budget.
+        assert_eq!((bytes.unwrap(), access.hits, access.bytes, access.read), (SOUND.to_vec(), 1, 0, SOUND.len()));
         assert_eq!(run("one.rbxl", 8, false).1.hits, 0);
         assert_eq!(run("two.rbxl", 7, false).1.hits, 0);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
@@ -1523,7 +2132,8 @@ mod tests {
                 41..=51 => (Some(EMPTY), "content"),
                 _ => (None, "cdn"),
             };
-            access.count(id, &Outcome { error, stage, kind: Kind::Texture, related: id, hit: id > 1000 });
+            let tier = if id <= 45 { Tier::Paths } else { Tier::Lazy };
+            access.count(id, &Outcome { error, stage, kind: Some(Kind::Texture), related: id, hit: id > 1000, tier, bytes: 3 });
         }
         let mut report = json!({"seed_assets":true, "ok":access.complete()});
         access.report(&mut report);
@@ -1545,6 +2155,13 @@ mod tests {
         // The samples are cut. The list a later seed reads is not.
         assert_eq!(report["asset_failures"].as_array().unwrap().len(), 51);
         assert_eq!(report["asset_failures"][50], json!({"id":51,"reason":"empty"}));
+        assert_eq!(report["asset_report"]["by_tier"], json!({
+            "paths":{"asked":45,"loaded":0,"failed":45,"cache_hits":0,"bytes":135},
+            "visible":{"asked":0,"loaded":0,"failed":0,"cache_hits":0,"bytes":0},
+            "lazy":{"asked":1328,"loaded":1322,"failed":6,"cache_hits":373,"bytes":3984},
+            "skipped":0,
+        }));
+        assert_eq!(report["asset_report"]["cache_hits"], info["cache_hits"]);
     }
 
     #[test]
@@ -1567,7 +2184,7 @@ mod tests {
         // No workspace here: each asset is downloaded and none is written.
         let folder = crate::scratch().unwrap();
         let store = cache::Cache::new(&folder.join("loose.rbxl"), 7, None).unwrap();
-        let mut broker = Broker::new(source, store, Scope { assets: sounds(1..=9469), conflicts: BTreeSet::new() }, Some(soon()));
+        let mut broker = Broker::new(source, store, Scope { assets: sounds(1..=9469), ..Default::default() }, Some(soon()));
         broker.pace = Duration::from_millis(1);
         let report = reported(&broker.batch().unwrap());
         assert_eq!(grants.load(Ordering::SeqCst), 9469);
@@ -1612,14 +2229,16 @@ mod tests {
         let source = || Fake { check: signed_in, grant: granted, content: sound };
         let late = open(source(), &file, 7, sounds(1..=20), true, Instant::now()).batch().unwrap();
         let report = reported(&late);
-        assert_eq!(report["asset_access"]["reasons"]["network"]["count"], 20);
+        // A limit of the request is named as one, never as a failure of the network.
+        assert_eq!(report["asset_access"]["reasons"], json!({"time_limit":{"count":20, "truncated":true,
+            "samples":(1..=8).map(|id| json!({"id":id,"stage":"budget","kind":"sound"})).collect::<Vec<_>>()}}));
         assert_eq!((late.complete(), late.total, late.failed, late.bytes), (false, 20, 20, 0));
-        assert_eq!(report["asset_failures"][19], json!({"id":20,"reason":"timeout"}));
+        assert_eq!(report["asset_failures"][19], json!({"id":20,"reason":"time_limit"}));
         assert_eq!((&report["asset_scope"]["time_limit"], &report["asset_scope"]["byte_limit"]), (&json!(20), &json!(0)));
         assert_eq!(slots(&root), 0);
 
         let limited = open(source(), &file, 7, sounds(1..=3), true, soon());
-        *held(&limited.bytes) = Bytes { left: SOUND.len() * 2, spent: 0 };
+        *held(&limited.bytes) = Bytes { left: SOUND.len() * 2, ..Bytes::default() };
         for id in 1..=3 {
             let _ = limited.deliver(id);
         }
@@ -1627,30 +2246,185 @@ mod tests {
         drop(limited);
         assert_eq!((short.total, short.failed, short.bytes), (3, 1, SOUND.len() * 2));
         let report = reported(&short);
-        assert_eq!(report["asset_failures"], json!([{"id":3,"reason":"other"}]));
-        assert_eq!((&report["asset_access"]["reasons"]["network"]["count"], &report["asset_scope"]["byte_limit"]), (&json!(1), &json!(1)));
-        // Two concurrent cache hits compete for the last item of the allowance.
-        let again = open(Fake { check: signed_in, grant: granted, content: offline }, &file, 7, sounds(1..=2), true, soon());
-        *held(&again.bytes) = Bytes { left: SOUND.len(), spent: 0 };
-        let hits = again.batch().unwrap();
-        drop(again);
-        assert_eq!((hits.hits, hits.failed, hits.bytes), (1, 1, SOUND.len()));
-        assert_eq!(reported(&hits)["asset_scope"]["byte_limit"], 1);
+        assert_eq!(report["asset_failures"], json!([{"id":3,"reason":"byte_limit"}]));
+        assert_eq!(report["asset_access"]["reasons"]["byte_limit"]["samples"], json!([{"id":3,"stage":"budget","kind":"sound"}]));
+        assert_eq!((&report["asset_scope"]["time_limit"], &report["asset_scope"]["byte_limit"]), (&json!(0), &json!(1)));
+        assert!(report["asset_access"]["reasons"].get("network").is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn a_download_and_a_hit_charge_one_shared_allowance_once_each() {
+    fn only_a_download_spends_the_budget_and_what_was_stored_is_read_after_it_ends() {
         let root = workspace();
         let file = root.join("one.rbxl");
-        let broker = open(Fake { check: signed_in, grant: granted, content: sound }, &file, 7, sounds(1..=2), true, soon());
-        *held(&broker.bytes) = Bytes { left: 2 * SOUND.len(), spent: 0 };
+        let source = || Fake { check: signed_in, grant: granted, content: sound };
+        let broker = open(source(), &file, 7, sounds(1..=3), true, soon());
+        *held(&broker.bytes) = Bytes { left: 2 * SOUND.len(), ..Bytes::default() };
         assert_eq!(broker.deliver(1).unwrap(), SOUND);
+        // Read again from the cache: the budget is where it was.
         assert_eq!(broker.deliver(1).unwrap(), SOUND);
-        assert_eq!(broker.deliver(1), Err(SPENT));
-        assert_eq!(broker.deliver(2), Err(SPENT));
+        assert_eq!(broker.deliver(2).unwrap(), SOUND);
+        assert_eq!(broker.deliver(3), Err(SPENT));
+        assert_eq!(broker.deliver(1).unwrap(), SOUND);
         let info = broker.finish(true).unwrap();
-        assert_eq!((info.bytes, info.spent), (2 * SOUND.len(), 2));
+        // What this request downloaded is not counted as a hit when it is read again.
+        assert_eq!((info.bytes, info.read, info.hits, info.spent), (2 * SOUND.len(), 2 * SOUND.len(), 0, 1));
+        drop(broker);
+        // The next request resumes where this one stopped: two reads cost nothing, and the third fits.
+        let resumed = open(Fake { check: signed_in, grant: granted, content: sound }, &file, 7, sounds(1..=3), true, soon());
+        *held(&resumed.bytes) = Bytes { left: SOUND.len(), ..Bytes::default() };
+        let access = resumed.batch().unwrap();
+        drop(resumed);
+        assert_eq!((access.hits, access.failed, access.bytes, access.read), (2, 0, SOUND.len(), 2 * SOUND.len()));
+        // With nothing left to spend, everything stored is still served.
+        let stored = open(Fake { check: signed_in, grant: granted, content: offline }, &file, 7, sounds(1..=3), true, soon());
+        *held(&stored.bytes) = Bytes::default();
+        let access = stored.batch().unwrap();
+        drop(stored);
+        assert_eq!((access.hits, access.failed, access.bytes), (3, 0, 0));
+        let report = reported(&access);
+        assert_eq!((&report["asset_report"]["used_bytes"], &report["asset_report"]["cache_bytes"]), (&json!(0), &json!(3 * SOUND.len())));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn half_of_the_budget_of_a_play_is_kept_for_what_its_request_chose() {
+        let root = workspace();
+        let size = SOUND.len();
+        let request = json!({"asset_auth":"studio","asset_paths":["StarterGui/Hud"],"asset_bytes":4 * size});
+        let options = options(&request).unwrap();
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        // 1 and 2 are under the paths. The engine asks for the scene first.
+        let broker = Broker::new(Fake { check: signed_in, grant: granted, content: sound }, store, tiered(6, 2), None).with(&options, true);
+        assert_eq!((broker.total, broker.keep), (4 * size, 2 * size));
+        assert_eq!(broker.deliver(3).unwrap(), SOUND);
+        assert_eq!(broker.deliver(4).unwrap(), SOUND);
+        // What is left is kept: not the end of the budget. Then the end of it, which nothing passes.
+        assert_eq!(broker.deliver(5), Err(KEPT));
+        assert_eq!(broker.deliver(1).unwrap(), SOUND);
+        assert_eq!(broker.deliver(2).unwrap(), SOUND);
+        assert_eq!(broker.deliver(6), Err(SPENT));
+        let report = reported(&broker.finish(true).unwrap());
+        drop(broker);
+        assert_eq!(report["asset_access"]["bytes"], 4 * size);
+        assert_eq!(report["asset_access"]["reasons"]["byte_limit"]["count"], 2);
+        assert_eq!(report["asset_access"]["reasons"]["byte_limit"]["samples"], json!([
+            {"id":5,"stage":"scope","kind":"sound"}, {"id":6,"stage":"budget","kind":"sound"},
+        ]));
+        assert_eq!(report["asset_scope"]["byte_limit"], 2);
+        let info = &report["asset_report"];
+        assert_eq!((&info["budget_bytes"], &info["used_bytes"], &info["reserve_bytes"]), (&json!(4 * size), &json!(4 * size), &json!(2 * size)));
+        assert_eq!(info["by_tier"]["paths"], json!({"asked":2,"loaded":2,"failed":0,"cache_hits":0,"bytes":2 * size}));
+        assert_eq!(info["by_tier"]["lazy"], json!({"asked":4,"loaded":2,"failed":2,"cache_hits":0,"bytes":2 * size}));
+        assert_eq!(info["failed"], json!([
+            {"id":5,"reason":"byte_limit","tier":"lazy","kind":"sound"}, {"id":6,"reason":"byte_limit","tier":"lazy","kind":"sound"},
+        ]));
+        assert_eq!(info["failed_truncated"], false);
+        // What the chosen do not use, the rest may: the reserve is not a second limit.
+        let all = |live: bool, request: Value| {
+            let store = cache::Cache::new(&root.join("two.rbxl"), 7, None).unwrap();
+            Broker::new(Fake { check: signed_in, grant: granted, content: sound }, store, tiered(6, 2), None)
+                .with(&options_of(request), live).keep
+        };
+        let big = 256 * 1024 * 1024;
+        assert_eq!(all(true, json!({"asset_auth":"studio"})), VISIBLE_BYTES);
+        assert_eq!(all(true, json!({"asset_auth":"studio","asset_bytes":8192})), 1024);
+        assert_eq!(all(true, json!({"asset_auth":"studio","preload_ui":true})), big / 2);
+        assert_eq!(all(true, json!({"asset_auth":"studio","asset_paths":["A"],"asset_rest":"all"})), big / 2);
+        assert_eq!(all(true, json!({"asset_auth":"studio","asset_paths":["A"],"asset_rest":"skip"})), 0);
+        assert_eq!(all(false, json!({"asset_auth":"studio","asset_paths":["A"]})), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_request_waits_for_the_bytes_that_downloads_in_flight_give_back() {
+        let root = workspace();
+        let slow = |_: &Location, _: usize| -> Checked<Vec<u8>> {
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(SOUND.to_vec())
+        };
+        // A budget for three sounds, smaller than one reservation: the first download holds it
+        // whole, and the others wait for what it gives back instead of being refused.
+        let broker = open(Fake { check: signed_in, grant: granted, content: slow }, &root.join("one.rbxl"), 7, sounds(1..=3), true, soon());
+        *held(&broker.bytes) = Bytes { left: 3 * SOUND.len(), ..Bytes::default() };
+        let access = broker.batch().unwrap();
+        assert_eq!((access.total, access.failed, access.bytes, access.spent), (3, 0, 3 * SOUND.len(), 0));
+        {
+            let bytes = held(&broker.bytes);
+            assert_eq!((bytes.left, bytes.out, bytes.spent), (0, 0, 3 * SOUND.len()));
+        }
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn kept_bytes_refuse_a_lazy_asset_until_a_capture_shows_it_and_the_end_of_the_budget_is_final() {
+        let root = workspace();
+        let size = SOUND.len();
+        let grants = AtomicUsize::new(0);
+        let downloads = AtomicUsize::new(0);
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        // 1 is under the paths of the request. Two sounds fit, and one of them is kept for it.
+        let mut broker = Broker::new(counting(&grants, &downloads), store, tiered(5, 1), None);
+        broker.total = 2 * size;
+        broker.keep = size;
+        *held(&broker.bytes) = Bytes { left: 2 * size, ..Bytes::default() };
+        assert_eq!(broker.deliver(3).unwrap(), SOUND);
+        // Asking again changes nothing, and nothing is downloaded for it.
+        assert_eq!((broker.deliver(4), broker.deliver(4)), (Err(KEPT), Err(KEPT)));
+        assert_eq!((broker.state(4), downloads.load(Ordering::SeqCst)), (Some("byte_limit"), 1));
+        // A capture shows it: the next request is served from what was kept.
+        Deliver::prefer(&broker, &[4]);
+        assert_eq!(broker.deliver(4).unwrap(), SOUND);
+        assert_eq!((broker.state(4), downloads.load(Ordering::SeqCst)), (None, 2));
+        // The whole budget is downloaded: neither a path nor a capture passes it.
+        assert_eq!((broker.deliver(1), broker.deliver(5)), (Err(SPENT), Err(SPENT)));
+        Deliver::prefer(&broker, &[5]);
+        assert_eq!(broker.deliver(5), Err(SPENT));
+        assert_eq!(downloads.load(Ordering::SeqCst), 2);
+        // What is stored is still read.
+        assert_eq!(broker.deliver(3).unwrap(), SOUND);
+        let report = reported(&broker.finish(true).unwrap());
+        drop(broker);
+        let info = &report["asset_report"];
+        assert_eq!((&info["budget_bytes"], &info["used_bytes"]), (&json!(2 * size), &json!(2 * size)));
+        assert_eq!(info["by_tier"]["visible"]["loaded"], 1);
+        assert_eq!(report["asset_access"]["reasons"]["byte_limit"]["samples"], json!([
+            {"id":1,"stage":"budget","kind":"sound"}, {"id":5,"stage":"budget","kind":"sound"},
+        ]));
+        assert_eq!(report["asset_scope"]["byte_limit"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_image_only_a_script_names_is_served_with_the_interface() {
+        let root = workspace();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png: Vec<u8> = png.into_inner();
+        let last = AtomicUsize::new(0);
+        // Script text alone names 5 and 6. Roblox delivers 5 as an image and 6 as a sound.
+        let source = Fake {
+            check: signed_in,
+            grant: |id: u64| -> Checked<String> {
+                last.store(id as usize, Ordering::SeqCst);
+                let kind = if id == 5 { 1 } else { 3 };
+                Ok(json!({"location":format!("https://c0.rbxcdn.com/{HASH}"), "assetTypeId":kind}).to_string())
+            },
+            content: |_: &Location, _: usize| -> Checked<Vec<u8>> {
+                Ok(if last.load(Ordering::SeqCst) == 5 { png.clone() } else { SOUND.to_vec() })
+            },
+        };
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        let mut broker = Broker::new(source, store, Scope { loose: BTreeSet::from([5, 6]), ..Default::default() }, None);
+        // Every byte left is kept for the chosen and the visible.
+        broker.keep = TOTAL_BYTES;
+        assert!(!Deliver::urgent(&broker, 5));
+        assert_eq!(broker.deliver(6), Err(KEPT));
+        assert_eq!(broker.deliver(5).unwrap(), png);
+        assert!(Deliver::urgent(&broker, 5) && !Deliver::urgent(&broker, 6));
+        let access = broker.access(true);
+        assert_eq!((access.shares[1].loaded, access.shares[2].failed), (1, 1));
         drop(broker);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1662,6 +2436,10 @@ mod tests {
         assert_eq!(verify_principal(200, "{}", 7), Err(CHANGED));
         assert_eq!(verify_principal(401, "", 7), Err(REVOKED));
         assert_eq!(verify_principal(429, "", 7), Err(LIMITED));
+        for code in [408, 500, 502, 503, 504] {
+            assert_eq!(verify_principal(code, "", 7), Err(UNSURE));
+        }
+        assert_eq!(verify_principal(404, "", 7), Err(UNVERIFIED));
         let root = workspace();
         let file = root.join("one.rbxl");
         {
@@ -1680,7 +2458,8 @@ mod tests {
             let source = Fake { check: signed_in, grant: granted, content: move |_: &Location, _: usize| -> Checked<Vec<u8>> { Err(error) } };
             assert_eq!(open(source, &file, 7, assets(), true, soon()).batch().err(), Some(error));
         }
-        for (error, name) in [(BYTE_LIMIT, "invalid"), (LIMITED, "http_429"), (TIMEOUT, "timeout"), (NETWORK, "network")] {
+        for (error, name) in [(BYTE_LIMIT, "invalid"), (LIMITED, "http_429"), (TIMEOUT, "time_limit"), (NETWORK, "network"),
+            (SLOW, "timeout")] {
             let source = Fake { check: signed_in, grant: granted, content: move |_: &Location, _: usize| -> Checked<Vec<u8>> { Err(error) } };
             let access = open(source, &file, 7, assets(), true, soon()).batch().unwrap();
             assert_eq!(reported(&access)["asset_failures"], json!([{"id":12,"reason":name}]));
@@ -1796,6 +2575,407 @@ mod tests {
     }
 
     #[test]
+    fn the_options_of_a_request_are_exact_and_need_the_studio_account() {
+        let defaults = options_of(json!({"asset_auth":"studio"}));
+        assert!(defaults.paths.is_empty() && !defaults.whole && !defaults.follow && !defaults.wide);
+        assert_eq!((defaults.rest, defaults.bytes, defaults.timeout, defaults.cache), (Rest::Lazy, TOTAL_BYTES, DEADLINE, cache::Policy::Use));
+        let chosen = options_of(json!({
+            "asset_auth":"studio", "asset_paths":["StarterGui/Hud", "ReplicatedStorage.UI"], "asset_rest":"skip",
+            "asset_bytes":2147483648u64, "asset_timeout":900, "asset_cache":"refresh", "asset_scope":"place",
+            "follow_requires":1, "preload_ui":true,
+        }));
+        assert_eq!(chosen.paths, [["StarterGui", "Hud"], ["ReplicatedStorage", "UI"]]);
+        assert_eq!((chosen.rest, chosen.bytes, chosen.timeout, chosen.cache),
+            (Rest::Skip, 1 << 31, Duration::from_secs(900), cache::Policy::Refresh));
+        assert!(chosen.whole && chosen.follow && chosen.wide);
+        assert!(!options_of(with("follow_requires", json!(0))).follow);
+        let bad = |key: &str, value: Value| requested(&with(key, value)).unwrap_err();
+        for value in [json!(0), json!(2147483649u64), json!(-1), json!(1.5), json!("1"), json!(true), json!(null)] {
+            assert_eq!(bad("asset_bytes", value), "asset_bytes must be an integer from 1 to 2147483648");
+        }
+        for value in [json!(0), json!(901), json!(2.5), json!("30"), json!(null)] {
+            assert_eq!(bad("asset_timeout", value), "asset_timeout must be an integer from 1 to 900");
+        }
+        for value in [json!(2), json!(-1), json!(true), json!("1"), json!(null)] {
+            assert_eq!(bad("follow_requires", value), "follow_requires must be an integer from 0 to 1");
+        }
+        for (key, choices) in [("asset_rest", "lazy, skip, all"), ("asset_cache", "use, refresh, off"), ("asset_scope", "saved_static, place")] {
+            for value in [json!("Lazy"), json!(""), json!(1), json!(null), json!(["lazy"])] {
+                assert_eq!(bad(key, value), format!("{key} must be one of {choices}"));
+            }
+        }
+        for value in [json!(1), json!("true"), json!(null)] {
+            assert_eq!(bad("preload_ui", value), "preload_ui must be true or false");
+        }
+        assert_eq!(bad("asset_rest", json!("skip")), "asset_rest=skip requires asset_paths");
+        assert_eq!(bad("asset_paths", json!([])), "asset_paths needs 1 to 128 saved instance paths");
+        assert_eq!(bad("asset_paths", json!(["A.B/C"])), "asset_paths needs . or / paths of at most 512 UTF-8 bytes each");
+        assert_eq!(bad("asset_paths", json!(["A", "A"])), "asset_paths cannot contain empty or padded segments or duplicate paths");
+        for field in OPTIONS {
+            let mut request = json!({});
+            request[field] = json!(1);
+            assert_eq!(requested(&request).unwrap_err(), format!("{field} requires asset_auth studio"));
+        }
+        // A seed takes the same options, and has to store what it downloads.
+        assert_eq!(seed(&with("asset_cache", json!("off"))).unwrap_err(), "seed_assets needs asset_cache use or refresh");
+        assert_eq!(seed(&with("asset_rest", json!("skip"))).unwrap_err(), "asset_rest=skip requires asset_paths");
+        assert!(seed(&with("asset_paths", json!(["StarterGui"]))).unwrap_err().contains("file"));
+    }
+
+    // A screen of 25 images in properties and 7 more that only two modules name, with a map behind it.
+    fn screen() -> Doc {
+        let mut doc = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
+        let top = doc.root();
+        let text = |class: &str, name: &str, property: &str, value: String| {
+            InstanceBuilder::new(class).with_name(name).with_property(property, Variant::String(value))
+        };
+        let gui = doc.insert_builder(InstanceBuilder::new("StarterGui").with_name("StarterGui"), top);
+        let hud = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), gui);
+        for id in 101..=125 {
+            doc.insert_builder(text("ImageLabel", &format!("Icon{id}"), "Image", format!("rbxassetid://{id}")), hud);
+        }
+        doc.insert_builder(text("LocalScript", "Client", "Source", concat!(
+            "local Brand = require(game:GetService(\"ReplicatedStorage\").UI.BrandAssets)\n",
+            "local Images = require(script.Parent.Images)\n").into()), hud);
+        doc.insert_builder(text("ModuleScript", "Images", "Source",
+            "return { \"rbxassetid://201\", \"rbxassetid://\" .. 202, 'rbxassetid://203' }".into()), hud);
+        let shared = doc.insert_builder(InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"), top);
+        let ui = doc.insert_builder(InstanceBuilder::new("Folder").with_name("UI"), shared);
+        doc.insert_builder(text("ModuleScript", "BrandAssets", "Source", concat!(
+            "return { \"rbxassetid://204\", \"rbxassetid://205\", \"rbxassetid://206\",\n",
+            "  \"http://www.roblox.com/asset/?id=207\" }").into()), ui);
+        let storage = doc.insert_builder(InstanceBuilder::new("ServerStorage").with_name("ServerStorage"), top);
+        for id in 301..=340 {
+            doc.insert_builder(text("Sound", &format!("Track{id}"), "SoundId", format!("rbxassetid://{id}")), storage);
+        }
+        doc
+    }
+
+    #[test]
+    fn a_screen_of_32_icons_is_fetched_first_with_the_7_only_its_modules_name() {
+        let root = workspace();
+        let doc = screen();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png: Vec<u8> = png.into_inner();
+        let size = png.len();
+        let asked = Mutex::new(Vec::<u64>::new());
+        // What is asked before the Play, what the engine then gets, every grant asked for, and the report.
+        let run = |file: &str, request: Value, engine: &[u64]| -> (Vec<u64>, Vec<Checked<usize>>, usize, Value) {
+            held(&asked).clear();
+            let options = options_of(request);
+            let source = Fake {
+                check: signed_in,
+                grant: |id: u64| -> Checked<String> {
+                    held(&asked).push(id);
+                    // Two of the icons the modules name are refused to this account.
+                    if id == 204 || id == 207 {
+                        return Err(DENIED);
+                    }
+                    Ok(json!({"location":format!("https://c0.rbxcdn.com/{HASH}"), "assetTypeId":1}).to_string())
+                },
+                content: |_: &Location, _: usize| -> Checked<Vec<u8>> { Ok(png.clone()) },
+            };
+            let store = cache::Cache::new(&root.join(file), 7, None).unwrap();
+            let broker = Broker::new(source, store, scope(&doc, &options).unwrap(), None).with(&options, true);
+            broker.warm(Duration::from_secs(60));
+            let mut ahead = held(&asked).clone();
+            ahead.sort();
+            let answers = engine.iter().map(|&id| broker.deliver(id).map(|data| data.len())).collect();
+            let report = reported(&broker.finish(true).unwrap());
+            (ahead, answers, held(&asked).len(), report)
+        };
+        let chosen = json!({"asset_auth":"studio","asset_paths":["StarterGui/Hud"],"follow_requires":1,"asset_rest":"skip"});
+        let (ahead, answers, grants, report) = run("one.rbxl", chosen, &[301, 101, 204, 201, 999]);
+        assert_eq!(ahead, (101..=125).chain(201..=207).collect::<Vec<u64>>());
+        assert_eq!(answers, [Err(NOT_SELECTED), Ok(size), Err(DENIED), Ok(size), Err(OUTSIDE)]);
+        // The engine is granted each asset again. What the request left out costs no question.
+        assert_eq!(grants, 32 + 3);
+        assert_eq!(report["asset_access"], json!({
+            "scope":"saved_static","authorized":30,"cache_hits":0,"downloaded":30,"bytes":30 * size,"total":32,"failed":2,
+            "complete":false,"truncated":false,
+            "reasons":{"http_403":{"count":2,"truncated":false,"samples":[
+                {"id":204,"stage":"permission","kind":"unknown"}, {"id":207,"stage":"permission","kind":"unknown"}]}},
+        }));
+        assert_eq!(report["asset_scope"], json!({"static":72,"asked":32,"outside":1,"time_limit":0,"byte_limit":0,"mode":"on_demand"}));
+        assert_eq!(report["asset_failures"], json!([
+            {"id":204,"reason":"http_403"}, {"id":207,"reason":"http_403"}, {"id":301,"reason":"not_selected"},
+            {"id":999,"reason":"outside"},
+        ]));
+        assert_eq!(report["asset_failures_truncated"], false);
+        let info = &report["asset_report"];
+        assert_eq!(info["by_tier"], json!({
+            "paths":{"asked":32,"loaded":30,"failed":2,"cache_hits":0,"bytes":30 * size},
+            "visible":{"asked":0,"loaded":0,"failed":0,"cache_hits":0,"bytes":0},
+            "lazy":{"asked":0,"loaded":0,"failed":0,"cache_hits":0,"bytes":0},
+            "skipped":1,
+        }));
+        assert_eq!(info["failed"], json!([
+            {"id":204,"reason":"http_403","tier":"paths","kind":"unknown","where":"ReplicatedStorage.UI.BrandAssets"},
+            {"id":207,"reason":"http_403","tier":"paths","kind":"unknown","where":"ReplicatedStorage.UI.BrandAssets"},
+        ]));
+        assert_eq!(info["selection"], json!({"instances":28,"scripts":3,"followed_modules":1}));
+        assert_eq!((&info["budget_bytes"], &info["used_bytes"], &info["reserve_bytes"], &info["cache"]),
+            (&json!(TOTAL_BYTES), &json!(30 * size), &json!(0), &json!("use")));
+
+        // Without the paths the scope is what the properties of the place name, as before: the 7 are outside it.
+        let (ahead, answers, grants, report) = run("two.rbxl", json!({"asset_auth":"studio"}), &[201, 204, 101]);
+        assert!(ahead.is_empty());
+        assert_eq!((answers, grants), (vec![Err(OUTSIDE), Err(OUTSIDE), Ok(size)], 1));
+        assert_eq!(report["asset_scope"], json!({"static":65,"asked":1,"outside":2,"time_limit":0,"byte_limit":0,"mode":"on_demand"}));
+        assert_eq!(report["asset_failures"], json!([{"id":201,"reason":"outside"}, {"id":204,"reason":"outside"}]));
+        assert_eq!(report["asset_report"]["by_tier"]["visible"]["loaded"], 1);
+        assert_eq!(report["asset_report"]["reserve_bytes"], VISIBLE_BYTES);
+
+        // preload_ui asks ahead for the images of the interface, and for nothing of the map.
+        let (ahead, _, _, report) = run("three.rbxl", json!({"asset_auth":"studio","preload_ui":true}), &[]);
+        assert_eq!(ahead, (101..=125).collect::<Vec<u64>>());
+        assert_eq!(report["asset_report"]["by_tier"]["visible"], json!({"asked":25,"loaded":25,"failed":0,"cache_hits":0,"bytes":25 * size}));
+
+        // asset_scope place reads every script: the 7 are in the scope without a path, asked for when needed.
+        let (ahead, answers, _, report) = run("four.rbxl", json!({"asset_auth":"studio","asset_scope":"place"}), &[201, 205]);
+        assert!(ahead.is_empty());
+        assert_eq!(answers, [Ok(size), Ok(size)]);
+        assert_eq!((&report["asset_access"]["scope"], &report["asset_scope"]["static"]), (&json!("place"), &json!(72)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_asset_is_asked_once_more_in_the_place_the_host_vouches_for() {
+        const PLACE: u64 = 987_654_321;
+        let root = workspace();
+        let sent = Mutex::new(Vec::new());
+        let run = |place: Option<u64>| -> (Vec<Checked<Vec<u8>>>, Value) {
+            held(&sent).clear();
+            let grant = |id: u64, place: Option<u64>| -> Checked<String> {
+                held(&sent).push((id, place));
+                match (id, place) {
+                    // 1 belongs to the group that owns the experience. 2 says so in the body of its answer.
+                    (1, None) => Err(DENIED),
+                    (2, None) => Ok(json!({"errors":[{"code":403,"message":"discard-me"}]}).to_string()),
+                    // 3 is not this account's to read, in any place.
+                    (3, _) => Err(DENIED),
+                    // Only the place the host named is ever sent.
+                    (_, Some(other)) if other != PLACE => unreachable!(),
+                    _ => Ok(reply()),
+                }
+            };
+            // Roblox says this account edits the experience of the place.
+            let source = Placed { grant, edits: Ok(Some(55)), asked: AtomicUsize::new(0) };
+            let mut request = json!({"asset_auth":"studio"});
+            if let Some(place) = place {
+                request["asset_place_id"] = json!(place);
+            }
+            let options = options_of(request);
+            let store = cache::Cache::new(&root.join("one.rbxl"), 7, options.place).unwrap();
+            let broker = Broker::new(source, store, Scope { assets: sounds(1..=4), ..Default::default() }, None).with(&options, true);
+            let answers = (1..=4).map(|id| broker.deliver(id)).collect();
+            (answers, reported(&broker.finish(true).unwrap()))
+        };
+        let (answers, report) = run(Some(PLACE));
+        assert_eq!(answers, [Ok(SOUND.to_vec()), Ok(SOUND.to_vec()), Err(DENIED), Ok(SOUND.to_vec())]);
+        // The place is named only after a refusal, and once.
+        assert_eq!(*held(&sent), [(1, None), (1, Some(PLACE)), (2, None), (2, Some(PLACE)), (3, None), (3, Some(PLACE)), (4, None)]);
+        assert_eq!(report["asset_report"]["place_context"], json!({"asked":3,"authorized":2}));
+        assert_eq!(report["asset_failures"], json!([{"id":3,"reason":"http_403"}]));
+        assert!(!report.to_string().contains("discard-me") && !report.to_string().contains(&PLACE.to_string()));
+        // A place the host does not vouch for is never named: the refusal stands.
+        let (answers, report) = run(None);
+        assert_eq!(answers, [Err(DENIED), Err(DENIED), Err(DENIED), Ok(SOUND.to_vec())]);
+        assert_eq!(*held(&sent), [(1, None), (2, None), (3, None), (4, None)]);
+        assert_eq!(report["asset_report"]["place_context"], json!({"asked":0,"authorized":0}));
+        assert_eq!(report["asset_access"]["reasons"]["http_403"]["count"], 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_place_is_named_only_once_roblox_confirms_it_and_a_refusal_there_is_final() {
+        const PLACE: u64 = 987_654_321;
+        let root = workspace();
+        let sent = Mutex::new(Vec::new());
+        // The engine asks for 1, for 2 twice, then for 1 again. 2 is refused in the place too.
+        let run = |file: &str, edits: Checked<Option<u64>>| -> (Vec<Checked<Vec<u8>>>, usize, Value) {
+            held(&sent).clear();
+            let grant = |id: u64, place: Option<u64>| -> Checked<String> {
+                held(&sent).push((id, place));
+                if place.is_none() || id == 2 { Err(DENIED) } else { Ok(reply()) }
+            };
+            let source = Placed { grant, edits, asked: AtomicUsize::new(0) };
+            let options = options_of(json!({"asset_auth":"studio","asset_place_id":PLACE}));
+            let store = cache::Cache::new(&root.join(file), 7, options.place).unwrap();
+            let broker = Broker::new(source, store, Scope { assets: sounds(1..=2), ..Default::default() }, None).with(&options, true);
+            let answers = [1, 2, 2, 1].map(|id| broker.deliver(id)).to_vec();
+            let confirmations = broker.source.asked.load(Ordering::SeqCst);
+            (answers, confirmations, reported(&broker.finish(true).unwrap()))
+        };
+        let refused = || -> Vec<Checked<Vec<u8>>> { vec![Err(DENIED); 4] };
+        let (answers, confirmations, report) = run("one.rbxl", Ok(Some(55)));
+        assert_eq!(answers, [Ok(SOUND.to_vec()), Err(DENIED), Err(DENIED), Ok(SOUND.to_vec())]);
+        // One confirmation serves the whole run, and what the place refused is not asked for again.
+        assert_eq!(confirmations, 1);
+        assert_eq!(*held(&sent), [(1, None), (1, Some(PLACE)), (2, None), (2, Some(PLACE)), (1, None), (1, Some(PLACE))]);
+        assert_eq!(report["asset_report"]["place_context"], json!({"asked":3,"authorized":2}));
+        assert_eq!(report["asset_failures"], json!([{"id":2,"reason":"http_403"}]));
+        assert!(!report.to_string().contains(&PLACE.to_string()));
+        // Roblox says the account does not edit that experience: the place is never named.
+        let (answers, confirmations, report) = run("two.rbxl", Ok(None));
+        assert_eq!((answers, confirmations), (refused(), 1));
+        assert_eq!(*held(&sent), [(1, None), (2, None), (2, None), (1, None)]);
+        assert_eq!(report["asset_report"]["place_context"], json!({"asked":0,"authorized":0}));
+        // No answer is not a confirmation. It is asked a few times, then no more.
+        let (answers, confirmations, report) = run("three.rbxl", Err(UNSURE));
+        assert_eq!((answers, confirmations), (refused(), 3));
+        assert!(held(&sent).iter().all(|&(_, place)| place.is_none()));
+        assert_eq!(report["asset_access"]["reasons"]["http_403"]["count"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_account_check_is_asked_again_and_never_loses_the_report() {
+        let root = workspace();
+        let file = root.join("one.rbxl");
+        let checks = AtomicUsize::new(0);
+        // The check answers from its `answers`-th question on.
+        let run = |answers: usize, denied: bool| -> (Checked<Vec<u8>>, Option<&'static str>, Checked<()>, Value, usize) {
+            checks.store(0, Ordering::SeqCst);
+            let source = Fake {
+                check: |verify: bool| -> Checked<()> {
+                    if verify && checks.fetch_add(1, Ordering::SeqCst) + 1 < answers { Err(UNSURE) } else { Ok(()) }
+                },
+                grant: |_: u64| -> Checked<String> { if denied { Err(DENIED) } else { Ok(reply()) } },
+                content: sound,
+            };
+            let broker = open(source, &file, 7, assets(), false, soon());
+            let bytes = broker.deliver(12);
+            let fatal = broker.fatal();
+            let end = broker.confirm();
+            (bytes, fatal, end, reported(&broker.access(true)), checks.load(Ordering::SeqCst))
+        };
+        // The connection drops for two questions and comes back: the Play ends well.
+        let (bytes, _, end, report, asked) = run(3, false);
+        assert_eq!((bytes, end, asked), (Ok(SOUND.to_vec()), Ok(()), 3));
+        assert_eq!(report["asset_access"]["authorized"], 1);
+        // It never comes back: the end is the error the host knows, after a few questions, and
+        // what the Play asked is still there to report.
+        let (bytes, _, end, report, asked) = run(usize::MAX, false);
+        assert_eq!((bytes, end, asked), (Ok(SOUND.to_vec()), Err(UNVERIFIED), 4));
+        assert_eq!((&report["asset_auth"], &report["asset_access"]["authorized"], &report["asset_scope"]["mode"]),
+            (&json!("studio"), &json!(1), &json!("on_demand")));
+        assert!(report["asset_report"].is_object());
+        // A denial that cannot be checked stays the asset's own: it does not end the request.
+        let (bytes, fatal, end, _, _) = run(usize::MAX, true);
+        assert_eq!((bytes, fatal, end), (Err(DENIED), None, Err(UNVERIFIED)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_request_chose_is_stored_before_the_play_and_granted_again_when_asked() {
+        let root = workspace();
+        let (grants, downloads) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let source = || counting(&grants, &downloads);
+        let counted = || (grants.load(Ordering::SeqCst), downloads.load(Ordering::SeqCst));
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        // 1 to 3 are under the paths. 4 to 6 are fetched when the engine needs them.
+        let broker = Broker::new(source(), store, tiered(6, 3), None);
+        broker.warm(Duration::from_secs(60));
+        assert_eq!(counted(), (3, 2));
+        assert_eq!(broker.state(2), Some("http_404"));
+        assert_eq!(broker.deliver(1).unwrap(), SOUND);
+        assert_eq!(broker.deliver(4).unwrap(), SOUND);
+        assert_eq!(counted(), (5, 3));
+        let access = broker.finish(true).unwrap();
+        // Stored ahead by this request, so a download and not a hit.
+        assert_eq!((access.total, access.failed, access.hits, access.bytes, access.read), (4, 1, 0, 3 * SOUND.len(), SOUND.len()));
+        assert_eq!((access.shares[0].asked, access.shares[0].loaded, access.shares[2].asked), (3, 2, 1));
+        drop(broker);
+        // `all` stores the rest too, after the chosen. Without a cache nothing is fetched ahead.
+        let mut everything = Broker::new(source(), cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap(), tiered(6, 3), None);
+        everything.rest = Rest::All;
+        everything.warm(Duration::from_secs(60));
+        assert_eq!(counted(), (5 + 6, 3 + 2));
+        drop(everything);
+        let loose = Broker::new(source(), cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap().with(cache::Policy::Off), tiered(6, 3), None);
+        loose.warm(Duration::from_secs(60));
+        assert_eq!(counted(), (11, 5));
+        // A time limit that is over leaves the chosen for when the engine asks.
+        let late = Broker::new(source(), cache::Cache::new(&root.join("two.rbxl"), 7, None).unwrap(), tiered(6, 3), None);
+        late.warm(Duration::ZERO);
+        assert_eq!((counted(), late.state(1)), ((11, 5), Some("time_limit")));
+        assert_eq!(late.deliver(1).unwrap(), SOUND);
+        assert_eq!(late.state(1), None);
+        drop((loose, late));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_capture_learns_why_an_image_is_missing_and_puts_what_it_shows_first() {
+        let root = workspace();
+        let source = Fake {
+            check: signed_in,
+            grant: |id: u64| -> Checked<String> { if id == 2 { Err(DENIED) } else { Ok(reply()) } },
+            content: sound,
+        };
+        let options = options_of(json!({"asset_auth":"studio","asset_paths":["A"],"asset_rest":"skip"}));
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        let broker = Broker::new(source, store, tiered(4, 2), None).with(&options, true);
+        assert_eq!((broker.state(1), broker.state(3), broker.state(9)), (None, Some("not_selected"), Some("outside")));
+        // Asking why costs nothing and records nothing.
+        assert!(held(&broker.skipped).is_empty() && held(&broker.outside).is_empty());
+        {
+            let _flight = Flight::new(&broker.flying, 1);
+            let _again = Flight::new(&broker.flying, 1);
+            assert_eq!(broker.state(1), Some("pending"));
+        }
+        assert_eq!(broker.state(1), None);
+        assert_eq!(broker.deliver(1).unwrap(), SOUND);
+        assert_eq!(broker.deliver(2), Err(DENIED));
+        assert_eq!((broker.state(1), broker.state(2)), (None, Some("http_403")));
+        // Showing an id grants nothing: one the request left out stays out, and none enters the scope.
+        Deliver::prefer(&broker, &[3, 9]);
+        assert_eq!((broker.deliver(3), broker.deliver(9)), (Err(NOT_SELECTED), Err(OUTSIDE)));
+        assert_eq!(*held(&broker.shown), BTreeSet::from([3]));
+        drop(broker);
+
+        let lazy = open(Fake { check: signed_in, grant: granted, content: sound }, &root.join("two.rbxl"), 7, sounds(1..=2), false, soon());
+        assert!(!Deliver::urgent(&lazy, 1));
+        Deliver::prefer(&lazy, &[1]);
+        assert!(Deliver::urgent(&lazy, 1) && !Deliver::urgent(&lazy, 2));
+        assert_eq!(lazy.deliver(1).unwrap(), SOUND);
+        assert_eq!(lazy.access(true).shares[1].loaded, 1);
+        *held(&lazy.fatal) = Some(REVOKED);
+        assert_eq!((lazy.state(1), lazy.state(2)), (None, Some("http_401")));
+        drop(lazy);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_urgent_caller_takes_the_next_turn() {
+        let gate = Gate::new(1);
+        let order = Mutex::new(Vec::new());
+        let waiting = |urgent: usize| {
+            while held(&gate.state).1 != urgent {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        std::thread::scope(|threads| {
+            let turn = gate.enter(false);
+            threads.spawn(|| {
+                let _turn = gate.enter(false);
+                held(&order).push("lazy");
+            });
+            std::thread::sleep(Duration::from_millis(60));
+            threads.spawn(|| {
+                let _turn = gate.enter(true);
+                held(&order).push("urgent");
+            });
+            waiting(1);
+            drop(turn);
+        });
+        assert_eq!(*held(&order), ["urgent", "lazy"]);
+        assert_eq!(*held(&gate.state), (1, 0));
+    }
+
+    #[test]
     fn the_local_channel_answers_only_its_own_path_with_ids_of_the_scope() {
         let root = workspace();
         let sent = Arc::new(AtomicUsize::new(0));
@@ -1849,11 +3029,17 @@ mod tests {
             assert!(head.starts_with("HTTP/1.1 403 ") && body.is_empty());
         }
         assert_eq!(sent.load(Ordering::SeqCst), before);
-        assert!(channel.assets.names(3) && !channel.assets.names(4));
+        assert!(channel.assets.refusal(3).is_none() && channel.assets.refusal(4) == Some(OUTSIDE));
         let access = broker.finish(true).unwrap();
         assert_eq!((access.total, access.failed, access.outside, access.on_demand), (3, 2, 1, true));
-        for (error, code) in [(EXPIRED, 401), (DENIED, 403), (UNAVAILABLE, 404), (TIMEOUT, 408), (BYTE_LIMIT, 413), (SPENT, 413), (INVALID, 422),
-            (EMPTY, 422), (REDIRECT, 422), (LIMITED, 429), (NETWORK, 503), (cache::BUSY, 503), (OUTSIDE, 403), (REVOKED, 403), (CHANGED, 403)] {
+        // The id out of the scope is listed with the failed ones, by its own reason.
+        assert_eq!(reported(&access)["asset_failures"], json!([
+            {"id":2,"reason":"http_404"}, {"id":3,"reason":"http_429"}, {"id":4,"reason":"outside"},
+        ]));
+        // The engine asks again after 401, 429 and 503, and keeps any other answer for the run.
+        for (error, code) in [(EXPIRED, 401), (DENIED, 403), (UNAVAILABLE, 404), (TIMEOUT, 408), (BYTE_LIMIT, 413), (SPENT, 413), (KEPT, 413), (INVALID, 422),
+            (EMPTY, 422), (REDIRECT, 422), (LIMITED, 429), (NETWORK, 503), (SLOW, 503), (cache::BUSY, 503), (OUTSIDE, 403),
+            (NOT_SELECTED, 403), (REVOKED, 403), (CHANGED, 403)] {
             assert_eq!(http_code(error), code);
         }
         drop(channel);
