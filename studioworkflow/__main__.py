@@ -54,7 +54,7 @@ def play_command(args):
     options = {key: value for key in ("file", "source", "place", "asset_auth", "asset_account", "user", "seconds",
                                       "asset_limit", "reset_failed_assets", "from_run", "asset_rest", "asset_scope",
                                       "asset_timeout", "asset_bytes", "asset_cache", "follow_requires", "preload_ui",
-                                      "real_seconds", "mode", "device", "report", "local_scripts", "probe",
+                                      "real_seconds", "mode", "device", "report", "force", "local_scripts", "probe",
                                       "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http")
                if (value := getattr(args, key, None)) is not None}
     options = playtest.asset_options(options)
@@ -208,6 +208,8 @@ def progress_option(command):
 
 
 def progress_callback(args):
+    if getattr(args, "operation_progress", None) is not None:
+        return args.operation_progress
     enabled = getattr(args, "progress", None)
     if enabled is True or (enabled is None and sys.stderr.isatty()):
         from .progress import emit_progress
@@ -261,7 +263,8 @@ def parser():
     play.add_argument("--seconds", type=float, help="game seconds")
     play.add_argument("--real-seconds", type=float, help="wall-clock budget in seconds")
     play.add_argument("--steps", help="JSON array of Play actions, including optional captures")
-    play.add_argument("--mode", choices=("play", "edit"))
+    play.add_argument("--mode", choices=("play", "edit", "check"))
+    play.add_argument("--force", action="store_true", default=None, help="do not reuse a previous Play result")
     devices = play.add_mutually_exclusive_group()
     devices.add_argument("--device", help="device preset")
     devices.add_argument("--devices", nargs="+", help="presets to run in order, without captures")
@@ -269,7 +272,7 @@ def parser():
     play.add_argument("--on", choices=("server", "client"), help="where Luau conditions run")
     play.add_argument("--allow-http", action="store_true", default=None,
                       help="allow public game HTTP, incompatible with captures and Studio asset access")
-    play.add_argument("--report", choices=("short", "full"))
+    play.add_argument("--report", choices=("short", "full", "verdict"))
     play.add_argument("--probe", help="Luau probe for the isolated copy")
     play.add_argument("--probe-target", choices=("server", "client"))
     play.add_argument("--strict-apis", action="store_true", default=None)
@@ -325,7 +328,17 @@ def parser():
         command = project_commands.add_parser(name)
         command.add_argument("names", nargs="*", help="registered project names")
         command.add_argument("--all", action="store_true", help="explicitly select every registered project")
+    call = commands.add_parser("call", help="invoke a synchronous MCP tool with JSON arguments", allow_abbrev=False)
+    call.add_argument("tool")
+    call.add_argument("--json", default="{}", help="JSON object or - to read from stdin")
+    change = commands.add_parser("change", allow_abbrev=False, help="guarded script replacements")
+    change.add_argument("--json", required=True, help="MCP change arguments, or - for stdin")
+    diff = commands.add_parser("place-diff", aliases=["place_diff"], help="observed script events since a cursor")
+    diff.add_argument("--place")
+    diff.add_argument("--since", type=int)
+    diff.add_argument("--limit", type=int, default=40)
     status = commands.add_parser("status")
+    status.add_argument("--mode", choices=("health", "full"))
     status.add_argument("--place")
     status.add_argument("--tools", action="store_true", help="include native binary and encoder diagnostics as in MCP")
     ready = commands.add_parser("wait-ready", help="wait for the observer to finish an Edit-mode inventory")
@@ -340,7 +353,9 @@ def parser():
     query.add_argument("--observed", action="store_true", help="search the indexed Studio snapshot instead of current Files")
     read = commands.add_parser("read", help="read a bounded range from the current editable local file")
     read.add_argument("--place", help=PLACE_HELP)
-    read.add_argument("--path", required=True)
+    selection = read.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--path")
+    selection.add_argument("--batch", help="JSON array of paths or {path,start,lines} objects, or - for stdin")
     read.add_argument("--start", type=int, default=1)
     read.add_argument("--lines", type=int, default=60)
     read.add_argument("--max-chars", type=int, default=16000)
@@ -561,9 +576,14 @@ def initialize(args):
     if workspace.config.get("package_api_key_file"):
         from .studio import key_check
         try:
-            result["api_key"] = key_check(workspace)
-        except Exception as error:  # setup already succeeded; report the key, do not fail
-            result["api_key"] = {"ok": False, "problem": str(error)}
+            from .mcp_health import key_result
+            result["api_key"] = key_result(key_check(workspace), workspace)
+        except Exception as error:
+            network = isinstance(error, (ConnectionError, TimeoutError)) or "unreachable" in str(error).lower()
+            result["api_key"] = {"ok": False, "code": "cloud_unreachable" if network else "key_check_failed",
+                                 "problem": "Cannot reach Open Cloud." if network else "Could not check key access.",
+                                 "retryable": network, "phase": "key-check",
+                                 "action": "Check connectivity and run key-check."}
     else:
         result["api_key"] = {"ok": False, "problem": "No Open Cloud key configured (only needed for packages, "
                              "studio-close/publish and servers-restart)"}
@@ -574,8 +594,53 @@ def initialize(args):
     return result
 
 
+def json_argument(raw):
+    if raw == "-":
+        raw = sys.stdin.read(1_048_577)
+    if len(raw.encode("utf-8")) > 1_048_576:
+        raise ValueError("JSON input exceeds 1 MiB")
+
+    def unique(items):
+        result = {}
+        for name, value in items:
+            if name in result:
+                raise ValueError("Duplicate JSON field")
+            result[name] = value
+        return result
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def invoke(args):
+    from . import mcp
+    name = args.command.replace("-", "_")
+    if name in ("change", "call"):
+        name = args.tool if name == "call" else name
+        data = json_argument(args.json)
+    elif name == "read":
+        data = {"paths": json_argument(args.batch), "place": args.place}
+    else:
+        data = {"place": args.place, "limit": args.limit}
+        if args.since is not None:
+            data["since"] = args.since
+    if name not in mcp.TOOLS or not isinstance(data, dict):
+        raise ValueError("Expected an MCP tool name and a JSON object.")
+    if name in ("play_test", "seed_assets") or name == "studio" and (
+            data.get("background") or data.get("action") == "wait"):
+        raise ValueError("For asynchronous handles use MCP. For one-shot jobs use play-test or seed-assets.")
+    if data.get("place") is None:
+        data.pop("place", None)
+    with contextlib.closing(mcp.find_target(args.root.resolve())) as game:
+        result = mcp.call_tool(game, name, data)
+        if isinstance(result, mcp.studio_session.Capture):
+            return result.details
+        return result
+
+
 def execute(args):
     args.root = workspace_root(args)
+    if args.command in ("call", "change", "place-diff", "place_diff") or (
+            args.command == "read" and getattr(args, "batch", None) is not None):
+        return invoke(args)
     if args.command == "projects":
         from .projects import execute as execute_projects
         return execute_projects(args)
@@ -591,10 +656,10 @@ def execute(args):
                 raise ValueError("For binaries only, specify update --binaries --confirm without --no-restart")
             return installation.update_binaries(args.root)
         return installation.update(args.root, restart=not args.no_restart)
-    if args.command == "status" and args.tools:
+    if args.command == "status" and (args.tools or getattr(args, "mode", None)):
         from . import mcp
         with contextlib.closing(mcp.Game(args.root)) as game:
-            return mcp.tool_status(game, {"place": args.place})
+            return mcp.tool_status(game, {"place": args.place, "mode": getattr(args, "mode", None) or "full"})
     if args.command == "doctor":
         from .diagnostics import doctor
         return doctor(args.root)
@@ -692,7 +757,8 @@ def workspace_command(args, resources, read_only, waiting):
         return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args))
     if args.command == "key-check":
         from .studio import key_check
-        return key_check(workspace)
+        from .mcp_health import key_result
+        return key_result(key_check(workspace), workspace)
     if args.command == "studio-close":
         from .studio import close_place
         return close_place(workspace, args.place, progress=progress_callback(args))
@@ -761,6 +827,8 @@ def main(argv=None):
                 # A Windows console code page cannot show every character, such as the claude CLI's check marks.
                 text = json.dumps(result, indent=2)
             print(text)
+        if args.command in ("change", "call") and isinstance(result, dict) and result.get("ok") is False:
+            return 1
         if args.command in ("doctor", "key-check") and not result["ok"]:
             return 1
         if args.command == "update" and args.binaries and result.get("ok") is not True:
@@ -800,7 +868,10 @@ def main(argv=None):
                     details["observer"] = workspace.status(place, compact=True)[place]
             except (OSError, ValueError, KeyError, sqlite3.Error):
                 pass
-        print(json.dumps({"error": str(error), "type": type(error).__name__, **details}), file=sys.stderr)
+        from .mcp_health import issue
+        problem = issue(error, args.command, retry_safe=args.command in ("read", "status", "changes", "key-check",
+                                                                         "place-diff", "place_diff", "studio-saved"))
+        print(json.dumps({"error": str(error), "type": type(error).__name__, **problem, **details}), file=sys.stderr)
         return 1
 
 

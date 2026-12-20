@@ -23,7 +23,7 @@ class MissingReport(RuntimeError):
         self.exit_code = exit_code
 
 
-def _windows_job(process):
+def _windows_job(process, *, memory_limit=None):
     """Assign before writing stdin. Closing the last job handle terminates the tree."""
     import ctypes as c
     from ctypes import wintypes as w
@@ -49,6 +49,9 @@ def _windows_job(process):
     try:
         config = Extended()
         config.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if memory_limit is not None:
+            config.limits.flags |= 0x200  # JOB_OBJECT_LIMIT_JOB_MEMORY
+            config.memory[1] = memory_limit
         if not kernel.SetInformationJobObject(handle, 9, c.byref(config), c.sizeof(config)):
             raise c.WinError(c.get_last_error())
         if not kernel.AssignProcessToJobObject(handle, int(process._handle)):
@@ -151,7 +154,9 @@ def _cleanup(process, workers, stop, wake, close_tree):
     for channel in ("stdin", "stdout", "stderr"):
         if channel not in workers or not workers[channel].is_alive():
             with suppress(OSError):
-                getattr(process, channel).close()
+                stream = getattr(process, channel)
+                if stream is not None:
+                    stream.close()
     if process.returncode is None:
         with suppress(OSError, subprocess.TimeoutExpired):
             process.wait(timeout=max(0, deadline - time.monotonic()))

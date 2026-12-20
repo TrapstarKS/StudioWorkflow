@@ -34,9 +34,14 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `stop` | Request supervisor shutdown; a login service may restart it. |
 | `doctor` | Read-only configuration, index, plugin and authenticated service diagnostics, with a `fix` for each failing check. |
 | `status [--place lobby]` | Full observed freshness, pending work and blocked-file details. |
+| `status --mode health [--place lobby]` | [Compact diagnostics](mcp.md#health-and-recovery). Use `--mode full` or `--tools` for MCP-style status and effective binaries. |
 | `wait-ready --place lobby [--timeout 120] [--progress]` | Wait for a complete, fresh Edit-mode inventory. During transfer, counts show received and expected scripts. |
 | `search "term" [--place lobby] [--limit 5] [--observed]` | Search current Files or indexed Source. |
 | `read --place lobby --path PATH [--start 1] [--lines 60]` | Read current Files with bounded output. |
+| `read --place lobby --batch -` | Read a JSON array of up to 16 paths or ranges from stdin. |
+| `place-diff --place lobby [--since N] [--limit 40]` | Page through observed script events. Alias `place_diff`. |
+| `change --json -` | [Replace text in existing scripts](#change-scripts) using a JSON object from stdin. Can send edits immediately. |
+| `call TOOL --json -` | Invoke a synchronous StudioWorkflow MCP tool by name. Supply its JSON arguments and normal approvals. Use MCP for background Studio jobs and the dedicated CLI commands for Play and asset preparation. |
 | `changes --place lobby` | Compare editable files to observed Studio versions. |
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |
@@ -50,6 +55,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `rebase --place lobby --path PATH --keep local\|studio` | Settle a reviewed conflict with one whole version (also binds a changed Studio identity); `local` then needs `apply`. |
 | `play-test --file sample.rbxl --seconds 3` | Run a [headless test](play-test.md#asset-access-and-player-identity) and print JSON. Use `--source saved --place lobby` instead of `--file` only for an authorized Open Cloud download. |
 | `seed-assets --file sample.rbxl --asset-auth studio` | [Prepare static assets](recording.md#prepare-assets-without-play) without running scripts. Requires explicit permission, a matching native tool and a workspace cache. CLI alias `seed_assets`. |
+| `update --binaries --confirm` | [Repair native tools](mcp.md#binary-diagnostics-and-repair) after approval. Can replace an idle workspace Play executable. Omit `--no-restart`. |
 | `update [--no-restart]` | Reinstall the Studio plugin and owned skills. The flag leaves the bridge running its current code. [Stage separately](setup.md#stage-a-separate-installation) to avoid workspace changes. |
 | `release --place lobby --path PATH` | Release a hold without sending. Local changes are reconciled/preserved. |
 | `resume --place lobby --path PATH` | Clear an investigated autosync block; normal identity/base checks still apply. |
@@ -94,6 +100,35 @@ For cross-place publication, inspect `payload_diff.paths` in the dry run. Declar
 For `projects` commands, `--root` identifies the collection directory containing `studio-workflows.json`, not an individual game's source tree. `status`, `run` and `stop` require project names or `--all`, never both. A status failure for one project is reported alongside successful observations of the others and returns nonzero; an offline but valid project is still a successful observation. Group startup validates all selections before launching anything and rejects duplicate roots, installation identities, ports and Place IDs. Reassigned installations must be removed and registered again. Catalog mutation is serialized; adding or removing an entry never starts or stops a bridge.
 
 Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: a login service can restart the supervisor, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
+
+## Read several scripts
+
+Paths start under `studio/<place>/Files/`. For MCP `read` or `read_script` with `paths`, send a request like this one.
+
+```json
+{"place":"lobby","paths":["ReplicatedStorage/Config.luau",{"path":"ServerScriptService/Main.server.luau","start":12,"lines":20}]}
+```
+
+For CLI `read --place lobby --batch -`, pipe just the array in `paths`. Use 1–16 entries, one-based `start` (default 1) and 1–200 `lines` (default 80). Each file must be a regular, unlinked file up to 4 MiB. The text budget per range is the smaller of 16,000 characters and its equal share of 32,000. Check each range for truncation and `inventory_state`. These are local files and can include unsent edits.
+
+Call MCP `place_diff` with `{"place":"lobby"}` to get the current `cursor`. On the next read, supply that integer as `since` for the same place. Pass each new cursor back while `more` is true. The default `limit` is 40 (1–100). Expect observed script events (`added`, `changed`, `removed`) with paths and timestamps. Check `inventory` for freshness. Use `changes` for local differences and `history` for source versions.
+
+## Change scripts
+
+Use `change` only with approval for the edits and their delivery. Start with clean, writable, unheld scripts in a fresh Edit inventory. For work that needs a hold, a review before delivery or a test before sending, use [checkout and apply](../README.md#daily-use) instead. This example **writes and syncs** in a workspace with automatic sync enabled. Pass the object to MCP `change` or pipe it to `studioworkflow change --json -`.
+
+```json
+{"place":"lobby","edits":[{"path":"ReplicatedStorage/Config.luau","old":"Rounds = 3","new":"Rounds = 4"}]}
+```
+
+- Supply 1–16 distinct `.luau` paths, one replacement per file. Nonempty `old` must match exactly once. `new` must differ, can be empty and cannot contain NUL. Each `old` and `new` pair together can contain up to 1,048,576 characters. Add `sha256` per edit to pin the expected source. Each input file and the combined updated UTF-8 text must fit in 1 MiB. Links, pending operations, paused delivery, blocked packages and uncertain identity can prevent the edit.
+- `check` defaults to `"syntax"`, the only option. Staging uses `luau_check` before writing. A missing or incomplete check blocks the write. No Play runs, even if the report classifies a config-only change. Per-file locks and fresh checks protect the base, session, epoch and script identity.
+- `sync` defaults to `true` and must match workspace `auto_sync`. With manual sync set `"sync":false` for a local write. `timeout` is the delivery wait in seconds (default 30, range 0–120). A zero wait still allows delivery.
+- `save` defaults to `false`. Only after separate approval add `"save":true,"confirm":true` with sync enabled. This asks for a save after observed delivery and checks the selected script hashes against a saved version. Require `ok: true`, `saved_content: true` and the expected `version`. Check other changes independently. Publishing is unavailable.
+
+Read `phase`, `delivery`, `sync`, `save` and any `rollback`. The files, Studio and cloud save have separate outcomes. `local_only` leaves the files for later review. `observed` can survive a failed save. A failed write can restore earlier local writes. After a sync failure, restoration requires evidence that dispatch has not occurred and the original base and identity still match. Look for `no_dispatch_observed` and `restored` on every affected path. A concurrent edit can produce `preserved_conflict`.
+
+On `unknown`, `write_unconfirmed`, a missing reply or a partial rollback, preserve the files and inspect [operation history](#investigate-an-uncertain-write), `changes`, named-path `wait_synced` and [saved hashes](#verify-a-saved-script). Never replay the batch on a timeout. There is no remote rollback.
 
 ## Diagnose the installation
 
@@ -192,7 +227,7 @@ This comparison only covers those script bodies. Check instance properties separ
 
 Use `verify_sync` or CLI `verify` with a current inventory. Compare `ambiguous_groups` and `ambiguous_scripts` with the bounded `ambiguous` examples. `ambiguous_by_category` breaks the counts down by `active_code`, `storage` and `other`. Location helps prioritize review. A script in ServerStorage can be a live dependency.
 
-The Team Create observer can identify a duplicate outside packages using a unique saved `ScriptGuid`. Check `guid_identified_scripts` and the current returned path. Keep the generated suffix intact. The Studio plugin can still report ambiguity. Never address a duplicate by ordinal, guess its identity across sessions, or rename mirror files. For unresolved siblings, review references with the owner before an authorized rename in Studio. Refresh the inventory and verify again.
+The 1.6.0 Studio plugin and Team Create observer can identify a duplicate outside packages using a unique saved `ScriptGuid`. Check `guid_identified_scripts` and the current returned path. Keep the generated suffix intact. The plugin must negotiate GUID support with the bridge and read a valid, nonzero GUID unique among observed scripts. Old plugins, inaccessible or repeated IDs and package members can remain ambiguous. After an upgrade reload the plugin when safe and wait for a fresh inventory. Never address a duplicate by ordinal, guess its identity across sessions, or rename mirror files. For unresolved siblings, review references with the owner before an authorized rename in Studio. Refresh the inventory and verify again.
 
 ## Recover an expired heartbeat
 

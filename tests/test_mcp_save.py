@@ -77,6 +77,23 @@ class SaveRequestTests(StudioCase):
         for said in ("may have saved", "Do not ask again", "studio action=saved"):
             self.assertIn(said, mcp.SAVE_NEXT["unconfirmed"])
 
+    def test_a_later_cloud_version_is_only_timing_evidence(self):
+        self.edited(12)
+        answer = {"place": "lobby", "state": "saved", "via": "studio-mcp", "version": 12,
+                  "previous_version": 11, "receipt_confirmed": False, "proof": "cloud_version_after_script_edit"}
+        result = self.save(dict(answer), notes="Checkpoint")
+        self.game.cli.assert_called_once_with("studio-save", "--place", "lobby", "--notes", "Checkpoint")
+        for key, value in answer.items():
+            self.assertEqual(result[key], value)
+        self.assertNotIn("notesSaved", result)
+        self.assertNotIn("saved_content", result)
+        self.assertIs(result["instance_edits_verified"], False)
+        self.assertIs(result["safe_to_close"], False)
+        self.assertIs(result["retryable"], False)
+        self.assertEqual(set(result["instance_edits_from_this_server"]), {"last_seconds_ago"})
+        for phrase in ("receipt is unconfirmed", "Do not ask again", "studio action=saved", "SHA-256"):
+            self.assertIn(phrase, result["next"])
+
     def test_a_refusal_is_passed_on_and_not_asked_again(self):
         refused = (("needs_user_action", "Cannot verify that Play has stopped."), ("busy", "Studio is busy"),
                    ("failed", "Save failed"))
@@ -129,7 +146,13 @@ class SaveRequestTests(StudioCase):
     def test_the_catalog_tells_a_save_from_the_read_of_the_saved_version(self):
         # studio-save takes no wait for the autosave, so save_place(autosave_wait=) is not reachable from here.
         self.assertEqual(set(mcp.TOOLS["studio"][2]),
-                         {"place", "action", "notes", "paths", "version", "sha256", "reconnect"})
+                         {"place", "action", "notes", "paths", "version", "sha256", "reconnect",
+                          "background", "job_id", "wait"})
+        fields = mcp.TOOLS["studio"][2]
+        self.assertEqual(fields["action"]["enum"], ["open", "save", "saved", "close", "wait"])
+        self.assertEqual(fields["background"]["type"], "boolean")
+        self.assertEqual(fields["job_id"]["type"], "string")
+        self.assertEqual((fields["wait"]["minimum"], fields["wait"]["maximum"]), (0, 50))
         said = mcp.TOOLS["studio"][1]
         for phrase in ("save asks Studio's own save tool (save_place) once in a verified Edit session and never "
                        "waits for the autosave", "An unconfirmed answer may have saved: do not ask again",
@@ -137,11 +160,48 @@ class SaveRequestTests(StudioCase):
                        "unverified that no such edit is on record (not a success)",
                        "safe_to_close proves no saved place when it is unsettled or none",
                        "shows neither an instance edit nor the content of a file",
-                       "instance_edits_from_this_server"):
+                       "instance_edits_from_this_server", "receipt_confirmed=false",
+                       "proof=cloud_version_after_script_edit", "SHA-256 proof of scripts only",
+                       "background=true", "action=wait", "job_id"):
             self.assertIn(phrase, said)
+
+    def test_action_specific_options_are_checked_before_starting_work(self):
+        invalid = (
+            {"action": "save", "background": True}, {"action": "saved", "background": False},
+            {"action": "save", "reconnect": True}, {"action": "open", "reconnect": True},
+            {"action": "close", "reconnect": 1, "background": True}, {"action": "open", "background": 1},
+            {"action": "open", "notes": "wrong action"}, {"action": "save", "notes": 1},
+            {"action": "open", "paths": ["A.luau"], "background": True},
+            {"action": "close", "version": 1}, {"action": "close", "job_id": "job"},
+            {"action": "save", "wait": 0}, {"action": "wait"}, {"action": "wait", "job_id": " "},
+            {"action": "wait", "job_id": "job", "reconnect": True},
+            {"action": "wait", "job_id": "job", "background": True},
+            {"action": "wait", "job_id": "job", "paths": ["A.luau"]},
+            {"action": "wait", "job_id": "job", "wait": True},
+            {"action": "wait", "job_id": "job", "wait": 51},
+        )
+        with mock.patch.object(mcp.mcp_jobs, "start") as start, mock.patch.object(mcp, "studio_locked") as run:
+            for args in invalid:
+                with self.subTest(args=args), self.assertRaises((mcp.ToolError, ValueError)):
+                    mcp.tool_studio(self.game, args)
+            start.assert_not_called()
+            run.assert_not_called()
+        self.game.cli.assert_not_called()
 
 
 class SavedQueryTests(StudioCase):
+    def test_hash_answer_must_match_the_selected_place_and_version(self):
+        reply = {"place": "lobby", "version": 12, "ok": True, "scripts": [{"path": "A.luau", "contained": True}]}
+        for invalid in ({"version": 13}, {"place": "other"}, {"version": True},
+                        {"scripts": [{"path": "A.luau", "version": 13, "contained": True}]}):
+            with self.subTest(invalid=invalid):
+                self.game.cli.reset_mock()
+                self.game.cli.return_value = {**reply, **invalid}
+                with self.assertRaisesRegex(mcp.ToolError, "nothing is proven"):
+                    mcp.tool_studio(self.game, {"action": "saved", "paths": ["A.luau"], "version": 12})
+                self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby", "--path=A.luau",
+                                                      "--version", 12)
+
     def saved(self, answer):
         result = self.studio(answer, action="saved")
         self.game.cli.assert_called_once_with("studio-saved", "--place", "lobby")  # a query: Studio is asked nothing
@@ -212,6 +272,19 @@ class CloseAnswerTests(StudioCase):
                 answer = {"place": "lobby", "state": state}
                 self.assertEqual(self.close(dict(answer)), answer)
 
+    def test_close_preserves_observed_version_without_confirming_a_receipt(self):
+        save = {"state": "unconfirmed", "observed_version": 12, "proof": "cloud_version_after_script_edit",
+                "receipt_confirmed": False, "via": "studio-mcp"}
+        with mock.patch.object(mcp, "tool_connect") as connect:
+            result = self.close({"state": "not_saved", "save": save}, reconnect=True)
+        self.assertFalse(result["reconnected"])
+        nested = result["studio"]["save"]
+        self.assertEqual(nested["observed_version"], 12)
+        self.assertFalse(nested["instance_edits_verified"])
+        self.assertFalse(nested["safe_to_close"])
+        self.assertIn("Do not ask again", nested["next"])
+        connect.assert_not_called()
+
     def test_reconnect_needs_more_than_safe_to_close(self):
         closed = {"place": "lobby", "state": "closed"}
         failed = ("unverified", "waiting_for_autosave", "not_saved", "unconfirmed", "failed", "needs_user_action")
@@ -223,6 +296,8 @@ class CloseAnswerTests(StudioCase):
                    {**closed, "save_status": status("none")}, {**closed, "save_status": {"script_edits": "saved"}},
                    {**closed, "save_status": None}, *({**closed, "save": {"state": state}} for state in failed),
                    {"place": "lobby", "state": "not_saved"}, {"place": "lobby", "state": "still_open"},
+                   {**closed, "save": {"state": "saved", "receipt_confirmed": False,
+                                      "proof": "cloud_version_after_script_edit"}, "save_status": status("none")},
                    {**closed, "place": "other"}, {**closed, "error": "lost"}, None)
         for answer in allowed:
             with self.subTest(allowed=answer):

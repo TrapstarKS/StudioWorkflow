@@ -1,6 +1,4 @@
-//! Studio grants are asked per asset and never reused. A seed asks for the saved place's assets in
-//! a bounded parallel batch; a Play asks first for what its request chose, then for each other
-//! asset when the engine comes to need it.
+//! Studio grants belong to one run. A warm hit can reuse the content name, never the signed URL.
 #[path = "asset_cache.rs"]
 mod cache;
 #[path = "asset_select.rs"]
@@ -14,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_ASSETS: usize = 16384;
@@ -39,7 +37,7 @@ const WORKERS: usize = 8;
 const ATTEMPTS: u32 = 5;
 const SAMPLES: usize = 8;
 // Rows of asset_report.failed. asset_failures lists every id.
-const LISTED: usize = 32;
+const LISTED: usize = 20;
 const BYTE_LIMIT: &str = "asset_auth: authorized content exceeds the byte limit";
 // Definitive: every byte of the request is downloaded, and asking again cannot change it.
 const SPENT: &str = "asset_auth: the byte budget of this request is spent, nothing more is downloaded";
@@ -87,10 +85,24 @@ impl Gate {
 
     // An urgent caller takes the next free turn before any other that waits.
     fn enter(&self, urgent: bool) -> Turn<'_> {
+        self.acquire(urgent, None).expect("unbounded turn")
+    }
+
+    fn acquire(&self, urgent: bool, deadline: Option<Instant>) -> Option<Turn<'_>> {
         let mut state = held(&self.state);
         state.1 += usize::from(urgent);
         while state.0 == 0 || !urgent && state.1 > 0 {
-            state = self.wake.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    state.1 -= usize::from(urgent);
+                    self.wake.notify_all();
+                    return None;
+                }
+                self.wake.wait_timeout(state, remaining).unwrap_or_else(|p| p.into_inner()).0
+            } else {
+                self.wake.wait(state).unwrap_or_else(|p| p.into_inner())
+            };
         }
         state.0 -= 1;
         state.1 -= usize::from(urgent);
@@ -98,7 +110,7 @@ impl Gate {
             // The others went back to waiting when they saw an urgent caller.
             self.wake.notify_all();
         }
-        Turn(self)
+        Some(Turn(self))
     }
 }
 
@@ -610,6 +622,7 @@ pub struct Access {
     cache: &'static str,
     evicted: usize,
     chosen: [usize; 3],
+    grants: [usize; 3],
 }
 
 impl Access {
@@ -683,6 +696,7 @@ impl Access {
             "by_tier":tiers, "failed":self.rows, "failed_truncated":self.failed > self.rows.len(),
             "place_context":{"asked":self.contexts[0], "authorized":self.contexts[1]},
             "selection":{"instances":self.chosen[0], "scripts":self.chosen[1], "followed_modules":self.chosen[2]},
+            "broker":{"grant_requests":self.grants[0], "grant_hits":self.grants[1], "http_429":self.grants[2]},
         });
         if !self.complete() {
             result["asset_note"] = json!(format!(
@@ -724,7 +738,7 @@ trait Source: Send + Sync {
         Ok(None)
     }
     /// `place` puts the request in the context of a place `context` confirmed.
-    fn grant(&self, id: u64, budget: Duration, place: Option<u64>) -> Checked<String>;
+    fn grant(&self, id: u64, budget: Duration, place: Option<u64>, turn: &Arc<cache::Permit>) -> Checked<String>;
     fn content(&self, location: &Location, limit: usize, deadline: Instant) -> Checked<Vec<u8>>;
 }
 
@@ -743,13 +757,16 @@ fn unanswered(error: impl std::fmt::Display) -> &'static str {
 
 impl Studio {
     // The session sends headers without a time limit of its own, so the wait is bounded here.
-    fn in_place(&self, endpoint: String, place: u64, universe: u64, budget: Duration) -> Checked<(u16, String)> {
+    fn in_place(&self, endpoint: String, place: u64, universe: u64, budget: Duration,
+                turn: Arc<cache::Permit>) -> Checked<(u16, String)> {
         let session = self.session.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new().name("asset-auth".into()).spawn(move || {
             let (place, universe) = (place.to_string(), universe.to_string());
             let headers = [("Roblox-Place-Id", place.as_str()), ("Roblox-Universe-Id", universe.as_str())];
             let answer = session.get_with_headers(&endpoint, &headers);
+            // A timed-out receiver must not free the network slot while this call is running.
+            drop(turn);
             let _ = tx.send(answer.map_err(unanswered));
         }).map_err(|_| NETWORK)?;
         rx.recv_timeout(budget).map_err(|_| SLOW)?
@@ -760,7 +777,8 @@ impl Studio {
         let (code, text) = self.session.get_with_timeout(url, budget).map_err(|_| UNSURE)?;
         match code {
             200 if text.len() <= 64 * 1024 => Ok(serde_json::from_str(&text).ok()),
-            408 | 429 | 500..=599 => Err(UNSURE),
+            429 => Err(LIMITED),
+            408 | 500..=599 => Err(UNSURE),
             _ => Ok(None),
         }
     }
@@ -787,11 +805,16 @@ impl Source for Studio {
     }
 
     fn context(&self, place: u64, budget: Duration) -> Checked<Option<u64>> {
+        let until = Instant::now() + budget;
         let found = self.read(&format!("https://apis.roblox.com/universes/v1/places/{place}/universe"), budget)?;
         let Some(universe) = found.and_then(|found| found["universeId"].as_u64()).filter(|&universe| universe > 0) else {
             return Ok(None);
         };
-        let rights = self.read(&format!("https://develop.roblox.com/v1/universes/{universe}/permissions"), budget)?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SLOW);
+        }
+        let rights = self.read(&format!("https://develop.roblox.com/v1/universes/{universe}/permissions"), remaining)?;
         if !rights.is_some_and(|rights| rights["canCloudEdit"] == true || rights["canManage"] == true) {
             return Ok(None);
         }
@@ -799,12 +822,13 @@ impl Source for Studio {
         Ok(Some(universe))
     }
 
-    fn grant(&self, id: u64, budget: Duration, place: Option<u64>) -> Checked<String> {
+    fn grant(&self, id: u64, budget: Duration, place: Option<u64>, turn: &Arc<cache::Permit>) -> Checked<String> {
         let endpoint = format!("https://assetdelivery.roblox.com/v2/assetId/{id}");
         let edits = *held(&self.edits);
         let (code, text) = match (place, edits) {
             (None, _) => self.session.get_with_timeout(&endpoint, budget).map_err(unanswered)?,
-            (Some(place), Some((confirmed, universe))) if confirmed == place => self.in_place(endpoint, place, universe, budget)?,
+            (Some(place), Some((confirmed, universe))) if confirmed == place =>
+                self.in_place(endpoint, place, universe, budget, turn.clone())?,
             // A place Roblox did not confirm is never named.
             _ => return Err(DENIED),
         };
@@ -817,15 +841,21 @@ impl Source for Studio {
     }
 }
 
-fn studio() -> Checked<Studio> {
+fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant) -> Checked<(Studio, cache::Cache)> {
     let principal = kiu_mesh::studio_user_id().filter(|id| *id != 0).ok_or("asset_auth: no active Studio account")?;
+    let store = cache::Cache::new(file, principal, place)?.with(policy);
+    let _turn = store.network.turn(until)?;
     let session = Session::from_studio().map_err(|error| {
         let message = error.to_string();
-        if message.contains("expired") || message.contains("401") { EXPIRED }
+        if message.contains("429") { LIMITED }
+        else if message.contains("expired") || message.contains("401") { EXPIRED }
         else if message.contains("403") || message.contains("refused") { DENIED }
-        else if message.contains("429") { LIMITED }
         else { "asset_auth: Studio session unavailable or unverified" }
-    })?;
+    });
+    if matches!(session, Err(LIMITED)) {
+        store.network.throttle(Duration::from_secs(2), until)?;
+    }
+    let session = session?;
     if session.profile.id != principal {
         return Err(CHANGED);
     }
@@ -833,13 +863,15 @@ fn studio() -> Checked<Studio> {
     kiu_mesh::use_account_cache(0);
     let cdn: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
         .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into();
-    Ok(Studio { session: Arc::new(session), principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) })
+    Ok((Studio { session: Arc::new(session), principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) }, store))
 }
 
-fn connect() -> Result<Studio, String> {
+fn connect(file: &Path, options: &Options) -> Result<(Studio, cache::Cache), String> {
+    let (file, place, policy) = (file.to_owned(), options.place, options.cache);
+    let until = Instant::now() + Duration::from_secs(30);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(studio());
+        let _ = tx.send(studio(&file, place, policy, until));
     }).map_err(|_| "asset_auth: cannot start asset preparation")?;
     Ok(rx.recv_timeout(Duration::from_secs(30)).map_err(|_| TIMEOUT)??)
 }
@@ -897,6 +929,46 @@ impl Drop for Flight<'_> {
     }
 }
 
+// A grant is only useful with the entry its content name authenticates. The signed
+// URL dies with the download, so a missing or damaged entry needs another grant.
+struct Grant {
+    expected: Option<Kind>,
+    delivered: Kind,
+    content: String,
+}
+
+#[derive(Default)]
+struct Grants {
+    ready: Mutex<BTreeMap<u64, Grant>>,
+    active: Mutex<BTreeSet<u64>>,
+    changed: Condvar,
+    calls: AtomicUsize,
+    hits: AtomicUsize,
+}
+
+struct GrantTurn<'a>(&'a Grants, u64);
+
+impl Grants {
+    fn enter(&self, id: u64, until: Instant) -> Checked<GrantTurn<'_>> {
+        let mut active = held(&self.active);
+        while !active.insert(id) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(TIMEOUT);
+            }
+            active = self.changed.wait_timeout(active, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        Ok(GrantTurn(self, id))
+    }
+}
+
+impl Drop for GrantTurn<'_> {
+    fn drop(&mut self) {
+        held(&self.0.active).remove(&self.1);
+        self.0.changed.notify_all();
+    }
+}
+
 struct Broker<S> {
     source: S,
     store: cache::Cache,
@@ -919,7 +991,7 @@ struct Broker<S> {
     bytes: Mutex<Bytes>,
     // Wakes who waits for bytes: a download gave back what it did not use, or a capture showed an image.
     freed: Condvar,
-    pause: Mutex<Instant>,
+    grants: Grants,
     verified: Mutex<Option<Instant>>,
     fatal: Mutex<Option<&'static str>>,
     outcomes: Mutex<BTreeMap<u64, Outcome>>,
@@ -946,7 +1018,7 @@ impl<S: Source> Broker<S> {
             denied: Mutex::new(BTreeSet::new()),
             bytes: Mutex::new(Bytes { left: TOTAL_BYTES, ..Bytes::default() }),
             freed: Condvar::new(),
-            pause: Mutex::new(Instant::now()),
+            grants: Grants::default(),
             verified: Mutex::new(None),
             fatal: Mutex::new(None),
             outcomes: Mutex::new(BTreeMap::new()),
@@ -1003,24 +1075,23 @@ impl<S: Source> Broker<S> {
         }
     }
 
-    // HTTP 429 pauses every worker, then this request is sent again.
-    fn retry<T>(&self, until: Instant, call: impl Fn() -> Checked<T>) -> Checked<T> {
+    // Release the HTTP permit before waiting. A cache hit never needs one.
+    fn retry<T>(&self, until: Instant, call: impl Fn(&Arc<cache::Permit>) -> Checked<T>) -> Checked<T> {
         for attempt in 0..ATTEMPTS {
-            loop {
-                let wait = held(&self.pause).saturating_duration_since(Instant::now());
-                if wait.is_zero() {
-                    break;
-                }
-                if Instant::now() + wait >= until {
-                    return Err(TIMEOUT);
-                }
-                std::thread::sleep(wait);
+            if let Some(error) = self.fatal() {
+                return Err(error);
+            }
+            let turn = Arc::new(self.store.network.turn(until)?);
+            if let Some(error) = self.fatal() {
+                return Err(error);
             }
             budget(until)?;
-            match call() {
-                Err(LIMITED) => {
-                    let mut pause = held(&self.pause);
-                    *pause = (*pause).max(Instant::now() + self.pace * (1u32 << attempt));
+            match call(&turn) {
+                Err(LIMITED) => self.store.network.throttle(self.pace * (1u32 << attempt), until)?,
+                Err(error) if error != UNSURE && reason(error).is_none() => {
+                    held(&self.fatal).get_or_insert(error);
+                    held(&self.grants.ready).clear();
+                    return Err(error);
                 }
                 other => return other,
             }
@@ -1097,7 +1168,7 @@ impl<S: Source> Broker<S> {
             Vouched::Unknown(tries) if tries < 3 => tries,
             _ => return None,
         };
-        *vouched = match budget(until).and_then(|budget| self.source.context(place, budget)) {
+        *vouched = match self.retry(until, |_| self.source.context(place, budget(until)?)) {
             Ok(Some(_)) => Vouched::Confirmed,
             Ok(None) => Vouched::Refused,
             Err(_) => Vouched::Unknown(tries + 1),
@@ -1106,12 +1177,12 @@ impl<S: Source> Broker<S> {
     }
 
     // A single 401 or 403 cannot distinguish a denied asset from a revoked session.
-    fn reverify(&self) -> Checked<()> {
+    fn reverify(&self, until: Instant) -> Checked<()> {
         let mut verified = held(&self.verified);
         if verified.is_some_and(|at| at.elapsed() < REVERIFY) {
             return Ok(());
         }
-        self.source.check(true)?;
+        self.retry(until, |_| self.source.check(true))?;
         *verified = Some(Instant::now());
         Ok(())
     }
@@ -1125,17 +1196,27 @@ impl<S: Source> Broker<S> {
             return Err(DENIED);
         }
         let ask = |place: Option<u64>| -> Checked<(Location, Kind)> {
-            let text = self.retry(until, || {
+            self.retry(until, |turn| {
                 self.source.check(false)?;
-                self.source.grant(source, budget(until)?, place)
-            })?;
-            location(&text, kind)
+                let remaining = budget(until)?;
+                self.grants.calls.fetch_add(1, Ordering::Relaxed);
+                let text = self.source.grant(source, remaining, place, turn)?;
+                location(&text, kind)
+            })
         };
         let refused = match ask(None) {
             Err(DENIED) => DENIED,
             other => return other,
         };
-        let Some(place) = self.vouched(until) else { return Err(refused) };
+        let Some(place) = self.vouched(until) else {
+            if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
+                let mut denied = held(&self.denied);
+                if denied.len() < MAX_ASSETS * 2 {
+                    denied.insert(source);
+                }
+            }
+            return Err(refused);
+        };
         self.contexts[0].fetch_add(1, Ordering::Relaxed);
         let found = ask(Some(place));
         match found {
@@ -1144,7 +1225,7 @@ impl<S: Source> Broker<S> {
             }
             Err(DENIED) => {
                 let mut denied = held(&self.denied);
-                if denied.len() < MAX_ASSETS {
+                if denied.len() < MAX_ASSETS * 2 {
                     denied.insert(source);
                 }
             }
@@ -1153,14 +1234,32 @@ impl<S: Source> Broker<S> {
         found
     }
 
+    fn authorized(&self, source: u64, expected: Option<Kind>, until: Instant) -> Checked<(Grant, Option<Location>)> {
+        budget(until)?;
+        if let Some(error) = self.fatal() {
+            return Err(error);
+        }
+        self.source.check(false)?;
+        if let Some(grant) = held(&self.grants.ready).remove(&source)
+            && grant.expected == expected
+        {
+            return Ok((grant, None));
+        }
+        let (found, delivered) = self.granted(source, expected, until)?;
+        Ok((Grant { expected, delivered, content: found.content.clone() }, Some(found)))
+    }
+
     fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace) -> Checked<(Vec<u8>, bool)> {
+        const EVICTED: &str = "asset_auth: previously granted entry no longer cached";
         let mut all_hits = true;
         let mut expected = kind;
         loop {
             let source = trace.source;
             trace.stage = "permission";
             trace.kind = expected;
-            let (found, delivered) = self.granted(source, expected, until)?;
+            let _turn = self.grants.enter(source, until)?;
+            let (grant, found) = self.authorized(source, expected, until)?;
+            let delivered = grant.delivered;
             trace.kind = Some(delivered);
             if delivered == Kind::Decal && source != id {
                 return Err(INVALID);
@@ -1173,10 +1272,14 @@ impl<S: Source> Broker<S> {
             self.source.check(false)?;
             trace.stage = "cdn";
             let (stage, fetched, served) = (&mut trace.stage, &mut trace.bytes, &mut trace.tier);
-            let (data, hit) = self.store.content(source, delivered, &found.content, until, || {
+            let read = self.store.content(source, delivered, &grant.content, until, || {
+                let found = found.as_ref().ok_or(EVICTED)?;
                 let (tier, reserved) = self.reserve(id, until)?;
                 *served = tier;
-                let received = self.retry(until, || self.source.content(&found, reserved, until));
+                let received = self.retry(until, |_| {
+                    self.source.check(false)?;
+                    self.source.content(found, reserved, until)
+                });
                 // Content cut at the limit was transferred too.
                 let over = received.as_ref().is_err_and(|&error| error == BYTE_LIMIT);
                 let used = if over { reserved } else { received.as_ref().map_or(0, Vec::len).min(reserved) };
@@ -1187,12 +1290,22 @@ impl<S: Source> Broker<S> {
                 let data = received.map_err(|error| if over && reserved < MAX_BYTES { ended } else { error })?;
                 // An account that changed during the download must not publish.
                 self.source.check(false)?;
+                if let Some(error) = self.fatal() {
+                    return Err(error);
+                }
                 *stage = "content";
                 if data.is_empty() {
                     return Err(EMPTY);
                 }
                 Ok(data)
-            })?;
+            });
+            if matches!(read, Err(EVICTED)) {
+                continue;
+            }
+            let (data, hit) = read?;
+            if found.is_none() {
+                self.grants.hits.fetch_add(1, Ordering::Relaxed);
+            }
             if hit {
                 // A read of the private cache downloads nothing: it costs none of the budget.
                 held(&self.bytes).read += data.len();
@@ -1200,6 +1313,18 @@ impl<S: Source> Broker<S> {
             all_hits &= hit;
             self.source.check(false)?;
             budget(until)?;
+            let live = held(&self.fatal);
+            if let Some(error) = *live {
+                return Err(error);
+            }
+            if self.store.keeps() {
+                let mut ready = held(&self.grants.ready);
+                // Each static id can name at most one extra image.
+                if ready.len() < 2 * MAX_ASSETS {
+                    ready.insert(source, grant);
+                }
+            }
+            drop(live);
             if delivered == Kind::Decal {
                 trace.source = decal_id(&data).filter(|&child| child != id).ok_or(INVALID)?;
                 expected = Some(Kind::Texture);
@@ -1219,7 +1344,7 @@ impl<S: Source> Broker<S> {
         outcomes.insert(id, outcome);
     }
 
-    /// One asset of the scope, freshly granted: from the private cache or the CDN.
+    /// One asset of the scope, granted in this request.
     fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
         self.fetch(id, self.deadline.unwrap_or_else(|| Instant::now() + WINDOW))
     }
@@ -1246,7 +1371,7 @@ impl<S: Source> Broker<S> {
             Err(error) => error,
         };
         let error = match (error, trace.stage) {
-            (EXPIRED | DENIED, "permission") => match self.reverify() {
+            (EXPIRED | DENIED, "permission") => match self.reverify(until) {
                 // Being unable to ask is not proof that the session is gone.
                 Err(lost) if lost != UNSURE && reason(lost).is_none() => lost,
                 _ => error,
@@ -1255,6 +1380,7 @@ impl<S: Source> Broker<S> {
         };
         if reason(error).is_none() {
             held(&self.fatal).get_or_insert(error);
+            held(&self.grants.ready).clear();
             return Err(error);
         }
         // byte_limit at "budget" is the end of the budget. At "scope" the rest is kept for the
@@ -1305,14 +1431,22 @@ impl<S: Source> Broker<S> {
         self.finish(false)
     }
 
-    /// Before a Play starts: what its request chose goes to the private cache, in its order. The
-    /// engine still asks for each asset afterwards, and each is granted again then.
+    /// Rotate only within a tier. Adjacent Windows process IDs commonly differ by four.
+    fn warm_order(&self, ids: Vec<u64>, pid: u32) -> Vec<u64> {
+        let mut ids = self.ordered(ids);
+        let offset = pid.wrapping_mul(0x9e37_79b9).rotate_right(16) as usize;
+        for group in ids.chunk_by_mut(|a, b| self.scope.tier(*a) == self.scope.tier(*b)) {
+            group.rotate_left(offset % group.len());
+        }
+        ids
+    }
+
     fn warm(&self, limit: Duration) {
         if !self.store.keeps() {
             return;
         }
         let ahead = self.scope.ids().filter(|&id| self.rest == Rest::All || chosen(&self.scope, self.wide, id)).collect();
-        self.each(&self.ordered(ahead), Instant::now() + limit);
+        self.each(&self.warm_order(ahead, std::process::id()), Instant::now() + limit);
     }
 
     // The last question of a request. One that gets no answer is asked again, briefly: a lost
@@ -1325,7 +1459,7 @@ impl<S: Source> Broker<S> {
         let until = Instant::now() + WINDOW;
         let mut wait = self.pace / 2;
         for last in [false, false, false, true] {
-            match self.retry(until, || self.source.check(true)) {
+            match self.retry(until, |_| self.source.check(true)) {
                 Err(UNSURE) if !last => std::thread::sleep(wait),
                 Err(UNSURE) => break,
                 other => return other,
@@ -1352,6 +1486,8 @@ impl<S: Source> Broker<S> {
             cache: self.store.label(),
             contexts: [self.contexts[0].load(Ordering::Relaxed), self.contexts[1].load(Ordering::Relaxed)],
             chosen: [self.scope.chosen.instances, self.scope.chosen.scripts, self.scope.chosen.followed],
+            grants: [self.grants.calls.load(Ordering::Relaxed), self.grants.hits.load(Ordering::Relaxed),
+                self.store.network.limited.load(Ordering::Relaxed)],
             ..Default::default()
         };
         let outcomes = held(&self.outcomes);
@@ -1442,14 +1578,14 @@ impl<S: Source> Deliver for Broker<S> {
 /// Why an image a capture shows is missing, as this run's report names it, or "pending" while it
 /// is being fetched. None when it was delivered, or when nothing has asked for it. It only reads.
 pub(crate) fn capture_reason(id: u64) -> Option<&'static str> {
-    LIVE.get()?.assets.state(id)
+    current()?.assets.state(id)
 }
 
 /// Images a capture shows. Asked for from now on, they pass ahead of the lazy assets and may
 /// spend what is kept for the interface: one that waits for bytes goes on at once. Nothing is
 /// fetched here and no id enters the scope. Told before the capture draws, none is refused first.
 pub(crate) fn prioritize_visible(ids: &[u64]) {
-    if let Some(channel) = LIVE.get() {
+    if let Some(channel) = current() {
         channel.assets.prefer(ids);
     }
 }
@@ -1462,9 +1598,16 @@ struct Channel {
     token: blake3::Hash,
     turns: Gate,
     open: AtomicUsize,
+    closed: AtomicBool,
 }
 
-static LIVE: OnceLock<Channel> = OnceLock::new();
+// The engine resolver passes an id but no run identity. Never rebind it to
+// another account. Only the guest workers are eligible for process reuse.
+static LIVE: OnceLock<Weak<Channel>> = OnceLock::new();
+
+fn current() -> Option<Arc<Channel>> {
+    LIVE.get()?.upgrade().filter(|channel| !channel.closed.load(Ordering::Acquire))
+}
 
 fn token() -> String {
     use std::hash::{BuildHasher, RandomState};
@@ -1474,7 +1617,7 @@ fn token() -> String {
 
 fn resolve(id: u64) -> Result<String, kiu_mesh::fetch::FetchError> {
     let refused = |why: &str| kiu_mesh::fetch::FetchError::Account(why.into());
-    let channel = LIVE.get().ok_or_else(|| refused(OUTSIDE))?;
+    let channel = current().ok_or_else(|| refused(OUTSIDE))?;
     if let Some(why) = channel.assets.refusal(id) {
         return Err(refused(why));
     }
@@ -1510,11 +1653,15 @@ fn asked(head: &[u8], channel: &Channel) -> Option<u64> {
 }
 
 fn answer(mut stream: TcpStream, channel: &Channel) {
-    let _ = stream.set_read_timeout(Some(REQUEST));
+    let until = Instant::now() + REQUEST;
     let _ = stream.set_write_timeout(Some(TRANSFER));
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
     while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
         match stream.read(&mut chunk) {
             Ok(count) if count > 0 && head.len() + count <= 8192 => head.extend_from_slice(&chunk[..count]),
             _ => return,
@@ -1522,11 +1669,18 @@ fn answer(mut stream: TcpStream, channel: &Channel) {
     }
     let outcome = match asked(&head, channel) {
         Some(id) => {
-            let _turn = channel.turns.enter(channel.assets.urgent(id));
-            channel.assets.deliver(id)
+            let deadline = Instant::now() + Duration::from_secs(8);
+            match channel.turns.acquire(channel.assets.urgent(id), Some(deadline)) {
+                None => Err(cache::BUSY),
+                Some(_) if channel.closed.load(Ordering::Acquire) => return,
+                Some(_turn) => channel.assets.deliver(id),
+            }
         }
         None => Err(OUTSIDE),
     };
+    if channel.closed.load(Ordering::Acquire) {
+        return;
+    }
     let (code, body) = match outcome {
         Ok(body) => (200, body),
         Err(error) => (http_code(error), Vec::new()),
@@ -1540,19 +1694,20 @@ fn answer(mut stream: TcpStream, channel: &Channel) {
 
 fn serve(listener: TcpListener) {
     for stream in listener.incoming() {
+        let Some(channel) = current() else { break };
         let Ok(stream) = stream else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
-        let Some(channel) = LIVE.get() else { continue };
         // The engine's stores open a few dozen connections at most. More are not the engine's.
         if channel.open.fetch_add(1, Ordering::AcqRel) >= 64 {
             channel.open.fetch_sub(1, Ordering::AcqRel);
             continue;
         }
+        let worker = channel.clone();
         let started = std::thread::Builder::new().name("asset-auth".into()).spawn(move || {
-            answer(stream, channel);
-            channel.open.fetch_sub(1, Ordering::AcqRel);
+            answer(stream, &worker);
+            worker.open.fetch_sub(1, Ordering::AcqRel);
         });
         if started.is_err() {
             channel.open.fetch_sub(1, Ordering::AcqRel);
@@ -1564,6 +1719,23 @@ fn serve(listener: TcpListener) {
 pub struct Live {
     broker: Arc<Broker<Studio>>,
     options: Options,
+    channel: Arc<Channel>,
+    address: std::net::SocketAddr,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.channel.closed.store(true, Ordering::Release);
+        held(&self.broker.fatal).get_or_insert(CHANNEL);
+        held(&self.broker.grants.ready).clear();
+        // Wake accept without a polling loop on every frame.
+        if let Some(server) = self.server.take()
+            && TcpStream::connect_timeout(&self.address, Duration::from_millis(250)).is_ok()
+        {
+            let _ = server.join();
+        }
+    }
 }
 
 impl Live {
@@ -1591,32 +1763,37 @@ impl Live {
 }
 
 pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> {
+    if LIVE.get().is_some() {
+        return Err(CHANNEL.into());
+    }
     let options = options(request)?;
     let scope = scope(doc, &options)?;
-    let studio = connect()?;
-    let store = cache::Cache::new(file, studio.principal, options.place)?.with(options.cache);
+    let (studio, store) = connect(file, &options)?;
     let broker = Arc::new(Broker::new(studio, store, scope, None).with(&options, true));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| CHANNEL)?;
-    let port = listener.local_addr().map_err(|_| CHANNEL)?.port();
+    let address = listener.local_addr().map_err(|_| CHANNEL)?;
+    let port = address.port();
     let token = token();
-    let channel = Channel {
+    let channel = Arc::new(Channel {
         assets: broker.clone(),
         base: format!("http://127.0.0.1:{port}/{token}/"),
         token: blake3::hash(token.as_bytes()),
         turns: Gate::new(WORKERS),
         open: AtomicUsize::new(0),
-    };
-    if LIVE.set(channel).is_err() {
+        closed: AtomicBool::new(false),
+    });
+    if LIVE.set(Arc::downgrade(&channel)).is_err() {
         return Err(CHANNEL.into());
     }
-    std::thread::Builder::new().name("asset-auth".into()).spawn(move || serve(listener)).map_err(|_| CHANNEL)?;
+    let server = std::thread::Builder::new().name("asset-auth".into()).spawn(move || serve(listener)).map_err(|_| CHANNEL)?;
+    let live = Live { broker, options, channel, address, server: Some(server) };
     // Ids outside the saved place are refused, and the engine never holds a signed address.
     kiu_mesh::fetch::set_cloud_asset_resolver(resolve);
-    broker.warm(options.timeout);
-    if let Some(error) = broker.fatal() {
+    live.broker.warm(live.options.timeout);
+    if let Some(error) = live.broker.fatal() {
         return Err(error.into());
     }
-    Ok(Live { broker, options })
+    Ok(live)
 }
 
 fn selection(request: &Value) -> Result<Option<BTreeSet<u64>>, String> {
@@ -1660,8 +1837,7 @@ pub fn seed(request: &Value) -> Result<Value, String> {
         return Err("seed_assets: none of the ids is a static asset of the saved place".into());
     }
     let outside: Vec<u64> = wanted.iter().flatten().copied().filter(|&id| !scope.names(id)).collect();
-    let studio = connect()?;
-    let mut store = cache::Cache::new(file, studio.principal, options.place)?.with(options.cache);
+    let (studio, mut store) = connect(file, &options)?;
     store.require_disk()?;
     let broker = Broker::new(studio, store, scope, Some(Instant::now() + options.timeout)).with(&options, false);
     for id in outside {
@@ -1684,7 +1860,6 @@ mod tests {
     use kiu_core::{InstanceBuilder, Variant, WeakDom};
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
 
     const HASH: &str = "0123456789abcdef0123456789abcdef";
     const SOUND: &[u8] = b"OggS synthetic sound fixture";
@@ -1706,7 +1881,7 @@ mod tests {
             (self.check)(verify)
         }
 
-        fn grant(&self, id: u64, _: Duration, _: Option<u64>) -> Checked<String> {
+        fn grant(&self, id: u64, _: Duration, _: Option<u64>, _: &Arc<cache::Permit>) -> Checked<String> {
             (self.grant)(id)
         }
 
@@ -1732,7 +1907,7 @@ mod tests {
             self.edits
         }
 
-        fn grant(&self, id: u64, _: Duration, place: Option<u64>) -> Checked<String> {
+        fn grant(&self, id: u64, _: Duration, place: Option<u64>, _: &Arc<cache::Permit>) -> Checked<String> {
             (self.grant)(id, place)
         }
 
@@ -2057,7 +2232,7 @@ mod tests {
         assert_eq!(run("one.rbxl", 8, false).1.hits, 0);
         assert_eq!(run("two.rbxl", 7, false).1.hits, 0);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
-        // A hit never skips the grant.
+        // Each run, including a cache hit, starts with a grant request.
         assert_eq!(grants.load(Ordering::SeqCst), 5);
         let stored = fs::read_dir(root.join(".studio-workflow/private-play-assets-v2")).unwrap()
             .map(|entry| fs::read(entry.unwrap().path()).unwrap()).collect::<Vec<_>>().concat();
@@ -2199,6 +2374,22 @@ mod tests {
     }
 
     #[test]
+    fn the_public_list_is_limited_to_twenty_without_losing_retry_ids() {
+        let root = workspace();
+        let source = Fake { check: signed_in, grant: granted, content: offline };
+        let broker = open(source, &root.join("one.rbxl"), 7, sounds(1..=37), true, Instant::now());
+        let report = reported(&broker.batch().unwrap());
+        let listed = report["asset_report"]["failed"].as_array().unwrap();
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[19]["id"], 20);
+        assert_eq!(report["asset_report"]["failed_truncated"], true);
+        assert_eq!(report["asset_failures"].as_array().unwrap().len(), 37);
+        assert_eq!(report["asset_report"]["broker"]["grant_requests"], 0);
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rate_limits_pause_and_ask_again_before_an_asset_is_given_up() {
         let root = workspace();
         let sent = Mutex::new(BTreeMap::<u64, u32>::new());
@@ -2218,6 +2409,7 @@ mod tests {
         let report = reported(&access);
         assert_eq!(report["asset_access"]["authorized"], 1);
         assert_eq!(report["asset_access"]["reasons"]["http_429"]["count"], 1);
+        assert_eq!(report["asset_report"]["broker"]["http_429"], ATTEMPTS + 2);
         assert_eq!(report["asset_failures"], json!([{"id":2,"reason":"http_429"}]));
         fs::remove_dir_all(root).unwrap();
     }
@@ -2689,8 +2881,9 @@ mod tests {
         let (ahead, answers, grants, report) = run("one.rbxl", chosen, &[301, 101, 204, 201, 999]);
         assert_eq!(ahead, (101..=125).chain(201..=207).collect::<Vec<u64>>());
         assert_eq!(answers, [Err(NOT_SELECTED), Ok(size), Err(DENIED), Ok(size), Err(OUTSIDE)]);
-        // The engine is granted each asset again. What the request left out costs no question.
-        assert_eq!(grants, 32 + 3);
+        // The warm grants and the final refusals both last for this run.
+        assert_eq!(grants, 32);
+        assert_eq!(report["asset_report"]["broker"], json!({"grant_requests":32,"grant_hits":2,"http_429":0}));
         assert_eq!(report["asset_access"], json!({
             "scope":"saved_static","authorized":30,"cache_hits":0,"downloaded":30,"bytes":30 * size,"total":32,"failed":2,
             "complete":false,"truncated":false,
@@ -2813,14 +3006,14 @@ mod tests {
         assert_eq!(answers, [Ok(SOUND.to_vec()), Err(DENIED), Err(DENIED), Ok(SOUND.to_vec())]);
         // One confirmation serves the whole run, and what the place refused is not asked for again.
         assert_eq!(confirmations, 1);
-        assert_eq!(*held(&sent), [(1, None), (1, Some(PLACE)), (2, None), (2, Some(PLACE)), (1, None), (1, Some(PLACE))]);
-        assert_eq!(report["asset_report"]["place_context"], json!({"asked":3,"authorized":2}));
+        assert_eq!(*held(&sent), [(1, None), (1, Some(PLACE)), (2, None), (2, Some(PLACE))]);
+        assert_eq!(report["asset_report"]["place_context"], json!({"asked":2,"authorized":1}));
         assert_eq!(report["asset_failures"], json!([{"id":2,"reason":"http_403"}]));
         assert!(!report.to_string().contains(&PLACE.to_string()));
         // Roblox says the account does not edit that experience: the place is never named.
         let (answers, confirmations, report) = run("two.rbxl", Ok(None));
         assert_eq!((answers, confirmations), (refused(), 1));
-        assert_eq!(*held(&sent), [(1, None), (2, None), (2, None), (1, None)]);
+        assert_eq!(*held(&sent), [(1, None), (2, None)]);
         assert_eq!(report["asset_report"]["place_context"], json!({"asked":0,"authorized":0}));
         // No answer is not a confirmation. It is asked a few times, then no more.
         let (answers, confirmations, report) = run("three.rbxl", Err(UNSURE));
@@ -2869,7 +3062,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_request_chose_is_stored_before_the_play_and_granted_again_when_asked() {
+    fn warm_grants_are_reused_only_within_the_play_that_requested_them() {
         let root = workspace();
         let (grants, downloads) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let source = || counting(&grants, &downloads);
@@ -2882,7 +3075,7 @@ mod tests {
         assert_eq!(broker.state(2), Some("http_404"));
         assert_eq!(broker.deliver(1).unwrap(), SOUND);
         assert_eq!(broker.deliver(4).unwrap(), SOUND);
-        assert_eq!(counted(), (5, 3));
+        assert_eq!(counted(), (4, 3));
         let access = broker.finish(true).unwrap();
         // Stored ahead by this request, so a download and not a hit.
         assert_eq!((access.total, access.failed, access.hits, access.bytes, access.read), (4, 1, 0, 3 * SOUND.len(), SOUND.len()));
@@ -2892,18 +3085,95 @@ mod tests {
         let mut everything = Broker::new(source(), cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap(), tiered(6, 3), None);
         everything.rest = Rest::All;
         everything.warm(Duration::from_secs(60));
-        assert_eq!(counted(), (5 + 6, 3 + 2));
+        assert_eq!(counted(), (4 + 6, 3 + 2));
         drop(everything);
         let loose = Broker::new(source(), cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap().with(cache::Policy::Off), tiered(6, 3), None);
         loose.warm(Duration::from_secs(60));
-        assert_eq!(counted(), (11, 5));
+        assert_eq!(counted(), (10, 5));
         // A time limit that is over leaves the chosen for when the engine asks.
         let late = Broker::new(source(), cache::Cache::new(&root.join("two.rbxl"), 7, None).unwrap(), tiered(6, 3), None);
         late.warm(Duration::ZERO);
-        assert_eq!((counted(), late.state(1)), ((11, 5), Some("time_limit")));
+        assert_eq!((counted(), late.state(1)), ((10, 5), Some("time_limit")));
         assert_eq!(late.deliver(1).unwrap(), SOUND);
         assert_eq!(late.state(1), None);
         drop((loose, late));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_deliveries_use_one_grant_and_one_copy_in_a_run() {
+        let root = workspace();
+        let (grants, downloads) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let broker = open(counting(&grants, &downloads), &root.join("one.rbxl"), 7, assets(), false, soon());
+        let ready = std::sync::Barrier::new(5);
+        std::thread::scope(|threads| {
+            for _ in 0..5 {
+                threads.spawn(|| {
+                    ready.wait();
+                    assert_eq!(broker.deliver(12).unwrap(), SOUND);
+                });
+            }
+        });
+        assert_eq!((grants.load(Ordering::Relaxed), downloads.load(Ordering::Relaxed)), (1, 1));
+        let access = broker.finish(true).unwrap();
+        assert_eq!(access.grants, [1, 4, 0]);
+        assert_eq!((access.total, access.bytes, access.read), (1, SOUND.len(), 4 * SOUND.len()));
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rotating_warm_work_keeps_the_priority_order() {
+        let root = workspace();
+        let source = Fake { check: signed_in, grant: granted, content: offline };
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        let broker = Broker::new(source, store, tiered(32, 16), None);
+        let order = |pid| broker.warm_order((1..=32).rev().collect(), pid);
+        let mut ids = order(4);
+        assert_ne!(ids, order(8));
+        assert!(ids[..16].iter().all(|id| *id <= 16));
+        ids.sort();
+        assert_eq!(ids, (1..=32).collect::<Vec<_>>());
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_warm_content_requires_a_new_grant_and_cannot_bypass_a_refusal() {
+        let root = workspace();
+        let grants = AtomicUsize::new(0);
+        let source = Fake {
+            check: signed_in,
+            grant: |_: u64| if grants.fetch_add(1, Ordering::Relaxed) == 0 { Ok(reply()) } else { Err(DENIED) },
+            content: sound,
+        };
+        let broker = open(source, &root.join("one.rbxl"), 7, assets(), false, soon());
+        assert_eq!(broker.deliver(12).unwrap(), SOUND);
+        let entries = fs::read_dir(root.join(".studio-workflow/private-play-assets-v2")).unwrap();
+        let slot = entries.flatten().map(|entry| entry.path())
+            .find(|p| p.extension().is_some_and(|kind| kind == "bin")).unwrap();
+        fs::write(slot, b"damaged").unwrap();
+        assert_eq!(broker.deliver(12), Err(DENIED));
+        assert_eq!(grants.load(Ordering::Relaxed), 2);
+        assert!(held(&broker.grants.ready).is_empty());
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lost_account_invalidates_the_ready_grants() {
+        let root = workspace();
+        let source = Fake {
+            check: |verify: bool| if verify { Err(REVOKED) } else { Ok(()) },
+            grant: granted,
+            content: sound,
+        };
+        let broker = open(source, &root.join("one.rbxl"), 7, assets(), false, soon());
+        assert_eq!(broker.deliver(12).unwrap(), SOUND);
+        assert_eq!(broker.confirm(), Err(REVOKED));
+        assert!(held(&broker.grants.ready).is_empty());
+        assert_eq!(broker.deliver(12), Err(REVOKED));
+        drop(broker);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2946,6 +3216,16 @@ mod tests {
         assert_eq!((lazy.state(1), lazy.state(2)), (None, Some("http_401")));
         drop(lazy);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_timed_out_urgent_turn_releases_its_priority() {
+        let gate = Gate::new(1);
+        let busy = gate.enter(false);
+        assert!(gate.acquire(true, Some(Instant::now())).is_none());
+        assert_eq!(*held(&gate.state), (0, 0));
+        drop(busy);
+        assert_eq!(*held(&gate.state), (1, 0));
     }
 
     #[test]
@@ -2997,7 +3277,7 @@ mod tests {
         assert!(secret.len() == 64 && secret != token() && secret.bytes().all(|b| b.is_ascii_hexdigit()));
         let channel = Channel {
             assets: broker.clone(), base: String::new(), token: blake3::hash(secret.as_bytes()),
-            turns: Gate::new(2), open: AtomicUsize::new(0),
+            turns: Gate::new(2), open: AtomicUsize::new(0), closed: AtomicBool::new(false),
         };
         assert_eq!(asked(format!("GET /{secret}/12 HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(), &channel), Some(12));
         for line in [format!("GET /{secret}x/12 HTTP/1.1"), "GET /12 HTTP/1.1".to_string(), format!("POST /{secret}/12 HTTP/1.1"),

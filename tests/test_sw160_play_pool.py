@@ -1,0 +1,354 @@
+"""Disposable check sessions and bounded mock worker pipes."""
+
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from studioworkflow import play_pool, play_pool_scripts, play_process, playtest
+
+if __package__:
+    from .test_playtest import _NativePlay
+else:
+    from test_playtest import _NativePlay
+
+
+class CheckContracts(unittest.TestCase):
+    def test_reject_effects_before_preparing_sources(self):
+        prepare = mock.Mock()
+        for fields in ({"profile_dir": "data"}, {"seed": []}, {"reset_profile": True}, {"allow_http": True},
+                       {"asset_auth": "studio"}, {"asset_account": "studio"}, {"perf": True}, {"user": 1},
+                       {"players": [None, "Visitor"]}, {"steps": [{"capture": True}]},
+                       {"force": 1}, {"force": "true"}, {"capture_dir": "output"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                playtest.Job({"file": "p.rbxl", "mode": "check", **fields}, prepare=prepare)
+        prepare.assert_not_called()
+
+    def test_check_requires_explicit_confirmation_and_reconciles_console(self):
+        request = {"file": "p.rbxl", "mode": "check", "_binary": "unused", "force": True}
+        with mock.patch.object(playtest, "studio_folder", return_value=None), \
+                mock.patch.object(play_process, "run") as call:
+            report = {"ok": True, "stopped": "steps done"}
+            call.return_value = subprocess.CompletedProcess([], 0, json.dumps(report), "")
+            with self.assertRaisesRegex(RuntimeError, "render-free"):
+                playtest.play_test(request)
+            payload = json.loads(call.call_args.kwargs["input"])
+            self.assertNotIn("file", payload)
+            self.assertIs(payload["private_guest_v1"]["force"], True)
+            report.update(mode="check", problems={"errors": 1})
+            call.return_value = subprocess.CompletedProcess([], 0, json.dumps(report), "")
+            self.assertFalse(playtest.play_test(request)["ok"])
+            report.update(problems={}, probe={"finished": False})
+            call.return_value = subprocess.CompletedProcess([], 0, json.dumps(report), "")
+            self.assertFalse(playtest.play_test(dict(request, probe="true"))["ok"])
+
+    def test_verdict_counts_all_devices_and_caps_samples(self):
+        report = {"ok": True, "log": "report.json", "visual": {"captures": [{"path": str(i)} for i in range(10)]},
+                  "runs": [{"ok": True, "error_count": 9, "errors": [{"message": "A\ntrace"}]},
+                           {"ok": False, "device": "phone", "failed_step": 2, "problems": {
+                               "errors": 5, "groups": [{"level": "error", "message": "B" * 999}] * 5}}]}
+        answer = playtest.verdict(report)
+        self.assertFalse(answer["ok"])
+        self.assertEqual(answer["error_count"], 14)
+        self.assertEqual(answer["failed_step"], 2)
+        self.assertEqual(answer["failed_device"], "phone")
+        self.assertEqual(answer["png"], ["0", "1", "2"])
+        self.assertEqual(answer["log"], "report.json")
+        self.assertEqual(len(answer["errors"]), 3)
+        self.assertEqual(answer["errors"][0]["message"], "A")
+        self.assertLessEqual(len(answer["errors"][1]["message"]), 160)
+        self.assertNotIn("runs", answer)
+
+    def test_legacy_cache_is_bounded_and_not_used_for_support(self):
+        with tempfile.TemporaryDirectory() as root:
+            area = playtest.CaptureArea(Path(root) / ".studio-workflow" / "captures")
+            area.assets.mkdir(parents=True)
+            for n in range(90):
+                (area.assets / str(n)).touch()
+            with mock.patch.object(playtest, "_plain", wraps=playtest._plain) as check:
+                area.inspect()
+                area.inspect()
+                self.assertLess(check.call_count, 85)
+            request = {"file": "p.rbxl", "capture_dir": str(area.captures / "run-12345678")}
+            payload = json.loads(playtest._private_guest(request, json.dumps(request)))
+            self.assertEqual(payload, {"private_guest_v1": request})
+
+
+class PoolContracts(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.binary = self.root / "mock"
+        self.binary.touch()
+        self.place = self.root / "input.rbxl"
+        self.place.touch()
+        self.request = {"file": str(self.place), "mode": "check"}
+        self.env = {"TMPDIR": "scratch"}
+        self.enterContext(mock.patch.object(play_pool, "_workers", []))
+        self.enterContext(mock.patch.object(play_pool, "_support", {}))
+        self.enterContext(mock.patch.object(play_pool, "_large", return_value=False))
+        self.enterContext(mock.patch.object(play_pool._Worker, "close"))
+        self.enterContext(mock.patch.object(play_pool.threading, "Timer"))
+        self.addCleanup(play_pool.close_idle)
+        self.job = SimpleNamespace(workspace=self.root, result=None, lock=threading.Lock(), _io_ready=threading.Event(),
+                                   raise_if_cancelled=mock.Mock())
+
+    def dispatch(self):
+        return play_pool.run(self.job, [str(self.binary)], self.request, json.dumps(self.request),
+                             time.monotonic() + 10, self.env)
+
+    def key(self, **fields):
+        return play_pool._key(self.root, str(self.binary), dict(self.request, **fields), self.env)
+
+    def test_isolation_and_invalidation(self):
+        first = self.key()
+        self.assertNotEqual(first, self.key(mode="play"))
+        for fields in ({"asset_auth": "studio"}, {"asset_account": "studio"}, {"profile_dir": "profile"},
+                       {"allow_http": True}, {"seed": []}, {"perf": True}, {"replication_v1": {}}):
+            self.assertIsNone(self.key(**fields))
+        self.binary.write_bytes(b"new version")
+        self.assertNotEqual(first, self.key())
+
+    def test_capacity_and_expiry(self):
+        key = self.key()
+        a, b = play_pool._take(key), play_pool._take(key)
+        self.assertIsNotNone(b)
+        self.assertIsNone(play_pool._take(key))
+        play_pool._release(a, True)
+        stamp = a.used
+        self.assertIs(play_pool._take(key), a)
+        play_pool._expire(a, stamp)
+        self.assertIn(a, play_pool._workers)
+        play_pool._release(a, True)
+        play_pool._expire(a, a.used)
+        self.assertNotIn(a, play_pool._workers)
+        play_pool._release(b, False)
+
+    def test_guest_support_survives_recycling_but_offline_never_uses_it(self):
+        key = self.key(mode="play")
+        with play_pool.guest_support(key, self.env) as first:
+            path = Path(first["SW_PLAY_GUEST_SUPPORT"])
+        self.assertTrue(path.is_dir())
+        with play_pool.guest_support(key, self.env) as second:
+            self.assertEqual(first, second)
+            play_pool._discard_support(key, play_pool._support[key])
+            self.assertTrue(path.is_dir())
+        for excluded in (None, self.key()):
+            with play_pool.guest_support(excluded, self.env) as offline:
+                self.assertNotIn("SW_PLAY_GUEST_SUPPORT", offline)
+        play_pool._discard_support(key, play_pool._support[key])
+        self.assertFalse(path.exists())
+
+    def test_frames_are_bounded_and_exactly_one_line(self):
+        for data in (b'{}', b'{}\n{}\n', b'{"a":100}\n', b'\xff\n'):
+            with self.assertRaises(ValueError):
+                play_pool._line(SimpleNamespace(stdout=io.BytesIO(data)), 8)
+        self.assertEqual(play_pool._line(SimpleNamespace(stdout=io.BytesIO(b'{}\n')), 3), {})
+
+    def test_startup_can_fall_back_but_not_an_uncertain_execution(self):
+        with mock.patch.object(play_pool._Worker, "start", return_value=False):
+            self.assertIs(self.dispatch(), False)
+        self.assertFalse(play_pool._workers)
+
+        def started(worker, *args):
+            worker.process = mock.Mock()
+            worker.process.poll.return_value = None
+            return True
+
+        with mock.patch.object(play_pool._Worker, "start", started), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.side_effect = subprocess.TimeoutExpired("play_test", 1)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.dispatch()
+            self.assertFalse(play_pool._workers)
+            exchange.side_effect = None
+            exchange.return_value = {"seq": 2, "retire": False, "result": {"ok": True}}
+            with self.assertRaises(play_process.MissingReport):
+                self.dispatch()
+            self.assertFalse(play_pool._workers)
+            exchange.return_value = {"seq": 1, "retire": True, "result": {"ok": False}}
+            self.assertEqual(self.dispatch()[0], 0)
+            self.assertFalse(play_pool._workers)
+
+    def test_cancel_wakes_only_its_active_exchange(self):
+        worker = play_pool._Worker(self.key())
+        worker.process = mock.Mock()
+        self.job.cancelled = False
+        self.job.raise_if_cancelled = lambda: playtest.Job.raise_if_cancelled(self.job)
+        gate = threading.Event()
+
+        def read(_):
+            playtest.Job.cancel(self.job)
+            gate.wait(1)
+            return b""
+
+        worker.process.stdout.read.side_effect = read
+        try:
+            with self.assertRaises(playtest.Cancelled):
+                worker.exchange(self.job, None, time.monotonic() + 2)
+        finally:
+            gate.set()
+            worker.io.join(2)
+        self.assertFalse(worker.io.is_alive())
+        self.assertIsNone(self.job.process)
+        worker.process.kill.assert_not_called()
+
+
+class ScriptSnapshots(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.source = self.root / "studio" / "demo" / "Files"
+        self.name = Path("ServerScriptService/Main.legacy.luau")
+        self.file = self.source / self.name
+        self.file.parent.mkdir(parents=True)
+        self.file.write_bytes(b"before")
+        (self.file.parent / "Other.legacy.luau").write_bytes(b"constant")
+        self.job = SimpleNamespace(request={"local_scripts": str(self.source)}, workspace=self.root,
+                                   cancelled=False, raise_if_cancelled=mock.Mock(), result={"ok": True})
+        self.enterContext(mock.patch.object(play_pool_scripts, "_slots", {}))
+        self.enterContext(mock.patch.object(play_pool_scripts.threading, "Timer"))
+        self.addCleanup(self.expire)
+
+    def expire(self):
+        for key, slot in list(play_pool_scripts._slots.items()):
+            if slot is not None:
+                play_pool_scripts._expire(key, *slot)
+
+    def test_snapshot_only_copies_deltas_and_handles_same_size_same_mtime(self):
+        with play_pool_scripts.snapshot(self.job) as folder:
+            self.assertEqual((Path(folder) / self.name).read_bytes(), b"before")
+        inputs = play_pool_scripts.inputs
+        with mock.patch.object(inputs, "snapshot_scripts", wraps=inputs.snapshot_scripts) as copy:
+            with play_pool_scripts.snapshot(self.job) as same:
+                self.assertEqual(same, folder)
+            copy.assert_not_called()
+            stamp = self.file.stat()
+            self.file.write_bytes(b"edited")
+            os.utime(self.file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            with play_pool_scripts.snapshot(self.job) as changed:
+                self.assertEqual(changed, folder)
+                self.assertEqual((Path(changed) / self.name).read_bytes(), b"edited")
+            self.assertEqual(copy.call_args.args[-1], ["Files/" + self.name.as_posix()])
+            self.file.unlink()
+            with play_pool_scripts.snapshot(self.job) as rebuilt:
+                self.assertFalse((Path(rebuilt) / self.name).exists())
+
+    def test_parallel_and_authenticated_snapshots_never_share_or_overwrite(self):
+        with play_pool_scripts.snapshot(self.job) as held:
+            self.file.write_bytes(b"edited")
+            with play_pool_scripts.snapshot(self.job) as concurrent:
+                self.assertNotEqual(held, concurrent)
+                self.assertEqual((Path(held) / self.name).read_bytes(), b"before")
+                self.assertEqual((Path(concurrent) / self.name).read_bytes(), b"edited")
+        self.job.request["asset_auth"] = "studio"
+        with play_pool_scripts.snapshot(self.job) as account:
+            self.assertNotEqual(held, account)
+        self.assertFalse(Path(account).exists())
+        self.job.request.pop("asset_auth")
+        with self.assertRaisesRegex(RuntimeError, "interrupted"), play_pool_scripts.snapshot(self.job):
+            raise RuntimeError("interrupted")
+        self.assertFalse(Path(held).exists())
+        self.assertFalse(play_pool_scripts._slots)
+
+
+class NativeResidentCheck(_NativePlay):
+    def setUp(self):
+        super().setUp()
+        self.place = self.root / "case.rbxlx"
+        self.place.write_text(
+            '<roblox version="4"><Item class="Workspace" referent="W"><Properties>'
+            '<string name="Name">Workspace</string></Properties></Item>'
+            '<Item class="ServerScriptService" referent="S"><Properties>'
+            '<string name="Name">ServerScriptService</string></Properties>'
+            '<Item class="Script" referent="M"><Properties><string name="Name">Main</string>'
+            '<ProtectedString name="Source">workspace:SetAttribute("N", 1)</ProtectedString>'
+            '</Properties></Item></Item></roblox>', encoding="utf-8")
+        self.addCleanup(play_pool.close_idle, self.root)
+
+    def check(self, **options):
+        job = playtest.Job({"file": str(self.place), "_binary": str(self.binary), "mode": "check",
+                            "seconds": 1, **options}, workspace=self.root)
+        if not job.wait(90):
+            job.cancel()
+            self.assertTrue(job.wait(5))
+            self.fail("resident check did not finish")
+        self.assertIsNone(job.error)
+        self.assertTrue(job.result["ok"], job.result)
+        self.assertNotIn("visual", job.result)
+        return job.result
+
+    def test_reuse_bypass_and_same_size_replacement(self):
+        first = self.check()
+        self.assertFalse(first["place_cache_hit"])
+        self.assertTrue(self.check()["reused"])
+        self.assertNotIn("reused", self.check(force=True))
+        self.assertNotIn("reused", self.check(seconds=2))
+        before = self.place.stat()
+        data = self.place.read_bytes().replace(b'"N", 1', b'"N", 2')
+        self.place.write_bytes(data)
+        os.utime(self.place, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertFalse(self.check(seconds=2)["place_cache_hit"])
+
+    def test_overlay_content_invalidates_cached_check_with_same_size_and_mtime(self):
+        folder = self.root / "studio" / "case" / "Files"
+        name = "ServerScriptService/Main.legacy.luau"
+        script = folder / name
+        script.parent.mkdir(parents=True)
+        script.write_bytes(b'workspace:SetAttribute("N", 1)')
+        options = {"local_scripts": str(folder)}
+        key = (folder, True)
+
+        def release_snapshot():
+            with play_pool_scripts._lock:
+                slot = play_pool_scripts._slots.get(key)
+            if slot is not None:
+                slot[1].cancel()
+                play_pool_scripts._expire(key, *slot)
+
+        self.addCleanup(release_snapshot)
+        first = self.check(**options)
+        self.assertIs(first["place_cache_hit"], False)
+        self.assertNotIn("reused", first)
+        self.assertEqual(first["local_scripts"]["same"], 1)
+        directory, _ = play_pool_scripts._slots[key]
+        self.assertIs(self.check(**options)["reused"], True)
+
+        before = script.stat()
+        script.write_bytes(b'workspace:SetAttribute("N", 2)')
+        os.utime(script, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = script.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        updated = self.check(**options)
+        self.assertIs(play_pool_scripts._slots[key][0], directory)
+        self.assertIs(updated["place_cache_hit"], True)
+        self.assertNotIn("reused", updated)
+        self.assertEqual(updated["local_scripts"]["changed"], [name])
+        repeated = self.check(**options)
+        self.assertIs(repeated["reused"], True)
+        self.assertEqual(repeated["local_scripts"], updated["local_scripts"])
+
+        without_overlay = self.check()
+        self.assertIs(without_overlay["place_cache_hit"], True)
+        self.assertNotIn("reused", without_overlay)
+        self.assertNotIn("local_scripts", without_overlay)
+
+    def test_overlay_updates_and_is_removed_between_sessions(self):
+        folder = self.root / "Files"
+        script = folder / "ServerScriptService" / "Main.legacy.luau"
+        script.parent.mkdir(parents=True)
+        probe = 'workspace:GetAttribute("N")'
+        for value in (2, 3):
+            script.write_text(f'workspace:SetAttribute("N", {value})', encoding="utf-8")
+            result = self.check(local_scripts=str(folder), probe=probe)
+            self.assertEqual(result["probe"]["value"], value)
+            self.assertNotIn("reused", result)
+        final = self.check(probe=probe)
+        self.assertTrue(final["place_cache_hit"])
+        self.assertEqual(final["probe"]["value"], 1)
+        self.assertNotIn("local_scripts", final)

@@ -4,7 +4,7 @@ from functools import lru_cache
 import hashlib
 from pathlib import Path
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 
@@ -22,4 +22,5 @@ def code_fingerprint() -> str:
 
 def code_identity() -> dict:
     import sys
-    return {"fingerprint": code_fingerprint(), "module_directory": str(PACKAGE_ROOT.parent), "python": sys.executable}
+    return {"version": __version__, "fingerprint": code_fingerprint(),
+            "module_directory": str(PACKAGE_ROOT.parent), "python": sys.executable}

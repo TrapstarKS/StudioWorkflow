@@ -1,6 +1,7 @@
 """1.3.0 MCP surface: asset preparation, compact reports with hints, the Studio state reader, an offline sync and
 a busy index. Disposable folders and mocked hosts only."""
 
+import io
 import json
 import os
 import sqlite3
@@ -8,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -462,7 +464,8 @@ class StudioStateTests(unittest.TestCase):
     def request(self, method, params):
         if method == "tools/list":
             return {"tools": [studio_tool("list_roblox_studios"), studio_tool("get_studio_state"),
-                              studio_tool("execute_luau", code={"type": "string"})]}
+                              studio_tool("execute_luau", code={"type": "string"}, datamodel_type={"type": "string"}),
+                              studio_tool("save_place"), studio_tool("close_place")]}
         self.assertEqual(method, "tools/call")
         name, arguments = params["name"], params["arguments"]
         if name == "list_roblox_studios":
@@ -489,28 +492,47 @@ class StudioStateTests(unittest.TestCase):
         self.assertEqual(self.probes, [{"studio_id": "studio-1"}] * len(replies))
         self.assertEqual(self.sent, [])
 
-    def test_an_ambiguous_state_is_refused_without_quoting_or_sending_anything(self):
+    def test_an_ambiguous_state_is_display_only_and_every_guard_reprobes(self):
         states = ("", "Studio is busy " + MARKER, "- Current Studio Mode: Edit", EDIT + "\n- Current Studio Mode: Play",
-                  "- Current Studio Mode: Edit\n- Available DataModels: Plugin", MARKER + ": Edit")
-        for state in states:
-            with self.subTest(state=state):
+                  "- Current Studio Mode: Edit\n- Available DataModels: Plugin", MARKER + ": Edit",
+                  "- Current Studio Mode: Play (Client)\n- Available DataModels: Client",
+                  EDIT + "\n" + MARKER * 300)
+        stderr = self.enterContext(mock.patch("sys.stderr", new_callable=io.StringIO))
+        for i, state in enumerate(states):
+            with self.subTest(case=i):
                 self.state = {"content": [{"type": "text", "text": state}]}
                 before = len(self.probes)
                 response = self.read()
-                self.assertIs(response.get("isError"), True)
-                message = response["content"][0]["text"]
-                self.assertTrue(message.startswith("ToolError: Cannot read get_studio_state"), message)
-                self.assertIn("was not verified", message)
-                self.assertNotIn(MARKER, message)
+                self.assertNotIn("isError", response)
+                diagnostic = json.loads(response["content"][0]["text"])
+                self.assertTrue(diagnostic["state_unparsed"])
+                self.assertLessEqual(len(diagnostic["state_raw"]), 4096)
+                self.assertNotIn(MARKER, json.dumps(response))
                 self.assertEqual(len(self.probes), before + 1)
+                for tool in ("execute_luau", "save_place", "close_place"):
+                    args = {"code": "mock", "datamodel_type": "Edit"} if tool == "execute_luau" else {}
+                    before = len(self.probes)
+                    blocked = call(self.game, "studio_call", tool=tool, arguments=args, confirm=True)
+                    self.assertIs(blocked.get("isError"), True)
+                    message = blocked["content"][0]["text"]
+                    self.assertTrue(message.startswith("ToolError: Cannot read get_studio_state"), message)
+                    self.assertIn("was not verified", message)
+                    self.assertNotIn(MARKER, json.dumps(blocked))
+                    self.assertEqual(len(self.probes), before + 1)
+        self.assertNotIn(MARKER, stderr.getvalue())
         self.assertEqual(self.sent, [])
 
     def test_a_state_of_another_place_is_refused(self):
-        self.state = {"content": [{"type": "text", "text": EDIT + "\n- Place ID: 8"}]}
-        response = self.read()
-        self.assertIs(response.get("isError"), True)
-        self.assertTrue(response["content"][0]["text"].startswith("ToolError:"))
-        self.assertEqual((len(self.probes), self.sent), (1, []))
+        for reply in ({"content": [{"type": "text", "text": EDIT + "\n- Place ID: 8"}]},
+                      {"content": [{"type": "text", "text": "- Mode: Play (Client)\n- Place ID: 8"}]},
+                      {"structuredContent": {"placeId": 8, "state": MARKER}}):
+            with self.subTest(reply=reply):
+                self.state = reply
+                response = self.read()
+                self.assertIs(response.get("isError"), True)
+                self.assertTrue(response["content"][0]["text"].startswith("ToolError:"))
+                self.assertNotIn(MARKER, json.dumps(response))
+        self.assertEqual((len(self.probes), self.sent), (3, []))
 
     def test_a_studio_error_is_reported_as_one(self):
         self.state = {"content": [{"type": "text", "text": "Studio is not ready"}], "isError": True}
@@ -520,6 +542,32 @@ class StudioStateTests(unittest.TestCase):
         self.assertTrue(message.startswith("ToolError:"), message)
         self.assertIn("Studio is not ready", message)
         self.assertEqual((len(self.probes), self.sent), (1, []))
+
+    def test_state_transport_errors_do_not_echo_response_bodies_to_mcp_or_logs(self):
+        stderr = self.enterContext(mock.patch("sys.stderr", new_callable=io.StringIO))
+        self.proxy.send = mock.Mock()
+        self.proxy.ready = threading.Condition()
+        self.proxy.timeout = 1
+
+        def request(method, params):
+            if params.get("name") == "get_studio_state":
+                return studio.StudioMCP.request(self.proxy, method, params)
+            return self.request(method, params)
+
+        self.proxy.request = request
+        failed = {"isError": True, "content": [{"type": "text", "text": "Studio is busy " + MARKER}]}
+        for body in ({"result": failed}, {"error": {"code": -32603, "message": MARKER}},
+                     {"result": {"content": [{"type": "text", "text": json.dumps(failed)}]}}):
+            with self.subTest(body=body):
+                line = json.dumps({"jsonrpc": "2.0", "id": 1, **body}).encode()
+                self.proxy.next_id, self.proxy.queued_bytes = 0, len(line)
+                self.proxy.lines = deque([line])
+                response = self.read()
+                self.assertTrue(response["isError"])
+                self.assertNotIn(MARKER, json.dumps(response))
+        self.assertEqual(self.proxy.send.call_count, 3)
+        self.assertNotIn(MARKER, stderr.getvalue())
+        self.assertEqual(self.sent, [])
 
 
 class StatusGame:

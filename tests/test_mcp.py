@@ -316,7 +316,7 @@ class SetupToolTests(unittest.TestCase):
         calls = []
         original_cli, original_game = mcp.run_cli, mcp.Game
         mcp.run_cli = lambda root, *arguments: calls.append((Path(root), arguments)) or {"workspace": str(root)}
-        mcp.Game = lambda root: FakeGame(root)
+        mcp.Game = FakeGame
         try:
             with tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory).resolve() / "My Cool Game"
@@ -336,7 +336,7 @@ class SetupToolTests(unittest.TestCase):
     def test_setup_from_another_folder_is_remembered_after_a_restart(self):
         original_cli, original_game = mcp.run_cli, mcp.Game
         mcp.run_cli = lambda root, *arguments: {"workspace": str(root)}
-        mcp.Game = lambda root: FakeGame(root)
+        mcp.Game = FakeGame
         try:
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()

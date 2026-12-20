@@ -2,13 +2,13 @@
 
 Both setup scripts run `python -I -m studioworkflow.prebuilt` in the checkout's virtual environment after upgrading Python code and before initializing the workspace. The installer never invokes Cargo. Set `STUDIOWORKFLOW_SKIP_BINARIES=1` to skip this step for plugin-only setup. The [manual setup guide](setup.md) covers the plugin and workspace.
 
-| Package target | 1.5.0 setup |
+| Package target | 1.6.0 setup |
 | --- | --- |
-| `windows-x64` | [1.5.0 for Windows x64](release-1.5.0.md). The installer pins SHA-256 for the ZIP and all four executables. |
+| `windows-x64` | [1.6.0 for Windows x64](release-1.6.0.md). Require matching SHA-256 pins for the ZIP and all four executables. |
 | `macos-arm64` | Local qualification only. No published pin or native validation yet |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
 
-The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. A missing release prints a warning and setup continues without downloading anything. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
+The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. For 1.6.0 on Windows x64, native setup stops if the pin is missing. Use a [reviewed manifest](#qualify-a-local-archive) and local ZIP until a published pin is available. Never reuse an older ZIP or older Play or Team Create executable as 1.6.0. On macOS, setup without a pin or supplied archive warns and continues with the plugin. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
 
 ## Install or repair
 
@@ -26,7 +26,7 @@ An install stages the archive and files on the same volume, then renames the com
 
 The installer limits downloads and local archives to 128 MiB and 256 entries, with 512 MiB total uncompressed and 256 MiB per tool. Put each tool at the ZIP root exactly once, stored or deflated. Use regular, unencrypted files. Include third-party notices in the release. Only the four named tools are extracted. Header checks expect AMD64 PE32+ executables on Windows or thin 64-bit Mach-O executables of the selected architecture on macOS. Setup sets Mac tools to mode `0755` and checks execute access. Keep platform security controls enabled.
 
-The legacy Windows v1.1.0 pin covers only the ZIP. An installer that supports that pin and the target-specific layout derives `checksums.json` from the verified archive. Protect the venv as trusted application code. Replacing both the receipt and a tool would defeat this legacy corruption check. The v1.2.0, v1.3.0 and v1.4.0 Windows manifests pin the ZIP and each of the four tools independently. Setup checks all four on reuse. Status probes may reuse up to eight file hashes by filesystem identity, size and timestamps. Binary selection for execution rehashes the requested tool.
+The legacy Windows v1.1.0 pin covers only the ZIP. An installer that supports that pin and the target-specific layout derives `checksums.json` from the verified archive. Protect the venv as trusted application code. Replacing both the receipt and a tool would defeat this legacy corruption check. The v1.2.0, v1.3.0, v1.4.0 and v1.5.0 Windows manifests pin the ZIP and each of the four tools independently. Setup checks all four on reuse. Status probes may reuse up to eight file hashes by filesystem identity, size and timestamps. Binary selection for execution rehashes the requested tool.
 
 ## Select a local executable
 
@@ -103,7 +103,7 @@ export STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256="${TRUSTED_MANIFEST_SHA256:?trust
 
 Keep the manifest available and both manifest variables set for the trial CLI and MCP server. Restart the trial server. Before any smoke test, confirm that all four effective paths are under `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/` and that each file's SHA-256 matches the approved manifest. Stop on any mismatch. A missing local installation must fail lookup. Use a temporary `--plugins-dir` for setup tests, never Studio's actual plugins folder. The ZIP is only needed during installation. Unset both manifest variables to return to published pins.
 
-For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.4.0 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.5.0 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
+For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.5.0 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.6.0 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
 
 ## Preparing a release
 

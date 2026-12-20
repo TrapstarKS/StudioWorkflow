@@ -40,9 +40,14 @@ Use the venv interpreter for `python` below. Reuse trusted build caches. Monitor
 | `studioworkflow/bridge.py` | SQLite state, search over the current files, the observed index, history, conflict checks and the authenticated HTTP protocol |
 | `studioworkflow/observer.luau` | The Studio plugin: observes scripts and writes them with editor-aware compare-and-swap. Setup injects the configuration into a local XML plugin |
 | `studioworkflow/mcp.py`, `studio_session.py` | The stdio MCP server and the Studio proxy's session, Play state and DataModel checks |
+| `studioworkflow/mcp_transport.py`, `mcp_health.py`, `mcp_jobs.py`, `studio_lifecycle.py` | Worker recovery, diagnostics, process-local job handles and per-place operation locks |
+| `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
+| `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
+| `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |
+| `tc/src/asset_auth.rs`, `asset_broker.rs`, `asset_cache.rs` | Per-run authorization, HTTP limits and private byte cache |
 | `studioworkflow/playtest.py`, `performance.py` | Play subprocess, cancellation, capture checks, workspace performance references and comparisons |
 | `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
@@ -60,6 +65,7 @@ A few things that are easy to break:
 - `connect(durable=False)` is only for what the observer reports. Handing out an operation or a package export, copies into `Files/` and user actions keep the full disk sync.
 - The plugin's 15-second inventory only compares scripts with what the bridge acknowledged, and yields after `INVENTORY_SLICE_SECONDS` of work. A lookup shared within one pass must not outlive it.
 - Use bounded waits and backoff for MCP. Preserve process birth and executable checks, including `mac_process.py`. A failed inspection cannot prove exit. A lost save response cannot justify another save or reconnect.
+- For [1.6.0](docs/release-1.6.0.md), compare like-for-like disposable Windows scenarios. Record cold and warm runs separately. Force fresh checks and exclude `reused: true` from execution timings. Report median Play time, open and close times and calls per save. Count direct writes and read-only checks separately. Report unmeasured cases explicitly.
 - Studio can expose the Edit DataModel while Play is running. Keep [Studio MCP edits](docs/studio.md#edit-during-a-studio-playtest) separate from bridge delivery. Never infer that saving or closing is safe from Edit availability alone.
 - Snapshot staging counts alone cannot prove chunk completion. Preserve session and epoch checks, Unicode collision rejection and rollback. Refresh cached file state only after a successful commit.
 - The authentication key stays outside the configuration file, and diagnostics never print the embedded plugin source.

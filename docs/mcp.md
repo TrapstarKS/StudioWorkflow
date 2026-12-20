@@ -37,8 +37,8 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 
 | Group | Tools |
 | --- | --- |
-| Session | `setup`, `update`, `status`, `studio` (open the right place, save, saved, close) |
-| Scripts | `search`, `read_script`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
+| Session | `setup`, `update`, `status`, `studio` (open the right place, save, saved, close, wait) |
+| Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
 | Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
@@ -57,12 +57,16 @@ Check `studioworkflow --version`, `studioworkflow --help` and the relevant subco
 
 | Operation | CLI | StudioWorkflow MCP |
 | --- | --- | --- |
+| [Health](#health-and-recovery) | `status --mode health` | `status` with `{"mode":"health"}`. Default MCP mode is `full`. |
+| [Batch reads and script events](workflow.md#read-several-scripts) | `read --batch -`, `place-diff [--since N]` | `read` or `read_script` with `paths`, `place_diff` with the previous `cursor` as `since`. |
+| [Guarded replacements](workflow.md#change-scripts) | `change --json -` | `change` with `edits`. Syntax is mandatory. Sync defaults on. Saving requires approval and `save: true, confirm: true`. |
+| [Render-free Play](play-test.md#check-a-local-file) | `play-test --file sample.rbxl --mode check --report verdict` | `play_test` with explicit `file`, `mode: "check"` and optional `report: "verdict"`. |
 | Separate headless Play | `play-test --file sample.rbxl` or `play-test --source saved --place demo` | `play_test` with `file` or `source: "saved"` and `place`. Supply the source explicitly to avoid default live access. |
 | Prepare authorized assets only | `seed-assets --file sample.rbxl --asset-auth studio` (alias `seed_assets`) | `seed_assets` with `file` and `asset_auth: "studio"`, where advertised. Keep permission explicit. [Supported sources and scope](recording.md#prepare-assets-without-play). |
 | Optional access and player | `--asset-auth studio` (alias `--asset-account studio`), `--user` for Play | `asset_auth` (alias `asset_account`), `user` for Play. Conflicting access options are rejected. |
 | Script selection | `--place demo` and repeated `--script PATH` for Play | `place` with a `local_scripts` array. Check the applied paths. |
 | Scripted recording | `--mode play --device 1280x720` with a JSON array for `--steps` | `mode`, `device`, `steps` including a [capture](recording.md#record-at-60-fps) on a compatible host and binary. |
-| Budget and result | `--seconds`, `--real-seconds`, `--report short` or `--report full`. The CLI waits for completion. | `seconds`, `real_seconds`, `report`. Poll and cancel by [run ID](#reading-or-cancelling-play). |
+| Budget and result | `--seconds`, `--real-seconds`, `--report short`, `--report verdict` or `--report full`. The CLI waits for completion. | `seconds`, `real_seconds`, `report`. Poll and cancel by [run ID](#reading-or-cancelling-play). |
 | Scripted diagnostics | `play-test` with `--watch` (JSON object), `--probe`, `--probe-target`, `--perf` or `--strict-apis` | `play_test` with `watch`, `probe`, `probe_target`, `perf` or `strict_apis`. Check supported combinations. |
 | Isolated replication | `play-test --file sample.rbxl` with `--replication` and `--steps` as separate JSON arguments | [Isolated request](play-test.md#isolated-replication) with `file`, `replication` and `steps`. Keep capture and asset access separate. |
 | Connected observer | `live-luau` (alias `live_luau`) takes `--code` or `--stdin`. Choose `--read-only` for a scratch copy. | `live_luau` with `code` and `read_only: true` for the scratch copy. Both interfaces need the existing Team Create connection. |
@@ -109,6 +113,25 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 
 An explicit page request (even `offset: 0`) requires valid paging metadata. Decoding requires an attribute status. If the reader ignores either request, check the [effective binary](#binaries) and update it. MCP refuses an entire page over 60,000 JSON characters. Retry the read at the same offset with a smaller `max_chars`, or read fewer properties in separate sequences.
 
+## Health and recovery
+
+Use `status` with `{"mode":"health","place":"demo"}` on the connector doing the work. A separate CLI process only knows its own loaded code and jobs. Look at `next` and these fields before deciding what to do.
+
+| Field | What to check |
+| --- | --- |
+| `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and restart the intended connector. Older connectors can lack this field. |
+| `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
+| `places[alias]` | Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
+| `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. An absent flag alone cannot authorize closure. |
+| `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
+| `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
+
+Use full MCP `status` for binary paths and detailed sync issues. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
+
+The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
+
+On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
+
 ## Login and connection diagnostics
 
 Inspect `status.startup` for `configured`, `path`, `python_path`, `version`, `current` and any `warning`. Compare with the running bridge and MCP interpreter. A login launcher can be stale even while the bridge is healthy. See [recovery](setup.md#login-and-bridge-recovery). For a session opened by the owner, follow [shared Studio precautions](studio.md#work-alongside-the-owner).
@@ -150,6 +173,8 @@ Match the intended window in `studios` and its `placeId` to the configured place
 Check that the intended test is still running and that Studio offers the DataModel you need. The proxy rechecks state and session identity before `multi_edit` and `execute_luau`. During Play both require an explicit `datamodel_type`. Missing or conflicting evidence can block the call. An active Team Create observer on that place blocks both calls. Coordinate with its users and never disconnect it automatically.
 
 For `get_studio_state` the proxy accepts structured content, JSON and a labelled text response with the Studio mode and available DataModels. Each field must appear once in text. Identity, mode and target checks still apply. If the installed proxy cannot interpret the reply, preserve the session and check the schema and selected window again. Never treat a parse error as evidence that Play stopped, guess the DataModel, route through another account or repeat an uncertain edit. Local Play on a trusted file remains available independently.
+
+`list_roblox_studios` and `get_studio_state` can return `state_unparsed` and bounded or redacted `state_raw` for diagnosis. Keep that text private. Use the other rows only with their own verified identities. A parse warning cannot establish Edit, absence of Play or availability of a target. Re-read the selected session and stop any mutation if the evidence is incomplete. Conflicting identity can still fail the read.
 
 ### Choose and verify one DataModel
 
@@ -203,15 +228,27 @@ Keep StudioWorkflow options at the top level of `studio_call`. Send only Studio'
 
 For [place and permission workflows](studio.md#start-page-and-place-changes), check the current catalog and session again after each transition. The proxy restricts actions even when Studio lists them. It does not provide a route to publish or install plugins.
 
+### Monitor an approved Studio operation
+
+Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. The default is synchronous. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
+
+```json
+{"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}
+```
+
+`wait` defaults to 15 seconds (0–50). Read `phase` and `elapsed_s`. For `state: "finished"`, inspect `result` for the [actual Studio outcome](studio.md#open-save-and-close). One background operation per place and up to four across the process can run at once. Finished handles can expire after 30 minutes or be evicted at 32 jobs. An expired handle does not establish failure. Check [health](#health-and-recovery) before another request.
+
 ### Save or inspect a cloud version
 
 Always specify `action` on `studio`. The default `open` can disconnect the shared observer. Use the configured place alias.
 
-- With approval to save, `{"action":"save","place":"demo"}` prefers one `save_place` call in verified Edit without waiting for autosave. Read `via` and `state`. Leave Studio open on `unconfirmed` and verify the outcome. Never send another request through `studio_call` to resolve uncertainty.
+- With approval to save, `{"action":"save","place":"demo"}` prefers one `save_place` call in verified Edit with [bounded read-only checks after a lost reply](studio.md#save-once-in-edit). Inspect `via` and `state`. A standalone `state: "saved"` with `proof: "cloud_version_after_script_edit"`, `receipt_confirmed: false` and `safe_to_close: false` establishes only that the returned `version` followed the edit and request.
 - The [Windows autosave fallback](studio.md#interpret-the-windows-autosave-fallback) returns `read_only: true` and `next` after one version check. If `instance_edits_from_this_server.pending_save` is true, check that edit separately even when the script state is `saved`. Look at `save_status.script_edits`. A newer save gives `saved`, a pending or unsettled operation gives `waiting_for_autosave` with `next`, and no recorded edit gives `unverified`. Only `saved` includes a top-level `version` on this route. On macOS, a verified session without a save tool can use the File menu.
 - `{"action":"saved","place":"demo"}` reads the timing evidence without saving. `instance_edits_from_this_server.pending_save`, when present, estimates risk from recent edits through this MCP server only. Neither that hint nor `safe_to_close` proves object properties. Use [`saved` with `paths` and `version`](workflow.md#verify-a-saved-script) to compare script bytes.
 
-Obtain separate approval to save and close before `action: "close"`. Only add `reconnect: true` with separate permission to rejoin. Check the [close result](studio.md#close-after-verification) and `reconnected` independently.
+Obtain separate approval to save and close before `action: "close"`. Only add `reconnect: true` with separate permission to rejoin. Check the [close result](studio.md#close-after-verification) and `reconnected` independently. With `reconnect: true`, the close result is under `studio`.
+
+If a save reply is lost during close, the close result can show `state: "not_saved"`, `code: "save_unconfirmed"` and `save.state: "unconfirmed"`. Look for `save.observed_version` when available. For any unconfirmed receipt, keep the session open. With read permission, use `action: "saved"` with `paths` and the observed version number as `version`. Check instance changes separately. Matching script hashes cannot confirm the receipt or unblock closure. Never repeat the save, clear state or force a close.
 
 ## Small local requests
 
@@ -254,9 +291,9 @@ If the reply includes a `run_id`, replace `RUN_ID` with that exact ID in the sam
 
 ### Independent Plays
 
-One MCP server allows five active jobs per workspace and sixteen across the session. Starting jobs, isolated runs and `seed_assets` share those slots. A full server refuses a launch. Wait for a slot or cancel only your own job. Unread results occupy separate storage. These limits apply to MCP, so account for other CLI processes separately.
+One MCP server allows five active jobs per workspace by default and sixteen across the session. Configure `play_test.max_project_plays` (1–16) and `play_test.play_wait_seconds` (0–600) in the [workspace](setup.md#configuration). Starting jobs, isolated runs and `seed_assets` share those slots. A full server refuses a launch. Wait for a slot or cancel only your own job. Unread results occupy separate storage. These limits apply to MCP, so account for other CLI processes separately.
 
-Use a trusted immutable local file or an authorized `source: "saved"`. Five jobs are separate simulations. `players: 5` means five players inside one simulation. Complete asset preparation first when all five slots are needed.
+Use a trusted immutable local file or an authorized `source: "saved"`. Five ordinary Play jobs run separate simulations. [A clean check](play-test.md#guest-workers-and-fresh-runs) can reuse an earlier result. `players: 5` means five players inside one simulation. Complete asset preparation first when all available slots are needed.
 
 Each caller can send `{"file":"sample.rbxl","seconds":3,"wait":0}`. Supply [`asset_auth` and `user`](play-test.md#asset-access-and-player-identity) separately on each launch as needed. For a catalog add the project's `place` route. Keep profiles off, avoid editing shared inputs during runs and opt into capture only when needed. Prefer small scenarios because the children share CPU, RAM, disk and network capacity. Client-side queuing, asset downloads and service limits can still delay work.
 
@@ -264,14 +301,14 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 
 ### Reading or cancelling Play
 
-- `wait` limits the current call (0–600 seconds, default 45). An isolated launch always uses the default. `running: true` returns a `run_id`. Poll `play_test` in the same MCP session and workspace with the exact `run_id` and any catalog route used at launch.
+- `wait` limits the current call (0–600 seconds, default 45). Omit `wait` when launching isolated replication. The configured default applies where available. `running: true` returns a `run_id`. Poll `play_test` in the same MCP session and workspace with the exact `run_id` and any catalog route used at launch.
 - On each poll, page request or cancellation, `run_id: "last"` works only with a single pending job or unread report in the chosen workspace root and MCP session, shared or isolated. That job can belong to another caller. Use the exact returned ID to stay on the same run.
 - To stop a job, use the launching tool (`play_test` or `seed_assets`), its exact `run_id` and `cancel: true`. Omit `report_offset`. The requested wait is capped at ten seconds. If `cancelling`, poll the ID again for the outcome. A reply with `discarded: true` means Play finished and its `perf_id` remains saved. Cancelling the initial MCP request through the client can abandon the job. Cancelling a later poll can leave the report available. Retry that ID before starting more work.
 - For a large capture the default short reply can sample frames. Inspect `visual.captures_omitted`, `visual.missing` and `visual.comparison_counts`. Read the full capture report at `log` or ask for `report: "full"` when starting Play. Pagination retrieves the requested reply, including any sampling already applied.
 - Ordinary PNG steps share a limit of 100 frames per run, even alongside video. Only `capture.video: true` steps enter the movie. A video run allows [up to 30 seconds of video and 1,800 frames total](recording.md#cost-and-limits), counting ordinary PNGs toward that total. Run `capture.compare` separately.
 - For a [60 fps movie](recording.md#record-at-60-fps), inspect `video.ok` and compare each recorded `simulation_tick` in the full log with decoded presentation times. During a mixed run `video.png_files` counts ordinary PNGs too and can exceed `video.requested_frames`. Compare it with `video.requested_png_files`. For the movie's own frames compare `video.video_png_files` with `video.requested_frames`. If `video.video_png_files` is absent, derive no percentage for the movie. A filename count shows progress, never completion. A short `wait` allows polling while rendering continues. It does not extend `real_seconds` (default 45 seconds for PNG alone, 600 with video) or change simulated duration.
 - Play reports over 60,000 characters return `truncated`, `run_id` and `next_offset: 0`. Request `report_offset: 0` with the ID, then follow each character offset in `next_offset` until null. Save each `report_json` chunk in order, concatenate and parse once. Normal retrieval or reading the last chunk consumes the report.
-- Retrieve results promptly. Unread results can expire after 30 minutes, on session exit or when a workspace exceeds ten retained reports, oldest first.
+- Retrieve results promptly. Unread results can expire after 30 minutes, on session exit or when a workspace exceeds ten retained reports, oldest first. Cancelling a finished job can discard its unread report. This cannot undo effects or erase a saved performance reference. Report consumption and [reuse of a clean check](play-test.md#guest-workers-and-fresh-runs) are separate. To require a fresh check, start a new request with `force: true`.
 - For isolated Play, a `truncated` reply can preview valid `replication` counters (including `undelivered` and `changes_undelivered`), `failed_step`, `steps_skipped`, `log_incomplete`, `not_stopped`, `errors_more` and `errors_unsampled`. Its `errors` entries contain only `world` and `count` for up to 12 sampled groups. Read all pages for retained messages, step details and the [error total](play-test.md#read-the-evidence). The preview repeats part of the report, so never add its counts to the total.
 - Pagination requires a complete report. The host stops the child if stdout exceeds 64 MiB or stderr exceeds 1 MiB. Reduce output or split the scenario after a pipe limit error. For a returned report, distinguish [lost evidence from display limits](play-test.md#the-report).
 - Do not repeat run options when polling. For a **new** run of the same scenario use `perf.baseline` with the saved `perf_id`. For [visual comparison](visual-comparison.md), use `capture.compare` with a prior frame's `run` and `frame`. Neither reference uses the polling token.
@@ -351,7 +388,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.5.0 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.5.0 native package is for Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.6.0 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.6.0 native package is for Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 
@@ -363,7 +400,13 @@ Read MCP `status.binaries.play_test` and `status.binaries["studioworkflow-tc"]` 
 - A local build stamp records the checkout, source fingerprint and separate output hashes. A different checkout, changed source or changed output requires review. The legacy stamp covers only the observer.
 - Without a matching hash or stamp, `source_mtime` compares the effective file with the newest source. This is a heuristic. `stale: null` means unknown or unavailable. Check the executable and feature probe independently. A new timestamp alone cannot prove support.
 
-After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs all four tools. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
+For a preview, call MCP `update` with `{"binaries":true}`. Omit `confirm` and `restart`. The expected `confirmation_required` error gives guidance without installing anything.
+
+After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. The CLI equivalent is `studioworkflow update --binaries --confirm`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs all four tools. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
+
+On Windows, when the only blocker is the [workspace Play copy](#workspace-specific-play-binary), this authorization can replace it with the verified package executable. Confirm permission to replace that copy first. The installer checks for active Play processes, stages the replacement, keeps a verified `.bak` for changed bytes and rechecks selection and hashes. Look for `replaced[].backup`, `previous_sha256` and `sha256`. An identical verified copy can yield an empty replacement list.
+
+For `binary_in_use`, let jobs and idle workers exit and check permissions. For `binary_shadowed`, review effective paths and overrides. For `binary_update_failed` verify the package and destination before proceeding. If verification after replacement fails, restoration is attempted only while the files remain safe to replace. For `binary_rollback_failed`, preserve the backup and inspect both hashes before manual recovery. Never overwrite another user's executable or an active process.
 
 If `rebuilding: true`, wait about a minute and repeat the same authorized binary update. Check `ok`, `method` and any `blocked` tools. Overrides, workspace copies or a newer file in another target can still take precedence. Review selection without replacing active files, then check status in the intended launcher. The separate `encoder` field reports [FFmpeg discovery](setup.md#optional-recording-tools).
 

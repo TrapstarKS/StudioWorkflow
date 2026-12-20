@@ -16,8 +16,10 @@ import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import zipfile
 
-from studioworkflow import __main__ as cli, __version__, mcp, packages, play_inputs, play_video, playtest, prebuilt
+from studioworkflow import (__main__ as cli, __version__, code_identity, mcp, packages, play_inputs,
+                            play_video, playtest, prebuilt)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,11 +31,30 @@ class ReleaseContractTest(unittest.TestCase):
             config = tomllib.load(stream)
         self.assertEqual(config["project"]["version"], __version__)
         self.assertEqual(__version__, prebuilt.__version__)
+        self.assertEqual(code_identity()["version"], __version__)
         self.assertEqual(config["project"]["dependencies"], [])
         data = config["tool"]["setuptools"]["package-data"]["studioworkflow"]
         for resource in ("skill/SKILL.md", "claude/setup.md"):
             self.assertIn(resource, data)
             self.assertIn("asset_auth", (ROOT / "studioworkflow" / resource).read_text(encoding="utf-8"))
+
+    def test_native_packages_and_plugin_match_the_release_without_a_protocol_bump(self):
+        for crate in ("tc", "tools"):
+            with self.subTest(crate=crate):
+                with (ROOT / crate / "Cargo.toml").open("rb") as stream:
+                    package = tomllib.load(stream)["package"]
+                self.assertEqual(package["name"], f"studioworkflow-{crate}")
+                self.assertEqual(package["version"], __version__)
+                with (ROOT / crate / "Cargo.lock").open("rb") as stream:
+                    locked = tomllib.load(stream)["package"]
+                self.assertEqual([p["version"] for p in locked if p["name"] == package["name"]], [__version__])
+        observer = (ROOT / "tc/src/main.rs").read_text(encoding="utf-8")
+        self.assertIn('const OBSERVER_VERSION: &str = env!("CARGO_PKG_VERSION");', observer)
+        self.assertIn('"version": OBSERVER_VERSION', observer)
+        plugin = (ROOT / "studioworkflow/observer.luau").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'(?m)^local pluginVersion = "([^"]+)"$', plugin), [__version__])
+        self.assertIn("plugin_version = pluginVersion", plugin)
+        self.assertEqual(re.findall(r"protocol_version\s*=\s*(\d+)", plugin), ["3", "3"])
 
     def test_play_guide_examples_match_both_hosts(self):
         guide = (ROOT / "docs/play-test.md").read_text(encoding="utf-8")
@@ -61,7 +82,8 @@ class ReleaseContractTest(unittest.TestCase):
         lines = (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
         included = {item for line in lines if line.startswith("include ") for item in line.split()[1:]}
         self.assertIn("tools/src/attributes.rs", included)
-        for name in ("recording", "release-1.3.0", "release-1.4.0", "release-1.5.0", "play-test", "workflow", "mcp"):
+        for name in ("recording", "release-1.3.0", "release-1.4.0", "release-1.5.0", "release-1.6.0",
+                     "play-test", "workflow", "mcp"):
             self.assertIn(f"docs/{name}.md", included)
 
     def test_sdist_matches_rbx_query_sources(self):
@@ -73,7 +95,8 @@ class ReleaseContractTest(unittest.TestCase):
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
             for source in ("tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
-                           "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md"):
+                           "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
+                           "docs/release-1.6.0.md"):
                 with self.subTest(source=source):
                     matches = [m for m in members if m.name == f"{prefix}/{source}"]
                     self.assertEqual(len(matches), 1)
@@ -347,6 +370,7 @@ class ReleaseContractTest(unittest.TestCase):
                 with self.subTest(target=target):
                     release = prebuilt.selected(target)
                     if release is None:
+                        self.assertNotEqual(target, "windows-x64", "Windows requires the qualified release pins")
                         self.assertNotIn((__version__, target), prebuilt.RELEASES)
                         continue
                     self.assertEqual((release.version, release.target), (__version__, target))
@@ -356,6 +380,52 @@ class ReleaseContractTest(unittest.TestCase):
                         self.assertRegex(digest, r"^[0-9a-f]{64}$")
                     if target == "windows-x64":
                         self.assertNotEqual(release.files["play_test.exe"], old.files["play_test.exe"])
+
+    def test_qualified_windows_archive_and_manifest_match_published_pins(self):
+        directory = os.environ.get("STUDIOWORKFLOW_TEST_WINDOWS_RELEASE")
+        if directory is None:
+            self.skipTest("Set STUDIOWORKFLOW_TEST_WINDOWS_RELEASE to the output of prepare_prebuilt.py")
+        folder = Path(directory)
+        self.assertTrue(folder.is_absolute())
+        self.assertFalse((folder / "INCOMPLETE").exists())
+        with mock.patch.dict(os.environ, {}, clear=True):
+            release = prebuilt.selected("windows-x64")
+        self.assertIsNotNone(release)
+        manifest = folder / "manifest.json"
+        self.assertLessEqual(prebuilt._stat(manifest).st_size, 8192)
+        pin = prebuilt._file_hash(manifest)
+        with (folder / "manifest.sha256").open("rb") as stream:
+            self.assertEqual(stream.read(128), f"{pin}  manifest.json\n".encode("ascii"))
+        self.assertEqual(prebuilt._read_json(manifest, pin), asdict(release))
+        archive = folder / release.asset
+        self.assertLessEqual(prebuilt._stat(archive).st_size, prebuilt.LIMIT)
+        self.assertEqual(prebuilt._file_hash(archive), release.sha256)
+        with zipfile.ZipFile(archive) as bundle, tempfile.TemporaryDirectory() as temp:
+            texts = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
+            self.assertCountEqual(bundle.namelist(), [*release.names, *texts])
+            for name in texts:
+                self.assertGreater(bundle.getinfo(name).file_size, 0)
+            self.assertEqual(prebuilt._extract(bundle, release, Path(temp)), release.files)
+
+    def test_relabelled_windows_archive_and_stale_executables_are_rejected(self):
+        old = prebuilt.WINDOWS_150
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "manifest.json"
+            data = json.dumps({**asdict(old), "version": __version__}).encode()
+            path.write_bytes(data)
+            env = {prebuilt.MANIFEST_ENV: str(path), prebuilt.PIN_ENV: hashlib.sha256(data).hexdigest()}
+            with mock.patch.object(sys, "prefix", folder), mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaisesRegex(ValueError, "Cannot reuse the 1.5.0 ZIP"):
+                    prebuilt.selected(old.target)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            release = prebuilt.selected(old.target)
+            self.assertIsNotNone(release)
+            for name in ("play_test.exe", "studioworkflow-tc.exe"):
+                mixed = prebuilt.Manifest(__version__, old.target, release.sha256,
+                                          {**release.files, name: old.files[name]})
+                with self.subTest(name=name), mock.patch.dict(prebuilt.RELEASES, {(__version__, old.target): mixed}):
+                    with self.assertRaisesRegex(ValueError, "Cannot reuse " + re.escape(name)):
+                        prebuilt.selected(old.target)
 
     def test_approved_old_manifest_is_rejected_even_with_a_correct_digest(self):
         with tempfile.TemporaryDirectory() as folder:

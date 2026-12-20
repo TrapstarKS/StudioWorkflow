@@ -340,7 +340,7 @@ class StudioSessionTests(unittest.TestCase):
             self.state = EDIT
             self.blocked(name)
             self.blocked(name, {"discard": True}, confirm=True)
-            self.reply = {"structuredContent": {"status": "Saved"}}
+            self.reply = {"structuredContent": {"status": "Saved", "version": 7}}
             self.call(name, confirm=True)
             self.assertIsNone(self.game._studio_tools)
         self.assertEqual([name for name, _ in self.sent], ["save_place", "close_place"])
@@ -363,8 +363,10 @@ class StudioSessionTests(unittest.TestCase):
 
     def test_unknown_or_mismatched_save_receipts_do_not_confirm_a_save(self):
         self.state = EDIT
-        for receipt in ({}, {"status": "Saved", "placeId": 9}, {"status": "Saved", "studio_id": "other"},
-                        {"status": "Saved", "ok": False}):
+        for receipt in ({}, {"status": "Saved"},
+                        {"status": "Saved", "version": 7, "placeId": 9},
+                        {"status": "Saved", "version": 7, "studio_id": "other"},
+                        {"status": "Saved", "version": 7, "ok": False}):
             self.reply = {"structuredContent": receipt}
             before = len(self.sent)
             result = self.invoke("save_place", confirm=True)

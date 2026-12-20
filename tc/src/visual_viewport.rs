@@ -1,7 +1,6 @@
-//! The HUD's ViewportFrames: each visible frame's own world, drawn with its camera and light into
-//! a texture the 2D GUI composites and clips like an image.
+//! ViewportFrames share a bounded texture pool across the HUD and projected world previews.
 use super::assets::{Lacking, Tracked};
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use kiu_core::{Doc, Ref, Variant};
 use kiu_render::{Camera, GuiScene, SceneParams, SceneRenderer, Shape, scene, wgpu};
 use std::collections::HashMap;
@@ -53,6 +52,7 @@ pub(super) struct Frames {
     settled: [u64; 2],
     /// World GUIs holding a ViewportFrame, as of a document and tree version.
     world: Option<((u64, u64), Instant, Vec<(Ref, Ref)>)>,
+    placed: Vec<Placement>,
     /// Of the frames the last layout shows: drawn, left without their world, assets still coming.
     pub(super) drawn: usize,
     pub(super) not_rendered: usize,
@@ -62,6 +62,7 @@ pub(super) struct Frames {
 impl Frames {
     pub(super) fn begin(&mut self) {
         self.capture += 1;
+        self.placed.clear();
         self.drawn = 0;
         self.not_rendered = 0;
         self.coming = 0;
@@ -157,6 +158,12 @@ impl Frames {
             let unmade = (build.loading > 0 || lacking.unions).then_some(made);
             let mut items = build.items;
             items.extend(build.garments.into_iter().map(|g| g.item));
+            if items.is_empty() && self.placed.iter().any(|p| p.frame == frame) {
+                self.not_rendered += 1;
+                self.coming += status.coming;
+                changed |= self.release(frame, painter, shown);
+                continue;
+            }
             let decals = build.decals;
             let (texture, id) = match self.slots.remove(&frame) {
                 Some(slot) if [slot.texture.width(), slot.texture.height()] == size => (slot.texture, slot.id),
@@ -239,13 +246,30 @@ impl Frames {
         changed
     }
 
-    /// ViewportFrames holding a world inside a BillboardGui or SurfaceGui the camera faces. This
-    /// engine revision draws none of them.
-    pub(super) fn in_world(&mut self, doc: &Doc, camera: &Camera, aspect: f32, video: bool) -> usize {
+    pub(super) fn has_world(&self) -> bool {
+        !self.placed.is_empty()
+    }
+
+    pub(super) fn append_world(&self, listed: &mut Vec<(Ref, [u32; 2])>) {
+        listed.extend(self.placed.iter().map(|p| (p.frame, p.size)));
+    }
+
+    pub(super) fn paint_world(&self, painter: &egui::Painter, area: egui::Rect) {
+        for placed in &self.placed {
+            if let Some(slot) = self.slots.get(&placed.frame).filter(|slot| slot.capture == self.capture) {
+                painter.add(egui::Shape::mesh(placed.mesh(area, slot.id)));
+            }
+        }
+    }
+
+    /// Count candidates without a safe projection. The shared HUD budget counts overflow.
+    pub(super) fn in_world(&mut self, doc: &Doc, camera: &Camera, size: [u32; 2], video: bool) -> usize {
+        self.placed.clear();
+        let aspect = size[0] as f32 / size[1] as f32;
         let key = (doc.serial, doc.tree_version);
         // A clip walks the tree again at most twice a second.
         let fresh = self.world.as_ref().is_some_and(|(at, when, _)| {
-            *at == key || video && when.elapsed() < Duration::from_millis(500)
+            *at == key || video && at.0 == key.0 && when.elapsed() < Duration::from_millis(500)
         });
         if !fresh {
             self.world = Some((key, Instant::now(), world_frames(doc)));
@@ -255,22 +279,25 @@ impl Frames {
             return 0;
         }
         let projection = camera.view_proj(aspect);
-        frames
-            .iter()
-            .filter(|&&(gui, frame)| {
-                let Some(at) = anchor(doc, gui) else { return false };
-                let far = match doc.get_prop(gui, "MaxDistance") {
-                    Some(Variant::Float32(limit)) if limit > 0. && limit.is_finite() => camera.position.distance(at) > limit,
-                    _ => false,
-                };
-                let ahead = (at - camera.position).dot(camera.forward()) > 0.1;
-                let point = projection.project_point3(at);
-                !far && ahead && point.x.abs() <= 1. && point.y.abs() <= 1.
-                    && displayed(doc, gui, frame)
-                    && view(doc, frame).is_some()
-                    && has_part(doc, frame)
-            })
-            .count()
+        let mut omitted = 0;
+        for &(gui, frame) in frames {
+            let Some(at) = anchor(doc, gui) else { continue };
+            let limit = number(doc, gui, "MaxDistance", 0.);
+            let far = limit > 0. && camera.position.distance(at) > limit;
+            let point = projection.project_point3(at);
+            if far || (at - camera.position).dot(camera.forward()) <= 0.1 || !point.is_finite()
+                || point.x.abs() > 1. || point.y.abs() > 1. || !displayed(doc, gui, frame)
+                || view(doc, frame).is_none() || !has_part(doc, frame)
+            {
+                continue;
+            }
+            match placement(doc, gui, frame, camera, size) {
+                Some(p) => self.placed.push(p),
+                None => omitted += 1,
+            }
+        }
+        self.placed.sort_by(|a, b| b.origin.w.total_cmp(&a.origin.w));
+        omitted
     }
 }
 
@@ -355,12 +382,16 @@ fn world_frames(doc: &Doc) -> Vec<(Ref, Ref)> {
     found
 }
 
-/// Where a world GUI stands: its Adornee, else its parent, when that is a part or sits on one.
-fn anchor(doc: &Doc, gui: Ref) -> Option<Vec3> {
-    let mut host = match doc.get_prop(gui, "Adornee") {
+fn adornee(doc: &Doc, gui: Ref) -> Ref {
+    match doc.get_prop(gui, "Adornee") {
         Some(Variant::Ref(r)) if r.is_some() => r,
         _ => doc.parent_of(gui),
-    };
+    }
+}
+
+/// Where a world GUI stands: its Adornee, else its parent, when that is a part or sits on one.
+fn anchor(doc: &Doc, gui: Ref) -> Option<Vec3> {
+    let mut host = adornee(doc, gui);
     if doc.is_a(host, "Attachment") {
         host = doc.parent_of(host);
     }
@@ -368,6 +399,155 @@ fn anchor(doc: &Doc, gui: Ref) -> Option<Vec3> {
         return None;
     }
     scene::cframe_of(&doc.dom, host, "CFrame").map(|(position, _)| position)
+}
+
+struct Placement {
+    frame: Ref,
+    size: [u32; 2],
+    origin: Vec4,
+    across: Vec4,
+    down: Vec4,
+    tint: egui::Color32,
+}
+
+impl Placement {
+    fn mesh(&self, area: egui::Rect, texture: egui::TextureId) -> egui::Mesh {
+        let mut mesh = egui::Mesh::with_texture(texture);
+        // egui interpolates UVs in screen space. Subdivide only oblique surfaces.
+        let n: u32 = if self.across.w.abs() + self.down.w.abs() > 0.001 { 8 } else { 1 };
+        for y in 0..=n {
+            for x in 0..=n {
+                let uv = egui::pos2(x as f32 / n as f32, y as f32 / n as f32);
+                let p = self.origin + self.across * uv.x + self.down * uv.y;
+                let pos = area.center() + egui::vec2(area.width() * p.x, -area.height() * p.y) * (0.5 / p.w);
+                mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: self.tint });
+                if x < n && y < n {
+                    let i = y * (n + 1) + x;
+                    let j = i + n + 1;
+                    mesh.indices.extend_from_slice(&[i, i + 1, j, j, i + 1, j + 1]);
+                }
+            }
+        }
+        mesh
+    }
+}
+
+fn vector(doc: &Doc, r: Ref, name: &str) -> Vec3 {
+    match doc.get_prop(r, name) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => Vec3::ZERO,
+    }
+}
+
+fn number(doc: &Doc, r: Ref, name: &str, default: f32) -> f32 {
+    match doc.get_prop(r, name) {
+        Some(Variant::Float32(v)) => v,
+        Some(Variant::Float64(v)) => v as f32,
+        _ => default,
+    }
+}
+
+// WorldGuis owns the depth-tested pass. Only an unoccluded, simple layer can
+// be composited after it without covering an intervening part or UI element.
+fn placement(doc: &Doc, gui: Ref, frame: Ref, camera: &Camera, size: [u32; 2]) -> Option<Placement> {
+    let host = adornee(doc, gui);
+    if !matches!(doc.get_prop(gui, "AlwaysOnTop"), Some(Variant::Bool(true)))
+        || !doc.is_a(host, "BasePart") || doc.parent_of(frame) != gui
+        || number(doc, frame, "Rotation", 0.) != 0.
+        || doc.children_of(gui).len() > 128 || doc.children_of(frame).len() > 4096
+        || doc.children_of(gui).iter().chain(doc.children_of(frame)).any(|&child| {
+            child != frame && (doc.is_a(child, "GuiObject") || doc.is_a(child, "UIComponent"))
+        })
+    {
+        return None;
+    }
+    let (at, rotation) = scene::cframe_of(&doc.dom, host, "CFrame")?;
+    let screen = glam::Vec2::new(size[0] as f32, size[1] as f32);
+    let projection = camera.view_proj(screen.x / screen.y);
+    let (center, across, down, canvas) = if doc.is_a(gui, "BillboardGui") {
+        let Some(Variant::UDim2(s)) = doc.get_prop(gui, "Size") else { return None };
+        if matches!(doc.get_prop(gui, "PlayerToHideFrom"), Some(Variant::Ref(player)) if player.is_some())
+            || vector(doc, gui, "ExtentsOffset") != Vec3::ZERO || vector(doc, gui, "ExtentsOffsetWorldSpace") != Vec3::ZERO
+            || matches!(doc.get_prop(gui, "SizeOffset"), Some(Variant::Vector2(v)) if v.x != 0. || v.y != 0.)
+        {
+            return None;
+        }
+        let shift = vector(doc, gui, "StudsOffset");
+        let at = at + vector(doc, gui, "StudsOffsetWorldSpace") + camera.right() * shift.x
+            + camera.up() * shift.y - camera.forward() * shift.z;
+        let center = projection * at.extend(1.);
+        let pixels = screen.y * 0.5 / ((camera.fov_y_deg.to_radians() * 0.5).tan() * center.w);
+        let canvas = glam::Vec2::new(s.x.scale * pixels + s.x.offset as f32, s.y.scale * pixels + s.y.offset as f32);
+        let clip = canvas / screen * (2. * center.w);
+        (center, Vec4::X * clip.x, -Vec4::Y * clip.y, canvas)
+    } else {
+        let face = match doc.get_prop(gui, "Face") {
+            Some(Variant::Enum(e)) => e.to_u32(),
+            None => 5,
+            _ => return None,
+        };
+        let (normal, up) = match face {
+            0 => (Vec3::X, Vec3::Y),
+            1 => (Vec3::Y, Vec3::NEG_Z),
+            2 => (Vec3::Z, Vec3::Y),
+            3 => (Vec3::NEG_X, Vec3::Y),
+            4 => (Vec3::NEG_Y, Vec3::Z),
+            5 => (Vec3::NEG_Z, Vec3::Y),
+            _ => return None,
+        };
+        let part = vector(doc, host, "Size");
+        let right = up.cross(normal);
+        let face = at + rotation * (normal * part * 0.5);
+        if (camera.position - face).dot(rotation * normal) <= 0. {
+            return None;
+        }
+        let extent = glam::Vec2::new(part.dot(right.abs()), part.dot(up.abs()));
+        let canvas = match doc.get_prop(gui, "SizingMode") {
+            Some(Variant::Enum(mode)) if mode.to_u32() == 0 => match doc.get_prop(gui, "CanvasSize") {
+                Some(Variant::Vector2(v)) => glam::Vec2::new(v.x, v.y),
+                _ => glam::Vec2::new(800., 600.),
+            },
+            _ => extent * number(doc, gui, "PixelsPerStud", 50.),
+        };
+        (projection * face.extend(1.), projection * (rotation * (right * extent.x)).extend(0.),
+            projection * (rotation * (-up * extent.y)).extend(0.), canvas)
+    };
+    if !canvas.is_finite() || canvas.min_element() < 1. || canvas.max_element() > 65_536. {
+        return None;
+    }
+    let relative = |u: rbx_types::UDim2| glam::Vec2::new(u.x.scale, u.y.scale)
+        + glam::Vec2::new(u.x.offset as f32, u.y.offset as f32) / canvas;
+    let extent = match doc.get_prop(frame, "Size") {
+        Some(Variant::UDim2(u)) => relative(u),
+        _ => return None,
+    };
+    let mut start = match doc.get_prop(frame, "Position") {
+        Some(Variant::UDim2(u)) => relative(u),
+        _ => glam::Vec2::ZERO,
+    };
+    if let Some(Variant::Vector2(v)) = doc.get_prop(frame, "AnchorPoint") {
+        start -= glam::Vec2::new(v.x, v.y) * extent;
+    }
+    if !start.is_finite() || !extent.is_finite() || start.min_element() < -0.0001
+        || extent.min_element() <= 0. || (start + extent).max_element() > 1.0001
+    {
+        return None;
+    }
+    let origin = center + across * (start.x - 0.5) + down * (start.y - 0.5);
+    let (across, down) = (across * extent.x, down * extent.y);
+    let corners = [origin, origin + across, origin + down, origin + across + down];
+    if corners.iter().any(|v| !v.is_finite() || v.w <= 0.1 || v.x.abs() > v.w * 16. || v.y.abs() > v.w * 16.) {
+        return None;
+    }
+    let size = (canvas * extent).to_array().map(|v| v.round().max(1.) as u32);
+    let [r, g, b] = match doc.get_prop(frame, "ImageColor3") {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8),
+        Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+        _ => [255; 3],
+    };
+    let alpha = (255. * (1. - number(doc, frame, "ImageTransparency", 0.))).round() as u8;
+    let tint = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+    Some(Placement { frame, size, origin, across, down, tint })
 }
 
 fn off(doc: &Doc, r: Ref, name: &str) -> bool {
@@ -411,6 +591,50 @@ fn has_part(doc: &Doc, frame: Ref) -> bool {
 mod tests {
     use super::*;
     use kiu_core::InstanceBuilder;
+
+    struct ViewportDir(std::path::PathBuf);
+
+    impl ViewportDir {
+        fn new() -> Self {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            for _ in 0..8 {
+                let path = crate::engine::temporary("viewport");
+                match builder.create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot reserve a viewport test directory: {error}"),
+                }
+            }
+            panic!("viewport test directory names exhausted");
+        }
+    }
+
+    impl Drop for ViewportDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0)
+                && error.kind() != std::io::ErrorKind::NotFound && !std::thread::panicking()
+            {
+                panic!("cannot remove the viewport test directory: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_directories_are_exclusive_and_cleaned_independently() {
+        let first = ViewportDir::new();
+        let second = ViewportDir::new();
+        let path = first.0.clone();
+        assert_ne!(path, second.0);
+        std::fs::File::create_new(path.join("frame-001.png")).unwrap();
+        drop(first);
+        assert!(!path.try_exists().unwrap());
+        assert!(second.0.is_dir());
+    }
 
     struct NoAssets;
     impl scene::Assets for NoAssets {
@@ -500,27 +724,101 @@ mod tests {
         let mut camera = Camera { position: Vec3::new(0., 0., 20.), ..Default::default() };
         camera.look_at(Vec3::ZERO);
         let mut frames = Frames::default();
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 1);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 1);
         // Behind the camera, hidden, empty or without a camera of its own it would not show in Studio.
         let mut away = Camera { position: Vec3::new(0., 0., 20.), ..Default::default() };
         away.look_at(Vec3::new(0., 0., 40.));
-        assert_eq!(frames.in_world(&doc, &away, 1., false), 0);
+        assert_eq!(frames.in_world(&doc, &away, [640, 640], false), 0);
         doc.set_prop(gui, "Enabled", Some(Variant::Bool(false)));
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 0);
         doc.set_prop(gui, "Enabled", Some(Variant::Bool(true)));
         doc.set_prop(gui, "MaxDistance", Some(Variant::Float32(5.)));
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 0);
         doc.set_prop(gui, "MaxDistance", Some(Variant::Float32(0.)));
         doc.set_prop(frame, "Visible", Some(Variant::Bool(false)));
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 0);
         doc.set_prop(frame, "Visible", Some(Variant::Bool(true)));
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 1);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 1);
         doc.set_parent(cube, ws);
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 0);
         // A HUD frame is drawn by `update`, never counted here.
         let hud = doc.insert_builder(InstanceBuilder::new("ScreenGui"), ws);
         red_cube(&mut doc, hud);
-        assert_eq!(frames.in_world(&doc, &camera, 1., false), 0);
+        assert_eq!(frames.in_world(&doc, &camera, [640, 640], false), 0);
+    }
+
+    fn world_cube(layer: &str) -> (Doc, Ref, Ref, Camera) {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let materials = doc.service("MaterialService").unwrap_or_else(|| doc.create("MaterialService", root));
+        doc.set_prop(materials, "Use2022Materials", Some(Variant::Bool(false)));
+        let ws = doc.service("Workspace").unwrap();
+        let post = doc.create("Part", ws);
+        doc.set_prop(post, "CFrame", Some(cframe(12., 10., 0.)));
+        doc.set_prop(post, "Size", Some(Variant::Vector3(rbx_types::Vector3::new(6., 6., 1.))));
+        let gui = doc.insert_builder(InstanceBuilder::new(layer), post);
+        doc.set_prop(gui, "AlwaysOnTop", Some(Variant::Bool(true)));
+        let square = |scale, offset| {
+            let side = rbx_types::UDim::new(scale, offset);
+            Variant::UDim2(rbx_types::UDim2::new(side, side))
+        };
+        if layer == "SurfaceGui" {
+            doc.set_prop(gui, "Face", Some(Variant::Enum(rbx_types::Enum::from_u32(2))));
+        } else {
+            doc.set_prop(gui, "Size", Some(square(0., 96)));
+        }
+        let (frame, _) = red_cube(&mut doc, gui);
+        doc.set_prop(frame, "Size", Some(square(1., 0)));
+        let mut camera = Camera { position: Vec3::new(12., 10., 12.), ..Default::default() };
+        camera.look_at(Vec3::new(12., 10., 0.));
+        (doc, gui, frame, camera)
+    }
+
+    #[test]
+    fn simple_world_previews_project_under_the_hud_and_unsafe_layers_stay_reported() {
+        for layer in ["SurfaceGui", "BillboardGui"] {
+            let (mut doc, gui, frame, camera) = world_cube(layer);
+            let mut frames = Frames::default();
+            let size = [256, 256];
+            assert_eq!(frames.in_world(&doc, &camera, size, false), 0);
+            assert_eq!(frames.placed.len(), 1);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256., 256.));
+            let mesh = frames.placed[0].mesh(area, egui::TextureId::User(7));
+            assert_eq!(mesh.indices.len(), 6);
+            assert!(mesh.vertices[0].pos.x < 128. && mesh.vertices[0].pos.y < 128.);
+            assert!(mesh.vertices[3].pos.x > 128. && mesh.vertices[3].pos.y > 128.);
+            assert_eq!(frames.placed[0].frame, frame);
+            doc.set_prop(gui, "AlwaysOnTop", Some(Variant::Bool(false)));
+            assert_eq!(frames.in_world(&doc, &camera, size, false), 1);
+            assert!(!frames.has_world());
+            doc.set_prop(gui, "AlwaysOnTop", Some(Variant::Bool(true)));
+            doc.create("ImageLabel", gui);
+            assert_eq!(frames.in_world(&doc, &camera, size, false), 1);
+            assert!(!frames.has_world());
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit capture on a GPU adapter"]
+    fn a_world_preview_draws_the_red_cube_in_the_final_png() {
+        use super::super::{Gpu, Session, Shot};
+        let root = ViewportDir::new();
+        let mut session = Session::new(root.0.clone(), [256, 256], [0.; 4], Instant::now() + Duration::from_secs(60));
+        session.gpu = Some(Box::new(Gpu::in_cache([0.; 4], None, &root.0).unwrap()));
+        let shot = Shot { from: Some([12., 10., 12.]), at: Some([12., 10., 0.]), ..Default::default() };
+        for (index, layer) in ["SurfaceGui", "BillboardGui"].into_iter().enumerate() {
+            let (doc, _, _, _) = world_cube(layer);
+            session.capture(&doc, &shot, 1, 0, None, None).unwrap();
+            let info = session.shots.last().unwrap();
+            assert_eq!(info["viewport_frames"], 1);
+            assert_eq!(info["viewport_frames_not_rendered"], 0);
+            let expected = root.0.join(format!("frame-{:03}.png", index + 1));
+            assert_eq!(std::path::Path::new(info["path"].as_str().unwrap()), expected.as_path());
+            let pixels = image::open(expected).unwrap().to_rgba8();
+            assert_eq!(pixels.dimensions(), (256, 256));
+            let [r, g, b, _] = pixels.get_pixel(128, 128).0.map(i32::from);
+            assert!(r > g + 40 && r > b + 40, "{layer}: no red cube at centre");
+        }
     }
 
     // Needs a GPU adapter: `cargo test -- --ignored the_red_cube_is_drawn`.
@@ -528,7 +826,8 @@ mod tests {
     #[ignore = "needs a GPU adapter"]
     fn the_red_cube_is_drawn_into_the_frame_s_texture() {
         let Some((device, queue)) = kiu_render::headless_device() else { return };
-        let cache = std::env::temp_dir().join(format!("sw-viewport-{}", std::process::id()));
+        let root_dir = ViewportDir::new();
+        let cache = &root_dir.0;
         let meshes = kiu_mesh::MeshStore::new(cache.join("meshes"));
         let textures = kiu_texture::TextureStore::new(cache.join("textures"));
         let csg = kiu_csg::CsgStore::new(cache.join("csg"));
@@ -594,7 +893,5 @@ mod tests {
         // The corner shows no cube.
         let [r, g, b] = [pixels[0], pixels[1], pixels[2]].map(i32::from);
         assert!(r <= g + 40 || r <= b + 40, "corner pixel {r},{g},{b}");
-        drop(pixels);
-        let _ = std::fs::remove_dir_all(&cache);
     }
 }

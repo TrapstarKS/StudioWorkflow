@@ -215,6 +215,10 @@ def run_projects(entries):
                     except supervisor.SelectiveStopError as error:
                         failures[name] = _report_stop_error(name, error)
                         continue
+                    except supervisor.StartupError as error:
+                        failures[name] = str(error)
+                        print(json.dumps({"project": name, "error": str(error)}), file=sys.stderr, flush=True)
+                        continue
                     except Exception as error:
                         stopped.set()
                         failures[name] = f"Supervisor failed ({type(error).__name__})"

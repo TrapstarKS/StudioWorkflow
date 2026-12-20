@@ -130,10 +130,11 @@ class ObserverTermination(unittest.TestCase):
 
     @patch("studioworkflow.mcp.process_matches", return_value=False)
     def test_exit_preserves_only_a_numeric_observer_version(self, matches):
-        for version, reason in (("1.5.0", "bridge_unreachable"), ("private-marker", "private-marker"), ({"invalid": 1}, [])):
+        for version, reason in (("1.5.0", "bridge_unreachable"), ("1.6.0", "bridge_unreachable"),
+                                ("private-marker", "private-marker"), ({"invalid": 1}, [])):
             self.path.write_text(json.dumps(dict(self.record, version=version, bridge_error=reason)), encoding="utf-8")
             status = self.inspect()
-            self.assertEqual(status.get("version"), "1.5.0" if version == "1.5.0" else None)
+            self.assertEqual(status.get("version"), version if version in ("1.5.0", "1.6.0") else None)
             details = bridge._observer_diagnostics(self.state, "main", 1, self.record)
             self.assertEqual(details.get("observer_version"), status.get("version"))
             self.assertEqual(details.get("bridge_error"), "bridge_unreachable" if reason == "bridge_unreachable" else None)

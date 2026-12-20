@@ -1,6 +1,6 @@
 # Record a local Play
 
-These examples target **1.5.0**. Confirm [native qualification](release-1.5.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.6.0**. Confirm [native qualification](release-1.6.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 
@@ -61,7 +61,7 @@ For a [targeted screen](play-test.md#select-assets-for-one-screen), compare `ass
 - `outside` or `not_selected` calls for checking the saved scope, instance names and module paths. A permission denial still applies.
 - For `byte_limit`, match the ID in `asset_access.reasons.byte_limit.samples`. A sample with `stage: "budget"` means the run exhausted its download budget. With `stage: "scope"`, the remaining bytes were reserved for selected paths and UI assets when this request was refused. Both count toward `byte_limit`. Keep these separate from `outside`, `not_selected` and HTTP responses.
 - If the ID has no matching sample, the cause of the byte cutoff is unknown. Private retry rows, capture entries and older binaries may omit `stage`. Check `time_limit` separately from individual `timeout` and `network` errors or a `pending` image at capture time.
-- For a blank [3D preview](play-test.md#3d-previews), check the HUD frame's `CurrentCamera` and compare `viewport_frames` (drawn) with `viewport_frames_not_rendered` (skipped). The latter includes detected previews in `BillboardGui` and `SurfaceGui`. In `engine_gaps.not_rendered`, `visible` is the highest skipped count in any one capture. Compare known skinned mesh poses across frames. Capture updates poses each frame, but Studio parity remains untested.
+- For a blank [3D preview](play-test.md#3d-previews), check the HUD frame's `CurrentCamera` and compare `viewport_frames` (drawn) with `viewport_frames_not_rendered` (skipped). Simple `AlwaysOnTop` previews can draw in `BillboardGui` and `SurfaceGui`. Check the skipped count for unsupported layouts and inspect the actual frame. In `engine_gaps.not_rendered`, `visible` is the highest skipped count in any one capture. Compare known skinned mesh poses across frames. Capture updates poses each frame, but Studio parity remains untested.
 
 | Signal | Action |
 | --- | --- |

@@ -72,11 +72,14 @@ class DispatchSafetyTests(unittest.TestCase):
         self.game.studio.return_value.configure_mock(closed=False, failure=None, process=None)
         response = {"isError": True, "structuredContent": {"ok": True}}
         self.game.studio.return_value.request.return_value = response
-        with self.assertRaisesRegex(mcp.ToolError, "Studio tool read failed"):
-            call(self.game, "studio_call", tool="read")
-        response["content"] = [{"type": "text", "text": "refused"}]
-        with self.assertRaisesRegex(mcp.ToolError, "refused"):
-            call(self.game, "studio_call", tool="read")
+        for content in ([], [{"type": "text", "text": "refused"}]):
+            with self.subTest(content=content):
+                if content:
+                    response["content"] = content
+                with self.assertRaises(mcp.ToolError) as rejected:
+                    call(self.game, "studio_call", tool="read")
+                self.assertEqual(str(rejected.exception),
+                                 "ToolError: Studio rejected the request. Inspect the selected Studio and its dialogs.")
         response["isError"] = False
         self.assertEqual(call(self.game, "studio_call", tool="read"), {"ok": True})
 

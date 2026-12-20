@@ -3087,7 +3087,8 @@ long.Parent = layout
         let short = played("short", noisy("short"));
         assert_eq!(short["ok"], json!(true), "{short}");
         let keys: Vec<&str> = short.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["ok", "summary", "steps", "watch", "stopped", "time", "errors", "warnings", "engine_gaps", "not_covered"], "{short}");
+        assert_eq!(keys, ["ok", "summary", "steps", "watch", "stopped", "time", "error_count", "errors", "warnings", "engine_gaps", "not_covered"], "{short}");
+        assert_eq!(short["error_count"], json!(1), "{short}");
         assert_eq!(short["warnings"], json!(["low on gems (x2)"]), "{short}");
         assert_eq!(short["engine_gaps"], json!({ "total": 1, "top": ["DataModel.Genre x1"] }), "{short}");
         assert_eq!(short["errors"].as_array().unwrap().len(), 1, "{short}");

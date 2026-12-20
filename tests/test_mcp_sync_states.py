@@ -412,7 +412,7 @@ class UnansweringStudioTests(unittest.TestCase):
     def preflight(self, row, listed):
         """The checks before a call, when the list read after them holds `listed`."""
         tools = {"get_studio_state": {}}
-        proxy = SimpleNamespace(call_tool=lambda name, arguments: {})
+        proxy = SimpleNamespace(call_tool=lambda name, arguments: {"mode": "Edit"})
         session = mcp.studio_session
         with mock.patch.object(session, "validate"), mock.patch.object(session, "check_identity"), \
                 mock.patch.object(session, "schema", return_value=({}, [])), \
@@ -431,7 +431,7 @@ class UnansweringStudioTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertEqual(self.refusal(row, {"s1": silent}), mcp.STUDIO_BUSY)
                 self.assertEqual(self.refusal(row, {"s1": {**silent, "placeId": "2"}}), mcp.STUDIO_BUSY)
-                self.assertIsNone(self.preflight(row, {"s1": dict(row)}))
+                self.assertEqual(self.preflight(row, {"s1": dict(row)}), {"mode": "Edit"})
 
     def test_a_window_that_answers_as_another_one_is_a_changed_session(self):
         for listed in ({"s1": {**self.ROW, "placeId": "2"}}, {"s1": {**self.ROW, "name": "Other"}}, {},
@@ -440,7 +440,7 @@ class UnansweringStudioTests(unittest.TestCase):
                 self.assertEqual(self.refusal(self.ROW, listed), self.CHANGED)
         # A window that already did not answer is read for its state only, and another row is still a change.
         silent = {**self.ROW, "responsive": False}
-        self.assertIsNone(self.preflight(silent, {"s1": dict(silent)}))
+        self.assertEqual(self.preflight(silent, {"s1": dict(silent)}), {"mode": "Edit"})
         self.assertEqual(self.refusal(silent, {"s1": {**silent, "name": "Other"}}), self.CHANGED)
 
     def test_nothing_is_opened_beside_a_window_that_lists_another_place_without_answering(self):

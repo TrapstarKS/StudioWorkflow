@@ -3,6 +3,7 @@ local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local StudioTestService = game:GetService("StudioTestService")
 
+local pluginVersion = "1.6.0"
 local configuration = __WORKFLOW_CONFIGURATION__
 
 local placeName = configuration.places[tostring(game.PlaceId)]
@@ -151,6 +152,7 @@ local incompleteSnapshot = {}
 local lastHeartbeat = 0
 local lastSyncWarning = ""
 local lastInventory = 0
+local guidEnabled = true
 local wakeSignal = Instance.new("BindableEvent")
 local wakePending = false
 local wakeWaiting = false
@@ -506,11 +508,6 @@ local function instancePath(instance, pass)
     return path, ambiguous
 end
 
-local function paths(instance, pass)
-    local base, ambiguous = instancePath(instance, pass)
-    return base .. filename(instance), ambiguous
-end
-
 local function packageOf(instance, pass)
     local ancestor = instance
 
@@ -532,6 +529,55 @@ local function packageOf(instance, pass)
     return nil, nil
 end
 
+local function scriptGuid(instance)
+    local ok, raw = pcall(function()
+        return instance.ScriptGuid
+    end)
+
+    if not ok or type(raw) ~= "string" then
+        return nil
+    end
+
+    raw = raw:match("^%{(.-)%}$") or raw
+    if #raw ~= 36 or not raw:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x+$") then
+        return nil
+    end
+
+    local guid = raw:gsub("-", ""):lower()
+    return if guid:find("[^0]") then guid else nil
+end
+
+local function paths(instance, pass)
+    pass = pass or newPass()
+    local base, ambiguous = instancePath(instance, pass)
+    local guid = if ambiguous and guidEnabled and not packageOf(instance, pass) then scriptGuid(instance) else nil
+
+    if guid then
+        if not pass.guidOwners then
+            local owners = {}
+            for _, candidate in pass.instances or observedInstances() do
+                if candidate:IsA("LuaSourceContainer") then
+                    local id = scriptGuid(candidate)
+                    if id then
+                        if owners[id] == nil then
+                            owners[id] = candidate
+                        else
+                            owners[id] = false
+                        end
+                    end
+                end
+            end
+            pass.guidOwners = owners
+        end
+
+        if pass.guidOwners[guid] == instance then
+            return base:gsub("~%d+", "") .. "~g" .. guid .. filename(instance), false, guid
+        end
+    end
+
+    return base .. filename(instance), ambiguous, nil
+end
+
 -- JSONEncode rejects invalid UTF-8 and would stall the whole snapshot. Names from old free models
 -- sometimes carry raw binary bytes, so metadata text is escaped instead of failing.
 local function safeText(text)
@@ -550,7 +596,7 @@ local skippedSources = {}
 -- what was last sent, so a field added here is also checked there.
 local function describe(instance, pass)
     pass = pass or newPass()
-    local path, ambiguous = paths(instance, pass)
+    local path, ambiguous, guid = paths(instance, pass)
     local attributes = {}
 
     for name, value in instance:GetAttributes() do
@@ -566,6 +612,7 @@ local function describe(instance, pass)
     local metadata = {
         class = instance.ClassName,
         instance_id = identities[instance],
+        script_guid = guid,
         attributes = attributes,
         tags = tags,
         ambiguous = ambiguous,
@@ -687,7 +734,7 @@ local function watch(instance)
     watched[instance] = {
         instance.Changed:Connect(function(property)
             if property == "Source" or property == "Name" or property == "Parent"
-                or property == "Enabled" or property == "RunContext" then
+                or property == "Enabled" or property == "RunContext" or property == "ScriptGuid" then
                 markDirty(instance)
             end
         end),
@@ -770,8 +817,9 @@ local function fullSnapshot(expectedEpoch)
     local snapshotDeleted = table.clone(deleted)
     local snapshotId = HttpService:GenerateGUID(false)
     local pass = newPass()
+    pass.instances = observedInstances()
 
-    for _, instance in observedInstances() do
+    for _, instance in pass.instances do
         if not supported(instance) then
             continue
         end
@@ -786,7 +834,19 @@ local function fullSnapshot(expectedEpoch)
         end
     end
 
-    post("/snapshot/start", { count = #records, snapshot_id = snapshotId }, expectedEpoch, true)
+    local response = post("/snapshot/start", {
+        plugin_version = pluginVersion,
+        count = #records,
+        snapshot_id = snapshotId,
+        script_guids = true,
+    }, expectedEpoch, true)
+
+    if guidEnabled and response.script_guids ~= true then
+        guidEnabled = false
+        if pass.guidOwners then
+            error(incompleteSnapshot, 0)
+        end
+    end
     sendBatches("/snapshot/batch", records, expectedEpoch, snapshotId)
     post("/snapshot/finish", { snapshot_id = snapshotId }, expectedEpoch, true)
 
@@ -930,6 +990,20 @@ local function sendPendingResults(expectedEpoch)
     end
 end
 
+local function targetMatches(instance, operation, expectedEpoch)
+    if not instance or not supported(instance) or identities[instance] ~= operation.instance_id
+        or instancesById[operation.instance_id] ~= instance then
+        return false
+    end
+
+    local path, ambiguous, guid = paths(instance)
+    if ambiguous or path ~= operation.path or guid ~= operation.script_guid then
+        return false
+    end
+
+    return not guid or (operation.session == session and operation.epoch == expectedEpoch)
+end
+
 local function performOperation(operation, expectedEpoch, attempt)
     checkEpoch(expectedEpoch, true)
 
@@ -987,13 +1061,12 @@ local function performOperation(operation, expectedEpoch, attempt)
     local outcome = "rejected"
     local reason = "Script identity or path changed"
 
-    if instance and supported(instance) and identities[instance] == operation.instance_id and paths(instance) == operation.path then
+    if targetMatches(instance, operation, expectedEpoch) then
         reason = "Studio source changed after the local edit began"
 
         ScriptEditorService:UpdateSourceAsync(instance, function(current)
-            if not running or expectedEpoch ~= epoch or not canEdit() or outboundPaused or not supported(instance)
-                or identities[instance] ~= operation.instance_id or instancesById[operation.instance_id] ~= instance
-                or paths(instance) ~= operation.path or current ~= operation.baseline then
+            if not running or expectedEpoch ~= epoch or not canEdit() or outboundPaused
+                or current ~= operation.baseline or not targetMatches(instance, operation, expectedEpoch) then
                 return nil
             end
 
@@ -1003,8 +1076,7 @@ local function performOperation(operation, expectedEpoch, attempt)
 
         checkEpoch(expectedEpoch, true)
 
-        if identities[instance] == operation.instance_id and supported(instance)
-            and paths(instance) == operation.path and ScriptEditorService:GetEditorSource(instance) == operation.source then
+        if targetMatches(instance, operation, expectedEpoch) and ScriptEditorService:GetEditorSource(instance) == operation.source then
             outcome = "applied"
             reason = "Source verified in the Studio editor"
         end
@@ -1241,10 +1313,40 @@ local function stop()
 end
 
 if plugin then
-    table.insert(connections, plugin.Unloading:Connect(stop))
+    table.insert(connections, plugin.Unloading:Connect(function()
+        if not running then
+            return
+        end
+
+        local finalEpoch = epoch
+        stop()
+        task.spawn(function()
+            pcall(function()
+                HttpService:RequestAsync({
+                    Url = configuration.endpoint .. "/disconnect",
+                    Method = "POST",
+                    Timeout = 1,
+                    Headers = {
+                        ["Content-Type"] = "application/json",
+                        ["X-Studio-Workflow-Key"] = configuration.key,
+                    },
+                    Body = HttpService:JSONEncode({
+                        place_id = game.PlaceId,
+                        session = session,
+                        protocol_version = 3,
+                        request_id = HttpService:GenerateGUID(false),
+                        epoch = finalEpoch,
+                        unloaded = true,
+                        mode = if canEdit() then "Edit" else "Play",
+                    }),
+                })
+            end)
+        end)
+    end))
 end
 
 local controller = {
+    version = pluginVersion,
     session = session,
     place = placeName,
     stop = stop,

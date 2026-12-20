@@ -19,6 +19,10 @@ OPTIONS = ("asset_paths", "asset_rest", "asset_bytes", "asset_timeout", "asset_c
            "follow_requires", "preload_ui")
 MAX_ID = 2**63 - 1
 MAX_LOG = 2 * 1024 * 1024
+KEEP_LOGS = 64
+KEEP_BYTES = 32 * 1024 * 1024
+MAX_SCAN = 4096
+MAX_PRUNE = 16
 RUN = re.compile(r"run-[0-9a-f]{24}")
 KINDS = ("mesh", "texture", "decal", "sound", "animation", "image", "clothing", "sky", "script", "unknown")
 ACCESS_REASONS = {"http_401", "http_403", "http_404", "http_429", "empty", "invalid", "redirect", "network", "cache_busy"}
@@ -189,6 +193,7 @@ def validate_report(result, budget):
         if key in report and not count(report[key], high):
             raise ValueError(invalid)
     for key, fields in (("place_context", {"asked", "authorized"}),
+                        ("broker", {"grant_requests", "grant_hits", "http_429"}),
                         ("selection", {"instances", "scripts", "followed_modules"})):
         if key not in report:
             continue
@@ -203,7 +208,7 @@ def validate_report(result, budget):
         if row["reason"] not in access["reasons"] or row.get("tier", "lazy") not in groups:
             raise ValueError(invalid)
     fields = ("budget_bytes", "used_bytes", "reserve_bytes", "cache_hits", "cache_bytes", "cache", "cache_evicted",
-              "by_tier", "failed", "failed_truncated", "place_context", "selection")
+              "by_tier", "failed", "failed_truncated", "place_context", "selection", "broker")
     result["asset_report"] = {key: report[key] for key in fields if key in report}
 
 
@@ -386,6 +391,62 @@ def _save(root, run, rows, truncated, job):
         data = json.dumps(record, separators=(",", ":")).encode("ascii")
         record["integrity"] = _tag(area, folder, run, data)
         area.publish(folder / (run + ".json"), json.dumps(record, separators=(",", ":")).encode("ascii"), job)
+        with contextlib.suppress(OSError, ValueError):
+            _prune(area, folder, run)
+
+
+def _verified_rows(area, folder, run):
+    record = _read(area, folder / (run + ".json"), MAX_LOG)
+    report = json.loads(record, object_pairs_hook=play_recovery._unique)
+    if not isinstance(report, dict) or report.keys() != {"asset_failures", "asset_failures_truncated", "integrity"}:
+        raise ValueError
+    rows = report["asset_failures"]
+    _validate_rows(rows, report["asset_failures_truncated"])
+    tag = report.pop("integrity")
+    data = json.dumps(report, separators=(",", ":")).encode("ascii")
+    if not isinstance(tag, str) or not tag.isascii() or not hmac.compare_digest(tag, _tag(area, folder, run, data)):
+        raise ValueError
+    return rows
+
+
+def _prune(area, folder, current):
+    """Only retire signed records. Concurrent publication or cleanup can win the race."""
+    from .playtest import _plain
+    logs = []
+    with area.directory(folder) as parent:
+        with os.scandir(folder if parent is None else parent) as entries:
+            for index, entry in enumerate(entries):
+                if index >= MAX_SCAN:
+                    return
+                name = entry.name
+                if not name.endswith(".json") or not RUN.fullmatch(name[:-5]):
+                    continue
+                with contextlib.suppress(OSError, ValueError):
+                    info = _plain(folder / name)
+                    if info.st_size <= MAX_LOG:
+                        logs.append((info.st_mtime_ns, name, info))
+        if len(logs) <= KEEP_LOGS and sum(info.st_size for _, _, info in logs) <= KEEP_BYTES:
+            return
+        # Always keep the log returned by this call, including tied timestamps.
+        logs.sort(key=lambda item: (item[1][:-5] == current, item[0], item[1]), reverse=True)
+        used = 0
+        for index, (_, _, info) in enumerate(logs):
+            used += info.st_size
+            if index >= KEEP_LOGS or used > KEEP_BYTES:
+                break
+        remaining = 2 * MAX_LOG
+        for _, name, before in logs[index:][::-1][:MAX_PRUNE]:
+            run = name[:-5]
+            if run == current or before.st_size > remaining:
+                continue
+            remaining -= before.st_size
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                _verified_rows(area, folder, run)
+                path = folder / name
+                after = _plain(path)
+                if (os.path.samestat(before, after) and before.st_size == after.st_size
+                        and before.st_mtime_ns == after.st_mtime_ns):
+                    os.unlink(path if parent is None else name, dir_fd=parent)
 
 
 def _retry_ids(rows):
@@ -407,16 +468,7 @@ def selection(root, options):
     run = options["from_run"]
     area, folder = _location(root)
     try:
-        record = _read(area, folder / (run + ".json"), MAX_LOG)
-        report = json.loads(record, object_pairs_hook=play_recovery._unique)
-        if not isinstance(report, dict) or report.keys() != {"asset_failures", "asset_failures_truncated", "integrity"}:
-            raise ValueError
-        rows = report["asset_failures"]
-        _validate_rows(rows, report["asset_failures_truncated"])
-        tag = report.pop("integrity")
-        data = json.dumps(report, separators=(",", ":")).encode("ascii")
-        if not isinstance(tag, str) or not tag.isascii() or not hmac.compare_digest(tag, _tag(area, folder, run, data)):
-            raise ValueError
+        rows = _verified_rows(area, folder, run)
     except (ValueError, OSError, RecursionError):
         raise ValueError("from_run requires an intact local failure log from this workspace") from None
     ids = _retry_ids(rows)

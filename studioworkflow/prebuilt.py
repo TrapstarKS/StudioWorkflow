@@ -83,7 +83,15 @@ WINDOWS_150 = Manifest("1.5.0", "windows-x64",
                            "rbx_query.exe": "ad7b196b1c435b404ed1bce4f5a3664d736e88bb5ef641e7eea430b8f6aa975a",
                            "studioworkflow-tc.exe": "afeecaffc321ecafbf9a3bfc3e9aa75b2116c16a81b30c92f3c82d03e80ddecf",
                        })
-RELEASES = {(release.version, release.target): release for release in (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150)}
+WINDOWS_160 = Manifest("1.6.0", "windows-x64",
+                       "19c341fc9d9227b7548754f1483815f194aefa4238b75a6ea472d7e87fcca38b", {
+                           "luau_check.exe": "46c03749d0d1f1f2e195dc7612751c83850cf18428a1cfa8d87ada9f033a223f",
+                           "play_test.exe": "7ae5809458038b2cdd7a809c2ef6fbe0d706c33fcf0c0b57c93dacc967ca1f7f",
+                           "rbx_query.exe": "5569d8e34acde4588d192ce2d1f17d0970986691dc63f1667fde316c68e4cacb",
+                           "studioworkflow-tc.exe": "85a8226756170af3a658dad790a53fbe9b91d06115cd8041090bf1921e7e6ba3",
+                       })
+_PREVIOUS_WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150)
+RELEASES = {(release.version, release.target): release for release in _PREVIOUS_WINDOWS}
 
 
 def host_target():
@@ -124,10 +132,33 @@ def _check_files(files, names):
         raise ValueError("Expected SHA-256 checksums for exactly the four native tools")
 
 
+if WINDOWS_160 is not None:
+    _check_files(WINDOWS_160.files, WINDOWS_160.names)
+    RELEASES["1.6.0", "windows-x64"] = WINDOWS_160
+
+
+def _check_release(release, target, *, published):
+    if release.version != __version__ or release.target != target or not _digest(release.sha256):
+        raise ValueError(f"Expected version {__version__}, target {target} and a ZIP SHA-256")
+    # Legacy archive-only registrations derive all four hashes on verified extraction.
+    if not published or release.files is not None:
+        _check_files(release.files, release.names)
+    if (release.version, target) == ("1.6.0", "windows-x64"):
+        for old in _PREVIOUS_WINDOWS:
+            if release.sha256 == old.sha256:
+                raise ValueError(f"Cannot reuse the {old.version} ZIP as {release.version}")
+            for name in ("play_test.exe", "studioworkflow-tc.exe"):
+                if old.files and release.files and release.files[name] == old.files[name]:
+                    raise ValueError(f"Cannot reuse {name} from {old.version} as {release.version}")
+
+
 def selected(target):
     path, pin = os.environ.get(MANIFEST_ENV), os.environ.get(PIN_ENV)
     if not path and not pin:
-        return RELEASES.get((__version__, target)) if target else None
+        release = RELEASES.get((__version__, target)) if target else None
+        if release is not None:
+            _check_release(release, target, published=True)
+        return release
     if sys.prefix == sys.base_prefix:
         raise ValueError("Run with the Python interpreter in the setup virtual environment "
                          f"or unset both {MANIFEST_ENV} and {PIN_ENV}")
@@ -137,9 +168,7 @@ def selected(target):
     if not isinstance(data, dict) or set(data) != {"version", "target", "sha256", "files"}:
         raise ValueError("Invalid local manifest format")
     release = Manifest(**data)
-    if release.version != __version__ or release.target != target or not _digest(release.sha256):
-        raise ValueError(f"Expected version {__version__}, target {target} and a ZIP SHA-256")
-    _check_files(release.files, release.names)
+    _check_release(release, target, published=False)
     return release
 
 
@@ -189,6 +218,7 @@ def _verify(folder, release, names, *, fresh=True):
         if not stat.S_ISREG(_stat(receipt).st_mode):
             raise ValueError("Invalid checksum receipt")
         files = _read_json(receipt)
+        _check_release(replace(release, files=files), release.target, published=False)
     _check_files(files, release.names)
     for name in names:
         path = folder / name
@@ -295,6 +325,7 @@ def _extract(bundle, release, staging):
             if not os.access(path, os.X_OK):
                 raise ValueError(f"Cannot execute tools under {staging.parent}")
     if release.files is None or release.sha256 == WINDOWS_110.sha256:
+        _check_release(replace(release, files=hashes), release.target, published=False)
         (staging / "checksums.json").write_text(json.dumps(hashes), encoding="utf-8")
     return hashes
 
@@ -302,11 +333,8 @@ def _extract(bundle, release, staging):
 def install(release, archive=None):
     if sys.prefix == sys.base_prefix:
         raise ValueError("Run with the Python interpreter in the setup virtual environment.")
-    if release.version != __version__ or release.target != host_target() or not _digest(release.sha256):
-        raise ValueError("Invalid native tool version, target or ZIP SHA-256")
     published = release is RELEASES.get((__version__, release.target))
-    if not published or release.files is not None:
-        _check_files(release.files, release.names)
+    _check_release(release, host_target(), published=published)
     folder = directory(release)
     if _present(folder):
         try:
@@ -361,7 +389,7 @@ def main(argv=None):
         release = selected(target)
         if not release:
             reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."
-            if archive:
+            if archive or (target == "windows-x64" and __version__ == "1.6.0"):
                 raise ValueError(reason + " See docs/prebuilt.md for local verification.")
             print(reason + " Skipping native tools. Plugin setup and explicit local builds remain available.",
                   file=sys.stderr)

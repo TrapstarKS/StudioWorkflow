@@ -57,15 +57,15 @@ An explicit `--place` avoids the optional key prompt. A configured key triggers 
 
 ## Native tools
 
-Both scripts run `python -I -m studioworkflow.prebuilt` inside the setup venv. It selects by Python package version and interpreter architecture. It never builds from source. A missing pin warns and continues to plugin setup. Providing an unverifiable ZIP stops setup before `init`.
+Both scripts run `python -I -m studioworkflow.prebuilt` inside the setup venv. It selects by Python package version and interpreter architecture. It never builds from source. For 1.6.0 on Windows x64 a missing pin stops native setup before `init`. Use an approved [local manifest](#qualify-an-offline-package) or explicitly choose [plugin-only setup](#repair-and-selection). On macOS a missing pin with no supplied archive warns and continues to plugin setup. Providing an unverifiable ZIP stops setup before `init`.
 
 | Host | What to expect |
 | --- | --- |
-| Windows x64 | The 1.5.0 host pins the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
+| Windows x64 | For 1.6.0 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
 | macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet. |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 
-A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.5.0.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.6.0.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
 Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
 
@@ -126,6 +126,8 @@ studioworkflow --root GAME_FOLDER init --package-key-file /path/to/key.txt
 studioworkflow --root GAME_FOLDER key-check
 ```
 
+A network failure during `init` or `key-check` can leave permissions unknown. On `cloud_unreachable` check connectivity and retry only `key-check`. For `key_rejected`, review access and ownership privately. Never put the key in a diagnostic report.
+
 `key-check` tells whether the key is enabled, whether it reaches every configured place, and which of these scopes are missing:
 
 | Scope | Used by |
@@ -142,16 +144,23 @@ Each Open Cloud tool needs its own scopes, listed in [agent tools](mcp.md#open-c
 
 ## Configuration
 
-`studio-workflow.json` belongs to the game folder, not to the installed package. Setup generates the installation ID and a separate private key. Run `init` again to change a setting. Restart the bridge and Studio if the port changed.
+`studio-workflow.json` belongs to the game folder, not to the installed package. Setup generates the installation ID and a separate private key. Run `init` again to change settings exposed by its flags. Edit the other settings in the workspace JSON during coordinated maintenance. Restart the bridge and Studio if the port changed.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `port` | A free local port | Loopback-only HTTP endpoint. `init --port 8647` picks one. |
+| `port` | A free local port | Loopback only. Windows automatic selection avoids the dynamic range. `init --port 8647` requests a specific port. |
+| `auto_reconnect` | `true` | Windows only. [Restore an observer after verified manual closure](studio.md#after-a-manual-close). Set the JSON field to `false` to opt out and restart the bridge when safe. |
+| `play_test.max_project_plays` | `5` | Integer 1–16. [MCP active jobs](mcp.md#independent-plays) per workspace, including preparation and `seed_assets`. The server limit stays at 16. |
+| `play_test.play_wait_seconds` | `45` | Integer 0–600. Default wait per MCP Play or asset preparation call. A shorter wait returns a handle sooner. It leaves the simulation budget unchanged. |
 | `auto_sync` | `true` | `init --no-auto-sync` sends only on `apply`. |
 | `sync_debounce_seconds` | `1.5` | `init --debounce 2` waits longer for saves to settle. |
 | `heartbeat_timeout_seconds` | `20` | A plugin silent for this long blocks writes. 5 to 300 seconds. |
 | `places` | From setup | Alias to Place ID, separate for each game folder. |
 | `minimum_observer_protocol` | `3` | Blocks writes from older plugins. Setup restores the supported version. |
+
+The two Play settings belong inside the existing `play_test` object, for example `"play_test":{"max_project_plays":2,"play_wait_seconds":5}`. Preserve other keys. Coordinate changes with active sessions and refresh the MCP connector after draining jobs.
+
+For example, configure a place for manual sync with the CLI.
 
 ```sh
 studioworkflow --root GAME_FOLDER init --place lobby=123456 --no-auto-sync --debounce 2 --plugins-dir /path/to/Plugins
@@ -160,6 +169,8 @@ studioworkflow --root GAME_FOLDER init --place lobby=123456 --no-auto-sync --deb
 Each installation gets a plugin with its own name. Different games use separate folders, ports and plugins. Keep one bridge in charge of a place on each computer: a second observer for the same place is rejected.
 
 Setup looks at the other StudioWorkflow plugins in the plugins folder, the older plugin format included. It refuses a Place ID or an explicitly chosen port that another installation already uses, even when that bridge is stopped. Automatic port selection avoids them. To clear a conflict, uninstall the other installation through its own game folder.
+
+For new Windows workspaces the allocator uses the system IPv4 TCP dynamic range when available (fallback 49152–65535). It prefers ports 20000–40000 outside that range and probes loopback availability. Existing configurations retain their port across upgrades. A probe cannot reserve the port after setup.
 
 ## Several games
 
@@ -191,18 +202,18 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 
 ## Stage a separate installation
 
-Use this path to prepare 1.5.0 alongside a working 1.4.0. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
+Use this path to prepare 1.6.0 alongside a working 1.5.0. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
 
 1. Record the current interpreter and module directory from `.studio-workflow/installation.json` and the actual MCP launch command, working directory and workspace route. A shared connector can serve other projects. Check [overrides and the workspace Play copy](mcp.md#binaries) under the connector's OS user. Keep a private backup of owned skills, instructions, staged executable, their permissions and the previous launch settings. Record hashes before switching. Keep credentials, plugin contents and game data out of reports and release files.
 2. Obtain the reviewed wheel and native ZIP for the host. Verify both against independently approved release hashes before use. Use `Get-FileHash -Algorithm SHA256 -LiteralPath PATH` on Windows or `shasum -a 256 "PATH"` on macOS. Check the wheel's version and the ZIP's architecture. For an unpublished candidate, configure the [approved local manifest](#qualify-an-offline-package) for this process only. A ZIP alone cannot establish trust.
-3. In a new private folder containing just the approved artifacts, choose one example. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
+3. In a new private folder containing just the approved artifacts, use the Windows example below. The macOS example requires a separately qualified local build and manifest. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
 
 ```powershell
-if (Test-Path -LiteralPath .\sw-150) { throw "Use a fresh destination" }
-py -3 -I -m venv .\sw-150
+if (Test-Path -LiteralPath .\sw-160) { throw "Use a fresh destination" }
+py -3 -I -m venv .\sw-160
 if ($LASTEXITCODE) { throw "venv failed" }
-$python = (Get-Item -LiteralPath .\sw-150\Scripts\python.exe).FullName
-& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.5.0-py3-none-any.whl
+$python = (Get-Item -LiteralPath .\sw-160\Scripts\python.exe).FullName
+& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.6.0-py3-none-any.whl
 if ($LASTEXITCODE) { throw "wheel failed" }
 & $python -I -m studioworkflow.prebuilt .\StudioWorkflow-windows-x64.zip
 if ($LASTEXITCODE) { throw "native tools failed" }
@@ -212,28 +223,28 @@ if ($LASTEXITCODE) { throw "native tools failed" }
 ```sh
 (
   set -e
-  mkdir sw-150
-  python3 -I -m venv sw-150
-  python="$PWD/sw-150/bin/python"
-  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.5.0-py3-none-any.whl
+  mkdir sw-160
+  python3 -I -m venv sw-160
+  python="$PWD/sw-160/bin/python"
+  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.6.0-py3-none-any.whl
   "$python" -I -m studioworkflow.prebuilt ./StudioWorkflow-macos-arm64.zip
   "$python" -I -m studioworkflow --version
 )
 ```
 
-Expect `1.5.0` and a verified tool directory under `sw-150/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
+Expect `1.6.0` and a verified tool directory under `sw-160/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
 
 ### Activate and roll back
 
 - For headless work during another session, use the new CLI on a trusted local copy. Leave the shared server, active bridge, Studio, accounts, workspace settings and old binaries alone. If the server is shared across projects, keep the change scoped to the intended project or defer switching the shared server.
 - Before changing the connector, drain active jobs and collect outstanding reports. Ending the MCP session cancels pending Plays and loses unread reports. Preserve the previous launcher. In the intended connector only, select the absolute new interpreter with `-I -m studioworkflow.mcp` and the same `STUDIOWORKFLOW_ROOT`. Carry over approved manifest settings when required. Resolve stale overrides first. A verified absolute `STUDIOWORKFLOW_PLAY_TEST` in a dedicated launcher can override a stale workspace copy without replacing it. Keep that file backed up and untouched while in use.
-- Start a fresh client session when safe. Check the loaded `play_test` schema for `asset_auth`, the interpreter's `--version`, the actual Play path and its SHA-256. Before relying on new recording features, check `seed_assets`, `asset_account`, path lists and capture options in the loaded client. MCP `serverInfo.version`, discovery of the observer and a new wheel on disk cannot prove the loaded Play contract. Keep the previous setup if the client still exposes the old schema. Never switch Studio accounts, take over Team Create or stop another job to resolve it.
+- Start a fresh client session when safe. Check [health](mcp.md#health-and-recovery) for `versions.restart_required`, the loaded `play_test` schema for `mode: "check"`, `report: "verdict"` and `asset_auth`, the interpreter's `--version`, the actual Play path and its SHA-256. Before relying on new recording features, check `seed_assets`, `asset_account`, path lists and capture options in the loaded client. MCP `serverInfo.version`, discovery of the observer and a new wheel on disk cannot prove the loaded Play contract. Keep the previous setup if the client still exposes the old schema. Never switch Studio accounts, take over Team Create or stop another job to resolve it.
 - Refresh only owned project skills. Look for `.studioworkflow-owned` under `.agents/skills/studioworkflow/` and `.claude/skills/studioworkflow/`. Preserve custom edits and unrelated skills. If a full workspace update is authorized, use [Update](#update) in a maintenance window. Even `update --no-restart` rewrites the installation record, plugin, managed files and configuration. It leaves the running bridge on the old code. The shared Claude marketplace is a separate installation.
 - To roll back a staged switch, drain the new session, restore the old launcher, override and manifest settings and any owned copies changed during activation. Recheck paths, hashes and schema in a fresh client. A full workspace update also requires a coordinated return to the old installation via its own `update`. Never replace workspace history, save data or the live SQLite database to revert the tool.
 
 ## Update
 
-For **native tools only**, use [MCP binary repair](mcp.md#binary-diagnostics-and-repair) with explicit approval. It leaves the Studio plugin, bridge and workspace configuration alone. CLI `update` and the following procedure are for a full workspace update.
+For **native tools only**, use `studioworkflow update --binaries --confirm` or [MCP binary repair](mcp.md#binary-diagnostics-and-repair) with explicit approval. Drain jobs and let idle workers exit first. This can replace an owned workspace Play executable and keep a backup. It leaves the Studio plugin, bridge and workspace configuration alone. Plain CLI `update` and the following procedure are for a full workspace update.
 
 Coordinate with active sessions first. From the checkout, use `git pull --ff-only` only on a clean branch intended for that update. Use the setup venv for the following steps, one at a time.
 
@@ -265,12 +276,17 @@ For a coordinated update, inspect JSON even after a successful process exit. The
 | --- | --- |
 | `kept` | No stop was requested. Check launcher ownership, directory access and bridge health. If a launcher was removed, only use `init --startup` with explicit approval to enable login again. |
 | `offline` | No running bridge or configured launcher. Start the intended supervisor when needed. |
+| `bridge_bind_failed` | Check `port`, `errno`, `action` and any reported owner. Resolve the collision or access refusal before restarting. |
 | `restarted` | Check the code fingerprint and fresh Edit inventory before relying on sync. |
 | `restarted_without_startup` | Direct recovery answered the health check. Resolve the launcher failure before relying on login. |
 | `stop_unconfirmed` | The request could still take effect. Recheck health and supervisor state before starting anything. |
 | `recovery_failed` | Inspect `bridge.recovery_error`, `.studio-workflow/supervisor.log` and `update-bridge.log` privately. If stopped, use the intended interpreter with `-I -m studioworkflow --root GAME_FOLDER run` when authorized. |
 
 The supervisor records accepted requests in UTC with the caller PID and command category when available. Older requests can have unknown origin. Check any rollback warning and preserve concurrent edits.
+
+The supervisor writes `.studio-workflow/supervisor.heartbeat` about every five seconds while active. Check `supervisor.state`, `last_seen` and `age_seconds` in MCP status. A heartbeat over 20 seconds old can be stale. Compare the bridge health and private log. A direct bridge can run without a supervisor. An abrupt termination can leave no final log entry.
+
+A confirmed bind failure stops the supervisor's restart loop. Check `startup.bind_failure` in full MCP status when available. A reported owner may have changed. Never terminate an unknown process. If the port must change, coordinate downtime, stop only the intended supervisor with approval, then run `studioworkflow --root GAME_FOLDER init --port N` with an unused port outside the dynamic range. This regenerates the plugin. Run the authorized workspace update, start the intended bridge if needed, reload Studio when safe and verify `doctor` and fresh Edit sync before resuming.
 
 The Studio plugin uses `http://localhost:PORT`. Existing `localhost` and legacy `127.0.0.1` plugins still reserve places and ports. The installation record must match the installed bytes, including a local fix. Back up edits privately and resolve any ownership error before updating. Keep the plugin source and key private. Reload the place only when authorized. For a blocked connection inspect plugin transport warnings, local permissions and inventory freshness.
 

@@ -1,0 +1,476 @@
+//! Serial guest protocol. Authentication, public HTTP and player saves never enter a worker.
+use super::{Doc, Path, PathBuf, Value, api_diagnostics, engine, io, json, overlay, paths, play, simulated_id};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, Read, Write};
+use std::time::{Duration, Instant};
+
+const MAX_INPUT: u64 = 8 << 20;
+const MAX_PLACE: u64 = 256 << 20;
+const MAX_JOBS: usize = 12;
+
+/// Only before guest engine startup. Authenticated runs must keep the broker in the request path.
+pub(super) unsafe fn guest_support() -> Result<(), String> {
+    if let Some(value) = std::env::var_os("SW_PLAY_GUEST_SUPPORT") {
+        let dir = PathBuf::from(value);
+        let bad = "invalid private guest cache";
+        let info = fs::symlink_metadata(&dir).map_err(|_| bad)?;
+        if !dir.is_absolute() || !info.is_dir() || !plain(&info) {
+            return Err(bad.into());
+        }
+        unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", dir) };
+    }
+    Ok(())
+}
+
+pub(super) fn validate(request: &Value, resident: bool) -> Result<(), String> {
+    if request.get("force").is_some_and(|v| !v.is_boolean()) {
+        return Err("force must be true or false".into());
+    }
+    let check = request["mode"] == "check";
+    if !resident && !check {
+        return Ok(());
+    }
+    let fields = request.as_object().ok_or("expected a Play request")?;
+    let guest = ["file", "seconds", "probe", "probe_target", "allow_http", "limit", "strict_apis",
+        "user", "on", "local_scripts", "force", "capture_dir", "reset_failed_assets", "reset_profile"];
+    if fields.keys().any(|key| !guest.contains(&key.as_str()) && !play::FIELDS.contains(&key.as_str()))
+        || request.get("allow_http").is_some_and(|v| v != false)
+        || request.get("reset_profile").is_some_and(|v| v != false)
+        || check && request.get("reset_failed_assets").is_some_and(|v| v != false)
+    {
+        return Err("check and --serve require guest Play without HTTP, assets options, profiles, seeds, perf or replication".into());
+    }
+    if check {
+        if fields.contains_key("capture_dir") || request["steps"].as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step.get("capture").is_some()))
+        {
+            return Err("mode=check cannot capture frames".into());
+        }
+        for user in std::iter::once(&request["user"]).chain(request["players"].as_array().into_iter().flatten()) {
+            if !user.is_null() && !simulated_id(user).is_some_and(|id| id <= 0) {
+                return Err("mode=check is offline. Use local player IDs (0 or negative).".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_run(report: &mut Value) {
+    let errors = report["problems"]["errors"].as_u64().unwrap_or(0);
+    if errors > 0 || report.get("errors").is_some() || report.get("errors_more").is_some()
+        || report.get("probe").is_some_and(|p| !api_diagnostics::probe_complete(p))
+    {
+        report["ok"] = json!(false);
+    }
+}
+
+pub(super) fn display(request: &Value, report: Value) -> Value {
+    if request["report"] != "verdict" {
+        return report;
+    }
+    let mut result = json!({"ok":report["ok"]});
+    for key in ["mode", "failed_step", "render_incomplete", "assets_failed", "asset_auth", "error",
+                "reused", "place_cache_hit", "partial"] {
+        if let Some(value) = report.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    let mut errors = Vec::new();
+    let mut count = 0u64;
+    let runs = report["runs"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&report));
+    for run in runs {
+        if result["failed_step"].is_null() && !run["failed_step"].is_null() {
+            result["failed_step"] = run["failed_step"].clone();
+        }
+        count = count.saturating_add(run["problems"]["errors"].as_u64().unwrap_or(0));
+        for group in run["problems"]["groups"].as_array().into_iter().flatten() {
+            if group["level"] == "error" && errors.len() < 3 {
+                errors.push(group["message"].as_str().unwrap_or("").chars().take(160).collect::<String>());
+            }
+        }
+    }
+    result["error_count"] = json!(count);
+    result["errors"] = json!(errors);
+    if let Some(shots) = report["visual"]["captures"].as_array() {
+        result["png"] = json!(shots.iter().take(3).filter_map(|s| s["path"].as_str()).collect::<Vec<_>>());
+    }
+    if let Some(text) = report["summary"].as_str() {
+        result["summary"] = json!(text.chars().take(240).collect::<String>());
+    }
+    result
+}
+
+pub(super) fn run(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, String> {
+    let mut result = if request["report"] == "verdict" {
+        let mut native = request.clone();
+        native["report"] = json!("full");
+        super::play(&native, temp, cached)?
+    } else {
+        super::play(request, temp, cached)?
+    };
+    if request["mode"] == "check" {
+        if let Some(runs) = result.get_mut("runs").and_then(Value::as_array_mut) {
+            runs.iter_mut().for_each(check_run);
+            if runs.iter().any(|run| run["ok"] != true) {
+                result["ok"] = json!(false);
+            }
+        } else {
+            check_run(&mut result);
+        }
+        result["mode"] = json!("check");
+    }
+    Ok(result)
+}
+
+struct Source {
+    id: kiu_core::Ref,
+    saved: Option<blake3::Hash>,
+    current: Option<blake3::Hash>,
+}
+
+struct Scripts {
+    doc: Doc,
+    files: BTreeMap<String, Source>,
+    selected: BTreeSet<String>,
+}
+
+fn plain(info: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    !info.is_symlink()
+}
+
+fn manifest(root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut paths = BTreeSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = 0;
+    let mut bytes = 0u64;
+    let bad = "invalid or oversized local_scripts snapshot";
+    while let Some(dir) = pending.pop() {
+        let info = fs::symlink_metadata(&dir).map_err(|_| bad)?;
+        if !plain(&info) || !info.is_dir() {
+            return Err(bad.into());
+        }
+        for entry in fs::read_dir(dir).map_err(|_| bad)? {
+            let path = entry.map_err(|_| bad)?.path();
+            let info = fs::symlink_metadata(&path).map_err(|_| bad)?;
+            entries += 1;
+            if entries > 50_000 || !plain(&info) {
+                return Err(bad.into());
+            }
+            if info.is_dir() {
+                pending.push(path);
+            } else if path.file_name().and_then(|s| s.to_str()).ok_or(bad)?.ends_with(".luau") {
+                bytes = bytes.saturating_add(info.len());
+                if !info.is_file() || bytes > 128 << 20 {
+                    return Err(bad.into());
+                }
+                let name = path.strip_prefix(root).map_err(|_| bad)?.to_str().ok_or(bad)?;
+                paths.insert(name.replace(std::path::MAIN_SEPARATOR, "/"));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+impl Scripts {
+    fn new(base: &Doc) -> Option<Self> {
+        let doc = engine::scratch_copy(base);
+        let mut layout = paths::Layout::default();
+        layout.refresh(&doc);
+        let mut files = BTreeMap::new();
+        let mut folded = BTreeSet::new();
+        for item in layout.scripts {
+            let (name, ambiguous) = item.file(&doc);
+            if ambiguous || !folded.insert(name.to_lowercase()) {
+                return None;
+            }
+            let saved = match doc.get_raw(item.r, "Source") {
+                Some(kiu_core::Variant::String(value)) => Some(blake3::hash(value.as_bytes())),
+                None => Some(blake3::hash(b"")),
+                _ => None,
+            };
+            files.insert(name, Source { id: item.r, saved, current: saved });
+        }
+        Some(Self { doc, files, selected: BTreeSet::new() })
+    }
+
+    // Structural changes, path aliases and ambiguous names retain overlay::apply semantics.
+    fn update(&mut self, root: &Path, selected: BTreeSet<String>) -> Result<Option<(Value, blake3::Hash)>, String> {
+        if !self.selected.is_subset(&selected) || !selected.iter().all(|name| self.files.contains_key(name)) {
+            return Ok(None);
+        }
+        let mut report = overlay::Overlay::default();
+        let mut hash = blake3::Hasher::new();
+        let mut remaining = 128u64 << 20;
+        for (name, source) in &mut self.files {
+            if !selected.contains(name) {
+                report.only_in_place.push(name.clone());
+                continue;
+            }
+            let mut text = String::new();
+            let size = match fs::File::open(root.join(name))
+                .and_then(|file| file.take(remaining + 1).read_to_string(&mut text))
+            {
+                Ok(size) => size as u64,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                Err(_) => return Err("cannot read local script".into()),
+            };
+            remaining = remaining.checked_sub(size).ok_or("local_scripts exceeds 128 MiB")?;
+            let digest = blake3::hash(text.as_bytes());
+            hash.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes()).update(digest.as_bytes());
+            if source.current != Some(digest) {
+                self.doc.set_prop(source.id, "Source", Some(kiu_core::Variant::String(text)));
+                source.current = Some(digest);
+            }
+            if source.current == source.saved {
+                report.same += 1;
+            } else {
+                report.changed.push(name.clone());
+            }
+        }
+        self.selected = selected;
+        Ok(Some((report.report(), hash.finalize())))
+    }
+}
+
+struct Place {
+    path: PathBuf,
+    digest: blake3::Hash,
+    base: Doc,
+    scripts: Option<Scripts>,
+}
+
+struct Recent {
+    key: blake3::Hash,
+    at: Instant,
+    report: Value,
+}
+
+#[derive(Default)]
+struct Worker {
+    place: Option<Place>,
+    recent: Option<Recent>,
+}
+
+fn reusable(request: &Value) -> bool {
+    request["mode"] == "check" && request["report"] != "full"
+        && ["probe", "watch", "until", "device"].iter().all(|&key| request[key].is_null())
+        && request["steps"].as_array().is_none_or(|steps| steps.iter().all(|step|
+            step.get("wait").is_some_and(Value::is_number) && step.as_object().is_some_and(|fields|
+                fields.keys().all(|key| matches!(key.as_str(), "wait" | "times" | "every" | "timeout")))
+        ))
+}
+
+fn clean(result: &Value) -> bool {
+    healthy(result)
+        && ["error", "errors", "warnings", "warnings_more", "log_incomplete", "partial", "kicked", "failed_step",
+            "asset_failures", "render_incomplete", "steps_skipped", "http_off", "output_dropped"]
+            .iter().all(|&key| result.get(key).is_none())
+        && result["assets_failed"].as_u64().unwrap_or(0) == 0
+        && result["output"].as_array().is_none_or(Vec::is_empty)
+        && result["problems"]["warnings"].as_u64().unwrap_or(0) == 0
+        && result["problems"]["errors"].as_u64().unwrap_or(0) == 0
+        && result["runs"].as_array().is_none_or(|list| list.iter().all(clean))
+}
+
+impl Worker {
+    fn load(&mut self, path: &Path, temp: &Path) -> Result<bool, String> {
+        let error = "cannot read a stable place for --serve";
+        let input = fs::File::open(path).map_err(|_| error)?;
+        let info = input.metadata().map_err(|_| error)?;
+        if !info.is_file() || info.len() > MAX_PLACE {
+            return Err(error.into());
+        }
+        let mut bytes = Vec::with_capacity(info.len() as usize);
+        input.take(MAX_PLACE + 1).read_to_end(&mut bytes).map_err(|_| error)?;
+        if bytes.len() as u64 != info.len() {
+            return Err(error.into());
+        }
+        let digest = blake3::hash(&bytes);
+        if self.place.as_ref().is_some_and(|p| p.path == path && p.digest == digest) {
+            return Ok(true);
+        }
+        self.place = None;
+        self.recent = None;
+        // The parser gets exactly the bytes we hashed, even across a concurrent replacement.
+        let copy = temp.join(if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rbxlx")) {
+            "input.rbxlx"
+        } else {
+            "input.rbxl"
+        });
+        fs::write(&copy, bytes).map_err(|_| error)?;
+        let base = Doc::new(io::load_place(&copy).map_err(|_| error)?);
+        self.place = Some(Place { path: path.to_owned(), digest, base, scripts: None });
+        Ok(false)
+    }
+
+    fn job(&mut self, mut request: Value, temp: &Path) -> Result<Value, String> {
+        let file = Path::new(request["file"].as_str().ok_or("file is required")?);
+        let hit = self.load(file, temp)?;
+        let place = self.place.as_mut().unwrap();
+        let mut reuse = reusable(&request);
+        let forced = request["force"] == true;
+        request.as_object_mut().unwrap().remove("force");
+        let mut hash = blake3::Hasher::new();
+        hash.update(env!("CARGO_PKG_VERSION").as_bytes()).update(place.digest.as_bytes());
+        let mut overlay = None;
+        if let Some(path) = request["local_scripts"].as_str() {
+            let root = Path::new(path);
+            let selected = manifest(root)?;
+            if place.scripts.as_ref().is_none_or(|s| !s.selected.is_subset(&selected)) {
+                place.scripts = Scripts::new(&place.base);
+            }
+            if let Some(scripts) = &mut place.scripts
+                && let Some((report, digest)) = scripts.update(root, selected)?
+            {
+                overlay = Some(report);
+                hash.update(b"overlay").update(digest.as_bytes());
+                request.as_object_mut().unwrap().remove("local_scripts");
+            } else {
+                reuse = false;
+                place.scripts = None;
+            }
+        } else {
+            place.scripts = None;
+        }
+        hash.update(b"request").update(&serde_json::to_vec(&request).map_err(|_| "invalid request")?);
+        let key = hash.finalize();
+        if reuse && !forced && let Some(recent) = &self.recent
+            && recent.key == key && recent.at.elapsed() < Duration::from_secs(30)
+        {
+            let mut result = recent.report.clone();
+            result["reused"] = json!(true);
+            result["place_cache_hit"] = json!(true);
+            return Ok(display(&request, result));
+        }
+        self.recent = None;
+        let doc = place.scripts.as_ref().map_or(&place.base, |s| &s.doc);
+        let mut result = run(&request, temp, Some(doc))?;
+        if let Some(report) = overlay {
+            result["local_scripts"] = report;
+        }
+        result["place_cache_hit"] = json!(hit);
+        if reuse && clean(&result) && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 64 << 10) {
+            self.recent = Some(Recent { key, at: Instant::now(), report: result.clone() });
+        }
+        Ok(display(&request, result))
+    }
+}
+
+pub(super) fn serve() -> Result<Value, String> {
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout();
+    let mut worker = Worker::default();
+    let mut offline = None;
+    writeln!(output, "{{\"serve\":1}}").and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
+    for seq in 1..=MAX_JOBS {
+        let mut line = Vec::new();
+        let n = input.by_ref().take(MAX_INPUT + 1).read_until(b'\n', &mut line).map_err(|_| "invalid input")?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 > MAX_INPUT || line.last() != Some(&b'\n') {
+            return Err("invalid or oversized Play line".into());
+        }
+        let mut cleanup_failed = false;
+        let response = (|| -> Result<Value, String> {
+            let request: Value = serde_json::from_slice(&line).map_err(|_| "invalid Play request")?;
+            validate(&request, true)?;
+            let check = request["mode"] == "check";
+            match offline {
+                None => {
+                    // Environment changes are safe only before the first engine thread.
+                    if check {
+                        unsafe { play::replication::go_offline() };
+                    } else {
+                        unsafe { guest_support()? };
+                    }
+                    offline = Some(check);
+                }
+                Some(policy) if policy != check => return Err("cannot change Play network policy".into()),
+                _ => {}
+            }
+            let temp = super::scratch()?;
+            let result = worker.job(request, &temp);
+            cleanup_failed = fs::remove_dir_all(temp).is_err();
+            result
+        })();
+        let result = response.unwrap_or_else(|error| json!({"error":error}));
+        let retire = cleanup_failed || seq == MAX_JOBS || !healthy(&result);
+        let mut frame = json!({"seq":seq, "retire":retire});
+        frame["result"] = result;
+        writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
+        if retire {
+            break;
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn healthy(result: &Value) -> bool {
+    result["ok"] == true && !result["error"].is_string()
+        && result["problems"]["errors"].as_u64().unwrap_or(0) == 0
+        && result["error_count"].as_u64().unwrap_or(0) == 0
+        && result["errors"].as_array().is_none_or(Vec::is_empty)
+        && result.get("log_incomplete").is_none()
+        && result.get("probe").is_none_or(api_diagnostics::probe_complete)
+        && result["runs"].as_array().is_none_or(|runs| runs.iter().all(healthy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_account_or_mutable_store_can_enter_a_worker() {
+        for field in ["asset_auth", "asset_account", "profile_dir", "seed", "perf", "replication_v1"] {
+            let mut request = json!({"file":"input.rbxl"});
+            request[field] = Value::Null;
+            assert!(validate(&request, true).is_err(), "{field}");
+        }
+        assert!(validate(&json!({"allow_http":true}), true).is_err());
+        assert!(validate(&json!({"mode":"check","players":[null,1]}), false).is_err());
+        assert!(validate(&json!({"mode":"check","steps":[{"capture":true}]}), false).is_err());
+        assert!(validate(&json!({"mode":"check","user":-2,"force":true}), true).is_ok());
+        assert!(validate(&json!({"mode":"check","force":1}), true).is_err());
+    }
+
+    #[test]
+    fn reuse_is_limited_to_clean_offline_passes() {
+        assert!(reusable(&json!({"mode":"check","steps":[{"wait":1}]})));
+        for request in [
+            json!({"mode":"play"}), json!({"mode":"check","report":"full"}),
+            json!({"mode":"check","steps":[{"click":"button"}]}),
+            json!({"mode":"check","probe":"true"}), json!({"mode":"check","watch":"false"}),
+        ] {
+            assert!(!reusable(&request));
+        }
+        for result in [
+            json!({"ok":false}), json!({"ok":true,"log_incomplete":{}}),
+            json!({"ok":true,"asset_failures":[]}), json!({"ok":true,"problems":{"errors":1}}),
+            json!({"ok":true,"runs":[{"ok":false}]}),
+        ] {
+            assert!(!clean(&result));
+        }
+    }
+
+    #[test]
+    fn console_and_probe_errors_fail_check_even_after_all_steps() {
+        let mut report = json!({"ok":true,"problems":{"errors":1,"groups":[{"level":"error","message":"bad"}]}});
+        check_run(&mut report);
+        let verdict = display(&json!({"report":"verdict"}), report);
+        assert_eq!(verdict["ok"], false);
+        assert_eq!(verdict["error_count"], 1);
+        assert_eq!(verdict["errors"][0], "bad");
+        let mut probe = json!({"ok":true,"probe":{"finished":false}});
+        check_run(&mut probe);
+        assert_eq!(probe["ok"], false);
+    }
+}

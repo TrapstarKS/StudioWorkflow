@@ -103,6 +103,18 @@ def closed_marker(state, place):
     return state / f"studio-closed-{place}"
 
 
+def closed_after(state, place, heartbeat):
+    path = closed_marker(state, place)
+    try:
+        if not heartbeat or is_link(path) or not path.is_file() or path.stat().st_nlink != 1:
+            return False
+        with path.open("rb") as stream:
+            raw = stream.read(65)
+        return len(raw) <= 64 and heartbeat <= float(raw) <= time.time()
+    except (OSError, ValueError):
+        return False
+
+
 def _span(seconds):
     for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
         if seconds >= 2 * size:
@@ -206,6 +218,10 @@ def _script_guid(path, metadata):
             or "package" in metadata):
         raise ValueError("Unverified script GUID or filename")
     return guid
+
+
+def _supports_guids(session):
+    return session["protocol_version"] >= 3 and (session["session"].startswith("tc") or session["script_guids"] == 1)
 
 
 def _delivery_guid(connection, operation):
@@ -385,9 +401,12 @@ def _observer_diagnostics(state, alias, place_id, session):
     return {}
 
 
-def _observer_version(record):
-    version = record.get("version")
+def _release_version(version):
     return isinstance(version, str) and re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version)
+
+
+def _observer_version(record):
+    return _release_version(record.get("version"))
 
 
 def _record_unexpected_exit(state, alias, place_id):
@@ -489,6 +508,8 @@ class Workspace:
         self.lock = threading.RLock()
         self.busy_activity_lock = threading.Lock()
         self.busy_activity = {}
+        self.reconnect_status = {}
+        self.compact_cursor = 0
         self.active_requests = set()
         self.wakeup_generation = 0
         self.operation_hashes = {}
@@ -518,6 +539,8 @@ class Workspace:
 
     def ensure_schema(self):
         with self.connect() as connection:
+            if connection.execute("PRAGMA page_count").fetchone()[0] == 0:
+                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             connection.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -611,7 +634,8 @@ class Workspace:
             for table, additions in {
                 "sessions": {"protocol_version": "INTEGER NOT NULL DEFAULT 1", "epoch": "INTEGER NOT NULL DEFAULT 0",
                              "snapshot_id": "TEXT NOT NULL DEFAULT ''", "plugin_transport_error": "TEXT",
-                             "plugin_error_reported": "REAL"},
+                             "plugin_error_reported": "REAL", "script_guids": "INTEGER NOT NULL DEFAULT 0",
+                             "unloaded": "INTEGER NOT NULL DEFAULT 0", "plugin_version": "TEXT"},
                 "operations": {"delivered_at": "REAL", "activity_at": "REAL", "completed_at": "REAL",
                                "observed": "INTEGER NOT NULL DEFAULT 0", "epoch": "INTEGER NOT NULL DEFAULT 0",
                                "local_base_hash": "TEXT", "source_hash": "TEXT"},
@@ -622,6 +646,9 @@ class Workspace:
                     if name not in columns:
                         connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_pending ON operations(place,state,path)")
+            connection.execute("CREATE INDEX IF NOT EXISTS operations_completed ON operations(completed_at)")
+            connection.execute("CREATE INDEX IF NOT EXISTS autosync_operation ON autosync(operation_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS console_recent ON console(place,seq)")
             # apply_record checks every incoming path for a case-insensitive collision.
             connection.execute("CREATE INDEX IF NOT EXISTS scripts_path_nocase ON scripts(place,path COLLATE NOCASE)")
             connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
@@ -644,6 +671,9 @@ class Workspace:
                 # checkpoint, or it stays at the size of the largest transaction.
                 connection.execute("PRAGMA journal_size_limit=16777216")
             connection.row_factory = sqlite3.Row
+            timeout = connection.execute("PRAGMA busy_timeout").fetchone()[0]
+            if timeout > 3000:
+                connection.execute("PRAGMA busy_timeout=3000")
         try:
             connection.execute("PRAGMA synchronous=" + ("FULL" if durable else "NORMAL"))
             with connection:
@@ -788,6 +818,31 @@ class Workspace:
             (json.dumps({"error": "Delivery has no confirmation; waiting for a fresh observation or result",
                          "delivery": "uncertain"}), now - OPERATION_TIMEOUT_SECONDS, place, place))
 
+    def compact_index(self, now):
+        """Keep every operation receipt, the saved-version watermark, events and source history."""
+        with self.lock, self.connect() as connection:
+            self._begin(connection)
+            for table in ("staging", "chunks"):
+                connection.execute(f"""DELETE FROM {table} WHERE rowid IN (
+                    SELECT t.rowid FROM {table} t LEFT JOIN sessions s ON s.place=t.place AND s.session=t.session
+                    WHERE s.session IS NULL OR s.heartbeat=0 LIMIT 32)""")
+            connection.execute("""DELETE FROM request_results WHERE rowid IN (
+                SELECT rowid FROM request_results WHERE created<? ORDER BY created LIMIT 128)""", (now - 120,))
+            # Only discard a duplicate payload if its exact bytes remain recoverable by hash.
+            rows = connection.execute("""SELECT rowid FROM operations WHERE rowid>? ORDER BY rowid LIMIT 16""",
+                                      (self.compact_cursor,)).fetchall()
+            if rows:
+                connection.execute("""UPDATE operations SET source='' WHERE rowid>? AND rowid<=?
+                    AND completed_at<? AND source<>''
+                    AND (state='rejected' OR (state='applied' AND observed=1))
+                    AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.place=operations.place AND s.session=operations.session)
+                    AND NOT EXISTS (SELECT 1 FROM autosync a WHERE a.operation_id=operations.id)
+                    AND EXISTS (SELECT 1 FROM history h WHERE h.hash=operations.source_hash AND h.source=operations.source)
+                    """, (self.compact_cursor, rows[-1][0], now - 7 * 86400))
+            self.compact_cursor = rows[-1][0] if len(rows) == 16 else 0
+            if connection.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+                connection.execute("PRAGMA incremental_vacuum(16)").fetchall()
+
     def observe_liveness(self, endpoint, payload):
         place = self.place_name(payload["place_id"])
         mode = payload.get("mode", "Edit")
@@ -801,6 +856,8 @@ class Workspace:
                                          (place, payload["session"])).fetchone()
             if not current:
                 return
+            if current["unloaded"]:
+                raise ValueError("Studio plugin session ended. Start a fresh session")
             if epoch < current["epoch"]:
                 raise ValueError("Stale observer epoch; start a fresh snapshot")
             if epoch > current["epoch"]:
@@ -813,6 +870,11 @@ class Workspace:
             if expired and self.busy_request_keeps_session_alive(place, current, payload, now):
                 expired = False
             incomplete_hint = payload.get("snapshot_incomplete") is True
+            if (endpoint == "/heartbeat" and mode == current["mode"] == "Edit" and current["complete"]
+                    and epoch == current["epoch"] and not expired and not incomplete_hint
+                    and not current["plugin_transport_error"]):
+                # The receipt transaction will flush liveness. Mode or epoch fences always commit separately.
+                return
             if endpoint != "/snapshot/start" and (
                 expired or (mode != "Edit" and (current["complete"] or current["expected"] >= 0))
                 or (incomplete_hint and current["complete"])
@@ -869,7 +931,8 @@ class Workspace:
                     SELECT 1 FROM request_results r WHERE r.place=s.place AND r.session=s.session
                     AND r.epoch=s.epoch AND r.request_id=?
                 )""", (place, session_id, payload["request_id"])).fetchone()
-            if not current or current["epoch"] != epoch or not current["complete"]:
+            if (not current or current["epoch"] != epoch or not current["complete"]
+                    or current["mode"] != "Edit" or current["unloaded"]):
                 return None
             expired = now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
             if expired and not self.busy_request_keeps_session_alive(place, current, payload, now):
@@ -1365,9 +1428,9 @@ class Workspace:
                     raise ValueError("Duplicate script GUID")
                 guids.add(guid)
         if guids:
-            session = connection.execute("SELECT session,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
-            if not session or not session["session"].startswith("tc") or session["protocol_version"] < 3:
-                raise ValueError("Identified scripts require a Team Create observer")
+            session = connection.execute("SELECT session,protocol_version,script_guids FROM sessions WHERE place=?", (place,)).fetchone()
+            if not session or not _supports_guids(session):
+                raise ValueError("Identified scripts require a GUID-aware observer")
         incoming = {}
         for path in chain((record["path"] for record in normalized), deleted):
             if incoming.setdefault(path_collision_key(path), path) != path:
@@ -1427,11 +1490,16 @@ class Workspace:
                         """, (code, now, place, session_id, epoch))
                         if saved.rowcount:
                             body["plugin_error_recorded"] = True
+                    elif not session_id.startswith("tc") and endpoint in ("/heartbeat", "/snapshot/finish", "/changes"):
+                        connection.execute("""UPDATE sessions SET plugin_transport_error=NULL,plugin_error_reported=NULL
+                            WHERE place=? AND session=? AND epoch=? AND complete=1 AND plugin_transport_error IS NOT NULL""",
+                            (place, session_id, epoch))
                 body["epoch"] = epoch
                 if endpoint.startswith("/snapshot/") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch"):
                     body["snapshot_id"] = snapshot_id
                 if request_identity:
-                    connection.execute("DELETE FROM request_results WHERE created<?", (now - 120,))
+                    connection.execute("""DELETE FROM request_results WHERE rowid IN
+                        (SELECT rowid FROM request_results WHERE created<? ORDER BY created LIMIT 64)""", (now - 120,))
                     connection.execute("INSERT OR REPLACE INTO request_results VALUES(?,?,?,?,?,?,?,?)", (
                         request_identity["place"], request_identity["session"], request_identity["epoch"],
                         request_identity["request_id"], request_identity["endpoint"], request_identity["request_hash"],
@@ -1444,15 +1512,22 @@ class Workspace:
             if mode != "Edit" and endpoint in ("/snapshot/start", "/snapshot/batch", "/snapshot/finish", "/changes", "/record/chunk"):
                 raise ValueError("Source inventory requires Edit mode")
             if endpoint == "/snapshot/start":
-                if current and current["session"] != session_id and time.time() - current["heartbeat"] < self.config["heartbeat_timeout_seconds"]:
-                    raise ValueError("Another observer session is already active for this place")
+                if (current and current["session"] != session_id and current["heartbeat"]
+                        and time.time() - current["heartbeat"] < self.config["heartbeat_timeout_seconds"]):
+                    if not (re.fullmatch(r"tc[0-9a-f]{2,24}-s[0-9]{1,20}", session_id) and protocol_version == 3
+                            and not current["session"].startswith("tc")
+                            and closed_after(self.state, place, current["heartbeat"])):
+                        raise ValueError("Another observer session is already active for this place")
                 count = payload["count"]
                 if type(count) is not int or count < 0:
                     raise ValueError("Invalid snapshot count")
                 if snapshot_id and current and current["session"] == session_id and current["snapshot_id"] == snapshot_id:
                     if count != current["expected"]:
                         raise ValueError("Snapshot identity already has a different count")
-                    return reply({"ok": True, "place": place, "complete": bool(current["complete"])})
+                    answer = {"ok": True, "place": place, "complete": bool(current["complete"])}
+                    if current["script_guids"]:
+                        answer["script_guids"] = True
+                    return reply(answer)
                 self.invalidate_inventory(connection, place, "Observer started a fresh snapshot")
                 connection.execute("INSERT OR REPLACE INTO sessions(place,session,heartbeat,complete,mode,expected,last_snapshot,protocol_version,epoch,snapshot_id) VALUES(?,?,?,0,?,?,0,?,?,?)", (
                     place, session_id, time.time(), mode, count, protocol_version, epoch, snapshot_id,
@@ -1460,7 +1535,15 @@ class Workspace:
                 if current and current["session"] == session_id and current["plugin_transport_error"] in _PLUGIN_ERRORS:
                     connection.execute("UPDATE sessions SET plugin_transport_error=?,plugin_error_reported=? WHERE place=?",
                                        (current["plugin_transport_error"], current["plugin_error_reported"], place))
-                return reply({"ok": True, "place": place})
+                answer = {"ok": True, "place": place}
+                if (protocol_version == 3 and not session_id.startswith("tc")
+                        and _release_version(payload.get("plugin_version"))):
+                    connection.execute("UPDATE sessions SET plugin_version=? WHERE place=?",
+                                       (payload["plugin_version"], place))
+                if protocol_version == 3 and payload.get("script_guids") is True and not session_id.startswith("tc"):
+                    connection.execute("UPDATE sessions SET script_guids=1 WHERE place=?", (place,))
+                    answer["script_guids"] = True
+                return reply(answer)
             if not current or current["session"] != session_id:
                 if endpoint == "/operation/result":
                     return reply({"ok": True, "terminal": True, "snapshot_required": True})
@@ -1710,7 +1793,8 @@ class Workspace:
                 return reply({"ok": True, "received": received})
             if endpoint == "/disconnect":
                 self.invalidate_inventory(connection, place, "Observer disconnected")
-                connection.execute("UPDATE sessions SET heartbeat=0 WHERE place=?", (place,))
+                unloaded = protocol_version == 3 and payload.get("unloaded") is True and not session_id.startswith("tc")
+                connection.execute("UPDATE sessions SET heartbeat=0,unloaded=? WHERE place=?", (unloaded, place))
                 return reply({"ok": True})
             raise ValueError("Unknown endpoint")
 
@@ -1759,13 +1843,8 @@ class Workspace:
                     "its heartbeat cannot be recorded)")
         mode = session["mode"] if session["mode"] in ("Edit", "Play") else "unknown"
         detail = f"{observer} last seen {_span(age)} ago in {mode} mode"
-        if observer == "Studio plugin":
-            try:
-                closed = float(closed_marker(self.state, place).read_text())
-            except (OSError, ValueError):
-                closed = 0.0
-            if closed >= session["heartbeat"]:
-                detail += "; studio-close confirmed that Studio left the place"
+        if observer == "Studio plugin" and closed_after(self.state, place, session["heartbeat"]):
+            detail += "; studio-close confirmed that Studio left the place"
         return f"Observer heartbeat expired ({detail})"
 
     @staticmethod
@@ -1870,13 +1949,19 @@ class Workspace:
                 continue
 
             rows = connection.execute("SELECT metadata FROM scripts WHERE place=?", (name,)).fetchall()
-            eligible = sum(bool(metadata.get("instance_id")) and not metadata.get("ambiguous")
-                           for metadata in (json.loads(row["metadata"]) for row in rows))
+            eligible = identified = 0
+            for row in rows:
+                metadata = json.loads(row["metadata"])
+                if metadata.get("instance_id") and not metadata.get("ambiguous"):
+                    eligible += 1
+                    if metadata.get("script_guid"):
+                        identified += 1
             result[name] = {
                 **readiness, "scripts": len(rows), "transport": "local-plugin",
                 **_observer_diagnostics(self.state, name, self.config["places"][name]["place_id"], session),
                 "editable_scripts": eligible if state == "ready" and not pause["paused"] else 0,
                 "ambiguous_scripts": len(rows) - eligible,
+                "guid_identified_scripts": identified,
                 "last_full_snapshot": session["last_snapshot"] if session else None,
                 "auto_sync": self.config.get("auto_sync", False),
                 "outbound_paused": pause["paused"], "pause_reason": pause["reason"],
@@ -1885,9 +1970,17 @@ class Workspace:
                 "sync_issues": self._sync_issues(connection, name),
                 "sync_pending": sync_pending,
             }
+            if name in self.reconnect_status:
+                result[name]["auto_reconnect"] = self.reconnect_status[name]
             if session and not session["session"].startswith("tc") and "plugin_transport_error" in session.keys():
+                if "plugin_version" in session.keys() and _release_version(session["plugin_version"]):
+                    result[name]["plugin_version"] = session["plugin_version"]
+                if eligible < len(rows):
+                    result[name]["identity_warning"] = (
+                        f"{len(rows) - eligible} scripts lack an unambiguous identity and cannot receive edits. "
+                        "Check verify_sync.")
                 code, reported = session["plugin_transport_error"], session["plugin_error_reported"]
-                if code in _PLUGIN_ERRORS and type(reported) in (int, float) and 0 < reported <= time.time():
+                if state != "ready" and code in _PLUGIN_ERRORS and type(reported) in (int, float) and 0 < reported <= time.time():
                     result[name]["plugin_transport_error"] = code
                     since = int(time.time() - reported)
                     result[name]["plugin_error_reported_seconds_ago"] = since
@@ -2192,7 +2285,7 @@ class Workspace:
             identity_changed = bool(identity and (identity["session"] != session["session"] or identity["instance_id"] != metadata["instance_id"]))
             if "~" in path:
                 if (not _script_guid(path, metadata) or not identity or identity_changed
-                        or not session["session"].startswith("tc") or session["protocol_version"] < 3):
+                        or not _supports_guids(session)):
                     raise ValueError("Script identity changed; verify the duplicate and rebase explicitly")
             source_changed = base["source"] != record["source"]
             if (identity_changed or source_changed) and not force:
@@ -2925,14 +3018,23 @@ def make_server(workspace: Workspace, wake=None):
                     raise WorkspaceUnavailable(
                         f"StudioWorkflow bridge is already running for workspace {workspace.root}"
                     ) from error
-                super().__init__(address, handler)
-                if socket.has_ipv6:
-                    try:
-                        self.ipv6 = IPv6Loopback(("::1", self.server_port), handler)
-                    except OSError as error:
-                        # Only tolerate a missing IPv6 stack. A port conflict could expose the key.
-                        if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
-                            raise
+                try:
+                    super().__init__(address, handler)
+                    if socket.has_ipv6:
+                        try:
+                            self.ipv6 = IPv6Loopback(("::1", self.server_port), handler)
+                        except OSError as error:
+                            if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+                                raise
+                except OSError as error:
+                    from .bridge_ports import record_failure
+                    if report := record_failure(workspace, error):
+                        error.add_note(report["error"] + " " + report["action"])
+                    raise
+                try:
+                    (workspace.state / "bridge_bind_failed.json").unlink(missing_ok=True)
+                except OSError:
+                    pass
             except BaseException:
                 if hasattr(self, "socket"):
                     self.server_close()
@@ -3072,6 +3174,8 @@ def maintenance_timeout(live, settling, now):
 
 
 def serve(workspace: Workspace):
+    from .bridge_recovery import Recovery
+    recovery = Recovery(workspace)
     wake = threading.Event()
     server = make_server(workspace, wake)
     workspace.pool_connections()
@@ -3088,7 +3192,8 @@ def serve(workspace: Workspace):
                 for alias, config in workspace.config["places"].items():
                     try:
                         _record_unexpected_exit(workspace.state, alias, config["place_id"])
-                    except (OSError, ValueError, RuntimeError, ImportError, OverflowError):
+                        recovery.tick(alias)
+                    except (OSError, ValueError, RuntimeError, ImportError, OverflowError, RecursionError):
                         pass
             try:
                 changed = workspace.archive_local_changes(fingerprints)
@@ -3101,10 +3206,11 @@ def serve(workspace: Workspace):
                     settling = workspace.auto_sync(only=changed)
                 workspace.write_sync_status()
                 if time.monotonic() - last_checkpoint > 300:
+                    last_checkpoint = time.monotonic()
+                    workspace.compact_index(time.time())
                     for place, status in workspace.status().items():
                         if status["state"] == "ready":
                             workspace.checkpoint(place)
-                    last_checkpoint = time.monotonic()
                 # Nothing can be delivered without Studio, so tick slowly until the plugin calls in.
                 with workspace.connect() as connection:
                     live = bool(connection.execute("SELECT 1 FROM sessions WHERE heartbeat > ?",

@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+import http.client
 import io
 import json
 import os
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import __main__ as cli, code_fingerprint, diagnostics, installation, studio
+from studioworkflow import __main__ as cli, bridge_ports, code_fingerprint, diagnostics, installation, studio
 from studioworkflow.bridge import atomic_write, make_server
 
 
@@ -71,7 +72,7 @@ class DoctorTest(WorkspaceCase):
 
     def test_stopped_bridge_is_reported_without_a_refused_connection(self):
         self.configure()
-        with mock.patch.object(diagnostics, "build_opener", wraps=diagnostics.build_opener) as opener:
+        with mock.patch.object(http.client, "HTTPConnection") as opener:
             result = diagnostics.doctor(self.root)
         service = check(result, "service")
         self.assertFalse(service["ok"])
@@ -79,8 +80,7 @@ class DoctorTest(WorkspaceCase):
         self.assertIn(diagnostics.command(self.root, "run"), service["fix"])
         self.assertIn(diagnostics.command(self.root, "studio-open", "--place", "main"), check(result, "studio")["fix"])
         self.assertEqual(result["latency"], {"health_round_trip_ms": None, "heartbeat_age_seconds": {"main": None}})
-        if os.name == "nt":
-            opener.assert_not_called()  # Windows takes about 2 s to report a refused local connection
+        opener.assert_not_called()
 
     def test_running_bridge_reports_its_round_trip(self):
         workspace = self.configure()
@@ -105,54 +105,59 @@ class DoctorTest(WorkspaceCase):
         self.assertIn("HTTP 401", service["detail"])
         self.assertIn("--port", service["fix"])
 
-    def test_silent_port_is_reported_as_a_timeout(self):
+    def test_unowned_silent_port_is_never_queried(self):
         listener = socket.socket()
         self.addCleanup(listener.close)
         listener.bind(("127.0.0.1", 0))
         listener.listen()  # accepts connections in the backlog but never answers
-        self.configure(port=listener.getsockname()[1])
-        with mock.patch.object(diagnostics, "HEALTH_TIMEOUT", 0.3):
+        workspace = self.configure(port=listener.getsockname()[1])
+        with mock.patch.object(installation, "port_listening", return_value=True), \
+                mock.patch.object(bridge_ports, "health_key") as key, \
+                mock.patch.object(http.client, "HTTPConnection") as connect:
             service = check(diagnostics.doctor(self.root), "service")
+            self.assertIsNone(installation.bridge_health(workspace))
+            key.assert_not_called()
+            connect.assert_not_called()
+        self.assertFalse(service["ok"])
+        self.assertEqual(service["problem"], "unverified_owner")
+        self.assertIn("--port", service["fix"])
+        listener.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            listener.accept()
+
+    def owned_response_failure(self, error):
+        workspace = self.configure()
+        (workspace.state / "bridge.lock").touch()
+        self.enterContext(mock.patch.object(installation, "port_listening", return_value=True))
+        self.enterContext(mock.patch.object(bridge_ports, "bridge_locked", return_value=True))
+        connection = self.enterContext(mock.patch.object(http.client, "HTTPConnection")).return_value
+        connection.getresponse.side_effect = error
+        service = check(diagnostics.doctor(self.root), "service")
+        connection.getresponse.assert_called_once_with()
+        connection.close.assert_called_once_with()
+        self.assertIsNone(installation.bridge_health(workspace))
+        self.assertEqual(connection.close.call_count, 2)
+        return service
+
+    def test_silent_owned_port_is_reported_as_a_timeout(self):
+        with mock.patch.object(diagnostics, "HEALTH_TIMEOUT", 0.3):
+            service = self.owned_response_failure(TimeoutError())
         self.assertFalse(service["ok"])
         self.assertIn("did not answer /health", service["detail"])
         self.assertIn(diagnostics.command(self.root, "update"), service["fix"])
 
     def test_listener_that_closes_without_answering_is_not_a_stopped_bridge(self):
-        port = self.serve_raw(b"")
-        self.configure(port=port)
-        service = check(diagnostics.doctor(self.root), "service")
+        service = self.owned_response_failure(http.client.RemoteDisconnected())
         self.assertFalse(service["ok"])
         self.assertIn("closed the connection without answering", service["detail"])
         self.assertIn(diagnostics.command(self.root, "update"), service["fix"])
         self.assertNotIn(diagnostics.command(self.root, "run"), service["fix"])
 
     def test_program_that_does_not_speak_http_is_an_invalid_answer(self):
-        port = self.serve_raw(b"SSH-2.0-OpenSSH_9.0\r\n")
-        self.configure(port=port)
-        service = check(diagnostics.doctor(self.root), "service")
+        service = self.owned_response_failure(http.client.BadStatusLine("SSH-2.0-OpenSSH_9.0\r\n"))
         self.assertFalse(service["ok"])
         self.assertIn("gave an invalid answer", service["detail"])
-        workspace = SimpleNamespace(state=self.root / ".studio-workflow", config={"port": port})
-        self.assertIsNone(installation.bridge_health(workspace))
-
-    def serve_raw(self, reply):
-        listener = socket.socket()
-        self.addCleanup(listener.close)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-
-        def answer():
-            while True:
-                try:
-                    connection, _ = listener.accept()
-                except OSError:
-                    return
-                with connection:
-                    connection.recv(65536)
-                    connection.sendall(reply)
-
-        threading.Thread(target=answer, daemon=True).start()
-        return listener.getsockname()[1]
+        self.assertNotIn("OpenSSH", json.dumps(service))
 
     def test_health_without_a_place_status_keeps_the_local_index(self):
         self.configure()
@@ -292,7 +297,7 @@ class PortListeningTest(unittest.TestCase):
             state = Path(directory)
             (state / "key").write_text("key", encoding="utf-8")
             workspace = SimpleNamespace(state=state, config={"port": unused_port()})
-            with mock.patch("urllib.request.build_opener", side_effect=AssertionError("connected")):
+            with mock.patch.object(http.client, "HTTPConnection", side_effect=AssertionError("connected")):
                 self.assertIsNone(installation.bridge_health(workspace))
 
 

@@ -218,6 +218,10 @@ def _freshness(name, path, origin, digest, mtime, source, latest):
         return False, "release_hash"
     if versions:
         return True, "older_release"
+    if origin == "workspace":
+        pinned = prebuilt.RELEASES.get((prebuilt.__version__, target))
+        if pinned and (pinned.files or {}).get(filename):
+            return True, "workspace_mismatch"
     if origin == "cargo":
         receipt, stamped = _receipt(path)
         if receipt and receipt.get("checkout") != checkout():
@@ -246,6 +250,9 @@ def _status(name, root, source, latest):
         row.update(mtime=info.st_mtime, age_seconds=max(0, int(time.time() - info.st_mtime)))
         digest = prebuilt.probe_hash(path, info)
         stale, reason = _freshness(name, path, origin, digest, info.st_mtime_ns, source, latest)
+        if origin == "workspace" and stale is not False:
+            row["action"] = (f"Workspace copy {path} takes precedence. Finish all Play runs and, after approval, "
+                             "use update with binaries=true and confirm=true to back it up and install the pinned copy.")
         if source and origin != "prebuilt":
             row.update(source_fingerprint=source, source_mtime=latest / 1e9)
         executable = os.access(path, os.X_OK)

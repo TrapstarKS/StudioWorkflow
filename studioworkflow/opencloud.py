@@ -5,6 +5,7 @@ Every call sends the workspace's key (package_api_key_file) as x-api-key.
 
 from __future__ import annotations
 
+from http.client import HTTPException
 import json
 import mimetypes
 import secrets
@@ -22,7 +23,10 @@ RETRIES = 4
 
 
 class CloudError(RuntimeError):
-    pass
+    def __init__(self, message, *, code="cloud_error", retryable=False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
 
 
 SCOPE_HINTS = {
@@ -66,7 +70,7 @@ class OpenCloud:
                     raw = response.read()
                     return json.loads(raw) if raw.strip() else {}
             except HTTPError as error:
-                text = error.read().decode("utf-8", "replace")[:600]
+                error.close()
                 if error.code == 429 and attempt < RETRIES:
                     time.sleep(delay)
                     delay *= 2
@@ -75,10 +79,14 @@ class OpenCloud:
                     time.sleep(1)
                     continue
                 hint = _hint(url) if error.code in (401, 403) else ""
-                raise CloudError(f"{method} {path} returned {error.code}: {text}{hint}") from error
-            except URLError as error:
-                raise CloudError(f"Open Cloud is unreachable: {error.reason}") from error
-        raise CloudError(f"{method} {path}: rate limited")
+                code = ("key_rejected" if error.code in (401, 403) else
+                        "cloud_rate_limited" if error.code == 429 else "cloud_http_error")
+                raise CloudError(f"Open Cloud returned {error.code}.{hint}", code=code,
+                                 retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
+            except (URLError, OSError, HTTPException):
+                raise CloudError("Open Cloud is unreachable. Check connectivity.", code="cloud_unreachable",
+                                 retryable=method == "GET") from None
+        raise CloudError("Open Cloud rate limited", code="cloud_rate_limited")
 
     def monetization(self, kind, universe, action, item_id=None, fields=None, image=None, page_token=None, for_sale=None):
         if kind == "game-passes":

@@ -1,6 +1,5 @@
 """Inspect the installation without creating state or changing a game."""
 
-from http.client import HTTPException
 import json
 from pathlib import Path
 import shlex
@@ -8,8 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from types import SimpleNamespace
 
 from .bridge import Workspace
 from .config import CONFIG_NAME, read_config
@@ -29,35 +27,35 @@ def command(root, *arguments):
     return shlex.join(["studioworkflow", "--root", str(root), *arguments])
 
 
-def probe_health(port, key):
+def probe_health(workspace, *, on_verified=None):
     """(health, round trip ms, problem); problem is None when the bridge answered."""
-    from .installation import port_listening
-    if port_listening(port) is False:
-        return None, None, "not_running"
-    request = Request(f"http://127.0.0.1:{port}/health", headers={"X-Studio-Workflow-Key": key})
+    from .installation import probe_bridge
     started = time.perf_counter()
-    try:
-        with build_opener(ProxyHandler({})).open(request, timeout=HEALTH_TIMEOUT) as response:
-            health = json.load(response)
-    except HTTPError as error:
-        return None, None, f"http_{error.code}"
-    except (OSError, HTTPException, ValueError) as error:
-        # urllib wraps connect and send errors in URLError, but read errors come unwrapped.
-        cause = error.reason if isinstance(error, URLError) and isinstance(error.reason, BaseException) else error
-        if isinstance(cause, ConnectionRefusedError):
-            return None, None, "not_running"
-        if isinstance(cause, TimeoutError):
-            return None, None, "timeout"
-        if isinstance(cause, (HTTPException, ValueError)) and not isinstance(cause, ConnectionError):
-            return None, None, "invalid_response"
-        return None, None, "no_answer"  # closed or reset without answering
-    if not isinstance(health, dict) or health.get("ok") is not True:
-        return None, None, "invalid_response"
+    health, problem = probe_bridge(workspace, HEALTH_TIMEOUT, on_verified=on_verified)
+    if problem is not None:
+        return None, None, problem
     return health, round((time.perf_counter() - started) * 1000, 1), None
 
 
 def service_problem(root, port, problem):
     """(detail, fix)"""
+    if problem == "key_unavailable":
+        return ("The workspace key .studio-workflow/key is missing, invalid or unreadable",
+                f"Check workspace permissions and run {command(root, 'init')}, then reopen Studio")
+    if problem in ("no_owner", "unverified_owner", "owner_changed"):
+        if problem == "owner_changed":
+            detail = f"Workspace lock or port changed during /health on port {port}. Result discarded."
+        elif problem == "no_owner":
+            detail = f"No bridge is listening with verified workspace ownership on port {port}. Authentication skipped."
+        else:
+            detail = f"Port {port} is occupied but workspace ownership is unverified. Authentication skipped."
+        start = f"If the port is free, start the bridge with {command(root, 'run')}. " if problem == "no_owner" else ""
+        return (detail, "Check .studio-workflow/bridge.lock and the configured port. " + start +
+                f"If another program owns it, choose a free port with {command(root, 'init', '--port', 'PORT')}, "
+                "then reopen Studio")
+    if problem.startswith("http_3"):
+        return (f"Port {port} returned HTTP {problem[5:]}. The /health redirect was refused.",
+                f"Check the workspace port and restart the local bridge with {command(root, 'update')}")
     if problem == "not_running":
         return (f"No bridge is listening on 127.0.0.1:{port}",
                 f"Start the bridge and keep it running: {command(root, 'run')} (an MCP client starts it too); "
@@ -135,35 +133,34 @@ def doctor(root):
         check("index", True, "Local source index is available")
     except (ValueError, OSError) as error:
         check("index", False, str(error), f"Start the bridge once so it creates the index: {command(root, 'run')}")
-    round_trip = None
-    try:
-        key = (state / "key").read_text(encoding="utf-8").strip()
-    except (OSError, ValueError):
-        check("service", False, "The workspace key .studio-workflow/key is missing or unreadable", reinstall)
+    target = SimpleNamespace(root=root, state=state, config=config, verified_owner=None)
+
+    def remember_owner(owner):
+        target.verified_owner = owner
+
+    health, round_trip, problem = probe_health(target, on_verified=remember_owner)
+    if problem is not None:
+        check("service", False, *service_problem(root, config["port"], problem), problem=problem)
+        check("plugin_version", False, "Plugin comparison skipped until the workspace bridge can be verified",
+              "Resolve the service check and run doctor again")
     else:
-        health, round_trip, problem = probe_health(config["port"], key)
-        if problem is None:
-            check("service", True, "Authenticated local server is reachable", round_trip_ms=round_trip)
-            if isinstance(health.get("status"), dict):
-                result["places"] = health["status"]
-            from . import code_fingerprint
-            running = (health.get("code") or {}).get("module_directory", "an older StudioWorkflow")
-            current = (health.get("code") or {}).get("fingerprint") == code_fingerprint()
-            check("bridge_version", current, "The bridge runs this copy of StudioWorkflow" if current else
-                  f"The bridge runs other code ({running}); run update to restart it on this copy",
-                  command(root, "update"))
-        else:
-            check("service", False, *service_problem(root, config["port"], problem))
-    try:
-        from .installation import plugin_state
-        plugin = plugin_state(root)
-        detail = ("The installed Studio plugin matches this StudioWorkflow" if plugin["current"] else
-                  "No installed Studio plugin to compare (see the plugin check)" if not plugin["installed"] else
-                  "The Studio plugin is older than this StudioWorkflow; run update, then reopen the place in Studio")
-        check("plugin_version", plugin["current"] or not plugin["installed"], detail,
-              f"{command(root, 'update')}, then reopen the place in Studio")
-    except (ValueError, OSError, KeyError) as error:
-        check("plugin_version", False, str(error), reinstall)
+        check("service", True, "Authenticated local server is reachable", round_trip_ms=round_trip)
+        if isinstance(health.get("status"), dict):
+            result["places"] = health["status"]
+        from . import code_fingerprint
+        current = (health.get("code") or {}).get("fingerprint") == code_fingerprint()
+        check("bridge_version", current, "The bridge runs this copy of StudioWorkflow" if current else
+              "The bridge runs other code. Run update to restart it on this copy", command(root, "update"))
+        try:
+            from .installation import plugin_state
+            plugin = plugin_state(root, require_bridge=target)
+            detail = ("The installed Studio plugin matches this StudioWorkflow" if plugin["current"] else
+                      "No installed Studio plugin to compare (see the plugin check)" if not plugin["installed"] else
+                      "The Studio plugin is older than this StudioWorkflow; run update, then reopen the place in Studio")
+            check("plugin_version", plugin["current"] or not plugin["installed"], detail,
+                  f"{command(root, 'update')}, then reopen the place in Studio")
+        except (ValueError, OSError, KeyError):
+            check("plugin_version", False, "Cannot verify the installed plugin or workspace ownership", reinstall)
     places = result.get("places", {})
     if places:
         ready = any(item["state"] == "ready" for item in places.values())

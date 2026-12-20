@@ -1,6 +1,6 @@
 [package]
 name = "studioworkflow-tc"
-version = "0.1.0"
+version = "1.6.0"
 edition = "2024"
 description = "StudioWorkflow observer that joins Team Create directly, without Roblox Studio"
 license = "MIT"

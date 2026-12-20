@@ -1,15 +1,19 @@
-//! Fixed-size workspace cache. A fresh server grant must precede every lookup.
+//! Fixed-size workspace cache. Every lookup requires a grant from this run.
+#[path = "asset_broker.rs"]
+mod broker;
+pub(super) use broker::Permit;
 use super::{Checked, INVALID, Kind, MAX_BYTES, TIMEOUT, held};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const UNSAFE: &str = "asset_auth: unsafe workspace cache path";
 const IO: &str = "asset_auth: private asset cache unavailable";
-const WAIT: Duration = Duration::from_millis(750);
+const WAIT: Duration = super::TRANSFER;
 // A seed must publish, so it waits for the parallel worker or the other run holding its lock.
 const SEED_WAIT: Duration = Duration::from_secs(30);
 const LOCKS: usize = 256;
@@ -32,7 +36,7 @@ pub(super) enum Policy {
     Use,
     /// Downloads again and replaces what was stored.
     Refresh,
-    /// Reads and writes nothing.
+    /// Reads and writes no asset bytes.
     Off,
 }
 
@@ -84,7 +88,7 @@ struct Directory {
     _handles: Vec<File>,
 }
 
-enum Mode { Read, Lock, Create }
+enum Mode { Read, Marker, Lock, Create }
 
 #[cfg(windows)]
 impl Directory {
@@ -112,6 +116,7 @@ impl Directory {
         let mut options = File::options();
         match mode {
             Mode::Read => options.read(true).share_mode(1),
+            Mode::Marker => options.read(true).share_mode(1 | 4),
             Mode::Lock => options.read(true).write(true).create(true).share_mode(3),
             Mode::Create => options.write(true).create_new(true).share_mode(0),
         };
@@ -160,7 +165,7 @@ impl Directory {
         use std::os::unix::fs::MetadataExt;
         let name = Self::name(path).map_err(|_| UNSAFE)?;
         let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | match mode {
-            Mode::Read => libc::O_RDONLY,
+            Mode::Read | Mode::Marker => libc::O_RDONLY,
             Mode::Lock => libc::O_RDWR | libc::O_CREAT,
             Mode::Create => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         };
@@ -203,12 +208,14 @@ impl Directory {
 }
 
 pub(super) struct Cache {
-    dir: Option<Directory>,
+    dir: Option<Arc<Directory>>,
+    pub(super) network: broker::Network,
+    wrote: AtomicBool,
     scope: blake3::Hasher,
     seed: bool,
     policy: Policy,
-    // What this request stored: under Refresh, the only entries it reads.
-    fresh: Mutex<BTreeSet<[u8; 32]>>,
+    // Hints for repeat reads, never a substitute for checking the full entry.
+    known: Mutex<BTreeMap<[u8; 32], (usize, usize)>>,
     limit: u64,
 }
 
@@ -247,7 +254,14 @@ impl Cache {
                 scope.update(path);
             }
         }
-        let made = |dir| Self { dir, scope, seed: false, policy: Policy::Use, fresh: Mutex::new(BTreeSet::new()), limit: DISK_BYTES };
+        let made = |dir: Option<Directory>| {
+            let dir = dir.map(Arc::new);
+            Self {
+                network: broker::Network::new(dir.clone()),
+                dir, scope, seed: false, policy: Policy::Use, wrote: AtomicBool::new(false),
+                known: Mutex::new(BTreeMap::new()), limit: DISK_BYTES,
+            }
+        };
         // Never create a workspace beside an arbitrary input file.
         let state = workspace(&file);
         let Some(state) = state else { return Ok(made(None)) };
@@ -303,18 +317,28 @@ impl Cache {
     /// another request is using is left for the next time.
     pub(super) fn trim(&self) -> usize {
         let Some(dir) = &self.dir else { return 0 };
+        if !self.wrote.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let Ok(Some(_sweep)) = lock(dir, &dir.path.join("trim.lock"), Instant::now(), Duration::ZERO) else { return 0 };
         let Ok(entries) = fs::read_dir(&dir.path) else { return 0 };
         let mut stored = Vec::new();
         let mut total = 0u64;
-        for entry in entries.flatten() {
+        for entry in entries.take(65_536).flatten() {
             let path = entry.path();
             let Some(slot) = path.file_stem().and_then(|name| name.to_str()).and_then(|name| name.split_once('-')) else { continue };
+            let Ok(tier) = slot.0.parse::<usize>() else { continue };
             let Ok(number) = usize::from_str_radix(slot.1, 16) else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
-            if path.extension().is_none_or(|kind| kind != "bin") || !meta.is_file() {
+            if !TIERS.get(tier).is_some_and(|&(_, count)| number < count)
+                || entry.file_name().as_os_str() != std::ffi::OsStr::new(&format!("{tier}-{number:04x}.bin"))
+            {
                 continue;
             }
-            total += meta.len();
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() || redirected(&meta) {
+                continue;
+            }
+            total = total.saturating_add(meta.len());
             stored.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), number, path));
         }
         if total <= self.limit {
@@ -322,13 +346,16 @@ impl Cache {
         }
         stored.sort();
         let mut removed = 0;
-        for (_, size, number, path) in stored {
+        for (modified, size, number, path) in stored {
             if total <= self.limit {
                 break;
             }
             // The lock of the slot's key, as `content` takes it.
-            let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", number % LOCKS)), Instant::now() + WAIT, WAIT);
-            if matches!(guard, Ok(Some(_))) && regular(&path) == Ok(true) && dir.remove(&path).is_ok() {
+            let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", number % LOCKS)), Instant::now(), Duration::ZERO);
+            if matches!(guard, Ok(Some(_))) && regular(&path) == Ok(true)
+                && fs::symlink_metadata(&path).is_ok_and(|m| m.len() == size && m.modified().ok() == Some(modified))
+                && dir.remove(&path).is_ok()
+            {
                 total -= size;
                 removed += 1;
             }
@@ -345,14 +372,20 @@ impl Cache {
         key.finalize()
     }
 
+    fn remember(&self, key: blake3::Hash, tier: usize, number: usize) {
+        let mut known = held(&self.known);
+        if known.len() < super::MAX_ASSETS * 2 {
+            known.insert(*key.as_bytes(), (tier, number));
+        }
+    }
+
     pub(super) fn content(
         &self, id: u64, kind: Kind, content: &str, deadline: Instant, download: impl FnOnce() -> Checked<Vec<u8>>,
     ) -> Checked<(Vec<u8>, bool)> {
         let key = self.key(id, kind, content);
         let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
-        let mut slots = [0; TIERS.len()];
+        let mut slots = [None; TIERS.len()];
         let slot = |dir: &Directory, tier: usize, number: usize| dir.path.join(format!("{tier}-{number:04x}.bin"));
-        let reuse = self.policy != Policy::Refresh || held(&self.fresh).contains(key.as_bytes());
         // The low eight bits select the same lock for every colliding slot in all tiers.
         let guard = if let Some(dir) = &self.dir {
             if !direct_directory(&dir.path) {
@@ -361,32 +394,48 @@ impl Cache {
             let wait = if self.seed { SEED_WAIT } else { WAIT };
             let guard = lock(dir, &dir.path.join(format!("{:02x}.lock", index % LOCKS)), deadline, wait)?;
             if guard.is_some() {
-                for (tier, &(limit, count)) in TIERS.iter().enumerate() {
-                    slots[tier] = index % count;
-                    for offset in 0..(count / LOCKS).min(4) {
+                let hint = held(&self.known).get(key.as_bytes()).copied();
+                if let Some((tier, number)) = hint {
+                    let path = slot(dir, tier, number);
+                    if regular(&path)? && let Entry::Hit(bytes) = read(dir, &path, key, TIERS[tier].0)?
+                        && kind.accepts(&bytes)
+                    {
+                        return Ok((bytes, true));
+                    }
+                    held(&self.known).remove(key.as_bytes());
+                }
+                // Try primary slots first. Trimming can leave a gap before a collision.
+                for offset in 0..4 {
+                    for (tier, &(limit, count)) in TIERS.iter().enumerate() {
+                        if offset >= count / LOCKS {
+                            continue;
+                        }
                         let number = (index + offset * LOCKS) % count;
                         let path = slot(dir, tier, number);
                         if !regular(&path)? {
-                            slots[tier] = number;
-                            break;
+                            slots[tier].get_or_insert(number);
+                            continue;
                         }
                         match read(dir, &path, key, limit)? {
-                            Entry::Hit(bytes) if reuse && kind.accepts(&bytes) => return Ok((bytes, true)),
-                            Entry::Other => continue,
-                            _ => {
-                                slots[tier] = number;
-                                break;
+                            Entry::Hit(bytes) if self.policy != Policy::Refresh && kind.accepts(&bytes) => {
+                                self.remember(key, tier, number);
+                                return Ok((bytes, true));
                             }
+                            Entry::Other => continue,
+                            _ => slots[tier] = Some(number),
                         }
                     }
                 }
-            } else if self.seed {
-                return Err(BUSY);
+            } else {
+                return Err(if Instant::now() >= deadline { TIMEOUT } else { BUSY });
             }
             guard
         } else {
             None
         };
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
         let bytes = download()?;
         if Instant::now() >= deadline {
             return Err(TIMEOUT);
@@ -396,10 +445,10 @@ impl Cache {
         }
         if guard.is_some() && let Some(dir) = &self.dir {
             let tier = TIERS.iter().position(|&(limit, _)| bytes.len() <= limit).ok_or(INVALID)?;
-            publish(dir, &slot(dir, tier, slots[tier]), key, &bytes)?;
-            if self.policy == Policy::Refresh {
-                held(&self.fresh).insert(*key.as_bytes());
-            }
+            let number = slots[tier].unwrap_or(index % TIERS[tier].1);
+            publish(dir, &slot(dir, tier, number), key, &bytes)?;
+            self.wrote.store(true, Ordering::Relaxed);
+            self.remember(key, tier, number);
         }
         Ok((bytes, false))
     }
@@ -415,7 +464,6 @@ fn lock(dir: &Directory, path: &Path, deadline: Instant, wait: Duration) -> Chec
             Err(TryLockError::WouldBlock) => {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    // A stalled writer cannot prevent an independently authorized, uncached read.
                     return Ok(None);
                 }
                 std::thread::sleep(left.min(Duration::from_millis(15)));
@@ -580,20 +628,29 @@ mod tests {
         for id in [one, two] {
             assert!(cache.content(id, Kind::Sound, "a", until, || unreachable!()).unwrap().1);
         }
+        let key = cache.key(one, Kind::Sound, "a");
+        let index = usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]));
+        let primary = cache.dir.as_ref().unwrap().path.join(format!("0-{:04x}.bin", index % TIERS[0].1));
+        fs::remove_file(primary).unwrap();
         drop(cache);
+        let reader = Cache::new(&root.join("local.rbxl"), 11, None).unwrap();
+        assert!(reader.content(two, Kind::Sound, "a", until, || unreachable!()).unwrap().1);
+        drop(reader);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn five_concurrent_readers_publish_one_successful_download() {
         let (root, cache) = fixture();
+        let file = root.join("local.rbxl");
         let downloads = AtomicUsize::new(0);
         let ready = Barrier::new(5);
         std::thread::scope(|scope| {
             for _ in 0..5 {
                 scope.spawn(|| {
                     ready.wait();
-                    let (bytes, _) = cache.content(1, Kind::Sound, "a", Instant::now() + Duration::from_secs(3), || {
+                    let reader = Cache::new(&file, 11, None).unwrap();
+                    let (bytes, _) = reader.content(1, Kind::Sound, "a", Instant::now() + Duration::from_secs(3), || {
                         downloads.fetch_add(1, Ordering::SeqCst);
                         Ok(DATA.to_vec())
                     }).unwrap();
@@ -602,8 +659,47 @@ mod tests {
             }
         });
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        let until = Instant::now() + Duration::from_secs(3);
+        assert!(cache.content(1, Kind::Sound, "a", until, || unreachable!()).unwrap().1);
         drop(cache);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_contended_slot_never_falls_back_to_a_duplicate_transfer() {
+        let (root, cache) = fixture();
+        let key = cache.key(1, Kind::Sound, "a");
+        let dir = cache.dir.as_ref().unwrap();
+        let path = dir.path.join(format!("{:02x}.lock", key.as_bytes()[0]));
+        let writer = lock(dir, &path, Instant::now(), Duration::ZERO).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        assert_eq!(cache.content(1, Kind::Sound, "a", deadline, || unreachable!()), Err(TIMEOUT));
+        drop(writer);
+        drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn independent_workspace_handles_share_http_capacity_and_cooldown_even_when_cache_is_off() {
+        let (root, cache) = fixture();
+        let (other_root, other) = fixture();
+        let peer = Cache::new(&root.join("second.rbxl"), 22, Some(7)).unwrap().with(Policy::Off);
+        let later = || Instant::now() + Duration::from_secs(3);
+        let soon = || Instant::now() + Duration::from_millis(20);
+        let mut held: Vec<_> = (0..super::super::WORKERS).map(|_| cache.network.turn(later()).unwrap()).collect();
+        assert!(matches!(peer.network.turn(soon()), Err(TIMEOUT)));
+        assert!(other.network.turn(later()).is_ok());
+        held.pop();
+        assert!(peer.network.turn(later()).is_ok());
+        drop(held);
+        peer.network.throttle(Duration::from_secs(5), later()).unwrap();
+        assert!(matches!(cache.network.turn(soon()), Err(super::super::LIMITED)));
+        assert!(other.network.turn(later()).is_ok());
+        let marker = root.join(".studio-workflow").join(FOLDER).join("http.pause");
+        assert_eq!(fs::metadata(marker).unwrap().len(), 8);
+        drop((cache, peer, other));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other_root).unwrap();
     }
 
     #[test]

@@ -17,3 +17,4 @@ include CONTRIBUTING.md docs/setup.md docs/prebuilt.md docs/workflow.md docs/stu
 include docs/mcp.md docs/play-test.md docs/api-diagnostics.md docs/visual-comparison.md
 include docs/performance.md docs/measure-play.md docs/recording.md docs/release-1.3.0.md
 include docs/release-1.4.0.md docs/release-1.5.0.md
+include CHANGELOG.md docs/release-1.6.0.md

@@ -1,6 +1,7 @@
 //! Headless Play test of a place file on kiu-engine, without Roblox Studio.
 //!
 //! usage: play_test [--seed-assets] [--asset-auth studio] < request.json
+//!        play_test --serve (one guest request per line, offline checks in a separate process)
 //! request: {"file": "place.rbxl", "seconds": 10 (of game time), "probe": "Luau", "probe_target": "server"|"client",
 //!           "allow_http": false, "strict_apis": false, "limit": 30, "profile_dir": "...", "reset_profile": false,
 //!           "user": "name" | 123, "asset_auth": "studio", "local_scripts": "folder of script files played over the place's",
@@ -23,7 +24,7 @@
 //!
 //! DataStores, MemoryStores and MessagingService are always local, the place is never linked to its
 //! universe, HTTP is off unless allow_http (then public addresses only), and nothing is saved or
-//! published. Each run is its own process with its own temp folder, so runs can overlap.
+//! published. Each run has its own temp folder, DataModel and engine session.
 
 #[path = "../asset_auth.rs"]
 mod asset_auth;
@@ -35,6 +36,8 @@ mod overlay;
 mod paths;
 #[path = "../play.rs"]
 mod play;
+#[path = "../play_serve.rs"]
+mod play_serve;
 use play::api_diagnostics;
 
 use kiu_core::{Doc, Model, Variant, io};
@@ -314,7 +317,7 @@ fn close_assets(live: &asset_auth::Live, result: &mut Value) {
     }
 }
 
-fn play(request: &Value, temp: &Path) -> Result<Value, String> {
+fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, String> {
     if !kiu_engine::online::local_stores_forced() {
         return Err("local DataStores are not forced; refusing to play".into());
     }
@@ -360,9 +363,13 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         other => return Err(format!("local_scripts is the folder of the place's script files, and there is no folder {other}")),
     };
 
-    let read_doc = || io::load_place(&file).map(Doc::new).map_err(|e| {
-        if authorized { "cannot read saved place".to_string() } else { format!("cannot read {}: {e:#}", file.display()) }
-    });
+    let read_doc = || if let Some(doc) = cached {
+        Ok(engine::scratch_copy(doc))
+    } else {
+        io::load_place(&file).map(Doc::new).map_err(|e| {
+            if authorized { "cannot read saved place".to_string() } else { format!("cannot read {}: {e:#}", file.display()) }
+        })
+    };
     let initial = std::cell::RefCell::new(None);
     let live = if authorized {
         let doc = read_doc()?;
@@ -393,7 +400,7 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     let datastores = data_dir.join("datastores");
     let seeded = seed_stores(&datastores, &request["seed"])?;
 
-    // a multi-device run loads the place once per device; the overlay report is the same each time
+    // Only clone a pristine input. Neither a running DataModel nor its saves can enter the cache.
     let overlaid = OnceLock::new();
     let load = || -> Result<Doc, String> {
         let mut doc = match initial.take() {
@@ -507,13 +514,13 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
     }
     let played = shared.stats.lock().time;
     let real = started.elapsed().as_secs_f64();
-    let _ = engine.stop();
+    let stopped = engine.stop().is_ok();
     let mut snapshot = kiu_engine::gaps::snapshot(&shared);
 
     // Include replies and sandbox failures that arrived between the last poll and stop.
     finished = finished.or(log.poll(&shared, &player.name, wrapped.as_ref()));
     let kicked = log.plain_kicks();
-    let ok = kicked.is_empty() && !log.incomplete();
+    let ok = stopped && kicked.is_empty() && !log.incomplete();
     let (shown, dropped) = log.output();
     let diagnostics = strict_apis.then(|| {
         let complete = plain_complete(ok, wrapped.is_some(), finished.as_ref(), played, seconds);
@@ -562,6 +569,9 @@ fn play(request: &Value, temp: &Path) -> Result<Value, String> {
         };
     }
     log.annotate(&mut result);
+    if !stopped {
+        result["stopped"] = json!("engine did not confirm stop");
+    }
     play::asset_failures([&log], &mut result);
     if let Some(live) = &live {
         close_assets(live, &mut result);
@@ -607,9 +617,21 @@ fn execute(temp: &Path) -> Result<Value, String> {
         std::env::remove_var("KIUSTUDIO_GAPS");
         std::env::set_var("KIUSTUDIO_SUPPORT_DIR", temp.join("support"));
     }
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--serve")]) {
+        return play_serve::serve();
+    }
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).map_err(|_| "invalid Play input")?;
     let mut request: Value = serde_json::from_str(&input).map_err(|e| format!("invalid request: {e}"))?;
+    if request.get("private_guest_v1").is_some() {
+        if request.as_object().is_none_or(|fields| fields.len() != 1) || std::env::args_os().len() != 1 {
+            return Err("invalid private guest request".into());
+        }
+        request = request["private_guest_v1"].take();
+        if request.get("asset_auth").is_some() || request.get("asset_account").is_some() {
+            return Err("invalid private guest request".into());
+        }
+    }
     let mut args = std::env::args_os().skip(1);
     let mut seed = false;
     let mut auth = false;
@@ -644,13 +666,13 @@ fn execute(temp: &Path) -> Result<Value, String> {
     if ["video", "fps", "duration"].iter().any(|&field| request.get(field).is_some()) {
         return Err("video, fps and duration belong inside steps[].capture".into());
     }
-    if play::replication::wanted(&request) {
+    play_serve::validate(&request, false)?;
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("force");
+    }
+    if play::replication::wanted(&request) || request["mode"] == "check" {
         unsafe { play::replication::go_offline() };
-    } else if request.get("asset_auth").is_none() {
-        if let Some(parent) = request["capture_dir"].as_str().and_then(|p| Path::new(p).parent()) {
-            unsafe { std::env::set_var("KIUSTUDIO_SUPPORT_DIR", parent.join("assets")) };
-        }
-    } else {
+    } else if request.get("asset_auth").is_some() {
         // The engine asks this process for the authorized assets: that address is never proxied.
         let mut direct = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
         if !direct.is_empty() {
@@ -661,8 +683,11 @@ fn execute(temp: &Path) -> Result<Value, String> {
             std::env::set_var("NO_PROXY", &direct);
             std::env::set_var("no_proxy", &direct);
         }
+    } else {
+        unsafe { play_serve::guest_support()? };
     }
-    play(&request, temp)
+    let report = play_serve::run(&request, temp, None)?;
+    Ok(play_serve::display(&request, report))
 }
 
 fn main() {
@@ -677,6 +702,9 @@ fn main() {
         Ok(value) => (0, value),
         Err(error) => (1, json!({ "error": error })),
     };
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--serve")) && code == 0 {
+        std::process::exit(0);
+    }
     let mut stdout = std::io::stdout();
     let _ = writeln!(stdout, "{value}");
     let _ = stdout.flush();

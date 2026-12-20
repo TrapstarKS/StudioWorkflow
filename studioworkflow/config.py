@@ -96,6 +96,13 @@ def validate_config(config):
     key_file = config.get("package_api_key_file")
     if key_file is not None and (not isinstance(key_file, str) or not key_file.strip()):
         raise ValueError("package_api_key_file must be a file path")
+    if "play_test" in config:
+        settings = config["play_test"]
+        if not isinstance(settings, dict):
+            raise ValueError("play_test must be an object")
+        for field, low, high in (("max_project_plays", 1, 16), ("play_wait_seconds", 0, 600)):
+            if field in settings and (type(settings[field]) is not int or not low <= settings[field] <= high):
+                raise ValueError(f"play_test.{field} must be an integer between {low} and {high}")
     if "video" in config:
         validate_video(config["video"])
     return config

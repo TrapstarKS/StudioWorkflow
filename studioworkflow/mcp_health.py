@@ -1,0 +1,288 @@
+"""Small, read-only diagnostics. Never start Studio, probe cloud scopes or restart services here."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.metadata
+import json
+import re
+import sqlite3
+import time
+
+from . import __version__, code_fingerprint, studio_session
+
+
+def fingerprint():
+    try:
+        return code_fingerprint.__wrapped__()
+    except (OSError, AttributeError):
+        return None
+
+
+# Pin this before a wheel can replace the files under a long-running server.
+try:
+    LOADED = code_fingerprint()
+except OSError:
+    LOADED = None
+
+
+def versions(health, warnings):
+    disk = fingerprint()
+    try:
+        version = importlib.metadata.version("studioworkflow")
+    except (OSError, ValueError, importlib.metadata.PackageNotFoundError):
+        version = None
+    stale = bool(version and version != __version__ or disk and LOADED and LOADED != disk)
+    if stale:
+        warnings.append(f"MCP outdated (loaded {__version__}, installed {version or 'unknown'}). "
+                        "Restart this session's connector before editing.")
+    code = (health or {}).get("code") or {}
+    return {"loaded": __version__, "installed": version, "loaded_fingerprint": LOADED,
+            "disk_fingerprint": disk, "bridge_fingerprint": code.get("fingerprint"), "restart_required": stale}
+
+
+def supervisor(state):
+    try:
+        path = state / "supervisor.heartbeat"
+        from .bridge import is_link
+        if is_link(state) or is_link(path) or path.stat().st_nlink != 1:
+            return {"state": "unknown"}
+        with path.open("rb") as stream:
+            record = json.loads(stream.read(4097))
+        at = record.get("at", record.get("time"))
+        if type(at) not in (int, float) or not 0 < at <= time.time():
+            return {"state": "unknown"}
+        age = round(time.time() - at)
+        stopped = record.get("state") in ("stopped", "exited", "stopping")
+        status = "stopped" if stopped else "stale" if age > 20 else "recent"
+        return {"state": status, "last_seen": at, "age_seconds": age,
+                "pid": record.get("pid") if type(record.get("pid")) is int else None}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return {"state": "unknown"}
+
+
+def clean_reason(info):
+    if info.get("state") == "ready" and isinstance(info.get("reason"), str):
+        return {**info, "reason": info["reason"].split(". Last plugin transport error reported ", 1)[0]}
+    return info
+
+
+_LIFECYCLE_PROBLEMS = {
+    "lifecycle_invalid": "Invalid Studio lifecycle record.",
+    "lifecycle_unavailable": "Studio lifecycle record unavailable.",
+}
+_PRESERVE_SESSION = ("Preserve the session and the lifecycle record. Inspect Studio and the saved version "
+                     "without making changes. Do not retry, delete the record, close Studio or reconnect.")
+
+
+def issue(message, phase, *, code=None, retry_safe=False):
+    value = str(message)
+    low = value.lower()
+    # Native Studio calls can wrap InvalidState in ToolError and lose its details.
+    if not code:
+        if low.startswith("invalid studio lifecycle record"):
+            code = "lifecycle_invalid"
+        elif low.startswith(("studio lifecycle record unavailable", "unsafe studio state file",
+                             "cannot trust the studio state directory")):
+            code = "lifecycle_unavailable"
+    if isinstance(code, str) and code in _LIFECYCLE_PROBLEMS:
+        return {"code": code, "message": _LIFECYCLE_PROBLEMS[code], "action": _PRESERVE_SESSION,
+                "phase": phase, "retryable": False, "retry_safe": False}
+    kind, action, transient = "request_failed", "Check status mode=health and the request arguments.", False
+    if "database is locked" in low or "index is busy" in low or "index stayed busy" in low:
+        kind, action, transient = "index_busy", "Wait 3 s and check pending operations.", True
+    elif "key" in low and any(k in low for k in ("no ", "missing", "configure", "not found")):
+        kind, action = "no_api_key", "Configure the Open Cloud key and run key-check."
+    elif "unreachable" in low or "network" in low or "connection reset" in low:
+        if "observer" in low:
+            kind, action = "observer_unreachable", "Check status and observer identity before connecting."
+        else:
+            kind, action, transient = "cloud_unreachable", "Check connectivity and run key-check.", True
+    elif "studiomcp" in low and ("time" in low or "unconfirmed" in low):
+        kind = "studio_mcp_timeout" if "time" in low else "studio_unconfirmed"
+        action = "Check Studio MCP, session and the saved version before retrying."
+    elif "not responding" in low or "responsive: false" in low:
+        kind, action, transient = "studio_busy", "Wait and inspect list_roblox_studios with the same studio_id.", True
+    elif "play state" in low or "get_studio_state" in low:
+        kind, action = "studio_state_unverified", "Read get_studio_state for this studio_id. Keep Play running."
+    elif "studio operation in progress" in low:
+        kind, action = "studio_busy", "Check status mode=health for the active operation."
+    elif "session changed" in low:
+        kind, action = "session_changed", "Compare studio_id, PID and place with list_roblox_studios."
+    elif "studio-workflow.json" in low:
+        kind, action = "workspace_missing", "Set STUDIOWORKFLOW_ROOT to the intended workspace and restart this connector."
+    elif "timed out" in low or "unconfirmed" in low:
+        kind, action = "delivery_unknown", "Inspect the target and history before any retry."
+    return {"code": code or kind, "message": value[:500], "action": action, "phase": phase,
+            "retryable": transient and retry_safe, "retry_safe": retry_safe}
+
+
+_SCOPES = {}
+
+
+def key_result(result, workspace=None):
+    if workspace is not None:
+        key = (workspace.root, workspace.config.get("installation_id"))
+        _SCOPES.pop(key, None)
+        if isinstance(result, dict) and isinstance(result.get("scopes"), list):
+            if len(_SCOPES) >= 16:
+                _SCOPES.pop(next(iter(_SCOPES)))
+            _SCOPES[key] = (time.monotonic(), [field for field in result["scopes"][:16]
+                            if isinstance(field, str) and re.fullmatch(r"[a-zA-Z0-9:_-]{1,64}", field)])
+    if isinstance(result, dict) and result.get("ok") is False and "code" not in result:
+        problem = str(result.get("problem", ""))
+        if re.search(r"unreachable|timed out|network|connection reset", problem, re.I):
+            problem = "Roblox Assets API unreachable"
+            return {**result, **issue(problem, "key-check", retry_safe=True),
+                    "problem": problem, "fix": "Check connectivity and retry key-check."}
+    return result
+
+
+def diagnostic_state(row):
+    if "state_unparsed" not in row:
+        return row
+    raw = row.get("state_raw", "")
+    if not isinstance(raw, str) or re.search(
+            r"(?i)authorization|cookie|roblosecurity|bearer\s|api[-_ ]?key|password|secret|token", raw):
+        row = {**row, "state_raw": "[redacted]"}
+        row.pop("state", None)
+    return row
+
+
+def session_summary(sessions):
+    result = {}
+    for key, row in sessions.items():
+        place = str(row.get("placeId"))
+        if place in result:
+            result[place] = {"ambiguous": True}
+            continue
+        mode = None
+        try:
+            fields = studio_session.session_fields(row)
+            value = fields.get("mode", fields.get("state"))
+            if value in ("Edit", "Play", "Run", "Paused"):
+                mode = value
+        except ValueError:
+            pass
+        result[place] = {"studio_id": key, "mode": mode, "cached_at": int(time.time())}
+    return result
+
+
+def plugin_sessions(game, places):
+    from .bridge import is_link
+    path = game.state / "index.sqlite3"
+    if is_link(game.state) or is_link(path) or not path.is_file():
+        return {}
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            result = {}
+            for place in places:
+                row = db.execute("SELECT session,complete,heartbeat FROM sessions WHERE place=?", (place,)).fetchone()
+                if row and not row[0].startswith("tc"):
+                    result[place] = {"session": hashlib.sha256(row[0].encode()).hexdigest()[:12],
+                                     "complete": bool(row[1]), "heartbeat_age_seconds":
+                                     round(max(0, time.time() - row[2]), 1) if row[2] else None}
+            return result
+    except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def pool_counts(root):
+    from . import play_pool
+    try:
+        key = play_pool._identity(root)
+        if not play_pool._lock.acquire(timeout=0.05):
+            return {}
+        try:
+            workers = [w for w in play_pool._workers if w.key[0] == key]
+            return {"resident": len(workers),
+                    "idle": sum(not w.busy and not w.stale(time.monotonic()) for w in workers)}
+        finally:
+            play_pool._lock.release()
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _lifecycle_summary(game, place):
+    from . import studio_lifecycle
+    try:
+        record = studio_lifecycle.status(game, place)
+    except studio_lifecycle.InvalidState:
+        record = {"code": "lifecycle_invalid", "pending": True}
+    except OSError:
+        record = {"code": "lifecycle_unavailable"}
+    code = record.get("code")
+    if code in _LIFECYCLE_PROBLEMS:
+        # The lock flags are conservative guards, not evidence of a running operation.
+        flags = {k: record[k] for k in ("active", "pending") if type(record.get(k)) is bool}
+        return {**flags, "state": "invalid" if code == "lifecycle_invalid" else "unknown",
+                "code": code, "retryable": False, "unconfirmed_receipt": True,
+                "action": _LIFECYCLE_PROBLEMS[code] + " " + _PRESERVE_SESSION}
+    summary = {k: record[k] for k in ("state", "active", "phase", "op_id", "code", "pending") if k in record}
+    if record.get("unconfirmed_receipt") is True:
+        summary["unconfirmed_receipt"] = True
+    return summary
+
+
+def summary(game, places, health, latency, versions, heartbeat, warnings, tool_error):
+    from . import studio
+    code = (health or {}).get("code") or {}
+    status = (health or {}).get("status") or {}
+    bridge_version = code.get("version")
+    if bridge_version is None and LOADED and code.get("fingerprint") == LOADED:
+        bridge_version = __version__
+    result = {"version": __version__, "versions": versions, "supervisor": heartbeat,
+              "bridge": {"running": bool(health), "port": game.config.get("port"), "latency_ms": latency,
+                         "version": bridge_version, "fingerprint": code.get("fingerprint")},
+              "studio_mcp": {"launcher": bool(studio.studio_mcp_command())},
+              "key": {"configured": bool(game.config.get("package_api_key_file")), "scopes": None},
+              "places": {}}
+    cached = _SCOPES.get((game.root, game.config.get("installation_id")))
+    if cached and time.monotonic() - cached[0] < 300:
+        result["key"].update(scopes=cached[1], cached_seconds=round(time.monotonic() - cached[0]))
+    sessions = plugin_sessions(game, places)
+    if versions["restart_required"]:
+        result["next"] = "Restart this session's MCP connector."
+    elif not health:
+        result["next"] = "Run doctor and check the bridge before editing."
+    elif code.get("fingerprint") != LOADED:
+        result["next"] = "Check bridge and MCP versions with status before editing."
+    lifecycle_advice = receipt_advice = None
+    for place in places:
+        info = status.get(place) or {}
+        try:
+            observer = game.observer_status(place)
+        except (OSError, ValueError, RuntimeError, tool_error):
+            observer = {"state": "unknown"}
+        lifecycle = _lifecycle_summary(game, place)
+        plugin = sessions.get(place, {"session": None})
+        if info.get("state") != "ready" and info.get("plugin_transport_error"):
+            plugin["last_error"] = info["plugin_transport_error"]
+        place_id = game.place_id(place)
+        row = {"place_id": place_id, "sync": info.get("state", "unknown"), "plugin": plugin,
+               "observer": {k: observer[k] for k in ("state", "exit_reason", "bridge_error") if observer.get(k)},
+               "studio": getattr(game, "_session_summary", {}).get(str(place_id)),
+               "lifecycle": lifecycle}
+        record_problem = lifecycle.get("code") in _LIFECYCLE_PROBLEMS
+        if record_problem:
+            row["next"] = lifecycle["action"]
+            lifecycle_advice = lifecycle_advice or row["next"]
+        elif lifecycle.get("unconfirmed_receipt"):
+            row["next"] = (f"Save receipt unconfirmed for {place}. Do not repeat save, close Studio or reconnect. "
+                           "After any pending operation, inspect Studio and use studio action=saved with paths "
+                           "to verify script hashes only. Check instance edits separately.")
+            receipt_advice = receipt_advice or row["next"]
+        if "auto_reconnect" in info:
+            row["auto_reconnect"] = info["auto_reconnect"]
+        result["places"][place] = row
+        if not record_problem and (lifecycle.get("active") or lifecycle.get("pending")):
+            result.setdefault("next", "Wait for the Studio operation. Do not repeat it.")
+        elif info.get("state") != "ready" or info.get("outbound_paused") or observer.get("bridge_error"):
+            result.setdefault("next", f"Check status place={place} before editing. Keep Play running.")
+        elif info.get("sync_issues") or info.get("sync_pending"):
+            result.setdefault("next", f"Inspect changes place={place} before editing.")
+    if warnings:
+        result["warnings"] = warnings
+    result.setdefault("next", lifecycle_advice or receipt_advice or "Read the target scripts before editing.")
+    return result

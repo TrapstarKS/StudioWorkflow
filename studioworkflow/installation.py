@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import http.client
+import io
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -22,7 +24,9 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
+from . import bridge_ports
 from .bridge import Workspace, atomic_write, lock_file, read_text
+from .bridge_ports import bind_failure, preflight, windows_port
 from .config import CONFIG_NAME, read_config, validate_config, validate_places
 
 
@@ -98,6 +102,8 @@ def plugin_directory():
 
 
 def free_port(excluded=()):
+    if os.name == "nt":
+        return windows_port(set(excluded))
     # Rejected candidates stay bound until the end, or the OS keeps handing back the
     # same port, reserved by an installation whose server is stopped.
     with ExitStack() as candidates:
@@ -663,10 +669,15 @@ def _launcher_module(workspace, record, text):
 def startup_status(workspace):
     """Report the actual login target. Never start a process or load code from it."""
     from . import __version__
-    result = {"path": None, "python_path": None, "version": None, "current": False}
+    result = {"path": None, "python_path": None, "version": None, "current": False,
+              "plugin_version": None, "package_version": __version__}
     try:
+        if failure := bind_failure(workspace):
+            result["bind_failure"] = failure
+            result["warning"] = failure["error"] + " " + failure["action"]
         record = _read_record(workspace)
         _record_matches(record, workspace.root, workspace.config["installation_id"])
+        result["plugin_version"] = _recorded_plugin_release(record)[1]
         if not record.get("startup"):
             return dict(result, configured=False)
         result["configured"] = True
@@ -683,7 +694,8 @@ def startup_status(workspace):
             init = module / "studioworkflow/__init__.py"
             if init.is_file() and init.resolve() == init:
                 with init.open("rb") as stream:
-                    version = re.search(rb"""(?m)^__version__ = ["']([0-9.]{1,32})["']\r?$""", stream.read(8192))
+                    version = re.search(rb"""(?m)^__version__ = ["']([0-9]{1,5}(?:\.[0-9]{1,5}){2})["']\r?$""",
+                                        stream.read(8192))
                 if version:
                     result["version"] = version[1].decode("ascii")
         if (path != Path(record["startup"]) or record.get("startup_platform") != sys.platform
@@ -798,18 +810,53 @@ def uninstall(workspace):
         atomic_write(workspace.state / "installation.json", json.dumps(record, indent=2) + "\n")
 
 
-def plugin_state(root):
+def _recorded_plugin_release(record):
+    """Read the marker only from a copy matching the recorded destination and full hash."""
+    if not record.get("plugin"):
+        return None, None
+    try:
+        path = Path(record["plugin"])
+        directory = Path(record["plugin_directory"])
+        if (not path.is_absolute() or path.drive.startswith("\\\\")
+                or path != directory / _plugin_name(record["installation_id"])
+                or path.resolve() != path or not path.is_file()):
+            return None, None
+        with path.open("rb") as stream:
+            xml = stream.read(2 * 1024 * 1024 + 1)
+        if len(xml) > 2 * 1024 * 1024 or hashlib.sha256(xml).hexdigest() != record.get("plugin_sha256"):
+            return None, None
+        source = ET.fromstring(xml).findtext("./Item/Properties/ProtectedString[@name='Source']") or ""
+        versions = re.findall(r'(?m)^local pluginVersion = "([0-9]{1,5}(?:\.[0-9]{1,5}){2})"$', source)
+        return record["plugin_sha256"], versions[0] if len(versions) == 1 else None
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, ET.ParseError):
+        return None, None
+
+
+def plugin_state(root, *, require_bridge=None):
+    from . import __version__
     root = Path(root).expanduser().resolve()
     config = read_config(root)
     state = root / ".studio-workflow"
     record = _read_record(SimpleNamespace(root=root, state=state))
+    _record_matches(record, root, config["installation_id"])
     plugin = Path(record["plugin"]) if record.get("plugin") else None
     installed = plugin is not None and plugin.is_file()
-    expected = hashlib.sha256(_plugin_xml(config, (state / "key").read_text(encoding="utf-8").strip())
-                              .encode("utf-8")).hexdigest()
-    current = (installed and not plugin.is_symlink() and record.get("plugin_sha256") == expected
-               and hashlib.sha256(plugin.read_bytes()).hexdigest() == expected)
+    if require_bridge is None:
+        key = (state / "key").read_text(encoding="utf-8").strip()
+    else:
+        port = config["port"]
+        owner = bridge_ports.health_owner(require_bridge, port)
+        if (owner is None or owner != require_bridge.verified_owner
+                or state != require_bridge.state or config != require_bridge.config):
+            raise ValueError("Cannot verify plugin without workspace bridge ownership")
+        key = bridge_ports.health_key(state)
+        if bridge_ports.health_owner(require_bridge, port) != owner:
+            raise ValueError("Workspace bridge changed during plugin verification")
+    expected = hashlib.sha256(_plugin_xml(config, key).encode("utf-8")).hexdigest()
+    digest, version = _recorded_plugin_release(record)
+    current = installed and not plugin.is_symlink() and digest == expected
     return {"installed": installed, "current": current,
+            "version": version, "package_version": __version__,
             "installed_from": record.get("module_directory")}
 
 
@@ -832,6 +879,8 @@ def port_listening(port):
     table.restype = wintypes.DWORD
     size = wintypes.DWORD(4096)
     for _ in range(4):  # the table can grow between the size query and the copy
+        if not 4 <= size.value <= 4 * 1024 * 1024:
+            return None
         buffer = ctypes.create_string_buffer(size.value)
         status = table(buffer, ctypes.byref(size), False, socket.AF_INET, 0, 0)  # TCP_TABLE_BASIC_LISTENER
         if status == 0:
@@ -841,6 +890,8 @@ def port_listening(port):
     else:
         return None
     count = wintypes.DWORD.from_buffer(buffer).value
+    if count > (len(buffer) - 4) // 20:
+        return None
     # MIB_TCPROW: state, local address, local port (network order, low 16 bits), remote address, remote port
     for _, address, local_port, _, _ in (wintypes.DWORD * 5 * count).from_buffer(buffer, 4):
         if socket.ntohs(local_port & 0xFFFF) == port and address.to_bytes(4, "little") in LOOPBACK_LISTENERS:
@@ -848,18 +899,147 @@ def port_listening(port):
     return False
 
 
-def bridge_health(workspace, timeout=2):
-    from http.client import HTTPException
-    from urllib.request import ProxyHandler, Request, build_opener
-    key = (workspace.state / "key").read_text(encoding="utf-8").strip()
-    if port_listening(workspace.config["port"]) is False:
-        return None
-    request = Request(f"http://127.0.0.1:{workspace.config['port']}/health", headers={"X-Studio-Workflow-Key": key})
+HEALTH_LIMIT = 2 * 1024 * 1024
+
+
+def _remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+class _HealthReader(io.RawIOBase):
+    """Bound every socket read, including slow headers and chunk framing."""
+    def __init__(self, sock, deadline):
+        self.sock = sock
+        self.deadline = deadline
+        self.remaining = HEALTH_LIMIT + 65536
+        self.stream = sock.makefile("rb", buffering=0)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.remaining <= 0:
+            raise ValueError("Health response too large")
+        self.sock.settimeout(_remaining(self.deadline))
+        count = self.stream.readinto(memoryview(buffer)[:self.remaining])
+        self.remaining -= count
+        return count
+
+    def close(self):
+        try:
+            if hasattr(self, "stream"):
+                self.stream.close()
+        finally:
+            super().close()
+
+
+def _health_response(sock, deadline, **options):
+    # HTTPResponse only needs makefile("rb"). Keep the socket alive through HTTP/1.0 close.
+    source = SimpleNamespace(makefile=lambda mode: io.BufferedReader(_HealthReader(sock, deadline)))
+    return http.client.HTTPResponse(source, **options)
+
+
+def _valid_health(health):
+    if not isinstance(health, dict) or health.get("ok") is not True or "error" in health:
+        return False
+    if health.get("code") is not None and not isinstance(health["code"], dict):
+        return False
+    places = health.get("status")
+    if places is None:
+        return True
+    if not isinstance(places, dict):
+        return False
+    for item in places.values():
+        if not isinstance(item, dict) or not isinstance(item.get("state"), str):
+            return False
+        age = item.get("heartbeat_age_seconds")
+        if age is not None and (type(age) not in (int, float) or not math.isfinite(age)):
+            return False
+    return True
+
+
+def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
+    """Return (health, problem). Never forward a peer's headers, error text or exception.
+
+    An explicit connect budget leaves timeout for the reply.
+    """
+    port = workspace.config.get("port")
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return None, "unverified_owner"
+    if type(timeout) not in (int, float) or not 0 < timeout <= 30:
+        return None, "timeout"
+    if connect_timeout is not None and (type(connect_timeout) not in (int, float) or not 0 < connect_timeout <= 30):
+        return None, "timeout"
+    deadline = time.monotonic() + timeout + (connect_timeout or 0)
     try:
-        with build_opener(ProxyHandler({})).open(request, timeout=timeout) as response:
-            return json.load(response)
-    except (OSError, ValueError, HTTPException):  # HTTPException when whatever is on the port does not speak HTTP
-        return None
+        listening = port_listening(port)
+        if listening is False:
+            return None, "not_running"
+        owner = bridge_ports.health_owner(workspace, port)
+        if owner is None:
+            return None, "unverified_owner" if listening is True else "no_owner"
+        remaining = _remaining(deadline)
+        connect = remaining if connect_timeout is None else min(remaining, connect_timeout)
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=connect)) as connection:
+            connection.auto_open = False
+            connection.set_debuglevel(0)
+            connection.response_class = lambda sock, **kw: _health_response(sock, deadline, **kw)
+            connection.connect()
+            if connect_timeout is not None:
+                deadline = min(deadline, time.monotonic() + timeout)
+            sock = connection.sock
+            if sock is None:
+                return None, "no_answer"
+            sock.settimeout(_remaining(deadline))
+            if bridge_ports.health_owner(workspace, port) != owner or connection.sock is not sock:
+                return None, "owner_changed"
+            _remaining(deadline)
+            try:
+                key = bridge_ports.health_key(workspace.state)
+            except (OSError, ValueError):
+                return None, "key_unavailable"
+            if not key:
+                return None, "key_unavailable"
+            sock.settimeout(_remaining(deadline))
+            if bridge_ports.health_owner(workspace, port) != owner or connection.sock is not sock:
+                return None, "owner_changed"
+            _remaining(deadline)
+            connection.request("GET", "/health", headers={"X-Studio-Workflow-Key": key})
+            with closing(connection.getresponse()) as response:
+                if type(response.status) is not int or not 100 <= response.status <= 599:
+                    return None, "invalid_response"
+                if response.status != 200:
+                    return None, f"http_{response.status}"
+                length = response.length
+                if type(length) is int and length > HEALTH_LIMIT:
+                    return None, "invalid_response"
+                body = response.read(HEALTH_LIMIT + 1)
+                if len(body) > HEALTH_LIMIT or type(length) is int and len(body) != length:
+                    return None, "invalid_response"
+            if bridge_ports.health_owner(workspace, port) != owner:
+                return None, "owner_changed"
+            health = json.loads(body)
+            _remaining(deadline)
+            if not _valid_health(health):
+                return None, "invalid_response"
+            if on_verified is not None:
+                on_verified(owner)
+            return health, None
+    except ConnectionRefusedError:
+        return None, "not_running"
+    except TimeoutError:
+        return None, "timeout"
+    except OSError:
+        return None, "no_answer"
+    except (ValueError, TypeError, OverflowError, RuntimeError, http.client.HTTPException):
+        return None, "invalid_response"
+
+
+def bridge_health(workspace, timeout=2):
+    return probe_bridge(workspace, timeout)[0]
 
 
 def _supervisor_running(workspace):
@@ -876,10 +1056,19 @@ def _supervisor_running(workspace):
 
 def _start_direct(workspace):
     flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
-    with (workspace.state / "update-bridge.log").open("ab") as log:
-        subprocess.Popen([sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"],
-                         cwd=workspace.root, env=module_environment(), stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=log, creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
+    command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
+    options = dict(cwd=workspace.root, env=module_environment(), stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
+                   close_fds=True)
+    if os.name == "nt":
+        from .mcp import windows_breakaway_allowed
+        if windows_breakaway_allowed():
+            try:
+                return subprocess.Popen(command, creationflags=flags | 0x01000000, **options)
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (5, 87, 1314):
+                    raise
+    return subprocess.Popen(command, creationflags=flags, **options)
 
 
 def _restart_error(phase, error):
@@ -903,6 +1092,10 @@ def restart_bridge(workspace, timeout=20):
     phase = "Startup validation"
     requested = stopped = False
     current = False
+    started_at = time.time()
+
+    def failed(report):
+        return dict(report, restarted=False, status="bridge_bind_failed", next=report["action"])
 
     def stop():
         nonlocal phase, requested, stopped
@@ -924,6 +1117,8 @@ def restart_bridge(workspace, timeout=20):
         phase = "Waiting for bridge health"
         deadline = time.monotonic() + timeout
         while True:
+            if bind_failure(workspace, since=started_at):
+                raise RuntimeError("bridge_bind_failed")
             health = bridge_health(workspace, 1)
             if isinstance(health, dict) and health.get("ok") is True:
                 code = health.get("code")
@@ -937,6 +1132,8 @@ def restart_bridge(workspace, timeout=20):
     try:
         record = _read_record(workspace)
         _record_matches(record, workspace.root, workspace.config["installation_id"])
+        if "port" in workspace.config and (report := preflight(workspace)):
+            return failed(report)
         running = bridge_health(workspace) is not None or _supervisor_running(workspace)
         if record.get("startup"):
             # Commit the launcher, record and migration under rollback before requesting a stop.
@@ -951,6 +1148,8 @@ def restart_bridge(workspace, timeout=20):
                     "reason": "The bridge was not running. Start it with run or the MCP server."}
         return {"restarted": True, "current": current, "status": "restarted"}
     except failures as error:
+        if report := bind_failure(workspace, since=started_at):
+            return failed(report)
         reason = _restart_error(phase, error)
         if not requested:
             return {"restarted": False, "status": "kept", "error": reason}
@@ -961,6 +1160,8 @@ def restart_bridge(workspace, timeout=20):
             _start_direct(workspace)
             verify()
         except failures as recovery:
+            if report := bind_failure(workspace, since=started_at):
+                return failed(report)
             return {"restarted": False, "status": "recovery_failed", "error": reason,
                     "recovery_error": _restart_error(phase, recovery), "next": "Check .studio-workflow/supervisor.log"}
         return {"restarted": True, "current": current, "status": "restarted_without_startup", "error": reason}
@@ -990,9 +1191,20 @@ def _rebuild_tc(root):
         return "failed", "Cannot track Cargo. Check the target directory and build log locally."
 
 
+def binary_update_plan(root):
+    """Read-only preview for callers without explicit confirmation."""
+    from . import binaries
+    status = binaries.binary_status(root)
+    row = status["play_test"]
+    action = row.get("action", "After approval use update with binaries=true and confirm=true.")
+    if row.get("source") == "override":
+        action = f"Remove the play_test override for {row.get('path')} before updating."
+    return {"ok": False, "code": "confirmation_required", "binaries": status, "action": action}
+
+
 def update_binaries(root) -> dict:
     """Native-only repair. The MCP caller must require binaries=true and confirm=true."""
-    from . import binaries, prebuilt
+    from . import binaries, bridge_repair, prebuilt
     try:
         archive = prebuilt.configured_archive()
         release = prebuilt.selected(prebuilt.host_target())
@@ -1019,7 +1231,38 @@ def update_binaries(root) -> dict:
                or Path(row["path"]) != folder / binaries.file_name(name)]
     result = {"ok": not blocked, "method": method, "binaries": status}
     if blocked:
-        result.update(blocked=blocked, next="Check effective paths, overrides and workspace copies in status.binaries.")
+        paths = ", ".join(status[name].get("path") or name for name in blocked)
+        action = f"Check the effective paths and overrides for {paths} before retrying."
+        result.update(blocked=blocked, code="binary_shadowed", next=action, action=action)
+    play = status["play_test"]
+    if (method == "prebuilt" and blocked == ["play_test"] and play["source"] == "workspace"
+            and play.get("sha256") and isinstance(release.files, dict)):
+        source = folder / binaries.file_name("play_test")
+        expected = release.files.get(source.name)
+        try:
+            if not prebuilt._digest(expected) or prebuilt.installed(source.name, fresh=True) != source:
+                raise ValueError("Unverified package")
+            with bridge_repair.replace_play(root, play, source, expected) as replaced:
+                current = binaries.binary_status(root)
+                if (current["play_test"].get("sha256") != expected
+                        or current["play_test"]["source"] != "workspace"
+                        or current["play_test"]["path"] != play["path"]
+                        or any(current["studioworkflow-tc"].get(key) != status["studioworkflow-tc"].get(key)
+                               for key in ("sha256", "path", "source"))
+                        or any(not row["available"] or row["stale"] is not False for row in current.values())):
+                    raise ValueError("Effective tools changed")
+                return {"ok": True, "method": method, "binaries": current, "replaced": replaced}
+        except bridge_repair.RollbackFailed as error:
+            result.update(code="binary_rollback_failed", backup=error.backup)
+            action = f"Inspect {play['path']} and the preserved backup {error.backup} before retrying."
+        except (bridge_repair.InUse, BlockingIOError, PermissionError):
+            result.update(code="binary_in_use")
+            action = (f"Wait for Play runs, idle Play workers and other updates to exit. "
+                      f"Check permissions for {play['path']} and retry.")
+        except (OSError, ValueError, RuntimeError):
+            result.update(code="binary_update_failed")
+            action = f"Check the pinned package and the integrity of {play['path']}. No replacement confirmed."
+        result.update(next=action, action=action)
     return result
 
 
@@ -1036,6 +1279,10 @@ def update(root, *, restart=True):
         result["bridge"] = restart_bridge(workspace)
         if "error" in result["bridge"]:
             result.update(ok=False, error=result["bridge"]["error"])
+            if result["bridge"].get("code") == "bridge_bind_failed":
+                result.update(code="bridge_bind_failed", action=result["bridge"]["action"])
     if result["plugin_updated"]:
         result["next"] = "Reopen the place in Studio so it loads the updated plugin"
+    if "action" in result:
+        result["next"] = result["action"]
     return result

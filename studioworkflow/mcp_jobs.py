@@ -1,0 +1,91 @@
+"""Bounded process-local handles for authorized Studio transitions."""
+
+import os
+import threading
+import time
+
+
+_LOCK = threading.Lock()
+_JOBS = {}
+_LOCAL = threading.local()
+
+
+def callback():
+    return getattr(_LOCAL, "progress", None)
+
+
+class Job:
+    def __init__(self, root, place, action):
+        self.id = "studio-" + os.urandom(12).hex()
+        self.root, self.place, self.action = root, place, action
+        self.began = time.monotonic()
+        self.finished = None
+        self.done = threading.Event()
+        self.phase = "starting"
+        self.result = None
+
+    def update(self, event):
+        phase = event.get("phase")
+        if isinstance(phase, str):
+            self.phase = phase[:80]
+
+    def run(self, task):
+        from .mcp_health import issue
+        try:
+            _LOCAL.progress = self.update
+            self.result = task()
+        except Exception as error:
+            self.result = {"ok": False, **issue(error, self.phase), "state": "unconfirmed"}
+        finally:
+            _LOCAL.progress = None
+            with _LOCK:
+                self.finished = time.monotonic()
+                self.done.set()
+
+    def snapshot(self):
+        with _LOCK:
+            out = {"job_id": self.id, "action": self.action, "place": self.place,
+                   "phase": self.phase, "elapsed_s": round((self.finished or time.monotonic()) - self.began, 1)}
+            if self.done.is_set():
+                return {**out, "state": "finished", "result": self.result}
+            return {**out, "state": "running", "next": f"studio action=wait job_id={self.id}"}
+
+
+def start(root, place, action, task):
+    with _LOCK:
+        for key, job in list(_JOBS.items()):
+            if job.finished is not None and time.monotonic() - job.finished > 1800:
+                del _JOBS[key]
+        active = [job for job in _JOBS.values() if not job.done.is_set()]
+        if any((job.root, job.place) == (root, place) for job in active):
+            raise ValueError("Studio operation in progress. Check status mode=health before another request.")
+        if len(active) >= 4:
+            raise ValueError("Too many Studio operations. Wait for a job to finish.")
+        if len(_JOBS) >= 32:
+            oldest = min((job for job in _JOBS.values() if job.finished is not None), key=lambda job: job.finished)
+            del _JOBS[oldest.id]
+        job = Job(root, place, action)
+        _JOBS[job.id] = job
+        try:
+            threading.Thread(target=job.run, args=(task,), name=f"studio-{action}", daemon=True).start()
+        except RuntimeError:
+            del _JOBS[job.id]
+            raise
+    return job.snapshot()
+
+
+def wait(root, place, job_id, seconds, calls):
+    if type(seconds) not in (int, float) or not 0 <= seconds <= 50:
+        raise ValueError("wait must be between 0 and 50 seconds")
+    with _LOCK:
+        job = _JOBS.get(job_id) if isinstance(job_id, str) else None
+        if not job or job.root != root or job.place != place:
+            raise ValueError("Unknown Studio job for this workspace. Check status mode=health before retrying.")
+    deadline = time.monotonic() + seconds
+    if seconds and calls.yield_turn():
+        while not job.done.is_set() and not calls.gave_up():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            job.done.wait(min(0.25, remaining))
+    return job.snapshot()

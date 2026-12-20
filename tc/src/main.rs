@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const EXIT_STUDIO_TOOK_OVER: i32 = 3;
 const EXIT_STUDIO_OPEN: i32 = 4;
 const EXIT_CONFIG: i32 = 2;
-const OBSERVER_VERSION: &str = "1.5.0";
+const OBSERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // --- options ---
 

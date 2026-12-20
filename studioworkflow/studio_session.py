@@ -151,6 +151,10 @@ _STATE_LINE_LIMIT = 32
 _STATE_FIELD = re.compile(r"(?:[-*]\s*)?([A-Za-z][A-Za-z0-9 _/-]{0,47}?)\s*:\s*(.*)")
 _STATE_MODE = frozenset(("currentstudiomode", "studiomode", "currentmode", "mode"))
 _STATE_MODELS = frozenset(("availabledatamodels", "availabledatamodeltypes", "datamodels", "datamodeltypes"))
+_PLAY_LABELS = {"play", "playing", "paused", "playtest", "playtestrunning", "playtestpaused",
+                "running", "run", "server", "client"}
+_EDIT_LABELS = {"edit", "stopped", "notplaying", "notrunning", "editing", "editmode", "playteststopped"}
+_OPEN_LABELS = {"placeisopen", "open", "ready"}
 
 
 def state_fields(text, *, listing=False):
@@ -159,29 +163,30 @@ def state_fields(text, *, listing=False):
     are passed on, so the session checks still see an identity or a Play flag they do not expect."""
     if len(text) > _STATE_TEXT_LIMIT:
         raise ValueError("reply too long")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [(number, line.strip()) for number, line in enumerate(text.splitlines(), 1) if line.strip()]
     if len(lines) > _STATE_LINE_LIMIT:
         raise ValueError("reply too long")
-    if not all(line.isprintable() for line in lines):
-        raise ValueError("unprintable characters")
     state, seen = {}, set()
-    for line in lines:
+    for number, line in lines:
+        if not line.isprintable():
+            raise ValueError(f"line {number}: unprintable characters")
         match = _STATE_FIELD.fullmatch(line)
         if not match:
-            if listing and (line.startswith(("-", "*")) or ":" in line):
-                raise ValueError("malformed listing field")
+            if line.startswith(("-", "*")) or ":" in line:
+                kind = "listing" if listing else "state"
+                raise ValueError(f"line {number}: malformed {kind} field")
             continue
         words = re.findall("[A-Za-z0-9]+", match[1])
         label, value = "".join(words).lower(), match[2].strip()
         if label in _STATE_MODE:
             key = "mode"
             if not re.fullmatch("[A-Za-z][A-Za-z ]{0,31}", value):
-                raise ValueError("unrecognized Studio mode")
+                raise ValueError(f"line {number}: unrecognized Studio mode")
         elif label in _STATE_MODELS:
             key = "availableDataModels"
             value = [item.strip() for item in value.split(",")]
             if len(set(value)) != len(value) or any(item not in MODELS for item in value):
-                raise ValueError("unrecognized data model list")
+                raise ValueError(f"line {number}: unrecognized data model list")
         else:
             if words[0].lower() == "current" and len(words) > 1:
                 words = words[1:]
@@ -191,7 +196,7 @@ def state_fields(text, *, listing=False):
             elif key == "pid" and re.fullmatch("[0-9]{1,10}", value):
                 value = int(value)
         if key.lower() in seen:
-            raise ValueError("repeated field")
+            raise ValueError(f"line {number}: repeated field")
         seen.add(key.lower())
         state[key] = value
     if "mode" not in state:
@@ -205,19 +210,157 @@ def session_fields(source):
     """Preserve outer fields and reject conflicting evidence from the bulleted listing."""
     if not isinstance(source, dict):
         raise ValueError("Cannot verify Studio session fields.")
+    if "state_unparsed" in source or "state_raw" in source:
+        raw = source.get("state_raw")
+        if isinstance(raw, str):
+            try:
+                state_fields(raw, listing=True)
+            except ValueError as error:
+                raise ValueError(f"Cannot verify the current Play state ({error}).") from None
+        raise ValueError("Cannot verify the current Play state from a diagnostic reply.")
     text = source.get("state")
     if not isinstance(text, str) or not ("\n" in text or "\r" in text):
         return source
     try:
         fields = state_fields(text, listing=True)
-    except ValueError:
-        raise ValueError("Cannot verify the current Play state. Inspect the Studio listing.") from None
+    except ValueError as error:
+        raise ValueError(f"Cannot verify the current Play state ({error}).") from None
     for key in fields.keys() & source.keys():
         if type(fields[key]) is not type(source[key]) or fields[key] != source[key]:
             raise ValueError("Conflicting Studio state fields.")
     result = source.copy()
     del result["state"]
     result.update(fields)
+    return result
+
+
+_IDENTITY = {"id", "studioid", "studioinstanceid", "name", "placeid", "pid", "universeid", "experienceid",
+             "file", "filepath", "persistedtocloud"}
+_PRIVATE_FIELD = re.compile(r"roblosecurity|bearer\s|(?:authorization|cookie|api[-_ ]?key|password|secret|token)\s*[:=]",
+                            re.I)
+_DISPLAY_LINE = re.compile(
+    r"(?:[-*]\s*)?(?:"
+    r"(?:Current )?(?:Studio )?Mode\s*:\s*(?:Play|Edit|Run|Running|Paused|Stopped)(?: \((?:Client|Server|paused)\))?"
+    r"|(?:Available )?DataModels?\s*:\s*(?:Edit|Client|Server|Plugin)(?:\s*,\s*(?:Edit|Client|Server|Plugin)){0,3}"
+    r"|(?:(?:Server|Client) )?Memory usage\s*:\s*[0-9]{1,10}(?:\.[0-9]{1,6})?(?: [MKG]B)?"
+    r"|(?:PID|Place ID|Universe ID|Experience ID)(?:\s*:)?\s*[0-9]{1,20}"
+    r"|(?:Is Playing|Is Running|Is Paused|Responsive|Persisted To Cloud)\s*:\s*(?:true|false))",
+    re.I | re.ASCII)
+
+
+def _display_text(text):
+    lines = text[:_STATE_TEXT_LIMIT].splitlines()[:_STATE_LINE_LIMIT]
+    return "\n".join(line if not line or line.isprintable() and _DISPLAY_LINE.fullmatch(line.strip()) else "[redacted]"
+                     for line in lines)[:_STATE_TEXT_LIMIT]
+
+
+def _display_fields(source):
+    # A structured reply can contain arbitrary nested metadata, including error bodies.
+    if (len(source) > 64 or source.get("error") or source.get("isError", False) is not False
+            or source.get("ok", True) is not True or source.get("success", True) is not True):
+        raise ValueError("Could not verify get_studio_state.")
+    result = {}
+    for key, value in source.items():
+        field = normalized(key)
+        if field in _IDENTITY:
+            if (len(key) > 48 or type(value) not in (int, str, bool, type(None))
+                    or isinstance(value, str) and (len(value) > 1024 or not value.isprintable()
+                                                  or _PRIVATE_FIELD.search(value))
+                    or type(value) is int and not 0 < value < 10 ** 20):
+                raise ValueError("Invalid Studio identity field.")
+        elif len(key) > 48:
+            continue
+        elif field in _STATE_MODELS:
+            if not isinstance(value, list) or len(value) > 4 or any(v not in MODELS for v in value):
+                continue
+        elif field in _STATE_MODE | {"playstate", "playteststate", "playstatus", "datamodeltype"}:
+            if not isinstance(value, str) or len(value) > 64 or normalized(value).replace(" ", "") not in (
+                    _PLAY_LABELS | _EDIT_LABELS | _OPEN_LABELS | {"unavailable"}):
+                continue
+        elif field in ("servermemoryusage", "clientmemoryusage", "memoryusage"):
+            if not isinstance(value, str) or len(value) > 40 or not _DISPLAY_LINE.fullmatch("Memory usage: " + value):
+                continue
+        elif field not in ("responsive", "isplaying", "isrunning", "ispaused", "playing") or type(value) is not bool:
+            continue
+        result[key] = value
+    return result
+
+
+class _Diagnostic(dict):
+    """Only locally generated reasons can survive a second read by the MCP identity check."""
+
+
+def _diagnostic(source, text, reason):
+    row = _display_fields(source)
+    # A malformed mode cannot hide a conflicting place, process or session.
+    for line in text[:_STATE_TEXT_LIMIT].splitlines()[:_STATE_LINE_LIMIT]:
+        match = _STATE_FIELD.fullmatch(line.strip())
+        if not match:
+            continue
+        field = re.sub("[^a-z0-9]", "", match[1].lower()).removeprefix("current")
+        if field not in _IDENTITY:
+            continue
+        value = match[2].strip()
+        if field in ("pid", "placeid", "universeid", "experienceid") and re.fullmatch("[0-9]{1,20}", value):
+            value = int(value)
+        elif field == "persistedtocloud" and value.lower() in ("true", "false"):
+            value = value.lower() == "true"
+        elif field not in ("id", "studioid", "studioinstanceid", "name") or value != row.get(
+                "name" if field == "name" else "id"):
+            raise ValueError("Cannot verify the Studio identity in this diagnostic.")
+        if any(normalized(k) == field and str(v) != str(value) for k, v in row.items()):
+            raise ValueError("Conflicting Studio identity fields.")
+        row[field] = value
+    return _Diagnostic(row, state_raw=_display_text(text), state_unparsed=reason)
+
+
+def read_state(source):
+    """Display only. Never authorize a guarded call with this."""
+    if isinstance(source, _Diagnostic):
+        return source
+    if isinstance(source, str):
+        try:
+            fields = state_fields(source, listing=True)
+        except ValueError as error:
+            return _diagnostic({}, source, str(error))
+        return _display_fields(fields)
+    if not isinstance(source, dict):
+        raise ValueError("Invalid Studio state reply.")
+    if "state_unparsed" in source or "state_raw" in source:
+        raw = source.get("state_raw", source.get("state"))
+        if "state" in source and source["state"] != raw:
+            raise ValueError("Conflicting Studio diagnostic fields.")
+        return _diagnostic(source, raw if isinstance(raw, str) else "", "Unverified Studio diagnostic.")
+    text = source.get("state")
+    if "state" not in source:
+        return _display_fields(source) or _diagnostic({}, "", "No recognized Studio state fields.")
+    if not isinstance(text, str):
+        return _diagnostic(source, "", "Expected Studio state text.")
+    try:
+        if len(text) > _STATE_TEXT_LIMIT:
+            raise ValueError("reply too long")
+        fields = session_fields(source)
+        if "\n" not in text and "\r" not in text and text != "Place is not open":
+            if text.startswith(("-", "*")) or ":" in text:
+                state_fields(text, listing=True)
+            elif normalized(text).replace(" ", "") not in _PLAY_LABELS | _EDIT_LABELS | _OPEN_LABELS:
+                raise ValueError("line 1: unrecognized Studio state")
+    except ValueError as error:
+        return _diagnostic(source, text, str(error))
+    if fields is not source and _display_text(text) != text:
+        return _display_fields(fields)
+    return {**_display_fields(source), "state": text}
+
+
+def read_identity(state, row, place_id):
+    """For list_roblox_studios and get_studio_state only. Validate independently reported identity."""
+    def outer(source):
+        if "state_unparsed" not in source:
+            return source
+        return {k: v for k, v in source.items() if k not in ("state", "state_raw", "state_unparsed")}
+
+    result, listed = read_state(state), read_state(row)
+    check_identity(outer(result), outer(listed), place_id)
     return result
 
 
@@ -284,13 +427,12 @@ def play_state(row, state, *, requested=None):
             elif field in ("playstate", "playteststate", "playstatus", "playteststatus", "playmode", "playtestmode",
                            "mode", "state", "datamodeltype"):
                 label = normalized(value).replace(" ", "") if isinstance(value, str) else ""
-                if label in ("play", "playing", "paused", "playtest", "playtestrunning", "playtestpaused",
-                             "running", "run", "server", "client"):
+                if label in _PLAY_LABELS:
                     flags.add(True)
-                elif label in ("edit", "stopped", "notplaying", "notrunning", "editing", "editmode", "playteststopped"):
+                elif label in _EDIT_LABELS:
                     if field != "datamodeltype":
                         flags.add(False)
-                elif field != "state" or label not in ("placeisopen", "open", "ready"):
+                elif field != "state" or label not in _OPEN_LABELS:
                     raise ValueError(error)
             elif field in ("availabledatamodeltypes", "availabledatamodels", "datamodeltypes", "datamodels"):
                 if (not isinstance(value, list) or not value or any(item not in MODELS for item in value)

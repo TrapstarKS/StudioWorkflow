@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from studioworkflow import code_fingerprint, mcp
+from studioworkflow import bridge_ports, code_fingerprint, installation, mcp
+from studioworkflow.config import CONFIG_NAME
 
 
 class FakeGame:
@@ -123,18 +124,204 @@ class Health(BaseHTTPRequestHandler):
 
 class BridgeHealthTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.config = self.root / CONFIG_NAME
+        self.read = self.enterContext(mock.patch.object(bridge_ports, "health_key", wraps=bridge_ports.health_key))
+
+    def game(self, port=23812):
+        game = FakeGame(self.root, port)
+        game.config.update(version=1, installation_id="0123456789abcdef")
+        self.config.write_text(json.dumps(game.config), encoding="utf-8")
+        game.key = mock.Mock(side_effect=AssertionError("Unexpected key access outside the verified probe"))
+        return game
+
+    def owned(self, game):
+        (game.state / "bridge.lock").touch()
+        return self.enterContext(mock.patch.object(bridge_ports, "bridge_locked", return_value=True))
+
+    @contextlib.contextmanager
+    def listening(self):
+        with (mock.patch.object(installation, "port_listening", return_value=True),
+              mock.patch.object(installation.http.client, "HTTPConnection") as open_http):
+            response = open_http.return_value.getresponse.return_value
+            response.status = 200
+            response.length = len(Health.body)
+            response.read.return_value = Health.body
+            yield open_http
 
     def serve(self, **handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), type("Handler", (Health,), handler))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        return FakeGame(self.directory.name, server.server_address[1])
+        game = self.game(server.server_address[1])
+        self.owned(game)
+        return game
+
+    def test_foreign_listener_without_ownership_gets_no_connection_or_key_read(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            game = self.game(listener.getsockname()[1])
+            with self.listening() as open_http:
+                self.assertIsNone(game.bridge_health())
+                (game.state / "bridge.lock").touch()  # A stale, unlocked file is insufficient.
+                self.assertFalse(game.bridge_alive())
+                self.read.assert_not_called()
+                open_http.assert_not_called()
+
+    def test_unverifiable_ownership_is_not_permission_to_connect(self):
+        game = self.game()
+        lock = self.owned(game)
+        with self.listening() as open_http:
+            for problem in (PermissionError(), RuntimeError(), None, 1):
+                with self.subTest(problem=problem):
+                    lock.side_effect = [problem]
+                    self.assertIsNone(game.bridge_health())
+            self.assertEqual(lock.call_count, 4)
+            self.read.assert_not_called()
+            open_http.assert_not_called()
+
+    def test_loss_of_ownership_during_connect_or_key_lookup_stops_the_get(self):
+        game = self.game()
+        lock = self.owned(game)
+        for steps in ([True, False], [True, PermissionError()], [True, True, False], [True, True, OSError()]):
+            with self.subTest(steps=steps), Clock().installed(), self.listening() as open_http:
+                self.read.reset_mock()
+                lock.side_effect = steps
+                self.assertIsNone(game.bridge_health())
+                open_http.assert_called_once_with("127.0.0.1", game.config["port"], timeout=mcp.BRIDGE_CONNECT_SECONDS)
+                connection = open_http.return_value
+                connection.connect.assert_called_once_with()
+                connection.set_debuglevel.assert_called_once_with(0)
+                self.assertEqual(connection.sock.settimeout.call_args_list,
+                                 [mock.call(mcp.BRIDGE_REPLY_SECONDS)] * (len(steps) - 1))
+                self.assertFalse(connection.auto_open)
+                self.assertEqual(self.read.call_count, len(steps) - 2)
+                connection.request.assert_not_called()
+                connection.close.assert_called_once()
+
+    def test_a_replaced_lock_after_connect_cannot_authorize_a_get(self):
+        game = self.game()
+        self.owned(game)
+        replacement = game.state / "replacement"
+        replacement.touch()
+        with self.listening() as open_http:
+            connection = open_http.return_value
+            connection.connect.side_effect = lambda: replacement.replace(game.state / "bridge.lock")
+            self.assertIsNone(game.bridge_health())
+            connection.connect.assert_called_once_with()
+            self.read.assert_not_called()
+            connection.request.assert_not_called()
+            connection.close.assert_called_once()
+
+    def test_a_response_from_a_lost_owner_is_discarded(self):
+        game = self.game()
+        self.owned(game).side_effect = [True, True, True, False]
+        with self.listening() as open_http:
+            connection = open_http.return_value
+            self.assertIsNone(game.bridge_health())
+            self.read.assert_called_once_with(game.state)
+            connection.getresponse.return_value.read.assert_called_once_with(installation.HEALTH_LIMIT + 1)
+            connection.request.assert_called_once()
+            connection.close.assert_called_once()
+
+    def test_disk_changes_revoke_a_stale_mcp_even_with_the_lock_held(self):
+        game = self.game()
+        self.owned(game)
+        snapshot = dict(game.config)
+        for change in ({"port": 23813}, {"installation_id": "fedcba9876543210"}):
+            for stage in ("before", "connect", "key", "response"):
+                with self.subTest(change=change, stage=stage), self.listening() as open_http:
+                    self.config.write_text(json.dumps(snapshot), encoding="utf-8")
+                    self.read.reset_mock(side_effect=True)
+                    connection = open_http.return_value
+                    response = connection.getresponse.return_value
+
+                    def reconfigure(*_):
+                        self.config.write_text(json.dumps({**snapshot, **change}), encoding="utf-8")
+                        return mock.DEFAULT
+
+                    if stage == "before":
+                        reconfigure()
+                    elif stage == "connect":
+                        connection.connect.side_effect = reconfigure
+                    elif stage == "key":
+                        self.read.side_effect = reconfigure
+                    else:
+                        response.read.side_effect = reconfigure
+
+                    self.assertIsNone(game.bridge_health())
+                    self.assertEqual(game.config, snapshot)
+                    if stage == "before":
+                        open_http.assert_not_called()
+                    else:
+                        open_http.assert_called_once_with("127.0.0.1", snapshot["port"],
+                                                          timeout=mcp.BRIDGE_CONNECT_SECONDS)
+                        connection.connect.assert_called_once_with()
+                        self.assertFalse(connection.auto_open)
+                        connection.close.assert_called_once_with()
+                    if stage in ("before", "connect"):
+                        self.read.assert_not_called()
+                    else:
+                        self.read.assert_called_once_with(game.state)
+                    if stage == "response":
+                        connection.request.assert_called_once()
+                        response.read.assert_called_once_with(installation.HEALTH_LIMIT + 1)
+                    else:
+                        connection.request.assert_not_called()
+                        connection.getresponse.assert_not_called()
+
+    def test_connect_is_short_and_the_reply_has_one_absolute_deadline(self):
+        game = self.game()
+        self.owned(game)
+        self.assertEqual(mcp.BRIDGE_CONNECT_SECONDS, 0.3)
+        self.assertEqual(mcp.BRIDGE_REPLY_SECONDS, 2)
+        for elapsed, expected in ((1.375, {"ok": True}), (1.5, None)):
+            with self.subTest(elapsed=elapsed), Clock().installed() as clock, self.listening() as open_http:
+                connection = open_http.return_value
+                connection.connect.side_effect = lambda: clock.sleep(0.25)
+
+                def read_key(_):
+                    clock.sleep(0.5)
+                    return mock.DEFAULT
+
+                def read_body(_):
+                    clock.sleep(elapsed)
+                    return Health.body
+
+                self.read.side_effect = read_key
+                connection.getresponse.return_value.read.side_effect = read_body
+                self.assertEqual(game.bridge_health(), expected)
+                open_http.assert_called_once_with("127.0.0.1", game.config["port"], timeout=0.3)
+                self.assertEqual(connection.sock.settimeout.call_args_list, [mock.call(2), mock.call(1.5)])
+                connection.request.assert_called_once()
+                connection.close.assert_called_once_with()
+
+    def test_only_valid_health_reaches_the_local_version_comparison(self):
+        game = self.game()
+        self.owned(game)
+        status = {"lobby": {"state": "ready"}}
+        for fingerprint, expected in ((code_fingerprint(), status), ("older-code", None)):
+            with self.subTest(fingerprint=fingerprint), self.listening() as open_http:
+                health = {"ok": True, "code": {"fingerprint": fingerprint}, "status": status}
+                response = open_http.return_value.getresponse.return_value
+                response.length = None
+                response.read.return_value = json.dumps(health).encode()
+                result = game.bridge_health()
+                self.assertEqual(result, health)
+                self.assertEqual(mcp.reusable_status(result, ["lobby"]), expected)
+        for body in (b'{"ok":false}', b'{"ok":true,"status":{"lobby":null}}'):
+            with self.subTest(body=body), self.listening() as open_http:
+                response = open_http.return_value.getresponse.return_value
+                response.length = len(body)
+                response.read.return_value = body
+                self.assertIsNone(game.bridge_health())
+                response.read.assert_called_once_with(installation.HEALTH_LIMIT + 1)
 
     def test_a_stopped_bridge_is_detected_without_the_windows_connect_retry(self):
-        game = FakeGame(self.directory.name, free_port())
+        game = self.game(free_port())
+        self.owned(game)
         started = time.perf_counter()
         self.assertIsNone(game.bridge_health())
         self.assertFalse(game.bridge_alive())

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 
-from .bridge import atomic_write, lock_file
+from .bridge import atomic_write, is_link, lock_file
+from .bridge_ports import bind_failure
 from .installation import module_environment
 
 
@@ -26,6 +29,10 @@ TASKKILL_TIMEOUT = 2
 
 class SelectiveStopError(RuntimeError):
     """Shutdown failed after accepting this installation's stop request."""
+
+
+class StartupError(RuntimeError):
+    """A child could not start. Other projects may keep running."""
 
 
 @contextmanager
@@ -103,8 +110,12 @@ class RotatingLog:
 
     def write(self, content):
         if isinstance(content, str):
+            if "Bridge process exited." in content:
+                content = "Termination helper failed. Bridge process exited.\n"
             content = content.encode("utf-8", errors="replace")
         with self.lock:
+            if is_link(self.path) or (self.path.exists() and self.path.stat().st_nlink != 1):
+                raise OSError("Unsafe log destination")
             for start in range(0, len(content), MAX_LOG_BYTES):
                 chunk = content[start:start + MAX_LOG_BYTES]
                 if self.path.exists() and self.path.stat().st_size + len(chunk) > MAX_LOG_BYTES:
@@ -220,14 +231,34 @@ def _stop_child(child, log):
             raise RuntimeError(f"Bridge exit unconfirmed ({error})") from error
 
 
+def _diagnostic(line):
+    if re.search(rb"(?i)key|token|cookie|auth|session|password|secret|security|bearer|credential", line):
+        return b"[redacted]\n"
+    if re.fullmatch(rb"(?i)(?:bridge|server|observer|supervisor|startup|shutdown|short) "
+                    rb"(?:diagnostic|log|output|started|stopped|failed|online|offline)", line):
+        return line + b"\n"
+    if re.fullmatch(rb'\{"listening": \["127\.0\.0\.1", \d{1,5}\], "pid": \d{1,10}\}', line):
+        return line + b"\n"
+    match = re.match(rb"([A-Za-z.]{1,48}(?:Error|Exception)):(?: \[(WinError|Errno) (\d{1,5})\])?", line)
+    if match:
+        return match[1] + (b" " + match[2] + b" " + match[3] if match[2] else b"") + b"\n"
+    return b"[diagnostic omitted]\n"
+
+
 def _drain(stream, log):
+    pending = b""
     try:
         read = getattr(stream, "read1", stream.read)
         while True:
             content = read(8192)
             if not content:
+                if pending:
+                    log.write(_diagnostic(pending))
                 return
-            log.write(content)
+            lines = (pending + content).split(b"\n")
+            pending = lines.pop()[:512]
+            if lines:
+                log.write(b"".join(_diagnostic(line[:512].rstrip(b"\r")) for line in lines))
     finally:
         stream.close()
 
@@ -246,6 +277,16 @@ def _join_reader(reader, log, *, already_waited=False):
         raise error
 
 
+def _heartbeat(workspace, state, reason):
+    path = workspace.state / "supervisor.heartbeat"
+    try:
+        if not is_link(path) and (not path.exists() or path.stat().st_nlink == 1):
+            atomic_write(path, json.dumps({"at": datetime.now(timezone.utc).timestamp(), "pid": os.getpid(),
+                                           "state": state, "reason": reason}), durable=False)
+    except OSError:
+        pass
+
+
 def run(workspace, *, stopped=None):
     workspace.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     stop_path = workspace.state / "supervisor.stop"
@@ -258,6 +299,10 @@ def run(workspace, *, stopped=None):
     retry_at = 0
     accepted = None
     errors = []
+    owned = False
+    next_heartbeat = 0
+    failures = 0
+    reason = "shutdown"
     lock = (workspace.state / "supervisor.lock").open("a+b")
     try:
         with _stop_guard(stop_path):
@@ -266,12 +311,16 @@ def run(workspace, *, stopped=None):
             except BlockingIOError:
                 return False
             installation_id = workspace.config["installation_id"]
+            owned = True
             if _matching_stop(stop_path, installation_id) is not None:
                 stop_path.unlink(missing_ok=True)
         if threading.current_thread() is threading.main_thread():
             for signum in (signal.SIGTERM, signal.SIGINT):
                 old_handlers[signum] = signal.signal(signum, lambda signum, frame: stopped.set())
         while not stopped.is_set():
+            if time.monotonic() >= next_heartbeat:
+                _heartbeat(workspace, "running", None)
+                next_heartbeat = time.monotonic() + 5
             if stop_path.exists():
                 with _stop_guard(stop_path, wait=False) as acquired:
                     if acquired:
@@ -280,13 +329,20 @@ def run(workspace, *, stopped=None):
                             break
                         if marker is not None:
                             accepted = marker
+                            reason = "stop_requested"
                             _log_stop(supervisor_log, stop_path, marker)
                             break
             if child is not None and child.poll() is not None:
                 exit_code = child.returncode
+                failed = bind_failure(workspace, pid=child.pid, since=launched_at)
+                failures = failures + 1 if time.monotonic() - launched < 30 else 0
                 child = None
                 reader.join(timeout=READER_WAIT)
                 supervisor_log.write(f"Bridge exited with code {exit_code}.\n")
+                if failed:
+                    reason = "bridge_bind_failed"
+                    supervisor_log.write(f"{reason} port={failed['port']} errno={failed['errno']}. Run init --port N.\n")
+                    break
                 # Check stops received during the join before deciding whether to restart.
                 continue
             if child is None and reader is not None:
@@ -294,17 +350,26 @@ def run(workspace, *, stopped=None):
                     _join_reader(reader, supervisor_log, already_waited=True)
                 finally:
                     reader = None
+                if failures >= 3:
+                    reason = "repeated_start_failure"
+                    break
                 supervisor_log.write(f"Restarting bridge in {RESTART_DELAY} seconds.\n")
                 retry_at = time.monotonic() + RESTART_DELAY
             if child is None and time.monotonic() >= retry_at:
                 command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "serve"]
                 creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                launched_at = datetime.now(timezone.utc).timestamp()
+                launched = time.monotonic()
                 try:
                     child = subprocess.Popen(command, cwd=workspace.root, env=module_environment(),
                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              start_new_session=os.name != "nt", creationflags=creation_flags)
                 except OSError as error:
-                    supervisor_log.write(f"Could not start bridge: {error}; retrying in {RESTART_DELAY} seconds.\n")
+                    failures += 1
+                    supervisor_log.write(f"Could not start bridge ({type(error).__name__}, errno={error.errno}).\n")
+                    if failures >= 3:
+                        reason = "repeated_start_failure"
+                        break
                     retry_at = time.monotonic() + RESTART_DELAY
                 else:
                     supervisor_log.write(f"Started bridge process {child.pid}.\n")
@@ -328,6 +393,12 @@ def run(workspace, *, stopped=None):
             cleanup(signal.signal, signum, handler)
         if accepted is not None:
             cleanup(_clear_accepted_stop, stop_path, installation_id, accepted)
+        if owned:
+            if errors:
+                reason = "supervisor_error"
+            _heartbeat(workspace, "stopped", reason)
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cleanup(supervisor_log.write, f"{stamp} Supervisor exited pid={os.getpid()} reason={reason}.\n")
         cleanup(lock.close)
         if errors:
             primary = errors[0]
@@ -336,4 +407,8 @@ def run(workspace, *, stopped=None):
             if accepted is not None and isinstance(primary, Exception):
                 raise SelectiveStopError(". ".join(map(str, errors))) from primary
             raise primary
+    if reason == "bridge_bind_failed":
+        raise StartupError(f"{reason}: {failed['error']} {failed['action']}")
+    if reason == "repeated_start_failure":
+        raise StartupError("Bridge failed to start three times. Check .studio-workflow/supervisor.log.")
     return True

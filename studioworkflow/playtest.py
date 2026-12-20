@@ -1,6 +1,6 @@
 """Headless Play tests through the play_test binary, no Studio needed.
 
-Every run is its own process in its own temp folder. Stores are always local and nothing is saved or published.
+Every run gets a fresh session and temp folder. Guest jobs may share a host process. Stores stay local.
 A named profile keeps player data between runs; parallel runs on one profile play on a throwaway copy."""
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import play_assets, play_inputs, play_process, play_recovery, play_video
+from . import play_assets, play_inputs, play_pool, play_process, play_recovery, play_video
 from .binaries import build_hint, cargo_binary, on_path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -293,7 +293,7 @@ def _validate_assets(request):
 def _validate_wire(request):
     fields = {"file", "_binary", "seconds", "probe", "probe_target", "allow_http", "limit", "strict_apis",
               "user", "on", *ASSET_FIELDS, "profile_dir", "reset_profile", "seed", "perf", "local_scripts",
-              "capture_dir", "local_script_paths", *SCRIPTED}
+              "capture_dir", "local_script_paths", "force", *SCRIPTED}
     if request.keys() - fields:
         raise ValueError("Unsupported play_test request field. Only native Play options are accepted.")
     if "local_script_paths" in request:
@@ -307,6 +307,18 @@ def capture_plan(request, *, native=False):
     """Map one-based capture step numbers to (repetitions, normalized first reference or None)."""
     request = asset_options(request)
     _validate_assets(request)
+    if type(request.get("force", False)) is not bool:
+        raise ValueError("force must be a boolean")
+    if request.get("mode") == "check":
+        if (any(key in request for key in ("asset_auth", "capture_dir", "profile_dir", "profile", "seed",
+                                            "replication"))
+                or any(request.get(key, False) is not False for key in
+                       ("allow_http", "seed_from_real", "reset_profile", "reset_failed_assets", "perf"))):
+            raise ValueError("mode=check runs offline without captures, assets, profiles, seeds, HTTP, perf or replication")
+        players = request.get("players")
+        for user in (request.get("user"), *(players if isinstance(players, list) else ())):
+            if user is not None and (not re.fullmatch(r"-?[0-9]{1,19}", str(user).strip()) or int(user) > 0):
+                raise ValueError("mode=check uses local players only. Omit user or pass zero or a negative UserId.")
     if not native and type(request.get("local_scripts", False)) is not bool:
         play_inputs.script_paths(request["local_scripts"], request.get("place"))
     if {"preview", "wait_assets"} & request.keys():
@@ -333,6 +345,8 @@ def capture_plan(request, *, native=False):
             raise ValueError("compare belongs inside capture.compare")
         if "capture" not in step:
             continue
+        if request.get("mode") == "check":
+            raise ValueError("mode=check cannot capture frames. Remove capture steps or use mode=play.")
         if (step.keys() - {"capture", "times", "every", "timeout", "as", "on", "optional", "expect"}
                 or step.get("expect") is not None):
             raise ValueError(f"step {i} needs a single capture action and its modifiers")
@@ -544,22 +558,22 @@ def _pin_windows(path, stack):
 
 
 def _inspect_assets(folder):
-    # The engine chooses nested asset names. Do not follow cached links or scan an unbounded tree.
-    pending = [folder]
-    remaining = 50_000
-    while pending:
-        parent = pending.pop()
+    # Legacy capture assets are never used as engine support. Check only the directory boundary.
+    pending = [(folder, 0)]
+    remaining = 64
+    while pending and remaining:
+        parent, depth = pending.pop()
         _plain(parent, directory=True)
         with os.scandir(parent) as entries:
             for entry in entries:
+                if not remaining:
+                    break
                 remaining -= 1
-                if remaining < 0:
-                    raise ValueError("Capture asset cache exceeds the 50000-entry inspection limit")
                 path = Path(entry.path)
                 directory = entry.is_dir(follow_symlinks=False)
                 _plain(path, directory=directory)
-                if directory:
-                    pending.append(path)
+                if directory and depth == 0:
+                    pending.append((path, 1))
 
 
 _PUBLISH_LOCK = threading.Lock()
@@ -577,6 +591,7 @@ class CaptureArea:
         self.assets = self.captures / "assets"
         self.run = self.source = None
         self.pins = {}
+        self._boundary_checked = False
 
     def _remember(self, path, info):
         if not os.path.samestat(self.pins.setdefault(path, info), info):
@@ -623,8 +638,9 @@ class CaptureArea:
                 if path in self.pins or path in (self.root, self.run):
                     raise ValueError(f"Missing capture directory: {path.name}") from None
                 continue
-            if path == self.assets and assets:
+            if path == self.assets and not self._boundary_checked:
                 _inspect_assets(path)
+                self._boundary_checked = True
         if self.source:
             self._remember(self.source.parent, _plain(self.source.parent, directory=True))
             self._remember(self.source, _plain(self.source))
@@ -775,9 +791,8 @@ class Job:
             with contextlib.ExitStack() as stack:
                 self.raise_if_cancelled()
                 if self.request.get("local_scripts"):
-                    scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix="sw-scripts-"))
-                    self.script_snapshot = play_inputs.snapshot_scripts(self.request["local_scripts"], scratch, self,
-                                                                       self.request.get("local_script_paths"))
+                    from . import play_pool_scripts
+                    self.script_snapshot = stack.enter_context(play_pool_scripts.snapshot(self))
                 if self.prepare is not None:
                     self.prepare(self)
                     self.raise_if_cancelled()
@@ -790,6 +805,8 @@ class Job:
             try:
                 if self.finish is not None:
                     self.finish(self)
+                if self.request.get("report") == "verdict" and isinstance(self.result, dict):
+                    self.result = verdict(self.result)
             except Exception as error:
                 self.error = self.error or error
             finally:
@@ -820,8 +837,22 @@ class Job:
         play_process.kill_child(process)
 
     def run(self, command, text, timeout, environment):
-        completed = play_process.run(command, input=text, timeout=timeout, env=environment,
-                                     creationflags=NO_WINDOW, job=self)
+        key = None
+        if len(command) == 1 and "replication" not in self.request:
+            deadline = time.monotonic() + timeout
+            request = json.loads(text)
+            pooled = play_pool.run(self, command, request, text, deadline, environment)
+            if pooled:
+                return pooled
+            if pooled is False:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise subprocess.TimeoutExpired("play_test", 0)
+            text = _private_guest(request, text)
+            key = play_pool._key(self.workspace, command[0], request, environment)
+        with play_pool.guest_support(key, environment) as env:
+            completed = play_process.run(command, input=text, timeout=timeout, env=env,
+                                         creationflags=NO_WINDOW, job=self)
         return completed.returncode, completed.stdout, completed.stderr
 
 
@@ -1020,6 +1051,7 @@ def _environment(scratch, studio_auth):
             environment["KIUSTUDIO_STUDIO_DIR"] = str(folder)
     if not studio_auth:
         environment.update(dict.fromkeys(home, scratch))
+    # Limit Rayon users only. This is not a global cap on engine or terrain threads.
     environment.update(TEMP=scratch, TMP=scratch, TMPDIR=scratch, KIU_LOCAL_STORES="1", RAYON_NUM_THREADS="1")
     return environment
 
@@ -1269,8 +1301,90 @@ def _short_visual(visual, folder):
                 comparison_counts=comparisons, directory=str(folder), png_pattern="frame-%03d.png")
 
 
+def verdict(report):
+    """Compact only after publication, validation, redaction and performance accounting."""
+    result = {"ok": report.get("ok") is True}
+    for key in ("mode", "failed_step", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
+                "assets_failed", "asset_failure_count", "asset_failure_run", "asset_retry_count", "reused",
+                "place_cache_hit", "perf_id", "log", "cancelled"):
+        if report.get(key) is not None:
+            result[key] = report[key]
+    for key in ("summary", "error", "profile_note"):
+        if isinstance(report.get(key), str):
+            result[key] = report[key][:240].partition("\n")[0]
+    for key in ("api_diagnostics", "perf_comparison"):
+        item = report.get(key)
+        if isinstance(item, dict):
+            result[key] = {k: item[k] for k in ("status", "reason") if k in item}
+    runs = report.get("runs")
+    errors, total = [], 0
+    for run in (runs if isinstance(runs, list) else [report]):
+        if not isinstance(run, dict):
+            result["ok"] = False
+            continue
+        if run.get("ok") is not True:
+            result["ok"] = False
+            if run.get("device"):
+                result.setdefault("failed_device", run["device"])
+        if run.get("failed_step"):
+            result.setdefault("failed_step", run["failed_step"])
+        if run.get("log_incomplete"):
+            result["log_incomplete"] = True
+        problems = run.get("problems")
+        problems = problems if isinstance(problems, dict) else {}
+        rows = run.get("errors", problems.get("groups"))
+        count = problems.get("errors", run.get("error_count"))
+        if type(count) is int:
+            total += count
+        for entry in (rows if isinstance(rows, list) else ()):
+            if not isinstance(entry, dict) or entry.get("level", "error") != "error":
+                continue
+            if type(count) is not int:
+                total += entry["count"] if type(entry.get("count")) is int else 1
+            if len(errors) < 3:
+                item = {k: entry[k] for k in ("count", "line") if k in entry}
+                for k in ("script", "message"):
+                    if isinstance(entry.get(k), str):
+                        item[k] = entry[k][:160].partition("\n")[0]
+                errors.append(item)
+        probe = run.get("probe")
+        if isinstance(probe, dict):
+            if not probe_complete(probe):
+                result["probe_failed"] = True
+            elif len(json.dumps(probe["value"], ensure_ascii=False)) <= 160:
+                result.setdefault("probe", probe)
+            else:
+                result["probe_omitted"] = True
+        steps = run.get("steps")
+        for step in (steps if isinstance(steps, list) else ()):
+            if isinstance(step, dict) and step.get("ok") is False and not step.get("optional"):
+                if isinstance(step.get("why"), str):
+                    result.setdefault("reason", step["why"][:200].partition("\n")[0])
+                break
+    result["error_count"] = total
+    if errors:
+        result["errors"] = errors
+    visual = report.get("visual")
+    if isinstance(visual, dict):
+        shots = visual.get("captures")
+        if isinstance(shots, list):
+            result["frames"] = visual.get("frames", len(shots))
+            result["png"] = [s["path"] for s in shots[:3] if isinstance(s, dict) and isinstance(s.get("path"), str)]
+    video = report.get("video")
+    if isinstance(video, dict):
+        result["video"] = {k: video[k] for k in ("ok", "path", "error") if k in video}
+    return result
+
+
 def play_test(request: dict, job: Job | None = None) -> dict:
     """Request fields are documented in tc/src/bin/play_test.rs."""
+    result = _play(request, job)
+    if job is None and request.get("report") == "verdict":
+        return verdict(result)
+    return result
+
+
+def _play(request, job):
     request = asset_options(request)
     if _isolated(request):
         return _play_isolated(request, job)
@@ -1288,6 +1402,11 @@ def play_test(request: dict, job: Job | None = None) -> dict:
     if type(request.get("strict_apis", False)) is not bool:
         raise ValueError("strict_apis must be a boolean (true or false)")
     request = {key: value for key, value in request.items() if value is not None}
+    if request.get("mode") != "check":
+        request.pop("force", None)
+    compact = request.get("report") == "verdict"
+    if compact:
+        request["report"] = "short"
     if plan:
         request["steps"] = play_video.native_steps(request["steps"])
     if video:
@@ -1323,7 +1442,7 @@ def play_test(request: dict, job: Job | None = None) -> dict:
         request["capture_dir"] = str(folder)
         captures.inspect(assets=False)
     binary = request.pop("_binary", None) or play_binary()
-    full = request.get("report") == "full"
+    full = compact or request.get("report") == "full"
     command = [str(binary)]
     if "asset_auth" in request:
         command += ["--asset-auth", "studio"]
@@ -1376,9 +1495,23 @@ def play_test(request: dict, job: Job | None = None) -> dict:
     if comparing:
         _check_comparisons(plan, request, result, captures.run)
     _asset_report(request, result)
-    play_assets.collect(result, job, captures=captures if "capture_dir" in request else None)
+    play_assets.collect(result, None if request.get("mode") == "check" else job,
+                        captures=captures if "capture_dir" in request else None)
     # Edit renders the requested views directly, without executing Play steps.
     enforce_play_status(result, request, edit=bool(plan) and _capture_mode(request) == "edit")
+    if request.get("mode") == "check":
+        runs = result.get("runs", [result])
+        devices = request.get("device")
+        expected = len(devices) if isinstance(devices, list) else 1
+        if (not isinstance(runs, list) or len(runs) != expected or not runs
+                or ("runs" in result) != (expected > 1)):
+            raise RuntimeError("Missing device results in check report")
+        for run in runs:
+            if (not isinstance(run, dict) or run.get("ok") is not True or "visual" in run
+                    or not isinstance(run.get("problems", {}), dict) or run.get("errors")
+                    or run.get("errors_more") or run.get("error_count") or run.get("problems", {}).get("errors")
+                    or str(request.get("probe") or "").strip() and not probe_complete(run.get("probe"))):
+                result["ok"] = False
     if "capture_dir" in request:
         folder = Path(request["capture_dir"])
         if not video and not comparing and "visual" not in result:
@@ -1430,12 +1563,24 @@ def play_test(request: dict, job: Job | None = None) -> dict:
     return result
 
 
+def _private_guest(request, text):
+    if request.get("mode") == "check":
+        return json.dumps({"private_guest_v1": request})
+    if request.get("capture_dir") and "asset_auth" not in request:
+        # Older binaries can't see a file in this envelope or access legacy cache descendants.
+        legacy = Path(request["capture_dir"]).parent / "assets"
+        if os.path.lexists(legacy):
+            _plain(legacy, directory=True)
+            return json.dumps({"private_guest_v1": request})
+    return text
+
+
 def _invoke(job, command, request, timeout, environment, *, comparing=False):
     isolated = "replication_v1" in request
     text = (json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             if isolated else json.dumps(request))
     if job is None:
-        completed = play_process.run(command, input=text, timeout=timeout, env=environment,
+        completed = play_process.run(command, input=_private_guest(request, text), timeout=timeout, env=environment,
                                      creationflags=NO_WINDOW)
         code, output = completed.returncode, completed.stdout
         del completed
@@ -1447,7 +1592,7 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
             from . import replication
             result = replication.decode(output)
         else:
-            result = json.loads(output)
+            result = output if isinstance(output, dict) else json.loads(output)
     except (ValueError, RecursionError):
         result = None
     finally:
@@ -1506,6 +1651,8 @@ def _invoke(job, command, request, timeout, environment, *, comparing=False):
         return result
     if comparing and "visual" not in result:
         raise RuntimeError("play_test did not return a capture.compare report. Rebuild the binary.")
+    if request.get("mode") == "check" and (result.get("mode") != "check" or "visual" in result):
+        raise RuntimeError("play_test did not confirm a render-free check. " + UPDATE_PLAY)
     if any(key in request for key in SCRIPTED) and "stopped" not in result and "runs" not in result:
         # An older binary plays a plain run and silently ignores the scripted fields.
         raise RuntimeError("play_test is older than this request and ignored its scripted fields; "

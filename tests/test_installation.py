@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 import xml.etree.ElementTree as ET
 
-from studioworkflow import installation, supervisor
+from studioworkflow import bridge_ports, installation, supervisor
 from studioworkflow.__main__ import main
 from studioworkflow.bridge import atomic_write, lock_file
 
@@ -227,7 +227,10 @@ class InstallationTests(unittest.TestCase):
         for candidate, port in zip(sockets, (12001, 12002)):
             candidate.__enter__.return_value = candidate
             candidate.getsockname.return_value = ("127.0.0.1", port)
-        with patch.object(installation.socket, "socket", side_effect=sockets) as allocate:
+        sockets[1].bind.side_effect = lambda address: sockets[0].__exit__.assert_not_called()
+        with patch.object(installation, "os", SimpleNamespace(name="posix")), \
+                patch.object(installation.socket, "socket", side_effect=sockets) as allocate, \
+                patch.object(installation, "windows_port", side_effect=AssertionError):
             workspace, plugin = installation.configure(self.directory / "other", {"other": {"place_id": 789}},
                                                         plugins_dir=self.plugins)
         self.assertEqual(workspace.config["port"], 12002)
@@ -236,6 +239,25 @@ class InstallationTests(unittest.TestCase):
         for candidate in sockets:
             candidate.bind.assert_called_once_with(("127.0.0.1", 0))
             candidate.__exit__.assert_called_once()
+
+    def test_windows_automatic_port_skips_stopped_plugins_before_probing(self):
+        self.configure(port=39999)
+        # Only 39999 and 40000 are outside the simulated dynamic range in the preferred band.
+        with patch.object(installation, "os", SimpleNamespace(name="nt")), \
+                patch.object(installation.socket, "socket", side_effect=AssertionError), \
+                patch.object(installation, "windows_port", wraps=bridge_ports.windows_port) as select, \
+                patch.object(bridge_ports, "_dynamic_range", return_value=range(20000, 39999)), \
+                patch.object(bridge_ports, "random") as random, \
+                patch.object(bridge_ports, "probe") as probe:
+            sample = random.SystemRandom.return_value.sample
+            sample.side_effect = lambda candidates, count: candidates[:count]
+            workspace, plugin = installation.configure(self.directory / "other", {"other": {"place_id": 789}},
+                                                        plugins_dir=self.plugins)
+        select.assert_called_once_with({39999})
+        sample.assert_called_once_with([40000], 1)
+        probe.assert_called_once_with(40000)
+        self.assertEqual(workspace.config["port"], 40000)
+        self.assertEqual(installation._installed_plugin_metadata(plugin)["port"], 40000)
 
     def test_refresh_with_other_projects_preserves_identity_and_distinct_startup_names(self):
         first, first_plugin = self.configure(port=12001)

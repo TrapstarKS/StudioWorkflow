@@ -537,7 +537,10 @@ class BackgroundPlayToolTest(unittest.TestCase):
 
         process.wait.side_effect = wait
         process.kill.side_effect = kill
-        with mock.patch.object(playtest, "play_test", lambda request, job=None: job.run(["play_test"], "", 300, None)), \
+        def run(request, job):
+            return job.run(["play_test"], json.dumps(request), 300, {})
+
+        with mock.patch.object(playtest, "play_test", run), \
                 mock.patch.object(playtest.play_process, "os", SimpleNamespace(name="nt")), \
                 mock.patch.object(studio, "_cancel_windows_io"), \
                 mock.patch.object(subprocess, "Popen", return_value=process) as spawn:

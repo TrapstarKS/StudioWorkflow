@@ -2,7 +2,7 @@
 
 Roblox scripts as local files, kept in sync with Roblox Studio.
 
-[Install](#install) · [Setup and configuration](docs/setup.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md)
+[Install](#install) · [Setup and configuration](docs/setup.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 StudioWorkflow is a Studio plugin plus a small service that runs on your computer. It mirrors observed scripts as `.luau` files you can search and edit locally. With automatic sync enabled, eligible edits can reach Studio when the bridge has a fresh Edit inventory. Observed changes from Studio and Team Create collaborators flow back to the files.
 
@@ -30,9 +30,9 @@ The bridge uses only the Python standard library and calls no model and no cloud
 
 ### Native tools
 
-Both setup scripts check for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Setup verifies its SHA-256 before extraction. Without a matching pin, setup warns and continues with the plugin. Intel Mac builds are experimental. See [installation and repair](docs/setup.md#native-tools).
+Both setup scripts check for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Setup verifies its SHA-256 before extraction. For 1.6.0 on Windows x64, a missing pin stops native setup. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. Intel Mac builds are experimental. See [installation and repair](docs/setup.md#native-tools).
 
-Use the [1.5.0 Windows x64 tools](docs/release-1.5.0.md) with this version. The installer verifies the matching ZIP and each executable. Keep the [1.4.0 Windows environment](docs/release-1.4.0.md) for rollback. macOS is deferred. Only source builds of `tc/` need the private kiustudio repository.
+Use the [1.6.0 Windows x64 tools](docs/release-1.6.0.md) with this version. The installer verifies the matching ZIP and each executable. Keep the [1.5.0 Windows environment](docs/release-1.5.0.md) for rollback. macOS is deferred. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Restart MCP after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
@@ -82,7 +82,7 @@ Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\py
    ```
 
    Replace the example mapping and repeat `--place` per place. Check `place_ids` and `port` in the final JSON. Quote the real folder and key file paths wherever you substitute them.
-5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. A missing pin leaves plugin sync available. For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
+5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
 6. For a requested Claude Code plugin install, use the setup interpreter. The plugin brings the MCP server, the skill and the `/studioworkflow:setup` command.
 
    ```sh
@@ -122,6 +122,8 @@ If the plugin did not load, see [setup](docs/setup.md#the-plugin-does-not-load).
 
 ## Daily use
 
+Start with `studioworkflow status --mode health` or MCP `status` with `{"mode":"health"}`. Check [loaded and installed versions](docs/mcp.md#health-and-recovery), bridge reachability and the active session. Use full MCP `status` for tool paths, conflicts and pending delivery.
+
 Read and edit the files under `studio/<alias>/Files/` with any tool. With automatic sync and a ready Edit inventory, the bridge normally sends a saved file about a second and a half later. Changes from Studio arrive in the same files.
 
 ```sh
@@ -130,6 +132,8 @@ studioworkflow read --place lobby --path ReplicatedStorage/Inventory.luau --star
 ```
 
 `search` looks in the current files, your unsent edits included, and returns short excerpts. `read` returns a numbered range, not the whole script. Both keep an agent's context small.
+
+Use [batch reads and `place_diff`](docs/workflow.md#read-several-scripts) to track several scripts. For a small approved edit in a clean Edit session, [`change`](docs/workflow.md#change-scripts) checks syntax before writing. It defaults to automatic delivery and no save. A save needs separate approval. Delivery or save can fail after a local write. Inspect the result and saved content without replaying the request.
 
 For a long edit, or when someone else may touch the same script, hold the base before you read:
 
@@ -143,7 +147,7 @@ studioworkflow apply --place lobby --path ReplicatedStorage/Inventory.luau
 
 In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-save). For `in_sync` check the file's `sha256` and the age of the current Edit inventory. `nothing_pending` alone leaves individual files unchecked. Verify saved content separately.
 
-With approval to save, `studio-save --place lobby` prefers one direct `save_place` request in verified Edit on Windows and macOS, without waiting for autosave. Never repeat an uncertain request. The [Windows autosave fallback](docs/studio.md#interpret-the-windows-autosave-fallback) only checks once and can return `saved`, `waiting_for_autosave` or `unverified`. Leave Studio open if the outcome is unclear.
+With approval to save, `studio-save --place lobby` prefers one direct `save_place` request in verified Edit on Windows and macOS, with [read-only verification after a lost reply](docs/studio.md#save-once-in-edit). Even `saved` with `receipt_confirmed: false` leaves [closure blocked](docs/studio.md#close-after-verification). Never repeat an uncertain request. The [Windows autosave fallback](docs/studio.md#interpret-the-windows-autosave-fallback) only checks once and can return `saved`, `waiting_for_autosave` or `unverified`. Leave Studio open if the outcome is unclear.
 
 Plain `studio-saved` checks timing only. To confirm persistence, [compare a script with an exact cloud save](docs/workflow.md#verify-a-saved-script) using `studio-saved --place lobby --version N --path ReplicatedStorage/Inventory.luau` or MCP `studio` action `saved` with `paths` and `version`. Check object changes separately.
 
@@ -157,8 +161,8 @@ The Claude Code plugin adds an MCP server. Use ordinary files for bridge edits. 
 
 | Group | Tools |
 | --- | --- |
-| Session | `setup`, `update`, `status`, `studio` (open, save, close) |
-| Scripts | `search`, `read_script`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint`, `console` |
+| Session | `setup`, `update`, `status`, `studio` (open, save, saved, close, wait) |
+| Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint`, `console` |
 | Offline, built from `tools/` | `check_syntax`, `rbxl_query` |
 | Roblox Studio's own MCP | `studio_tools`, `studio_call` |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
@@ -176,13 +180,15 @@ Only consider a direct project edit if Studio explicitly offers Edit and the too
 
 ### Local Play first
 
+For a [render-free check](docs/play-test.md#check-a-local-file), run `studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --report verdict`. In MCP use `{"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}`. Check `reused` and add `force: true` when a fresh execution matters.
+
 Start with a small trusted fixture in the game folder. Call the `play_test` MCP tool with `{"file":"sample.rbxl","seconds":3}`. No observer, GPU or persistent save is needed. For local edits, hold the files before editing. On a shared mirror, [select only your scripts](docs/recording.md#overlay-selected-scripts), for example `"place":"lobby","local_scripts":["ReplicatedStorage/Inventory.luau"]`. Check which scripts actually overlaid. Omitting both `file` and `source` selects live Team Create.
 
 For a private asset in a trusted local copy, request `{"file":"sample.rbxl","seconds":3,"asset_auth":"studio"}` only with permission to use the local Studio account for asset access. Leave out `user` and profiles for a guest. Set `user` to a username or UserId string to simulate that player independently, including yourself. This does not sign in the player or import saves. See [asset access and player identity](docs/play-test.md#asset-access-and-player-identity) for CLI usage and limits.
 
 From the setup venv, try `studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --seconds 3`. Add `--asset-auth studio` only for authorized access. This covers supported static IDs in the saved document. Script-generated IDs remain outside that scope. Check [preparation limits and diagnostics](docs/play-test.md#asset-scope-and-diagnostics) before testing a large place.
 
-For [five independent Plays](docs/mcp.md#independent-plays), give each caller its own `play_test` request and keep each exact `run_id`. Use `wait: 0` for ordinary launches. Omit `wait` when starting isolated replication. MCP `seed_assets` shares those five slots. Poll or cancel only your own ID with the same tool. Check any `hints` alongside the report. Leave Studio running. A failed job needs no Studio restart or account switch.
+For [five independent Plays by default](docs/mcp.md#independent-plays), give each caller its own `play_test` request and keep each exact `run_id`. Use `wait: 0` for ordinary launches. Omit `wait` when starting isolated replication. MCP `seed_assets` shares those five slots. Poll or cancel only your own ID with the same tool. Check any `hints` alongside the report. Leave Studio running. A failed job needs no Studio restart or account switch.
 
 [Scripted Play](docs/play-test.md) simulates time. Opt into [performance reports](docs/performance.md) with `perf: true` and compare the same scenario using `perf.baseline` from a previous `perf_id`. `profile` stores saves separately. [Strict API diagnostics](docs/api-diagnostics.md) cover recorded gaps only. Review script errors and assertions even on success.
 
@@ -200,7 +206,7 @@ If a device reports [`scripts_unavailable`](docs/performance.md#script-data-that
 
 [Visual steps](docs/play-test.md#viewport-captures) reuse the same `play_test` process throughout a run. Only a capture initializes the GPU. No window or desktop input is involved.
 
-In Play, the HUD can draw a [3D preview](docs/play-test.md#3d-previews) inside a `ViewportFrame` with a valid `CurrentCamera`. Previews inside `BillboardGui` and `SurfaceGui` remain undrawn. Even with `visual.first_frame_complete: true`, check `viewport_frames` and `viewport_frames_not_rendered` for each capture. The first-frame flag measures asset readiness.
+In Play, the HUD can draw a [3D preview](docs/play-test.md#3d-previews) inside a `ViewportFrame` with a valid `CurrentCamera`. Simple `AlwaysOnTop` previews in `BillboardGui` and `SurfaceGui` can also draw within [these limits](docs/play-test.md#3d-previews). Even with `visual.first_frame_complete: true`, check `viewport_frames` and `viewport_frames_not_rendered` for each capture. The first-frame flag measures asset readiness.
 
 For a saved copy with restricted content, [inspect the stored references](docs/mcp.md#inspect-an-asset-reference) offline. Both MCP `rbxl_query` and CLI `rbxl` can [page text and decode attributes](docs/mcp.md#read-long-text-and-attributes) with `get`. With authorization, use `seed_assets` with `{"file":"sample.rbxl","asset_auth":"studio"}` to prepare supported assets without running scripts. `asset_account` is an alias of `asset_auth`. Use one spelling. Check the [preparation report](docs/recording.md#investigate-missing-content) for partial access and request permission explicitly again on the recording. PNG capture needs no video encoder.
 
@@ -222,7 +228,7 @@ Inspect the full report at `log` for each `visual.captures[].path`. A large shor
 
 For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.5.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.6.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 
@@ -266,7 +272,7 @@ For active projects, [stage a separate installation](docs/setup.md#stage-a-separ
 ## Limits
 
 - It is a source bridge. It is not a full place exporter, a backup or a Rojo project generator.
-- Duplicate names remain blocked when identity is ambiguous. The Team Create observer can identify eligible duplicates outside packages by a unique saved `ScriptGuid`. Use the exact path from the current inventory.
+- Duplicate names remain blocked when identity is ambiguous. The Studio plugin and Team Create observer can identify eligible duplicates outside packages by a unique saved `ScriptGuid`. Use the exact path from the current inventory.
 - Each script record is limited to 16,000,000 bytes of UTF-8 JSON, including metadata and escapes. Before queuing a write the bridge uses the edited source and last observed fields. Leave room for metadata changes.
 - With automatic sync, eligible local changes can reach Studio quickly. Use `checkout` before editing when you want to review first.
 - Mocked services cannot verify native permissions, login startup or Team Create. Use only mocks or a disposable place for testing.

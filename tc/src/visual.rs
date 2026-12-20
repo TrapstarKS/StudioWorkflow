@@ -375,10 +375,16 @@ impl Session {
         let until = self.deadline.min(Instant::now() + wait.unwrap_or(Duration::from_millis(budget)));
         let video_time = if self.recording.is_some() { time } else { None };
         gpu.begin();
+        gpu.guis.collect(doc);
+        if gpu.guis.count() > 0 {
+            gpu.world_frames = gpu.frames.in_world(doc, &cam, size, video_tick.is_some());
+        }
         // The HUD is laid out first: what the picture shows is asked for before the world waits.
         let primed = !containers.is_empty();
         if primed {
             gpu.prime(doc, area, size, &containers, spec, video_time);
+        } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
+            gpu.viewports(doc, spec.scale.unwrap_or(1.), false);
         }
         let mut missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, wait.is_some(), video_tick.is_some());
         if self.recording.is_some() {
@@ -651,7 +657,10 @@ struct Gpu {
 }
 impl Gpu {
     fn new(insets: [f32; 4], shared: Option<&kiu_engine::Shared>) -> Result<Self, String> {
-        let cache = kiu_mesh::fetch::cache_root();
+        Self::in_cache(insets, shared, &kiu_mesh::fetch::cache_root())
+    }
+
+    fn in_cache(insets: [f32; 4], shared: Option<&kiu_engine::Shared>, cache: &std::path::Path) -> Result<Self, String> {
         let (device, queue) = kiu_render::headless_device().ok_or("no GPU adapter for capture")?;
         let textures = shared
             .map(|s| s.texture_store())
@@ -926,6 +935,7 @@ impl Gpu {
             let p = ctx.layer_painter(egui::LayerId::background());
             if let Some(id) = world {
                 p.image(id, area, Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)), egui::Color32::WHITE);
+                self.frames.paint_world(&p, area);
             }
             if !containers.is_empty() {
                 absolute = self.gui.draw(ctx, &p, area, 1., doc, containers).absolute;
@@ -936,8 +946,9 @@ impl Gpu {
     }
 
     /// Draws the ViewportFrames of the layout just prepared. Returns whether a picture changed.
-    fn viewports(&mut self, doc: &Doc, scale: f32) -> bool {
-        let listed = self.gui.prepared_viewports(scale);
+    fn viewports(&mut self, doc: &Doc, scale: f32, hud: bool) -> bool {
+        let mut listed = if hud { self.gui.prepared_viewports(scale) } else { Vec::new() };
+        self.frames.append_world(&mut listed);
         if listed.is_empty() && self.gui.viewport_textures.is_empty() {
             return false;
         }
@@ -964,7 +975,7 @@ impl Gpu {
         self.apply_textures(&mut output);
         tell(&mut self.preferred, crop_images(doc, area, size, spec, &absolute), super::prefer_assets);
         self.pass(doc, area, containers, None, time);
-        self.viewports(doc, scale);
+        self.viewports(doc, scale, true);
     }
 
     fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant, explicit: bool, video: bool) -> Value {
@@ -1009,11 +1020,7 @@ impl Gpu {
         if self.installed.is_none() {
             self.refs = Vec::new();
         }
-        self.guis.collect(doc);
         self.guis.frame(d, q, &mut self.world, doc, cam, size, &self.params);
-        if self.guis.count() > 0 {
-            self.world_frames = self.frames.in_world(doc, cam, aspect, video);
-        }
         missing
     }
 
@@ -1039,21 +1046,22 @@ impl Gpu {
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
         // `prime` was this layout's first pass.
-        let mut pass = u32::from(primed);
+        let layers = !containers.is_empty() || self.frames.has_world();
+        let mut pass = u32::from(primed || self.frames.has_world());
         let mut late = 0;
         let (jobs, absolute, pending, fonts_pending, held) = loop {
             pass += 1;
             let (output, absolute) = self.pass(doc, area, containers, Some(id), video_time);
-            let pending = self.gui.pending_images();
+            let pending = if containers.is_empty() { 0 } else { self.gui.pending_images() };
             let fonts_pending = !containers.is_empty() && self.gui.fonts_pending();
             // A ViewportFrame drawn now is composited by the next pass.
-            let redrawn = !containers.is_empty() && self.viewports(doc, scale);
+            let redrawn = layers && self.viewports(doc, scale, !containers.is_empty());
             let held = !containers.is_empty() && pending > 0 && assets::held(doc, &absolute, &self.textures, pending);
             let due = held || fonts_pending || self.frames.coming > 0;
             let expired = hud_wait_over(Instant::now(), until, brief, due);
             late += u32::from(expired);
             let settled = !fonts_pending && pending == 0 && self.frames.coming == 0;
-            if containers.is_empty() || pass >= 2 && (settled || expired) && (!redrawn || late > 2) {
+            if !layers || pass >= 2 && (settled || expired) && (!redrawn || late > 2) {
                 break (self.ctx.tessellate(output.shapes, scale), absolute, pending, fonts_pending, held);
             }
             if pass > 1 && !redrawn {
@@ -1062,7 +1070,7 @@ impl Gpu {
                 self.waited += parked.elapsed();
             }
         };
-        self.stalled_hud = !containers.is_empty() && (pending > 0 || fonts_pending || self.frames.coming > 0);
+        self.stalled_hud = layers && (pending > 0 || fonts_pending || self.frames.coming > 0);
         let region = crop(doc, area, spec, &absolute, size);
         let region = match region {
             Ok(r) => r,

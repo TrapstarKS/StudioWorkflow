@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import glob
 import hashlib
+from http.client import HTTPException
 import secrets
 import shutil
 import sqlite3
@@ -62,18 +63,22 @@ def resolve(packages, selector):
     return matches[0]
 
 
+class APIKeyError(ValueError):
+    pass
+
+
 def read_key(workspace):
     configured = workspace.config.get("package_api_key_file")
     if not configured:
-        raise ValueError("Set package_api_key_file with init --package-key-file PATH")
+        raise APIKeyError("Set package_api_key_file with init --package-key-file PATH")
     path = Path(configured).expanduser()
     if not path.is_file():
-        raise ValueError(f"API key file not found: {path}")
+        raise APIKeyError(f"API key file not found: {path}")
     if os.name != "nt" and path.stat().st_mode & 0o077:
-        raise ValueError(f"API key file must be private; run chmod 600 {path}")
+        raise APIKeyError(f"API key file must be private; run chmod 600 {path}")
     key = path.read_text(encoding="utf-8").strip()
     if not key:
-        raise ValueError(f"API key file is empty: {path}")
+        raise APIKeyError(f"API key file is empty: {path}")
     return key
 
 
@@ -105,15 +110,25 @@ def tls_context():
     return context
 
 
-def call(request):
+class CloudError(RuntimeError):
+    def __init__(self, status=None):
+        self.status = status
+        self.retryable = status is None or status in (408, 429) or status >= 500
+        self.code = ("cloud_unreachable" if status is None else "key_rejected" if status in (401, 403)
+                     else "cloud_rate_limited" if status == 429 else "cloud_http_error")
+        super().__init__("Roblox Assets API is unreachable" if status is None else
+                         f"Roblox Assets API returned {status}")
+
+
+def call(request, *, timeout=60):
     try:
-        with urlopen(request, timeout=60, context=tls_context()) as response:
+        with urlopen(request, timeout=timeout, context=tls_context()) as response:
             return json.loads(response.read())
     except HTTPError as error:
-        body = error.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"Roblox Assets API returned {error.code}: {body}") from error
-    except URLError as error:
-        raise RuntimeError(f"Roblox Assets API is unreachable: {error.reason}") from error
+        error.close()
+        raise CloudError(error.code) from None
+    except (URLError, OSError, HTTPException):
+        raise CloudError() from None
 
 
 def latest_version(key, package_id):

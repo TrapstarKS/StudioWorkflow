@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.5.0 host and native Play for these options. See [release scope](release-1.5.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.6.0 host and native Play for these options. See [release scope](release-1.6.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -11,6 +11,30 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 ```json
 {"steps": [{"click": "Reroll", "times": 10}], "watch": {"trait": "player:GetAttribute('Trait')"}}
 ```
+
+## Check a local file
+
+Use a trusted disposable file and the matching 1.6.0 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+
+```json
+{"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
+```
+
+```sh
+studioworkflow play-test --file sample.rbxl --mode check --seconds 3 --report verdict
+```
+
+- Use local players only. Omit `user` or use zero or a negative ID. Omit captures, asset options, profiles, seeds, game HTTP, `perf` and isolated replication. Check mode takes the simulation offline. Host acquisition is separate. Always specify `file` for a local test because omitting the origin in MCP selects live Team Create.
+- Check mode fails on reported script errors or an incomplete requested probe. Assert the intended behavior separately. A successful probe returning `false` can still be a complete probe. Read per-device evidence when relevant.
+- `report: "verdict"` asks for a compact result. Inspect `ok`, `error_count`, up to three error samples and any failed step, partial result or timeout. A large probe value can be omitted. For overlay details, warnings, assets, screenshots or full probe output, choose `short` (default) or `full` at launch. A consumed verdict cannot expand into a full report on a later poll.
+
+### Guest workers and fresh runs
+
+MCP can use native `play_test --serve` workers automatically. Jobs use separate simulations. A worker can keep a parsed place and update selected local scripts between jobs. `place_cache_hit: true` means the worker matched the file path and content. Only `reused: true` means it returned an earlier result.
+
+A worker may reuse its last clean check for **less than 30 seconds** when place bytes, request and applicable script contents match. This requires a small report (up to 64 KiB), no `device`, `probe`, `watch` or `until`, no full report and either no steps or only waits. Errors, warnings, dropped output and incomplete runs prevent reuse. Set `force: true` on a new check (CLI `--force`) for fresh execution, especially when time or randomness matters. It does not flush parsed files or asset caches. Ordinary Play and captures do not reuse a previous verdict.
+
+The pool allows up to two guest workers per workspace and four per host process, separate from [active job limits](mcp.md#independent-plays). Workers retire after 12 jobs, 60 seconds idle or five minutes of age, and can retire earlier. A place over 256 MiB, an unavailable slot or incompatible options can use a one-shot process. Checks use a separate network policy. Authenticated assets, profiles, seeds, HTTP, performance collection and isolated replication stay outside this pool. Independent CLI invocations do not share a resident worker. A lost reply after dispatch does not trigger automatic resubmission.
 
 ## Asset access and player identity
 
@@ -44,11 +68,14 @@ Use a regular local `.rbxl` or `.rbxlx` file without links, network paths or `..
 
 With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,384 distinct IDs (default 16,384). Start with a small representative fixture. The process deadline, per-item limits, unsupported formats, conflicting types, redirects or a changed Studio session can cut coverage short. Check [partial coverage](recording.md#investigate-missing-content) even if simulation starts. See [`seed_assets`](recording.md#prepare-assets-without-play) to prepare content without executing scripts.
 
-Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. An ordinary file stays isolated by absolute path, even when its name resembles a downloaded save. A cache hit never grants access. The broker checks authorization on each request for a saved reference. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
+Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. An ordinary file stays isolated by absolute path, even when its name resembles a downloaded save. A cache hit never grants access. Each new run must authorize saved references again. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
+
+Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. The workspace broker coordinates up to eight concurrent transfers and a shared HTTP 429 pause even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
 
 | Evidence | Interpretation |
 | --- | --- |
-| `asset_auth: "studio"` and `asset_access.scope: "saved_static"` | The requested preparation ran. Inspect `authorized`, `cache_hits`, `downloaded` and `bytes`. A hit still requires a fresh permission check. Zero recognized IDs proves no asset coverage. |
+| `asset_auth: "studio"` and `asset_access.scope: "saved_static"` | The requested preparation ran. Inspect `authorized`, `cache_hits`, `downloaded` and `bytes`. A hit still requires authorization for this run. Zero recognized IDs proves no asset coverage. |
+| `asset_report.broker` | Compare `grant_requests`, `grant_hits` and `http_429`. A grant hit within this run and a byte cache hit measure different things. |
 | `asset_scope` | Compare `asked` with `static`. `batch` prepares the seed selection and `on_demand` covers requests during Play. `outside` counts IDs outside the saved scope. Read `time_limit` and `byte_limit` separately from `network`. `complete` covers only the IDs asked for. |
 | `player` | Inspect the simulated identity separately. With a fresh guest expect `Player1` and ID `-1`. |
 | HTTP 401, 403, 404 or 429 during preparation | Check [individual failures and session verification](recording.md#investigate-missing-content) separately. A single 401 cannot establish that a session expired. Report the specific failure without exposing private details. |
@@ -72,7 +99,7 @@ Choose exactly one of `--file` and `--source saved`. Supply `--place demo` when 
 
 ## Select assets for one screen
 
-Check that the loaded `seed_assets` and `play_test` schemas and native tool implement the [1.5.0 contract](release-1.5.0.md). Use only a trusted copy and explicit permission for Studio asset access. First send this to `seed_assets` to prepare a small screen without running game code.
+Check that the loaded `seed_assets` and `play_test` schemas and native tool implement the [1.6.0 contract](release-1.6.0.md). Use only a trusted copy and explicit permission for Studio asset access. First send this to `seed_assets` to prepare a small screen without running game code.
 
 ```json
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216}
@@ -150,12 +177,14 @@ For manual review on Windows or macOS, open each `visual.captures[].path` in a l
 
 ### 3D previews
 
-With the Play HUD enabled, a visible `ViewportFrame` uses its own `CurrentCamera` and lighting to draw its descendants. Without a valid camera, only the background remains and neither counter includes the frame. The renderer considers the first 32 HUD viewport entries, allows up to 50,000 descendants per preview and scales each preview texture to at most 1,024 pixels on its longest side.
+With the Play HUD enabled, a visible `ViewportFrame` uses its own `CurrentCamera` and lighting to draw its descendants. Without a valid camera, only the background remains and neither counter includes the frame. The renderer considers up to 32 viewport entries across HUD and world previews, allows up to 50,000 descendants per preview and scales each preview texture to at most 1,024 pixels on its longest side.
+
+In a `BillboardGui` or `SurfaceGui`, the renderer can composite a simple `AlwaysOnTop` layer. Use a visible, unrotated `ViewportFrame` directly under the GUI, a `BasePart` adornee, a valid camera and visible geometry. Other GUI objects or UI components under either container can block composition. Keep the anchor in view and within range. The surface must face the camera. Billboard extent offsets, `SizeOffset` and `PlayerToHideFrom` can prevent drawing. Depth-tested and complex nested previews remain unsupported.
 
 Read `visual.captures[]` in the full report. When the renderer counts any previews, it reports both fields.
 
-- `viewport_frames` counts HUD previews drawn, including reused textures. Inspect the PNG to confirm the model is in view.
-- `viewport_frames_not_rendered` counts HUD previews skipped at the entry or descendant limit plus detected in-view previews inside `BillboardGui` or `SurfaceGui`. Their nested 3D content remains undrawn. Detection uses a bounded scan and the world GUI's anchor, so the count can miss previews.
+- `viewport_frames` counts previews drawn, including reused textures. Inspect the PNG to confirm the model is in view.
+- `viewport_frames_not_rendered` counts detected skips, including unsupported world layouts and previews over budget. The scan is bounded. A missing camera, an off-screen anchor or an undetected preview can leave this count at zero.
 
 For a positive count, `engine_gaps.not_rendered` lists the highest number skipped in a single capture. For example, counts of 2 and 1 yield `[{"class":"ViewportFrame","visible":2}]`. A short reply may show only a general warning under `engine_gaps.capture`. Other previews in the same frame may still have rendered.
 
@@ -183,7 +212,7 @@ Use one stable crop. First record `{"file":"sample.rbxl","mode":"play","steps":[
 - For multiple devices, read each `runs[]` entry. The summary and Edit captures omit Play steps. In Play, each required step must appear in order with its one-based `i`, `ok: true` and the requested repetition count. Repeated steps report `times` and include `done` if they stopped early. An optional failure can leave Play successful but prevents a performance reference.
 - Missing required work, a `time cap` stop with steps or `log_incomplete` on any device fails the run and blocks a new `perf_id`. Keep the partial measurements. Check the host and binary versions, allow time for the actions to finish or reduce noisy output, then repeat the affected scenario. A run without steps can finish normally at its requested duration.
 - A click that lands is a pass even when the button did nothing. Assert the result: `expect` on the step, `until` for the outcome of the run, `watch` for the values along the way.
-- Read `errors` and `warnings` in the short scripted report or `problems` in plain and full reports. Game errors can coexist with `ok: true`. Inspect `stopped`, `steps_skipped`, optional failures, `kicked` and any `probe` result. For plain runs compare `played_seconds` with the request.
+- Read `errors` and `warnings` in the short scripted report or `problems` in plain and full reports. Game errors can coexist with `ok: true` in ordinary Play. [Check mode](#check-a-local-file) fails on reported script errors. Inspect `stopped`, `steps_skipped`, optional failures, `kicked` and any `probe` result. For plain runs compare `played_seconds` with the request.
 - Report applicable `not_covered` items, `engine_gaps` and missing evidence. Preserve the reproduction for checks that need Studio. Use a separate disposable place for authorized parity tests.
 
 ### Strict API diagnostics
@@ -264,7 +293,7 @@ On failure, check `stopped` and the optional top-level `not_stopped` array. It l
 
 Use `file` for a local `.rbxl` or `.rbxlx` and omit `source`. Use `saved` only with permission to retrieve the place. Verify the version or export age in `place_source` where available. A prior export or cloud save can lag behind the workspace.
 
-Ordinary jobs requesting the same saved version on one server can share a download. Each job still runs separately. Leave saved copies unchanged throughout all device runs. File identity and size checks cannot detect every same-size edit. For a reproducible comparison across servers or CLI processes use a single stable local file with a known digest outside the saved-version cache. Retrieval of a newer version can remove a cached file still needed by another process.
+Ordinary jobs requesting the same saved version on one server can share a download. A [clean check](#guest-workers-and-fresh-runs) can also reuse a result. Leave saved copies unchanged throughout all device runs. File identity and size checks cannot detect every same-size edit. For a reproducible comparison across servers or CLI processes use a single stable local file with a known digest outside the saved-version cache. Retrieval of a newer version can remove a cached file still needed by another process.
 
 `local_scripts: true` plays the workspace's script files (`studio/<place>/Files`) over the scripts of that place, in memory. With `source: "saved"` this tests what you just edited before Roblox has saved it, and nobody's Studio session is touched. A file with no script in that version becomes a new script when its parent is there (class and run context come from the file name). Only scripts are covered: an instance or property changed since the save stays as that version has it. With `file`, give `place` too. The report's `local_scripts` has `changed`, `created`, `same`, `skipped` (with the reason) and `only_in_place` (scripts with no file, played as they are).
 
@@ -290,7 +319,7 @@ Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.
 | `run_id`, `cancel`, `report_offset` | [Read or cancel](mcp.md#reading-or-cancelling-play) an existing job in this workspace and session. Poll with the ID alone, adding catalog routing when needed. Use `cancel: true` to stop it. For a paged report start at `report_offset: 0` and follow `next_offset`. |
 | `device` | The player's screen and input (below), or a list to play the scenario once per device. |
 | `players` | How many players (`2`), or who they are with the first included (`["Builderman", 156, null]`). Each has its own client, character, PlayerGui and save. |
-| `report` | `"short"` (default) or `"full"`. |
+| `report` | `"short"` (default), `"full"` or [compact `"verdict"`](#check-a-local-file) for ordinary scripted runs. |
 | `on` | Where Luau conditions and `run` execute: `"server"` (default) or `"client"`. |
 
 ## Diagnose lag and memory growth

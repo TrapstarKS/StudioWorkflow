@@ -1,0 +1,216 @@
+"""Keep the client's stdio open across worker exits. Never replay an ambiguous write."""
+
+import contextlib
+import hashlib
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+
+
+MAX_LINE = 8 * 1024 * 1024
+MAX_PENDING = 128
+MAX_CANCELLED = 2 * MAX_PENDING
+MAX_REPLAY_BYTES = 4 * 1024 * 1024
+
+
+class Cancellations(set):
+    """Each ID cancels one arrival. Never evict an ID that could still identify a write."""
+
+    overflow = False
+
+    @staticmethod
+    def key(identifier):
+        if isinstance(identifier, str) and len(identifier) > 256:
+            return hashlib.sha256(identifier.encode("utf-8", "surrogatepass")).digest()
+        return identifier
+
+    def record(self, identifier):
+        key = self.key(identifier)
+        if key not in self and len(self) >= MAX_CANCELLED:
+            self.overflow = True
+        else:
+            self.add(key)
+
+    def consume(self, identifier):
+        key = self.key(identifier)
+        if key not in self:
+            return False
+        self.remove(key)
+        return True
+
+
+def cancel_limit(identifier):
+    message = "Too many cancellations before request arrival. Request was not sent."
+    detail = {"code": "cancellation_limit", "phase": "transport", "message": message,
+              "action": "Restart this connector and review pending calls.", "retry_safe": False, "retryable": False}
+    return {"jsonrpc": "2.0", "id": identifier, "error": {"code": -32000, "message": message, "data": detail}}
+
+
+def retry_safe(name, args):
+    if not isinstance(args, dict):
+        return False
+    return (name in ("status", "wait_synced", "read_script", "read", "changes", "place_diff",
+                     "check_syntax", "verify_sync", "studio_tools")
+            or name == "studio" and args.get("action") == "saved"
+            or name == "studio_call" and args.get("tool") in ("list_roblox_studios", "get_studio_state"))
+
+
+def replayable(request):
+    if request.get("method") in ("initialize", "ping", "tools/list"):
+        return True
+    params = request.get("params")
+    return (request.get("method") == "tools/call" and isinstance(params, dict)
+            and retry_safe(params.get("name"), params.get("arguments", {})))
+
+
+def relay(stream, events, source):
+    try:
+        while line := stream.readline(MAX_LINE + 1):
+            if len(line) > MAX_LINE:
+                break
+            try:
+                value = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(value, dict):
+                events.put((source, value))
+    except (ValueError, OSError):
+        pass
+    finally:
+        events.put((source, None))
+
+
+def error_reply(identifier, safe, *, busy=False):
+    detail = {"code": "session_busy" if busy else "session_lost", "phase": "transport",
+              "message": "Too many pending requests." if busy else "Local worker exited. Check the outcome.",
+              "action": "Check status mode=health and history before repeating any action.",
+              "retry_safe": safe, "retryable": safe}
+    return {"jsonrpc": "2.0", "id": identifier, "error": {"code": -32000, "message": detail["message"],
+                                                           "data": detail}}
+
+
+class Proxy:
+    def __init__(self, root, write):
+        self.command = [sys.executable, "-m", "studioworkflow.mcp", "--worker"]
+        if root is not None:
+            self.command.extend(["--root", str(root)])
+        self.write = write
+        self.worker = None
+        self.cancelled = Cancellations()
+        self.pending = {}
+        self.events = queue.Queue(maxsize=8)
+        self.retained = 0
+
+    def start(self):
+        self.worker = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        threading.Thread(target=relay, args=(self.worker.stdout, self.events, self.worker), daemon=True).start()
+
+    def retire(self):
+        child, self.worker = self.worker, None
+        if child is None:
+            return
+        with contextlib.suppress(OSError):
+            child.stdin.close()
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=3)
+        child.stdout.close()
+
+    def forget(self, identifier):
+        entry = self.pending.pop(identifier, None)
+        if entry:
+            self.retained -= len(entry[0])
+
+    def lost(self, reconnect):
+        self.retire()
+        pending, self.pending, self.retained = self.pending, {}, 0
+        for identifier, (data, safe) in pending.items():
+            if reconnect and data:
+                # The worker is stateless for initialize. StudioMCP does its own new handshake on demand.
+                try:
+                    if self.worker is None:
+                        self.start()
+                    self.pending[identifier] = (b"", True)
+                    self.worker.stdin.write(data)
+                    self.worker.stdin.flush()
+                    continue
+                except OSError:
+                    self.forget(identifier)
+                    reconnect = False
+            self.write(error_reply(identifier, safe))
+
+    def request(self, msg):
+        identifier = msg.get("id")
+        if "id" in msg and type(identifier) not in (int, str):
+            return
+        if msg.get("method") == "notifications/cancelled":
+            params = msg.get("params")
+            if "id" in msg or not isinstance(params, dict) or type(params.get("requestId")) not in (str, int):
+                return
+            target = params["requestId"]
+            if target not in self.pending:
+                self.cancelled.record(target)
+                return
+            self.forget(target)
+        elif "id" in msg:
+            if self.cancelled.consume(identifier):
+                return
+            if self.cancelled.overflow:
+                self.write(cancel_limit(identifier))
+                return
+        if "id" in msg and (len(self.pending) >= MAX_PENDING or identifier in self.pending):
+            self.write(error_reply(identifier, False, busy=True))
+            return
+        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8", errors="backslashreplace")
+        if "id" in msg:
+            safe = replayable(msg)
+            copy = data if safe and self.retained + len(data) <= MAX_REPLAY_BYTES else b""
+            self.pending[identifier] = (copy, safe)
+            self.retained += len(copy)
+        try:
+            if self.worker is None:
+                self.start()
+            self.worker.stdin.write(data)
+            self.worker.stdin.flush()
+        except OSError:
+            self.lost(True)
+
+    def run(self, stream):
+        threading.Thread(target=relay, args=(stream, self.events, None), daemon=True).start()
+        reading = True
+        try:
+            while reading or self.worker is not None:
+                source, msg = self.events.get()
+                if source is None:
+                    if msg is None:
+                        reading = False
+                        if self.worker is not None:
+                            with contextlib.suppress(OSError):
+                                self.worker.stdin.close()
+                    else:
+                        self.request(msg)
+                elif source is self.worker:
+                    if msg is None:
+                        self.lost(reading)
+                    elif "id" not in msg or msg["id"] in self.pending:
+                        self.forget(msg.get("id"))
+                        self.write(msg)
+        finally:
+            self.retire()
+
+
+def serve(root):
+    def write(msg):
+        sys.stdout.buffer.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8", errors="backslashreplace"))
+        sys.stdout.buffer.flush()
+
+    try:
+        Proxy(root, write).run(sys.stdin.buffer)
+    except BrokenPipeError:
+        pass

@@ -526,9 +526,11 @@ impl Plan {
         let edit = match &request["mode"] {
             Value::Null => can_edit,
             mode if mode == "play" => false,
+            mode if mode == "check" && !visual => false,
+            mode if mode == "check" => return Err("mode=check cannot capture frames".into()),
             mode if mode == "edit" && video.is_some() => return Err("video requires mode=play to advance the simulation".into()),
             mode if mode == "edit" && can_edit => true,
-            _ => return Err("mode must be play or edit (only focus or from/at captures without gameplay)".into()),
+            _ => return Err("mode must be play, check (no captures) or edit (only focus or from/at captures without gameplay)".into()),
         };
         let output = if visual {
             if devices.len() != 1 || !request["profile_dir"].is_null() || !request["profile"].is_null()
@@ -3114,7 +3116,9 @@ fn play_once(
     let audited = layout.is_some() || steps.iter().any(|step| step.get("layout").is_some());
     run.running();
     let real = run.started.elapsed().as_secs_f64();
-    let _ = run.engine.stop();
+    if let Err(error) = run.engine.stop() {
+        run.stop = Some(Stop::Engine(error));
+    }
     run.drain();
     let mut stopped = match (&failed, &until, &run.stop) {
         (Some((index, _)), _, _) => format!("step {index} failed"),
@@ -3364,6 +3368,7 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
             .collect();
         let distinct = played.log.problems.distinct_errors();
         if errors > 0 {
+            out.insert("error_count".into(), json!(errors));
             out.insert("errors".into(), json!(list));
             if distinct > list.len() {
                 out.insert("errors_more".into(), json!(distinct - list.len()));
