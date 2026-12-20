@@ -574,7 +574,14 @@ class ConcurrentPollTests(VideoCase):
         until(lambda: self.calls.waiting == 1)
         ping = client.request("ping")
         self.assertEqual(client.reply(ping)["result"], {})
-        run_id, = mcp.PLAYS
+
+        # The mock can start before the server registers the recording.
+        def registered_run_ids():
+            with mcp.PLAY_LOCK:
+                return tuple(mcp.PLAYS)
+
+        until(registered_run_ids)
+        run_id, = registered_run_ids()
         folder = self.folder(1)
         self.write_frames(folder, 1, 40)
         self.assertEqual(client.answer(client.play(run_id=run_id, wait=0))["video"], {**ASKED, "png_files": 40})
@@ -587,7 +594,7 @@ class ConcurrentPollTests(VideoCase):
         self.stage.results[1] = report
         self.stage.release(1)
         self.assertEqual(client.answer(film), expected)
-        self.assertFalse(mcp.PLAYS)
+        self.assertFalse(registered_run_ids())
 
 
 class RecordingContractTests(unittest.TestCase):
