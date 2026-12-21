@@ -170,25 +170,34 @@ class SessionFences(PluginCase):
 class Handoff(PluginCase):
     def setUp(self):
         super().setUp()
+        now = self.start = time.time()
+        self.clock = self.enterContext(patch.object(bridge_recovery, "time", wraps=time))
+        self.enterContext(patch.object(bridge, "time", self.clock))
+        self.clock.time.return_value = now - 4
         self.recovery = bridge_recovery.Recovery(self.ws)
         self.record_path = self.ws.state / "tc-main.json"
-        now = time.time()
         self.stopped = dict(alias="main", place_id=1, lifetime_lock=True, pid=42, started=now-100, ended=now-1,
-                            epoch=1, session="tc2a1234-s1", mode="read-only", state="studio-open",
+                            epoch=2, session="tc2a1234-s1", mode="read-only", state="studio-open",
                             exit_code=4, exit_reason="studio_open")
+        self.session = self.stopped["session"]
+        self.clock.time.return_value = now - 3
+        self.snapshot()
+        self.post("/disconnect")
+        self.session = "plugin-a"
+        self.clock.time.return_value = now
         self.record_path.write_text(json.dumps(self.stopped))
         (self.ws.state / "tc-main.observer.lock").touch()
-        self.clock = self.enterContext(patch.object(bridge_recovery, "time"))
+        self.enterContext(patch.object(bridge_recovery, "_supported", return_value=True))
+        self.enterContext(patch.object(bridge_recovery, "sys", platform="win32"))
         self.studios = self.enterContext(patch.object(bridge_recovery, "_studios", return_value={17}))
-        self.identity = self.enterContext(patch.object(mcp, "process_identity",
-                                                       return_value=("RobloxStudioBeta.exe", now-5)))
-        self.enterContext(patch.object(mcp, "process_matches", return_value=False))
+        self.identity = self.enterContext(patch.object(bridge_recovery, "_identity"))
+        self.studio = ("RobloxStudioBeta.exe", now-5)
+        self.identity.side_effect = lambda pid: self.studio if pid == 17 else None
         self.enterContext(patch.object(bridge_recovery, "_verified_observer", return_value="verified.exe"))
         self.enterContext(patch.object(studio_lifecycle, "_owner_started", return_value=None))
         self.spawn = self.enterContext(patch.object(mcp, "spawn"))
         self.spawn.return_value.poll.return_value = None
         self.snapshot()
-        self.start = time.time()
 
     def tick(self, elapsed):
         self.clock.time.return_value = self.start + elapsed
@@ -198,15 +207,15 @@ class Handoff(PluginCase):
     def close(self):
         self.tick(0)
         self.post("/disconnect", unloaded=True)
-        self.identity.return_value = None
-        self.studios.return_value = set()
-        self.tick(2)
-        self.tick(21)
+        self.tick(0.1)
         self.spawn.assert_not_called()
+        self.studio = None
+        self.studios.return_value = set()
 
     def test_rejoin_once_after_observed_exit_without_takeover(self):
         self.close()
-        self.tick(23)
+        self.tick(0.5)
+        self.spawn.assert_called_once()
         self.tick(30)
         self.spawn.assert_called_once()
         self.assertEqual(self.spawn.call_args.args[0],
@@ -217,28 +226,34 @@ class Handoff(PluginCase):
         self.tick(0)
         self.tick(30)
         self.spawn.assert_not_called()
-        self.identity.return_value = None
+        self.studio = None
         self.studios.return_value = set()
         self.tick(31)
+        self.tick(50)
+        self.spawn.assert_not_called()
         self.tick(52)
         self.spawn.assert_called_once()
 
     def test_explicit_close_marker_disarms_recovery(self):
         self.close()
-        bridge.closed_marker(self.ws.state, "main").write_text(str(time.time()))
-        self.tick(25)
+        bridge.closed_marker(self.ws.state, "main").write_text(str(self.start + 0.2))
+        self.tick(0.5)
+        self.assertEqual(self.info()["auto_reconnect"]["state"], "managed_close")
         self.spawn.assert_not_called()
 
     def test_ambiguous_studio_never_arms(self):
         self.studios.return_value = {17, 18}
         self.close()
-        self.tick(25)
+        self.tick(0.5)
+        self.assertNotIn("main", self.recovery.watches)
         self.spawn.assert_not_called()
 
     def test_unknown_exit_never_arms(self):
         self.record_path.write_text(json.dumps(dict(self.stopped, exit_reason="panic")))
+        self.recovery.tick("main")
+        self.assertNotIn("main", self.recovery.watches)
         self.close()
-        self.tick(25)
+        self.tick(0.5)
         self.spawn.assert_not_called()
 
     def test_new_session_and_play_cancel_watch(self):
@@ -251,21 +266,21 @@ class Handoff(PluginCase):
     def test_lifecycle_serializes_against_active_close(self):
         self.close()
         with patch.object(studio_lifecycle, "status", return_value={"active": True}):
-            self.tick(25)
+            self.tick(0.5)
         self.spawn.assert_not_called()
 
     def test_reused_pid_cancels_resume(self):
         self.close()
-        self.identity.return_value = ("Other.exe", self.start + 1)
-        with self.assertRaisesRegex(ValueError, "no longer verified"):
-            self.tick(25)
+        self.studio = ("Other.exe", self.start + 0.2)
+        self.tick(0.5)
+        self.assertEqual(self.info()["auto_reconnect"]["reason"], "studio_identity_changed")
         self.spawn.assert_not_called()
 
     def test_a_pending_request_blocks_resume(self):
         self.close()
         self.ws.active_requests.add(("main", self.session, 2, "later"))
         with self.assertRaisesRegex(ValueError, "pending"):
-            self.tick(25)
+            self.tick(0.5)
         self.spawn.assert_not_called()
 
     def test_disabled_never_attempts_process_discovery(self):

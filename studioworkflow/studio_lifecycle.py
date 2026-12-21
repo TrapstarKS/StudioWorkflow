@@ -20,15 +20,24 @@ _LABEL = re.compile(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,63}")
 _FIELDS = {"operation", "state", "phase", "code"}
 _TIMES = {"started_at", "updated_at", "owner_started", "pending_until"}
 _FLAGS = {"active", "unconfirmed_receipt"}
+_RECEIPT_ROUTES = ("studio-mcp", "team-create")
 _REQUIRED = {"operation", "state", "phase", "active", "op_id", "owner_pid", "started_at", "updated_at"}
 _MAX_BYTES = 2048
+_MISSING_RECEIPT = ("A previous save has no verified receipt. Do not resend, close or reconnect. "
+                    "Inspect the saved content with studio action=saved.")
+
+
+def blocks_studio_save(record):
+    # A Studio receipt or an absent window cannot resolve an observer dispatch of unknown outcome.
+    return bool(record.get("unconfirmed_receipt") and record.get("receipt_via") != "studio-mcp")
 
 
 class Busy(BlockingIOError):
     def __init__(self, details):
         self.status = details
         phase = details.get("phase", "busy")
-        super().__init__(f"Studio operation in progress ({phase}). Check status mode=health before retrying.")
+        super().__init__(_MISSING_RECEIPT if details.get("unconfirmed_receipt") else
+                         f"Studio operation in progress ({phase}). Check status mode=health before retrying.")
 
 
 class InvalidState(ValueError):
@@ -82,6 +91,7 @@ def _record(pairs):
         if not ((key in _FIELDS and isinstance(value, str) and _LABEL.fullmatch(value))
                 or (key in _TIMES and type(value) in (float, int) and 0 < value < 1e11 and math.isfinite(value))
                 or (key in _FLAGS and type(value) is bool)
+                or (key == "receipt_via" and value in _RECEIPT_ROUTES and data.get("unconfirmed_receipt", True) is True)
                 or (key == "op_id" and isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value))
                 or (key == "owner_pid" and type(value) is int and 0 < value < 2 ** 32)):
             raise InvalidState()
@@ -112,7 +122,8 @@ def _view(record, held):
     data = dict(record)
     now = time.time()
     # Older records can show an interrupted dispatch without an explicit receipt flag.
-    if (data.get("state") == "unconfirmed" or data.get("code") in ("save_unconfirmed", "invalid_save_receipt")
+    if ("receipt_via" in data or data.get("state") == "unconfirmed"
+            or data.get("code") in ("save_unconfirmed", "invalid_save_receipt")
             or data.get("phase") == "confirming_saved_version"
             or data.get("phase") == "saving" and (data.get("active") or data.get("state") in ("saving", "error"))):
         data["unconfirmed_receipt"] = True
@@ -121,7 +132,7 @@ def _view(record, held):
         if data.get("phase") in ("saving", "requesting_close", "waiting_for_exit", "confirming_saved_version"):
             data["pending_until"] = data.get("updated_at", 0) + 45
     elif held and not data.get("active"):
-        data = {"state": "busy"}
+        data = {"state": "busy", "unconfirmed_receipt": True} if data.get("unconfirmed_receipt") else {"state": "busy"}
     data.setdefault("state", "idle")
     data["active"] = held
     data["since_s"] = round(max(0, now - data.get("started_at", now)), 1)
@@ -171,10 +182,13 @@ class _Operation:
         self.path = path
         self.previous = previous
         self._persisted = record
+        self._observer_dispatch = False
         self.data = dict(operation=action, state="starting", phase="starting", active=True,
                          owner_pid=os.getpid(), op_id=uuid.uuid4().hex, started_at=time.time())
         if previous.get("unconfirmed_receipt"):
             self.data["unconfirmed_receipt"] = True
+            if "receipt_via" in previous:
+                self.data["receipt_via"] = previous["receipt_via"]
         started = _owner_started(os.getpid())
         if started is not None:
             self.data["owner_started"] = started
@@ -200,9 +214,14 @@ class _Operation:
                         raise
                     time.sleep(0.01)
 
-    def update(self, phase, **fields):
+    def update(self, phase, *, via="studio-mcp", **fields):
         if not isinstance(phase, str) or not _LABEL.fullmatch(phase):
             raise ValueError("Expected a Studio phase name.")
+        if phase == "saving":
+            if via not in _RECEIPT_ROUTES:
+                raise ValueError("Invalid save route.")
+            if blocks_studio_save(self.data) or (via == "team-create" and self.data.get("unconfirmed_receipt")):
+                raise ValueError(_MISSING_RECEIPT)
         if phase == self.data["phase"] and "updated_at" in self.data:
             return
         self.data.update(phase=phase, state=phase)
@@ -210,6 +229,8 @@ class _Operation:
             self.data["pending_until"] = time.time() + 180
         elif phase == "saving":
             # A crash after dispatch must not turn a subsequent close into a second save.
+            self._observer_dispatch = via == "team-create"
+            self.data["receipt_via"] = via
             self.data["unconfirmed_receipt"] = True
         elif phase in ("plugin_ready", "ready", "closed"):
             self.data.pop("pending_until", None)
@@ -217,14 +238,25 @@ class _Operation:
 
     def finish(self, result):
         state = result.get("state", "done")
-        if result.get("via") == "studio-mcp":
+        if result.get("via") == "team-create" and result.get("code") != "previous_save_unconfirmed":
+            if state == "unconfirmed":
+                self.data["unconfirmed_receipt"] = True
+                self.data["receipt_via"] = "team-create"
+            elif self._observer_dispatch and (
+                    state in ("blocked", "failed") or state == "saved" and result.get("receipt_confirmed") is True):
+                self.data.pop("unconfirmed_receipt", None)
+            self._observer_dispatch = False
+        if result.get("via") == "studio-mcp" and not blocks_studio_save(self.data):
             if state == "unconfirmed" or result.get("receipt_confirmed") is False:
                 self.data["unconfirmed_receipt"] = True
+                self.data["receipt_via"] = "studio-mcp"
             elif state in ("saved", "nothing_new") or (
                     state in ("failed", "busy", "needs_user_action") and not self.previous.get("unconfirmed_receipt")):
                 self.data.pop("unconfirmed_receipt", None)
-        if state in ("closed", "not_open") and self.data["operation"] == "close":
+        if state in ("closed", "not_open") and self.data["operation"] == "close" and not blocks_studio_save(self.data):
             self.data.pop("unconfirmed_receipt", None)
+        if not self.data.get("unconfirmed_receipt"):
+            self.data.pop("receipt_via", None)
         if isinstance(state, str) and _LABEL.fullmatch(state):
             self.data["state"] = state
         code = result.get("code")
@@ -272,9 +304,11 @@ def _acquire(key, path):
         yield
 
 
-def _guard_native_close(action, state):
+def _guard_native(action, state):
+    if action == "save_place" and blocks_studio_save(state):
+        raise ValueError(_MISSING_RECEIPT)
     if action == "close_place" and state.get("unconfirmed_receipt"):
-        raise ValueError("Previous Studio save unconfirmed. Inspect the saved version and Studio before closing.")
+        raise ValueError("Previous save unconfirmed. Do not close or resend. Inspect the saved content.")
 
 
 @contextmanager
@@ -285,15 +319,22 @@ def operation(workspace, place, action):
     key, path = _paths(workspace, place)
     if current := _current(key):
         current.verify_record()
-        _guard_native_close(action, current.data)
+        _guard_native(action, current.data)
         yield current
         return
     with _acquire(key, path):
         record = _read(path)
         previous = _view(record, False)
         if previous["pending"]:
-            raise Busy(previous)
-        _guard_native_close(action, previous)
+            from . import edit_owner
+            # The launch lock has already been released. Only its new Edit inventory ends the grace period.
+            if previous.get("operation") != "open" or previous.get("unconfirmed_receipt"):
+                raise Busy(previous)
+            view = edit_owner.read(workspace, place)
+            if (not view.ready or view.source != edit_owner.PLUGIN
+                    or view.identity[3] <= previous.get("started_at", float("inf"))):
+                raise Busy(previous)
+        _guard_native(action, previous)
         current = _Operation(path, action, previous, record)
         current.owner = workspace
         current.update("starting")

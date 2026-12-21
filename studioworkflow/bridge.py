@@ -57,6 +57,10 @@ MAINTENANCE_BATCH_SIZE = 16
 REQUIRE_SCAN_CHARACTERS = 2_000_000  # a larger source is not searched for requires
 SNAPSHOT_WRITERS = 8
 OPERATION_TIMEOUT_SECONDS = 30
+HANDOFF_RETRY_SECONDS = 2
+RECOVERY_INTERVAL = 5
+RECOVERY_MIN_INTERVAL = 0.25
+RECOVERY_EXTRA_TICKS = 8
 MAX_RECORD_BYTES = 16_000_000
 MAX_RECORD_CHUNKS = 100
 RECORD_CHUNK_BYTES = 200_000
@@ -382,6 +386,18 @@ def _observer_record(state, alias, place_id):
     return path, raw, record
 
 
+def _observer_pid_absent(pid):
+    from .mcp import process_identity
+    if sys.platform == "win32":
+        from . import studio
+        try:
+            if studio.windows_alive(pid, strict=True):
+                return False
+        except studio._StudioUnsafe:
+            return False
+    return process_identity(pid) is None
+
+
 def _observer_diagnostics(state, alias, place_id, session):
     if not session or not session["session"].startswith("tc"):
         return {}
@@ -509,6 +525,10 @@ class Workspace:
         self.busy_activity_lock = threading.Lock()
         self.busy_activity = {}
         self.reconnect_status = {}
+        self.maintenance_wake = threading.Event()
+        self.recovery_lock = threading.Lock()
+        self.recovery_events = set()
+        self.handoffs = {}
         self.compact_cursor = 0
         self.active_requests = set()
         self.wakeup_generation = 0
@@ -548,6 +568,10 @@ class Workspace:
                     complete INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT 'Edit',
                     expected INTEGER NOT NULL DEFAULT 0, last_snapshot REAL NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS retired_sessions (
+                    place TEXT NOT NULL, session TEXT NOT NULL,
+                    PRIMARY KEY(place,session)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS scripts (
                     place TEXT NOT NULL, path TEXT NOT NULL, instance_path TEXT NOT NULL,
                     source TEXT NOT NULL, hash TEXT NOT NULL, metadata TEXT NOT NULL,
@@ -633,6 +657,7 @@ class Workspace:
             connection.execute("BEGIN IMMEDIATE")
             for table, additions in {
                 "sessions": {"protocol_version": "INTEGER NOT NULL DEFAULT 1", "epoch": "INTEGER NOT NULL DEFAULT 0",
+                             "inventory_id": "TEXT NOT NULL DEFAULT ''",
                              "snapshot_id": "TEXT NOT NULL DEFAULT ''", "plugin_transport_error": "TEXT",
                              "plugin_error_reported": "REAL", "script_guids": "INTEGER NOT NULL DEFAULT 0",
                              "unloaded": "INTEGER NOT NULL DEFAULT 0", "plugin_version": "TEXT"},
@@ -645,6 +670,8 @@ class Workspace:
                 for name, definition in additions.items():
                     if name not in columns:
                         connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                        if table == "sessions" and name == "inventory_id":
+                            connection.execute("UPDATE sessions SET inventory_id=lower(hex(randomblob(16)))")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_pending ON operations(place,state,path)")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_completed ON operations(completed_at)")
             connection.execute("CREATE INDEX IF NOT EXISTS autosync_operation ON autosync(operation_id)")
@@ -811,6 +838,87 @@ class Workspace:
         connection.execute("UPDATE operations SET state='uncertain',result=? WHERE place=? AND state='delivered'",
                            (json.dumps({"error": reason, "delivery": "uncertain"}), place))
 
+    @staticmethod
+    def _retired(connection, place, session):
+        return connection.execute("SELECT 1 FROM retired_sessions WHERE place=? AND session=?",
+                                  (place, session)).fetchone() is not None
+
+    def _end_session(self, connection, place, current, *, unloaded=False):
+        self.invalidate_inventory(connection, place, "Observer disconnected")
+        if current["protocol_version"] == 3:
+            connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, current["session"]))
+        connection.execute("UPDATE sessions SET heartbeat=0,unloaded=? WHERE place=?", (unloaded, place))
+
+    def _signal_recovery(self, place):
+        with self.recovery_lock:
+            self.recovery_events.add(place)
+        self.maintenance_wake.set()
+
+    def _wait_for_handoff(self, place, current, identity):
+        # A contender cannot refresh the owner, restart the grace period or reserve the next session.
+        now = time.monotonic()
+        owner = current["session"], current["epoch"]
+        with self.recovery_lock:
+            pending = self.handoffs.get(place)
+            if not pending or pending["owner"] != owner:
+                pending = self.handoffs[place] = dict(owner=owner, request=identity,
+                                                       until=now + HANDOFF_RETRY_SECONDS, probe=now)
+            retry = pending["request"] == identity and now < pending["until"]
+            if now >= pending["probe"] and (retry or now >= pending["until"]):
+                pending["probe"] = now + (RECOVERY_MIN_INTERVAL if retry else RECOVERY_INTERVAL)
+                self.recovery_events.add(place)
+                self.maintenance_wake.set()
+        return retry
+
+    def _verify_handoff(self, place):
+        """Run only in maintenance. A terminal record alone is not proof of process exit."""
+        with self.recovery_lock:
+            pending = self.handoffs.get(place)
+            if not pending or time.monotonic() > pending["probe"] + RECOVERY_INTERVAL:
+                return
+        place_id = self.config["places"][place]["place_id"]
+        found = _observer_record(self.state, place, place_id)
+        if not found:
+            return
+        record = found[2]
+        if ((record["session"], record["epoch"]) != pending["owner"]
+                or record.get("mode") not in ("edit", "read-only")
+                or type(record.get("exit_code")) is not int
+                or (record.get("state"), record.get("exit_reason"), record["exit_code"]) not in (
+                    ("studio-open", "studio_open", 4), ("handed-over-to-studio", "duplicate_login", 3))
+                or type(record.get("ended")) not in (int, float)
+                or not record["started"] <= record["ended"] <= time.time()):
+            return
+        from .mcp import valid_process_record
+        if not valid_process_record(record) or not _observer_pid_absent(record["pid"]):
+            return
+        guard = self.state / f"tc-{place}.observer.lock"
+        if is_link(guard) or not guard.is_file() or guard.stat().st_nlink != 1:
+            return
+        with self.lock, self.connect() as connection:
+            # Never hold the observer's startup lock while waiting on another writer.
+            timeout = connection.execute("PRAGMA busy_timeout").fetchone()[0]
+            connection.execute("PRAGMA busy_timeout=0")
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            finally:
+                connection.execute(f"PRAGMA busy_timeout={timeout}")
+            row = connection.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
+            if (not row or (row["session"], row["epoch"]) != pending["owner"]
+                    or row["protocol_version"] != 3 or row["mode"] != "Edit"
+                    or not record["started"] <= row["heartbeat"] <= record["ended"]):
+                return
+            with guard.open("r+b") as stream:
+                lock_file(stream, blocking=False)
+                if (_observer_record(self.state, place, place_id) != found
+                        or not os.path.samestat(os.fstat(stream.fileno()), guard.stat())
+                        or not _observer_pid_absent(record["pid"])):
+                    return
+                self._end_session(connection, place, row)
+                connection.commit()
+            with self.recovery_lock:
+                self.handoffs.pop(place, None)
+
     def maintain_operations(self, connection, now, place=None):
         connection.execute("""UPDATE operations SET state='uncertain',result=?
             WHERE state='delivered' AND COALESCE(activity_at,delivered_at,created) < ?
@@ -849,6 +957,9 @@ class Workspace:
         epoch = payload.get("epoch", 0)
         if type(epoch) is not int or epoch < 0:
             raise ValueError("Invalid observer epoch")
+        if endpoint == "/disconnect":
+            # A goodbye must match the existing epoch. Never advance or revive one here.
+            return
         # Liveness is only an observation; after a power loss the observer is gone and sends a fresh snapshot.
         with self.lock, self.connect(durable=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -856,8 +967,8 @@ class Workspace:
                                          (place, payload["session"])).fetchone()
             if not current:
                 return
-            if current["unloaded"]:
-                raise ValueError("Studio plugin session ended. Start a fresh session")
+            if current["unloaded"] or (not current["heartbeat"] and self._retired(connection, place, current["session"])):
+                raise ValueError("Observer session ended. Start a fresh session")
             if epoch < current["epoch"]:
                 raise ValueError("Stale observer epoch; start a fresh snapshot")
             if epoch > current["epoch"]:
@@ -875,13 +986,13 @@ class Workspace:
                     and not current["plugin_transport_error"]):
                 # The receipt transaction will flush liveness. Mode or epoch fences always commit separately.
                 return
-            if endpoint != "/snapshot/start" and (
-                expired or (mode != "Edit" and (current["complete"] or current["expected"] >= 0))
-                or (incomplete_hint and current["complete"])
-            ):
+            if (expired or (mode != "Edit" and (current["complete"] or current["expected"] >= 0))
+                    or (incomplete_hint and current["complete"])):
                 self.invalidate_inventory(connection, place, "Observer went offline, entered Play or requested a fresh snapshot")
             connection.execute("UPDATE sessions SET heartbeat=?,mode=? WHERE place=?",
                                (now, mode, place))
+        if epoch > current["epoch"] or mode != current["mode"]:
+            self._signal_recovery(place)
 
     def note_busy_request(self, endpoint, payload):
         identity = self.request_identity(endpoint, payload)
@@ -955,9 +1066,13 @@ class Workspace:
 
     def _request_key(self, payload):
         protocol_version = payload.get("protocol_version", 1)
+        if type(protocol_version) is not int or protocol_version < 1:
+            raise ValueError("Invalid observer protocol version")
+        if protocol_version == 3 and type(payload["place_id"]) is not int:
+            raise ValueError("Invalid observer place")
         request_id = payload.get("request_id")
         if request_id in (None, ""):
-            if type(protocol_version) is int and protocol_version >= 3:
+            if protocol_version >= 3:
                 raise ValueError("Observer protocol requires a request identity")
             return None
         if not isinstance(request_id, str) or len(request_id) > 100:
@@ -1001,32 +1116,56 @@ class Workspace:
             response = json.loads(row["response"])
             if not isinstance(response, dict):
                 raise RuntimeError("Cached workflow response is invalid")
-            if endpoint == "/operation/chunk" or (
-                endpoint == "/heartbeat" and (response.get("operations") or response.get("package_exports"))
-            ):
+            inventory_id = response.pop("_inventory_id", None)
+            if endpoint in ("/operation/chunk", "/heartbeat"):
                 # Order replay against pauses and inventory changes in other processes.
                 connection.execute("BEGIN IMMEDIATE")
-                self._check_cached_delivery(connection, identity, row["created"], payload, response)
+                self._check_cached_delivery(connection, identity, row["created"], inventory_id, response)
+            elif endpoint not in ("/disconnect", "/operation/result"):
+                current = connection.execute("""SELECT snapshot_id,expected,inventory_id FROM sessions
+                    WHERE place=:place AND session=:session AND epoch=:epoch AND unloaded=0 AND NOT EXISTS (
+                        SELECT 1 FROM retired_sessions WHERE place=:place AND session=:session)""", identity).fetchone()
+                if not current or ("snapshot_id" in response and (
+                        current["expected"] < 0 or not inventory_id or current["inventory_id"] != inventory_id
+                        or current["snapshot_id"] != response["snapshot_id"])):
+                    raise ValueError("Cached response belongs to a stale observer session or snapshot")
         return response
 
-    def _check_cached_delivery(self, connection, identity, created, payload, response):
+    def _check_cached_delivery(self, connection, identity, created, inventory_id, response):
         # The receipt could have been evicted while acquiring the SQLite write lock.
         current = connection.execute("""SELECT s.* FROM sessions s JOIN request_results r
             ON r.place=s.place AND r.session=s.session AND r.epoch=s.epoch
             WHERE s.place=:place AND s.session=:session AND s.epoch=:epoch
+            AND s.unloaded=0 AND NOT EXISTS (SELECT 1 FROM retired_sessions WHERE place=s.place AND session=s.session)
             AND r.request_id=:request_id AND r.endpoint=:endpoint
             AND r.request_hash=:request_hash AND r.created=:created""", {**identity, "created": created}).fetchone()
         place = identity["place"]
         now = time.time()
-        if not current or not current["complete"] or current["mode"] != "Edit":
+        if not current:
             raise ValueError("Cached delivery requires a current, complete snapshot in Edit mode")
-        if current["protocol_version"] < self.config.get("minimum_observer_protocol", 1):
-            raise ValueError("Restart Studio to load the required observer protocol")
-        if (now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
-                and not self.busy_request_keeps_session_alive(place, current, payload, now)):
-            raise ValueError("Observer heartbeat expired")
         operations = [response] if identity["endpoint"] == "/operation/chunk" else response["operations"]
-        if operations and self.outbound_pause(connection, place)["paused"]:
+        valid_inventory = (current["complete"] and current["mode"] == "Edit" and current["expected"] >= 0
+                           and inventory_id and current["inventory_id"] == inventory_id)
+        live = current["heartbeat"] > 0 and 0 <= now - current["heartbeat"] < self.config["heartbeat_timeout_seconds"]
+        restart = current["protocol_version"] < self.config.get("minimum_observer_protocol", 1)
+        pause = self.outbound_pause(connection, place)
+        if identity["endpoint"] == "/heartbeat":
+            # A receipt can lose readiness, never gain it or pick up newly queued work.
+            if pause["paused"]:
+                response.update(outbound_paused=True, pause_reason=pause["reason"])
+            if restart:
+                response["restart_required"] = True
+            if not operations and not response.get("package_exports"):
+                if not valid_inventory or not live:
+                    response.update(complete=False, snapshot_required=True)
+                return
+        if not valid_inventory:
+            raise ValueError("Cached delivery requires a current, complete snapshot in Edit mode")
+        if restart:
+            raise ValueError("Restart Studio to load the required observer protocol")
+        if not live:
+            raise ValueError("Observer heartbeat expired")
+        if operations and pause["paused"]:
             raise ValueError("Outbound delivery is paused")
         for job in operations:
             valid = connection.execute("""SELECT place,path,instance_id,
@@ -1079,7 +1218,7 @@ class Workspace:
 
     def observe_operations(self, connection, place, record, snapshot=False):
         session = connection.execute("SELECT session,epoch,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
-        if not session or record["metadata"].get("ambiguous"):
+        if not session or record["metadata"].get("ambiguous") or not record["metadata"].get("instance_id"):
             return
         if snapshot and session["protocol_version"] >= 2 and not record["metadata"].get("script_guid"):
             obsolete = connection.execute("""SELECT id FROM operations WHERE place=? AND path=? AND session<>?
@@ -1405,15 +1544,26 @@ class Workspace:
                 raise IndexBusy("The local index is busy (database is locked); retry the request") from error
             try:
                 try:
-                    return self.receive_transaction(endpoint, payload, durable=False)
+                    result = self.receive_transaction(endpoint, payload, durable=False)
                 except DeliveryNeedsSync:
-                    return self.receive_transaction(endpoint, payload)
+                    result = self.receive_transaction(endpoint, payload)
+                if (endpoint in ("/snapshot/start", "/snapshot/finish", "/disconnect")
+                        and not result.get("retry") and "complete" not in result and not result.get("ignored")):
+                    place = self.place_name(payload["place_id"])
+                    if endpoint != "/snapshot/finish":
+                        with self.recovery_lock:
+                            pending = self.handoffs.get(place)
+                            owner = payload["session"], payload.get("epoch", 0)
+                            if pending and (endpoint == "/disconnect" or pending["owner"] != owner):
+                                self.handoffs.pop(place)
+                    self._signal_recovery(place)
+                return result
             except (OSError, sqlite3.Error):
                 if endpoint in ("/changes", "/record/chunk", "/snapshot/finish"):
                     place = self.place_name(payload["place_id"])
                     with self.connect() as connection:
-                        current = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
-                        if current and current["session"] == payload["session"]:
+                        current = connection.execute("SELECT session,epoch FROM sessions WHERE place=?", (place,)).fetchone()
+                        if current and (current["session"], current["epoch"]) == (payload["session"], payload.get("epoch", 0)):
                             self.invalidate_inventory(connection, place, "Inbound update failed; full snapshot required")
                 raise
 
@@ -1470,6 +1620,7 @@ class Workspace:
             protocol_version = payload.get("protocol_version", 1)
             epoch = payload.get("epoch", 0)
             snapshot_id = payload.get("snapshot_id", "")
+            inventory_id = current["inventory_id"] if current else None
             if not isinstance(snapshot_id, str) or len(snapshot_id) > 100:
                 raise ValueError("Invalid snapshot identity")
             if current and current["session"] == session_id and epoch != current["epoch"]:
@@ -1498,29 +1649,44 @@ class Workspace:
                 if endpoint.startswith("/snapshot/") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch"):
                     body["snapshot_id"] = snapshot_id
                 if request_identity:
+                    receipt = body
+                    if endpoint in ("/heartbeat", "/operation/chunk") or "snapshot_id" in body:
+                        receipt = dict(body, _inventory_id=inventory_id)
                     connection.execute("""DELETE FROM request_results WHERE rowid IN
                         (SELECT rowid FROM request_results WHERE created<? ORDER BY created LIMIT 64)""", (now - 120,))
                     connection.execute("INSERT OR REPLACE INTO request_results VALUES(?,?,?,?,?,?,?,?)", (
                         request_identity["place"], request_identity["session"], request_identity["epoch"],
                         request_identity["request_id"], request_identity["endpoint"], request_identity["request_hash"],
-                        json.dumps(body, ensure_ascii=False, sort_keys=True), now,
+                        json.dumps(receipt, ensure_ascii=False, sort_keys=True), now,
                     ))
                 return body
 
-            if type(protocol_version) is not int or protocol_version < 1:
-                raise ValueError("Invalid observer protocol version")
             if mode != "Edit" and endpoint in ("/snapshot/start", "/snapshot/batch", "/snapshot/finish", "/changes", "/record/chunk"):
                 raise ValueError("Source inventory requires Edit mode")
             if endpoint == "/snapshot/start":
-                if (current and current["session"] != session_id and current["heartbeat"]
-                        and time.time() - current["heartbeat"] < self.config["heartbeat_timeout_seconds"]):
-                    if not (re.fullmatch(r"tc[0-9a-f]{2,24}-s[0-9]{1,20}", session_id) and protocol_version == 3
-                            and not current["session"].startswith("tc")
-                            and closed_after(self.state, place, current["heartbeat"])):
-                        raise ValueError("Another observer session is already active for this place")
                 count = payload["count"]
                 if type(count) is not int or count < 0:
                     raise ValueError("Invalid snapshot count")
+                if (current and current["session"] != session_id and protocol_version == 3
+                        and ("epoch" not in payload or "mode" not in payload)):
+                    raise ValueError("Changing observer requires an explicit epoch and Edit mode")
+                if self._retired(connection, place, session_id):
+                    raise ValueError("Observer session ended. Start a fresh session")
+                if current and current["session"] != session_id and current["heartbeat"]:
+                    now = time.time()
+                    active = (now - current["heartbeat"] < self.config["heartbeat_timeout_seconds"]
+                              or self.busy_request_keeps_session_alive(place, current, payload, now))
+                    from_tc = current["session"].startswith("tc") and current["protocol_version"] == 3
+                    to_plugin = not session_id.startswith("tc")
+                    if from_tc and to_plugin:
+                        if (protocol_version == 3 and current["mode"] == "Edit" and snapshot_id
+                                and self._wait_for_handoff(place, current, request_identity)):
+                            return {"ok": True, "retry": True, "retry_after_seconds": RECOVERY_MIN_INTERVAL}
+                        raise ValueError("Another observer session is already active or its exit is unverified")
+                    if active and not (re.fullmatch(r"tc[0-9a-f]{2,24}-s[0-9]{1,20}", session_id)
+                                       and protocol_version == 3 and not current["session"].startswith("tc")
+                                       and closed_after(self.state, place, current["heartbeat"])):
+                        raise ValueError("Another observer session is already active for this place")
                 if snapshot_id and current and current["session"] == session_id and current["snapshot_id"] == snapshot_id:
                     if count != current["expected"]:
                         raise ValueError("Snapshot identity already has a different count")
@@ -1528,9 +1694,15 @@ class Workspace:
                     if current["script_guids"]:
                         answer["script_guids"] = True
                     return reply(answer)
+                if current and current["protocol_version"] == 3 and current["session"] != session_id:
+                    connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, current["session"]))
                 self.invalidate_inventory(connection, place, "Observer started a fresh snapshot")
-                connection.execute("INSERT OR REPLACE INTO sessions(place,session,heartbeat,complete,mode,expected,last_snapshot,protocol_version,epoch,snapshot_id) VALUES(?,?,?,0,?,?,0,?,?,?)", (
-                    place, session_id, time.time(), mode, count, protocol_version, epoch, snapshot_id,
+                # A client snapshot ID can be absent or reused after a reset in the same epoch.
+                inventory_id = secrets.token_hex(16)
+                connection.execute("""INSERT OR REPLACE INTO sessions(
+                    place,session,heartbeat,complete,mode,expected,last_snapshot,protocol_version,epoch,snapshot_id,inventory_id)
+                    VALUES(?,?,?,0,?,?,0,?,?,?,?)""", (
+                    place, session_id, time.time(), mode, count, protocol_version, epoch, snapshot_id, inventory_id,
                 ))
                 if current and current["session"] == session_id and current["plugin_transport_error"] in _PLUGIN_ERRORS:
                     connection.execute("UPDATE sessions SET plugin_transport_error=?,plugin_error_reported=? WHERE place=?",
@@ -1544,10 +1716,29 @@ class Workspace:
                     connection.execute("UPDATE sessions SET script_guids=1 WHERE place=?", (place,))
                     answer["script_guids"] = True
                 return reply(answer)
+            if endpoint == "/disconnect":
+                if protocol_version == 3 and ("epoch" not in payload or payload.get("mode") not in ("Edit", "Play")):
+                    raise ValueError("Invalid observer disconnect")
+                if not current or current["session"] != session_id:
+                    if protocol_version == 3:
+                        # Unload can arrive before an in-flight snapshot start.
+                        connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, session_id))
+                        return reply({"ok": True, "ignored": True})
+                    raise ValueError("Observer must start a new complete snapshot")
+                if current["protocol_version"] == 3 and protocol_version != 3:
+                    raise ValueError("Invalid observer disconnect protocol")
+                if current["unloaded"] or self._retired(connection, place, session_id):
+                    return reply({"ok": True, "ignored": True})
+                unloaded = (protocol_version == current["protocol_version"] == 3 and payload.get("unloaded") is True
+                            and mode == current["mode"] == "Edit" and not session_id.startswith("tc"))
+                self._end_session(connection, place, current, unloaded=unloaded)
+                return reply({"ok": True})
             if not current or current["session"] != session_id:
                 if endpoint == "/operation/result":
                     return reply({"ok": True, "terminal": True, "snapshot_required": True})
                 raise ValueError("Observer must start a new complete snapshot")
+            if current["unloaded"] or (not current["heartbeat"] and self._retired(connection, place, session_id)):
+                raise ValueError("Observer session ended. Start a fresh session")
             connection.execute("UPDATE sessions SET heartbeat=?, mode=? WHERE place=?",
                                (time.time(), payload.get("mode", "Edit"), place))
             if current["expected"] < 0 and endpoint in ("/snapshot/batch", "/snapshot/finish", "/record/chunk", "/changes"):
@@ -1791,11 +1982,6 @@ class Workspace:
                                         export["id"]))
                     connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
                 return reply({"ok": True, "received": received})
-            if endpoint == "/disconnect":
-                self.invalidate_inventory(connection, place, "Observer disconnected")
-                unloaded = protocol_version == 3 and payload.get("unloaded") is True and not session_id.startswith("tc")
-                connection.execute("UPDATE sessions SET heartbeat=0,unloaded=? WHERE place=?", (unloaded, place))
-                return reply({"ok": True})
             raise ValueError("Unknown endpoint")
 
     def _readiness(self, connection, place):
@@ -1970,8 +2156,10 @@ class Workspace:
                 "sync_issues": self._sync_issues(connection, name),
                 "sync_pending": sync_pending,
             }
-            if name in self.reconnect_status:
-                result[name]["auto_reconnect"] = self.reconnect_status[name]
+            reconnect = self.reconnect_status.get(name)
+            if reconnect is not None:
+                result[name]["auto_reconnect"] = {key: value for key, value in reconnect.copy().items()
+                                                   if key != "next_check_monotonic"}
             if session and not session["session"].startswith("tc") and "plugin_transport_error" in session.keys():
                 if "plugin_version" in session.keys() and _release_version(session["plugin_version"]):
                     result[name]["plugin_version"] = session["plugin_version"]
@@ -3173,28 +3361,73 @@ def maintenance_timeout(live, settling, now):
     return 1 if settling is None else min(1, max(settling - now, 0.25))
 
 
+class _RecoverySchedule:
+    """Coalesce committed changes per place. Optional short checks never drive disk scans."""
+
+    def __init__(self, workspace, recovery):
+        self.ws = workspace
+        self.recovery = recovery
+        self.regular = 0
+        self.due = {}
+        self.extra = {}
+
+    def tick(self):
+        ws = self.ws
+        now = time.monotonic()
+        with ws.recovery_lock:
+            places, ws.recovery_events = ws.recovery_events, set()
+        regular = now >= self.regular
+        if regular:
+            self.regular = now + RECOVERY_INTERVAL
+            self.extra.clear()
+            places.update(ws.config["places"])
+        else:
+            for place, deadline in self.due.items():
+                if deadline <= now and place not in places:
+                    places.add(place)
+                    self.extra[place] = self.extra.get(place, 0) + 1
+        for place in places:
+            self.due.pop(place, None)
+            try:
+                if regular:
+                    _record_unexpected_exit(ws.state, place, ws.config["places"][place]["place_id"])
+                ws._verify_handoff(place)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError, ImportError, OverflowError, RecursionError):
+                pass
+            try:
+                self.recovery.tick(place)
+                deadline = ws.reconnect_status.get(place, {}).get("next_check_monotonic")
+                if (type(deadline) is float and math.isfinite(deadline)
+                        and self.extra.get(place, 0) < RECOVERY_EXTRA_TICKS):
+                    self.due[place] = max(deadline, time.monotonic() + RECOVERY_MIN_INTERVAL)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError, ImportError, OverflowError, RecursionError):
+                pass
+
+    def timeout(self, scan):
+        return max(0, min(scan, min(self.due.values(), default=math.inf)) - time.monotonic())
+
+
 def serve(workspace: Workspace):
     from .bridge_recovery import Recovery
-    recovery = Recovery(workspace)
-    wake = threading.Event()
+    recovery = _RecoverySchedule(workspace, Recovery(workspace))
+    wake = workspace.maintenance_wake
     server = make_server(workspace, wake)
     workspace.pool_connections()
     def maintenance():
         fingerprints = {}
-        observer_check = 0
+        next_scan = earliest_scan = 0
         last_checkpoint = 0
         last_full_scan = 0
         live = False
         while True:
+            if wake.is_set():
+                wake.clear()
+                next_scan = earliest_scan
+            recovery.tick()
+            if time.monotonic() < next_scan:
+                wake.wait(recovery.timeout(next_scan))
+                continue
             settling = None
-            if time.monotonic() >= observer_check:
-                observer_check = time.monotonic() + 5
-                for alias, config in workspace.config["places"].items():
-                    try:
-                        _record_unexpected_exit(workspace.state, alias, config["place_id"])
-                        recovery.tick(alias)
-                    except (OSError, ValueError, RuntimeError, ImportError, OverflowError, RecursionError):
-                        pass
             try:
                 changed = workspace.archive_local_changes(fingerprints)
                 # Hashing every script each second takes about a CPU core on large games. Changed and
@@ -3219,8 +3452,10 @@ def serve(workspace: Workspace):
                 print("Maintenance: " + str(error), file=sys.stderr, flush=True)
             if not live:
                 last_full_scan = 0  # full scan as soon as Studio reconnects
-            wake.wait(maintenance_timeout(live, settling, time.time()))
-            wake.clear()
+            now = time.monotonic()
+            earliest_scan = now + 0.25
+            next_scan = now + maintenance_timeout(live, settling, time.time())
+            wake.wait(recovery.timeout(next_scan))
     threading.Thread(target=maintenance, daemon=True).start()
     print(json.dumps({"listening": server.server_address, "pid": os.getpid()}), flush=True)
     try:

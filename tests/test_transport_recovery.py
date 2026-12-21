@@ -539,19 +539,45 @@ class TransportRecoveryTest(unittest.TestCase):
         self.assert_replay_blocked(operation, 'expired operation')
         self.assertEqual(self.base(), 'before')
 
-    def test_cached_acknowledgments_and_empty_heartbeats_survive_invalidation(self):
+    def test_invalidation_preserves_result_ack_but_requires_a_fresh_snapshot(self):
         operation, _, _ = self.cached_delivery()
         result = dict(id=operation['id'], outcome='rejected', request_id='result')
         acknowledged = self.post_v3('/operation/result', **result)
+        self.assertTrue(acknowledged['ok'])
         self.assert_replay_blocked(operation, 'expired operation')
+        jobs = self.jobs()
         empty = self.post_v3('/heartbeat', request_id='idle')
         finish = self.post_v3('/snapshot/finish', request_id='inventory')
-        self.workspace.set_outbound_paused(True)
-        self.workspace.invalidate_sessions()
+        self.assertTrue(empty['ok'])
+        self.assertTrue(empty['complete'])
+        self.assertFalse(empty['snapshot_required'])
+        self.assertFalse(empty['outbound_paused'])
+        self.assertEqual(empty['operations'], [])
+        self.assertTrue(finish['ok'])
+        self.assertEqual(finish['scripts'], 1)
         self.assertEqual(self.post_v3('/operation/result', **result), acknowledged)
         self.assertEqual(self.post_v3('/heartbeat', request_id='idle'), empty)
         self.assertEqual(self.post_v3('/snapshot/finish', request_id='inventory'), finish)
-        self.assertFalse(self.session_row()['complete'])
+
+        self.workspace.set_outbound_paused(True, 'review')
+        paused = dict(empty, outbound_paused=True, pause_reason='review')
+        self.assertEqual(self.post_v3('/heartbeat', request_id='idle'), paused)
+        self.workspace.invalidate_sessions()
+        invalidated = self.session_row()
+        self.assertFalse(invalidated['complete'])
+        self.assertEqual((invalidated['expected'], invalidated['heartbeat']), (-1, 0))
+        self.assertEqual(self.post_v3('/operation/result', **result), acknowledged)
+        self.assertEqual(self.post_v3('/heartbeat', request_id='idle'),
+                         dict(paused, complete=False, snapshot_required=True, operations=[]))
+        with self.assertRaisesRegex(ValueError, '^Cached response belongs to a stale observer session or snapshot$'):
+            self.post_v3('/snapshot/finish', request_id='inventory')
+
+        self.workspace.set_outbound_paused(False)
+        self.assertEqual(self.post_v3('/heartbeat', request_id='idle'),
+                         dict(empty, complete=False, snapshot_required=True, operations=[]))
+        self.assertEqual(self.session_row(), invalidated)
+        self.assertEqual(self.jobs(), jobs)
+        self.assertEqual(self.events('snapshot'), 1)
         self.assertEqual(self.events('rejected'), 1)
 
     def test_cached_heartbeat_cannot_reissue_a_finished_export(self):

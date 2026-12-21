@@ -29,28 +29,44 @@ def _libproc():
     return lib
 
 
+def _start_stamp(lib, pid: int) -> tuple[int, int] | None:
+    info = _BSDInfo()
+    ctypes.set_errno(0)
+    size = lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))  # PROC_PIDTBSDINFO
+    if size != ctypes.sizeof(info):
+        if ctypes.get_errno() == errno.ESRCH:
+            raise ProcessLookupError
+        raise OSError("Incomplete process information")
+    if info.pid != pid:
+        return None
+    if info.status == 5:  # SZOMB
+        raise ProcessLookupError
+    if not info.seconds or info.microseconds >= 1_000_000:
+        return None
+    return info.seconds, info.microseconds
+
+
 def process_identity(pid: int) -> tuple[str | None, float | None] | None:
-    """None for an invalid/dead PID. An inaccessible live process keeps its lease."""
+    """None for an invalid/dead PID. Unknown fields preserve leases without proving identity."""
     if sys.platform != "darwin" or type(pid) is not int or not 0 < pid <= 0x7fffffff:
         return None
     try:
         lib = _libproc()
-        info = _BSDInfo()
+        stamp = _start_stamp(lib, pid)
+        if stamp is None:
+            return None, None
+        path = ctypes.create_string_buffer(4096)
         ctypes.set_errno(0)
-        size = lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))  # PROC_PIDTBSDINFO
-        if size == ctypes.sizeof(info):
-            if info.pid != pid or info.status == 5:  # SZOMB
-                return None
-            started = info.seconds + info.microseconds / 1_000_000 if info.seconds else None
-            path = ctypes.create_string_buffer(4096)
-            ctypes.set_errno(0)
-            if lib.proc_pidpath(pid, path, len(path)) > 0:
-                return os.path.basename(os.fsdecode(path.value)) or None, started
-            if ctypes.get_errno() == errno.ESRCH:
-                return None
-            return None, started
-        if ctypes.get_errno() == errno.ESRCH:
+        length = lib.proc_pidpath(pid, path, len(path))
+        if length <= 0 and ctypes.get_errno() == errno.ESRCH:
             return None
+        # A PID can change owners during proc_pidpath. Compare the native timestamps.
+        if _start_stamp(lib, pid) != stamp:
+            return None, None
+        name = os.path.basename(os.fsdecode(path.value)) if length > 0 else None
+        return name or None, stamp[0] + stamp[1] / 1_000_000
+    except ProcessLookupError:
+        return None
     except (OSError, AttributeError):
         pass
     try:

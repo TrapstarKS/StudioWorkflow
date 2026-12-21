@@ -146,7 +146,7 @@ class SaveRequestTests(StudioCase):
     def test_the_catalog_tells_a_save_from_the_read_of_the_saved_version(self):
         # studio-save takes no wait for the autosave, so save_place(autosave_wait=) is not reachable from here.
         self.assertEqual(set(mcp.TOOLS["studio"][2]),
-                         {"place", "action", "notes", "paths", "version", "sha256", "reconnect",
+                         {"place", "action", "notes", "paths", "targets", "version", "sha256", "reconnect",
                           "background", "job_id", "wait"})
         fields = mcp.TOOLS["studio"][2]
         self.assertEqual(fields["action"]["enum"], ["open", "save", "saved", "close", "wait"])
@@ -172,6 +172,8 @@ class SaveRequestTests(StudioCase):
             {"action": "close", "reconnect": 1, "background": True}, {"action": "open", "background": 1},
             {"action": "open", "notes": "wrong action"}, {"action": "save", "notes": 1},
             {"action": "open", "paths": ["A.luau"], "background": True},
+            {"action": "save", "targets": []}, {"action": "close", "targets": []}, {"targets": []},
+            {"action": "wait", "job_id": "job", "targets": []},
             {"action": "close", "version": 1}, {"action": "close", "job_id": "job"},
             {"action": "save", "wait": 0}, {"action": "wait"}, {"action": "wait", "job_id": " "},
             {"action": "wait", "job_id": "job", "reconnect": True},
@@ -308,7 +310,8 @@ class CloseAnswerTests(StudioCase):
 
     def test_a_close_that_leaves_doubt_reconnects_nothing(self):
         doubtful = {**self.CLOSED, "save_status": status("unsettled")}
-        with mock.patch.object(mcp, "tool_connect", return_value={"connected": True}) as connect:
+        with (mock.patch.object(mcp, "tool_connect", return_value={"connected": True}) as connect,
+              mock.patch.object(mcp.edit_owner, "read", return_value=mcp.edit_owner.View("closed"))):
             result = self.close(copy.deepcopy(doubtful), reconnect=True)
             self.assertEqual((result["studio"], result["reconnected"]), (doubtful, False))
             self.assertIn("Observer reconnect skipped", result["note"])

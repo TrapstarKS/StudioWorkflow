@@ -25,7 +25,7 @@ import json as _json
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
-from . import packages, publication, studio_lifecycle, studio_session
+from . import bridge_ports, edit_owner, observer_save, packages, publication, studio_lifecycle, studio_session
 from .bridge import atomic_write, closed_marker as _closed_marker, is_link, lock_file
 from .packages import APIKeyError, CloudError
 from .progress import Progress
@@ -185,7 +185,14 @@ def _serialized(action):
         def run(workspace, place, *args, **kwargs):
             try:
                 with studio_lifecycle.operation(workspace, place, action) as current:
-                    result = function(workspace, place, *args, **kwargs)
+                    if action == "save" and studio_lifecycle.blocks_studio_save(current.data):
+                        result = observer_save.previous_unconfirmed(place)
+                    elif action == "close" and studio_lifecycle.blocks_studio_save(current.data):
+                        result = {"place": place, "pids": [], "state": "not_saved", "safe_to_close": False,
+                                  **_problem(_ReceiptUnconfirmed("Previous save unconfirmed. No save or close sent."),
+                                             "closing")}
+                    else:
+                        result = function(workspace, place, *args, **kwargs)
                     current.finish(result)
                     return result
             except studio_lifecycle.Busy as error:
@@ -194,7 +201,8 @@ def _serialized(action):
                 return {"place": place, "place_id": workspace.config["places"][place]["place_id"],
                         "state": "opening" if opening else "busy", "lifecycle": details,
                         "code": "studio_busy", "phase": details.get("phase", action),
-                        "message": str(error), "retryable": True, "action": "Check studio lifecycle status.",
+                        "message": str(error), "retryable": not details.get("unconfirmed_receipt"),
+                        "action": "Check studio lifecycle status.",
                         "next": _next(place) if opening else "Check studio lifecycle status."}
         return run
     return decorate
@@ -220,7 +228,25 @@ def _new_plugin(workspace, place, previous, launched):
             or not row["heartbeat"] or row["heartbeat"] <= max(launched, _closed_at(workspace, place))
             or not 0 <= time.time() - row["heartbeat"] < PLUGIN_FRESH_SECONDS):
         return None
+    if row["complete"] and hasattr(workspace, "database"):
+        owner = edit_owner.read(workspace, place)
+        if (not owner.ready or owner.source != edit_owner.PLUGIN or owner.identity[0] != row["session"]
+                or owner.identity[3] <= launched):
+            return None
     return "ready" if row["complete"] else "plugin_ready"
+
+
+def _opening_session(workspace, place):
+    if not hasattr(workspace, "database"):
+        return None
+    from . import mcp
+    try:
+        game = mcp.Game(workspace.root)
+        if game.config != workspace.config:
+            raise ValueError("Workspace configuration changed.")
+        return mcp.open_guard(game, place)
+    except mcp.ToolError as error:
+        raise ValueError(str(error)) from error
 
 
 @_serialized("open")
@@ -229,6 +255,9 @@ def open_place(workspace, place, *, progress=None):
     place_id = workspace.config["places"][place]["place_id"]
     try:
         studio_lifecycle.phase(workspace, place, "locating_studio")
+        owner = _opening_session(workspace, place)
+        if owner and owner.ready:
+            return {"place": place, "place_id": place_id, "pids": [], "state": "already_open", **owner.public()}
         cached = _cached_title(workspace, place_id)
         title = place_window_title(workspace, place_id)
         pids = studio_pids(place_id, title)
@@ -239,13 +268,13 @@ def open_place(workspace, place, *, progress=None):
             return {"place": place, "place_id": place_id, "state": "already_open", "pids": pids,
                     "note": "Studio may already have this place open. No second session was launched.",
                     "next": _next(place)}
-        return _launch_place(workspace, place, place_id, progress, title=title)
+        return _launch_place(workspace, place, place_id, progress, title=title, owner=owner)
     except _INSPECTION_ERRORS as error:
         phase = studio_lifecycle.status(workspace, place).get("phase", "open")
         return {"place": place, "place_id": place_id, "state": "failed", **_problem(error, phase)}
 
 
-def _launch_place(workspace, place, place_id, progress, *, title=None):
+def _launch_place(workspace, place, place_id, progress, *, title=None, owner=None):
     with Progress("studio-open", place, progress) as report:
         def update(phase, **fields):
             studio_lifecycle.phase(workspace, place, phase)
@@ -267,8 +296,14 @@ def _launch_place(workspace, place, place_id, progress, *, title=None):
         if guard:
             guard.title = title
             guard.place_id = place_id
+        if guard or owner is not None:
             if studio_pids(place_id, title):
                 return {**result, "state": "already_open"}
+        current = _opening_session(workspace, place)
+        if current and current.ready:
+            return {**result, "state": "already_open", **current.public()}
+        if current != owner:
+            raise ValueError(edit_owner.WAIT)
         update("launching")
         started = time.monotonic()
         launched = time.time()
@@ -539,7 +574,19 @@ def save_status(workspace, place, *, proof=False, timeout=None):
             "safe_to_close": safe, "script_edits": edits, "note": _SAVE_NOTES[edits]}
 
 
-def latest_saved_version(key, place_id, published=False):
+def latest_saved_version(key, place_id, published=False, *, proof_reader=None):
+    if proof_reader is not None:
+        if published:
+            raise ValueError("Content inspection expects a saved version")
+        listing = proof_reader.metadata(Request(f"{packages.ASSETS_API}/assets/{place_id}/versions?maxPageSize=1",
+                                                headers={"x-api-key": key}))
+        versions = listing.get("assetVersions")
+        if not isinstance(versions, list) or len(versions) != 1 or not isinstance(versions[0], dict):
+            raise ValueError("No unique latest version")
+        path = versions[0].get("path")
+        if not isinstance(path, str) or not re.fullmatch(rf"assets/{place_id}/versions/[1-9][0-9]{{0,15}}", path):
+            raise ValueError("Saved version identity mismatch")
+        return int(path.rsplit("/", 1)[1])
     params = {"maxPageSize": 50}
     seen = set()
     while True:
@@ -1148,6 +1195,19 @@ def _baseline(workspace, place, access, selection):
         return None
 
 
+def _lost_save_route(workspace, place):
+    if not hasattr(workspace, "database"):
+        return None
+    try:
+        # The active lifecycle operation pins the Edit inventory across read-only probes.
+        observer_save.require_studio_route(workspace, place)
+    except (_StudioUnsafe, *_INSPECTION_ERRORS, AttributeError, IndexError, TypeError):
+        return {"place": place, "via": "studio-mcp", "state": "unconfirmed", "code": "save_unconfirmed",
+                "receipt_confirmed": False, "safe_to_close": False, "retryable": False,
+                "note": "Cannot verify the original Edit session. Do not repeat the save or close Studio."}
+    return None
+
+
 def _confirm_save(workspace, place, result, proof, sent, access, selection, wait, advance):
     original, before = proof
     if result["state"] in ("saved", "nothing_new"):
@@ -1159,10 +1219,10 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
                     or version is not None and (type(version) is not int or version < minimum)):
                 raise _StudioUnsafe("Inconsistent save version.")
         except (_StudioUnsafe, *_INSPECTION_ERRORS):
-            return {"place": place, "state": "unconfirmed", "via": "studio-mcp", "code": "invalid_save_receipt",
-                    "message": "Cannot verify the receipt against the original session and version.",
-                    "phase": "saving", "retryable": False, "action": "Check studio action=saved before retrying."}
-        return result
+            result = {"place": place, "state": "unconfirmed", "via": "studio-mcp", "code": "invalid_save_receipt",
+                      "message": "Cannot verify the receipt against the original session and version.",
+                      "phase": "saving", "retryable": False, "action": "Check studio action=saved before retrying."}
+        return _lost_save_route(workspace, place) or result
     if (result.get("code") != "save_unconfirmed" or before["script_edits"] != "pending"
             or before["created_at"] > sent or before["last_edit_at"] > sent):
         return result
@@ -1178,10 +1238,14 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
                 break
             if delay:
                 time.sleep(delay)
+            if lost := _lost_save_route(workspace, place):
+                return lost
             remaining = deadline - time.monotonic()
             if remaining < 0.1:
                 break
             after = save_status(workspace, place, proof=True, timeout=min(4, remaining))
+            if lost := _lost_save_route(workspace, place):
+                return lost
             if (after["last_edit_at"] != before["last_edit_at"] or after["script_edits"] == "unsettled"
                     or type(after["latest_version"]) is not int):
                 break
@@ -1209,6 +1273,8 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
                 selection.verify(workspace, place)
             else:
                 _require_session(workspace, place, original)
+                if lost := _lost_save_route(workspace, place):
+                    return lost
                 remaining = deadline - time.monotonic()
                 if remaining < 0.1:
                     break
@@ -1218,6 +1284,8 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
                                ("latest_version", "last_edit_at", "created_at", "script_edits"))):
                     break
                 _require_session(workspace, place, original)
+            if lost := _lost_save_route(workspace, place):
+                return lost
             if time.monotonic() > deadline:
                 break
             evidence = {"previous_version": before["latest_version"], "receipt_confirmed": False,
@@ -1230,13 +1298,33 @@ def _confirm_save(workspace, place, result, proof, sent, access, selection, wait
                     **evidence}
     except (_StudioUnsafe, *_INSPECTION_ERRORS) as error:
         issue = _problem(error, "confirming_saved_version")
-        return {**result, "phase": issue["phase"], "proof_error": issue["code"]}
-    return result
+        result = {**result, "phase": issue["phase"], "proof_error": issue["code"]}
+    return _lost_save_route(workspace, place) or result
+
+
+def _observer_started(record, port):
+    pid = record["pid"]
+    if os.name == "nt":
+        image = "studioworkflow-tc.exe"
+        if str(record.get("exe")).lower() != image or bridge_ports._owner(port).get("pid") != pid:
+            return None
+        try:
+            with _windows_process(pid, image) as ticks:
+                return ticks / 1e7 - 11644473600
+        except _StudioUnsafe:
+            return None
+    if sys.platform == "darwin":
+        from .mac_process import process_identity
+        name, created = process_identity(pid) or (None, None)
+        if name == record.get("exe") == "studioworkflow-tc":
+            return created
+    return None
 
 
 @_serialized("save")
-def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selection=None, autosave_wait=None):
-    """Never publishes. Prefer StudioMCP, then the Mac file menu or a Team Create autosave.
+def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selection=None, autosave_wait=None,
+               calls=None):
+    """Never publishes. An active Team Create observer owns its own save, with no Studio fallback.
 
     A Studio in Edit with save_place is asked once. A missing receipt permits only read-only
     version checks. `wait` bounds the Mac menu save and never makes a
@@ -1252,6 +1340,12 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
         raise ValueError("Studio save needs a finite, non-negative autosave wait")
     with Progress("studio-save", place, progress) as report, ExitStack() as stack:
         place_id = workspace.config["places"][place]["place_id"]
+        if _selection is None and hasattr(workspace, "database"):
+            result = observer_save.try_save(workspace, place, notes, report, _observer_started, calls)
+            if result is not None:
+                with suppress(OSError, ValueError):
+                    report.update(result["state"], via=observer_save.VIA)
+                return result
         studio_lifecycle.phase(workspace, place, "connecting_studio_mcp")
         report.update("connecting_studio_mcp")
         try:
@@ -1263,13 +1357,21 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
         saved = None
         if access is not None:
             proof = _baseline(workspace, place, access, _selection) if wait else None
-            guard = (lambda: _selection.verify(workspace, place)) if _selection else None
-            if proof and not _selection:
-                guard = lambda: _require_session(workspace, place, proof[0])
+            def guard():
+                if _selection:
+                    _selection.verify(workspace, place)
+                elif proof:
+                    _require_session(workspace, place, proof[0])
+                if hasattr(workspace, "database"):
+                    observer_save.require_studio_route(workspace, place)
+                if calls and calls.gave_up():
+                    raise _StudioUnsafe("Save cancelled.")
             sent = None
 
             def advance(phase, **fields):
                 nonlocal sent
+                if phase == "saving" and hasattr(workspace, "database"):
+                    observer_save.require_studio_route(workspace, place)
                 studio_lifecycle.phase(workspace, place, phase)
                 report.update(phase, **fields)
                 if phase == "saving":
@@ -1277,6 +1379,9 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
 
             try:
                 saved = mcp_save(place, place_id, notes, progress=advance, before_save=guard, _access=access)
+                if sent is not None or (saved and saved.get("state") in ("saved", "nothing_new", "unconfirmed")):
+                    if lost := _lost_save_route(workspace, place):
+                        return lost
             except _StudioUnsafe as error:
                 if _selection:
                     raise
@@ -1355,6 +1460,8 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
         report.update("saving", via="file_menu")
         access.verify()
         selection.verify(workspace, place)
+        if hasattr(workspace, "database"):
+            observer_save.require_studio_route(workspace, place)
         attempted = True
         if _mac_action("save", selection.window) != "clicked":
             raise RuntimeError("Unknown menu response")
@@ -1366,6 +1473,8 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
             if type(after) is int and after > before:
                 access.verify()
                 selection.verify(workspace, place)
+                if hasattr(workspace, "database"):
+                    observer_save.require_studio_route(workspace, place)
                 return {**result, "state": "saved", "version": after}
     except (_StudioUnsafe, *_INSPECTION_ERRORS) as error:
         if not attempted:
@@ -1397,10 +1506,13 @@ def wait_for_autosave(workspace, place, wait=300):
     return result
 
 
-def download_place(key, place_id, version):
+def download_place(key, place_id, version, *, proof_reader=None):
     """Open Cloud asset delivery; the key needs legacy-asset:manage."""
-    info = packages.call(Request(f"https://apis.roblox.com/asset-delivery-api/v1/assetId/{place_id}/version/{version}",
-                                 headers={"x-api-key": key}))
+    request = Request(f"https://apis.roblox.com/asset-delivery-api/v1/assetId/{place_id}/version/{version}",
+                      headers={"x-api-key": key})
+    if proof_reader is not None:
+        return proof_reader.place(proof_reader.metadata(request)["location"])
+    info = packages.call(request)
     with urlopen(info["location"], timeout=300, context=packages.tls_context()) as response:
         data = response.read()
     if data[:2] == b"\x1f\x8b":
@@ -1827,8 +1939,12 @@ class _Window:
     title: str
 
 
-@contextmanager
 def _windows_studio(pid):
+    return _windows_process(pid, FocusGuard.STUDIO)
+
+
+@contextmanager
+def _windows_process(pid, image):
     api = _win32()
     handle = api.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
     if not handle:
@@ -1838,7 +1954,7 @@ def _windows_studio(pid):
         path = api.ctypes.create_unicode_buffer(size.value)
         times = [api.wintypes.FILETIME() for _ in range(4)]
         if (not api.kernel32.QueryFullProcessImageNameW(handle, 0, path, api.ctypes.byref(size))
-                or ntpath.basename(path.value).lower() != FocusGuard.STUDIO
+                or ntpath.basename(path.value).lower() != image
                 or not api.kernel32.GetProcessTimes(handle, *map(api.ctypes.byref, times))
                 or api.kernel32.WaitForSingleObject(handle, 0) != WAIT_TIMEOUT):
             raise _StudioUnsafe("Studio process changed or is inaccessible. Check the open place.")
@@ -2161,6 +2277,10 @@ def close_place(workspace, place, wait=45, *, progress=None):
         try:
             advance("locating_studio")
             place_id = workspace.config["places"][place]["place_id"]
+            if hasattr(workspace, "database"):
+                owner = edit_owner.studio_route(workspace, place)
+                with studio_lifecycle.operation(workspace, place, "close") as operation:
+                    operation.studio_view = owner
             original = _session(workspace, place)
             cached = _cached_title(workspace, place_id)
             title = place_window_title(workspace, place_id)
@@ -2230,6 +2350,8 @@ def close_place(workspace, place, wait=45, *, progress=None):
                 access.mcp.deadline = time.monotonic() + MCP_TIMEOUT_SECONDS
             access.verify()
             selection.verify(workspace, place)
+            if hasattr(workspace, "database") and edit_owner.studio_route(workspace, place) != owner:
+                raise _StudioUnsafe(edit_owner.WAIT)
             terminate(target)
             advance("waiting_for_exit", attempt=1, timeout_seconds=wait)
             if _wait_for_exit(workspace, place, selection, wait, report):

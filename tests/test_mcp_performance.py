@@ -87,7 +87,7 @@ class PidAliveTests(unittest.TestCase):
             self.assertFalse(mcp.pid_alive(5))
 
     @unittest.skipUnless(os.name == "nt", "Windows process API")
-    def test_windows_access_denied_counts_only_if_the_process_is_still_running(self):
+    def test_windows_snapshot_omits_exited_process_held_open(self):
         child = subprocess.Popen([sys.executable, "-c", "pass"])
         child.wait()  # exited, but Popen's open handle keeps the process object alive
         # A Windows process snapshot can lag the signaled handle by a few milliseconds.
@@ -96,11 +96,23 @@ class PidAliveTests(unittest.TestCase):
             time.sleep(0.015)
         self.assertFalse(mcp._windows_pid_listed(child.pid))
         self.assertTrue(mcp._windows_pid_listed(os.getpid()))
-        # Same as OpenProcess on another account's process, running or exited.
-        with mock.patch.object(mcp._kernel32, "OpenProcess", return_value=None), \
-                mock.patch.object(mcp.ctypes, "get_last_error", return_value=5):
-            self.assertFalse(mcp.pid_alive(child.pid))  # not listed either
-            self.assertTrue(mcp.pid_alive(os.getpid()))
+
+    def test_windows_access_denied_uses_in_process_snapshot(self):
+        from test_sw161_process_identity import listing, windows
+
+        api = windows(self)
+
+        def denied(*args):
+            api.ctypes.get_last_error.return_value = 5  # ERROR_ACCESS_DENIED
+            return 0
+
+        api.kernel32.OpenProcess.side_effect = denied
+        with mock.patch.object(mcp.subprocess, "run", side_effect=AssertionError("no tasklist")):
+            # Only ERROR_NO_MORE_FILES (18) proves absence. ERROR_PARTIAL_COPY (299) does not.
+            for pid, end_error, expected in ((44, 299, True), (44, 18, False), (80, 18, True)):
+                with self.subTest(pid=pid, end_error=end_error):
+                    listing(api, [(80, "listed.exe")], error=end_error)
+                    self.assertIs(mcp.pid_alive(pid), expected)
 
 
 class Health(BaseHTTPRequestHandler):

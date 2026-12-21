@@ -606,10 +606,11 @@ class StatusAdviceTests(unittest.TestCase):
         reason = "Observer heartbeat expired (Team Create observer last seen 2 min ago in Edit mode)"
         sync = {"state": "offline", "reason": reason, "heartbeat_age_seconds": 140.0}
         place = self.place({"state": "live", "mode": "edit", "scripts": 12}, sync)
-        self.assertEqual(place["connection"], "team-create-observer")
+        self.assertEqual(place["connection"], "none")
+        self.assertFalse(place["instance_api"])
         self.assertEqual(place["sync"], sync)
-        for said in ("observer process is live", "has not heard from it", "disconnect, then connect",
-                     "only when no other session uses it", "Never use take_over"):
+        for said in ("observer process is live", "has not heard from it", "Keep the observer running",
+                     "Never use take_over"):
             self.assertIn(said, place["next"])
         self.assertNotIn("It reports", place["next"])
         failing = self.place({"state": "live", "bridge_error": "connection refused"}, sync)

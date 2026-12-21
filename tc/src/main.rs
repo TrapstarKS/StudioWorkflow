@@ -10,6 +10,7 @@ mod paths;
 #[cfg(test)]
 mod play;
 mod protocol;
+mod save;
 
 use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
@@ -167,6 +168,7 @@ impl Status {
         let value = json!({
             "alias": alias, "place_id": place, "pid": std::process::id(), "started": now(),
             "lifetime_lock": true, "version": OBSERVER_VERSION, "offline_reads": true,
+            "save_version": true,
             // with pid and started, lets the MCP server spot a reused PID
             "exe": std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
             "mode": if read_only { "read-only" } else { "edit" }, "state": "starting",
@@ -202,7 +204,15 @@ impl Status {
             self.set("last_error", json!(reason));
         }
         self.set("collaborators", json!([]));
-        self.write(true);
+        // A reader can briefly prevent replacement of the status file on Windows.
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.persist() {
+                break;
+            }
+        }
         self.event(&format!("exit_reason={reason} exit_code={code}"));
         code
     }
@@ -215,16 +225,22 @@ impl Status {
         if !force && !self.due() {
             return;
         }
+        self.persist();
+    }
+
+    fn persist(&mut self) -> bool {
         self.value["updated"] = json!(now());
+        self.written = Instant::now();
         let temporary = self.file.with_extension(format!("{}-{}.tmp", std::process::id(), self.value["updated"]));
         if let Ok(mut file) = File::create_new(&temporary) {
             let wrote = serde_json::to_vec_pretty(&self.value).is_ok_and(|bytes| file.write_all(&bytes).is_ok());
             drop(file);
-            if !wrote || fs::rename(&temporary, &self.file).is_err() {
-                let _ = fs::remove_file(temporary);
+            if wrote && fs::rename(&temporary, &self.file).is_ok() {
+                return true;
             }
+            let _ = fs::remove_file(temporary);
         }
-        self.written = Instant::now();
+        false
     }
 }
 
@@ -301,6 +317,16 @@ fn ended(reason: &str) -> Ended {
 }
 
 impl Session {
+    fn pending_end(&mut self) -> Option<Ended> {
+        if matches!(self.client.state, State::Live) && self.client.has_events() {
+            self.client.poll(&mut self.doc, Duration::from_millis(20));
+        }
+        match &self.client.state {
+            State::Ended(reason) => Some(ended(reason)),
+            _ => None,
+        }
+    }
+
     fn pump(&mut self, budget: Duration) -> Option<Ended> {
         let events = std::mem::take(&mut self.doc.bridge_events);
         if !events.is_empty() {
@@ -368,6 +394,7 @@ struct Observer {
     pause_until: Option<Instant>,
     read_only: bool,
     api_writable: bool,
+    save_ready: bool,
 }
 
 fn api_write_ready(heartbeat: &Value) -> bool {
@@ -517,22 +544,33 @@ impl Observer {
 
     #[cfg(test)]
     fn heartbeat(&mut self, session: &mut Session, status: &mut Status, stop: &Path) -> Result<Option<Ended>, Failure> {
-        self.poll_bridge(session, status, stop, None)
+        self.poll_bridge(session, status, stop, None, &mut save::Saves::default())
     }
 
     fn poll_bridge(&mut self, session: &mut Session, status: &mut Status, stop: &Path,
-                   reads: api::Reads<'_>) -> Result<Option<Ended>, Failure> {
+                   reads: api::Reads<'_>, saves: &mut save::Saves) -> Result<Option<Ended>, Failure> {
         let started = Instant::now();
         let bridge = &mut self.bridge;
         let response = api::exchange(reads, session, || {
             bridge.post("/heartbeat", json!({ "operation_chunks": true, "package_exports": false }))
         })?;
+        if !save::same_owner(&response, bridge.place_id(), bridge.session(), bridge.epoch()) {
+            self.api_writable = false;
+            self.save_ready = false;
+            return Err(Failure::Paused(1.0));
+        }
         self.last_heartbeat = started;
-        self.api_writable = api_write_ready(&response);
+        self.api_writable = self.initialized && api_write_ready(&response)
+            && response["epoch"].as_u64() == Some(bridge.epoch()) && response["operations"].is_array();
+        self.save_ready = self.api_writable && save::clean_heartbeat(&response, bridge.epoch());
+        if !self.save_ready {
+            // The bridge already delivered this batch. End the save before handling it normally.
+            saves.interrupt("sync_pending");
+        }
         if let Some(issues) = response.get("sync_issues").and_then(Value::as_array) {
             status.set("sync_issues", Value::Array(issues.clone()));
         }
-        if response.get("outbound_paused") == Some(&Value::Bool(true)) || response["restart_required"] == true {
+        if !self.api_writable {
             return Ok(None);
         }
         for operation in response.get("operations").and_then(Value::as_array).cloned().unwrap_or_default() {
@@ -597,17 +635,21 @@ impl Observer {
             }
             _ => ("rejected", "Script identity or path changed".to_string()),
         };
+        if let Some(end) = ended_during {
+            // /disconnect leaves the delivered operation uncertain for the next snapshot.
+            status.event("source_write=uncertain");
+            status.set("last_write", json!({ "path": path, "outcome": "uncertain", "message": message, "at": now() }));
+            return Ok(Some(end));
+        }
         status.event(&format!("source_write={outcome}"));
         status.set("last_write", json!({ "path": path, "outcome": outcome, "message": message, "at": now() }));
-        if ended_during.is_none() {
-            self.send_changes(session, true, reads)?;
-        }
+        self.send_changes(session, true, reads)?;
         let bridge = &mut self.bridge;
         api::exchange(reads, session, || bridge.post(
             "/operation/result",
             json!({ "id": id, "outcome": outcome, "details": { "message": message, "write_attempted": write_attempted } }),
         ))?;
-        Ok(ended_during)
+        Ok(None)
     }
 }
 
@@ -634,6 +676,9 @@ fn commit(session: &mut Session, r: Ref, source: &str, path: &str, stop: &Path) 
 
 // `source` must already have gone out as a draft through `pump`
 fn confirm_source(session: &mut Session, r: Ref, source: &str, stop: Option<&Path>) -> (&'static str, String, Option<Ended>) {
+    if stop.is_some_and(stopping) {
+        return ("rejected", "Stopped before confirmation".into(), Some(Ended::Stopped));
+    }
     if session.client.commit_draft(&session.doc, r, false).is_err() {
         session.client.discard_draft(&mut session.doc, r);
         return ("rejected", "Team Create refused the commit".into(), None);
@@ -644,7 +689,7 @@ fn confirm_source(session: &mut Session, r: Ref, source: &str, stop: Option<&Pat
             return ("rejected", "Team Create session ended during the write".into(), Some(end));
         }
         if stop.is_some_and(stopping) {
-            break;
+            return ("rejected", "Stopped during confirmation".into(), Some(Ended::Stopped));
         }
         match session.client.has_draft(&session.doc, r) {
             Some((_, true, _)) => {
@@ -670,9 +715,11 @@ fn confirm_source(session: &mut Session, r: Ref, source: &str, stop: Option<&Pat
 
 // --- main loop ---
 
-fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop: &Path, api: Option<&api::Api>) -> Ended {
+fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop: &Path,
+       api: Option<&api::Api>, saves: &mut save::Saves) -> Ended {
     let mut joined = Instant::now();
     let mut failures = 0u32;
+    let mut renew = false;
     let mut last_flush = Instant::now();
     status.set("state", json!("live"));
     status.set("joined", json!(now()));
@@ -681,6 +728,7 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
     status.write(true);
     observer.pause_until = None;
     observer.api_writable = false;
+    observer.save_ready = false;
     loop {
         if stopping(stop) {
             return Ended::Stopped;
@@ -703,6 +751,14 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
                 }
                 if !observer.initialized {
                     observer.api_writable = false;
+                    if renew {
+                        if let Some(end) = session.pending_end() {
+                            return Ok(Some(end));
+                        }
+                        observer.bridge.new_session();
+                        status.session(&observer.bridge);
+                        renew = false;
+                    }
                     let count = observer.send_snapshot(session, api.map(|a| (a, joined)))?;
                     joined = Instant::now();
                     status.event(&format!("snapshot sent: {count} scripts"));
@@ -715,11 +771,17 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
                     last_flush = Instant::now();
                 }
                 if heartbeat_due {
-                    return observer.poll_bridge(session, status, stop, reads);
+                    return observer.poll_bridge(session, status, stop, reads, saves);
                 }
                 Ok(None)
             })();
 
+            if result.is_err() {
+                saves.interrupt("bridge_unavailable");
+                if let Some(end) = session.pending_end() {
+                    return end;
+                }
+            }
             match result {
                 Ok(Some(end)) => return end,
                 Ok(None) => {
@@ -735,12 +797,11 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
                     failures += 1;
                     observer.initialized = false;
                     // No request was attempted on a failed preflight. Keep the original session fence.
-                    if !offline {
+                    if !offline && !renew {
                         let bridge = &mut observer.bridge;
-                        let _ = api::exchange(api.map(|a| (a, joined)), session,
-                                              || bridge.post_quiet("/disconnect", json!({})));
-                        observer.bridge.new_session();
-                        status.session(&observer.bridge);
+                        api::exchange(api.map(|a| (a, joined)), session, || bridge.release());
+                        // Keep the old identity until a replacement snapshot can actually start.
+                        renew = true;
                     }
                     let message = match error {
                         Failure::Transport(_) => "bridge_unreachable",
@@ -764,8 +825,9 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
             if stopping(stop) {
                 return Ended::Stopped;
             }
+            saves.advance(session, observer, status, stop);
             api.drain(session, observer.read_only || !observer.api_writable, joined,
-                      ready.then_some(observer.last_heartbeat));
+                      ready.then_some(observer.last_heartbeat), saves);
             if let State::Ended(reason) = &session.client.state {
                 return ended(reason);
             }
@@ -830,6 +892,24 @@ fn main() {
     std::process::exit(code);
 }
 
+fn active_plugin(health: &Value, alias: &str, place: u64) -> bool {
+    let row = &health["status"][alias];
+    health["ok"] == true && row["place"] == alias
+        && row.get("place_id").is_none_or(|id| id.as_u64() == Some(place))
+        && row["protocol_version"] == 3 && row["observer_version"].is_null()
+        && row["plugin_version"].as_str().is_some_and(|v| !v.is_empty())
+        && matches!(row["state"].as_str(), Some("ready" | "refreshing" | "play" | "restart_required"))
+        && row["heartbeat_age_seconds"].as_f64().is_some_and(|age| age >= 0.0)
+}
+
+fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
+    status.set("session", json!(bridge.session()));
+    status.set("epoch", json!(bridge.epoch()));
+    let code = status.finish("handed-over-to-studio", "duplicate_login", EXIT_STUDIO_TOOK_OVER);
+    bridge.release();
+    code
+}
+
 fn observe(options: Options, workspace: Workspace, session_tag: String, status: &mut Status) -> i32 {
     let universe = match options.universe.map(Ok).unwrap_or_else(|| universe_of(workspace.place_id, &workspace.state)) {
         Ok(u) => u,
@@ -863,18 +943,24 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         pause_until: None,
         read_only: options.read_only,
         api_writable: false,
+        save_ready: false,
     };
     let mode = if options.read_only { Mode::ReadOnly } else { Mode::Edit };
     let drafts = workspace.state.join("tc-drafts").join(workspace.place_id.to_string());
     let mut retry = 0u32;
+    let mut saves = save::Saves::default();
 
     let code = loop {
         if stopping(&stop) {
             break 0;
         }
-        if (!options.take_over || retry > 0)
-            && kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()).is_some()
-        {
+        let occupied = (!options.take_over || retry > 0)
+            && (observer.bridge.health().is_some_and(|h| active_plugin(&h, &options.alias, workspace.place_id))
+                || kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()).is_some());
+        if stopping(&stop) {
+            break 0;
+        }
+        if occupied {
             return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN);
         }
         let end = match join(universe, workspace.place_id, mode, drafts.clone(), status, &stop) {
@@ -885,15 +971,21 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 observer.initialized = false;
                 observer.bridge.new_session();
                 status.session(&observer.bridge);
-                run(&mut session, &mut observer, status, &stop, api.as_ref())
+                let end = run(&mut session, &mut observer, status, &stop, api.as_ref(), &mut saves);
+                saves.disconnected();
+                end
             }
             Err(end) => end,
         };
-        let _ = observer.bridge.post_quiet("/disconnect", json!({}));
+        let end = if stopping(&stop) { Ended::Stopped } else { end };
         match end {
-            Ended::Stopped => break 0,
-            Ended::StudioTookOver => break EXIT_STUDIO_TOOK_OVER,
+            Ended::Stopped => {
+                observer.bridge.release();
+                break 0;
+            }
+            Ended::StudioTookOver => return handover(status, &mut observer.bridge),
             Ended::Lost(reason) => {
+                observer.bridge.release();
                 retry += 1;
                 let wait = Duration::from_secs((5 * 2u64.pow(retry.min(4))).min(60));
                 status.event(&format!("{reason} retry_in={}s", wait.as_secs()));
@@ -912,9 +1004,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
     };
     let _ = std::fs::remove_file(&stop);
     let signal = SIGNAL.load(Ordering::Relaxed);
-    if code == EXIT_STUDIO_TOOK_OVER {
-        status.finish("handed-over-to-studio", "duplicate_login", code)
-    } else if signal != 0 {
+    if signal != 0 {
         status.set("signal", json!(signal));
         status.finish("stopped", "signal", 128 + signal)
     } else {

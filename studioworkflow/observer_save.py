@@ -1,0 +1,385 @@
+"""One save on the observer's existing Edit connection. A receipt identifies a version only."""
+
+from contextlib import closing, suppress
+from dataclasses import dataclass, field
+import http.client
+import json
+import os
+import re
+import socket
+import sqlite3
+import stat
+import time
+import uuid
+
+from . import bridge, bridge_ports, edit_owner, installation, studio_lifecycle
+from .config import MAX_PLACE_ID, read_config
+
+
+VIA = "team-create"
+_TERMINAL = ("studio-open", "stopped", "handed-over-to-studio", "exited")
+_UPDATE = "Update StudioWorkflow and its studioworkflow-tc binary together. Coordinate a restart with the session owner."
+_INSPECT = "Inspect status, sync and history. No automatic retry, disconnect or switch to Studio."
+_UNKNOWN = "A save may have occurred. Do not resend or close. Inspect studio action=saved with paths or targets."
+_ACTIONS = {
+    "observer_update_required": _UPDATE,
+    "unsupported_notes": "Team Create save does not accept notes.",
+    "sync_pending": "Inspect changes and wait_synced. Resolve held, pending or unconfirmed writes before saving.",
+    "previous_save_unconfirmed": _UNKNOWN,
+}
+_MAX_REPLY = 8192
+_QUEUE_SECONDS = 1.5
+_RESPONSE_SECONDS = 45  # Observer operation and HTTP limits are 35 s and 41 s from TCP accept.
+
+
+def observer_port(status, bridge_port=None):
+    port = status.get("api_port")
+    return port if (status.get("state") == "live" and type(port) is int
+                    and 1 <= port <= 65535 and port != bridge_port) else None
+
+
+def headers(key):
+    return {"X-Studio-Workflow-Key": key, "Content-Type": "application/json"}
+
+
+def _answer(place, state, code=None, version=None):
+    saved = state == "saved"
+    result = dict(place=place, via=VIA, state=state, ok=saved, receipt_confirmed=saved,
+                  retryable=False, safe_to_close=False, instance_edits_verified=False)
+    if saved:
+        result.update(version=version, next="Use studio action=saved with this version and paths or targets to check content.")
+    else:
+        result.update(code=code, action=_UNKNOWN if state == "unconfirmed" else _ACTIONS.get(code, _INSPECT))
+    return result
+
+
+def previous_unconfirmed(place):
+    return _answer(place, "blocked", "previous_save_unconfirmed")
+
+
+def confirmed(result, place):
+    return (isinstance(result, dict) and result.get("via") == VIA and result.get("place") == place
+            and result.get("state") == "saved" and result.get("instance_edits_verified") is False
+            and result.get("receipt_confirmed") is True and result.get("ok") is True
+            and result.get("retryable") is False and result.get("safe_to_close") is False
+            and type(result.get("version")) is int and 0 < result["version"] < 2**64
+            and not result.keys() & {"proof", "code", "error"})
+
+
+def answer(place, result):
+    if confirmed(result, place):
+        return _answer(place, "saved", version=result["version"])
+    if (result.get("state") in ("failed", "blocked", "unconfirmed") and result.get("place") == place
+            and result.get("receipt_confirmed") is False and result.get("ok") is False
+            and result.get("retryable") is False and result.get("safe_to_close") is False
+            and "version" not in result and isinstance(result.get("code"), str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", result["code"])):
+        return _answer(place, result["state"], result["code"])
+    return _answer(place, "unconfirmed", "invalid_save_receipt")
+
+
+def _unique(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError
+    return row
+
+
+def _receipt(place, response, expected):
+    if (response.status != 200 or response.getheader("Transfer-Encoding") is not None
+            or response.getheader("Content-Encoding") is not None
+            or response.getheader("Content-Type", "").split(";")[0].strip().lower() != "application/json"
+            or not re.fullmatch(r"[1-9][0-9]{0,3}", response.getheader("Content-Length", ""))
+            or not 0 < int(response.getheader("Content-Length")) <= _MAX_REPLY):
+        raise ValueError
+    size = int(response.getheader("Content-Length"))
+    raw = response.read(size)
+    if len(raw) != size:
+        raise ValueError
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    if (not isinstance(data, dict) or data.get("via") != VIA or data.get("retryable") is not False
+            or any(type(data.get(k)) is not type(v) or data[k] != v for k, v in expected.items())):
+        raise ValueError
+    state = data.get("state")
+    common = expected.keys() | {"state", "via", "receipt_confirmed", "retryable"}
+    if (state == "saved" and data.keys() == common | {"version"} and data["receipt_confirmed"] is True
+            and type(data["version"]) is int and 0 < data["version"] < 2**64):
+        return _answer(place, state, version=data["version"])
+    if (state in ("blocked", "failed", "unconfirmed") and data.keys() == common | {"code"}
+            and data["receipt_confirmed"] is False and isinstance(data["code"], str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", data["code"])):
+        return _answer(place, state, data["code"])
+    raise ValueError
+
+
+class _Blocked(ValueError):
+    pass
+
+
+def _held(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if bridge.is_link(path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise _Blocked("observer_lock_invalid")
+    with path.open("r+b") as stream:
+        try:
+            bridge.lock_file(stream, blocking=False)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def _owner(ws, place, operation):
+    """None permits the existing Studio route. A broken observer record never does."""
+    place_id = ws.config["places"][place]["place_id"]
+    if type(place_id) is not int or not 0 < place_id <= MAX_PLACE_ID:
+        raise _Blocked("invalid_place")
+    if bridge.is_link(ws.database):
+        raise _Blocked("index_unavailable")
+    with ws.connect() as db:
+        row = db.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
+    session = (row["session"], row["epoch"]) if row else None
+    generation = edit_owner.generation(row) if row else None
+    if ((row and not generation) or session != getattr(operation, "change_session", session)
+            or generation != getattr(operation, "edit_generation", generation)):
+        raise _Blocked("session_changed")
+    operation.edit_generation = generation
+    team = row and row["session"].startswith("tc")
+    try:
+        found = bridge._observer_record(ws.state, place, place_id)
+    except FileNotFoundError:
+        found = ()
+    if found is None:
+        raise _Blocked("observer_invalid")
+    locked = _held(ws.state / f"tc-{place}.observer.lock")
+    if not found or found[2]["state"] in _TERMINAL:
+        if team or locked or (not row and (found or (ws.state / f"tc-{place}.users").exists())):
+            raise _Blocked("observer_offline")
+        return None
+    record = found[2]
+    if record["state"] != "live" or record.get("mode") != "edit":
+        raise _Blocked("observer_not_edit")
+    if record.get("save_version") is not True:
+        raise _Blocked("observer_update_required")
+    if not locked or not team or (record["session"], record["epoch"]) != session:
+        raise _Blocked("session_changed")
+    return record
+
+
+@dataclass(frozen=True)
+class _Identity:
+    pid: int
+    started: float
+    created: float
+    port: int
+    session: str
+    epoch: int
+    snapshot: str
+    snapshot_at: float
+    operations: tuple
+    generation: str = field(repr=False)
+
+
+def _inspect(ws, place, record, process_started):
+    port = observer_port(record, ws.config["port"])
+    if (not port or record.get("bridge_error") is not None or record.get("sync_issues") != []
+            or record.get("last_error") is not None or (ws.state / f"tc-{place}.stop").exists()
+            or type(record.get("updated")) not in (int, float) or not 0 <= time.time() - record["updated"] < 5
+            or read_config(ws.root) != ws.config):
+        raise _Blocked("observer_not_ready")
+    created = process_started(record, port)
+    if (type(created) not in (int, float) or not 0 < created <= record["started"] <= record["updated"]
+            or ("process_started" in record and (type(record["process_started"]) not in (int, float)
+                                                 or record["process_started"] != created))):
+        raise _Blocked("observer_process_changed")
+    with ws.connect() as db:
+        db.execute("BEGIN")
+        current = ws.require_ready(db, place)
+        generation = edit_owner.generation(current)
+        if (not generation or current["protocol_version"] != 3 or current["unloaded"] or current["complete"] != 1
+                or current["session"] != record["session"] or current["epoch"] != record["epoch"]
+                or not re.fullmatch(re.escape(record["session"]) + r"-snap[1-9][0-9]{0,19}", current["snapshot_id"])
+                or not 0 < current["last_snapshot"] <= current["heartbeat"]
+                or not 0 <= time.time() - current["heartbeat"] < 5):
+            raise _Blocked("session_changed")
+        if ws.outbound_pause(db, place)["paused"] or ws._sync_issues(db, place, limit=1) or db.execute("""
+            SELECT 1 FROM operations WHERE place=?1 AND
+                (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed IS NOT 1))
+            UNION ALL SELECT 1 FROM autosync WHERE place=?1 AND state<>'synced'
+            UNION ALL SELECT 1 FROM leases WHERE place=?1
+            UNION ALL SELECT 1 FROM staging WHERE place=?1
+            UNION ALL SELECT 1 FROM scripts s WHERE s.place=?1 AND (
+                NOT EXISTS (SELECT 1 FROM file_bases b WHERE b.place=s.place AND b.path=s.path)
+                OR NOT EXISTS (SELECT 1 FROM file_identities i WHERE i.place=s.place AND i.path=s.path))
+            UNION ALL SELECT 1 FROM chunks WHERE place=?1 LIMIT 1""", (place,)).fetchone():
+            raise _Blocked("sync_pending")
+        ops = db.execute("SELECT max(rowid),max(completed_at) FROM operations WHERE place=?", (place,)).fetchone()
+        return _Identity(record["pid"], record["started"], created, port, current["session"], current["epoch"],
+                         current["snapshot_id"], current["last_snapshot"], tuple(ops), generation)
+
+
+def _mirror_stamp(ws, place, count, calls, queue_deadline=None):
+    """Catch edits during the content scan and connect without rereading sources on the observer queue."""
+    root = ws.root / "studio" / place / "Files"
+    for folder in (root.parent.parent, root.parent, root):
+        if bridge.is_link(folder):
+            raise _Blocked("sync_pending")
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        if count:
+            raise _Blocked("sync_pending") from None
+        return {}
+    stamps = {}
+    folders = [root]
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if calls and calls.gave_up():
+                    raise _Blocked("cancelled")
+                if queue_deadline is not None and time.monotonic() >= queue_deadline:
+                    raise _Blocked("queue_expired")
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise _Blocked("sync_pending")
+                if stat.S_ISDIR(info.st_mode):
+                    folders.append(entry.path)
+                elif entry.name.casefold().endswith(".luau"):
+                    if (len(stamps) >= count or not entry.name.endswith(".luau") or not stat.S_ISREG(info.st_mode)
+                            or info.st_size > bridge.MAX_RECORD_BYTES):
+                        raise _Blocked("sync_pending")
+                    stamps[entry.path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if len(stamps) != count:
+        raise _Blocked("sync_pending")
+    return stamps
+
+
+def _bridge_ready(ws, place):
+    health, _ = installation.probe_bridge(ws, 2, connect_timeout=0.3)
+    info = ((health or {}).get("status") or {}).get(place) or {}
+    age = info.get("heartbeat_age_seconds")
+    if (not health or health.get("ok") is not True or info.get("state") != "ready" or info.get("place") != place
+            or type(age) not in (float, int) or not 0 <= age < 5 or info.get("protocol_version") != 3
+            or type(info.get("scripts")) is not int or info["scripts"] < 0
+            or info.get("outbound_paused") is not False or info.get("restart_required") is not False
+            or info.get("sync_issues") != [] or type(info.get("sync_pending")) is not int or info["sync_pending"]):
+        raise _Blocked("bridge_not_ready")
+    return info["scripts"]
+
+
+def _interrupt(sock):
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+def _bind_studio(ws, place, operation):
+    current = edit_owner.studio_route(ws, place)
+    generation = current.identity[-1] if current.identity else None
+    if generation != operation.edit_generation or current != getattr(operation, "studio_view", current):
+        raise _Blocked("session_changed")
+    operation.studio_view = current
+
+
+def require_studio_route(ws, place):
+    with studio_lifecycle.operation(ws, place, "save") as operation:
+        if studio_lifecycle.blocks_studio_save(operation.data):
+            raise _Blocked("previous_save_unconfirmed")
+        if _owner(ws, place, operation) is not None:
+            raise _Blocked("session_changed")
+        _bind_studio(ws, place, operation)
+        if hasattr(operation, "check_batch"):
+            operation.check_batch()
+
+
+def try_save(ws, place, notes, progress, process_started, calls):
+    """Resolve once, before any Studio discovery. Never retry or fall through after selection."""
+    attempted = False
+    try:
+        with studio_lifecycle.operation(ws, place, "save") as operation:
+            if studio_lifecycle.blocks_studio_save(operation.data):
+                return previous_unconfirmed(place)
+            if getattr(operation.owner, "config", ws.config) != ws.config:
+                raise _Blocked("workspace_changed")
+            record = _owner(ws, place, operation)
+            if record is None:
+                _bind_studio(ws, place, operation)
+                return None
+            if operation.data.get("unconfirmed_receipt"):
+                return previous_unconfirmed(place)
+            if notes not in (None, ""):
+                raise _Blocked("unsupported_notes")
+            if calls and calls.gave_up():
+                raise _Blocked("cancelled")
+            progress.update("checking_observer")
+            identity = _inspect(ws, place, record, process_started)
+            if identity.generation != operation.edit_generation:
+                raise _Blocked("session_changed")
+            count = _bridge_ready(ws, place)
+            if calls and calls.gave_up():
+                raise _Blocked("cancelled")
+            mirror = _mirror_stamp(ws, place, count, calls)
+            with ws.path_batch():
+                changes = ws.changes(place)
+            if changes["inventory"]["state"] != "current" or changes["changes"]:
+                raise _Blocked("sync_pending")
+
+            def verify():
+                if hasattr(operation, "check_batch"):
+                    operation.check_batch()
+                current = _owner(ws, place, operation)
+                if not current or _inspect(ws, place, current, process_started) != identity:
+                    raise _Blocked("session_changed")
+                operation.verify_record()
+                if calls and calls.gave_up():
+                    raise _Blocked("cancelled")
+
+            expected = dict(place_id=ws.config["places"][place]["place_id"], session=identity.session,
+                            epoch=identity.epoch, request_id=uuid.uuid4().hex)
+            body = json.dumps({"op": "save_version", **expected}).encode()
+            operation.update("saving", via=VIA)
+            progress.update("saving", via=VIA)
+            with closing(http.client.HTTPConnection("127.0.0.1", identity.port, timeout=0.5)) as connection:
+                connection.auto_open = False
+                connection.set_debuglevel(0)
+                started = time.monotonic()
+                queue_deadline = started + _QUEUE_SECONDS
+                deadline = started + _RESPONSE_SECONDS
+                connection.connect()
+                sock = connection.sock
+                if calls:
+                    calls.on_give_up(lambda: _interrupt(sock))
+                try:
+                    auth = headers(bridge_ports.health_key(ws.state))
+                    if _mirror_stamp(ws, place, count, calls, queue_deadline) != mirror:
+                        raise _Blocked("sync_pending")
+                    del mirror
+                    verify()
+                    connection.response_class = lambda s, **kw: installation._health_response(s, deadline, **kw)
+                    if sock is None or connection.sock is not sock:
+                        raise _Blocked("observer_unavailable")
+                    remaining = queue_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _Blocked("queue_expired")
+                    sock.settimeout(remaining)
+                    attempted = True
+                    connection.request("POST", "/", body, auth)
+                    sock.settimeout(installation._remaining(deadline))
+                    with closing(connection.getresponse()) as response:
+                        result = _receipt(place, response, expected)
+                    installation._remaining(deadline)
+                finally:
+                    if calls:
+                        calls.on_give_up(lambda: None)
+            _bridge_ready(ws, place)
+            verify()
+            return result
+    except _Blocked as error:
+        if not attempted:
+            return _answer(place, "blocked", str(error))
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError, http.client.HTTPException,
+            sqlite3.Error):
+        if not attempted:
+            return _answer(place, "blocked", "observer_unavailable")
+    return _answer(place, "unconfirmed", "save_unconfirmed")

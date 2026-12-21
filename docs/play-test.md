@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.6.0 host and native Play for these options. See [release scope](release-1.6.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.6.1 host and native Play for these options. See [release scope](release-1.6.1.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -14,7 +14,7 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 
 ## Check a local file
 
-Use a trusted disposable file and the matching 1.6.0 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+Use a trusted disposable file and the matching 1.6.1 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
 
 ```json
 {"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
@@ -99,7 +99,7 @@ Choose exactly one of `--file` and `--source saved`. Supply `--place demo` when 
 
 ## Select assets for one screen
 
-Check that the loaded `seed_assets` and `play_test` schemas and native tool implement the [1.6.0 contract](release-1.6.0.md). Use only a trusted copy and explicit permission for Studio asset access. First send this to `seed_assets` to prepare a small screen without running game code.
+Check that the loaded `seed_assets` and `play_test` schemas and native tool implement the [asset contract introduced in 1.6.0](release-1.6.0.md). Use only a trusted copy and explicit permission for Studio asset access. First send this to `seed_assets` to prepare a small screen without running game code.
 
 ```json
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216}

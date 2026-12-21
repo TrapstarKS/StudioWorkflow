@@ -4,13 +4,15 @@ Roblox scripts as local files, kept in sync with Roblox Studio.
 
 [Install](#install) · [Setup and configuration](docs/setup.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
-StudioWorkflow is a Studio plugin plus a small service that runs on your computer. It mirrors observed scripts as `.luau` files you can search and edit locally. With automatic sync enabled, eligible edits can reach Studio when the bridge has a fresh Edit inventory. Observed changes from Studio and Team Create collaborators flow back to the files.
+StudioWorkflow mirrors observed scripts as local `.luau` files. Its Python bridge works with either the Studio plugin or the [Team Create observer](docs/mcp.md#team-create-observer). **With Studio closed, the observer already joins Team Create and exchanges edits directly.** It uses the signed-in Studio account. Automatic sync can send eligible files when the bridge has a fresh Edit inventory.
 
 Before each file write to Studio the bridge checks that the script is still the version you edited. If two people change it, the bridge can merge or report a conflict. For an active Studio playtest, see [Which targets are available during Play?](#targets-during-play).
 
 ```mermaid
 flowchart LR
     Studio[Roblox Studio plugin] <-->|localhost HTTP with a private key| Bridge[Python bridge]
+    TeamCreate[Team Create] <--> Observer[Team Create observer]
+    Observer <-->|same bridge protocol| Bridge
     Bridge <--> Files[studio/place/Files]
     Files <--> Editor[Editor or coding agent]
     Bridge --> State[Observed source, index and history]
@@ -30,11 +32,11 @@ The bridge uses only the Python standard library and calls no model and no cloud
 
 ### Native tools
 
-Both setup scripts check for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Setup verifies its SHA-256 before extraction. For 1.6.0 on Windows x64, a missing pin stops native setup. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. Intel Mac builds are experimental. See [installation and repair](docs/setup.md#native-tools).
+Both setup scripts look for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Require verified SHA-256 pins for the ZIP and all four executables. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. See [installation and repair](docs/setup.md#native-tools).
 
-Use the [1.6.0 Windows x64 tools](docs/release-1.6.0.md) with this version. The installer verifies the matching ZIP and each executable. Keep the [1.5.0 Windows environment](docs/release-1.5.0.md) for rollback. macOS is deferred. Only source builds of `tc/` need the private kiustudio repository.
+[1.6.1 targets Windows x64](docs/release-1.6.1.md). Keep the [1.6.0 environment](docs/release-1.6.0.md) intact for rollback. Use a separately qualified build on macOS. Only source builds of `tc/` need the private kiustudio repository.
 
-Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Restart MCP after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
+Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Coordinate any MCP reload after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
 ## Install
 
@@ -114,7 +116,7 @@ For a new folder in a terminal, guided setup asks for places, the agent skill, l
 
 ### Finish in Studio
 
-1. For Studio sync, start `PYTHON -m studioworkflow --root GAME_FOLDER run` in a terminal unless the bridge already runs. Restart Studio when safe to load the plugin.
+1. For a new Studio plugin installation, first check the [current Edit owner](docs/studio.md#work-alongside-the-owner). If an observer already serves this place, leave it running and skip this plugin walkthrough. Otherwise, start `PYTHON -m studioworkflow --root GAME_FOLDER run` in a terminal unless the bridge already runs. Restart Studio when safe to load the plugin.
 2. Open the configured place in Edit mode. Allow the plugin to reach localhost and to edit scripts when Studio asks.
 3. Run `PYTHON -m studioworkflow --root GAME_FOLDER doctor`. Wait for `ready` before editing. The scripts are in `GAME_FOLDER/studio/<alias>/Files/`. A save there can change the place automatically.
 
@@ -122,7 +124,9 @@ If the plugin did not load, see [setup](docs/setup.md#the-plugin-does-not-load).
 
 ## Daily use
 
-Start with `studioworkflow status --mode health` or MCP `status` with `{"mode":"health"}`. Check [loaded and installed versions](docs/mcp.md#health-and-recovery), bridge reachability and the active session. Use full MCP `status` for tool paths, conflicts and pending delivery.
+Start with `status` for your place. Use `{"mode":"health"}` where supported or CLI `studioworkflow status --mode health`. Check the [loaded schema](docs/mcp.md#cli-and-mcp-coverage), versions, bridge and active session. Use full MCP `status` for tool paths, conflicts and pending delivery. A Studio window on another place does not change who owns Edit here. Reuse a healthy observer whether Studio is running or closed.
+
+If the owner opens or closes this place, [follow the verified session](docs/studio.md#work-alongside-the-owner). In the [1.6.1 recovery design](docs/studio.md#after-a-manual-close), an unload prompts reassessment. Automatic rejoining requires a verified handoff and proof that the identified Studio process exited. During Play or uncertainty, preserve queues and holds, label cached reads and work outside the mirror. After a handoff or Play, require matching identity, place, session, epoch and a new complete Edit inventory. Never take over, force a disconnect or rejoin on heartbeat loss.
 
 Read and edit the files under `studio/<alias>/Files/` with any tool. With automatic sync and a ready Edit inventory, the bridge normally sends a saved file about a second and a half later. Changes from Studio arrive in the same files.
 
@@ -133,9 +137,9 @@ studioworkflow read --place lobby --path ReplicatedStorage/Inventory.luau --star
 
 `search` looks in the current files, your unsent edits included, and returns short excerpts. `read` returns a numbered range, not the whole script. Both keep an agent's context small.
 
-Use [batch reads and `place_diff`](docs/workflow.md#read-several-scripts) to track several scripts. For a small approved edit in a clean Edit session, [`change`](docs/workflow.md#change-scripts) checks syntax before writing. It defaults to automatic delivery and no save. A save needs separate approval. Delivery or save can fail after a local write. Inspect the result and saved content without replaying the request.
+Where available, use [batch reads and `place_diff`](docs/workflow.md#read-several-scripts) to track several scripts. For a small approved edit in a clean Edit session, [`change`](docs/workflow.md#change-scripts) checks syntax before writing. It defaults to automatic delivery and no save. Inspect each stage after a failure and preserve any delivered work.
 
-For a long edit, or when someone else may touch the same script, hold the base before you read:
+If `change` is unavailable or you need to review and test first, hold the base before reading for an edit. Check syntax and the intended diff before applying.
 
 ```sh
 studioworkflow checkout --place lobby --path ReplicatedStorage/Inventory.luau
@@ -145,11 +149,13 @@ studioworkflow apply --place lobby --path ReplicatedStorage/Inventory.luau
 
 `apply` checks the base and normally waits for a reply. If a recognized local module is pending or blocked, even a forced apply can be refused. [Resolve the dependency first](docs/workflow.md#deliver-linked-edits). For `applied` check observation, identity and `confirmed_sha256` against the intended source. Never resend an uncertain write.
 
-In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-save). For `in_sync` check the file's `sha256` and the age of the current Edit inventory. `nothing_pending` alone leaves individual files unchecked. Verify saved content separately.
+In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-save). For `in_sync` check the file's `sha256` and the age of the current Edit inventory. `nothing_pending` alone leaves individual files unchecked. [Verify delivery, the save request and saved contents separately](docs/workflow.md#what-the-evidence-proves).
 
-With approval to save, `studio-save --place lobby` prefers one direct `save_place` request in verified Edit on Windows and macOS, with [read-only verification after a lost reply](docs/studio.md#save-once-in-edit). Even `saved` with `receipt_confirmed: false` leaves [closure blocked](docs/studio.md#close-after-verification). Never repeat an uncertain request. The [Windows autosave fallback](docs/studio.md#interpret-the-windows-autosave-fallback) only checks once and can return `saved`, `waiting_for_autosave` or `unverified`. Leave Studio open if the outcome is unclear.
+**Save once in the current Edit session.** Check the route below and any pending request first. After validation and delivery, use `studioworkflow studio-save --place lobby` or MCP `studio(action="save", place="lobby")` if authorized. Skip this call if a final `change` already requested the save. Honor standing save permission within its scope. Publishing always requires its own approval.
 
-Plain `studio-saved` checks timing only. To confirm persistence, [compare a script with an exact cloud save](docs/workflow.md#verify-a-saved-script) using `studio-saved --place lobby --version N --path ReplicatedStorage/Inventory.luau` or MCP `studio` action `saved` with `paths` and `version`. Check object changes separately.
+- **Team Create observer owns Edit (1.6.1, live behavior unverified).** The [observer route](docs/studio.md#save-through-team-create) requests a version on the same Team Create connection. It requires an updated host and observer, one active writable Edit owner and completed sync. No new session, Studio launch or local upload is needed. Stop on missing support, blocked sync or unclear ownership. Inspect the direct receipt or [batch receipt](docs/workflow.md#change-scripts). Preserve the session after an uncertain result.
+- **Studio already owns Edit.** With Play stopped, keep the existing [Studio save path](docs/studio.md#save-once-in-edit). Inspect the receipt. Never repeat an uncertain request or try a second save method.
+- **Saved content.** Plain `studio-saved` checks timing only. With read access, [compare exact bytes](docs/workflow.md#verify-a-saved-script) using `studio-saved --place lobby --version N --path ReplicatedStorage/Inventory.luau` or MCP `studio` action `saved` with `paths` and the receipt's `version`. Where advertised, add [typed `targets`](docs/workflow.md#verify-saved-properties-and-attributes) for selected properties or attributes. Report unsupported or missing evidence separately. A receipt alone cannot verify content.
 
 Run commands in the game folder or pass `--root GAME_FOLDER`. Output is JSON. `studioworkflow` is on PATH inside the checkout's `.venv`; outside it, call `PYTHON -m studioworkflow`. [Commands and recovery](docs/workflow.md) lists every command.
 
@@ -176,7 +182,7 @@ Authorize the exact target and action before changing live state. Use literal `c
 
 If Studio lists only Server and Client, `multi_edit` cannot change the project. Authorized `execute_luau` experiments on an explicitly available Server or Client are temporary. Read back the same target. Keep proposed source changes outside the synced tree until the owner ends Play. Never take over the session or copy a runtime experiment into Edit automatically.
 
-Only consider a direct project edit if Studio explicitly offers Edit and the tool and permissions allow it. [Recheck the source after Play](docs/studio.md#edit-during-a-studio-playtest). Saving needs separate approval. Bridge delivery waits for a fresh Edit inventory. Headless `play_test` runs a separate simulation.
+Only consider a direct project edit if Studio explicitly offers Edit and the tool and permissions allow it. [Recheck the source after Play](docs/studio.md#edit-during-a-studio-playtest). Save only with permission after Play stops. Bridge delivery waits for a fresh Edit inventory. Headless `play_test` runs a separate simulation.
 
 ### Local Play first
 
@@ -228,7 +234,7 @@ Inspect the full report at `log` for each `visual.captures[].path`. A large shor
 
 For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.6.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.6.1 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 
@@ -241,7 +247,7 @@ For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 
 | `index_busy` | Let the current transaction finish. [Inspect operations](docs/workflow.md#recover-without-interrupting-other-sessions) before retrying anything that could write. |
 | `refreshing` | An inventory is arriving. Writes wait for it. See [incomplete snapshots and Unicode collisions](docs/workflow.md#recover-an-incomplete-inventory). |
 | `play` | Studio is in Play. Bridge writes wait for a fresh, complete Edit inventory. |
-| `restart_required` | The tool was updated. Run `update`, then reopen Studio. |
+| `restart_required` | Compare the loaded connector, installation and plugin versions. Preserve pending work. Coordinate maintenance with the owner before changing or restarting anything. |
 | conflict | The base or instance changed. [Review both versions](docs/workflow.md#resolve-a-conflict). |
 | `Reduce the local edit` | The bridge refused the size before creating an operation. Keep the checkout, check `status` for an autosync block and [shorten the local edit](docs/workflow.md#reduce-an-oversized-local-edit). |
 | `uncertain` | A write may have reached Studio. [Investigate the operation](docs/workflow.md#investigate-an-uncertain-write). Never resend it. |

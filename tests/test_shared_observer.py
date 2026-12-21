@@ -122,13 +122,16 @@ class SharedObserverTests(unittest.TestCase):
         self.assertTrue(result["stopped"])
         self.assertTrue(self.stop_file.exists())
 
-    def test_studio_open_stops_a_shared_observer(self):
-        calls = []
-        with mock.patch.object(mcp, "tool_disconnect", side_effect=lambda game, a: calls.append(a) or {"stopped": True}), \
-                mock.patch.object(FakeGame, "ensure_bridge", create=True), \
-                mock.patch.object(FakeGame, "cli", create=True, return_value={}):
-            mcp.tool_studio(self.game, {"place": "lobby", "action": "open"})
-        self.assertEqual(calls, [{"place": "lobby", "force": True}])
+    def test_studio_open_never_stops_a_shared_observer(self):
+        with (mock.patch.object(mcp, "tool_disconnect", side_effect=AssertionError),
+              mock.patch.object(mcp, "live_leases", return_value=[{"pid": 42}]),
+              mock.patch.object(FakeGame, "ensure_bridge", create=True, side_effect=AssertionError),
+              mock.patch.object(FakeGame, "cli", create=True, side_effect=AssertionError)):
+            for state in ("live", "stopped", "not-started"):
+                with (self.subTest(state=state), mock.patch.object(self.game, "observer_status", return_value={"state": state}),
+                      self.assertRaises(mcp.ToolError)):
+                    mcp.tool_studio(self.game, {"place": "lobby", "action": "open"})
+        self.assertFalse(self.stop_file.exists())
 
 
 class Stub:

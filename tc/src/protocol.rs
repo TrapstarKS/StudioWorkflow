@@ -119,6 +119,7 @@ pub struct Bridge {
     tag: String,
     session: String,
     sessions: u64,
+    released: bool,
     epoch: u64,
     snapshot_id: String,
     snapshots: u64,
@@ -144,6 +145,7 @@ impl Bridge {
             session: format!("{tag}-s0"),
             tag,
             sessions: 0,
+            released: true,
             epoch: 0,
             snapshot_id: String::new(),
             snapshots: 0,
@@ -180,6 +182,25 @@ impl Bridge {
         &self.session
     }
 
+    pub fn place_id(&self) -> u64 {
+        self.place_id
+    }
+
+    pub fn health(&self) -> Option<Value> {
+        let mut response = self.agent.get(format!("{}/health", self.endpoint))
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_millis(500)))
+            .build()
+            .header("X-Studio-Workflow-Key", &self.key)
+            .call().ok()?;
+        if response.status().as_u16() != 200 {
+            return None;
+        }
+        let text = response.body_mut().with_config().limit(1024 * 1024).read_to_string().ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -187,12 +208,14 @@ impl Bridge {
     // each Team Create connection is a new observer session for the bridge
     pub fn new_session(&mut self) {
         self.sessions += 1;
+        self.released = true;
         self.session = format!("{}-s{}", self.tag, self.sessions);
         self.epoch = 0;
     }
 
 
     pub fn new_snapshot(&mut self) {
+        self.released = false;
         self.snapshots += 1;
         self.snapshot_id = format!("{}-snap{}", self.session, self.snapshots);
     }
@@ -336,6 +359,13 @@ impl Bridge {
             return Err(Failure::Protocol(format!("{endpoint}: the bridge did not confirm the request")));
         }
         Ok(decoded)
+    }
+
+    pub fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self.post_quiet("/disconnect", json!({}));
+        }
     }
 
     // single best-effort attempt, for shutdown

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import tempfile
 
-from . import bridge, mcp_health, studio_lifecycle, syntax
+from . import bridge, edit_owner, mcp_health, observer_save, studio_lifecycle, syntax
 from .config import read_config
 
 
@@ -26,9 +26,13 @@ class Edit:
     path: str
     before: str
     after: str
-    identity: tuple
+    identity: tuple = field(repr=False)
     mode: int
     literal: bool
+
+    @property
+    def owner_identity(self):
+        return self.identity[:2] + self.identity[3:]  # omit script instance
 
 
 def lock_path(game, place, path):
@@ -86,6 +90,9 @@ def paths_for(edits):
 
 def source(ws, db, place, path):
     session = ws.require_ready(db, place)
+    generation = edit_owner.generation(session)
+    if not generation:
+        raise ValueError(edit_owner.WAIT)
     if ws.outbound_pause(db, place)["paused"]:
         raise ValueError("Outbound delivery is paused")
     record = db.execute("""SELECT s.source,s.metadata,b.source AS base,i.session,i.instance_id
@@ -105,7 +112,14 @@ def source(ws, db, place, path):
             UNION ALL SELECT 1 FROM autosync WHERE place=?1 AND path=?2 AND state='blocked' LIMIT 1""",
                   (place, path)).fetchone():
         raise ValueError(f"Script held, blocked or pending. Check history for {path}.")
-    return record["source"], (session["session"], session["epoch"], record["instance_id"])
+    return record["source"], (session["session"], session["epoch"], record["instance_id"],
+                              session["snapshot_id"], session["last_snapshot"], generation)
+
+
+def require_owner(ws, db, place, expected=None):
+    owner = edit_owner.read(ws, place, db=db)
+    if not owner.ready or owner.read_only or (expected is not None and owner.identity != expected):
+        raise ValueError(edit_owner.WAIT)
 
 
 def prepare(ws, place, entries):
@@ -113,6 +127,7 @@ def prepare(ws, place, entries):
     total = 0
     with ws.connect() as db:
         db.execute("BEGIN")
+        require_owner(ws, db, place)
         for entry in entries:
             path, old, new = entry["path"], entry["old"], entry["new"]
             target = ws.work_file(place, path)
@@ -144,6 +159,7 @@ def check(ws, place, edits):
 
 
 def verify(ws, db, place, edits, *, changed):
+    require_owner(ws, db, place, edits[0].owner_identity)
     if read_config(ws.root) != ws.config:
         raise ValueError("Workspace configuration changed during change")
     for edit in edits:
@@ -209,6 +225,7 @@ def commit(ws, place, edits, report, cancelled):
 def rollback_unsent(ws, place, edits):
     # Once delivery could have happened, a rewrite could enqueue a second remote mutation.
     with writer(ws) as db:
+        require_owner(ws, db, place, edits[0].owner_identity)
         if read_config(ws.root) != ws.config:
             return None
         for edit in edits:
@@ -270,8 +287,20 @@ def run(game, args, *, wait, save, proof, cancelled):
                     "action": "Fix the replacement and run change again."}
         if all(e.literal for e in edits):
             report["play_test"] = "not needed: config-only"
+        owner = edits[0].owner_identity
+
+        def check_batch():
+            with ws.connect() as db:
+                db.execute("BEGIN")
+                verify(ws, db, place, edits, changed=True)
+            # The read transaction may have held an older snapshot during the file reads.
+            require_owner(ws, None, place, owner)
+
         if saving:
-            stack.enter_context(studio_lifecycle.operation(game, place, "change"))
+            operation = stack.enter_context(studio_lifecycle.operation(game, place, "change"))
+            operation.change_session = owner[:2]
+            operation.edit_generation = owner[-1]
+            operation.check_batch = check_batch
         try:
             report["phase"] = "edit"
             commit(ws, place, edits, report, cancelled)
@@ -280,26 +309,52 @@ def run(game, args, *, wait, save, proof, cancelled):
                 report["phase"] = "sync"
                 if cancelled():
                     raise ValueError("Change cancelled")
+                require_owner(ws, None, place, owner)
                 response = wait(game, {"place": place, "paths": paths, "timeout": timeout})
+                synced = response.get("all_synced") is True
+                if synced:
+                    check_batch()
+                else:
+                    require_owner(ws, None, place, owner)
                 report["sync"] = [{k: row[k] for k in ("path", "state", "operation") if k in row}
                                   for row in response.get("files", [])]
-                if response.get("all_synced") is not True:
-                    raise ValueError("Sync not confirmed. Check wait_synced and history before retrying.")
-                with ws.connect() as db:
-                    db.execute("BEGIN")
-                    verify(ws, db, place, edits, changed=True)
+                if not synced:
+                    raise ValueError("Sync not confirmed. Inspect wait_synced and history.")
                 report["delivery"] = "observed"
             if saving:
                 report["phase"] = "save"
                 if cancelled():
                     raise ValueError("Change cancelled")
+                require_owner(ws, None, place, owner)
                 report["save"] = "unconfirmed"
+                team = operation.change_session[0].startswith("tc")
+                if team:
+                    report.update(save_via=observer_save.VIA, retryable=False, receipt_confirmed=False,
+                                  instance_edits_verified=False)
                 receipt = save(game, {"place": place, "action": "save"})
                 state = receipt.get("state")
                 via = receipt.get("via")
+                if state in ("saved", "nothing_new", "unconfirmed"):
+                    try:
+                        require_owner(ws, None, place, owner)
+                    except ValueError:
+                        if team or via == "studio-mcp":
+                            operation.finish({"state": "unconfirmed", "via": observer_save.VIA if team else via,
+                                              "code": "save_unconfirmed"})
+                        return {**report, **mcp_health.issue(edit_owner.WAIT, "save", code="save_unconfirmed"),
+                                "receipt_confirmed": False, "retryable": False, "action": edit_owner.WAIT}
                 report.update(save=state or "unconfirmed", receipt_confirmed=False, instance_edits_verified=False)
                 if via:
                     report["save_via"] = via
+                if team or via == observer_save.VIA:
+                    report["retryable"] = False
+                    if not team or not observer_save.confirmed(receipt, place):
+                        state = state if via == observer_save.VIA and state in ("failed", "blocked") else "unconfirmed"
+                        issue = mcp_health.issue("Team Create save not confirmed. The observed edits remain in place.",
+                                                 "save", code=receipt.get("code") or "save_unconfirmed")
+                        return {**report, **issue, "save": state, "save_via": observer_save.VIA,
+                                "action": receipt.get("action") or "Do not resend or close. Inspect saved content."}
+                    report["receipt_confirmed"] = True
                 if (state not in ("saved", "nothing_new", "unconfirmed") or receipt.get("error")
                         or receipt.get("ok", True) is not True or receipt.get("place", place) != place):
                     if state in ("saved", "nothing_new"):
@@ -321,21 +376,35 @@ def run(game, args, *, wait, save, proof, cancelled):
                         and (state == "nothing_new" or state == "saved" and version is not None)):
                     report["receipt_confirmed"] = receipt.get("receipt_confirmed", True) is True
                 report["phase"] = "proof"
+                if team:
+                    report["saved_content"] = None
                 if cancelled():
                     raise ValueError("Change cancelled")
+                require_owner(ws, None, place, owner)
                 query = {"paths": paths}
                 if version is not None:
                     query["version"] = version
                 evidence = proof(game, place, query)
                 expected = {edit.path: bridge.digest(edit.after) for edit in edits}
                 saved = {row["path"]: row.get("saved_sha") for row in evidence.get("scripts", [])}
+                check_batch()
+                if team:
+                    rows = evidence.get("scripts", [])
+                    if (evidence.get("read_only") is not True or evidence.get("place") != place
+                            or type(evidence.get("version")) is not int or evidence["version"] != version
+                            or len(rows) != len(expected) or saved.keys() != expected.keys()
+                            or any(type(row.get("version")) is not int or row["version"] != version
+                                   or row.get("expected_sha") != expected[row["path"]] for row in rows)):
+                        raise ValueError("Cannot verify the requested scripts in the receipt version.")
+                    if any(row.get("contained") is False and row.get("saved_sha") and
+                           row["saved_sha"] != row["expected_sha"] for row in rows):
+                        report["saved_content"] = False
+                    if any(row.get("contained") is not True for row in rows):
+                        raise ValueError("Saved scripts differ or could not be verified in the receipt version.")
                 if (evidence.get("ok") is not True or type(evidence.get("version")) is not int
                         or evidence["version"] < 1 or version is not None and evidence["version"] != version
                         or len(evidence.get("scripts", [])) != len(edits) or saved != expected):
                     raise ValueError("Saved content not confirmed. Inspect studio action=saved with paths.")
-                with ws.connect() as db:
-                    db.execute("BEGIN")
-                    verify(ws, db, place, edits, changed=True)
                 report["version"] = evidence["version"]
                 report["saved_content"] = True
                 report["content_proof"] = "sha256"
@@ -349,5 +418,13 @@ def run(game, args, *, wait, save, proof, cancelled):
                         report["rollback"] = rollback
                         if set(rollback.values()) == {"restored"}:
                             report["delivery"] = "no_dispatch_observed"
+            if report.get("save_via") == observer_save.VIA:
+                if report["phase"] == "save":
+                    return {**report, **mcp_health.issue("Team Create save not confirmed.", "save",
+                                                        code="save_unconfirmed"),
+                            "save": "unconfirmed", "action": "Do not resend or close. Inspect saved content."}
+                return {**report, **mcp_health.issue("Content verification incomplete.", report["phase"],
+                                                    code="saved_content_unverified"),
+                        "action": "Inspect studio action=saved with paths and the receipt version. Do not resend."}
             return {**report, **mcp_health.issue(error, report["phase"], code="change_failed"),
-                    "action": "Inspect changes, history and saved content before retrying. No remote rollback was sent."}
+                    "action": "Inspect changes, history and saved content. Do not repeat writes or close Studio."}

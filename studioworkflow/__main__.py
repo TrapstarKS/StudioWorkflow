@@ -445,8 +445,10 @@ def parser():
     studio_open.add_argument("--place", required=True)
     progress_option(studio_open)
     studio_save = commands.add_parser(
-        "studio-save", help="save without publishing, preferring save_place on Windows and macOS",
-        description=("With approval to save, a verified Edit session on Windows and macOS uses save_place once "
+        "studio-save", help="save without publishing via Team Create or Studio save_place on Windows and macOS",
+        description=("With approval, a live Team Create Edit observer requests one version without Studio or notes. "
+                     "Check the receipt version with studio-saved for content. When Studio owns the place, "
+                     "a verified Edit session on Windows and macOS uses save_place once "
                      "when available, without waiting for autosave. A lost reply never triggers a retry or fallback. "
                      "If the session lacks save_place, macOS uses File > Save to Roblox and waits up to 90 seconds "
                      "for a newer version. The Windows fallback checks Team Create autosave once and writes nothing. "
@@ -458,12 +460,18 @@ def parser():
     progress_option(studio_save)
     readiness_option(studio_save)
     studio_saved = commands.add_parser(
-        "studio-saved", help="check save timing for recorded script edits or verify script hashes with --path",
+        "studio-saved", help="check save timing or inspect one version with --path and/or --targets",
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
-                     "Use --path to verify selected script contents by hash. Check instance changes separately."))
+                     "Use --path to verify selected script contents by hash and --targets for stored properties "
+                     "and attributes in the same version. Reads only. No save request or proof of authorship."))
     studio_saved.add_argument("--place", required=True)
     studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
-    studio_saved.add_argument("--version", type=int, help="specific saved version for --path (default latest)")
+    studio_saved.add_argument("--targets", action="append", metavar="JSON",
+                              help='one array of 1–32 targets, preferably - for stdin. Example: '
+                                   '[{"path":["Workspace","Door"],"class":"Part","property":"Anchored",'
+                                   '"type":"Bool","expected":true}]. Use attribute instead of property for '
+                                   'Bool, String, Int32 or Float64 (safe integer expected).')
+    studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
     commands.add_parser("key-check", help="check the Open Cloud key: scopes and access to every configured place")
     studio_close = commands.add_parser(
@@ -670,13 +678,31 @@ def execute(args):
     if args.command in ("live-luau", "live_luau"):
         return live_command(args)
     if args.command == "studio-saved":
-        if args.path is not None or args.version is not None or args.sha256 is not None:
+        if args.path is not None or args.version is not None or args.sha256 is not None or args.targets is not None:
             from . import saved_content
-            return saved_content.verify(args.root, args.place, args.path, version=args.version, sha256=args.sha256)
+            targets = None
+            if args.targets is not None:
+                if len(args.targets) != 1:
+                    raise ValueError("Give --targets once with one JSON array")
+                raw = args.targets[0]
+                if raw == "-":
+                    raw = sys.stdin.read(saved_content.MAX_TARGET_BYTES + 1)
+                try:
+                    if raw == "-" or len(raw.encode()) > saved_content.MAX_TARGET_BYTES:
+                        raise ValueError
+                    targets = json_argument(raw)
+                    if not isinstance(targets, list):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    raise ValueError("Use one --targets JSON array of up to 64 KiB without duplicate keys") from None
+            return saved_content.verify(args.root, args.place, args.path, version=args.version, sha256=args.sha256,
+                                        targets=targets)
         return saved_status(args.root, args.place)
     if args.command in ONE_PLACE and not args.place:
         args.place = only_place(args.root)
     read_only = args.command in ("key-check", "status", "wait-ready", "search", "read", "changes", "history", "verify", "syntax", "console", "operation", "export-version", "packages", "payload-diff", "publish-history")
+    if args.command == "studio-save" and (args.root / ".studio-workflow" / "index.sqlite3").is_file():
+        read_only = True
     waiting = args.command == "wait-ready" or (getattr(args, "wait_ready", None) is not None and args.place)
     # The observer can hold the writer lock for a while on a large snapshot, so waiting
     # commands poll through a read-only connection.
@@ -700,7 +726,16 @@ def workspace_command(args, resources, read_only, waiting):
         timeout = args.timeout if args.command == "wait-ready" else args.wait_ready
         ready = workspace.wait_ready(target, timeout, progress=progress_callback(args))
         if args.command == "wait-ready":
-            return ready
+            from . import edit_owner, mcp, observer_save
+            game = mcp.Game(workspace.root)
+            try:
+                observer = game.observer_status(target)
+            except mcp.ToolError:
+                raise ValueError(edit_owner.WAIT) from None
+            owner = edit_owner.read(workspace, target, observer=observer)
+            if not owner.ready or game.config != workspace.config:
+                raise ValueError(edit_owner.WAIT)
+            return {**ready, **owner.public(port=observer_save.observer_port(observer, game.config.get("port")))}
         if not read_only:
             resources.close()
             workspace = open_index(False)
@@ -721,7 +756,18 @@ def workspace_command(args, resources, read_only, waiting):
         uninstall(workspace)
         return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved. Reopen Studio to unload the plugin."}
     if args.command == "status":
-        return workspace.status(args.place)
+        from . import edit_owner, mcp, observer_save
+        result = workspace.status(args.place)
+        game = mcp.Game(workspace.root)
+        for place, info in result.items():
+            try:
+                observer = game.observer_status(place)
+            except mcp.ToolError:
+                observer = {"state": "unknown"}
+            info.update(edit_owner.read(workspace, place, observer=observer).public(
+                bridge_ready=info.get("state") == "ready",
+                port=observer_save.observer_port(observer, workspace.config.get("port"))))
+        return result
     if args.command == "search":
         return workspace.query(args.query, args.place, args.limit, full=args.full, observed=args.observed)
     if args.command == "read":
@@ -754,7 +800,8 @@ def workspace_command(args, resources, read_only, waiting):
         return open_place(workspace, args.place, progress=progress_callback(args))
     if args.command == "studio-save":
         from .studio import save_place
-        return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args))
+        return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args),
+                          calls=getattr(args, "operation_calls", None))
     if args.command == "key-check":
         from .studio import key_check
         from .mcp_health import key_result
@@ -797,6 +844,10 @@ def workspace_command(args, resources, read_only, waiting):
                                    force=args.force, progress=progress_callback(args))
         if not math.isfinite(args.wait) or args.wait < 0:
             raise ValueError("Operation timeout must be a finite nonnegative number")
+        from . import edit_owner
+        owner = edit_owner.read(workspace, args.place)
+        if not owner.ready or owner.read_only:
+            raise ValueError(edit_owner.WAIT)
         result = workspace.queue_apply(args.place, args.path, force=args.force)
         if result["state"] in ("queued", "delivered", "applied") and result.get("id") is not None:
             try:
@@ -806,6 +857,10 @@ def workspace_command(args, resources, read_only, waiting):
                 if not busy:
                     raise
                 return {**result, **busy, "hint": f"Read operation {result['id']} before repeating apply."}
+        if (result.get("state") in ("applied", "unchanged") and
+                edit_owner.read(workspace, args.place) != owner):
+            return {"id": result.get("id"), "state": "uncertain", "confirmed": False, "retryable": False,
+                    "note": "Edit owner changed. Check history and the new snapshot. Do not repeat apply."}
         return result
     method = getattr(workspace, args.command.replace("-", "_"))
     if args.command == "rebase":
@@ -827,7 +882,9 @@ def main(argv=None):
                 # A Windows console code page cannot show every character, such as the claude CLI's check marks.
                 text = json.dumps(result, indent=2)
             print(text)
-        if args.command in ("change", "call") and isinstance(result, dict) and result.get("ok") is False:
+        if args.command in ("change", "call", "studio-save") and isinstance(result, dict) and result.get("ok") is False:
+            return 1
+        if args.command == "studio-save" and result.get("state") not in ("saved", "nothing_new"):
             return 1
         if args.command in ("doctor", "key-check") and not result["ok"]:
             return 1
@@ -835,7 +892,7 @@ def main(argv=None):
             return 1
         if args.command in ("play-test", "seed-assets", "seed_assets", "live-luau", "live_luau") and result.get("ok") is not True:
             return 1
-        if args.command == "studio-saved" and args.path is not None and result.get("ok") is not True:
+        if args.command == "studio-saved" and (args.path is not None or args.targets is not None) and result.get("ok") is not True:
             return 1
         if args.command == "projects" and result.get("ok") is False:
             return 1

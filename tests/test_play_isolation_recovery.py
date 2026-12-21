@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, config, mcp, packages, performance, play_process, play_video
+from studioworkflow import bridge, config, edit_owner, mcp, packages, performance, play_process, play_video
 from studioworkflow import play_recovery, playtest, rbxl, saved_content, studio
 
 
@@ -234,7 +234,9 @@ class SavedContent(Case):
         self.assertEqual(reply["scripts"][1]["local_sha"], digest("changed"))
         self.assertNotIn("safe_to_close", reply)
         self.assertNotIn("fixture", json.dumps(reply))
-        self.download.assert_called_once_with(self.key.return_value, 1, 42)
+        reader = self.latest.call_args.kwargs["proof_reader"]
+        self.assertIsInstance(reader, saved_content._ProofReader)
+        self.download.assert_called_once_with(self.key.return_value, 1, 42, proof_reader=reader)
         self.reader.close.assert_called_once()
         self.assertEqual(self.reader.ask.call_count, 3)
         self.assertFalse(Path(self.reader.ask.call_args.args[0]["file"]).exists())
@@ -249,7 +251,8 @@ class SavedContent(Case):
         self.assertNotIn("tail", json.dumps(reply))
         self.assertNotIn("local_sha", reply["scripts"][0])
         self.latest.assert_not_called()
-        self.download.assert_called_once_with(self.key.return_value, 1, 7)
+        self.download.assert_called_once_with(self.key.return_value, 1, 7, proof_reader=mock.ANY)
+        self.assertIsInstance(self.download.call_args.kwargs["proof_reader"], saved_content._ProofReader)
         self.assertEqual(self.command(*args, digest(self.source[:rbxl.MAX_CHARS]))[0], 1)
 
     def test_no_untrusted_source_disclosed_and_no_guess_for_missing_or_duplicate(self):
@@ -527,7 +530,9 @@ class CliSafety(Case):
     def test_lock_after_enqueue_keeps_operation_id_and_never_repeats_apply(self):
         self.index.queue_apply.return_value = {"state": "queued", "id": "a1"}
         self.index.wait_operation.side_effect = sqlite3.OperationalError("database is locked")
-        status, reply = self.command("apply", "--place", "demo", "--path", "Workspace/A.luau")
+        with mock.patch.object(edit_owner, "read", return_value=edit_owner.View("ready", edit_owner.PLUGIN)) as owner:
+            status, reply = self.command("apply", "--place", "demo", "--path", "Workspace/A.luau")
+        owner.assert_called_once_with(self.index, "demo")
         self.assertEqual(status, 1)
         self.assertEqual(reply["id"], "a1")
         self.assertEqual(reply["state"], "busy")

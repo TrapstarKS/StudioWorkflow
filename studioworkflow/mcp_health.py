@@ -226,7 +226,7 @@ def _lifecycle_summary(game, place):
 
 
 def summary(game, places, health, latency, versions, heartbeat, warnings, tool_error):
-    from . import studio
+    from . import edit_owner, observer_save, studio
     code = (health or {}).get("code") or {}
     status = (health or {}).get("status") or {}
     bridge_version = code.get("version")
@@ -273,6 +273,8 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
                            "After any pending operation, inspect Studio and use studio action=saved with paths "
                            "to verify script hashes only. Check instance edits separately.")
             receipt_advice = receipt_advice or row["next"]
+        row.update(edit_owner.read(game, place, observer=observer).public(
+            bridge_ready=info.get("state") == "ready", port=observer_save.observer_port(observer, game.config.get("port"))))
         if "auto_reconnect" in info:
             row["auto_reconnect"] = info["auto_reconnect"]
         result["places"][place] = row
@@ -282,6 +284,8 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
             result.setdefault("next", f"Check status place={place} before editing. Keep Play running.")
         elif info.get("sync_issues") or info.get("sync_pending"):
             result.setdefault("next", f"Inspect changes place={place} before editing.")
+        elif row["edit_state"] not in ("ready", "idle") and not record_problem and not lifecycle.get("unconfirmed_receipt"):
+            result.setdefault("next", edit_owner.WAIT)
     if warnings:
         result["warnings"] = warnings
     result.setdefault("next", lifecycle_advice or receipt_advice or "Read the target scripts before editing.")

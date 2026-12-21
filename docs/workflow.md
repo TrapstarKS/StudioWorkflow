@@ -67,7 +67,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `payload-diff --place DEST --from SOURCE` | Compare complete observed script inventories by path, source and selected metadata. |
 | `studio-publish --place DEST [--from SOURCE] [--only PATH ...] [--confirm]` | Preview or explicitly publish the entire saved cloud version. Cross-place confirmation requires the expected script paths. |
 | `publish-history [--place DEST] [--limit N] [--offset N]` | Read workspace publication receipts and the last cloud version observed by this workspace. |
-| `studio-open`, `studio-save`, `studio-saved`, `studio-close` | [Studio control and save status](studio.md#open-save-and-close). Add `--path PATH` to `studio-saved` for [saved script verification](#verify-a-saved-script). |
+| `studio-open`, `studio-save`, `studio-saved`, `studio-close` | [Studio control and save status](studio.md#open-save-and-close). `studio-save` requests a version in an eligible Edit session. `studio-saved --version N --path PATH` [compares saved script bytes](#verify-a-saved-script). |
 | `servers-restart --place lobby [--confirm]` | Dry run by default; `--confirm` restarts the live servers. |
 | `key-check` | Check the Open Cloud key: scopes and access to every configured place. |
 | `claude-plugin [--install] [--config-dir DIR ...]` | Generate, and with `--install` install, the Claude Code plugin. |
@@ -89,7 +89,7 @@ Open, save, close, batch apply and wait-ready stream progress events to interact
 
 A confirmed apply returns `confirmed_sha256`. A timeout returns the operation ID and exits nonzero, including when Studio acknowledged the write but observation is pending. Inspect `operation ID` (MCP `history` with `operation`). Do not resend under uncertainty. `unchanged` means the local file already equals the observed source. An existing operation is identified by `operation_id` in the error.
 
-The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued saves are applied back to back; with nothing queued it sends one heartbeat per second.
+The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued script edits can be applied back to back. With nothing queued it sends one heartbeat per second. This exchange covers script delivery only.
 
 Batch apply pins one source and each known destination's initial observed hash. It waits for each target (120 seconds by default) and applies the delivery timeout separately. If the first place cannot confirm the pinned source, the remaining places are skipped. Later destination failures are reported independently. Open sessions stay available for reuse.
 
@@ -103,7 +103,7 @@ Use per-workspace login startup or group execution for a given workspace. `proje
 
 ## Read several scripts
 
-Paths start under `studio/<place>/Files/`. For MCP `read` or `read_script` with `paths`, send a request like this one.
+Paths start under `studio/<place>/Files/`. Only use `paths` when the loaded `read` or `read_script` schema supports it. Otherwise use `read_script` with one `path`, `start` and `lines` per range. A batch can look like this.
 
 ```json
 {"place":"lobby","paths":["ReplicatedStorage/Config.luau",{"path":"ServerScriptService/Main.server.luau","start":12,"lines":20}]}
@@ -112,6 +112,17 @@ Paths start under `studio/<place>/Files/`. For MCP `read` or `read_script` with 
 For CLI `read --place lobby --batch -`, pipe just the array in `paths`. Use 1–16 entries, one-based `start` (default 1) and 1–200 `lines` (default 80). Each file must be a regular, unlinked file up to 4 MiB. The text budget per range is the smaller of 16,000 characters and its equal share of 32,000. Check each range for truncation and `inventory_state`. These are local files and can include unsent edits.
 
 Call MCP `place_diff` with `{"place":"lobby"}` to get the current `cursor`. On the next read, supply that integer as `since` for the same place. Pass each new cursor back while `more` is true. The default `limit` is 40 (1–100). Expect observed script events (`added`, `changed`, `removed`) with paths and timestamps. Check `inventory` for freshness. Use `changes` for local differences and `history` for source versions.
+
+## Edit with Studio closed
+
+The [Team Create observer](mcp.md#team-create-observer) already exchanges edits with collaborators while Studio is closed. It uses the signed-in Studio account. The 1.6.1 [save through Team Create](studio.md#save-through-team-create) uses that connection too. Only the separate [saved-version read](#verify-a-saved-script) in this flow needs Open Cloud access.
+
+1. Inspect `status` for the intended place. Reuse the connected observer even if Studio is running on another place. On a [change of owner](studio.md#work-alongside-the-owner), preserve pending work and revalidate the session before writing. A live process can still have stale sync or a read-only session. Check collaborators, holds, pending operations, outbound pauses and conflicts. Never join or take over a session to save.
+2. Require fresh, complete Edit inventory and a writable session. For a manual edit use `hold(action="checkout", place="lobby", path=PATH)` or CLI `checkout --place lobby --path PATH` before reading the source. Record the base, original file hash, session, epoch and script identity. Stop on unexpected changes.
+3. Use `read_script` for the needed range, edit the held file under `studio/lobby/Files/` and check the exact diff. Record the intended SHA-256 before delivery. Use `check_syntax` or CLI `syntax --place lobby --path PATH` and complete any required tests before delivery. Leave `Source/` alone.
+4. Apply the reviewed edit once with `apply(place="lobby", path=PATH)` or CLI `apply --place lobby --path PATH`. Check the [observed operation](#what-the-evidence-proves), including identity and hashes. For automatic sync, use `wait_synced` with the intended paths. If uncertain, preserve the operation ID and inspect it before any further write.
+5. **Save request (1.6.1).** After checks and delivery, verify the updated host and observer and the same unambiguous Edit owner, session and epoch. With save permission, use `studioworkflow studio-save --place lobby` or `studio(action="save", place="lobby")` once if no request is pending or already made. Leave Studio closed and omit notes. Inspect [the result](studio.md#save-through-team-create). On refusal or uncertainty, preserve the session and diagnose without resending.
+6. **Content.** With read permission, [verify the receipt's exact version](#verify-a-saved-script) against the intended hashes and any [supported instance fields](#verify-saved-properties-and-attributes). A server echo, reread of the observer document or local export cannot prove that the edit was saved. If no version or access is available, report what was delivered and what remains unverified. Never create artificial edits or publish to obtain proof.
 
 ## Change scripts
 
@@ -124,9 +135,13 @@ Use `change` only with approval for the edits and their delivery. Start with cle
 - Supply 1–16 distinct `.luau` paths, one replacement per file. Nonempty `old` must match exactly once. `new` must differ, can be empty and cannot contain NUL. Each `old` and `new` pair together can contain up to 1,048,576 characters. Add `sha256` per edit to pin the expected source. Each input file and the combined updated UTF-8 text must fit in 1 MiB. Links, pending operations, paused delivery, blocked packages and uncertain identity can prevent the edit.
 - `check` defaults to `"syntax"`, the only option. Staging uses `luau_check` before writing. A missing or incomplete check blocks the write. No Play runs, even if the report classifies a config-only change. Per-file locks and fresh checks protect the base, session, epoch and script identity.
 - `sync` defaults to `true` and must match workspace `auto_sync`. With manual sync set `"sync":false` for a local write. `timeout` is the delivery wait in seconds (default 30, range 0–120). A zero wait still allows delivery.
-- `save` defaults to `false`. Only after separate approval add `"save":true,"confirm":true` with sync enabled. This asks for a save after observed delivery and checks the selected script hashes against a saved version. Require `ok: true`, `saved_content: true` and the expected `version`. Check other changes independently. Publishing is unavailable.
+- `save` defaults to `false`. With automatic sync, save authorization and permission to read saved content, add `"save":true,"confirm":true` to the final batch only. Check the loaded host and [active Edit owner](studio.md#save-once-in-edit). If Studio owns Edit, wait for its owner to end Play. Publishing requires separate approval and a separate operation.
 
-Read `phase`, `delivery`, `sync`, `save` and any `rollback`. The files, Studio and cloud save have separate outcomes. `local_only` leaves the files for later review. `observed` can survive a failed save. A failed write can restore earlier local writes. After a sync failure, restoration requires evidence that dispatch has not occurred and the original base and identity still match. Look for `no_dispatch_observed` and `restored` on every affected path. A concurrent edit can produce `preserved_conflict`.
+**Team Create batch result (1.6.1).** The batch stays bound to the scripts, session, epoch and original Edit inventory. `delivery: "observed"` covers the edit. For the receipt require `save: "saved"`, `save_via: "team-create"`, `receipt_confirmed: true` and a positive integer `save_version`. The [direct save](studio.md#save-through-team-create) has different field names. For a verified batch require `ok: true` and `saved_content: true`. All intended script hashes must match that exact version and local checks must still hold. `saved_content: false` means a proven mismatch and `null` means the comparison is inconclusive.
+
+If the Edit inventory changes, preserve any local edits and inspect history without replaying the batch. A change after possible dispatch but before receipt confirmation leaves the save [unconfirmed](studio.md#save-through-team-create). If only the content check fails, including an inventory change during that check, the confirmed receipt still stands. With `receipt_confirmed: true` and `saved_content: null`, report the save as confirmed and content as unverified even when `ok: false` (`saved_content_unverified`). Never repeat the save.
+
+Read `phase`, `delivery`, `sync`, `save` and any `rollback`. Local writing, delivery, the save request and content verification have separate outcomes. `local_only` leaves the files for later review. `observed` can survive a failed save. A failed write can restore earlier local writes. After a sync failure, restoration requires evidence that dispatch has not occurred and the original base and identity still match. Look for `no_dispatch_observed` and `restored` on every affected path. A concurrent edit can produce `preserved_conflict`.
 
 On `unknown`, `write_unconfirmed`, a missing reply or a partial rollback, preserve the files and inspect [operation history](#investigate-an-uncertain-write), `changes`, named-path `wait_synced` and [saved hashes](#verify-a-saved-script). Never replay the batch on a timeout. There is no remote rollback.
 
@@ -141,7 +156,7 @@ The service check tells apart:
 | No bridge is listening | `run` (an MCP client also starts it). |
 | `/health` timed out | The bridge may be activating a large snapshot: retry, then read `serve.log` and run `update`. |
 | The program on the port closed the connection | If it is this workspace's bridge, read `serve.log` and run `update`; otherwise free the port or `init --port PORT`. |
-| HTTP error such as 401, or an invalid answer | Another program or another workspace's bridge uses the port, or the key changed: stop it or `init --port PORT`, then reopen Studio. |
+| HTTP error such as 401, or an invalid answer | Verify the intended workspace, bridge identity and authentication. Preserve other processes. Coordinate any port or configuration change with the owner during maintenance. |
 
 `latency` holds `health_round_trip_ms` and each place's `heartbeat_age_seconds`; a reachable service check also has `round_trip_ms`. `warnings` lists slowness that does not fail a check: a `/health` reply over 1 second, or a ready place whose last plugin heartbeat is more than 15 seconds old. Shorter silences are normal while the plugin rescans or backs off; a place goes offline after `heartbeat_timeout_seconds`. On Windows, doctor reads the TCP listener table, so a stopped bridge is reported at once instead of after a connection timeout.
 
@@ -179,6 +194,7 @@ Use one record per intended path or property. Include the place, session and obs
 | Observed operation | Require `observed`, `current_identity_matches` and `source_matches_requested`. Compare both `requested_sha256` and `confirmed_sha256` with the intended bytes. | `historical_confirmed_sha256` can outlive a later change. Recheck the current session, epoch, instance and dependencies. |
 | Current sync | [`wait_synced`](mcp.md#waiting-for-a-save) with explicit `paths` compares stable local text with the observed `Source/` copy for `in_sync`. Check each `sha256` and `inventory_age_seconds` against a fresh, complete Edit inventory. | `applied` refers to an operation. `local_matches_place` reflects the difference list. Verify each expected file still exists. Even equal text cannot establish which write produced it. |
 | Live instance operation | `local_ok` describes the observer's copy. A batch can be `partial` or `unconfirmed` with `server_confirmed: false` and `save_confirmed: false`. | Inspect `delivery.status`, warnings and `not_replicated`. Verify each property independently against authorized remote and saved observations. Do not replay the batch. |
+| Save request | A confirmed Team Create receipt (1.6.1) identifies a positive version number. A direct `save_place` receipt describes Studio's response. | Check [the original outcome](studio.md#save-once-in-edit). An accepted task or newer timestamp cannot replace a receipt. Avoid another write even if the reply is lost. |
 | Saved version | Plain `studio-saved` reports `script_edits` and `latest_version`. `safe_to_close` can be true even without an applied operation. | [Interpret the timing evidence](studio.md#interpret-the-windows-autosave-fallback), [verify script content](#verify-a-saved-script) and inspect intended instance properties independently in the same version. Publication is a separate action. |
 
 For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `inventory.state` and `inventory.age_seconds`. Only `current` represents active observation. `stale`, `absent` or missing inventory data needs a fresh inventory. Age refers to contact or the last snapshot. In a change entry, `studio_changed: "unknown"` cannot settle a conflict.
@@ -203,7 +219,9 @@ The scan recognizes simple paths and some local names. Dynamic references, entir
 
 ### Verify a saved script
 
-Use a version number from the intended cloud save. The following CLI example assumes permission to read version 42, a configured `demo` alias and a matching `rbx_query`. Replace the version, alias and path with the ones you verified.
+Use the receipt's version when known. If it exceeds the reader's limit of 2^53 − 1, retain the exact number and report content as unverified. Never round it or substitute the latest version. If the version is unknown, an authorized `studio-saved --place demo` can identify a candidate. Compare that exact version with the intended bytes. A match proves only the selected scripts in that version. It cannot identify the writer, supply a missing receipt or establish an earlier version's contents. Reuse completed comparisons for the same place, version, paths and hashes. Avoid repeated downloads while the version stays unchanged.
+
+The following CLI example assumes [read access](setup.md#open-cloud-key) to version 42, a configured `demo` alias and a matching `rbx_query`. Replace the version, alias and path with the ones you verified.
 
 ```sh
 studioworkflow --root "WORKSPACE" studio-saved --place demo --version 42 --path ReplicatedStorage/Inventory.luau
@@ -215,13 +233,37 @@ For the same read through MCP `studio` in that workspace, use the following argu
 {"action":"saved","place":"demo","version":42,"paths":["ReplicatedStorage/Inventory.luau"]}
 ```
 
-Both read a separate copy of that Open Cloud version and compare complete UTF-8 `Source` bytes against a snapshot of local scripts from `studio/demo/Files/`. Repeat `--path` or list up to 32 canonical script paths in `paths`, with at most 256 path segments in total. For a single path, `--sha256` (MCP `sha256`) accepts the full 64-digit hexadecimal digest of the intended bytes in place of a local snapshot. Preserve line endings. Omitting `--version` (MCP `version`) selects the latest save at lookup time. The version and digest options both require paths.
+Both read a separate copy of that Open Cloud version and compare complete UTF-8 `Source` bytes against a snapshot of local scripts from `studio/demo/Files/`. Repeat `--path` or list up to 32 canonical script paths in `paths`, with at most 256 path segments in total. For a single path, `--sha256` (MCP `sha256`) accepts the full 64-digit hexadecimal digest of the intended bytes in place of a local snapshot. Preserve line endings. Omitting `--version` (MCP `version`) selects the latest save at lookup time. A version requires at least one path or supported target. The digest requires exactly one script.
 
 The saved file can be up to 512 MiB. The reader allows up to 4,000,000 characters per script and shares a budget of 1,024 queries and 120 seconds across the inspection. For a large selection, compare smaller batches against the same version and keep the expected bytes unchanged.
 
 Require `ok: true`, the intended `version` and `contained: true` for every requested entry in `scripts`. Check `expected_sha` and `saved_sha`. A `false` result means different bytes. A `null` result means unverified. Inspect `reason`. If the reader times out or loses its reply, pending paths can stay null while earlier comparisons remain available. Missing or ambiguous paths, unsupported pages, exceeded limits and failures before a report also leave affected content unverified. Resolve the cause and repeat a read against the **same version**. Never send a write as a diagnostic.
 
-This comparison only covers those script bodies. Check instance properties separately. For saved Play, compare `place_source.version` and omit overlays. A cached filename, clipped property, successful Play or autosave timestamp cannot establish persistence.
+Script hashes cover only the selected bodies. For saved Play, compare `place_source.version` and omit overlays. A cached filename, clipped property, successful Play or autosave timestamp cannot establish persistence.
+
+### Verify saved properties and attributes
+
+**1.6.1.** With authorized saved-version read access and a matching `rbx_query`, inspect the loaded `studio` schema for `targets`. Use those alone or combine them with `paths` in one read of the same version. `change` only checks scripts. This example uses synthetic data.
+
+```json
+{
+  "action": "saved",
+  "place": "demo",
+  "version": 17,
+  "paths": ["Workspace/Logic.luau"],
+  "targets": [
+    {"path": ["Workspace", "Door"], "class": "Part", "property": "Anchored", "type": "Bool", "expected": true},
+    {"path": ["Workspace", "Door"], "class": "Part", "attribute": "Label", "type": "String", "expected": "A"}
+  ]
+}
+```
+
+For CLI use `studioworkflow studio-saved --place demo --version 17 --path Workspace/Logic.luau --targets -`. Send only the JSON array of targets on stdin. Keep values out of shell history, logs and shared reports. Without a version, the read selects the latest version once for the entire request. Omit paths, targets, version and digest together for a timing check.
+
+- Each target needs the exact sequence of names from the root, the class, type, expected value and exactly one property or attribute. Avoid duplicate fields and conflicting classes. Use up to 32 targets in 64 KiB, 256 name segments overall for targets, 32 per path and 128 UTF-8 bytes per segment. No dots, slashes, surrounding whitespace or disambiguation suffixes.
+- Only stored `Bool` properties qualify. Attributes support `Bool`, `String` (up to 1024 UTF-8 bytes), `Int32` and `Float64` with an exact integer expectation of magnitude below 2^53. Decoded UTF-8 text cannot establish the original binary representation.
+- Check the place, version, each zero-based target `index` and its `contained` result. True confirms equality in that copy, false reports an observed type or value mismatch, and null leaves the field unverified. Inspect `reason` when present. Missing values, ambiguous paths or incomplete decoding cannot establish defaults. Only a complete match gives `ok: true`. The CLI exits with 1 on a mismatch, an inconclusive comparison or an error. Target results omit the expected and observed values.
+- This read neither saves nor identifies the author. A matching path and class cannot exclude recreation of an instance. Keep missing receipts unresolved. A comparison never authorizes closing Studio or publishing.
 
 ## Review duplicate names
 
@@ -233,14 +275,19 @@ The 1.6.0 Studio plugin and Team Create observer can identify a duplicate outsid
 
 The observer process and the sync inventory have separate health checks. An observer can still be `live` while the bridge reports `offline`. A prior `studio-open` record can also outlive the window. Neither state proves that a write reached Studio.
 
-Inspect optional `last_error` and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations before retrying.
+Inspect optional `last_error` and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations without replaying uncertain writes.
 
 Read `reason` alongside `heartbeat_age_seconds`. The bridge distinguishes no session, disconnection and an expired heartbeat. For expiry it can identify the Studio plugin or Team Create observer, last mode and age. If the observer is calling in but the index is busy, let the current write finish. Once contact resumes, `refreshing` still means the bridge needs a fresh inventory. Keep independent file-based recordings separate from recovery.
+
+During a [1.6.1 handoff](studio.md#after-a-manual-close), distinguish two bridge responses.
+
+- `Another observer session is already active` can reflect a temporary overlap or unverified exit. Leave the current owner in place. Let the plugin handle any brief wait and inspect ownership if the conflict persists.
+- `Observer session ended` means that protocol 3 session ID is permanently retired for this place. A higher epoch or bridge restart cannot restore it. Preserve the queue, leases and history. Resume only with a distinct verified session and its own complete Edit inventory.
 
 1. Record the workspace and alias. Inspect MCP `status` for the bridge, observer, sync state and reason. A stopped bridge can yield a top-level `next` suggestion. For an offline place with a reachable bridge, look for `places[alias].next`. Review suggestions before acting. Run `studioworkflow --root "WORKSPACE" doctor` in the matching environment. Check the listener, heartbeat age, version warnings and whether the intended session is in Edit. Do not infer that Studio closed from a missed heartbeat.
 2. If Studio rejects a private or reserved address, check the installed plugin's permission for the configured local bridge and its exact host and port. A healthy local CLI or a different plugin's connection does not establish this plugin's access. Keep the listener local. Do not disable Studio protections, expose a port, share the bridge key or change accounts.
 3. Preserve pending files and holds. For a brief gap with a running bridge, [`offline_wait`](mcp.md#waiting-for-a-save) can keep an existing sync check open. An offline checkout cannot establish a fresh base. A file saved without a hold can be sent when contact resumes. Do not force an apply, retry a possibly delivered write or assume a hold succeeded. Continue independent [local Play](play-test.md#which-place-it-plays) on an immutable file with overlays off.
-4. Coordinate recovery with the existing session's owner. Check whether the bridge is reachable and which observer, if any, owns that place. A repeated `connect` can just join a running process. Avoid takeover, forced disconnect, restarting shared processes or opening Studio as a repair. Never remove lock, database, lease or status files to clear an error.
+4. Coordinate recovery with the existing session's owner. Check whether the bridge is reachable and which observer, if any, owns that place. Reuse a healthy observer. On `waiting_for_edit`, keep work outside the mirror. If Studio closes before the bridge observes the new complete Edit inventory, [automatic recovery](studio.md#after-a-manual-close) stops for this handoff. Avoid takeover, forced disconnect, restarting shared processes or opening Studio as a repair. Never remove lock, database, lease or status files to clear an error.
 5. After authorized recovery, use `studioworkflow --root "WORKSPACE" wait-ready --place demo --timeout 60` with the correct alias. Require a fresh, complete Edit inventory. Recheck `changes`, holds, conflicts and [uncertain operations](#investigate-an-uncertain-write) before resuming. Use `verify_sync` to compare the observed inventory with local files. Check [saved content separately](#what-the-evidence-proves). If the heartbeat expires again, report the state and timing without sensitive logs.
 
 ## Recover an incomplete inventory
@@ -326,7 +373,7 @@ The service periodically archives local changes and checkpoints ready observed i
 ## Limits
 
 - This is a source bridge. It is not a complete DataModel exporter, a game backup or a Rojo project generator.
-- The Studio session has to receive a Team Create change before the bridge can observe it. A reconnect refreshes the complete inventory. Private Drafts stay under Roblox's own workflow.
+- The active observer or plugin must receive a Team Create change before the bridge can observe it. A reconnect refreshes the complete inventory. Private Drafts stay under Roblox's own workflow.
 - Scripts with [unresolved duplicate names](#review-duplicate-names) cannot be written through the bridge. Case or Unicode collisions can stop activation. See [inventory recovery](#recover-an-incomplete-inventory). Reserved Windows names and trailing spaces are percent-encoded.
 - A script record allows 16,000,000 bytes of UTF-8 JSON in at most 100 inbound chunks. Outbound operations allow at most 1,000 chunks of 32,000 characters. See [local size refusals](#reduce-an-oversized-local-edit) and [observer inventory errors](#team-create-observer-transport).
 - Readiness and Studio observations describe one point in time. A save alone is not proof of delivery, so use the operation result when confirmation matters.

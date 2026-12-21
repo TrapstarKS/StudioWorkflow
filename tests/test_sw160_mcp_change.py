@@ -96,6 +96,87 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(bridge.read_text(self.file), self.before)
         self.save.assert_not_called()
 
+    def test_snapshot_replaced_during_check_blocks_the_commit_even_in_same_epoch(self):
+        def changed(*args, **kwargs):
+            with self.ws.connect() as db:
+                db.execute("UPDATE sessions SET snapshot_id='replacement'")
+            return {"checked": 1, "ok": True}
+        self.compiler.side_effect = changed
+        self.assertFalse(self.invoke(save=True, confirm=True)["ok"])
+        self.assertEqual(bridge.read_text(self.file), self.before)
+        self.wait.assert_not_called()
+        self.save.assert_not_called()
+
+    def set_inventory(self, inventory_id):
+        with self.ws.connect() as db:
+            db.execute("UPDATE sessions SET inventory_id=? WHERE place='main'", (inventory_id,))
+
+    def assert_inventory_refusal(self, report, phase, delivery):
+        self.assertFalse(report["ok"])
+        self.assertEqual((report["code"], report["phase"], report["delivery"]), ("change_failed", phase, delivery))
+        self.assertEqual(report["save"], "not_started")
+        self.assertFalse(report["retry_safe"])
+        self.assertNotIn("rollback", report)
+        self.save.assert_not_called()
+        self.proof.assert_not_called()
+        public = json.dumps(report)
+        for private in ("inventory_id", "a" * 32, "b" * 32):
+            self.assertNotIn(private, public)
+
+    def test_inventory_replaced_during_check_blocks_commit_with_same_snapshot(self):
+        def replaced(*args, **kwargs):
+            self.set_inventory("b" * 32)
+            return mock.DEFAULT
+
+        self.set_inventory("a" * 32)
+        self.compiler.side_effect = replaced
+        report = self.invoke(save=True, confirm=True)
+        self.assert_inventory_refusal(report, "edit", "not_started")
+        self.assertEqual(bridge.read_text(self.file), self.before)
+        self.wait.assert_not_called()
+
+    def assert_inventory_swap_during_sync(self, *, observed):
+        operation = "other-inventory-operation"
+
+        def replaced(*args):
+            response = self.observe(*args) if observed else {"all_synced": False}
+            response["files"] = [{"path": self.path, "state": "applied" if observed else "pending",
+                                  "operation": operation}]
+            self.set_inventory("b" * 32)
+            return response
+
+        self.set_inventory("a" * 32)
+        self.wait.side_effect = replaced
+        report = self.invoke(save=True, confirm=True)
+        self.wait.assert_called_once()
+        with self.ws.connect() as db:
+            current = db.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()
+            self.assertEqual(current["inventory_id"], "b" * 32)
+        self.assert_inventory_refusal(report, "sync", "unknown")
+        self.assertFalse(report.get("sync"))
+        self.assertNotIn(operation, json.dumps(report))
+        self.assertEqual(bridge.read_text(self.file), self.after)
+
+    def test_inventory_replaced_after_observation_blocks_save(self):
+        self.assert_inventory_swap_during_sync(observed=True)
+
+    def test_inventory_replaced_on_sync_timeout_blocks_rollback(self):
+        self.assert_inventory_swap_during_sync(observed=False)
+
+    def test_owner_changed_during_sync_preserves_local_edit_without_save_or_replay(self):
+        def replaced(*args):
+            with self.ws.connect() as db:
+                db.execute("UPDATE sessions SET session='other',epoch=epoch+1,snapshot_id='other'")
+            return {"all_synced": True}
+        self.wait.side_effect = replaced
+        result = self.invoke(save=True, confirm=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["delivery"], "unknown")
+        self.wait.assert_called_once()
+        self.assertEqual(bridge.read_text(self.file), self.after)
+        self.save.assert_not_called()
+        self.proof.assert_not_called()
+
     def test_second_replace_failure_rolls_back_the_first_file(self):
         other = "ReplicatedStorage/OtherConfig.luau"
         self.post("/changes", scripts=[{**self.record(self.before), "path": other,

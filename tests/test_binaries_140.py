@@ -1,6 +1,7 @@
 """Offline discovery and native-only repair with disposable artifacts."""
 
 import hashlib
+import io
 import os
 from pathlib import Path
 import sys
@@ -16,8 +17,8 @@ from studioworkflow import __version__, binaries, installation, mcp, playtest, p
 ROOT = Path(__file__).resolve().parents[1]
 PLAY = "play_test"
 OBSERVER = "studioworkflow-tc"
-# Pin independently from the qualified Windows ZIP before packaging.
 WINDOWS_160_ZIP_SHA256 = "19c341fc9d9227b7548754f1483815f194aefa4238b75a6ea472d7e87fcca38b"
+WINDOWS_161_ZIP_SHA256 = "d529d29834b1d7d98494932b0f27a8d2dc7a2301b5db72fe2a3e6a18a1660de1"
 
 
 class NativeToolsTest(unittest.TestCase):
@@ -176,10 +177,28 @@ class NativeToolsTest(unittest.TestCase):
             self.assertFalse(installation.update_binaries(self.root)["ok"])
             build.assert_not_called()
 
+    def test_windows_setup_requires_pins_without_blocking_unreleased_builds(self):
+        with (mock.patch.dict(prebuilt.RELEASES, {}, clear=True),
+              mock.patch.object(prebuilt, "host_target", return_value="windows-x64"),
+              mock.patch.object(prebuilt, "install") as install):
+            for version in ("1.6.0", "1.6.1"):
+                with (self.subTest(version=version), mock.patch.object(prebuilt, "__version__", version),
+                      mock.patch.object(sys, "stderr", io.StringIO()) as errors):
+                    with self.assertRaises(SystemExit) as failed:
+                        prebuilt.main([])
+                    self.assertEqual(failed.exception.code, 1)
+                    self.assertIn(f"No pinned tools for windows-x64 in StudioWorkflow {version}", errors.getvalue())
+                    self.assertNotIn("Skipping native tools", errors.getvalue())
+            with (mock.patch.object(prebuilt, "__version__", "unreleased"),
+                  mock.patch.object(sys, "stderr", io.StringIO()) as errors):
+                prebuilt.main([])
+                self.assertIn("Skipping native tools", errors.getvalue())
+            install.assert_not_called()
+
     def test_package_and_setup_contract(self):
         with (ROOT / "pyproject.toml").open("rb") as project:
             self.assertEqual(tomllib.load(project)["project"]["version"], __version__)
-        self.assertEqual(__version__, "1.6.0")
+        self.assertEqual(__version__, "1.6.1")
         old = prebuilt.RELEASES["1.3.0", "windows-x64"]
         self.assertEqual(old.sha256, "8e68a68717c8944b368f41d878fcfe80511b3d9dfde341c132041a648d823c7d")
         current = prebuilt.RELEASES["1.4.0", "windows-x64"]
@@ -193,15 +212,25 @@ class NativeToolsTest(unittest.TestCase):
                 self.assertEqual(set(previous.files), set(current.files))
                 for name in ("play_test.exe", "studioworkflow-tc.exe"):
                     self.assertNotEqual(current.files[name], previous.files[name])
+            with mock.patch.object(prebuilt, "__version__", "1.6.0"):
+                baseline = prebuilt.selected("windows-x64")
+                self.assertIs(baseline, prebuilt.WINDOWS_160)
+                self.assertEqual(baseline.sha256, WINDOWS_160_ZIP_SHA256)
+                self.assertTrue(baseline.url.endswith("/v1.6.0/StudioWorkflow-windows-x64.zip"))
+                self.assertEqual(set(baseline.files), set(current.files))
             selected = prebuilt.selected("windows-x64")
-            self.assertIsNotNone(selected, "Pin the qualified Windows ZIP and all four tools in prebuilt.WINDOWS_160")
-            self.assertIs(selected, prebuilt.WINDOWS_160)
+            self.assertIsNotNone(selected, "Pin the qualified Windows ZIP and all four tools in prebuilt.WINDOWS_161")
+            self.assertIs(selected, prebuilt.WINDOWS_161)
             self.assertEqual(selected.version, __version__)
-            self.assertEqual(selected.sha256, WINDOWS_160_ZIP_SHA256)
+            self.assertEqual(selected.sha256, WINDOWS_161_ZIP_SHA256)
+            self.assertNotEqual(selected.sha256, baseline.sha256)
             self.assertNotEqual(selected.sha256, previous.sha256)
-            self.assertTrue(selected.url.endswith("/v1.6.0/StudioWorkflow-windows-x64.zip"))
+            self.assertTrue(selected.url.endswith("/v1.6.1/StudioWorkflow-windows-x64.zip"))
             self.assertEqual(set(selected.files), set(current.files))
+            self.assertTrue(set(selected.files.values()).isdisjoint(baseline.files.values()))
             for name in ("play_test.exe", "studioworkflow-tc.exe"):
+                self.assertNotEqual(current.files[name], baseline.files[name])
+                self.assertNotEqual(previous.files[name], baseline.files[name])
                 self.assertNotEqual(current.files[name], selected.files[name])
                 self.assertNotEqual(previous.files[name], selected.files[name])
             self.assertIsNone(prebuilt.selected("macos-arm64"))

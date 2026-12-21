@@ -150,19 +150,57 @@ class LifecycleTest(WorkspaceCase):
             write.assert_not_called()
         self.assertEqual(record.read_bytes(), previous)
 
-    def test_recovering_an_older_interrupted_save_keeps_the_receipt_guard(self):
+    def recover_interrupted_save(self, *, legacy):
+        self.enterContext(patch.object(lifecycle, "_owner_started", return_value=None))
         record = self.state / "studio-a.state.json"
         with lifecycle.operation(self.ws, "a", "save") as entry:
             entry.update("saving")
             orphan = json.loads(record.read_bytes())
         orphan.pop("unconfirmed_receipt")
+        if legacy:
+            orphan.pop("receipt_via")
         orphan.update(started_at=1, updated_at=1)
         record.write_text(json.dumps(orphan), encoding="utf-8")
         with lifecycle.operation(self.ws, "a", "connect") as recovered:
             self.assertEqual(recovered.previous["state"], "interrupted")
+            self.assertFalse(recovered.previous["pending"])
             self.assertTrue(recovered.previous["unconfirmed_receipt"])
         with self.assertRaisesRegex(ValueError, "unconfirmed"), lifecycle.operation(self.ws, "a", "close_place"):
             self.fail("expired grace period treated as a receipt")
+        return record
+
+    def test_interrupted_studio_save_retains_its_origin_without_the_flag(self):
+        self.recover_interrupted_save(legacy=False)
+        status = lifecycle.status(self.ws, "a")
+        self.assertIs(status["unconfirmed_receipt"], True)
+        self.assertEqual(status["receipt_via"], "studio-mcp")
+
+    def test_recovering_an_older_interrupted_save_keeps_the_receipt_guard(self):
+        record = self.recover_interrupted_save(legacy=True)
+        self.assertNotIn("receipt_via", lifecycle.status(self.ws, "a"))
+        with self.assertRaises(ValueError) as refused, lifecycle.operation(self.ws, "a", "save_place"):
+            self.fail("native save accepted without a receipt")
+        self.assertNotIsInstance(refused.exception, lifecycle.InvalidState)
+
+        with (patch.object(studio, "_studio_access", side_effect=AssertionError("Studio access")),
+              patch.object(studio, "_session", side_effect=AssertionError("Studio inspection")),
+              patch.object(studio, "mcp_save") as send,
+              patch.object(studio, "terminate") as terminate):
+            for managed, state, code in (
+                (studio.save_place, "blocked", "previous_save_unconfirmed"),
+                (studio.close_place, "not_saved", "save_unconfirmed"),
+            ):
+                with self.subTest(action=managed.__name__):
+                    result = managed(self.ws, "a")
+                    self.assertEqual((result["state"], result["code"]), (state, code))
+                    self.assertIs(result["retryable"], False)
+                    self.assertIs(result["safe_to_close"], False)
+                    self.assertNotIn("version", result)
+                    persisted = json.loads(record.read_bytes())
+                    self.assertIs(persisted["unconfirmed_receipt"], True)
+                    self.assertNotIn("receipt_via", persisted)
+            send.assert_not_called()
+            terminate.assert_not_called()
 
     def test_thread_reentry_with_a_second_adapter_and_other_alias(self):
         with lifecycle.operation(self.ws, "a", "close") as entry:

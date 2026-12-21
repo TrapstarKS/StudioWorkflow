@@ -4,16 +4,34 @@ These instructions describe the Windows and macOS paths in this checkout. Native
 
 ## Work alongside the owner
 
-1. Check `status`, `changes`, the configured place and the intended scripts before editing. Coordinate ownership and use holds. Opening Studio can displace Team Create and leave an interval with no connection while the plugin inventories the place. Wait for fresh Edit inventory, `studio-plugin` and ready sync. During Play, wait for the owner to finish.
-2. For an independent run, use a trusted disposable `file` or authorized `source: "saved"` with no takeover. Saved content excludes unsaved changes. Use a narrow [local overlay](recording.md#overlay-selected-scripts) for your edits. Do not call open, save, close, `start_stop_play`, `execute_luau`, disconnect, takeover or update as a side effect of a test.
-3. If Studio closes manually, check [automatic recovery](#after-a-manual-close) before requesting another connection. An observer can show `live` while delivery is blocked. Check `bridge_running`, `bridge_error` and inventory age. Only when authorized and Studio is closed, use `connect` without takeover to restore the observer. Verify `wait_synced` and `verify_sync` before reporting delivery.
-4. For a multi-line Studio state or a name ending in `(placeId: N)`, match an unambiguous configured place and selected Studio ID. Stop on conflicting IDs, unknown mode or unavailable targets. A display name alone cannot authorize save or close.
+**Keep the current Edit session for the configured place.** Check `status` and `changes` for that alias, including inventory age, `bridge_running`, `bridge_error`, holds and pending operations.
+A `live` process can still have blocked sync. Preserve other users' work, MCP clients, leases, holds, history and queued operations.
+
+| What the owner does | How to continue |
+| --- | --- |
+| Keeps Studio open or opens another place | Leave the windows and a healthy [Team Create observer](workflow.md#edit-with-studio-closed) alone. A process, Start Page or authenticated account alone cannot identify an Edit owner. A login failure needs the account owner's attention. |
+| Opens this place manually | Team Create may displace the observer. Never force that transition. If the plugin becomes the owner, require matching place and process identity, current `studio-plugin` session and epoch, and a fresh complete Edit snapshot before writing. Recheck conflicts and operations against the new inventory. |
+| Starts Play here or ownership becomes unclear | Leave Play running. Withhold new writes and saves for this place. Use authorized reads, mark stale observations and keep proposed changes outside the synced tree. For independent tests use a trusted disposable file and a [narrow local overlay](recording.md#overlay-selected-scripts). |
+| Closes a window manually | Reuse any valid observer. Otherwise inspect [recovery](#after-a-manual-close). A missing heartbeat, window or plugin alone cannot prove exit. |
+
+Do not open or close Studio, start a second connection, enable takeover, force a disconnect or switch accounts to resolve a transition. Reconcile [uncertain writes](workflow.md#investigate-an-uncertain-write) by ID. Never replay them.
+
+For Studio controls, match a responsive window to the configured place and selected Studio ID. Stop on conflicting IDs, unknown mode or unavailable targets. A display name alone cannot authorize save or close.
 
 ### After a manual close
 
-On Windows the bridge can restore a previous Team Create observer after a verified handoff. Workspace `auto_reconnect` defaults to `true`. Set it to `false` in `studio-workflow.json` and restart the bridge in a maintenance window to disable this. The previous observer must have yielded to Studio. The bridge must observe a fresh, complete Edit inventory and identify a single Studio process. A missing heartbeat by itself never triggers a join.
+**1.6.1 on Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
 
-Check `places[alias].auto_reconnect.state` in [health](mcp.md#health-and-recovery). `monitoring` tracks the handoff. `verifying_exit` waits for all Studio processes to remain absent for at least 20 seconds and the heartbeat timeout to elapse. A verified packaged observer is required. Recovery keeps read-only mode when applicable and never requests takeover. `joining` is still in progress. Even after `connected`, verify a fresh inventory and delivery. On `unverified`, an absent status or a new session, inspect Studio and observer ownership before any authorized manual connection. A managed close has its own approval and reconnect rules.
+With workspace `auto_reconnect` enabled (the default), automatic recovery requires evidence from the same bridge run.
+
+1. The previous observer completed its Edit inventory for the recorded session and epoch. An initial refusal to join or a terminal status alone is insufficient.
+2. The handoff to Studio matched the observer's departure. The plugin completed an Edit snapshot and the bridge identified a single Studio process by PID, name and start time while the plugin was present. A bridge restart, reused PID or ambiguous windows can leave this link unverified. Another alias can keep working, but the bridge cannot reliably map every window to a place.
+3. During Play or an incomplete refresh, `state: "monitoring"` with `reason: "waiting_for_edit"` means automatic rejoining is suspended. After Play, the bridge must observe a new complete Edit inventory in a later epoch of the same plugin session while that same Studio process is still alive. Closing in Play or before this proof prevents automatic recovery for this handoff.
+4. If the bridge verifies process exit less than 10 seconds after accepting an Edit unload for the current place, session and epoch, a recovery attempt can start in that cycle if all other guards pass. Without an unload, the process must remain absent for at least 20 seconds of observation and the heartbeat must expire. Reducing `heartbeat_timeout_seconds` cannot shorten that minimum.
+
+Read `places[alias].auto_reconnect.state` and any `reason` in [health](mcp.md#health-and-recovery) where available. `monitoring`, `verifying_exit` and `joining` do not authorize writes. Let the bridge work without rapid polling or a second join. A missing report leaves recovery unknown. `unverified` stops automatic recovery. Preserve leases, holds and any unresolved work. Pauses, conflicts, pending operations or an uncertain save can block the attempt.
+
+Respect `auto_reconnect: false`. `managed_close` follows the [managed close](#close-after-verification) approval and reconnect policy. After `connected`, respect the original read-only setting. Require the expected observer identity, place, session, epoch and a new complete Edit inventory. Reconcile operations and conflicts before writing.
 
 ## StudioMCP discovery
 
@@ -34,7 +52,7 @@ Check [Roblox's Studio MCP guide](https://create.roblox.com/docs/studio/mcp) and
 2. **Protect existing work.** For a synced place check `status`, `changes`, pending writes, holds and collaborators. The bridge's last observation may be stale during Play. Follow [heartbeat recovery](workflow.md#recover-an-expired-heartbeat) if sync is offline. Before editing a script, read it with `script_read` and stop if you cannot identify the Edit source. Resolve conflicts and respect package ownership. Never edit the same script in `Files/` and Studio concurrently.
 3. **Decide whether a project edit is possible.** `multi_edit` requires Edit. If Edit is absent, keep the proposed correction outside the synced tree for review. Report the project change as pending. If Studio explicitly lists Edit and the tool, permissions and session guards allow it, an authorized correction can target `datamodel_type: "Edit"`. Match the existing script and original text. Read back the full source immediately. Leave persistence unconfirmed until checked after Play.
 4. **Test only the authorized target.** For a temporary experiment, use `execute_luau` on [one explicitly available Server or Client](mcp.md#choose-and-verify-one-datamodel). Server changes may reach clients. Read back the same target and check any relevant client separately. Loaded scripts and cached modules may still run old code. Never propagate a runtime change to Edit automatically.
-5. **After the user ends Play**, recheck the window, stopped state, Edit target, identity and complete source. For a synced place, require a fresh, complete inventory. Check `changes` and `verify_sync`. [Resolve conflicts](workflow.md#resolve-a-conflict) before any authorized delivery. Review deferred proposals against the new base. Never replay a pending or [uncertain write](workflow.md#investigate-an-uncertain-write). Save only if explicitly requested and [verify the saved version separately](workflow.md#what-the-evidence-proves).
+5. **After the user ends Play**, recheck the window, stopped state, Edit target, identity and complete source. For a synced place, require a fresh, complete inventory. Check `changes` and `verify_sync`. [Resolve conflicts](workflow.md#resolve-a-conflict) before any authorized delivery. Review deferred proposals against the new base. Never replay a pending or [uncertain write](workflow.md#investigate-an-uncertain-write). Save only with authorization and [verify the saved version separately](workflow.md#what-the-evidence-proves).
 
 Runtime DataModel changes last only for this test. Code may still have external effects. Keep probes local to the authorized fixture. A direct Studio edit does not run the bridge's compare-and-swap or confirm a file operation. Bridge delivery still requires Edit mode, matching session, epoch, instance and base, with history and pause controls intact.
 
@@ -48,13 +66,13 @@ Studio's own `list_place` and `open_place` work from the Start Page when availab
 - `close_place` returns to the Start Page and may prompt the user about unsaved work. Require separate approval. A [pending save receipt](#close-after-verification) blocks this action. Never close a place just to list others. After closing or opening, call `list_roblox_studios` again and verify the target and state before continuing. The window ID can change.
 - `save_place` saves a file or a Roblox place version without publishing. The user must make the first save of a new place. Agents cannot save during Play or publish a place in a Team Create session. The proxy requires Play to be stopped with only Edit available before saving or closing.
 
-For `studio_call` with `save_place`, inspect Studio's `status`. `Saved` and `NotNeeded` indicate success or nothing to save. Resolve `Busy`, `Failed` or `NeedsUserAction` with the user. If the reply is lost or unrecognized, inspect Studio and the saved file or version. Never send another save automatically.
+For `studio_call` with `save_place`, use `confirm: true` only with save permission. Inspect Studio's `status`. `Saved` reports a save. `NotNeeded` indicates Studio found nothing to save. Check property changes independently, including attribute-only edits. Never create another edit to trigger a save. Resolve `Busy`, `Failed` or `NeedsUserAction` with the user. If the reply is lost or unrecognized, inspect Studio and the saved file or version. Never send another save automatically.
 
 ## Permissions, skills and plugins
 
 Users can manage defaults and experience permissions under **Start Page → MCP → Permissions** and disable requests. Through the proxy, use a configured open Roblox place for `get_permissions` and `request_permission_change`. If supplying `experience_id`, it must match the experience Studio reports. Explain the exact access needed, obtain approval to request it, then wait for the user to approve in Studio and verify access again. Permission to use a tool does not authorize a specific save or publication.
 
-Studio's MCP requires an open place for its skills and Open Cloud calls. Discover `list_roblox_skills` and `get_roblox_skill` before relying on a skill. Never use Luau or Open Cloud to work around a refusal.
+Studio's MCP requires an open place for its own skills and Open Cloud calls. StudioWorkflow can read authorized saved versions independently. Discover `list_roblox_skills` and `get_roblox_skill` before relying on a skill. Never use Luau or Open Cloud to work around a refusal.
 
 The catalog observed on December 17, 2026 included `list_plugin_actions`, `list_plugin_guis`, `open_plugin` and `capture_plugin_gui`. Check the advertised arguments for each one. In that catalog `open_plugin` used `data_model`. Capture a GUI only on explicit request. There was no dedicated tool for creating, reloading or publishing a plugin, or for publishing a place. Do not assume a `/plugins` skill or a complete plugin authoring workflow.
 
@@ -62,13 +80,41 @@ The catalog observed on December 17, 2026 included `list_plugin_actions`, `list_
 
 These commands and the StudioWorkflow `studio` actions manage configured places. They are separate from `studio_call` requests to Studio's own place tools. In particular, `studio` action `open` disconnects the shared observer and `close` can save and quit Studio. Leave both alone during Play.
 
-Managed open, save, close and connect share a per-place lock and a recorded operation state. Check `places[alias].lifecycle` in [health](mcp.md#health-and-recovery). An active or pending request can outlast the call that started it. Inspect the original operation before repeating anything. For MCP [background open or close](mcp.md#monitor-an-approved-studio-operation), poll with the returned `job_id`.
+Managed open, save, close and connect share a per-place lock and a recorded operation state. Check `places[alias].lifecycle` in [health](mcp.md#health-and-recovery). An active or pending request can outlast the call that started it. Inspect the original operation before repeating anything. Use MCP [background open or close](mcp.md#monitor-an-approved-studio-operation) only if the schema supports jobs and `wait`. Poll with the returned `job_id`.
 
 `studioworkflow studio-open --place lobby` requests Edit. On Windows it launches minimized and watches for a fresh Edit heartbeat from a new plugin session. The focus guard can finish on that heartbeat, after a 20-second settling interval following window detection or at the 90-second watch limit. It respects explicit window selection. Check `focus_guard` and `timings`. With `plugin_ready`, wait for the complete inventory using `wait-ready --place lobby`. Even with `ready`, check current sync before editing. For `plugin_timeout`, `opened_in_existing_process`, `needs_login` or an unconfirmed launch, inspect the intended window, plugin and bridge before opening again. Headless Play needs no Studio launcher.
 
 ### Save once in Edit
 
-With approval to save, use `studioworkflow studio-save --place lobby` or the [MCP `studio` save action](mcp.md#save-or-inspect-a-cloud-version). To request a version title, add `--notes "title"` to the command. On Windows and macOS, StudioWorkflow selects one matching cloud place, verifies that Play has stopped and rechecks the session. Seeing Edit in the list of targets alone cannot establish that Play has stopped. When Studio offers `save_place`, StudioWorkflow **asks once**. This also applies when a save is needed before closing. Saving never publishes.
+First distinguish [delivery, the save request and the saved version](workflow.md#what-the-evidence-proves). Honor existing save authorization for the covered task and place. Keep technical permissions and required tool confirmations. Publishing always requires separate explicit permission.
+
+Once validation and delivery finish, verify which session owns Edit and inspect any prior request, including one from `change`. If authorized and still needed, use `studioworkflow studio-save --place lobby` or the [MCP `studio` save action](mcp.md#save-or-inspect-a-cloud-version) **once**. Never open Studio, create or take over a connection, close another session or upload a local file to obtain a save.
+
+#### Save through Team Create
+
+**1.6.1.** The observer can exchange edits while Studio is closed and request a saved version on the same Team Create connection. Live behavior remains unverified. It does not publish or require an Open Cloud write. Omit `--notes` and MCP `notes` on this route.
+
+- Verify the configured place, updated host and observer, a single active writable Edit owner, the same session and epoch, and fresh complete inventory. Require the intended edits to be observed with no pending writes, conflicts, sync blocks or outstanding save. An observer capability flag such as `save_version: true` only describes the binary. The public `save` action predates this capability.
+- With an old or read-only observer, unsupported host, ambiguous ownership or stale sync, inspect status and the diagnostic. Preserve the session. Do not update, restart or switch routes automatically.
+
+For the `via: "team-create"` response, inspect the current request's `state`, `receipt_confirmed` and `version` together.
+
+| `state` | How to interpret the result |
+| --- | --- |
+| `saved` | Require `receipt_confirmed: true` and a positive integer `version`. Use that exact version for [script verification](workflow.md#verify-a-saved-script) and [supported fields](workflow.md#verify-saved-properties-and-attributes). |
+| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. |
+| `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
+| `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
+
+The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`). Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+
+Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
+
+**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match cannot clear it. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
+
+#### Save through an already open Studio
+
+On Windows and macOS, StudioWorkflow selects one matching cloud place, verifies that Play has stopped and rechecks the session. Seeing Edit in the list of targets alone cannot establish that Play has stopped. When Studio offers `save_place`, StudioWorkflow **asks once**. Use `--notes "title"` only to request a version title through this direct Studio tool. This path also applies when Studio needs to save before an authorized close.
 
 Inspect `via` and `state` even after CLI exit zero. With `via: "studio-mcp"` and a direct receipt, `saved` means Studio reported a save and `nothing_new` means it found nothing to save. Inspect any `version`, `message` or `notesError`. Stop on `busy`, `needs_user_action`, `not_open` or `failed`. A lost or unrecognized reply can yield `unconfirmed`. Check the original session, dialogs and saved content. Never repeat a save or switch methods while the outcome is uncertain.
 
@@ -80,7 +126,7 @@ An ambiguous window, unreadable state or failed save cannot trigger a fallback. 
 
 ### Interpret the Windows autosave fallback
 
-With `via: "autosave"`, a standalone CLI or MCP request reads the latest cloud version once. It writes nothing and starts no background job. Neither interface offers an autosave timeout. Read `save_status.script_edits` to understand the result.
+This read-only fallback belongs to the Studio path. Never use it to retry or replace a Team Create request. With `via: "autosave"`, a standalone CLI or MCP request reads the latest cloud version once. It writes nothing and starts no background job. Neither interface offers an autosave timeout. Read `save_status.script_edits` to understand the result.
 
 On this route MCP adds `read_only: true` and `next` even for `saved`. Follow `next` to check the saved scripts. If `instance_edits_from_this_server.pending_save` is true, the latest version may still lack an instance edit sent through this MCP server. Check the instance separately. A successful close can report the age of that edit and a next step without proving it was saved.
 
@@ -99,7 +145,7 @@ With cloud read permission, recheck using `studioworkflow studio-saved --place l
 
 `studioworkflow studio-close --place lobby` requires separate authorization to save and to close. For an open window it requires StudioMCP, a fresh complete Studio plugin session in Edit, matching epoch and snapshot, and no outstanding sync work. Verify object changes independently before requesting closure.
 
-Check `places[alias].lifecycle.code` in [MCP health](mcp.md#health-and-recovery) first. With `lifecycle_invalid` or `lifecycle_unavailable`, the record cannot establish whether an operation is running or a receipt was lost. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. With a valid record, `unconfirmed_receipt: true` means a previous save still lacks a receipt. Both `close` and `close_place` are blocked even if a later read shows `script_edits: "saved"` or `safe_to_close: true`. For that open session, managed close stops before another save or quit request. Keep Studio open and preserve the lifecycle record.
+Check `places[alias].lifecycle.code` in [MCP health](mcp.md#health-and-recovery) first. With `lifecycle_invalid` or `lifecycle_unavailable`, the record cannot establish whether an operation is running or a receipt was lost. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. With a valid record, `unconfirmed_receipt: true` means a previous save still lacks a receipt. While Studio is open, both `close` and `close_place` are blocked even if a later read shows `script_edits: "saved"` or `safe_to_close: true`. Keep Studio open and preserve the lifecycle record. During managed close, verified absence can clear a pending StudioMCP block without confirming the save. It cannot clear the [Team Create block](#save-through-team-create).
 
 When no receipt is pending, managed close checks the cloud version.
 

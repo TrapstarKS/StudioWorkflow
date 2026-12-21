@@ -53,7 +53,17 @@ Use JSON booleans. A string or number cannot authorize an action. Require explic
 
 ## CLI and MCP coverage
 
-Check `studioworkflow --version`, `studioworkflow --help` and the relevant subcommand's `--help` in the launcher's environment. For MCP check `tools/list` on the connection actually in use. For Studio targets, inspect `studio_tools` and the current window's state separately. A Python version, cached tool list or binary found on disk cannot prove that an operation is available.
+Check `studioworkflow --version`, `studioworkflow --help` and the relevant subcommand's `--help` in the launcher's environment. Check MCP `tools/list` on the connection actually in use, including deferred tools. Tool counts and installed versions cannot establish field support. For Studio commands, check `studio_tools` and the selected window's state separately.
+
+Use the contract the connector actually exposes. Keep jobs and sessions intact. A missing field never authorizes updating, restarting or changing connectors.
+
+| Missing capability | Safe alternative |
+| --- | --- |
+| `status.mode` | Use `status` with the intended `place`. Treat missing version or lifecycle evidence as unknown. |
+| `read` or batch `paths` | Inspect `read_script`. When it accepts only one file, use `path`, `start` and `lines` for each needed range. |
+| `place_diff` | Review `changes`, `verify_sync` and per-path `history`. These cannot recover a missing event cursor. |
+| `change` | [Hold the base, edit and check each file before delivery](workflow.md#edit-with-studio-closed). |
+| `studio` background jobs or action `wait` | Only use separately authorized synchronous operations. Inspect status after interruption. Never replay a job to obtain its result. |
 
 | Operation | CLI | StudioWorkflow MCP |
 | --- | --- | --- |
@@ -70,6 +80,7 @@ Check `studioworkflow --version`, `studioworkflow --help` and the relevant subco
 | Scripted diagnostics | `play-test` with `--watch` (JSON object), `--probe`, `--probe-target`, `--perf` or `--strict-apis` | `play_test` with `watch`, `probe`, `probe_target`, `perf` or `strict_apis`. Check supported combinations. |
 | Isolated replication | `play-test --file sample.rbxl` with `--replication` and `--steps` as separate JSON arguments | [Isolated request](play-test.md#isolated-replication) with `file`, `replication` and `steps`. Keep capture and asset access separate. |
 | Connected observer | `live-luau` (alias `live_luau`) takes `--code` or `--stdin`. Choose `--read-only` for a scratch copy. | `live_luau` with `code` and `read_only: true` for the scratch copy. Both interfaces need the existing Team Create connection. |
+| Request a version | `studio-save --place demo` | `studio` action `save` on the eligible current Edit session. The [Team Create route](studio.md#save-through-team-create) requires a compatible 1.6.1 observer and host. |
 | Saved script content | [`studio-saved --path PATH --version N`](workflow.md#verify-a-saved-script) | `studio` action `saved` with `paths` and `version` compares hashes. Omit both for timing only. |
 | Resolve a conflict | `rebase --place demo --path PATH` | `hold` with `action: "rebase"`. [Review both versions first](workflow.md#resolve-a-conflict). |
 
@@ -115,13 +126,13 @@ An explicit page request (even `offset: 0`) requires valid paging metadata. Deco
 
 ## Health and recovery
 
-Use `status` with `{"mode":"health","place":"demo"}` on the connector doing the work. A separate CLI process only knows its own loaded code and jobs. Look at `next` and these fields before deciding what to do.
+Where supported use `status` with `{"mode":"health","place":"demo"}` on the connector doing the work. A separate CLI process only knows its own loaded code and jobs. Look at `next` and these fields when present.
 
 | Field | What to check |
 | --- | --- |
-| `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and restart the intended connector. Older connectors can lack this field. |
+| `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
-| `places[alias]` | Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
+| `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
 | `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. An absent flag alone cannot authorize closure. |
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
@@ -230,7 +241,7 @@ For [place and permission workflows](studio.md#start-page-and-place-changes), ch
 
 ### Monitor an approved Studio operation
 
-Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. The default is synchronous. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
+Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. The default is synchronous. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
 
 ```json
 {"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}
@@ -240,11 +251,14 @@ Use `studio` with `{"place":"demo","action":"open","background":true}` only afte
 
 ### Save or inspect a cloud version
 
-Always specify `action` on `studio`. The default `open` can disconnect the shared observer. Use the configured place alias.
+Always specify `action` on `studio`. The default `open` can disconnect the shared observer. Use the configured place alias. [Check delivery](workflow.md#what-the-evidence-proves), save once through the current Edit owner and verify the exact version separately.
 
-- With approval to save, `{"action":"save","place":"demo"}` prefers one `save_place` call in verified Edit with [bounded read-only checks after a lost reply](studio.md#save-once-in-edit). Inspect `via` and `state`. A standalone `state: "saved"` with `proof: "cloud_version_after_script_edit"`, `receipt_confirmed: false` and `safe_to_close: false` establishes only that the returned `version` followed the edit and request.
-- The [Windows autosave fallback](studio.md#interpret-the-windows-autosave-fallback) returns `read_only: true` and `next` after one version check. If `instance_edits_from_this_server.pending_save` is true, check that edit separately even when the script state is `saved`. Look at `save_status.script_edits`. A newer save gives `saved`, a pending or unsettled operation gives `waiting_for_autosave` with `next`, and no recorded edit gives `unverified`. Only `saved` includes a top-level `version` on this route. On macOS, a verified session without a save tool can use the File menu.
-- `{"action":"saved","place":"demo"}` reads the timing evidence without saving. `instance_edits_from_this_server.pending_save`, when present, estimates risk from recent edits through this MCP server only. Neither that hint nor `safe_to_close` proves object properties. Use [`saved` with `paths` and `version`](workflow.md#verify-a-saved-script) to compare script bytes.
+Honor standing permission to save within its scope. Keep every required boolean confirmation, including `confirm: true` for `change` with `save: true` and `studio_call` with `save_place`. Managed `studio` uses its own schema. Publishing needs separate permission. After validation and delivery, check for any previous or pending save, including one from `change`. If eligible and still needed, call `studio` once with `{"action":"save","place":"demo"}`.
+
+- **Team Create observer owns Edit (1.6.1).** The [observer save](studio.md#save-through-team-create) requires a compatible host and observer, one active writable Edit owner and completed sync on the same session and epoch. `save` appears in older catalogs too. Omit `notes`. For `via: "team-create"` require `state: "saved"`, `receipt_confirmed: true` and a positive integer `version`. Inspect the code on `blocked`, `failed` or `unconfirmed`. Preserve the connection. Never retry automatically, open Studio or use another write route.
+- **Studio already owns Edit.** With Play stopped, StudioWorkflow prefers one `save_place` call in verified Edit with [bounded read-only checks after a lost reply](studio.md#save-once-in-edit). Inspect `via` and `state`. A standalone `state: "saved"` with `proof: "cloud_version_after_script_edit"`, `receipt_confirmed: false` and `safe_to_close: false` establishes only that the returned `version` followed the edit and request.
+- **Studio fallback only.** The [Windows autosave fallback](studio.md#interpret-the-windows-autosave-fallback) returns `read_only: true` and `next` after one version check. If `instance_edits_from_this_server.pending_save` is true, check that edit separately even when the script state is `saved`. Look at `save_status.script_edits`. A newer save gives `saved`, a pending or unsettled operation gives `waiting_for_autosave` with `next`, and no recorded edit gives `unverified`. Only `saved` includes a top-level `version` on this route. On macOS, a verified session without a save tool can use the File menu.
+- **Read only.** With authorized read access, compare [script hashes](workflow.md#verify-a-saved-script) in the receipt's exact version using `{"action":"saved","place":"demo","version":42,"paths":["ReplicatedStorage/Inventory.luau"]}`. Where supported, include [typed targets](workflow.md#verify-saved-properties-and-attributes) with or without scripts. A synthetic check for a stored Bool property is `{"action":"saved","place":"demo","version":42,"targets":[{"path":["Workspace","Door"],"class":"Part","property":"Anchored","type":"Bool","expected":true}]}`. Check each target's `index`, `version` and `contained`. Keep unknown results unverified. Plain `{"action":"saved","place":"demo"}` reads timing only. Neither timing nor `instance_edits_from_this_server.pending_save` proves field values.
 
 Obtain separate approval to save and close before `action: "close"`. Only add `reconnect: true` with separate permission to rejoin. Check the [close result](studio.md#close-after-verification) and `reconnected` independently. With `reconnect: true`, the close result is under `studio`.
 
@@ -315,7 +329,7 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 
 ## Waiting for a save
 
-After authorized local edits, call `wait_synced` once per place with all expected `paths` relative to `Files/`. Inspect each row in `files`. A single `path` returns one row directly. With no `path`, omitting `paths` or passing `paths: []` selects only listed differences. A current inventory with none returns `nothing_pending: true`, `files: []` and `all_synced: false`. Name the files to check them.
+`wait_synced` checks script delivery. It never forces a Team Create save. After authorized local edits, call it once per place with all expected `paths` relative to `Files/`. Inspect each row in `files`. A single `path` returns one row directly. With no `path`, omitting `paths` or passing `paths: []` selects only listed differences. A current inventory with none returns `nothing_pending: true`, `files: []` and `all_synced: false`. Name the files to check them.
 
 | Result | Evidence to check |
 | --- | --- |
@@ -329,7 +343,7 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 - It polls from 0.1 s up to once a second, never faster than a poll takes, and returns soon after the confirmation. `waited_seconds` is there when it really waited, and the call honours its timeout.
 - Offline or Play can return immediately. Treat missing paths, stale observations and results from earlier operations as unconfirmed. Inspect the [operation and evidence for each file](workflow.md#what-the-evidence-proves).
 - For pending files and a brief interruption, use `{"place":"demo","paths":["ReplicatedStorage/Inventory.luau"],"timeout":20,"offline_wait":5}` if the schema advertises `offline_wait`. It allows 0–120 seconds per offline gap (default 0), bounded by the overall timeout. A stopped bridge or Play can still end the wait early. Waiting never reconnects the observer or establishes persistence.
-- [Diagnose offline sync](workflow.md#recover-an-expired-heartbeat) before changing sessions. Read `next` at the top level of a workspace's `status` response for a stopped bridge, or `places[alias].next` for offline sync. These are suggestions. A `live` observer can have a stale heartbeat or a busy index. Allow the current transaction to finish and recheck status. Opening Studio can stop a shared observer.
+- [Diagnose offline sync](workflow.md#recover-an-expired-heartbeat) before changing sessions. Read `next` at the top level of a workspace's `status` response for a stopped bridge, or `places[alias].next` for offline sync. These are suggestions. A `live` observer can have a stale heartbeat or a busy index. Allow the current transaction to finish and recheck status. A heartbeat gap alone never warrants a join. For a manual close, inspect [recovery](studio.md#after-a-manual-close) before any connection change.
 
 `verify_sync` (CLI `verify --place ALIAS`) only reads. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists.
 
@@ -341,7 +355,7 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 
 `tc/` builds `studioworkflow-tc`, an observer that joins the place's Team Create session directly. It speaks the plugin's localhost protocol. Collaborators' edits appear under `studio/ALIAS/Files` subject to conflict and hold checks. Eligible local edits can be sent automatically. [Verify delivery and saved content separately](workflow.md#what-the-evidence-proves). The Studio plugin syncs while Studio has the place open. The observer covers the time Studio is closed.
 
-Use a compatible [verified package](setup.md#native-tools) when available. Only a [source build](#binaries) needs private kiustudio access. Joining is a real session and can deliver pending work. Check the alias, local changes and other users first.
+Reuse the active authorized observer. The Team Create session uses the signed-in Studio account and works with Studio closed, independently of Open Cloud saved-version reads. See [saving on this connection](studio.md#save-through-team-create) for the 1.6.1 requirements. A join is separate and can deliver pending work. Check the alias, local changes and other users first. Use a compatible [verified package](setup.md#native-tools) when available. Only a [source build](#binaries) needs private kiustudio access.
 
 For example, with the default build directory on macOS, a read-only join uses the following command. On Windows use `.\tc\target\release\studioworkflow-tc.exe`.
 
@@ -351,25 +365,25 @@ tc/target/release/studioworkflow-tc --root "GAME_FOLDER" --place lobby --read-on
 
 How it behaves:
 
-- It uses the account signed in to Roblox Studio. Team Create allows one session per account, so it refuses to start while Studio has the place open. `--take-over` disconnects that Studio, and whoever works there loses the session. When Studio joins later, the server ends the observer's session: it exits with code 3 and the Studio plugin takes over.
+- An open process, Start Page or window on another place does not establish Edit ownership for this place. If Studio joins this place on the same account, Team Create can end the observer session. Exit code 3 alone cannot prove that the plugin is ready. Require the matching session, epoch and fresh complete Edit snapshot before writes. During Play or a transition, keep pending work and use only safe reads or local work outside the mirror.
 - From files it changes the source of existing scripts only. Creating, renaming and deleting instances use live tools. Use [local Play](play-test.md) for disposable scenarios and Studio for behavior requiring Roblox fidelity.
 - The observer caches script paths and metadata between tree changes. Confirm delivery through the bridge. If a transport timeout or disconnect leaves the result unclear, inspect the operation and fresh observed source before considering any retry. See [uncertain writes](workflow.md#investigate-an-uncertain-write).
-- Status, collaborators and last write are recorded in `.studio-workflow/tc-ALIAS.json`. Use `disconnect` to release your session. Writing `.studio-workflow/tc-ALIAS.stop` directly requests shutdown for everyone and bypasses shared usage tracking.
+- Status, collaborators and last write are recorded in `.studio-workflow/tc-ALIAS.json`. Release only your own lease with `disconnect` when authorized. Never write `.studio-workflow/tc-ALIAS.stop` directly. It can stop the observer for everyone.
 - Team Create is a private Roblox protocol. A Studio update can break the observer until the engine catches up, and an unofficial client carries account risk. Prefer a dedicated collaborator account.
 
 `connect` and `disconnect`:
 
 - The observer is shared. Every session that calls `connect` is counted in `users`, and `disconnect` stops it only once no other running session uses it. `force` stops it for everyone, and so does `studio action=open`.
-- `connect` accepts a join `timeout` (default 45 seconds). A join can continue after the call returns. Check `status` before trying to connect again.
-- While Roblox Studio has the place open `connect` refuses, because `take_over` disconnects that Studio.
+- `connect` accepts a join `timeout` (default 45 seconds). A join can continue after the call returns. Inspect `status` and preserve the pending join. Do not repeat it.
+- Leave an existing Studio session intact. Never set `take_over`, force a disconnect or start a competing observer. Respect `auto_reconnect: false` after a manual close.
 - `status` inspects both [native tools](#binary-diagnostics-and-repair) without building. Automatic rebuild on `connect` applies only to a local observer build. For a stale local build, `connect` can [rebuild before joining](#source-builds). `rebuild: false` allows the existing binary. Check `observer_build_error` even after a successful join.
-- Process identity includes PID and available executable and start information. Resolve uncertainty about an active process before taking over. Joining an existing observer records your use without changing its mode.
+- Process identity includes PID and available executable and start information. An ambiguous owner blocks new connections. Joining an existing observer records your use without changing its mode.
 - `connect` and `disconnect` report `waited_seconds`. A `disconnect` whose observer is still running after 30 s returns an `error` with the next step.
 - Errors from the live DataModel tools include the observer's state and its last error. Those tools reach the local observer directly even when `HTTP_PROXY` or a system proxy is set.
 
 The `studio` action `open` interrupts the shared observer. Coordinate first. The separate `studio_call` tool `open_place` refuses to open a configured place with an active observer. After an authorized `studio` close with `reconnect: true`, check both the [close result](studio.md#open-save-and-close) and `reconnected`. An uncertain close blocks the requested rejoin.
 
-`live_luau` runs Luau through the Team Create observer. It requires `confirm: true` unless `read_only: true` requests a scratch copy. If `scratch_confirmed: false`, stop and investigate possible live effects. For live mutations `local_ok` describes the observer's copy. Check `delivery.status`, `server_confirmed` and `save_confirmed` separately. If `delivery.retry_safe` is false, inspect each effect independently and [preserve uncertain outcomes](workflow.md#what-the-evidence-proves) without resending. Keep `confirm: true` mandatory for `delete_instance` even for an instance created in the current session.
+`live_luau` runs Luau on the observer's local document. Mutations can replicate to collaborators. Rereading that copy cannot prove delivery or persistence. It requires `confirm: true` unless `read_only: true` requests a scratch copy. If `scratch_confirmed: false`, stop and investigate possible live effects. For live mutations `local_ok` describes the observer's copy. Check `delivery.status`, `server_confirmed` and `save_confirmed` separately. If `delivery.retry_safe` is false, inspect each effect independently and [preserve uncertain outcomes](workflow.md#what-the-evidence-proves) without resending. Keep `confirm: true` mandatory for `delete_instance` even for an instance created in the current session.
 
 ## Binaries
 
@@ -388,7 +402,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.6.0 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.6.0 native package is for Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and refresh the client after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.6.1 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.6.1 native package targets Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 

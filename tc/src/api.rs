@@ -2,6 +2,7 @@
 //! the main loop, which owns the session. Submitting local edits does not confirm replication.
 
 use crate::Session;
+use crate::save::{Outcome, Saves, Ticket};
 use kiu_core::reflect;
 use kiu_core::{DomEvent, Ref, Variant, VariantType};
 use rbx_reflection::DataType;
@@ -21,6 +22,7 @@ const BRIDGE_UNAVAILABLE: &str = "Sync bridge unavailable or refreshing. Check s
 
 pub struct Request {
     pub body: Value,
+    save: Option<Ticket>,
     accepted: Instant,
     started: Sender<()>,
     reply: Sender<(u16, Value)>,
@@ -37,13 +39,18 @@ fn offline_read(body: &Value) -> bool {
         || (body["op"] == "run" && body["read_only"] == true)
 }
 
+fn mutates(body: &Value) -> bool {
+    matches!(body["op"].as_str(), Some("set" | "create" | "delete" | "undo" | "redo"))
+        || (body["op"] == "run" && body["read_only"] != true)
+}
+
 pub type Reads<'a> = Option<(&'a Api, Instant)>;
 
 // Only the transport leaves this thread. The session remains borrowed here, even on a retry.
 pub fn exchange<T: Send>(reads: Reads<'_>, session: &Session, send: impl FnOnce() -> T + Send) -> T {
     let Some((api, joined)) = reads else { return send() };
     while_waiting(send, || {
-        api.dispatch(joined, |body| {
+        api.dispatch(joined, None, |body| {
             if !matches!(&session.client.state, kiu_net::client::State::Live) {
                 return Err("Team Create session unavailable; no operation started".into());
             }
@@ -90,25 +97,48 @@ impl Api {
         TcpStream::connect_timeout(&([127, 0, 0, 1], self.bridge_port).into(), Duration::from_millis(200)).is_ok()
     }
 
-    pub fn drain(&self, session: &mut Session, read_only: bool, joined: Instant, heartbeat: Option<Instant>) {
-        self.dispatch(joined, |body| {
+    pub fn drain(&self, session: &mut Session, read_only: bool, joined: Instant,
+                 heartbeat: Option<Instant>, saves: &mut Saves) {
+        let writable = !read_only && heartbeat.is_some_and(|stamp| stamp.elapsed() < Duration::from_secs(1));
+        let mut partial = false;
+        self.dispatch(joined, writable.then_some(&mut *saves), |body| {
             if !offline_read(body) && !heartbeat.is_some_and(|stamp| {
                 self.bridge_listening() && stamp.elapsed() < Duration::from_secs(1)
             }) {
                 return Err(BRIDGE_UNAVAILABLE.into());
             }
             // Leave time for the next heartbeat even when scripts need individual echoes.
-            handle(session, read_only || heartbeat.is_none(), body, Instant::now() + Duration::from_secs(17))
+            let result = handle(session, read_only || heartbeat.is_none(), body, Instant::now() + Duration::from_secs(17))?;
+            partial = result["delivery"]["status"] == "partial";
+            Ok(result)
         });
+        if partial {
+            saves.partial_edit();
+        }
     }
 
-    fn dispatch(&self, joined: Instant, process: impl FnOnce(&Value) -> Result<Value, String>) {
+    fn dispatch(&self, joined: Instant, saves: Option<&mut Saves>, process: impl FnOnce(&Value) -> Result<Value, String>) {
         if let Ok(request) = self.requests.try_recv() {
             if request.started.send(()).is_err() {
                 return;
             }
-            let result = if request.accepted < joined || request.accepted.elapsed() >= QUEUE_LIMIT {
+            let expired = request.accepted < joined || request.accepted.elapsed() >= QUEUE_LIMIT;
+            if let Some(ticket) = request.save {
+                let reason = if expired {
+                    "expired"
+                } else if let Some(saves) = saves {
+                    saves.enqueue(ticket, request.accepted, request.reply);
+                    return;
+                } else {
+                    "bridge_busy"
+                };
+                let _ = request.reply.send(ticket.response(Outcome::Blocked(reason)));
+                return;
+            }
+            let result = if expired {
                 Err("Expired request or changed Team Create session; no operation started".into())
+            } else if saves.is_some_and(|s| s.overlaps(request.accepted)) && mutates(&request.body) {
+                Err("Request overlapped a Team Create save; no operation started".into())
             } else {
                 process(&request.body)
             };
@@ -119,6 +149,32 @@ impl Api {
             let _ = request.reply.send(reply);
         }
     }
+}
+
+// Do not let a second "op" turn a save into another mutation before validation.
+fn decode(raw: &[u8]) -> Option<Value> {
+    struct Body;
+    impl<'de> serde::de::Visitor<'de> for Body {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an operation object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut input: M) -> Result<Value, M::Error> {
+            let mut object = Map::new();
+            while let Some((key, value)) = input.next_entry::<String, Value>()? {
+                if object.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate field"));
+                }
+            }
+            Ok(Value::Object(object))
+        }
+    }
+    let mut input = serde_json::Deserializer::from_slice(raw);
+    let body = serde::Deserializer::deserialize_map(&mut input, Body).ok()?;
+    input.end().ok()?;
+    Some(body)
 }
 
 fn serve_connection(stream: TcpStream, key: &str, sender: SyncSender<Request>, accepted: Instant) {
@@ -152,31 +208,47 @@ fn serve_connection(stream: TcpStream, key: &str, sender: SyncSender<Request>, a
         (400, json!({ "error": "POST a JSON body" }))
     } else {
         let mut raw = vec![0; length];
-        match reader.read_exact(&mut raw).ok().and_then(|_| serde_json::from_slice::<Value>(&raw).ok()) {
+        match reader.read_exact(&mut raw).ok().and_then(|_| decode(&raw)) {
             None => (400, json!({ "error": "Invalid JSON" })),
-            Some(body) => {
-                let (reply, answer) = channel();
-                let (started, queued) = channel();
-                if sender.try_send(Request { body, accepted, started, reply }).is_err() {
-                    (503, json!({ "error": "Observer queue full or closed; no operation started" }))
-                } else if queued.recv_timeout(Duration::from_millis(1800).saturating_sub(accepted.elapsed())).is_err() {
-                    (503, json!({
-                        "error": "Observer queue timed out. Check the sync bridge and observer status before retrying.",
-                        "elapsed_ms": accepted.elapsed().as_millis()
-                    }))
-                } else {
-                    answer.recv_timeout(Duration::from_secs(41).saturating_sub(accepted.elapsed())).unwrap_or((504, json!({
-                        "error": "Observer queue or operation timed out. Check bridge status. Delivery unknown. Inspect server state before any retry.",
-                        "elapsed_ms": accepted.elapsed().as_millis()
-                    })))
-                }
-            }
+            Some(body) => match Ticket::parse(&body) {
+                Ok(save) => submit(sender, body, save, accepted),
+                Err(()) => (400, json!({ "error": "Invalid save_version request" })),
+            },
         }
     };
     let text = body.to_string();
     let reason = if status == 200 { "OK" } else { "Error" };
     let mut stream = stream;
     let _ = write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+}
+
+fn submit(sender: SyncSender<Request>, body: Value, save: Option<Ticket>, accepted: Instant) -> (u16, Value) {
+    let (reply, answer) = channel();
+    let (started, queued) = channel();
+    if sender.try_send(Request { body, save: save.clone(), accepted, started, reply }).is_err() {
+        if let Some(ticket) = save {
+            return ticket.response(Outcome::Blocked("queue_full"));
+        }
+        return (503, json!({ "error": "Observer queue full or closed; no operation started" }));
+    }
+    if queued.recv_timeout(Duration::from_millis(1800).saturating_sub(accepted.elapsed())).is_err() {
+        if let Some(ticket) = save {
+            return ticket.response(Outcome::Blocked("expired"));
+        }
+        return (503, json!({
+            "error": "Observer queue timed out. Check the sync bridge and observer status before retrying.",
+            "elapsed_ms": accepted.elapsed().as_millis()
+        }));
+    }
+    answer.recv_timeout(Duration::from_secs(41).saturating_sub(accepted.elapsed())).unwrap_or_else(|_| {
+        if let Some(ticket) = save {
+            return ticket.response(Outcome::Unconfirmed("no_response"));
+        }
+        (504, json!({
+            "error": "Observer queue or operation timed out. Check bridge status. Delivery unknown. Inspect server state before any retry.",
+            "elapsed_ms": accepted.elapsed().as_millis()
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -190,10 +262,10 @@ mod offline_tests {
         let joined = Instant::now();
         let (started, _queued) = channel();
         let (reply, answer) = channel();
-        sender.send(Request { body: json!({"op": "tree"}), accepted: joined, started, reply }).unwrap();
+        sender.send(Request { body: json!({"op": "tree"}), save: None, accepted: joined, started, reply }).unwrap();
         let (status, _) = while_waiting(
             move || answer.recv_timeout(Duration::from_secs(3)).unwrap(),
-            || api.dispatch(joined, |body| {
+            || api.dispatch(joined, None, |body| {
                 assert!(offline_read(body));
                 Ok(json!({}))
             }),
@@ -209,16 +281,85 @@ mod offline_tests {
         for (joined, accepted) in [(now, now - Duration::from_millis(1)), (now - QUEUE_LIMIT, now - QUEUE_LIMIT)] {
             let (started, _queued) = channel();
             let (reply, answer) = channel();
-            sender.send(Request { body: json!({"op": "set"}), accepted, started, reply }).unwrap();
-            api.dispatch(joined, |_| panic!("late write"));
+            sender.send(Request { body: json!({"op": "set"}), save: None, accepted, started, reply }).unwrap();
+            api.dispatch(joined, None, |_| panic!("late write"));
             assert_eq!(answer.recv().unwrap().0, 400);
         }
         let (started, queued) = channel();
         drop(queued);
         let (reply, answer) = channel();
-        sender.send(Request { body: json!({"op": "set"}), accepted: now, started, reply }).unwrap();
-        api.dispatch(now, |_| panic!("abandoned write"));
+        sender.send(Request { body: json!({"op": "set"}), save: None, accepted: now, started, reply }).unwrap();
+        api.dispatch(now, None, |_| panic!("abandoned write"));
         assert!(answer.recv().is_err());
+    }
+
+    #[test]
+    fn edits_overlapping_a_save_never_reach_the_handler_even_if_dequeued_late() {
+        let (sender, requests) = sync_channel(1);
+        let api = Api { port: 0, bridge_port: 0, requests };
+        let joined = Instant::now() - Duration::from_millis(2);
+        let accepted = joined + Duration::from_millis(1);
+        let mut saves = Saves::default();
+        let ticket = Ticket::parse(&json!({"op":"save_version","place_id":20,"session":"tc12-s1",
+            "epoch":0,"request_id":"123456789abcdef0123456789abcdef0"})).unwrap().unwrap();
+        let (reply, save_answer) = channel();
+        saves.enqueue(ticket, joined, reply);
+        for late in [false, true] {
+            if late {
+                saves.interrupt("sync_pending");
+            }
+            for body in [
+                json!({"op":"set","read_only":true}), json!({"op":"create"}), json!({"op":"delete"}),
+                json!({"op":"undo"}), json!({"op":"redo"}), json!({"op":"run"}),
+                json!({"op":"run","read_only":false}), json!({"op":"run","read_only":"true"}),
+            ] {
+                let (started, _queued) = channel();
+                let (reply, answer) = channel();
+                sender.send(Request { body, save: None, accepted, started, reply }).unwrap();
+                api.dispatch(joined, Some(&mut saves), |_| panic!("overlapping mutation"));
+                let (http, result) = answer.try_recv().unwrap();
+                assert_eq!(http, 400);
+                assert!(result["error"].as_str().unwrap().contains("overlapped"));
+            }
+            for body in [json!({"op":"history"}), json!({"op":"run","read_only":true}), json!({"op":"export"})] {
+                let (started, _queued) = channel();
+                let (reply, answer) = channel();
+                sender.send(Request { body, save: None, accepted, started, reply }).unwrap();
+                api.dispatch(joined, Some(&mut saves), |_| Ok(json!({})));
+                assert_eq!(answer.try_recv().unwrap().0, 200);
+            }
+        }
+        assert_eq!(save_answer.try_recv().unwrap().1["state"], "blocked");
+        assert!(!saves.overlaps(Instant::now()));
+    }
+
+    #[test]
+    fn command_fields_are_unique_before_routing() {
+        assert!(decode(br#"{"op":"save_version","op":"delete"}"#).is_none());
+        assert!(decode(br#"{"op":"save_version","epoch":0,"ep\u006fch":0}"#).is_none());
+        assert!(decode(br#"{"op":"tree"}{}"#).is_none());
+        let edit = json!({"op":"set","properties":{"Name":"part"}});
+        assert_eq!(decode(&serde_json::to_vec(&edit).unwrap()), Some(edit));
+    }
+
+    #[test]
+    fn saves_never_run_in_a_bridge_exchange_or_after_a_queue_timeout() {
+        let (sender, requests) = sync_channel(1);
+        let api = Api { port: 0, bridge_port: 0, requests };
+        let joined = Instant::now();
+        for (accepted, expected) in [(joined, "bridge_busy"), (joined - QUEUE_LIMIT, "expired")] {
+            let body = json!({"op":"save_version","place_id":20,"session":"tc12-s1",
+                "epoch":0,"request_id":"123456789abcdef0123456789abcdef0"});
+            let save = Ticket::parse(&body).unwrap();
+            let (started, _queued) = channel();
+            let (reply, answer) = channel();
+            sender.send(Request { body, save, accepted, started, reply }).unwrap();
+            api.dispatch(joined, None, |_| panic!("save reached generic handler"));
+            let (http, value) = answer.try_recv().unwrap();
+            assert_eq!(http, 200);
+            assert_eq!(value["state"], "blocked");
+            assert_eq!(value["code"], expected);
+        }
     }
 
     #[test]
@@ -227,7 +368,7 @@ mod offline_tests {
             assert!(offline_read(&json!({"op": op})));
         }
         assert!(offline_read(&json!({"op": "run", "read_only": true})));
-        for op in ["set", "delete", "create", "undo", "redo", "export", "unknown"] {
+        for op in ["set", "delete", "create", "undo", "redo", "export", "save_version", "unknown"] {
             assert!(!offline_read(&json!({"op": op, "read_only": true})));
         }
         for flag in [json!(false), json!(1), json!("true"), Value::Null] {
@@ -503,8 +644,7 @@ pub(crate) fn handle(session: &mut Session, read_only: bool, body: &Value, deadl
     if op == "run" && body.get("read_only").is_some_and(|v| !v.is_boolean()) {
         return Err("read_only must be a boolean".into());
     }
-    let scratch_run = op == "run" && body["read_only"].as_bool() == Some(true);
-    let writes = matches!(op, "set" | "create" | "delete" | "undo" | "redo") || (op == "run" && !scratch_run);
+    let writes = mutates(body);
     if writes && read_only {
         let hint = if op == "run" { "; pass read_only=true to run the code on a scratch copy" } else { "" };
         return Err(format!("This Team Create observer is read-only or the bridge has not confirmed a writable session{hint}"));

@@ -516,6 +516,194 @@ mod observer {
     }
 
     #[test]
+    fn only_an_active_plugin_for_this_alias_prevents_a_new_join() {
+        let mut health = json!({"ok":true, "status":{"main":{
+            "place":"main", "place_id":20, "state":"ready", "heartbeat_age_seconds":0.1,
+            "plugin_version":"1.6.1", "protocol_version":3
+        }}});
+        assert!(!crate::active_plugin(&health, "other", 20));
+        assert!(!crate::active_plugin(&health, "main", 21));
+        for state in ["ready", "refreshing", "play", "restart_required"] {
+            health["status"]["main"]["state"] = json!(state);
+            assert!(crate::active_plugin(&health, "main", 20));
+        }
+        health["status"]["main"]["state"] = json!("offline");
+        assert!(!crate::active_plugin(&health, "main", 20));
+        health["status"]["main"]["state"] = json!("ready");
+        health["status"]["main"]["observer_version"] = json!("1.6.1");
+        assert!(!crate::active_plugin(&health, "main", 20));
+    }
+
+    #[test]
+    fn handover_keeps_the_terminal_identity_and_releases_only_the_registered_session() {
+        let bridge = MockBridge::start();
+        let mut observer = observer(bridge.port);
+        let live = live("handover", vec![]);
+        std::fs::create_dir_all(&*live.root).unwrap();
+        let mut status = crate::Status::new(&live.root, "test", 20, true);
+        observer.bridge.release();
+        observer.bridge.new_session();
+        assert!(bridge.take().is_empty());
+        assert!(observer.snapshot(&live.session).is_ok());
+        bridge.take();
+        status.set("session", json!("old"));
+        bridge.fail("/disconnect", 0, 409);
+        assert_eq!(crate::handover(&mut status, &mut observer.bridge), 3);
+        observer.bridge.release();
+        observer.bridge.new_session();
+        observer.bridge.release();
+        let requests = bridge.take();
+        assert_eq!(MockBridge::endpoints(&requests), ["/disconnect"]);
+        let terminal: Value = serde_json::from_slice(&std::fs::read(&status.file).unwrap()).unwrap();
+        for key in ["session", "epoch", "place_id"] {
+            assert_eq!(terminal[key], requests[0].2[key]);
+        }
+        assert_eq!(terminal["mode"], "read-only");
+        assert_eq!(terminal["pid"], std::process::id());
+        assert_eq!(terminal["state"], "handed-over-to-studio");
+        assert_eq!(terminal["exit_reason"], "duplicate_login");
+        assert_eq!(terminal["exit_code"], 3);
+        assert!(terminal["ended"].is_number());
+    }
+
+    #[test]
+    fn a_foreign_heartbeat_never_dispatches_an_operation_or_changes_the_owner() {
+        let bridge = MockBridge::start();
+        let mut observer = observer(bridge.port);
+        let mut live = live("foreign-heartbeat", vec![]);
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        assert!(observer.snapshot(&live.session).is_ok());
+        let session = observer.bridge.session().to_owned();
+        bridge.take();
+        observer.api_writable = true;
+        observer.save_ready = true;
+        bridge.answer("/heartbeat", 0, r#"{"ok":true,"session":"other","epoch":0,"operations":[{}]}"#);
+        let result = observer.heartbeat(&mut live.session, &mut status, &live.root.join("stop"));
+        assert!(matches!(result, Err(Failure::Paused(_))));
+        assert!(!observer.api_writable && !observer.save_ready);
+        assert_eq!(observer.bridge.session(), session);
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+    }
+
+    #[test]
+    fn missing_epoch_does_not_authorize_a_script_write_or_save() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("missing-epoch", &bridge);
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        let mut reply = json!({"ok":true, "complete":true, "outbound_paused":false,
+            "restart_required":false, "snapshot_required":false, "operations":[]});
+        reply["operations"] = json!([bridge.operations.lock().unwrap()[0].clone()]);
+        bridge.answer("/heartbeat", 0, &reply.to_string());
+        let result = observer.heartbeat(&mut live.session, &mut status, &live.root.join("stop"));
+        assert!(matches!(result, Ok(None)));
+        assert!(!observer.api_writable && !observer.save_ready);
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+        assert_eq!(observer.sent[MAIN].0, "print(1)");
+    }
+
+    #[test]
+    fn observer_save_requires_the_exact_live_edit_session_before_and_after_waiting() {
+        use crate::save::{Saves, Ticket};
+
+        let mut live = live("save-gates", vec![]);
+        let _ = live.edits.as_ref().unwrap().try_iter().count();
+        let stop = live.root.join("stop");
+        for gate in ["session", "epoch", "place", "client_place", "read_only", "offline", "inventory",
+                     "heartbeat", "pause", "play", "mode", "switched", "unsent"] {
+            let mut observer = observer(0);
+            observer.initialized = true;
+            observer.api_writable = true;
+            observer.scanned_version = Some(live.session.doc.version);
+            let mut status = crate::Status::new(&live.root, "main", 20, false);
+            assert_eq!(status.value["save_version"], true);
+            status.set("state", json!("live"));
+            status.set("session", json!(observer.bridge.session()));
+            status.set("epoch", json!(0));
+            let mut body = json!({"op":"save_version", "place_id":20, "session":observer.bridge.session(),
+                "epoch":0, "request_id":"123456789abcdef0123456789abcdef0"});
+            live.session.client.place = 20;
+            match gate {
+                "session" => body["session"] = json!("tc11-s2"),
+                "epoch" => body["epoch"] = json!(1),
+                "place" => body["place_id"] = json!(21),
+                "client_place" => live.session.client.place = 21,
+                "read_only" => observer.read_only = true,
+                "offline" => status.set("bridge_error", json!("bridge_unreachable")),
+                "inventory" => observer.initialized = false,
+                "heartbeat" => observer.last_heartbeat = Instant::now() - Duration::from_secs(5),
+                "pause" => observer.pause_until = Some(Instant::now() + Duration::from_secs(1)),
+                "play" => status.set("mode", json!("play")),
+                "mode" => observer.api_writable = false,
+                _ => {}
+            }
+            let ticket = Ticket::parse(&body).unwrap().unwrap();
+            let mut saves = Saves::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            saves.enqueue(ticket, Instant::now(), tx);
+            saves.advance(&mut live.session, &observer, &status, &stop);
+            if matches!(gate, "switched" | "unsent") {
+                assert!(rx.try_recv().is_err());
+                if gate == "switched" {
+                    observer.bridge.new_session();
+                } else {
+                    observer.last_heartbeat = Instant::now() + Duration::from_millis(1);
+                    observer.save_ready = true;
+                    live.session.client.unsynced.push("fixture".into());
+                }
+                saves.advance(&mut live.session, &observer, &status, &stop);
+            }
+            let (http, response) = rx.try_recv().unwrap();
+            assert_eq!(http, 200);
+            assert_eq!(response["state"], "blocked", "{gate}");
+            assert!(live.edits.as_ref().unwrap().try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn an_edit_or_handoff_invalidates_a_receipt_even_after_another_scan() {
+        for gate in ["scanned", "unsynced", "owner", "epoch"] {
+            let mut live = live(&format!("receipt-{gate}"), vec![]);
+            live.session.client.place = 20;
+            let mut observer = observer(0);
+            observer.initialized = true;
+            observer.api_writable = true;
+            observer.save_ready = true;
+            observer.scanned_version = Some(live.session.doc.version);
+            let mut status = crate::Status::new(&live.root, "test", 20, false);
+            status.set("state", json!("live"));
+            status.set("epoch", json!(0));
+            status.set("session", json!(observer.bridge.session()));
+            let original = observer.bridge.session().to_owned();
+            let (mut saves, rx) = crate::save::Saves::with_receipt(&observer, live.session.doc.version);
+            match gate {
+                "scanned" => {
+                    live.session.doc.version += 1;
+                    observer.scanned_version = Some(live.session.doc.version);
+                }
+                "unsynced" => live.session.client.unsynced.push("fixture".into()),
+                "owner" => {
+                    observer.bridge.new_session();
+                    status.set("session", json!(observer.bridge.session()));
+                }
+                "epoch" => status.set("epoch", json!(1)),
+                _ => unreachable!(),
+            }
+            observer.last_heartbeat = Instant::now();
+            saves.advance(&mut live.session, &observer, &status, &live.root.join("stop"));
+            let response = rx.try_recv().unwrap().1;
+            assert_eq!(response["session"], original);
+            assert_eq!(response["state"], "unconfirmed");
+            assert_eq!(response["code"], if matches!(gate, "owner" | "epoch") {
+                "session_unavailable"
+            } else {
+                "sync_changed"
+            });
+            assert_eq!(response["retryable"], false);
+            assert!(response.get("version").is_none());
+        }
+    }
+
+    #[test]
     fn observer_does_not_report_local_create_set_or_luau_as_server_success() {
         let mut model = live("delivery", vec![]);
         let end = Instant::now() + Duration::from_secs(55);
@@ -703,7 +891,9 @@ mod observer {
                     let mut queued = queued.lock().unwrap();
                     let count = queued.len().min(1);
                     let handed: Vec<Value> = queued.drain(..count).collect();
-                    return Ok(json!({ "ok": true, "operations": handed }));
+                    return Ok(json!({ "ok": true, "operations": handed, "complete": self.complete,
+                        "epoch": payload["epoch"], "outbound_paused": false, "snapshot_required": !self.complete,
+                        "restart_required": false, "sync_issues": [], "package_exports": [] }));
                 }
                 "/snapshot/batch" => {
                     let records: Vec<Value> = payload["scripts"].as_array().into_iter().flatten().map(|record| checked(record, limit)).collect::<Result<_, _>>()?;
@@ -902,6 +1092,7 @@ mod observer {
             pause_until: None,
             read_only: false,
             api_writable: false,
+            save_ready: false,
         }
     }
 
@@ -1710,6 +1901,35 @@ mod observer {
         (live, observer)
     }
 
+    #[test]
+    fn a_delivered_edit_invalidates_the_save_but_keeps_its_own_result() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("receipt-delivery", &bridge);
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        let stop = live.root.join("stop");
+        let (mut saves, rx) = crate::save::Saves::with_receipt(&observer, live.session.doc.version);
+        for id in ["first", "second"] {
+            let result = observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves);
+            assert!(matches!(result, Ok(None)));
+            let requests = bridge.take();
+            assert_eq!(MockBridge::endpoints(&requests), ["/heartbeat", "/changes", "/operation/result"]);
+            assert_eq!(requests[2].2["id"], id);
+            assert_eq!(requests[2].2["outcome"], "applied");
+            if id == "first" {
+                let response = rx.try_recv().unwrap().1;
+                assert_eq!(response["state"], "unconfirmed");
+                assert_eq!(response["code"], "sync_pending");
+                assert_eq!(response["receipt_confirmed"], false);
+                assert!(response.get("version").is_none());
+            }
+        }
+        let result = observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves);
+        assert!(matches!(result, Ok(None)));
+        assert!(observer.save_ready && agree(&observer, &bridge));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+    }
+
     // The bridge takes the heartbeat and hands a write out, and the answer is lost. It answers the
     // repeat from what it kept of the request: that write again, and no other.
     #[test]
@@ -2246,7 +2466,8 @@ mod observer {
             std::fs::write(&flag, b"").unwrap();
         });
         let started = Instant::now();
-        let end = crate::run(&mut live.session, &mut observer, &mut status, &stop, None);
+        let end = crate::run(&mut live.session, &mut observer, &mut status, &stop, None,
+                             &mut crate::save::Saves::default());
         watcher.join().unwrap();
         assert!(matches!(end, crate::Ended::Stopped));
         assert!(started.elapsed() >= Duration::from_secs(2), "the first failure pauses for two seconds");

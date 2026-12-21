@@ -82,8 +82,12 @@ class RecoveryTest(unittest.TestCase):
 
     def test_save_examples_inspect_without_resending_after_a_lost_reply(self):
         guide = section("mcp", "Save or inspect a cloud version")
-        save, inspect = [json.loads(item) for item in re.findall(r"`(\{.*?\})`", guide)]
+        save, scripts, targets, inspect = [json.loads(item) for item in re.findall(r"`(\{.*?\})`", guide)]
         self.assertEqual([save, inspect], [{"action": action, "place": "demo"} for action in ("save", "saved")])
+        self.assertEqual(scripts, {**inspect, "version": 42, "paths": ["ReplicatedStorage/Inventory.luau"]})
+        self.assertEqual(targets, {**inspect, "version": 42, "targets": [
+            {"path": ["Workspace", "Door"], "class": "Part", "property": "Anchored", "type": "Bool", "expected": True}
+        ]})
         uncertain = {"via": "studio-mcp", "state": "unconfirmed"}
         status = {"script_edits": "none", "safe_to_close": True, "latest_version": 42}
         game = SimpleNamespace(place=lambda place: place, cli=mock.Mock(side_effect=[uncertain, status]))

@@ -207,17 +207,17 @@ class McpProtocolTests(unittest.TestCase):
             calls = []
             game.cli = lambda *arguments: calls.append(arguments) or {"state": "opening"}
             game.ensure_bridge = lambda: False
-            with mock.patch.object(mcp, "tool_disconnect", return_value={"stopped": False}):
+            with mock.patch.object(game, "observer_status", return_value={"state": "live"}), \
+                    mock.patch.object(mcp, "tool_disconnect", side_effect=AssertionError):
                 with self.assertRaisesRegex(mcp.ToolError, "RCC-276"):
                     mcp.tool_studio(game, {"place": "lobby", "action": "open"})
             self.assertEqual(calls, [])
-            for observer in ({"stopped": True}, {"stopped": False, "note": "The Team Create observer is not running"}):
-                with mock.patch.object(mcp, "tool_disconnect", return_value=observer):
-                    opened = mcp.tool_studio(game, {"place": "lobby", "action": "open"})
-                    self.assertEqual(opened["observer"], observer)
-                    self.assertIn("separate user approval", opened["note"])
-                    self.assertNotIn("action=close reconnect=true", opened["note"])
-            self.assertEqual(len(calls), 2)
+            with mock.patch.object(mcp, "tool_disconnect", side_effect=AssertionError):
+                opened = mcp.tool_studio(game, {"place": "lobby", "action": "open"})
+                self.assertIs(opened["observer"]["stopped"], False)
+                self.assertIn("separate user approval", opened["note"])
+                self.assertNotIn("action=close reconnect=true", opened["note"])
+            self.assertEqual(calls, [("studio-open", "--place", "lobby")])
 
     def test_instructions_name_both_tool_prefixes(self):
         for prefix in ("mcp__plugin_studioworkflow_studioworkflow__", "mcp__studioworkflow_connector__"):
@@ -417,7 +417,10 @@ class ToolAnswerTests(unittest.TestCase):
     def test_descriptions_say_what_the_feedback_found_missing(self):
         described = {tool["name"]: tool for tool in mcp.describe()}
         connect, play = described["connect"], described["play_test"]
-        self.assertIn("DISCONNECTS", connect["description"])
+        self.assertIn("Never use take_over", connect["description"])
+        self.assertIn("Only false is accepted", connect["inputSchema"]["properties"]["take_over"]["description"])
+        with self.assertRaisesRegex(mcp.ToolError, "take_over is not supported"):
+            mcp.tool_connect(None, {"take_over": True})
         self.assertIn("rebuild", connect["inputSchema"]["properties"])
         for field in ("source", "wait", "run_id", "cancel"):
             self.assertIn(field, play["inputSchema"]["properties"])

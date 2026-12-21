@@ -1,0 +1,346 @@
+//! One save on the existing client. Only the loopback transport has a request ID.
+
+use crate::{Observer, Session, Status, api_write_ready, stopping};
+use kiu_net::client::{SaveKind, SaveState, State};
+use kiu_net::live::Mode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+const LIMIT: usize = 4096;
+const DEADLINE: Duration = Duration::from_secs(35);
+type Reply = Sender<(u16, Value)>;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Ticket {
+    op: String,
+    place_id: u64,
+    session: String,
+    epoch: u64,
+    request_id: String,
+}
+
+impl Ticket {
+    pub fn parse(body: &Value) -> Result<Option<Self>, ()> {
+        if body["op"] != "save_version" {
+            return Ok(None);
+        }
+        let ticket = Self::deserialize(body).map_err(|_| ())?;
+        if ticket.op != "save_version" || ticket.place_id == 0
+            || ticket.session.is_empty() || ticket.session.len() > 100
+            || ticket.request_id.len() != 32
+            || !ticket.request_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(());
+        }
+        Ok(Some(ticket))
+    }
+
+    pub fn response(&self, result: Outcome) -> (u16, Value) {
+        let mut body = json!({
+            "place_id": self.place_id, "session": self.session, "epoch": self.epoch,
+            "request_id": self.request_id, "via": "team-create", "retryable": false,
+            "receipt_confirmed": matches!(result, Outcome::Saved(_)),
+        });
+        let (state, code) = match result {
+            Outcome::Saved(version) => {
+                body["version"] = json!(version);
+                body["state"] = json!("saved");
+                return (200, body);
+            }
+            Outcome::Blocked(code) => ("blocked", code),
+            Outcome::Failed => ("failed", "save_refused"),
+            Outcome::Unconfirmed(code) => ("unconfirmed", code),
+        };
+        body["state"] = json!(state);
+        body["code"] = json!(code);
+        (200, body)
+    }
+
+    fn current(&self, observer: &Observer, session: &Session, status: &Status) -> bool {
+        let bridge = &observer.bridge;
+        let client = &session.client;
+        self.place_id == bridge.place_id() && self.place_id == client.place
+            && self.session == bridge.session() && self.epoch == bridge.epoch()
+            && status.value["place_id"] == self.place_id && status.value["session"] == self.session
+            && status.value["epoch"] == self.epoch && status.value["state"] == "live"
+            && status.value["mode"] == "edit" && status.value["bridge_error"].is_null()
+            && matches!(client.state, State::Live) && matches!(client.mode(), Mode::Edit)
+            && !observer.read_only && observer.initialized && observer.api_writable
+            && observer.pause_until.is_none() && observer.last_heartbeat.elapsed() < Duration::from_secs(1)
+    }
+
+    fn health(&self, observer: &Observer, status: &Status) -> bool {
+        let Some(alias) = status.value["alias"].as_str() else { return false };
+        observer.bridge.health().is_some_and(|h| {
+            healthy(&h, alias, observer.sent.len())
+                && same_owner(&h["status"][alias], self.place_id, &self.session, self.epoch)
+        })
+    }
+}
+
+pub(crate) fn same_owner(value: &Value, place: u64, session: &str, epoch: u64) -> bool {
+    value.get("place_id").is_none_or(|id| id.as_u64() == Some(place))
+        && value.get("session").is_none_or(|s| s.as_str() == Some(session))
+        && value.get("epoch").is_none_or(|e| e.as_u64() == Some(epoch))
+        && value.get("mode").is_none_or(|m| m == "Edit")
+        && value.get("plugin_version").is_none()
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Outcome {
+    Saved(u64),
+    Blocked(&'static str),
+    Failed,
+    Unconfirmed(&'static str),
+}
+
+fn empty(value: &Value) -> bool {
+    value.as_array().is_some_and(Vec::is_empty)
+}
+
+pub(crate) fn clean_heartbeat(value: &Value, epoch: u64) -> bool {
+    api_write_ready(value) && value["epoch"].as_u64() == Some(epoch)
+        && value.get("sync_pending").is_none_or(|n| n.as_u64() == Some(0))
+        && empty(&value["operations"]) && empty(&value["sync_issues"])
+        && empty(&value["package_exports"])
+}
+
+fn healthy(health: &Value, alias: &str, count: usize) -> bool {
+    let place = &health["status"][alias];
+    health["ok"] == true && place["place"] == alias && place["state"] == "ready"
+        && place["observer_version"] == crate::OBSERVER_VERSION
+        && place["protocol_version"] == 3 && place["scripts"].as_u64() == Some(count as u64)
+        && place["last_full_snapshot"].as_f64().is_some_and(|t| t > 0.0)
+        && place["heartbeat_age_seconds"].as_f64().is_some_and(|age| (0.0..1.0).contains(&age))
+        && place["restart_required"] == false && place["outbound_paused"] == false
+        && place["sync_pending"].as_u64() == Some(0) && empty(&place["sync_issues"])
+        && place["bridge_error"].is_null() && place["last_error"].is_null()
+}
+
+fn settled(session: &mut Session, scanned: Option<u64>) -> bool {
+    let client = &mut session.client;
+    scanned == Some(session.doc.version) && session.doc.bridge_events.is_empty()
+        && client.unsynced.is_empty() && client.degraded == 0 && !client.has_lacking()
+        && client.unconfirmed() == 0 && !client.drafts.has_unsubmitted()
+        && !client.has_events()
+        && !client.drafts.ids().any(|id| client.drafts.conflict(id) || client.drafts.awaiting_echo(id))
+}
+
+struct Call {
+    ticket: Ticket,
+    reply: Reply,
+    deadline: Instant,
+    queued: Instant,
+    attempt: Option<Attempt>,
+    receipt: Option<(Instant, u64)>,
+}
+
+impl Call {
+    fn interrupted(&self, reason: &'static str) -> Outcome {
+        if self.attempt.is_some() { Outcome::Unconfirmed(reason) } else { Outcome::Blocked(reason) }
+    }
+
+    fn receipt_after_heartbeat(&mut self, result: Option<Outcome>, heartbeat: Instant) -> Option<Outcome> {
+        match (self.receipt, result) {
+            (None, Some(Outcome::Saved(version))) => {
+                self.receipt = Some((Instant::now(), version));
+                None
+            }
+            (Some((observed, first)), Some(Outcome::Saved(version))) if first == version =>
+                (heartbeat > observed).then_some(Outcome::Saved(version)),
+            (Some(_), _) => Some(Outcome::Unconfirmed("receipt_changed")),
+            (None, other) => other,
+        }
+    }
+
+    fn advance(&mut self, session: &mut Session, observer: &Observer, status: &Status,
+               stop: &Path, previous: Option<u64>) -> Option<Outcome> {
+        if Instant::now() >= self.deadline {
+            return Some(self.interrupted("timeout"));
+        }
+        if !self.ticket.current(observer, session, status) || stopping(stop) {
+            return Some(self.interrupted("session_unavailable"));
+        }
+        if let Some(attempt) = &mut self.attempt {
+            if !observer.save_ready || session.doc.version != attempt.doc_version
+                || !session.doc.bridge_events.is_empty() || !session.client.unsynced.is_empty()
+                || session.client.degraded != 0
+            {
+                return Some(Outcome::Unconfirmed("sync_changed"));
+            }
+            let result = attempt.observe(&session.client.save);
+            let result = self.receipt_after_heartbeat(result, observer.last_heartbeat)?;
+            if matches!(result, Outcome::Saved(_))
+                && (!settled(session, observer.scanned_version) || !self.ticket.health(observer, status)
+                    || !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
+                    || stopping(stop) || Instant::now() >= self.deadline)
+            {
+                return Some(Outcome::Unconfirmed("owner_unverified"));
+            }
+            return Some(result);
+        }
+        // Require a normal heartbeat *after* dequeue. Never solicit another delivery here.
+        if observer.last_heartbeat <= self.queued {
+            return None;
+        }
+        if !observer.save_ready || !settled(session, observer.scanned_version) {
+            return Some(Outcome::Blocked("sync_pending"));
+        }
+        if !self.ticket.health(observer, status) {
+            return Some(Outcome::Blocked("bridge_not_ready"));
+        }
+        if !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
+            || stopping(stop) || Instant::now() >= self.deadline
+        {
+            return Some(Outcome::Blocked("preflight_changed"));
+        }
+        let client = &mut session.client;
+        if !can_start(&client.save, previous) {
+            return Some(Outcome::Blocked("save_state_busy"));
+        }
+        let attempt = self.attempt.insert(Attempt {
+            started: Instant::now(), sent: None, previous, doc_version: session.doc.version,
+        });
+        let accepted = client.request_save().is_ok();
+        attempt.submitted(accepted, &client.save)
+    }
+}
+
+fn can_start(state: &SaveState, previous: Option<u64>) -> bool {
+    match state {
+        SaveState::Idle => true,
+        SaveState::Done { kind: SaveKind::Save, version: Some(v) } => Some(*v) == previous && *v > 0,
+        _ => false,
+    }
+}
+
+struct Attempt {
+    started: Instant,
+    sent: Option<Instant>,
+    previous: Option<u64>,
+    doc_version: u64,
+}
+
+impl Attempt {
+    fn submitted(&mut self, accepted: bool, state: &SaveState) -> Option<Outcome> {
+        if accepted {
+            return self.observe(state);
+        }
+        Some(if can_start(state, self.previous) {
+            Outcome::Blocked("client_refused")
+        } else if matches!(state, SaveState::Failed(_)) {
+            Outcome::Failed
+        } else {
+            Outcome::Unconfirmed("request_uncertain")
+        })
+    }
+
+    fn observe(&mut self, state: &SaveState) -> Option<Outcome> {
+        match state {
+            SaveState::Pending { kind: SaveKind::Save, sent: None } if self.sent.is_none() => None,
+            SaveState::Pending { kind: SaveKind::Save, sent: Some(stamp) }
+                if *stamp >= self.started && *stamp <= Instant::now() && self.sent.is_none_or(|s| s == *stamp) =>
+            {
+                self.sent = Some(*stamp);
+                None
+            }
+            SaveState::Done { kind: SaveKind::Save, version: Some(v) }
+                if self.sent.is_some() && *v > self.previous.unwrap_or(0) => Some(Outcome::Saved(*v)),
+            // A string alone cannot distinguish refusal from a transport timeout after acceptance.
+            SaveState::Failed(_) => Some(Outcome::Unconfirmed("save_failed")),
+            _ => Some(Outcome::Unconfirmed("ambiguous_receipt")),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Saves {
+    pending: Option<Call>,
+    seen: HashSet<String>,
+    completed: Option<Instant>,
+    previous: Option<u64>,
+    uncertain: bool,
+    partial: bool,
+}
+
+impl Saves {
+    pub fn overlaps(&self, accepted: Instant) -> bool {
+        self.pending.is_some() || self.completed.is_some_and(|end| accepted < end)
+    }
+
+    pub fn disconnected(&mut self) {
+        self.interrupt("session_lost");
+        // A new replica replaces local edits. IDs, the version floor and uncertainty belong to the process.
+        self.partial = false;
+    }
+
+    // A later clean heartbeat cannot establish delivery of an omitted instance property.
+    pub fn partial_edit(&mut self) {
+        self.partial = true;
+        self.interrupt("partial_edit");
+    }
+
+    pub fn enqueue(&mut self, ticket: Ticket, accepted: Instant, reply: Reply) {
+        // Never evict an ID while this observer can still receive a replay.
+        let reason = if self.uncertain {
+            "prior_save_uncertain"
+        } else if self.partial {
+            "partial_edit"
+        } else if self.seen.len() >= LIMIT {
+            "request_limit"
+        } else if !self.seen.insert(ticket.request_id.clone()) {
+            "replay"
+        } else if self.overlaps(accepted) {
+            "save_busy"
+        } else {
+            self.pending = Some(Call {
+                ticket, reply, deadline: accepted + DEADLINE, queued: Instant::now(), attempt: None, receipt: None,
+            });
+            return;
+        };
+        let _ = reply.send(ticket.response(Outcome::Blocked(reason)));
+    }
+
+    pub fn advance(&mut self, session: &mut Session, observer: &Observer, status: &Status, stop: &Path) {
+        if let Some(call) = &mut self.pending
+            && let Some(result) = call.advance(session, observer, status, stop, self.previous)
+        {
+            self.finish(result);
+        }
+    }
+
+    pub fn interrupt(&mut self, reason: &'static str) {
+        if let Some(call) = &self.pending {
+            self.finish(call.interrupted(reason));
+        }
+    }
+
+    fn finish(&mut self, result: Outcome) {
+        if let Some(call) = self.pending.take() {
+            match result {
+                Outcome::Saved(version) => self.previous = Some(version),
+                Outcome::Unconfirmed(_) => self.uncertain = true,
+                _ => {}
+            }
+            if call.reply.send(call.ticket.response(result)).is_err() && matches!(result, Outcome::Saved(_)) {
+                self.uncertain = true;
+            }
+            self.completed = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for Saves {
+    fn drop(&mut self) {
+        self.interrupt("session_lost");
+    }
+}
+
+#[cfg(test)]
+#[path = "save_tests.rs"]
+mod tests;

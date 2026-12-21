@@ -24,7 +24,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import binaries, play_assets, replication, studio_session
+from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
+from .observer_save import observer_port
 from . import change, mcp_health, mcp_jobs, mcp_reads, mcp_transport, studio_lifecycle
 from .config import read_config
 
@@ -55,11 +56,6 @@ class NotLive(ToolError):
 
 
 # --- workspace access ---
-
-def observer_port(status):
-    port = status.get("api_port")
-    return port if status.get("state") == "live" and type(port) is int and 1 <= port <= 65535 else None
-
 
 def offline_read(operation, fields):
     """Keep this allowlist in step with tc/src/api.rs::offline_read."""
@@ -157,7 +153,7 @@ class Game:
         raise ToolError(f"The StudioWorkflow bridge did not start within 20 s; see {self.state / 'mcp-bridge.log'}, "
                         "fix what it reports, then call status")
 
-    def observer_status(self, place):
+    def observer_status(self, place, *, write_target=None):
         path = self.state / f"tc-{place}.json"
         try:
             if path.is_symlink():
@@ -173,17 +169,25 @@ class Game:
             raise ToolError("Invalid observer status. Check the state file before reconnecting.")
         if (status["state"] in LIVE_STATES or "pid" in status) and not valid_process_record(status):
             raise ToolError("Invalid observer process identity. Check the state file and PID before reconnecting.")
-        if status["state"] in LIVE_STATES and not process_matches(status):
-            status["state"] = "exited"
+        if status["state"] in LIVE_STATES:
+            if write_target is not None and (os.name == "nt" or sys.platform == "darwin"):
+                fields = ("pid", "started", "process_started", "exe", "api_port")
+                if (any(write_target.get(k) != status.get(k) for k in fields)
+                        or not process_matches(status, require_identity=True)):
+                    raise ToolError("Cannot verify the observer process. No edit sent. Check status.")
+            elif not process_matches(status):
+                status["state"] = "exited"
         return status
 
     def live(self, place, operation, **fields):
+        if operation == "save_version":
+            raise ToolError("A Team Create save requires studio action=save and its lifecycle guards.")
         status = self.observer_status(place)
         if status.get("state") != "live":
             raise NotLive(", ".join(f"{key}: {status[key]}" for key in ("state", "last_error") if status.get(key)))
-        port = observer_port(status)
+        port = observer_port(status, self.config.get("port"))
         # The observer's offline API is separate. Never send its POST to the bridge port.
-        if port is None or port == self.config.get("port"):
+        if port is None:
             raise ToolError(f"The Team Create observer is live but its instance API did not start with a valid port (see "
                             f".studio-workflow/tc-{place}.log); check status before reconnecting.")
         if "op" in fields:
@@ -193,13 +197,29 @@ class Game:
             reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
             raise ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
                             "Call connect without take_over to restore the bridge, then check status.")
+        writing = operation in ("set", "delete", "create", "undo", "redo", "run") and not offline_read(operation, fields)
+        owner = edit_owner.read(self, place, observer=status)
+        if writing and (not owner.ready or owner.source != edit_owner.OBSERVER or owner.read_only):
+            raise ToolError(edit_owner.WAIT)
+        if owner.source == edit_owner.PLUGIN:
+            raise NotLive("Studio plugin session, no observer instance API")
         body = json.dumps({"op": operation, **{k: v for k, v in fields.items() if v is not None}}).encode()
         request = urllib.request.Request(f"http://127.0.0.1:{port}/", data=body, method="POST",
-                                         headers={"X-Studio-Workflow-Key": self.key(), "Content-Type": "application/json"})
+                                         headers=observer_save.headers(self.key()))
+        if writing:
+            if CALLS.gave_up() or read_config(self.root) != self.config:
+                raise ToolError(edit_owner.WAIT)
+            latest = self.observer_status(place, write_target=status)
+            if edit_owner.read(self, place, observer=latest) != owner:
+                raise ToolError(edit_owner.WAIT)
         started = time.monotonic()
         try:
             with loopback_opener().open(request, timeout=45) as response:
-                return json.loads(response.read())
+                result = json.loads(response.read())
+                if writing and edit_owner.read(self, place, observer=status) != owner:
+                    LIVE_EDITS[(str(self.root), place)] = time.time()
+                    raise ToolError("Observer changed during the edit. Delivery unknown. Do not repeat the write.")
+                return result
         except urllib.error.HTTPError as error:
             try:
                 detail = json.loads(error.read())
@@ -358,6 +378,7 @@ def run_cli(root, *arguments):
         try:
             # serve() reserves a dedicated descriptor for JSON-RPC. redirect_stdout is process-global.
             args.operation_progress = mcp_jobs.callback()
+            args.operation_calls = CALLS
             result = cli.execute(args)
             return result if result is not None else {}
         except sqlite3.OperationalError as error:
@@ -679,40 +700,48 @@ if os.name == "nt":
 
 
 def _windows_pid_listed(pid):
-    """The tasklist view, which leaves out exited processes still held open. About 15 ms, so only the rare path
-    calls it."""
+    """Only a complete process snapshot can rule out a PID after access denial."""
     snapshot = _kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
     if not snapshot or snapshot == _INVALID_HANDLE:
         return True  # unknown; a false "gone" could start a second Team Create session
     try:
         entry = _ProcessEntry(dwSize=ctypes.sizeof(_ProcessEntry))
-        found = _kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-        while found:
+        if not _kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return True
+        while True:
             if entry.th32ProcessID == pid:
                 return True
-            found = _kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        return False
+            if not _kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                return ctypes.get_last_error() != 18  # ERROR_NO_MORE_FILES, before CloseHandle
     finally:
         _kernel32.CloseHandle(snapshot)
 
 
 def _windows_pid_alive(pid):
+    """None means the process may exist but its identity cannot be trusted."""
     handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        # Access denied means a more privileged account's process, which may have exited but still be held open.
-        return ctypes.get_last_error() == 5 and _windows_pid_listed(pid)
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER
+            return False
+        if error == 5 and not _windows_pid_listed(pid):  # ERROR_ACCESS_DENIED
+            return False
+        return None
     try:
-        if _kernel32.GetProcessId(handle) != pid:  # Windows ignores the low two PID bits, so 4 to 7 open one process
+        actual = _kernel32.GetProcessId(handle)
+        if not actual:
+            return None
+        if actual != pid:  # Windows ignores the low two PID bits, so 4 to 7 open one process
             return False
         code = wintypes.DWORD()
         if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-            return True  # a false "gone" could start a second Team Create session
+            return None
         return code.value == 259  # STILL_ACTIVE; an exited process stays openable while a handle is held
     finally:
         _kernel32.CloseHandle(handle)
 
 
-def pid_alive(pid):
+def _pid_state(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if os.name == "nt":
@@ -724,6 +753,11 @@ def pid_alive(pid):
         return True
     except (OSError, OverflowError):  # a pid beyond pid_t comes from a corrupt state file
         return False
+
+
+def pid_alive(pid):
+    """Keep reservations when the OS cannot answer."""
+    return _pid_state(pid) is not False
 
 
 if os.name == "nt":
@@ -739,6 +773,10 @@ def _windows_identity(pid):
     if not handle:
         return None, None
     try:
+        code = wintypes.DWORD()
+        if (_kernel32.GetProcessId(handle) != pid or
+                not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259):
+            return None, None
         size = wintypes.DWORD(1024)
         buffer = ctypes.create_unicode_buffer(size.value)
         name = (os.path.basename(buffer.value)
@@ -747,7 +785,8 @@ def _windows_identity(pid):
         created = None
         if _kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)):
             ticks = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime  # 100 ns since 1601
-            created = ticks / 1e7 - 11644473600
+            if ticks:
+                created = ticks / 1e7 - 11644473600
         return name, created
     finally:
         _kernel32.CloseHandle(handle)
@@ -758,7 +797,10 @@ def process_identity(pid):
     if sys.platform == "darwin":
         from . import mac_process
         return mac_process.process_identity(pid)
-    if not pid_alive(pid):
+    alive = _pid_state(pid)
+    if alive is None:
+        return None, None
+    if not alive:
         return None
     if os.name == "nt":
         return _windows_identity(pid)
@@ -799,13 +841,19 @@ def valid_process_record(record):
     return exe is None or (isinstance(exe, str) and bool(exe.strip()) and not re.search(r"[/\\\x00]", exe))
 
 
-def process_matches(record):
-    """Windows reuses PIDs right away, so also match the exe name and start time when we have them."""
+def process_matches(record, *, require_identity=False):
+    """An inconclusive probe preserves a reservation but cannot authorize an observer write."""
     identity = process_identity(record.get("pid"))
     if identity is None:
         return False
     name, created = identity
     exe = record.get("exe")
+    if (os.name == "nt" or require_identity) and (not name or created is None or created <= 0):
+        return not require_identity
+    if require_identity and (not exe or not record.get("started") or created > record["started"]):
+        return False
+    if require_identity and sys.platform == "darwin" and name != exe:
+        return False
     if isinstance(exe, str) and exe and name and name.lower() != exe.lower():
         return False
     exact = record.get("process_started")
@@ -1054,6 +1102,8 @@ def summarize_observer(status):
     summary = {key: status[key] for key in keys if status.get(key) not in (None, [], "")}
     if "offline_reads" in status:
         summary["offline_reads"] = status["offline_reads"] is True and observer_port(status) is not None
+    if "save_version" in status:
+        summary["save_version"] = status["save_version"] is True
     return summary
 
 
@@ -1152,8 +1202,7 @@ def offline_advice(observer, info):
         said = f" It reports: {str(detail)[:300]}." if detail else ""
         return ("The Team Create observer process is live, but the sync bridge has not heard from it within the "
                 f"heartbeat timeout, so saved files are not sent.{said} Call status again in a few seconds: a short "
-                "gap heals by itself. If it stays offline, reconnect the observer (disconnect, then connect) only when "
-                "no other session uses it. Never use take_over for this.")
+                "gap can heal by itself. Keep the observer running. Never use take_over for this.")
     if state in LIVE_STATES:
         return (f"The Team Create observer is {state}, not live yet, so nothing syncs. Call status again in a few "
                 "seconds.")
@@ -1243,12 +1292,15 @@ def tool_status(game, a):
     for place in places:
         info = mcp_health.clean_reason(bridge.get(place, {})) if isinstance(bridge, dict) else {}
         issues = [i for i in info.get("sync_issues") or [] if i.get("direction") != "same_source"]
-        observer = game.observer_status(place)
+        try:
+            observer = game.observer_status(place)
+        except ToolError:
+            observer = {"state": "unknown"}
         outdated = observer_outdated(observer)
         heartbeat = info.get("heartbeat_age_seconds")
-        fresh = isinstance(heartbeat, (int, float)) and heartbeat < game.config.get("heartbeat_timeout_seconds", 20)
-        connection = ("team-create-observer" if observer.get("state") == "live"
-                      else "studio-plugin" if fresh else "none")
+        owner = edit_owner.read(game, place, observer=observer)
+        route = owner.public(bridge_ready=info.get("state") == "ready",
+                             port=observer_port(observer, game.config.get("port")))
         summary = summarize_observer(observer)
         advice = sync_advice(info, issues) if bridge_up else None
         if summary.get("offline_reads") and observer.get("bridge_error") is not None:
@@ -1268,7 +1320,7 @@ def tool_status(game, a):
             sync["heartbeat_age_seconds"] = heartbeat  # how long ago anything last called in
         result["places"][place] = {
             "place_id": game.place_id(place),
-            "connection": connection,
+            **route,
             "files": str(game.root / "studio" / place / "Files"),
             "sync": sync if bridge_up else None,
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
@@ -1276,6 +1328,9 @@ def tool_status(game, a):
         }
         if "auto_reconnect" in info:
             result["places"][place]["auto_reconnect"] = info["auto_reconnect"]
+        if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
+                and owner.identity and not summary.get("offline_reads")):
+            advice = edit_owner.WAIT
         if advice:
             result["places"][place]["next"] = advice
         if outdated:
@@ -1318,18 +1373,55 @@ def ensure_observer_start(game, place, current):
 
 
 def tool_connect(game, a):
+    if flag(a, "take_over"):
+        raise ToolError("take_over is not supported. Keep the existing Studio and Play sessions running.")
     with studio_lifecycle.operation(game, game.place(a.get("place")), "connect") as operation:
         result = connect_locked(game, a)
-        operation.finish({"state": "connected" if result.get("connected") or result.get("already_running")
+        operation.finish({"state": "connected" if result.get("connected")
                           else "joining" if not result.get("rebuilding") else "rebuilding"})
         return result
 
 
+def plugin_connection(game, place, started_bridge):
+    observer = game.observer_status(place)
+    current = edit_owner.read(game, place, observer=observer)
+    if (not current.ready or current.source != edit_owner.PLUGIN or observer["state"] in LIVE_STATES
+            or isinstance(game, Game) and read_config(game.root) != game.config):
+        raise ToolError(edit_owner.WAIT)
+    return {**current.public(), "connected": True, "already_running": True, "bridge_started": started_bridge,
+            "observer": summarize_observer(observer),
+            "note": "Studio already owns Edit. Use script sync or change. The plugin has no observer instance API."}
+
+
+def open_guard(game, place):
+    observer = game.observer_status(place)
+    owner = edit_owner.read(game, place, observer=observer)
+    if observer["state"] in LIVE_STATES:
+        raise ToolError("Studio was not launched. A second session risks RCC-276. Keep the observer running.")
+    if owner.ready and owner.source == edit_owner.PLUGIN:
+        if isinstance(game, Game) and read_config(game.root) != game.config:
+            raise ToolError(edit_owner.WAIT)
+        return owner
+    ensure_observer_start(game, place, observer)
+    if not owner.vacant or live_leases(game, place, exclude_self=True):
+        raise ToolError("Cannot verify exclusive access for Studio. " + edit_owner.WAIT)
+    return owner
+
+
 def connect_locked(game, a):
     place = game.place(a.get("place"))
+    timeout = a.get("timeout", CONNECT_SECONDS)
+    if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
+        raise ToolError("Choose a finite, nonnegative join timeout.")
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
+    owner = edit_owner.read(game, place, observer=current)
+    if owner.source == edit_owner.PLUGIN and not owner.vacant:
+        if current["state"] in LIVE_STATES:
+            raise ToolError(edit_owner.WAIT)
+        started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
+        return plugin_connection(game, place, started_bridge)
     ensure_observer_start(game, place, current)
     if current.get("state") in LIVE_STATES:
         started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
@@ -1339,13 +1431,20 @@ def connect_locked(game, a):
                     or any(refreshed.get(k) != current.get(k) for k in ("pid", "started", "exe"))):
                 raise ToolError("Observer changed while restoring the bridge. Check status before reconnecting.")
             current = refreshed
-        result = {"already_running": True, "bridge_started": started_bridge,
+        owner = edit_owner.read(game, place, observer=current)
+        route = owner.public(port=observer_port(current, game.config.get("port")))
+        result = {**route, "connected": owner.ready and owner.source == edit_owner.OBSERVER,
+                  "already_running": True, "bridge_started": started_bridge,
                   "observer": summarize_observer(current), "users": hold_lease(game, place),
                   "note": "Shared with every session that connected: do not disconnect it while others work"}
+        if not result["connected"]:
+            result["note"] = edit_owner.WAIT
         outdated = observer_outdated(current)
         if outdated:
             result["observer_outdated"] = outdated
         return result
+    if not owner.vacant or studio_lifecycle.status(game, place).get("unconfirmed_receipt"):
+        raise ToolError(edit_owner.WAIT)
     began = time.monotonic()
     rebuild = {}
     if a.get("rebuild", True) and (REBUILD or observer_binary_stale()):
@@ -1360,38 +1459,65 @@ def connect_locked(game, a):
             "observer_build_error": f"studioworkflow-tc is older than its source and could not be rebuilt ({detail}); "
                                     "connected with the old binary"}
     started_bridge = game.ensure_bridge()
+    # Another session can join during a slow rebuild or bridge startup.
+    ensure_observer_start(game, place, current)
+    latest = edit_owner.read(game, place, observer=current)
+    if CALLS.gave_up():
+        raise ToolError("Connection cancelled.")
+    if latest.ready and latest.source == edit_owner.PLUGIN:
+        return plugin_connection(game, place, started_bridge)
+    if latest != owner:
+        raise ToolError(edit_owner.WAIT)
+    if observer_stamp(status_path) != stamp:
+        raise ToolError("Observer status changed during startup. Check status before reconnecting.")
+    if isinstance(game, Game) and read_config(game.root) != game.config:
+        raise ToolError("Workspace changed during startup. Inspect status.")
     command = [str(observer_binary()), "--root", str(game.root), "--place", place]
     if a.get("read_only"):
         command.append("--read-only")
-    if a.get("take_over"):
-        command.append("--take-over")
-    # Another session can join during a slow rebuild or bridge startup.
-    ensure_observer_start(game, place, current)
-    if observer_stamp(status_path) != stamp:
-        raise ToolError("Observer status changed during startup. Check status before reconnecting.")
-    if stamp is not None:
-        status_path.unlink()
+    if isinstance(game, Game):
+        from . import studio
+        place_id = game.place_id(place)
+        # A launch hint can veto a new join. It cannot select a session or replace an observer.
+        try:
+            title = studio._cached_title(game, place_id) if os.name == "nt" else None
+            possible_studio = studio.studio_pids(place_id, title)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+            raise ToolError("Cannot verify Studio for this place. " + edit_owner.WAIT) from error
+        final = edit_owner.read(game, place, observer=current)
+        if final.ready and final.source == edit_owner.PLUGIN:
+            return plugin_connection(game, place, started_bridge)
+        if (possible_studio or final != owner or CALLS.gave_up() or observer_stamp(status_path) != stamp
+                or read_config(game.root) != game.config):
+            raise ToolError(edit_owner.WAIT)
+        ensure_observer_start(game, place, current)
     with (game.state / f"tc-{place}.log").open("ab") as log:
         process = spawn(command, log)
     started = time.monotonic()
-    timeout = float(a.get("timeout", CONNECT_SECONDS))
     # Time spent building comes out of the wait (down to 20 s) so the whole call fits the client timeout.
     deadline = started + max(min(timeout, 20.0), timeout - (started - began))
     delays = backoff(1.0)
     status = {}
     while time.monotonic() < deadline:
         status = game.observer_status(place)
-        if status.get("state") == "live" and status.get("scripts"):
-            return {"connected": True, "bridge_started": started_bridge, "observer": summarize_observer(status),
+        joined = edit_owner.read(game, place, observer=status)
+        if joined.ready and joined.source == edit_owner.PLUGIN:
+            return plugin_connection(game, place, started_bridge)
+        if status.get("state") == "live" and (joined.ready and joined.source == edit_owner.OBSERVER
+                                               or joined.state == "idle" and "session" not in status and status.get("scripts")):
+            return {**joined.public(port=observer_port(status, game.config.get("port"))),
+                    "connected": True, "bridge_started": started_bridge, "observer": summarize_observer(status),
+                    **({} if joined.ready else {"note": "Legacy observer connected. Edit snapshot not verified."}),
                     "waited_seconds": round(time.monotonic() - started, 1), "users": hold_lease(game, place),
                     **rebuild}
         code = process.poll()
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
-            hint = {4: "Roblox Studio has this place open. Keep Play running. take_over disconnects Studio and "
-                       "requires explicit approval. Retry an authorized connect after verifying the place is closed.",
+            hint = {4: "Roblox Studio has this place open. " + edit_owner.WAIT,
                     2: f"Configuration error; see {log_file}"}.get(code, f"See {log_file}")
             raise ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
+        if CALLS.gave_up():
+            break
         pause(delays, deadline)
     hold_lease(game, place)  # still joining, but this session uses it
     waited = round(time.monotonic() - started, 1)
@@ -1442,8 +1568,8 @@ def tool_studio(game, a):
         return mcp_jobs.wait(game.root, place, a.get("job_id"), a.get("wait", 15), CALLS)
     if "job_id" in a or "wait" in a:
         raise ToolError("job_id and wait require action=wait")
-    if action != "saved" and a.keys() & {"paths", "version", "sha256"}:
-        raise ToolError("paths, version and sha256 only go with action=saved")
+    if action != "saved" and a.keys() & {"paths", "targets", "version", "sha256"}:
+        raise ToolError("paths, targets, version and sha256 only go with action=saved")
     if "notes" in a and (action != "save" or not isinstance(a["notes"], str)):
         raise ToolError("notes must be text and only go with action=save")
     if "reconnect" in a:
@@ -1476,23 +1602,26 @@ def studio_locked(game, a):
     if action in ("open", "save", "close") and isinstance(game, Game):
         game._studio_listing = game._studio_tools = None
     if action == "open":
-        # Studio needs the place to itself, so an explicit open stops the observer for every session.
-        observer = tool_disconnect(game, {"place": place, "force": True})
-        if observer.get("stopped") is False and "note" not in observer:
-            # The observer is a Team Create session too. Studio joining beside it makes Roblox end one (RCC-276).
-            raise ToolError("The Team Create observer did not stop within 30 seconds, so Studio was not opened "
-                            "(a second session would be ended with RCC-276). Call disconnect, then open again.")
+        original = open_guard(game, place)
         game.ensure_bridge()
-        opened = game.cli("studio-open", "--place", place)
-        return {"observer": observer, "studio": opened,
-                "note": "Studio owns the connection now. Its StudioWorkflow plugin handles sync. Keep Play running "
+        owner = open_guard(game, place)
+        if owner.ready:
+            opened = {"state": "already_open", "place": place, "place_id": game.place_id(place), **owner.public()}
+        elif owner != original or CALLS.gave_up():
+            raise ToolError(edit_owner.WAIT)
+        else:
+            opened = game.cli("studio-open", "--place", place)
+        return {"observer": {"stopped": False, "note": "No disconnect requested."}, "studio": opened,
+                "note": "Check status for a complete Edit inventory. Keep Play running "
                         "during edits and checks. Saving, closing and reconnecting each need separate user approval."}
     if action == "save":
         # One request. Whatever it answers, nothing here asks again.
+        if CALLS.gave_up():
+            raise ToolError("Save cancelled.")
         saved = game.cli("studio-save", "--place", place, *(["--notes", a["notes"]] if a.get("notes") else []))
         return save_answer(game, place, saved)
     if action == "saved":
-        if any(a.get(field) is not None for field in ("paths", "version", "sha256")):
+        if "targets" in a or any(a.get(field) is not None for field in ("paths", "version", "sha256")):
             return saved_proof(game, place, a)
         return unsaved_instance_edits(game, place, game.cli("studio-saved", "--place", place))
     if action == "close":
@@ -1504,8 +1633,11 @@ def studio_locked(game, a):
             return {"studio": closed, "reconnected": False,
                     "note": "Observer reconnect skipped. Check the close result and Studio session before connecting."}
         try:
+            if not edit_owner.read(game, place).vacant:
+                raise ToolError("A new or unverified session is present. " + edit_owner.WAIT)
             result = tool_connect(game, {"place": place})
-            connected = result.get("connected") is True or result.get("already_running") is True
+            connected = (result.get("connected", result.get("already_running")) is True
+                         and result.get("connection") != edit_owner.PLUGIN)
             return {"studio": closed, "reconnected": connected, **result}
         except ToolError as error:
             return {"studio": closed, "reconnected": False, "error": str(error)}
@@ -1516,16 +1648,29 @@ MAX_SAVED_PATHS = 32
 
 
 def saved_proof(game, place, a):
-    """Compares the Source of the chosen files with one saved version, by SHA-256. Read-only."""
+    """Compare script bytes and explicit targets in one saved version. Read-only."""
     paths = a.get("paths")
-    if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_SAVED_PATHS
+    if "paths" not in a and "targets" in a:
+        paths = []
+    elif (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_SAVED_PATHS
             or not all(isinstance(path, str) and path for path in paths)):
         raise ToolError(f"action=saved compares 1 to {MAX_SAVED_PATHS} script files: give them in paths")
-    paths = list(dict.fromkeys(map(relative_path, paths)))
+    if "targets" in a:
+        from . import play_inputs, saved_content
+        try:
+            encoded = saved_content.validate_targets(a["targets"])
+            if paths:
+                paths = [p.as_posix() for p in play_inputs.script_paths(list(dict.fromkeys(paths)), place)]
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+    else:
+        paths = list(dict.fromkeys(map(relative_path, paths)))
     arguments = ["studio-saved", "--place", place, *(f"--path={path}" for path in paths)]
+    if "targets" in a:
+        arguments.append("--targets=" + encoded)
     version, expected = a.get("version"), a.get("sha256")
     if version is not None:
-        if type(version) is not int or version < 1:
+        if type(version) is not int or not 1 <= version <= 2**53 - 1:
             raise ToolError("version must be the number of a saved version")
         arguments += ["--version", version]
     if expected is not None:
@@ -1541,6 +1686,21 @@ def saved_proof(game, place, a):
             or version is not None and actual != version
             or any(type(row.get("version", actual)) is not int or row.get("version", actual) != actual for row in rows)):
         raise ToolError("Saved-content place or version mismatch, so nothing is proven.")
+    if "targets" in a:
+        targets = result.get("targets")
+        if (result.get("place") != place or result.get("read_only") is not True or actual > 2**53 - 1
+                or result.keys() - {"ok", "read_only", "version", "place", "scripts", "targets", "scope"}
+                or not isinstance(targets, list) or len(targets) != len(a["targets"])
+                or [row.get("path") for row in rows] != paths
+                or any(not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index
+                       or row.keys() - {"index", "version", "contained", "reason"}
+                       or "contained" not in row or type(row["contained"]) not in (bool, type(None))
+                       or (row["contained"] is None) != ("reason" in row)
+                       for index, row in enumerate(targets))
+                or any(type(row.get("version")) is not int or row["version"] != actual for row in targets + rows)):
+            raise ToolError("Incomplete or mismatched saved targets. No content proof.")
+        result["ok"] = result.get("ok") is True and all(row.get("contained") is True for row in targets + rows)
+        return result
     held = sum(row.get("contained") is True for row in rows)
     if result.get("ok") is not True or held != len(rows):
         differ = sum(row.get("contained") is False for row in rows)
@@ -1601,6 +1761,8 @@ def save_answer(game, place, result):
     if not isinstance(result, dict):
         return result
     state = result.get("state")
+    if result.get("via") == observer_save.VIA:
+        return observer_save.answer(place, result)
     if result.get("proof") == change.CLOUD_VERSION_PROOF or (
             state == "saved" and result.get("receipt_confirmed", True) is not True):
         result.update(receipt_confirmed=False, instance_edits_verified=False, safe_to_close=False, retryable=False)
@@ -1676,7 +1838,7 @@ def studio_closed(result, place):
         saved = result["save"]
         if (not isinstance(saved, dict) or saved.get("state") not in ("saved", "nothing_new")
                 or saved.get("receipt_confirmed", True) is not True or saved.get("safe_to_close", True) is not True
-                or saved.get("proof") == change.CLOUD_VERSION_PROOF):
+                or saved.get("via") == observer_save.VIA or saved.get("proof") == change.CLOUD_VERSION_PROOF):
             return False
     if "save_status" in result:
         status = result["save_status"]
@@ -2022,6 +2184,7 @@ def wait_synced(game, a, place, paths):
     operations = {}
     in_flight = set()  # paths with a write of their current text that the place was not yet seen holding
     results = {}
+    previous = None
     files = place_files(game, place)
     readable = files is not None and files.is_dir()
     bare = without_workspace(game, place)
@@ -2046,6 +2209,13 @@ def wait_synced(game, a, place, paths):
 
     while True:  # one last round at the deadline, so a confirmation just before it still counts
         polled = time.monotonic()
+        generation = edit_owner.read(game, place) if isinstance(game, Game) else None
+        if previous != generation:
+            results.clear()
+            operations.clear()
+            in_flight.clear()
+            bridge_checked = False
+            previous = generation
         settled = polled - started >= SETTLE_SECONDS
         stamps = {path: file_stamp(place_file(files, path)) for path in paths if path not in results} if files else {}
         busy = None
@@ -2086,7 +2256,7 @@ def wait_synced(game, a, place, paths):
                         # A core that does not say whether the write was observed is read as before. One that
                         # does has to have seen the place holding, under the same session and instance, the
                         # text this file has now, which an answer cut short cannot tell.
-                        landed = whole and ("observed" not in operation or (
+                        landed = whole and (generation is None or current and generation.ready) and ("observed" not in operation or (
                             operation["observed"] and operation.get("source_matches_requested")
                             and (path not in pending or (requested and pending[path] == requested))))
                         if operation.get("state") != "applied" or landed:
@@ -2129,6 +2299,24 @@ def wait_synced(game, a, place, paths):
             busy = busy_fields(error)
             if not busy:
                 raise
+        if generation is not None:
+            changed_owner = generation != edit_owner.read(game, place)
+            if changed_owner:
+                results.clear()
+                operations.clear()
+                in_flight.clear()
+                inventory, current, sync = None, False, {"state": "refreshing"}
+                issues, pending, listed = {}, {}, {}
+                bridge_checked = False
+            elif not generation.ready or not current:
+                for path in list(results):
+                    if results[path]["state"] in ("in_sync", "applied"):
+                        del results[path]
+                if current and not generation.ready:
+                    inventory = {**inventory, "state": generation.state}
+                    current = False
+                    state = generation.state if generation.state in ("play", "refreshing") else "offline"
+                    sync = {"state": state, "reason": edit_owner.WAIT}
         # Nothing is sent during Play, so make one pass instead of waiting out the timeout.
         playing = sync.get("state") == "play" or "playing" in str(sync.get("reason") or "")
         offline = None
@@ -3884,6 +4072,8 @@ def studio_destination(game, a, args, place_ids, sessions):
         raise ToolError("This place is already open. Inspect list_roblox_studios.")
     if place in place_ids:
         require_no_observer(game, place)
+        if not open_guard(game, studio_alias(game, place)).vacant:
+            raise ToolError("This place already has a Studio session. No second open was sent.")
 
 
 def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugin_action):
@@ -4046,9 +4236,12 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
     with studio_lifecycle.operation(game, place, name) as operation:
         if operation.data["operation"] != name or operation.data["phase"] != "starting":
             raise ToolError("A Studio transition is already in progress. Inspect status mode=health.")
+        owner = None if local else edit_owner.studio_route(game, place)
         probe = studio_preflight(game, proxy, tools, name, arguments, row, local, selected, False)
         studio_session.validate(tools[name], arguments)
         require_studio(proxy, game)
+        if not local and edit_owner.studio_route(game, place) != owner:
+            raise ToolError(edit_owner.WAIT)
         try:
             if name == "close_place":
                 return send_studio(game, proxy, name, arguments, operation=operation)
@@ -4060,6 +4253,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
                     operation.finish({"via": "studio-mcp", "state": state, "receipt_confirmed": False})
                     return {"status": result["status"], "receipt_confirmed": False}
                 verify_direct_save(game, proxy, row, probe, local, result)
+                if not local and edit_owner.studio_route(game, place) != owner:
+                    raise ValueError(edit_owner.WAIT)
                 compact_json(result)  # A malformed reply must not clear the guard before MCP can render it.
                 operation.verify_record()
                 operation.finish({"via": "studio-mcp", "state": state})
@@ -4390,42 +4585,47 @@ TOOLS = {
                "and leaves the plugin, skills and bridge alone.",
                {**PLACE, "restart": B, "binaries": {**B, "const": True}, "confirm": B}),
     "status": (tool_status, "Start here. Per place: connection (Team Create observer / Studio plugin / none), sync state, "
-               "collaborators with the script and line each is editing, last write, sync issues. connection reads the "
-               "observer's own state and sync reads the bridge's heartbeat, so an observer can be live while the sync "
+               "collaborators with the script and line each is editing, last write, sync issues. connection requires "
+               "a matching Edit inventory. observer reports the process, which can be live while the sync "
                "is offline: next then says which of the two it is and what to call, and sync.heartbeat_age_seconds how "
                "long ago anything called in. next also says why a connected sync sends nothing (Play, inventory still "
                "arriving, paused, blocked files); sync_issues end with the call that settles each file; version is "
                 "this server's. Check startup for the login launcher, binaries for stale executables and encoder for "
                  "local FFmpeg discovery. With bridge_error, observer.offline_reads=true permits local reads only. "
-                 "Check sync before editing. If Studio closes manually, reconnect without "
-                "take_over when offline. mode=health provides one compact, read-only diagnostic.",
+                 "Check connection and edit_state before editing. A process or missing heartbeat alone does not "
+                 "identify the Edit owner. mode=health provides one compact, read-only diagnostic.",
                 {**PLACE, "mode": {**S, "enum": ["health", "full"]}}),
-    "connect": (tool_connect, "Join the place's Team Create session WITHOUT Roblox Studio (light observer): scripts sync to "
-                "local files and the live DataModel tools work. Restores a stopped bridge without replacing a live "
-                "observer (bridge_started). Uses the account signed in to Studio. Refuses while Roblox "
-                "Studio has the place open: take_over=true DISCONNECTS that Studio (the user loses their session there), so "
-                "pass it only when explicitly requested. Leave active Play running. For separate work without connect use "
+    "connect": (tool_connect, "Reuse the place's Edit owner. Studio plugin syncs scripts without an observer instance "
+                "API. Team Create observer works without Studio. Restores a stopped bridge without replacing a live "
+                "observer (bridge_started). Uses the account signed in to Studio. Never use take_over. "
+                "Leave active Play running. For separate work without connect use "
                 'play_test source="saved" or rbxl_query on a file. Waits up to timeout s for the join, which goes on by '
                 "itself afterwards (status tells). An observer binary older than its source is rebuilt first, in the "
                 "background: rebuilding=true in the answer means call connect again in about a minute.",
                 {**PLACE, "read_only": B,
-                 "take_over": {**B, "description": "disconnects the Roblox Studio that has the place open; only when the user asked"},
-                 "timeout": {**N, "description": "seconds to wait for the join (default 45)"},
+                 "take_over": {**B, "description": "Compatibility field. Only false is accepted."},
+                 "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45)"},
                  "rebuild": {**B, "description": "false joins with the stale binary instead of rebuilding it"}}),
     "disconnect": (tool_disconnect, "Release this session's use of the Team Create observer. The observer is shared: it "
                    "only stops when no other session that connected still uses it (force=true stops it for everyone; "
                    "only when the user asked).",
                    {**PLACE, "force": {**B, "description": "stop it even while other sessions use it"}}),
     "studio": (tool_studio, "Keep Play running during edits and checks. Use studio_call with an explicit target. "
-               "Get separate user approval for each action. Opening Studio stops the shared observer for everyone. "
+               "Get separate user approval for each action. Open reuses a verified plugin and never stops an observer. "
                "The save action never publishes. Use saved to check the latest saved version. The close action can save "
                "before quitting, so get approval for both save and close. Never force a quit. Never save or close during Play. "
                "Set reconnect=true only if the user also asked to reconnect the Team Create observer. saved with paths "
                "proves by SHA-256 that a saved version holds those script files (per file local_sha, saved_sha, "
-               "contained and the version read): ok is true only when every file is contained. Without paths it "
+               "contained and the version read). Optional targets check properties and attributes in the same "
+               "version. ok requires all selections to match. This read cannot trigger a save or identify the writer. "
+               "Without paths or targets it "
                "compares save and edit times of script edits sent from here: script_edits is saved, pending, "
                "unsettled (one is still queued or unconfirmed) or none (nothing on record, so nothing was "
-               "compared), and safe_to_close proves no saved place when it is unsettled or none. save asks Studio's "
+               "compared), and safe_to_close proves no saved place when it is unsettled or none. "
+               "With a live Team Create Edit observer, save requests one version on that connection without "
+               "Studio or notes. via=team-create, state=saved and receipt_confirmed=true identify the version. "
+               "Inspect content separately using saved with version. Never retry a lost reply or switch routes. "
+               "When Studio owns Edit, save asks Studio's "
                "own save tool (save_place) once in a verified Edit session and never waits for the autosave: "
                "via=studio-mcp, state saved or nothing_new. With receipt_confirmed=false and "
                "proof=cloud_version_after_script_edit, saved means only that a newer cloud version followed "
@@ -4447,7 +4647,17 @@ TOOLS = {
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
                 "paths": {"type": "array", "items": S, "maxItems": MAX_SAVED_PATHS,
                           "description": "saved: script files under studio/<place>/Files to compare with the saved version"},
-                "version": {**N, "description": "saved with paths: the saved version to read (default: the latest)"},
+                "targets": {**A, "minItems": 1, "maxItems": 32,
+                            "description": "saved only. Exact name segments from the root, class and one stored Bool "
+                                           "property or typed attribute per target. Float64 expects a safe integer. "
+                                           "Rows use zero-based index. contained is true, false or null (unverified).",
+                            "items": {**O, "additionalProperties": False, "required": ["path", "class", "type", "expected"],
+                                      "oneOf": [{"required": ["property"]}, {"required": ["attribute"]}],
+                                      "properties": {"path": {**A, "items": S, "minItems": 1, "maxItems": 32},
+                                                     "class": S, "property": S, "attribute": S,
+                                                     "type": {**S, "enum": ["Bool", "String", "Int32", "Float64"]},
+                                                     "expected": {"oneOf": [B, S, {"type": "integer"}]}}}},
+                "version": {**N, "description": "saved with paths or targets: version to read (default: latest)"},
                 "sha256": {**S, "description": "saved with one path: expect this SHA-256 in place of the local file's"},
                 "reconnect": {**B, "description": "Only when separately requested with action=close. Rejoin Team Create "
                               "after closed or verified not_open. Check the close result and reconnected separately."}}),
@@ -4463,7 +4673,8 @@ TOOLS = {
     "change": (tool_change, "Replace unique text in clean Edit-mode scripts after staged syntax checks. "
                "sync must match auto_sync. save requires separate approval and confirm=true. Never publishes. "
                "saved_content confirms only the script hashes at version. receipt_confirmed separately reports "
-               "a Studio receipt. An explicit refusal fails the request even if a saved copy already exists. "
+               "a Studio or Team Create receipt. Team Create requires that exact version for proof. "
+               "An explicit refusal fails the request even if a saved copy already exists. "
                "After any failure inspect delivery, rollback and saved content before retrying.",
                {**PLACE, "edits": {**A, "minItems": 1, "maxItems": change.MAX_FILES, "items": {
                    **O, "required": ["path", "old", "new"], "additionalProperties": False,
@@ -4882,8 +5093,8 @@ INSTRUCTIONS = ("In a Roblox game workspace, call status first. Outside one, cal
                 "For file sync outside Play, read and edit local .luau files under studio/<place>/Files with "
                 "normal file tools, then call wait_synced once with every saved path (paths). studio/<place>/Source is a read-only "
                 "mirror of the place: never edit it and leave it out of searches. If status warns about versions, use update "
-                "when authorized outside Play. connect joins Team Create without Studio, "
-                "which also enables explorer/get_instance/set_properties/create_instance/live_luau. play_test runs a headless Play without "
+                "when authorized outside Play. connect reuses the Edit owner. Check instance_api before using "
+                "explorer/get_instance/set_properties/create_instance/live_luau. play_test runs a headless Play without "
                 "Studio (source=\"saved\" when Studio has the place open: never take_over a Studio the user works in). "
                 "Open Studio only when authorized for work that requires it. verify_sync checks that files and place match. "
                 "Never pass confirm=true unless the user asked for that action. These tools are already registered: the client "
@@ -4912,6 +5123,10 @@ def handle(game, message):
                 if value.image:
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
                 value = {"note": "Image omitted. Expected one PNG or JPEG up to 512 KiB.", "details": value.details}
+            if (isinstance(value, dict) and value.get("ok") is False and
+                    (name == "studio" and value.get("via") == observer_save.VIA or
+                     name == "change" and value.get("save_via") == observer_save.VIA)):
+                return {"content": [{"type": "text", "text": render(value)}], "isError": True}
             return {"content": [{"type": "text", "text": render(value)}]}
         except Exception as error:
             busy, call = busy_fields(error), next_call(error)

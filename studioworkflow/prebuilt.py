@@ -90,7 +90,15 @@ WINDOWS_160 = Manifest("1.6.0", "windows-x64",
                            "rbx_query.exe": "5569d8e34acde4588d192ce2d1f17d0970986691dc63f1667fde316c68e4cacb",
                            "studioworkflow-tc.exe": "85a8226756170af3a658dad790a53fbe9b91d06115cd8041090bf1921e7e6ba3",
                        })
-_PREVIOUS_WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150)
+WINDOWS_161 = Manifest("1.6.1", "windows-x64",
+                       "d529d29834b1d7d98494932b0f27a8d2dc7a2301b5db72fe2a3e6a18a1660de1", {
+                           "luau_check.exe": "7102c7766c7969d33718a74c0753ae0791ccaa8974715b2fd8067a2f45df3459",
+                           "play_test.exe": "2025dfcb57ed9b5b04d23a231005a5101a00ebac68905f5466ee952b80bc0f18",
+                           "rbx_query.exe": "4ccf3b7a9faa7e906699c08d8f43000d599968caceb02186474f7821253a38ad",
+                           "studioworkflow-tc.exe": "821838d606971cbed6f653894827d80956db53e8e420edbe48ca504dd486e63f",
+                       })
+_PREVIOUS_WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160)
+_REQUIRED_WINDOWS = ("1.6.0", "1.6.1")
 RELEASES = {(release.version, release.target): release for release in _PREVIOUS_WINDOWS}
 
 
@@ -132,9 +140,10 @@ def _check_files(files, names):
         raise ValueError("Expected SHA-256 checksums for exactly the four native tools")
 
 
-if WINDOWS_160 is not None:
-    _check_files(WINDOWS_160.files, WINDOWS_160.names)
-    RELEASES["1.6.0", "windows-x64"] = WINDOWS_160
+_check_files(WINDOWS_160.files, WINDOWS_160.names)
+if WINDOWS_161 is not None:
+    _check_files(WINDOWS_161.files, WINDOWS_161.names)
+    RELEASES["1.6.1", "windows-x64"] = WINDOWS_161
 
 
 def _check_release(release, target, *, published):
@@ -143,12 +152,17 @@ def _check_release(release, target, *, published):
     # Legacy archive-only registrations derive all four hashes on verified extraction.
     if not published or release.files is not None:
         _check_files(release.files, release.names)
-    if (release.version, target) == ("1.6.0", "windows-x64"):
+    if target == "windows-x64" and release.version in _REQUIRED_WINDOWS:
         for old in _PREVIOUS_WINDOWS:
+            if old.version == release.version:
+                continue
             if release.sha256 == old.sha256:
                 raise ValueError(f"Cannot reuse the {old.version} ZIP as {release.version}")
-            for name in ("play_test.exe", "studioworkflow-tc.exe"):
-                if old.files and release.files and release.files[name] == old.files[name]:
+            if not old.files or not release.files:
+                continue
+            names = release.names if old is WINDOWS_160 else ("play_test.exe", "studioworkflow-tc.exe")
+            for name in names:
+                if release.files[name] in old.files.values():
                     raise ValueError(f"Cannot reuse {name} from {old.version} as {release.version}")
 
 
@@ -389,7 +403,7 @@ def main(argv=None):
         release = selected(target)
         if not release:
             reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."
-            if archive or (target == "windows-x64" and __version__ == "1.6.0"):
+            if archive or (target == "windows-x64" and __version__ in _REQUIRED_WINDOWS):
                 raise ValueError(reason + " See docs/prebuilt.md for local verification.")
             print(reason + " Skipping native tools. Plugin setup and explicit local builds remain available.",
                   file=sys.stderr)

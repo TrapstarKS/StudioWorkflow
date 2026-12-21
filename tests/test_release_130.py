@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from fractions import Fraction
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,48 @@ from studioworkflow import (__main__ as cli, __version__, code_identity, mcp, pa
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_DATA = ("observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md")
+PACKAGE_SOURCES = (
+    "studioworkflow/__init__.py", "studioworkflow/__main__.py",
+    "studioworkflow/bridge.py", "studioworkflow/bridge_recovery.py",
+    "studioworkflow/change.py", "studioworkflow/edit_owner.py", "studioworkflow/mac_process.py",
+    "studioworkflow/mcp.py", "studioworkflow/mcp_health.py", "studioworkflow/observer_save.py",
+    "studioworkflow/prebuilt.py", "studioworkflow/saved_content.py",
+    "studioworkflow/studio.py", "studioworkflow/studio_lifecycle.py",
+    *(f"studioworkflow/{name}" for name in PACKAGE_DATA),
+)
+SDIST_GUIDES = (
+    "CHANGELOG.md", "CONTRIBUTING.md", "docs/setup.md", "docs/prebuilt.md", "docs/workflow.md",
+    "docs/studio.md", "docs/mcp.md", "docs/play-test.md", "docs/api-diagnostics.md",
+    "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
+    "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
+    "docs/release-1.6.0.md", "docs/release-1.6.1.md",
+)
+SDIST_SOURCES = (
+    *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
+    "setup.ps1", "setup.sh", "tests/measure_play.py", "tests/prepare_prebuilt.py",
+    "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
+    "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
+    "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",
+    "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
+    "tc/src/api.rs", "tc/src/main.rs", "tc/src/protocol.rs", "tc/src/bin/play_test.rs",
+    "tc/src/save.rs", "tc/src/save_tests.rs", "tc/src/tests.rs", "tc/src/replication/bridge.luau",
+    "tests/test_binaries_140.py", "tests/test_edit_owner.py", "tests/test_mcp.py",
+    "tests/test_mcp_130.py", "tests/test_mcp_performance.py", "tests/test_mcp_save.py",
+    "tests/test_observer_save.py",
+    "tests/test_play_isolation_recovery.py", "tests/test_release_130.py", "tests/test_saved_targets.py",
+    "tests/test_shared_observer.py", "tests/test_sw160_bridge.py", "tests/test_sw160_mcp_change.py",
+    "tests/test_sw161_bridge_handoff.py", "tests/test_sw161_close_resume.py", "tests/test_sw161_pending_close.py",
+    "tests/test_sw161_process_identity.py", "tests/test_transport_recovery.py",
+)
+
+
+def source_paths(*patterns):
+    return {p.relative_to(ROOT).as_posix() for pattern in patterns for p in ROOT.glob(pattern) if p.is_file()}
+
+
+def package_sources():
+    return set(PACKAGE_SOURCES) | source_paths("studioworkflow/*.py")
 
 
 class ReleaseContractTest(unittest.TestCase):
@@ -33,9 +76,10 @@ class ReleaseContractTest(unittest.TestCase):
         self.assertEqual(__version__, prebuilt.__version__)
         self.assertEqual(code_identity()["version"], __version__)
         self.assertEqual(config["project"]["dependencies"], [])
+        self.assertIn("studioworkflow*", config["tool"]["setuptools"]["packages"]["find"]["include"])
         data = config["tool"]["setuptools"]["package-data"]["studioworkflow"]
+        self.assertCountEqual(data, PACKAGE_DATA)
         for resource in ("skill/SKILL.md", "claude/setup.md"):
-            self.assertIn(resource, data)
             self.assertIn("asset_auth", (ROOT / "studioworkflow" / resource).read_text(encoding="utf-8"))
 
     def test_native_packages_and_plugin_match_the_release_without_a_protocol_bump(self):
@@ -82,9 +126,45 @@ class ReleaseContractTest(unittest.TestCase):
         lines = (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
         included = {item for line in lines if line.startswith("include ") for item in line.split()[1:]}
         self.assertIn("tools/src/attributes.rs", included)
-        for name in ("recording", "release-1.3.0", "release-1.4.0", "release-1.5.0", "release-1.6.0",
-                     "play-test", "workflow", "mcp"):
-            self.assertIn(f"docs/{name}.md", included)
+        self.assertIn("tc/src/*.rs", included)
+        for source in SDIST_GUIDES:
+            self.assertIn(source, included)
+        for source in SDIST_SOURCES:
+            self.assertTrue((ROOT / source).is_file(), source)
+
+    def _assert_sdist_member(self, archive, members, source, expected):
+        name = f"studioworkflow-{__version__}/{source}"
+        matches = [m for m in members if m.name == name]
+        self.assertEqual(len(matches), 1, name)
+        member = matches[0]
+        self.assertTrue(member.isfile(), name)
+        self.assertEqual(member.size, len(expected), name)
+        with archive.extractfile(member) as stream:
+            digest = hashlib.file_digest(stream, "sha256").digest()
+        self.assertEqual(digest, hashlib.sha256(expected).digest(), name)
+
+    def test_sdist_rejects_missing_duplicate_or_linked_sources(self):
+        archive = mock.Mock(spec=tarfile.TarFile)
+        for source in SDIST_SOURCES:
+            name = f"studioworkflow-{__version__}/{source}"
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.SYMTYPE
+            for members in ([], [tarfile.TarInfo(name), tarfile.TarInfo(name)], [link]):
+                with self.subTest(source=source, entries=len(members)), self.assertRaises(AssertionError):
+                    self._assert_sdist_member(archive, members, source, b"")
+        archive.extractfile.assert_not_called()
+
+    def test_sdist_rejects_changed_bytes_even_at_the_same_size(self):
+        expected = b"current\n"
+        for source in SDIST_SOURCES:
+            with self.subTest(source=source):
+                archive = mock.Mock(spec=tarfile.TarFile)
+                member = tarfile.TarInfo(f"studioworkflow-{__version__}/{source}")
+                member.size = len(expected)
+                archive.extractfile.side_effect = [io.BytesIO(expected), io.BytesIO(b"changed\n")]
+                self._assert_sdist_member(archive, [member], source, expected)
+                with self.assertRaises(AssertionError):
+                    self._assert_sdist_member(archive, [member], source, expected)
 
     def test_sdist_matches_rbx_query_sources(self):
         prefix = f"studioworkflow-{__version__}"
@@ -94,19 +174,66 @@ class ReleaseContractTest(unittest.TestCase):
             self.skipTest("Set STUDIOWORKFLOW_TEST_SDIST to the release .tar.gz or build it in dist/")
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
-            for source in ("tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
-                           "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
-                           "docs/release-1.6.0.md"):
+            sources = set(SDIST_SOURCES) | package_sources() | source_paths(
+                "tests/test*.py", "tc/src/*.rs", "tc/src/replication/*.rs", "tools/src/bin/*.rs",
+                "tests/fixtures/api_parity/*.luau", "tests/fixtures/replication/*.luau",
+            )
+            for source in sorted(sources):
                 with self.subTest(source=source):
-                    matches = [m for m in members if m.name == f"{prefix}/{source}"]
-                    self.assertEqual(len(matches), 1)
-                    member = matches[0]
-                    self.assertTrue(member.isfile())
-                    expected = (ROOT / source).read_bytes()
-                    self.assertEqual(member.size, len(expected))
-                    with archive.extractfile(member) as stream:
-                        digest = hashlib.file_digest(stream, "sha256").digest()
-                    self.assertEqual(digest, hashlib.sha256(expected).digest())
+                    self._assert_sdist_member(archive, members, source, (ROOT / source).read_bytes())
+
+    def _assert_wheel_contents(self, archive, sources):
+        metadata = f"studioworkflow-{__version__}.dist-info/"
+        files = [m for m in archive.infolist() if not m.is_dir()]
+        self.assertEqual(sum(m.filename == metadata + "METADATA" for m in files), 1)
+        payload = [m for m in files if not m.filename.startswith(metadata)]
+        self.assertCountEqual([m.filename for m in payload], sources)
+        for member in payload:
+            name = member.filename
+            self.assertIn(stat.S_IFMT(member.external_attr >> 16), (0, stat.S_IFREG), name)
+            expected = (ROOT / name).read_bytes()
+            self.assertEqual(member.file_size, len(expected), name)
+            with archive.open(member) as stream:
+                digest = hashlib.file_digest(stream, "sha256").digest()
+            self.assertEqual(digest, hashlib.sha256(expected).digest(), name)
+
+    def test_wheel_rejects_missing_duplicate_linked_or_unexpected_files(self):
+        archive = mock.Mock(spec=zipfile.ZipFile)
+        metadata = zipfile.ZipInfo(f"studioworkflow-{__version__}.dist-info/METADATA")
+        source = "studioworkflow/edit_owner.py"
+        module = zipfile.ZipInfo(source)
+        link = zipfile.ZipInfo(source)
+        module.file_size = link.file_size = (ROOT / source).stat().st_size
+        link.external_attr = stat.S_IFLNK << 16
+        for case, members in (("missing", []), ("duplicate", [module, module]), ("linked", [link]),
+                              ("extra", [module, zipfile.ZipInfo("studioworkflow/stale.py")])):
+            archive.infolist.return_value = [metadata, *members]
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                self._assert_wheel_contents(archive, {source})
+        archive.open.assert_not_called()
+
+    def test_wheel_rejects_changed_bytes_even_at_the_same_size(self):
+        archive = mock.Mock(spec=zipfile.ZipFile)
+        metadata = zipfile.ZipInfo(f"studioworkflow-{__version__}.dist-info/METADATA")
+        for source in ("studioworkflow/edit_owner.py", "studioworkflow/skill/SKILL.md"):
+            with self.subTest(source=source):
+                expected = (ROOT / source).read_bytes()
+                member = zipfile.ZipInfo(source)
+                member.file_size = len(expected)
+                archive.infolist.return_value = [metadata, member]
+                archive.open.side_effect = [io.BytesIO(expected), io.BytesIO(bytes(len(expected)))]
+                self._assert_wheel_contents(archive, {source})
+                with self.assertRaises(AssertionError):
+                    self._assert_wheel_contents(archive, {source})
+
+    def test_wheel_matches_package_sources(self):
+        override = os.environ.get("STUDIOWORKFLOW_TEST_WHEEL")
+        filename = f"studioworkflow-{__version__}-py3-none-any.whl"
+        path = Path(override) if override is not None else ROOT / "dist" / filename
+        if override is None and not path.exists():
+            self.skipTest("Set STUDIOWORKFLOW_TEST_WHEEL to the release .whl or build it in dist/")
+        with zipfile.ZipFile(path) as archive:
+            self._assert_wheel_contents(archive, package_sources())
 
     def test_recording_guide_is_shipped_and_cli_preserves_its_scope(self):
         guide = (ROOT / "docs/recording.md").read_text(encoding="utf-8")
@@ -426,6 +553,38 @@ class ReleaseContractTest(unittest.TestCase):
                 with self.subTest(name=name), mock.patch.dict(prebuilt.RELEASES, {(__version__, old.target): mixed}):
                     with self.assertRaisesRegex(ValueError, "Cannot reuse " + re.escape(name)):
                         prebuilt.selected(old.target)
+
+    def test_161_rejects_160_archive_and_each_binary_in_both_channels(self):
+        old = prebuilt.WINDOWS_160
+        target = old.target
+        files = {name: hashlib.sha256(b"fixture:" + name.encode()).hexdigest() for name in old.names}
+        archive = hashlib.sha256(b"fixture archive").hexdigest()
+        cases = [(old.sha256, files, r"Cannot reuse the 1\.6\.0 ZIP")]
+        cases.extend((archive, {**files, name: old.files[name]}, "Cannot reuse " + re.escape(name))
+                     for name in old.names)
+        cases.append((archive, {"play_test.exe": files["play_test.exe"]}, "exactly the four"))
+        with (tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, "prefix", folder),
+              mock.patch.dict(os.environ, {}, clear=True), mock.patch.dict(prebuilt.RELEASES, {}, clear=True)):
+            path = Path(folder).resolve() / "manifest.json"
+
+            def approve_local(candidate):
+                data = json.dumps(asdict(candidate)).encode()
+                path.write_bytes(data)
+                return {prebuilt.MANIFEST_ENV: str(path), prebuilt.PIN_ENV: hashlib.sha256(data).hexdigest()}
+
+            valid = prebuilt.Manifest("1.6.1", target, archive, files)
+            with mock.patch.dict(os.environ, approve_local(valid)):
+                self.assertEqual(prebuilt.selected(target), valid)
+            for digest, members, message in cases:
+                candidate = prebuilt.Manifest("1.6.1", target, digest, members)
+                with (self.subTest(channel="local", case=message),
+                      mock.patch.dict(os.environ, approve_local(candidate)),
+                      self.assertRaisesRegex(ValueError, message)):
+                    prebuilt.selected(target)
+                with (self.subTest(channel="published", case=message),
+                      mock.patch.dict(prebuilt.RELEASES, {(candidate.version, target): candidate}),
+                      self.assertRaisesRegex(ValueError, message)):
+                    prebuilt.selected(target)
 
     def test_approved_old_manifest_is_rejected_even_with_a_correct_digest(self):
         with tempfile.TemporaryDirectory() as folder:
