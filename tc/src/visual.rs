@@ -594,6 +594,8 @@ impl Session {
                 if Instant::now() >= limit || gpu.generation.is_lost() {
                     return Err("GPU unavailable after building the scene".into());
                 }
+                // A picture, and a video's first frame, are lit from the scene as it is now.
+                gpu.world.follow_frames(video_round.is_some_and(|round| round > 0));
                 let view = gpu.world.render(gpu.generation.device(), gpu.generation.queue(), size, &cam, &gpu.params);
                 if gpu.generation.is_lost() {
                     return Err(kiu_render::GpuError::Lost.to_string());
