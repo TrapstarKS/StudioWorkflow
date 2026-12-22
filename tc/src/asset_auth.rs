@@ -1523,7 +1523,7 @@ impl<S: Source> Broker<S> {
     // A few assets at a time, in the order given.
     fn each(&self, ids: &[u64], until: Instant) {
         if S::BATCH {
-            self.fetch_batch(ids, Fetch { until, wait: true }, |_, _| {});
+            self.fetch_batch(ids, Fetch { until, wait: true }, |_, _| true);
             return;
         }
         let next = AtomicUsize::new(0);

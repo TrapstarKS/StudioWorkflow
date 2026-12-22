@@ -11,6 +11,7 @@ struct Server {
     singles: Mutex<Vec<u64>>,
     places: Mutex<Vec<Option<u64>>>,
     bodies: AtomicUsize,
+    first_body: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     account: u64,
     current: Arc<std::sync::atomic::AtomicU64>,
     switch_during_post: bool,
@@ -82,7 +83,11 @@ impl Source for Server {
     fn content(&self, location: &Location, _: usize, _: Instant) -> Checked<Vec<u8>> {
         self.check(false)?;
         self.bodies.fetch_add(1, Ordering::SeqCst);
-        Ok(sound(u64::from_str_radix(&location.content, 16).unwrap()))
+        let id = u64::from_str_radix(&location.content, 16).unwrap();
+        if id == 1 && let Some(gate) = &self.first_body {
+            held(gate).recv_timeout(Duration::from_secs(5)).map_err(|_| SLOW)?;
+        }
+        Ok(sound(id))
     }
 }
 
@@ -101,7 +106,7 @@ impl Folder {
         let source = Server {
             reply, posts: Mutex::default(), singles: Mutex::default(), bodies: AtomicUsize::new(0),
             account, current: Arc::new(std::sync::atomic::AtomicU64::new(account)), places: Mutex::default(),
-            switch_during_post: false, place,
+            switch_during_post: false, place, first_body: None,
         };
         let store = cache::Cache::new(&self.0.join("example.rbxl"), account, place).unwrap();
         let scope = Scope { assets: (1..=129).map(|id| (id, Kind::Sound)).collect(), ..Scope::default() };
@@ -125,6 +130,7 @@ fn fetch(broker: &Broker<Server>, ids: &[u64], until: Instant) -> Vec<Checked<Ve
         for &index in positions {
             assert!(rows[index].replace(result.clone()).is_none());
         }
+        true
     });
     results.into_inner().unwrap().into_iter().map(Option::unwrap).collect()
 }
@@ -161,6 +167,79 @@ fn two_authenticated_plays_validate_separately_after_ambient_access_is_disabled(
     }
     assert_eq!(validations, 2);
     assert_eq!(sign_in(7, |_| None, || Some(8.to_string()), |_| Ok((8, ()))), Err(CHANGED));
+}
+
+#[test]
+fn a_slow_body_cannot_hold_ready_indices_or_their_negatives() {
+    let home = Folder::new();
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut broker = home.open(7, None, |items, _| {
+        (200, json!([error(&items[2], 403), ok(&items[1]), ok(&items[0])]))
+    });
+    broker.direct = true;
+    broker.store = broker.store.with(cache::Policy::Off);
+    broker.source.first_body = Some(Mutex::new(gate));
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let mut wrong = request(2);
+    wrong.key.kind = AssetKind::Mesh;
+    let requests = [request(1), request(2), request(2), wrong, request(3)];
+    let mut events = Vec::new();
+    let mut rows = vec![None; requests.len()];
+    let caller = std::thread::current().id();
+    source.fetch_batch_each(&requests, soon(), &mut |index, result| {
+        assert_eq!(std::thread::current().id(), caller);
+        assert!(rows[index].replace(result).is_none());
+        events.push(index);
+        if events.len() == 4 {
+            release.send(()).unwrap();
+        }
+        true
+    });
+    assert_eq!(events.last(), Some(&0));
+    let rows: Vec<_> = rows.into_iter().map(Option::unwrap).collect();
+    assert_eq!(&**rows[0].as_ref().unwrap(), sound(1).as_slice());
+    assert!(Arc::ptr_eq(rows[1].as_ref().unwrap(), rows[2].as_ref().unwrap()));
+    assert_eq!(rows[3], Err(AssetFailure::Permanent { status: 422 }));
+    assert_eq!(rows[4], Err(AssetFailure::Permanent { status: 403 }));
+}
+
+#[test]
+fn streaming_stops_at_cancellation_and_rechecks_the_account_between_indices() {
+    for cancel in [true, false] {
+        let home = Folder::new();
+        let mut broker = home.open(7, None, success);
+        broker.direct = true;
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        let mut seen = Vec::new();
+        source.fetch_batch_each(&[request(1), request(1)], soon(), &mut |index, answer| {
+            seen.push(index);
+            if index == 0 {
+                assert!(answer.is_ok());
+                broker.source.current.store(8, Ordering::SeqCst);
+            } else {
+                assert_eq!(answer, Err(AssetFailure::Closed));
+            }
+            !cancel
+        });
+        assert_eq!(seen, if cancel { vec![0] } else { vec![0, 1] });
+    }
+}
+
+#[test]
+fn expired_batches_return_temporary_results_without_starting_downloads() {
+    let home = Folder::new();
+    let broker = Arc::new(home.open(7, None, success));
+    let source = direct::source(&broker);
+    let mut seen = Vec::new();
+    source.fetch_batch_each(&[request(1), request(2)], Instant::now(), &mut |index, answer| {
+        assert_eq!(answer, Err(AssetFailure::Temporary { status: 408, retry_after: None }));
+        seen.push(index);
+        true
+    });
+    assert_eq!(seen, [0, 1]);
+    assert!(held(&broker.source.posts).is_empty());
 }
 
 #[test]
