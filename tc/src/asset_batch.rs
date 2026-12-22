@@ -288,7 +288,11 @@ impl<S: Source> Broker<S> {
                 let send = |id, answer| !stopped.load(Ordering::Acquire) && tx.send((id, answer)).is_ok();
                 let mut missing = Vec::new();
                 for &id in chunk {
-                    if self.refusal(id).is_none() && !self.scope.conflicts.contains(&id)
+                    let allowed = self.refusal(id).is_none();
+                    if allowed && self.direct {
+                        held(&self.requested).insert(id);
+                    }
+                    if allowed && !self.scope.conflicts.contains(&id)
                         && !held(&self.denied).contains(&id)
                         && !held(&self.grants.ready).get(&id).is_some_and(|grant| grant.valid(self.expected(id)))
                     {

@@ -479,6 +479,7 @@ struct Share {
 #[derive(Default)]
 pub struct Access {
     total: usize,
+    pending: usize,
     hits: usize,
     bytes: usize,
     failed: usize,
@@ -590,6 +591,9 @@ impl Access {
             "selection":{"instances":self.chosen[0], "scripts":self.chosen[1], "followed_modules":self.chosen[2]},
             "broker":{"grant_requests":self.grants[0], "grant_hits":self.grants[1], "http_429":self.grants[2]},
         });
+        if self.on_demand {
+            result["asset_report"]["pending"] = json!(self.pending);
+        }
         if !self.more.is_empty() {
             result["asset_report"]["additional_failures"] = json!(self.more);
         }
@@ -999,6 +1003,7 @@ struct Broker<S> {
     grants: Grants,
     verified: Mutex<Option<Instant>>,
     fatal: Mutex<Option<&'static str>>,
+    requested: Mutex<BTreeSet<u64>>,
     outcomes: Mutex<BTreeMap<u64, Outcome>>,
     outside: Mutex<BTreeSet<u64>>,
     skipped: Mutex<BTreeSet<u64>>,
@@ -1030,6 +1035,7 @@ impl<S: Source> Broker<S> {
             grants: Grants::default(),
             verified: Mutex::new(None),
             fatal: Mutex::new(None),
+            requested: Mutex::default(),
             outcomes: Mutex::new(BTreeMap::new()),
             outside: Mutex::new(BTreeSet::new()),
             skipped: Mutex::new(BTreeSet::new()),
@@ -1673,6 +1679,7 @@ impl<S: Source> Broker<S> {
             ..Default::default()
         };
         let outcomes = held(&self.outcomes);
+        access.pending = held(&self.requested).iter().filter(|id| !outcomes.contains_key(*id)).count();
         let mut failed = Vec::new();
         for (&id, outcome) in outcomes.iter() {
             access.count(id, outcome);

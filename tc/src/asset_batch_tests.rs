@@ -214,11 +214,16 @@ fn a_slow_body_cannot_hold_ready_indices_or_their_negatives() {
         assert!(rows[index].replace(result).is_none());
         events.push(index);
         if events.len() == 4 {
+            let mut report = json!({});
+            broker.access(true).report(&mut report);
+            assert_eq!(report["asset_report"]["pending"], 1);
+            assert_eq!(report["asset_access"]["total"], 2);
             release.send(()).unwrap();
         }
         true
     });
     assert_eq!(events.last(), Some(&0));
+    assert_eq!(broker.access(true).pending, 0);
     let rows: Vec<_> = rows.into_iter().map(Option::unwrap).collect();
     assert_eq!(&**rows[0].as_ref().unwrap(), sound(1).as_slice());
     assert!(Arc::ptr_eq(rows[1].as_ref().unwrap(), rows[2].as_ref().unwrap()));
