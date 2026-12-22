@@ -1003,6 +1003,16 @@ mod tests {
         let rebuilt = draw(&mut fresh(), &mut doc);
         assert_eq!(rebuilt.len(), 96 * 128 * 4);
         assert!(moved == rebuilt, "incremental and fresh RGBA frames differ");
+
+        let mut gpu = fresh();
+        let mut snapshot = gpu.scene.snapshot(&mut doc);
+        doc.set_prop(part, "CFrame", Some(cframe(0., 10., 0.)));
+        assert!(draw(&mut gpu, &mut snapshot) == moved, "a later move leaked into the picture");
+        let mut snapshot = gpu.scene.snapshot(&mut doc);
+        doc.set_prop(part, "Color", color(1., 0.));
+        assert!(draw(&mut gpu, &mut snapshot) == recolored, "the next picture missed a move");
+        let mut snapshot = gpu.scene.snapshot(&mut doc);
+        assert!(draw(&mut gpu, &mut snapshot) == before, "the next picture missed a color edit");
     }
 
     #[test]

@@ -342,42 +342,46 @@ pub(super) enum Source<'a> {
     Play(&'a Arc<kiu_engine::Shared>, &'a kiu_engine::Engine, f64),
 }
 
+struct Snapshot {
+    doc: Doc,
+    changes: std::sync::Mutex<scene::Changes>,
+}
+
 #[derive(Clone)]
 enum Input {
     Edit(Arc<Doc>),
-    Play(Arc<kiu_engine::Shared>),
+    Play(std::sync::Weak<kiu_engine::Shared>, Arc<std::sync::OnceLock<Snapshot>>),
 }
 
 impl Input {
-    fn frame<T>(
-        &self, shot: &Shot, aspect: f32, hud: bool, drain: bool,
-        build: impl FnOnce(&Doc, Camera, Vec<Ref>, scene::Changes) -> T,
-    ) -> Result<T, String> {
-        let prepare = |doc: &Doc| -> Result<_, String> {
-            let cam = shot.camera(doc, aspect)?;
-            let containers = if hud { vec![player_gui(doc).ok_or("HUD needs PlayerGui in Play")?] } else { vec![] };
-            Ok((cam, containers))
-        };
-        if drain && let Self::Play(shared) = self {
-            // Validate before consuming edits. A rejected optional shot leaves them for the next one.
-            let (prepared, model) = shared.model.write_then_read(|model| {
-                let doc = model.active_mut();
-                prepare(doc).map(|(cam, roots)| (cam, roots, scene::Changes::drain(doc)))
-            });
-            let (cam, roots, changes) = prepared?;
-            return Ok(build(model.active(), cam, roots, changes));
+    fn freeze(&self, scene: &mut scene::SceneCache, access: &driver::ModelAccess) -> Result<(), String> {
+        if let Self::Play(shared, frozen) = self && frozen.get().is_none() {
+            let _reading = access.enter()?;
+            let shared = shared.upgrade().ok_or("capture outlived its game")?;
+            let mut doc = scene.snapshot(shared.model.write().active_mut());
+            let changes = scene::Changes::drain(&mut doc);
+            frozen.set(Snapshot { doc, changes: std::sync::Mutex::new(changes) })
+                .map_err(|_| "capture already has a snapshot")?;
         }
-        self.read(|doc| {
-            let (cam, roots) = prepare(doc)?;
-            Ok(build(doc, cam, roots, scene::Changes::default()))
-        })
+        Ok(())
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Doc) -> T) -> T {
-        match self {
-            Self::Edit(doc) => f(doc),
-            Self::Play(shared) => f(shared.model.read().active()),
-        }
+    fn frame(&self, shot: &Shot, aspect: f32, hud: bool, drain: bool) -> Result<(&Doc, Camera, Vec<Ref>, scene::Changes), String> {
+        let (doc, edits) = match self {
+            Self::Edit(doc) => (doc.as_ref(), None),
+            Self::Play(_, frozen) => {
+                let copy = frozen.get().ok_or("missing capture snapshot")?;
+                (&copy.doc, Some(&copy.changes))
+            }
+        };
+        let cam = shot.camera(doc, aspect)?;
+        let containers = if hud { vec![player_gui(doc).ok_or("HUD needs PlayerGui in Play")?] } else { vec![] };
+        let changes = if drain && let Some(edits) = edits {
+            std::mem::take(&mut *edits.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            scene::Changes::default()
+        };
+        Ok((doc, cam, containers, changes))
     }
 }
 
@@ -494,7 +498,7 @@ impl Session {
         let mut outfit = super::avatar::Frame::default();
         let input = match source {
             Source::Edit(doc) => Input::Edit(doc.clone()),
-            Source::Play(shared, _, _) => Input::Play(shared.clone()),
+            Source::Play(shared, _, _) => Input::Play(Arc::downgrade(shared), Arc::default()),
         };
         let mut retried = false;
         let mut first_draw = true;
@@ -570,22 +574,18 @@ impl Session {
             let drain = std::mem::take(&mut first_draw);
             let drawn = self.driver.draw(self.deadline, until, retried, || generation.discard(), move |slot, submit| {
                 let gpu = slot.as_mut().ok_or("missing GPU worker state")?;
-                let reading = time.map(|_| reader.enter()).transpose()?;
-                let scene = picture.frame(&shot, aspect, hud, drain, |doc, cam, containers, changes| {
-                    gpu.world_frames = gpu.frames.in_world(doc, &cam, size, video_tick.is_some());
-                    if !containers.is_empty() {
-                        gpu.prime(doc, area, size, &containers, &shot, video_time);
-                    } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
-                        gpu.viewports(doc, shot.scale.unwrap_or(1.), false);
-                    }
-                    let missing = gpu.world(doc, &cam, size, time, until, video_tick.is_some(), changes, &effects);
-                    (cam, containers, missing)
-                });
-                drop(reading);
-                let (cam, containers, mut missing) = match scene {
-                    Ok(scene) => scene,
+                picture.freeze(&mut gpu.scene, &reader)?;
+                let (doc, cam, containers, changes) = match picture.frame(&shot, aspect, hud, drain) {
+                    Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, false))),
                 };
+                gpu.world_frames = gpu.frames.in_world(doc, &cam, size, video_tick.is_some());
+                if !containers.is_empty() {
+                    gpu.prime(doc, area, size, &containers, &shot, video_time);
+                } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
+                    gpu.viewports(doc, shot.scale.unwrap_or(1.), false);
+                }
+                let mut missing = gpu.world(doc, &cam, size, time, until, video_tick.is_some(), changes, &effects);
                 let build = start.elapsed().as_millis();
                 let limit = submit();
                 if Instant::now() >= limit || gpu.generation.is_lost() {
@@ -595,9 +595,7 @@ impl Session {
                 if gpu.generation.is_lost() {
                     return Err(kiu_render::GpuError::Lost.to_string());
                 }
-                let reading = time.map(|_| reader.enter()).transpose()?;
-                let composed = picture.read(|doc| gpu.compose(doc, view, area, size, &containers, &shot, until, video_time));
-                drop(reading);
+                let composed = gpu.compose(doc, view, area, size, &containers, &shot, until, video_time);
                 let (composed, read) = match composed {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
@@ -625,6 +623,7 @@ impl Session {
                 Err(error) => return Err(error),
             }
         };
+        drop(input);
         if self.recording.is_none() {
             self.frames = frame;
         }
@@ -1588,15 +1587,31 @@ mod tests {
         let mut doc = Doc::new(kiu_core::io::new_place(false));
         let ws = doc.service("Workspace").unwrap();
         let piece = doc.create("Part", ws);
-        let input = Input::Play(crate::play::shared(doc, None, true));
-        let Input::Play(shared) = &input else { unreachable!() };
+        let shared = crate::play::shared(doc, None, true);
+        let input = Input::Play(Arc::downgrade(&shared), Arc::default());
+        let mut scene = scene::SceneCache::new(scene::Pace::Exact);
+        let reader = driver::ModelAccess::default();
         let shot = Shot { from: Some([0., 0., 7.]), at: Some([0., 0., 0.]), ..Default::default() };
         shared.model.write().active_mut().set_prop(piece, "Transparency", Some(Variant::Float32(0.5)));
-        let frame = |hud, drain| input.frame(&shot, 1., hud, drain, |_, _, _, changes| changes.dirty);
+        input.freeze(&mut scene, &reader).unwrap();
+        let frame = |hud, drain| input.frame(&shot, 1., hud, drain).map(|(_, _, _, changes)| changes.dirty);
         assert!(frame(true, true).is_err());
         assert!(frame(false, false).unwrap().is_empty());
         assert!(frame(false, true).unwrap().contains(&piece));
         assert!(frame(false, true).unwrap().is_empty());
+        assert!(!reader.close_while_reading());
+        shared.model.write().active_mut().set_prop(piece, "Transparency", Some(Variant::Float32(0.75)));
+        let retry = input.clone();
+        retry.freeze(&mut scene, &reader).unwrap();
+        let (same, _, _, edits) = retry.frame(&shot, 1., false, true).unwrap();
+        assert!(edits.dirty.is_empty());
+        assert_eq!(same.get_prop(piece, "Transparency"), Some(Variant::Float32(0.5)));
+        let next = Input::Play(Arc::downgrade(&shared), Arc::default());
+        assert!(next.freeze(&mut scene, &reader).is_err());
+        next.freeze(&mut scene, &driver::ModelAccess::default()).unwrap();
+        let (new, _, _, edits) = next.frame(&shot, 1., false, true).unwrap();
+        assert!(edits.dirty.contains(&piece));
+        assert_eq!(new.get_prop(piece, "Transparency"), Some(Variant::Float32(0.75)));
     }
 
     #[test]
