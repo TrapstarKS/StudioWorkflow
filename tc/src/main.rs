@@ -279,7 +279,10 @@ fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Sta
     status.set("state", json!("joining"));
     status.write(true);
     // The engine asks again right before it sends our ticket, which is what would end a Studio's session.
-    let session = LiveSession::connect_guarded(universe, place, mode, Some(Box::new(studio_open.clone())))
+    let check = studio_open.clone();
+    let stop_file = stop.to_owned();
+    let guard = move || stopping(&stop_file) || check() || stopping(&stop_file);
+    let session = LiveSession::connect_guarded(universe, place, mode, Some(Box::new(guard)))
         .map_err(|_| Ended::Lost("join_failed"))?;
     let client = Client::with_session(session, universe, place, "studioworkflow".into(), DraftStore::new(drafts));
     enter(client, status, stop, &mut studio_open)
@@ -299,8 +302,8 @@ fn enter(mut client: Client, status: &mut Status, stop: &Path, studio_open: &mut
         match &client.state {
             State::Ended(reason) => return Err(ended(reason)),
             State::Joining { stage, instances, .. } => {
-                // Past Connecting the server already has our ticket: a Studio that comes later is the one that stays.
-                if *stage <= JoinStage::Connecting && (*stage != looked.0 || looked.1.elapsed() >= STUDIO_LOOK) {
+                // Handshake starts before the ticket. Receiving proves the server accepted the join.
+                if *stage <= JoinStage::Handshake && (*stage != looked.0 || looked.1.elapsed() >= STUDIO_LOOK) {
                     if studio_open() {
                         return Err(Ended::StudioOpen);
                     }
