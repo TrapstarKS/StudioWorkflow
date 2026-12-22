@@ -3939,6 +3939,26 @@ def studio_sessions(game, proxy, *, diagnostic=False):
     return sessions
 
 
+# The same Play fields that studio_session.play_state reads.
+SESSION_FIELDS = (studio_session._IDENTITY | studio_session._STATE_MODE | studio_session._STATE_MODELS | {
+    "state", "datamodeltype", "playing", "isplaying", "isinplay", "isplaytesting", "isplaytestrunning",
+    "playtestactive", "inplaymode", "isplaymode", "isinplaymode", "isplaytest", "isplaytestactive", "playtestrunning",
+    "isrunning", "ispaused", "playstate", "playteststate", "playstatus", "playteststatus", "playmode", "playtestmode",
+}) - {"id", "placeid"}
+
+
+def session_key(row):
+    """What makes a listed window the same session in the same mode: identity, place, process and Play state. Memory
+    usage and other readings change between two lists of one session."""
+    key = {"id": row.get("id"), "placeid": studio_place_id(row["placeId"]) if "placeId" in row else None,
+           "responsive": row.get("responsive") is not False}
+    for name, value in studio_session.session_fields(row).items():
+        field = studio_session.normalized(name)
+        if field in SESSION_FIELDS:
+            key[field] = sorted(value, key=str) if isinstance(value, list) else value
+    return key
+
+
 STUDIO_BUSY = ("A Studio window is not responding (responsive: false), so nothing was sent. A busy window can be "
                "listed without its place ID, which does not make it another project. Wait, then check "
                "list_roblox_studios again and keep the same studio_id: do not switch to another window.")
@@ -4102,7 +4122,7 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
             raise ToolError("Studio did not verify this experience_id for the selected place.")
     current = studio_sessions(game, proxy)
     listed = current.get(row["id"])
-    if listed != row or (selected is None and sum(
+    if listed is None or session_key(listed) != session_key(row) or (selected is None and sum(
             "placeId" in entry and studio_place_id(entry["placeId"]) == studio_place_id(row["placeId"])
             for entry in current.values()) != 1):
         # A window that stopped responding during the checks is busy, which is not another session.
@@ -4192,9 +4212,11 @@ def dispatch_studio(game, a):
         if name in ("save_place", "close_place"):
             return studio_place_call(game, proxy, tools, name, arguments, dict(row), local, selected)
         if name == "open_place":
-            if studio_sessions(game, proxy) != sessions:
+            # Another game may start Play or use more memory meanwhile. The destination is checked on the later list.
+            current = studio_sessions(game, proxy)
+            if current.keys() != sessions.keys() or session_key(current[row["id"]]) != session_key(row):
                 raise ToolError("Studio sessions changed before opening. Check list_roblox_studios.")
-            studio_destination(game, a, arguments, place_ids, sessions)
+            studio_destination(game, a, arguments, place_ids, current)
         elif name == "list_place":
             game._studio_listing = None
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
