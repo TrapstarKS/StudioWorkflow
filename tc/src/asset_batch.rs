@@ -22,7 +22,7 @@ fn body(ids: &[u64], place: Option<u64>, expected: impl Fn(u64) -> Option<Kind>)
         // A texture property can name a wrapper such as a decal or shirt.
         if let Some(hint) = expected(*id).and_then(|kind| {
             Some(match kind {
-                Kind::Texture | Kind::Body | Kind::Accessory => return None,
+                Kind::Texture | Kind::Body | Kind::Accessory | Kind::AnimationPack => return None,
                 Kind::TexturePack => "TexturePack",
                 Kind::Sound => "Audio",
                 Kind::Mesh => "Mesh",

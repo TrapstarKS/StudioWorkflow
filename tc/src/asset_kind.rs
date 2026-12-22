@@ -18,6 +18,7 @@ pub(super) enum Kind {
     Body = 17,
     Animation = 24,
     Union = 39,
+    AnimationPack = 48,
     TexturePack = 63,
     FontFamily = 73,
     FontFace = 74,
@@ -31,6 +32,7 @@ impl Kind {
             Self::Decal => "decal",
             Self::Sound => "sound",
             Self::Animation => "animation",
+            Self::AnimationPack => "animation_pack",
             Self::Union => "union",
             Self::TexturePack => "texture_pack",
             Self::FontFamily => "font_family",
@@ -40,6 +42,9 @@ impl Kind {
     }
 
     pub(super) fn delivered(type_id: u64) -> Option<Self> {
+        if (48..=56).contains(&type_id) {
+            return Some(Self::AnimationPack);
+        }
         [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation, Self::Union,
             Self::TexturePack, Self::FontFamily, Self::FontFace, Self::TShirt, Self::Shirt, Self::Pants]
             .into_iter().find(|&kind| kind as u64 == type_id)
@@ -94,6 +99,7 @@ impl Kind {
             }),
             Self::FontFace => font(bytes),
             Self::Body | Self::Accessory => avatar::wearable(self, bytes),
+            Self::AnimationPack => avatar::animation_pack(bytes),
             Self::Decal | Self::Shirt | Self::Pants | Self::TShirt => image_id(self, bytes).is_some(),
             Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit(),
             Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))

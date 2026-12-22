@@ -85,6 +85,22 @@ pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
     geometry && accessory == (kind == Kind::Accessory)
 }
 
+pub(super) fn animation_pack(bytes: &[u8]) -> bool {
+    let Some(dom) = model(bytes) else { return false };
+    let mut animation = false;
+    for item in dom.descendants() {
+        if item.referent() == dom.root_ref() {
+            continue;
+        }
+        match item.class.as_str() {
+            "Animation" => animation = true,
+            "Folder" | "StringValue" | "NumberValue" => {}
+            _ => return false,
+        }
+    }
+    animation
+}
+
 pub(super) fn image(bytes: &[u8], class: &str, property: &str) -> Option<u64> {
     let dom = model(bytes)?;
     let [child] = dom.root().children() else { return None };
@@ -158,6 +174,23 @@ mod tests {
         let rig = encode(item("MeshPart").with_child(item("HumanoidRigDescription")
             .with_child(item("DigitsRigDescription"))));
         assert!(Kind::Body.accepts(&rig));
+    }
+
+    #[test]
+    fn avatar_animation_packs_require_animation_data_and_exclude_code() {
+        let item = InstanceBuilder::new;
+        let pack = |class| encode(item("Folder").with_child(item("StringValue")
+            .with_child(item("Animation").with_child(item(class)))));
+        let valid = pack("NumberValue");
+        for ty in 48..=56 {
+            assert_eq!(Kind::delivered(ty), Some(Kind::AnimationPack));
+            assert!(Kind::delivered(ty).unwrap().accepts(&valid));
+        }
+        assert_eq!(Kind::delivered(24), Some(Kind::Animation));
+        assert!(!Kind::AnimationPack.accepts(&encode(item("Folder").with_child(item("StringValue")))));
+        for class in ["Script", "ModuleScript", "LocalScript", "Part", "BoolValue"] {
+            assert!(!Kind::AnimationPack.accepts(&pack(class)));
+        }
     }
 
     #[test]
