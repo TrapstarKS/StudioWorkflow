@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import http.client
 import importlib
 import json
 import os
@@ -27,7 +28,8 @@ from pathlib import Path
 
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
-from . import change, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_transport, studio_lifecycle
+from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
+from . import studio_lifecycle
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -242,8 +244,13 @@ class Game:
                 elapsed = round((time.monotonic() - started) * 1000)
                 raise ToolError(f"Observer queue or operation timed out after {elapsed} ms. Delivery unknown. "
                                 "Check status and inspect the target before retrying.") from error
+            if writing and not never_sent(error):
+                raise ToolError(f"observer API unreachable: {error}. {mcp_route.LOST}") from error
             raise ToolError(f"observer API unreachable: {error}. Call status (the observer may have exited), "
                             "then connect again") from error
+        except (ValueError, http.client.HTTPException) as error:
+            raise ToolError("The observer's answer was cut or not understood. "
+                            + (mcp_route.LOST if writing else "Check status, then repeat the read.")) from error
 
     def cloud(self):
         from .opencloud import OpenCloud
@@ -632,7 +639,24 @@ def planned_route(target, place, studio):
     return game, alias
 
 
+# These answer from what the bridge does now, so they wait for a stopped one to start. The rest go on meanwhile.
+BRIDGE_TOOLS = {"status", "wait_synced", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
+# These start, stop or replace the bridge themselves.
+BRIDGE_OWNERS = {"setup", "update", "connect", "disconnect", "studio"}
+
+
 def call_local(game, name, function, arguments):
+    started = None
+    if mcp_bridge.AUTO_START and isinstance(game, Game) and name not in BRIDGE_OWNERS:
+        if name in BRIDGE_TOOLS:
+            started = mcp_bridge.ensure(game)
+        elif mcp_bridge.due(game):
+            threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+    value = run_local(game, name, function, arguments)
+    return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
+
+
+def run_local(game, name, function, arguments):
     if not (isinstance(game, Game) and name in ("studio_call", "studio_tools")
             and mcp_transport.retry_safe(name, arguments)):
         return function(game, arguments)
@@ -1360,8 +1384,9 @@ def tool_status(game, a):
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
             "observer": summary,
         }
-        if "auto_reconnect" in info:
-            result["places"][place]["auto_reconnect"] = info["auto_reconnect"]
+        for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
+            if info.get(field):
+                result["places"][place][field] = info[field]
         if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
                 and owner.identity and not summary.get("offline_reads")):
             advice = edit_owner.WAIT
@@ -1980,6 +2005,8 @@ def tool_apply(game, a):
         require_confirm(a, "force overwrites a script that changed in the place since your edit began.")
         arguments.append("--force")
     result = with_next(game.cli(*arguments))
+    if isinstance(result, dict) and result.get("state") == "waiting_for_editor":
+        result.setdefault("note", EDITOR_NOTE.format(next="It is sent by itself once an editor opens the place."))
     if isinstance(result, dict) and result.get("state") == "applied" and not (
             result.get("observed") and result.get("source_matches_requested")):
         result["confirmed"] = False
@@ -2072,6 +2099,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
         for state in ("offline", "busy"):
             if any(item["state"] == state for item in results):
                 result[state] = True
+        if any(item["state"] == "waiting_for_editor" for item in results):
+            result["offline"] = True
         notes = {item["note"] for item in results if item.get("note")}
         if notes:
             result["note"] = " | ".join(sorted(notes))
@@ -2117,6 +2146,11 @@ NOTHING_LISTED_NOTE = ("No script file under Files/ is listed as differing from 
 BUSY_NOTE = ("The local index was busy (database is locked) while another process wrote to it, so the place could not "
              "be read and nothing is proven. wait_synced only reads: call it again after retry_after seconds, and do "
              "not save or apply again meanwhile.")
+EDITOR_NOTE = ("The file is saved here and no editor has the place open, so it is not in the place yet. {next} Do not "
+               "report it as synced and do not repeat the save.")
+HELD_NOTE = "A checkout holds this file, so it is not sent. hold action=release or apply sends it when it is ready."
+UNCERTAIN_NOTE = ("This edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script "
+                  "in the place with the file before anything else.")
 # The bridge looks at a saved file again after its debounce (1.5 s by default). Before that an older block can
 # remain, and its copy of the place can be one write ahead of the list of changes.
 SETTLE_SECONDS = 3
@@ -2220,7 +2254,73 @@ def blocked_file(path, issue, operation):
     return result
 
 
+def edit_left(game, operation, *, answering):
+    """Whether this edit left and its result is unknown. One on its way counts when no editor in Edit can answer."""
+    state = None
+    with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError):
+        state = game.cli("operation", operation).get("state")
+    return state == "uncertain" or state == "delivered" and not answering
+
+
+def waited_file(game, place, item, playing, timeout, *, ready=True):
+    """One file of the bridge's /wait answer, in the words that wait_synced has always used. ready: an editor in Edit
+    has the place."""
+    path, state, operation = item["path"], item["state"], item.get("operation_id")
+    detail = item.get("detail") or None
+    if state == "synced":
+        if item.get("confirmed") is True:
+            return {"path": path, "state": "in_sync", "sha256": item.get("local_sha256")}
+        return {"path": path, "state": "unverified", "note": UNPROVEN_NOTE}
+    if state in UNSENT_FILES:
+        return unsent_file(path, state, None, {"state": "current"})
+    if state == "missing":
+        return {"path": path, "state": "not_found", "note": NOT_FOUND_NOTE}
+    if operation and edit_left(game, operation,
+                               answering=ready and not playing and state != "waiting_for_editor"):
+        return {"path": path, "state": "uncertain", "operation": operation, "note": UNCERTAIN_NOTE,
+                "next": f'history operation="{operation}"'}
+    if state == "waiting_for_editor":
+        kept = ("It is sent by itself once an editor opens the place." if game.config.get("auto_sync", False) else
+                "Automatic sync is off: apply keeps it for the next editor.")
+        return {"path": path, "state": state, "detail": detail, "operation": operation,
+                "note": EDITOR_NOTE.format(next=kept)}
+    if state in ("blocked", "package"):
+        return {**blocked_file(path, {"detail": detail}, operation), "next": "verify_sync"}
+    result = {"path": path, "state": "pending", "operation": operation, "detail": detail}
+    if state == "held":
+        return {**result, "sync": "held", "note": HELD_NOTE}
+    if playing:
+        return {**result, "blocked_by": "play",
+                "note": "The place is in Play. The edit is sent once it is back in Edit: report it as pending instead "
+                        "of polling, and keep Play running."}
+    return {**result, "note": f"Not confirmed within {timeout:g} s; call wait_synced again later (status shows why)"}
+
+
 def wait_synced(game, a, place, paths):
+    """The bridge's own wait when it has one, else polling. Both answer in the same words."""
+    grace = offline_wait_seconds(a)
+    if isinstance(game, Game):
+        timeout = float(a.get("timeout", 60))
+        if mcp_bridge.just_started(game):
+            grace = max(grace, mcp_bridge.JUST_STARTED_SECONDS)
+        started = time.monotonic()
+        answered = mcp_bridge.wait(game, place, paths, timeout=timeout, grace=grace, pauses=backoff(1.0), calls=CALLS)
+        waited = round(time.monotonic() - started, 1)
+        if answered is not None:
+            answer, trusted = answered
+            playing = mcp_bridge.in_play(answer)
+            files = answer["files"]
+            if not trusted:  # the editor changed hands, so what it confirmed no longer counts
+                files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
+                         for item in files]
+            ready = answer.get("state") == "ready"
+            return ([waited_file(game, place, item, playing, timeout, ready=ready) for item in files],
+                    waited or None, None)
+        a = {**a, "timeout": max(0.0, timeout - waited)}
+    return poll_synced(game, a, place, paths, grace)
+
+
+def poll_synced(game, a, place, paths, grace):
     """One changes poll per round covers every path. Rounds back off from 0.1 s to 1 s and are never closer than a
     round takes, so a large place is not hammered. Only an edit on its way is waited for: a file in a state that
     no save sends is answered as soon as nothing newer can be learned about it. Every read here is repeated
@@ -2238,8 +2338,7 @@ def wait_synced(game, a, place, paths):
     files = place_files(game, place)
     readable = files is not None and files.is_dir()
     bare = without_workspace(game, place)
-    # Seconds an offline sync may last before this call gives up on it. 0 answers at once.
-    grace = offline_wait_seconds(a)
+    # grace: seconds an offline sync may last before this call gives up on it. 0 answers at once.
     offline = offline_since = busy = None
     bridge_checked = riding = playing = False
     listed, pending, issues, inventory, current, whole = {}, {}, {}, None, False, False
@@ -2368,7 +2467,7 @@ def wait_synced(game, a, place, paths):
                     state = generation.state if generation.state in ("play", "refreshing") else "offline"
                     sync = {"state": state, "reason": edit_owner.WAIT}
         # Nothing is sent during Play, so make one pass instead of waiting out the timeout.
-        playing = sync.get("state") == "play" or "playing" in str(sync.get("reason") or "")
+        playing = mcp_bridge.in_play(sync)
         offline = None
         if not busy and len(results) < len(paths) and not playing:
             # Without a running bridge and a live sync nothing is delivered. Say so rather than wait out the timeout.
@@ -2585,18 +2684,26 @@ def tool_checkpoint(game, a):
 
 # --- live DataModel tools ---
 
+def read_instances(game, a, operation, **fields):
+    return mcp_route.read(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
+
+
+def edit_instances(game, a, operation, **fields):
+    return mcp_route.write(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
+
+
 def tool_explorer(game, a):
-    return game.live(game.place(a.get("place")), "tree", path=a.get("path"), depth=a.get("depth"),
-                     limit=a.get("limit"), **{"class": a.get("class")})
+    return read_instances(game, a, "tree", path=a.get("path"), depth=a.get("depth"), limit=a.get("limit"),
+                          **{"class": a.get("class")})
 
 
 def tool_get_instance(game, a):
-    return game.live(game.place(a.get("place")), "get", path=a.get("path"), properties=a.get("properties"))
+    return read_instances(game, a, "get", path=a.get("path"), properties=a.get("properties"))
 
 
 def tool_find_instances(game, a):
-    return game.live(game.place(a.get("place")), "find", name=a.get("name"), under=a.get("under"),
-                     exact=a.get("exact"), limit=a.get("limit"), **{"class": a.get("class")})
+    return read_instances(game, a, "find", name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
+                          limit=a.get("limit"), **{"class": a.get("class")})
 
 
 DELIVERY_FIELDS = ("ok", "local_ok", "server_confirmed", "save_confirmed", "delivery", "warnings", "not_replicated",
@@ -2618,6 +2725,11 @@ SCRATCH_NOTE = ("The observer did not confirm a scratch copy (its reply has no r
                 "anything else.")
 
 
+def never_sent(error):
+    """A refused connection carried nothing. After any other failure the request may have arrived."""
+    return isinstance(getattr(error, "reason", error), ConnectionRefusedError)
+
+
 def live_write(game, place, operation, **fields):
     """An edit through the observer. Its reply says what ran in the observer's copy, never that the server kept
     it: the verdict goes first, where a long reply is cut last, and studio action=saved is told of the edit."""
@@ -2626,8 +2738,10 @@ def live_write(game, place, operation, **fields):
         result = game.live(place, operation, **fields)
     except ToolError as error:
         cause = error.__cause__
-        if isinstance(cause, OSError) and not isinstance(cause, urllib.error.HTTPError):
+        if (isinstance(cause, (OSError, ValueError, http.client.HTTPException))
+                and not isinstance(cause, urllib.error.HTTPError) and not never_sent(cause)):
             LIVE_EDITS[key] = time.time()  # no reply, so the edit may have been made
+            error.details = mcp_route.UNKNOWN_DETAILS
         raise
     if not isinstance(result, dict):
         return result
@@ -2645,12 +2759,12 @@ def live_write(game, place, operation, **fields):
 
 
 def tool_set_properties(game, a):
-    return live_write(game, game.place(a.get("place")), "set", path=a.get("path"), properties=a.get("properties"))
+    return edit_instances(game, a, "set", path=a.get("path"), properties=a.get("properties"))
 
 
 def tool_create_instance(game, a):
-    return live_write(game, game.place(a.get("place")), "create", parent=a.get("parent"), name=a.get("name"),
-                      properties=a.get("properties"), source=a.get("source"), **{"class": a.get("class")})
+    return edit_instances(game, a, "create", parent=a.get("parent"), name=a.get("name"),
+                          properties=a.get("properties"), source=a.get("source"), **{"class": a.get("class")})
 
 
 def tool_undo(game, a):
@@ -2664,7 +2778,7 @@ def tool_undo(game, a):
 def tool_delete_instance(game, a):
     # Asked for every time, also for an instance this session created: the server cannot tell whose it is.
     require_confirm(a, "Deleting replicates to every collaborator (undo works only while this observer stays connected).")
-    return live_write(game, game.place(a.get("place")), "delete", path=a.get("path"))
+    return edit_instances(game, a, "delete", path=a.get("path"))
 
 
 def tool_live_luau(game, a):
@@ -2676,8 +2790,7 @@ def tool_live_luau(game, a):
         require_confirm(a, "The code runs on the live Team Create DataModel and its changes replicate to every "
                            "collaborator (undo reverts them while this observer stays connected); read_only=true "
                            "runs it on a scratch copy instead.")
-    result = live_write(game, game.place(a.get("place")), "run", code=code, read_only=read_only,
-                        timeout=a.get("timeout"))
+    result = edit_instances(game, a, "run", code=code, read_only=read_only, timeout=a.get("timeout"))
     if read_only and isinstance(result, dict) and result.get("read_only") is not True:
         said = result.get("note")
         note = " ".join(filter(None, (SCRATCH_NOTE, said if isinstance(said, str) else None)))
@@ -2776,6 +2889,9 @@ def saved_place(game, key, *, captures=None, hold=None):
     if not status.get("safe_to_close", True):
         origin["caution"] = (f"script edits sent {status.get('last_script_edit_seconds_ago')} s ago are newer than this "
                              "saved version (Studio autosaves a Team Create place every few minutes)")
+    if not captures:
+        (game.state / "play").mkdir(parents=True, exist_ok=True)
+        mcp_route.record_saved(game.state / "play", key, version, status.get("saved_seconds_ago"))
     folder = captures.saved if captures else game.state / "play"
     if captures:
         if type(version) is not int or version < 1:
@@ -3167,9 +3283,9 @@ UNSPLIT_RECORDING_NOTE = (" Rendering a video is not real time and can take minu
                           "video: video.requested_frames is the video's alone, and video.png_files (when present) "
                           "counts every PNG out of video.requested_png_files.")
 FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
-PREVIEW_FIELDS = ("summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out", "last_step",
-                  "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed", "asset_auth",
-                  "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
+PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
+                  "last_step", "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
+                  "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
                   "asset_failures_truncated", "asset_access",
                   "asset_scope", "asset_failures_reset", "asset_report", "error")
@@ -3890,7 +4006,8 @@ def require_studio(proxy, game):
 
 
 def tool_studio_tools(game, a):
-    tools = game.studio_tools(refresh=True)
+    with mcp_route.studio_turn(game):
+        tools = game.studio_tools(refresh=True)
     if "tool" in a:
         if a.get("names_only"):
             raise ToolError("Choose tool for details or names_only for discovery.")
@@ -4042,7 +4159,7 @@ def responsive_studio(row, name):
     return row
 
 
-def select_studio(game, proxy, place_ids, selected, name, local):
+def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
     deadline = None
     delays = backoff(0.5, first=0.25)
     while True:
@@ -4074,7 +4191,7 @@ def select_studio(game, proxy, place_ids, selected, name, local):
         if matches:
             return responsive_studio(matches[0], name), sessions
         if deadline is None:  # Studio may list the place late. Count from the first response.
-            deadline = time.monotonic() + 1.5
+            deadline = time.monotonic() + settle
         if time.monotonic() >= deadline:
             if any(row.get("responsive") is False for row in sessions.values()):
                 # Opening the place again beside a window that may already have it would end one of the two sessions.
@@ -4162,7 +4279,7 @@ def studio_destination(game, a, args, place_ids, sessions):
             raise ToolError("This place already has a Studio session. No second open was sent.")
 
 
-def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugin_action):
+def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugin_action, *, edit_only=False):
     if "get_studio_state" not in tools:
         raise ToolError("Studio must advertise get_studio_state to verify this action.")
     probe = {"studio_id": row["id"]}
@@ -4198,6 +4315,8 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
     studio_session.check_identity(state, listed, studio_place_id)
     if studio_session.play_state(listed, state, requested=requested) != (playing, models):
         raise ToolError(SESSION_CHANGED)
+    if edit_only and playing:  # the Edit data model stays available during Play
+        raise ToolError(mcp_route.IN_PLAY)
     if not local and (plugin_action or name in studio_session.GUARDED - studio_session.PERMISSIONS):
         require_no_observer(game, studio_place_id(row["placeId"]))
     return state
@@ -4215,12 +4334,13 @@ def tool_studio_call(game, a):
                     aliases = []
                 for place in aliases:
                     stack.enter_context(studio_operation(game, place, tool))
-            return dispatch_studio(game, a)
+            with mcp_route.studio_turn(game):
+                return dispatch_studio(game, a)
     except ValueError as error:
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -4274,9 +4394,10 @@ def dispatch_studio(game, a):
         raise ToolError("Studio does not advertise studio_id for this tool. No action was sent.")
     if scoped and "list_roblox_studios" not in tools:
         raise ToolError("Studio does not advertise list_roblox_studios. Cannot verify this session.")
+    checked = False
     if "studio_id" in properties or "studio_id" in required:
         place_ids = studio_place_scope(game, a, selected)
-        row, sessions = select_studio(game, proxy, place_ids, selected, name, local)
+        row, sessions = select_studio(game, proxy, place_ids, selected, name, local, settle=settle)
         arguments["studio_id"] = row["id"]
         if name in ("save_place", "close_place"):
             return studio_place_call(game, proxy, tools, name, arguments, dict(row), local, selected)
@@ -4290,7 +4411,11 @@ def dispatch_studio(game, a):
             game._studio_listing = None
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
-            studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action)
+            studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
+                             edit_only=edit_only)
+            checked = True
+    if edit_only and not checked:
+        raise ToolError("Studio does not say whether it is in Play")
     if not scoped and "datamodel_type" in properties:
         arguments.setdefault("datamodel_type", "Edit")
     if scoped:
@@ -4410,11 +4535,19 @@ def direct_save_receipt(reply, text):
 
 
 def send_studio(game, proxy, name, arguments, *, operation=None):
-    from .studio import StudioMCPError, state_error, tool_value, _validate_mcp_result
     if name in ("save_place", "close_place") and operation is None:
         raise ToolError("Saving or closing requires a verified target and a lifecycle operation.")
     if name == "save_place":
         operation.update("saving")
+    try:
+        return send_verified_studio(game, proxy, name, arguments)
+    except (ToolError, RuntimeError, ValueError) as error:
+        error.sent = True  # nothing before this point has left, and nothing after it can be repeated
+        raise
+
+
+def send_verified_studio(game, proxy, name, arguments):
+    from .studio import StudioMCPError, state_error, tool_value, _validate_mcp_result
     try:
         result = proxy.request("tools/call", {"name": name, "arguments": arguments})
     except StudioMCPError:
@@ -4888,29 +5021,34 @@ TOOLS = {
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
     "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync.", {**PLACE, "paused": B, "reason": S}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
-    "explorer": (tool_explorer, "Live DataModel tree (needs connect): children of path down to depth (1-6); class filters "
-                 "by IsA.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N}),
-    "get_instance": (tool_get_instance, "Live instance details: set properties (or the listed ones with defaults), "
-                     "attributes, tags, script file.", {**PLACE, **PATH, "properties": {**A, "items": S}}),
-    "find_instances": (tool_find_instances, "Find live instances by name (substring unless exact) and/or class (IsA).",
+    "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Same call with "
+                 "the place in the observer, open in Studio or closed: source says who answered (observer, studio, "
+                 "saved_version, last_export) and age_seconds how old that is.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N}),
+    "get_instance": (tool_get_instance, "One instance: set properties (or the listed ones with defaults), attributes, "
+                     "tags, script file. Sources and age as in explorer.", {**PLACE, **PATH, "properties": {**A, "items": S}}),
+    "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
+                       "and age as in explorer.",
                        {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N}),
-    "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators. Values: numbers, "
+    "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators. It goes to the "
+                       "editor that has the place, the observer or an open Studio (source), once: an answer that does "
+                       "not come back is reported as unknown and never repeated. Values: numbers, "
                        "strings, booleans, [x,y,z], [r,g,b] or \"#rrggbb\", UDim2 [xs,xo,ys,yo], enum item names, "
                        "instance paths for refs; Name, Parent (path), Attributes {k: v|null}, Tags [..]. Edit script source through its file. "
-                       "The answer tells this observer's copy (local_ok) from the server: after a change ok is false "
+                       "The observer's answer tells its copy (local_ok) from the server: after a change ok is false "
                        "and server_confirmed false, because Team Create acknowledges no instance change. Read the "
                        "instance back and do not repeat the call (delivery.retry_safe false); warnings and "
                        "not_replicated name what was not sent.",
                        {**PLACE, **PATH, "properties": O}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
-                        "files). The answer reads as for set_properties: created here is not confirmed by the server.",
+                        "files). Same editors and answer as set_properties.",
                         {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S}),
-    "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants (undo can restore it while "
-                        "connected). confirm is needed every time, also for an instance this session created.",
+    "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has the place "
+                        "(undo can restore it while the observer is connected, Ctrl+Z in Studio). confirm is needed every time, also for an instance this session created.",
                         {**PLACE, **PATH, **CONFIRM}),
-    "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel without "
-                  "Studio (needs connect): returns output, error with line, and the return value. Changes replicate to "
-                  "collaborators (confirm; undo reverts); read_only=true runs on a scratch copy. timeout s (default 10, max 15). "
+    "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in the "
+                  "observer or, when Studio has the place, there (source studio, no undo here): returns output, error "
+                  "with line, and the return value. Changes replicate to collaborators (confirm; undo reverts); "
+                  "read_only=true runs on the observer's scratch copy. timeout s (default 10, max 15). "
                   "A run that changed the place answers like set_properties (ok false, delivery, warnings): it is not "
                   "split into batches and must not be repeated before reading the place back. scratch_confirmed=false "
                   "means the observer did not confirm the scratch copy.",
@@ -5184,8 +5322,10 @@ INSTRUCTIONS = ("In a Roblox game workspace, call status first. Outside one, cal
                 "For file sync outside Play, read and edit local .luau files under studio/<place>/Files with "
                 "normal file tools, then call wait_synced once with every saved path (paths). studio/<place>/Source is a read-only "
                 "mirror of the place: never edit it and leave it out of searches. If status warns about versions, use update "
-                "when authorized outside Play. connect reuses the Edit owner. Check instance_api before using "
-                "explorer/get_instance/set_properties/create_instance/live_luau. play_test runs a headless Play without "
+                "when authorized outside Play. explorer, get_instance and find_instances answer with the place in the observer, "
+                "open in Studio or closed: read source and age_seconds. set_properties, create_instance, delete_instance "
+                "and live_luau go once to the editor that has the place; never repeat one whose result is unknown. "
+                "connect reuses the Edit owner. play_test runs a headless Play without "
                 "Studio (source=\"saved\" when Studio has the place open: never take_over a Studio the user works in). "
                 "Open Studio only when authorized for work that requires it. verify_sync checks that files and place match. "
                 "Never pass confirm=true unless the user asked for that action. These tools are already registered: the client "
@@ -5198,18 +5338,20 @@ def handle(game, message):
     if method == "initialize":
         return {"protocolVersion": message.get("params", {}).get("protocolVersion", PROTOCOL_VERSION),
                 "capabilities": {"tools": {}}, "serverInfo": {"name": "studioworkflow", "version": "2.0.0"},
-                "instructions": INSTRUCTIONS}
+                "instructions": mcp_tools.INSTRUCTIONS if mcp_tools.short_list() else INSTRUCTIONS}
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": describe(catalog=isinstance(game, Catalog))}
+        return {"tools": mcp_tools.describe(TOOLS) if mcp_tools.short_list() else
+                describe(catalog=isinstance(game, Catalog))}
     if method == "tools/call":
         params = message.get("params", {})
-        name = params.get("name")
-        if name not in TOOLS:
+        name, arguments = params.get("name"), params.get("arguments", {})
+        if name not in TOOLS and name not in mcp_tools.SHORT:
             raise LookupError(f"Unknown tool {name}")
         try:
-            value = call_tool(game, name, params.get("arguments", {}))
+            name, arguments = mcp_tools.resolve(name, arguments)
+            value = mcp_tools.help_text(TOOLS, arguments) if name == "help" else call_tool(game, name, arguments)
             if isinstance(value, studio_session.Capture):
                 if value.image:
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
@@ -5233,7 +5375,7 @@ def handle(game, message):
                 text += f"{'' if text.endswith('.') else '.'} Next: {call}"
             details = getattr(error, "details", None)
             detail = mcp_health.issue(error, name, code=details.get("code") if isinstance(details, dict) else None,
-                                      retry_safe=mcp_transport.retry_safe(name, params.get("arguments", {})))
+                                      retry_safe=mcp_transport.retry_safe(name, arguments))
             if call:
                 detail["action"] = call
             elif isinstance(details, dict) and details.get("action"):
@@ -5532,7 +5674,8 @@ def answer_requests(game, inbox, send):
         message = inbox.get()
         if message is None:
             break
-        if message.get("method") != "tools/call":
+        message = mcp_tools.canonical(message)
+        if message.get("method") != "tools/call" or mcp_tools.is_help(message):
             respond(game, message, send)
             continue
         if isinstance(game, Unconfigured) and game.resolved is None:
@@ -5561,6 +5704,7 @@ def serve(root: Path | None):
     start = Path(os.environ.get("STUDIOWORKFLOW_ROOT") or root or os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd())
     game = find_target(start.resolve())
     rbxl.KEEP_OPEN = True  # decode a place file once per session, not per query
+    mcp_bridge.AUTO_START = True
     inbox = queue.Queue(maxsize=mcp_transport.MAX_PENDING)
     writing = threading.Lock()
 
@@ -5583,6 +5727,8 @@ def serve(root: Path | None):
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     root = Path(arguments[arguments.index("--root") + 1]) if "--root" in arguments else None
+    if "--tools" in arguments:
+        os.environ[mcp_tools.LIST] = arguments[arguments.index("--tools") + 1]
     sys.stdin.reconfigure(encoding="utf-8")
     if "--worker" in arguments:
         serve(root)

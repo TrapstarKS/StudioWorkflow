@@ -31,6 +31,8 @@ class InstallationTests(unittest.TestCase):
         (self.resources / "observer.luau").write_text("local config = __WORKFLOW_CONFIGURATION__\n", encoding="utf-8")
         (self.resources / "skill").mkdir()
         (self.resources / "skill/SKILL.md").write_text("# StudioWorkflow\nUse the recorded command.\n", encoding="utf-8")
+        (self.resources / "skill/pages").mkdir()
+        (self.resources / "skill/pages/edit.md").write_text("# Edit scripts\n", encoding="utf-8")
         resource_patch = patch.object(installation, "PACKAGE_ROOT", self.resources)
         resource_patch.start()
         self.addCleanup(resource_patch.stop)
@@ -453,8 +455,9 @@ class InstallationTests(unittest.TestCase):
         self.assertIn("Keep these.", first)
         self.assertEqual(first.count(installation.INSTRUCTIONS_START), 1)
         for directory in (".agents", ".claude"):
-            self.assertEqual((self.root / directory / "skills/studioworkflow/SKILL.md").read_text(),
-                             (self.resources / "skill/SKILL.md").read_text())
+            for name in ("SKILL.md", "pages/edit.md"):
+                self.assertEqual((self.root / directory / "skills/studioworkflow" / name).read_text(),
+                                 (self.resources / "skill" / name).read_text())
 
     def test_agent_installation_refuses_unrelated_skill_before_configuring(self):
         directory = self.root / ".agents/skills/studioworkflow"

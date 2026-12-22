@@ -21,12 +21,12 @@ Opened in a [projects catalog](setup.md#several-games) folder, the server reache
 
 ## Other MCP clients
 
-Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md` after `init --agent codex` or `--agent both`. Claude Code gets a local copy under `.claude` with `--agent claude` or `--agent both`. The skill supplies instructions. To enable tools, configure the MCP client once with the following stdio settings.
+Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md`, with its `pages/` beside it, after `init --agent codex` or `--agent both`. Claude Code gets a local copy under `.claude` with `--agent claude` or `--agent both`. The skill supplies instructions. To enable tools, configure the MCP client once with the following stdio settings.
 
 | Setting | Value |
 | --- | --- |
 | Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS |
-| Argument list | `["-m","studioworkflow.mcp"]` |
+| Argument list | `["-m","studioworkflow.mcp"]`, or `["-m","studioworkflow.mcp","--tools","short"]` for [the short list](#the-short-list) |
 | Environment | `STUDIOWORKFLOW_ROOT` set to the absolute game folder or projects catalog |
 
 Pass paths as single values, including any spaces or Unicode. Include any approved binary overrides or local manifest settings in the server environment. Restart the client, inspect the tool list and call `status` with the intended `place`.
@@ -43,9 +43,37 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
-| Team Create observer | `connect`, `disconnect`, `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau` |
+| Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
+| Team Create observer | `connect`, `disconnect`, `undo` |
 | Headless Play and Edit captures | `play_test`, see [isolated replication](play-test.md#isolated-replication) and [viewport PNGs](play-test.md#viewport-captures) |
 | Asset preparation | [`seed_assets`](recording.md#prepare-assets-without-play) checks supported references and prepares authorized content from a saved document without running scripts. Check the loaded versions for [script selection](recording.md#overlay-selected-scripts) and [MP4 recording](recording.md#record-at-60-fps) in `play_test`. |
+
+### The short list
+
+The table above names 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
+
+- Most take an `action`, and each action is one of the 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
+- `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 43 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
+
+#### Rules to redo for the short list
+
+A client matches permission rules, "always allow" answers and hooks by tool name. A `deny` rule or a hook that names `delete_instance` does nothing once the client calls `instances`, and no message says so. Before you turn the list on, move each rule from the names on the right to the one on the left:
+
+| Short tool | Rules saved for |
+| --- | --- |
+| `read` | `read`, `read_script`, `search`, `changes`, `place_diff`, `history`, `check_syntax` |
+| `edit` | `change`, `hold`, `apply`, `pause_sync`, `checkpoint` |
+| `sync` | `wait_synced`, `verify_sync`, `connect`, `disconnect` |
+| `instances` | `explorer`, `get_instance`, `find_instances`, `set_properties`, `create_instance`, `delete_instance`, `undo` |
+| `luau` | `live_luau`, `cloud_luau` |
+| `play` | `play_test`, `seed_assets` |
+| `studio` | `studio`, `studio_tools`, `studio_call` |
+| `place_file` | `rbxl_query` |
+| `cloud` | `experience`, `datastore`, `game_passes`, `developer_products`, `badges`, `bans`, `packages`, `publish_message` |
+| `admin` | `setup`, `update` |
+
+`status` and `console` keep their names. A rule by name covers every action of a short tool: allowing `instances` also allows its `delete`, and allowing `cloud` its writes. To tell them apart, use a hook that reads `action` in the arguments, or keep the longer names. In Claude Code the plugin's names start with `mcp__plugin_studioworkflow_studioworkflow__`. Set `STUDIOWORKFLOW_TOOLS=short` in the environment it starts from to turn the list on.
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
@@ -151,11 +179,34 @@ Send independent calls at once. Replies carry the request ID and can arrive in a
 | --- | --- |
 | Local reads (`status`, `read`, `search`, `changes`, `history`, `console` and others) | Wait only for `setup` or `update` |
 | Edits to one place | One at a time, in the order sent. Other places and games do not wait |
-| `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection |
+| `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection. An instance read that needs the same connection waits up to 10 seconds, then reads the saved copy |
 | `studio` open, save and close, `live_luau` that writes, `checkpoint` | Also after a `wait_synced` already running for that place |
 | `setup`, `update` | Alone: `setup` in the whole server, `update` in its project. No later request is read until `setup` ends |
 
 A read sent beside a write may answer first. To read the result of a write, wait for its reply. Cancelling a call that is still in line removes it and nothing is sent. A `studio_call` compares two window lists before acting: memory and other readings may differ, but another ID, place, process, name or Play state still refuses it with `Studio session changed`.
+
+## Instances in any state
+
+`explorer`, `get_instance` and `find_instances` take the same call whether the place is in the observer, open in Studio or closed. Each answer starts with `source` and `age_seconds`.
+
+| `source` | Who answered | `age_seconds` |
+| --- | --- | --- |
+| `observer` | The Team Create observer of this place | 0 |
+| `studio` | The Edit DataModel of the one Studio window that has this Place ID | 0 |
+| `saved_version` | The newest version saved to Roblox, with its `version`. It is downloaded with the Open Cloud key when it is not here yet | Seconds since that version was saved |
+| `last_export` | The last copy that a Play of the live place left in `.studio-workflow/play/` | Seconds since that copy was made |
+
+The next source is asked only when the one before it is not there or stopped in the middle. An answer such as "has no child named" is final. `live` says why no editor answered and `not_latest` why Roblox could not be asked for a newer version. A null `age_seconds` means that nothing on this computer says when that copy was saved.
+
+A saved copy misses every later edit. In it a class matches its exact name, except for common bases such as `BasePart`, `GuiObject` and `LuaSourceContainer`, and `Door~2` cannot be told from its same-named siblings, so that path is refused. Use [`rbxl_query`](#inspect-an-asset-reference) for a file you choose.
+
+`set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place: the observer, or the Studio window when there is no observer. `source` names it.
+
+- The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
+- With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
+- With the place in Play, in a handoff or closed, nothing is sent and the error says so. An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
+- In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
+- `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
 
 ## Login and connection diagnostics
 
@@ -350,13 +401,15 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 | `in_sync` | In a workspace the bridge must report a current inventory and no difference for that path. The local file must stay stable and match the observed `Source/` copy exactly. Compare `sha256` with the intended UTF-8 text and inspect `inventory_age_seconds`. Equal text can predate a write. |
 | `applied` | For a current protocol operation, the wait requires observation of the requested source. A raw `apply` reply can still say `applied` with `confirmed: false`. Inspect `history` with the operation ID, identity and hashes. An earlier operation can describe an older edit. |
 | `not_found` or `unverified` | With no pending operation or listed change, a missing local file gives `not_found`. A missing mirror, incomplete reply or stale inventory can leave the comparison `unverified`. Check the path and observation before drawing conclusions about the remote instance. |
+| `waiting_for_editor` | No editor has the place open. The file is safe on disk and the bridge sends it by itself when one opens, unless the script changed there first. This is not an error and not a delivery. Do not repeat the save. |
+| `uncertain` | The edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script in the place with the file. |
 | Other states | Inspect `local_only`, `unbased`, `deleted_in_studio`, `place_ahead` and `unknown` separately. Even matching text can be `blocked` if an instance was replaced. Check `next` when present. For `busy` retry only the read after `retry_after` seconds. Never replay a mutation with an uncertain outcome. |
 
 For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync`. Rows may resolve on different polls. A legacy caller without a workspace (`Files/` unavailable and no inventory date) can still receive bare `in_sync` or an empty success. Older operation replies can omit `observed`. Treat these as unverified. Check [each intended dependency](workflow.md#deliver-linked-edits) and [content in the exact cloud save](workflow.md#verify-a-saved-script) separately.
 
-- It polls from 0.1 s up to once a second, never faster than a poll takes, and returns soon after the confirmation. `waited_seconds` is there when it really waited, and the call honours its timeout.
+- A bridge that lists `wait` in its `routes` holds the call and answers as soon as every file settles. With an older bridge the call polls from 0.1 s up to once a second, never faster than a poll takes. Both answer in the same words. `waited_seconds` is there when it really waited, and the call honours its timeout.
 - Offline or Play can return immediately. Treat missing paths, stale observations and results from earlier operations as unconfirmed. Inspect the [operation and evidence for each file](workflow.md#what-the-evidence-proves).
-- For pending files and a brief interruption, use `{"place":"demo","paths":["ReplicatedStorage/Inventory.luau"],"timeout":20,"offline_wait":5}` if the schema advertises `offline_wait`. It allows 0–120 seconds per offline gap (default 0), bounded by the overall timeout. A stopped bridge or Play can still end the wait early. Waiting never reconnects the observer or establishes persistence.
+- For pending files and a brief interruption, use `{"place":"demo","paths":["ReplicatedStorage/Inventory.luau"],"timeout":20,"offline_wait":5}` if the schema advertises `offline_wait`. It allows 0–120 seconds per offline gap (default 0), bounded by the overall timeout. Play can still end the wait early. Waiting never reconnects the observer or establishes persistence.
 - [Diagnose offline sync](workflow.md#recover-an-expired-heartbeat) before changing sessions. Read `next` at the top level of a workspace's `status` response for a stopped bridge, or `places[alias].next` for offline sync. These are suggestions. A `live` observer can have a stale heartbeat or a busy index. Allow the current transaction to finish and recheck status. A heartbeat gap alone never warrants a join. For a manual close, inspect [recovery](studio.md#after-a-manual-close) before any connection change.
 
 `verify_sync` (CLI `verify --place ALIAS`) only reads. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists.
