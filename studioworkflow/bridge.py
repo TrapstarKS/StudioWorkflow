@@ -1307,15 +1307,26 @@ class Workspace(LiveSync):
         session = connection.execute("SELECT session,epoch,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
         if not session or record["metadata"].get("ambiguous") or not record["metadata"].get("instance_id"):
             return
-        if snapshot and session["protocol_version"] >= 2 and not record["metadata"].get("script_guid"):
-            obsolete = connection.execute("""SELECT id FROM operations WHERE place=? AND path=? AND session<>?
-                AND (state='uncertain' OR (state='applied' AND observed=0))""",
-                (place, record["path"], session["session"])).fetchall()
-            if obsolete and read_text(self.work_file(place, record["path"])) == record["source"]:
-                for operation in obsolete:
-                    connection.execute("""UPDATE operations SET state=CASE WHEN state='applied' THEN state ELSE 'superseded' END,
-                        observed=1,completed_at=COALESCE(completed_at,?),result=? WHERE id=?""",
-                        (time.time(), json.dumps({"reconciled_by": "new_session_matching_local_and_studio"}), operation["id"]))
+        if snapshot and session["protocol_version"] >= 2:
+            missed = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND (session<>? OR epoch<>?)
+                AND (state='uncertain' OR (state='applied' AND observed=0)) ORDER BY rowid""",
+                (place, record["path"], session["session"], session["epoch"])).fetchall()
+            local = read_text(self.work_file(place, record["path"])) if missed else None
+            for operation in missed:
+                # Studio took this write. The file held it too, so what the file holds now is a later edit, even
+                # when that is the text from before. Shared source never was in the file.
+                taken = (operation["source"] == record["source"]
+                         and operation["local_base_hash"] in (None, operation["source_hash"]))
+                if taken and local != record["source"]:
+                    self.advance_operation_base(connection, operation)
+                # The same source does not tell who a duplicate name is after a reconnect.
+                if (record["metadata"].get("script_guid") or operation["session"] == session["session"]
+                        or not (taken or local == record["source"])):
+                    continue
+                reconciled = "new_session_matching_" + ("local_and_studio" if local == record["source"] else "studio")
+                connection.execute("""UPDATE operations SET state=CASE WHEN state='applied' THEN state ELSE 'superseded' END,
+                    observed=1,completed_at=COALESCE(completed_at,?),result=? WHERE id=?""",
+                    (time.time(), json.dumps({"reconciled_by": reconciled}), operation["id"]))
         operations = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND session=?
             AND instance_id=? AND (state IN ('delivered','uncertain','expired') OR (state='applied' AND observed=0)) ORDER BY created""",
             (place, record["path"], session["session"], record["metadata"].get("instance_id", ""))).fetchall()
