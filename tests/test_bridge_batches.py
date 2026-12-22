@@ -125,6 +125,54 @@ class Batches(BatchCase):
         self.assertEqual(self.states(second), ["delivered"])
 
 
+class UnreadableFile(BatchCase):
+    """One bad file is reported and never holds the others."""
+
+    def scan(self):
+        changed = self.ws.archive_local_changes(self.fingerprints)
+        self.ws.auto_sync(only=changed)
+        return {path for _, path in changed}
+
+    def prepare(self):
+        self.open()
+        self.fingerprints = {}
+        self.scan()
+        self.save(THIRD, "return 'good'\n")
+
+    def sync(self, path):
+        with self.ws.connect() as connection:
+            row = connection.execute("SELECT state FROM autosync WHERE place='main' AND path=?", (path,)).fetchone()
+        return row and row["state"]
+
+    def test_an_invalid_file_is_blocked_while_the_others_are_sent(self):
+        self.prepare()
+        self.ws.work_file("main", FIRST).write_bytes(b"return '\xff'\n")
+        self.assertEqual(self.scan(), {FIRST, THIRD})
+        self.assertEqual([job["path"] for job in self.fetch()], [THIRD])
+        self.assertEqual(self.sync(FIRST), "blocked")
+        self.assertEqual(self.scan(), set())
+        self.save(FIRST, "return 'fixed'\n")
+        self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual([job["path"] for job in self.fetch()], [FIRST])
+
+    def test_a_locked_file_is_read_again_until_it_opens(self):
+        self.prepare()
+        self.save(FIRST, "return 'locked'\n")
+        locked, read = self.ws.work_file("main", FIRST), bridge.read_text
+
+        def refuse(path):
+            if path == locked:
+                raise PermissionError(13, "in use")
+            return read(path)
+        with patch.object(bridge, "read_text", side_effect=refuse):
+            for _ in range(2):
+                self.assertIn(FIRST, self.scan())
+            self.assertEqual([job["path"] for job in self.fetch()], [THIRD])
+        self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual([job["path"] for job in self.fetch()], [FIRST])
+        self.assertEqual(self.scan(), set())
+
+
 class Requires(BatchCase):
     def setUp(self):
         super().setUp()

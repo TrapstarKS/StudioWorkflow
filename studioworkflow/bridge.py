@@ -3392,7 +3392,8 @@ class Workspace(LiveSync):
 
     @batch_paths
     def archive_local_changes(self, fingerprints):
-        """Returns the (place, path) pairs whose file changed since the last call."""
+        """Returns the (place, path) pairs whose file changed since the last call. A file that cannot be read
+        holds no other: auto_sync reports it as blocked, and a locked one counts as changed until it opens."""
         with self.connect() as connection:
             paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
 
@@ -3427,7 +3428,14 @@ class Workspace(LiveSync):
             archived = {}
             with self.lock, self.connect() as connection:
                 for place, name, key, fingerprint in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
-                    source = read_text(self.work_file(place, name))
+                    try:
+                        source = read_text(self.work_file(place, name))
+                    except UnicodeDecodeError:
+                        archived[key] = fingerprint
+                        continue
+                    except (OSError, ValueError):
+                        fingerprints.pop(key, None)
+                        continue
                     if source is not None:
                         self.archive(connection, source)
                         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, name)).fetchone()
@@ -3903,15 +3911,22 @@ CONSOLE_KEEP = 5000  # newest lines kept per place
 CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit copy
 FULL_SCAN_SECONDS = 30
 IDLE_TICK_SECONDS = 10
+SCAN_PAUSE_SECONDS = 0.25
 UNWATCHED_TICK_SECONDS = 0.5  # nothing but the scan notices a save there
 OPEN_ROUTES = frozenset({"/console", "/poll", "/wait", "/wake"})  # no receipt, and no answer waits for the index lock
 
 
 def maintenance_timeout(live, settling, now, tick=1):
-    """Seconds. The 0.25 s floor keeps a burst of saves from causing many stat scans per second."""
+    """Seconds. The floor keeps a burst of saves from causing many stat scans per second."""
     if not live:
         return IDLE_TICK_SECONDS
-    return tick if settling is None else min(tick, max(settling - now, 0.25))
+    return tick if settling is None else min(tick, max(settling - now, SCAN_PAUSE_SECONDS))
+
+
+def next_scan_at(now, timeout, due):
+    """`due` is when the next save is ready. One already in the past was missed by a scan that failed, so it
+    waits for the shortest pause instead of repeating that scan without rest."""
+    return min(now + timeout, due if due > now else now + SCAN_PAUSE_SECONDS)
 
 
 class _RecoverySchedule:
@@ -4016,9 +4031,9 @@ def serve(workspace: Workspace):
             if not live:
                 last_full_scan = 0  # full scan as soon as Studio reconnects
             now = time.monotonic()
-            earliest_scan = now + 0.25
+            earliest_scan = now + SCAN_PAUSE_SECONDS
             tick = 1 if watch.active else UNWATCHED_TICK_SECONDS
-            next_scan = min(now + maintenance_timeout(live, settling, time.time(), tick), saves.due())
+            next_scan = next_scan_at(now, maintenance_timeout(live, settling, time.time(), tick), saves.due())
             wake.wait(recovery.timeout(next_scan))
     threading.Thread(target=maintenance, daemon=True).start()
     print(json.dumps({"listening": server.server_address, "pid": os.getpid()}), flush=True)
