@@ -532,6 +532,7 @@ class Workspace(LiveSync):
         self.busy_activity_lock = threading.Lock()
         self.busy_activity = {}
         self.reconnect_status = {}
+        self.inventory_summaries = {}
         self.maintenance_wake = threading.Event()
         self.recovery_lock = threading.Lock()
         self.recovery_events = set()
@@ -695,6 +696,14 @@ class Workspace(LiveSync):
             # apply_record checks every incoming path for a case-insensitive collision.
             connection.execute("CREATE INDEX IF NOT EXISTS scripts_path_nocase ON scripts(place,path COLLATE NOCASE)")
             connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
+            # A version that rises with every write to the inventory, whichever process or release makes it.
+            connection.execute("CREATE TABLE IF NOT EXISTS inventory_versions (place TEXT PRIMARY KEY, version INTEGER NOT NULL)")
+            connection.executemany("INSERT OR IGNORE INTO inventory_versions VALUES(?,1)",
+                                   [(place,) for place in self.config["places"]])
+            for table, update in (("scripts", "UPDATE OF source,metadata"), ("file_bases", "UPDATE"), ("file_identities", "UPDATE")):
+                for name, event, row in (("insert", "INSERT", "NEW"), ("update", update, "NEW"), ("delete", "DELETE", "OLD")):
+                    connection.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_{name}_version AFTER {event} ON {table}
+                        BEGIN UPDATE inventory_versions SET version=version+1 WHERE place={row}.place; END""")
 
     @contextmanager
     def connect(self, *, durable=True):
@@ -1484,7 +1493,8 @@ class Workspace(LiveSync):
         if place not in self.config["places"]:
             raise ValueError("Unknown place")
         query = "SELECT seq,at,source,level,text FROM console WHERE place=? AND seq>?"
-        arguments = [place, since or 0]
+        since = since or 0
+        arguments = [place, since]
         if levels:
             query += f" AND level IN ({','.join('?' * len(levels))})"
             arguments += list(levels)
@@ -1496,8 +1506,10 @@ class Workspace(LiveSync):
             arguments.append(contains)
         try:
             with self.connect() as connection:
-                rows = connection.execute(query + " ORDER BY seq", arguments).fetchall()
                 last = connection.execute("SELECT MAX(seq) FROM console WHERE place=?", (place,)).fetchone()[0] or 0
+                if since > last:  # the index was recreated and its numbers started again
+                    arguments[1] = since = 0
+                rows = connection.execute(query + " ORDER BY seq", arguments).fetchall()
                 edit = [row["at"] for row in rows if row["source"] == "edit"]
                 played = connection.execute(
                     "SELECT at,level,text FROM console WHERE place=? AND source IN ('server','client') AND at>=? AND at<=?",
@@ -1535,7 +1547,7 @@ class Workspace(LiveSync):
             index[key] = entry
             folded.append(entry)
         result = {"place": place, "lines": folded[-limit:] if limit else folded, "total": len(rows),
-                  "next": max(last, since or 0)}
+                  "next": max(last, rows[-1]["seq"] if rows else 0)}
         if limit and len(folded) > limit:
             result["omitted"] = len(folded) - limit
             result["note"] = f"{len(folded) - limit} older distinct lines omitted; filter by level or contains"
@@ -2280,22 +2292,61 @@ class Workspace(LiveSync):
                     next_progress = now + 2
                 time.sleep(min(0.25, deadline - now))
 
-    def _sync_issues(self, connection, place, limit=20):
-        issues = {row["path"]: dict(row) for row in connection.execute(
-            "SELECT path,state,detail FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT ?",
-            (place, limit))}
-        # Known conflicts only, so status works with auto-sync off without opening every local file.
-        rows = connection.execute("""SELECT b.path FROM file_bases b
+    @staticmethod
+    def _differing(connection, place, limit):
+        """Known conflicts only, so status works with auto-sync off without opening every local file."""
+        return [row["path"] for row in connection.execute("""SELECT b.path FROM file_bases b
             JOIN scripts s ON s.place=b.place AND s.path=b.path
             LEFT JOIN file_identities i ON i.place=b.place AND i.path=b.path
             LEFT JOIN sessions c ON c.place=b.place
             WHERE b.place=? AND (b.source<>s.source OR (i.session IS NOT NULL AND
                 (i.session<>c.session OR i.instance_id<>COALESCE(json_extract(s.metadata,'$.instance_id'),''))))
-            ORDER BY b.path LIMIT ?""", (place, limit)).fetchall()
-        for row in rows:
+            ORDER BY b.path LIMIT ?""", (place, limit))]
+
+    def _inventory_summary(self, connection, place, session):
+        """Script counts and known conflicts. It reads every script, so the answer is kept until a write
+        raises the version of this place."""
+        version = None
+        if not connection.in_transaction:  # a rollback would give the same version to other contents
+            try:
+                row = connection.execute("SELECT version FROM inventory_versions WHERE place=?", (place,)).fetchone()
+                version = row["version"] if row else None
+            except sqlite3.OperationalError as error:  # read-only open of an index not yet migrated
+                if "no such table" not in str(error):
+                    raise
+        key = version, session["session"] if session else None
+        kept = self.inventory_summaries.get(place)
+        if version is not None and kept and kept[0] == key:
+            return kept[1]
+        scripts = editable = guid = 0
+        for row in connection.execute("SELECT metadata FROM scripts WHERE place=?", (place,)):
+            metadata = json.loads(row["metadata"])
+            scripts += 1
+            if metadata.get("instance_id") and not metadata.get("ambiguous"):
+                editable += 1
+                guid += bool(metadata.get("script_guid"))
+        summary = {"scripts": scripts, "editable": editable, "guid": guid, "differing": self._differing(connection, place, 20)}
+        if version is not None:
+            self.inventory_summaries[place] = key, summary
+        return summary
+
+    def counters(self, place, connection=None):
+        """How many scripts this place has, how many can receive edits and how many are identified by a GUID."""
+        if connection is None:
+            with self.connect() as connection:
+                return self.counters(place, connection)
+        session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+        summary = self._inventory_summary(connection, place, session)
+        return {name: summary[name] for name in ("scripts", "editable", "guid")}
+
+    def _sync_issues(self, connection, place, limit=20, differing=None):
+        issues = {row["path"]: dict(row) for row in connection.execute(
+            "SELECT path,state,detail FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT ?",
+            (place, limit))}
+        for path in self._differing(connection, place, limit) if differing is None else differing:
             if len(issues) >= limit:
                 break
-            issues.setdefault(row["path"], {"path": row["path"], "state": "blocked", "detail": ""})
+            issues.setdefault(path, {"path": path, "state": "blocked", "detail": ""})
         for path, issue in issues.items():
             row = connection.execute("""SELECT b.source AS base,s.source AS studio,s.metadata,
                 i.session AS file_session,i.instance_id,c.session FROM file_bases b
@@ -2374,26 +2425,20 @@ class Workspace(LiveSync):
                 result[name] = item
                 continue
 
-            rows = connection.execute("SELECT metadata FROM scripts WHERE place=?", (name,)).fetchall()
-            eligible = identified = 0
-            for row in rows:
-                metadata = json.loads(row["metadata"])
-                if metadata.get("instance_id") and not metadata.get("ambiguous"):
-                    eligible += 1
-                    if metadata.get("script_guid"):
-                        identified += 1
+            summary = self._inventory_summary(connection, name, session)
+            scripts, eligible, identified = summary["scripts"], summary["editable"], summary["guid"]
             result[name] = {
-                **readiness, "scripts": len(rows), "transport": "local-plugin",
+                **readiness, "scripts": scripts, "transport": "local-plugin",
                 **_observer_diagnostics(self.state, name, self.config["places"][name]["place_id"], session),
                 "editable_scripts": eligible if state == "ready" and not pause["paused"] else 0,
-                "ambiguous_scripts": len(rows) - eligible,
+                "ambiguous_scripts": scripts - eligible,
                 "guid_identified_scripts": identified,
                 "last_full_snapshot": session["last_snapshot"] if session else None,
                 "auto_sync": self.config.get("auto_sync", False),
                 "outbound_paused": pause["paused"], "pause_reason": pause["reason"],
                 "restart_required": restart_required,
                 "protocol_version": session["protocol_version"] if session else None,
-                "sync_issues": self._sync_issues(connection, name),
+                "sync_issues": self._sync_issues(connection, name, differing=summary["differing"]),
                 "sync_pending": sync_pending, **waiting,
             }
             if (session and "client_pid" in session.keys() and session["client_pid"]
@@ -2408,9 +2453,9 @@ class Workspace(LiveSync):
                     result[name]["plugin_version"] = session["plugin_version"]
                 if accepted := self.session_capabilities(session):
                     result[name]["capabilities"] = accepted
-                if eligible < len(rows):
+                if eligible < scripts:
                     result[name]["identity_warning"] = (
-                        f"{len(rows) - eligible} scripts lack an unambiguous identity and cannot receive edits. "
+                        f"{scripts - eligible} scripts lack an unambiguous identity and cannot receive edits. "
                         "Check verify_sync.")
                 code, reported = session["plugin_transport_error"], session["plugin_error_reported"]
                 if state != "ready" and code in _PLUGIN_ERRORS and type(reported) in (int, float) and 0 < reported <= time.time():

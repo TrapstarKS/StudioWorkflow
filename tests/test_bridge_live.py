@@ -377,6 +377,66 @@ class SaveTiming(LiveCase):
 
 
 @unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")
+class Summary(LiveCase):
+    """The status reads every script again only after a write to the inventory."""
+
+    def counted(self):
+        with patch.object(self.ws, "_differing", wraps=self.ws._differing) as read:
+            info = self.info()
+        return info, read.call_count
+
+    def test_an_idle_status_reads_no_script(self):
+        self.open()
+        first, reads = self.counted()
+        self.assertEqual((first["scripts"], first["editable_scripts"], reads), (1, 1, 1))
+        self.post("/heartbeat")
+        again, reads = self.counted()
+        self.assertEqual((again["scripts"], reads), (1, 0))
+        self.assertEqual(self.ws.counters("main"), {"scripts": 1, "editable": 1, "guid": 0})
+
+    def test_every_write_to_the_inventory_is_seen(self):
+        self.open()
+        other = "ReplicatedStorage/Other.luau"
+        steps = [
+            (lambda: self.post("/changes", scripts=[self.record(path=other)]), 2),
+            (lambda: self.post("/changes", scripts=[self.record("return 5\n")]), 2),
+            (lambda: self.post("/changes", scripts=[dict(self.record(path=other), metadata={"ambiguous": True})]), 2),
+            (lambda: self.post("/changes", deleted=[other]), 1)]
+        for index, (write, scripts) in enumerate(steps):
+            self.counted()
+            write()
+            with self.subTest(index=index):
+                info, reads = self.counted()
+                self.assertEqual((info["scripts"], reads), (scripts, 1))
+
+    def test_a_conflict_written_by_another_process_appears(self):
+        self.open()
+        self.counted()
+        other = bridge.Workspace(self.root)
+        self.addCleanup(other.close)
+        with other.connect() as connection:
+            connection.execute("INSERT OR REPLACE INTO file_bases VALUES('main',?,'return 0\n')", (self.path,))
+        info, reads = self.counted()
+        self.assertEqual((reads, [issue["path"] for issue in info["sync_issues"]]), (1, [self.path]))
+
+    def test_a_write_that_rolls_back_is_not_remembered(self):
+        self.open()
+        with self.assertRaises(ZeroDivisionError), self.ws.connect() as connection:
+            connection.execute("DELETE FROM scripts")
+            self.assertEqual(self.ws.counters("main", connection)["scripts"], 0)
+            1 / 0
+        self.post("/changes", scripts=[self.record("return 6\n")])
+        self.assertEqual(self.ws.counters("main")["scripts"], 1)
+
+    def test_an_index_without_versions_is_read_every_time(self):
+        self.open()
+        with self.ws.connect() as connection:
+            for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+                connection.execute(f"DROP TRIGGER {name}")
+            connection.execute("DROP TABLE inventory_versions")
+        self.assertEqual([self.counted()[1] for _ in range(2)], [1, 1])
+
+
 class Folders(LiveCase):
     def test_a_save_in_a_subfolder_wakes_the_bridge(self):
         self.open()
