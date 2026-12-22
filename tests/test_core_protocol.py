@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 import test_protocol_integration as fixtures
-from studioworkflow.bridge import Workspace, WorkspaceUnavailable, atomic_write, digest, make_server
+from studioworkflow.bridge import Workspace, WorkspaceUnavailable, atomic_write, digest, lock_file, make_server
 
 PROJECT = Path(__file__).resolve().parents[1]
 NAME = "sw_core.exe" if os.name == "nt" else "sw_core"
@@ -292,6 +292,18 @@ __path__ = [{str(PROJECT / 'studioworkflow')!r}]
 __file__ = str(Path(__path__[0]) / '__init__.py')
 exec(Path(__file__).read_bytes())
 from . import bridge, studio
+import atexit
+
+def _linger():
+    marker = Path.cwd() / "linger"
+    if marker.exists():
+        import time
+        with (marker.parent / "exit.lock").open("a+b") as lock:
+            bridge.lock_file(lock, blocking=False)
+            (marker.parent / "exiting").touch()
+            time.sleep(30)
+
+atexit.register(_linger)
 
 class _FakeStudio:
     def __init__(self, command, timeout):
@@ -399,6 +411,14 @@ class HelperContracts(RustServer, unittest.TestCase):
         self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
         instrument_package(self.package)
         URLContracts.setUp(self)
+
+    def test_helper_ignoring_eof_is_reaped_before_exit(self):
+        (self.package / "linger").touch()
+        self.assertEqual(self.request("/health")[0], 200)
+        self.stop_bridge()
+        self.assertTrue((self.package / "exiting").exists())
+        with (self.package / "exit.lock").open("r+b") as lock:
+            lock_file(lock, blocking=False)
 
     def test_omitted_wait_paths_are_frozen_before_truncation(self):
         (self.workspace.state / "many").touch()

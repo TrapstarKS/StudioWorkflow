@@ -155,6 +155,8 @@ class Workspace(bridge.Workspace):
         checkpoint = time.monotonic() + 300
         while not self._closed.is_set():
             self._recovery_wake.clear()
+            if self._closed.is_set():
+                break
             try:
                 schedule.tick()
                 if time.monotonic() >= checkpoint:
@@ -197,6 +199,8 @@ class Workspace(bridge.Workspace):
         backoff = 0.5
         while not self._closed.is_set():
             self.maintenance_wake.clear()
+            if self._closed.is_set():
+                break
             with self.recovery_lock:
                 if self.recovery_events:
                     self._recovery_wake.set()
