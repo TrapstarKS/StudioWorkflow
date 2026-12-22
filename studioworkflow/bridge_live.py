@@ -229,6 +229,8 @@ class LiveSync:
 
     def _wait_answer(self, place, paths):
         with self.path_batch(), self.connect(durable=False) as connection:
+            # An echo changes both the script hash and the pending operation in one commit.
+            connection.execute("BEGIN")
             session, readiness = self._readiness(connection, place)
             pause = self.outbound_pause(connection, place)
             files = [self._file_sync(connection, place, path, session, readiness, pause) for path in paths]
