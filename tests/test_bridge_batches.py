@@ -1,0 +1,291 @@
+"""Several operations in one heartbeat, and the queue that outlives a Play session. No Studio."""
+
+import json
+import time
+import unittest
+from unittest.mock import patch
+
+import test_sw160_bridge as fixtures
+from studioworkflow import bridge
+
+
+FIRST, SECOND, THIRD = (f"ReplicatedStorage/{name}.luau" for name in ("First", "Second", "Third"))
+
+
+class BatchCase(fixtures.PluginCase):
+    def setUp(self):
+        super().setUp()
+        self.ws.config.update(auto_sync=True, sync_debounce_seconds=0)
+        self.sources = {FIRST: "return 1\n", SECOND: "return 2\n", THIRD: "return 3\n"}
+
+    def script(self, path):
+        record = self.record(self.sources[path], path=path)
+        record["metadata"] = dict(record["metadata"], instance_id="identity-" + path)
+        return record
+
+    def open(self, **options):
+        return self.snapshot(*map(self.script, self.sources), **{"capabilities": ["operation_batch", "poll"], **options})
+
+    def save(self, path, source):
+        bridge.atomic_write(self.ws.work_file("main", path), source)
+
+    def edit(self, path, source=None, **options):
+        self.save(path, source or f"return 'new {path}'\n")
+        return self.ws.queue_apply("main", path, **options)["id"]
+
+    def fetch(self, limit=16, **fields):
+        return self.post("/heartbeat", operation_chunks=True, operation_limit=limit, **fields)["operations"]
+
+    def row(self, operation):
+        with self.ws.connect() as connection:
+            row = dict(connection.execute("SELECT * FROM operations WHERE id=?", (operation,)).fetchone())
+        return dict(row, result=json.loads(row["result"]))
+
+    def states(self, *operations):
+        return [self.row(operation)["state"] for operation in operations]
+
+    def echo(self, job):
+        """Studio shows the new source."""
+        self.sources[job["path"]] = job["source"]
+        self.post("/changes", scripts=[self.script(job["path"])])
+
+
+class Batches(BatchCase):
+    def test_one_heartbeat_takes_the_queue_in_order(self):
+        self.open()
+        operations = [self.edit(path) for path in (THIRD, FIRST, SECOND)]
+        jobs = self.fetch()
+        self.assertEqual([job["id"] for job in jobs], operations)
+        self.assertFalse(any("after" in job or "depends_on" in job for job in jobs))
+        self.assertEqual(self.states(*operations), ["delivered"] * 3)
+        self.assertEqual(self.fetch(), [])
+
+    def test_a_plugin_that_does_not_ask_gets_one(self):
+        self.open(capabilities=["poll"])
+        first, second = self.edit(FIRST), self.edit(SECOND)
+        self.assertEqual([job["id"] for job in self.post("/heartbeat")["operations"]], [first])
+        self.assertEqual([job["id"] for job in self.post("/heartbeat")["operations"]], [second])
+
+    def test_the_limit_is_checked(self):
+        self.open()
+        for limit in (0, 17, True, "4", 2.0):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "limit"):
+                self.fetch(limit)
+
+    def test_size_splits_a_batch_and_a_large_file_travels_alone(self):
+        self.open()
+        half = "-- " + "x" * 200_000 + "\n"
+        small, middle, large = self.edit(FIRST, half), self.edit(SECOND, half * 2), self.edit(THIRD, half * 4)
+        self.assertEqual([job["id"] for job in self.fetch()], [small])
+        self.assertEqual([job["id"] for job in self.fetch()], [middle])
+        job, = self.fetch()
+        self.assertEqual((job["id"], "source" in job), (large, False))
+        self.assertGreater(job["chunks"], 1)
+
+    def test_results_settle_in_one_transaction_and_a_failure_leaves_the_others(self):
+        self.open()
+        operations = [self.edit(path) for path in (FIRST, SECOND, THIRD)]
+        jobs = self.fetch()
+        self.echo(jobs[0])
+        self.echo(jobs[2])
+        results = [dict(id=operations[0], outcome="applied"),
+                   dict(id=operations[1], outcome="rejected", details={"message": "Studio source changed"}),
+                   dict(id=operations[2], outcome="applied"), dict(id="unknown", outcome="applied")]
+        answer = self.post("/operation/results", results=results, request_id="results")
+        self.assertEqual([item["id"] for item in answer["results"]], [*operations, "unknown"])
+        self.assertEqual((answer["terminal"], answer["snapshot_required"]), (True, False))
+        self.assertEqual(self.states(*operations), ["applied", "rejected", "applied"])
+        self.assertEqual(self.row(operations[0])["observed"], 1)
+        self.assertEqual(self.post("/operation/results", results=results, request_id="results"), answer)
+
+    def test_one_invalid_result_records_none(self):
+        self.open()
+        operation = self.edit(FIRST)
+        self.fetch()
+        for results in ([], {}, [1], [dict(id=operation, outcome="applied")] * 17,
+                        [dict(id=operation, outcome="applied"), dict(id=operation, outcome="maybe")]):
+            with self.subTest(results=str(results)[:40]), self.assertRaises(ValueError):
+                self.post("/operation/results", results=results)
+        self.assertEqual(self.states(operation), ["delivered"])
+
+    def test_a_result_from_another_session_is_terminal(self):
+        self.open()
+        answer = self.post("/operation/results", session="someone", results=[dict(id="x", outcome="applied")])
+        self.assertEqual((answer["terminal"], answer["snapshot_required"]), (True, True))
+
+    def test_a_long_batch_does_not_make_its_tail_uncertain(self):
+        self.open()
+        first, second = self.edit(FIRST), self.edit(SECOND)
+        self.fetch()
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE operations SET activity_at=activity_at-?", (bridge.OPERATION_TIMEOUT_SECONDS - 1,))
+        self.post("/operation/results", results=[dict(id=first, outcome="applied")])
+        with self.ws.connect() as connection:
+            self.ws.maintain_operations(connection, time.time() + 2, "main")
+        self.assertEqual(self.states(second), ["delivered"])
+
+
+class Requires(BatchCase):
+    def setUp(self):
+        super().setUp()
+        self.sources[SECOND] = "return require(script.Parent.First)\n"
+
+    def saved_together(self):
+        self.open()
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(FIRST, "return { value = 1 }\n")
+        self.save(THIRD, "return 'independent'\n")
+        self.ws.auto_sync()
+        self.ws.auto_sync()
+
+    def test_files_saved_together_travel_together_with_the_module_first(self):
+        self.saved_together()
+        jobs = {job["path"]: job for job in self.fetch()}
+        self.assertEqual(set(jobs), {FIRST, SECOND, THIRD})
+        self.assertLess(list(jobs).index(FIRST), list(jobs).index(SECOND))
+        self.assertEqual(jobs[SECOND]["after"], [jobs[FIRST]["id"]])
+        self.assertNotIn("after", jobs[THIRD])
+
+    def test_without_batches_the_dependent_waits_as_before(self):
+        self.sources[SECOND] = "return require(script.Parent.First)\n"
+        self.open(capabilities=["poll"])
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(FIRST, "return { value = 1 }\n")
+        self.ws.auto_sync()
+        self.ws.auto_sync()
+        self.assertEqual([job["path"] for job in self.fetch(1)], [FIRST])
+        self.ws.auto_sync()
+        self.assertEqual(self.fetch(1), [])
+
+    def test_a_dependent_is_not_handed_out_after_its_module_failed(self):
+        self.saved_together()
+        module, = self.fetch(1)
+        self.assertEqual(module["path"], FIRST)
+        self.assertEqual([job["path"] for job in self.fetch()], [THIRD])
+        self.post("/operation/results", results=[dict(id=module["id"], outcome="rejected",
+                                                      details={"message": "Studio source changed"})])
+        self.assertEqual([job["path"] for job in self.fetch() if job["path"] == SECOND], [])
+        with self.ws.connect() as connection:
+            row = connection.execute("SELECT state,result,delivered_at FROM operations WHERE path=?", (SECOND,)).fetchone()
+        result = json.loads(row["result"])
+        self.assertEqual((row["state"], result["code"], result["write_attempted"], row["delivered_at"]),
+                         ("rejected", "dependency_failed", False, None))
+        # It is held by the module's problem, not by a rejection of its own.
+        self.ws.auto_sync()
+        self.assertIn(FIRST, self.sync(SECOND)["detail"])
+
+    def test_a_dependent_goes_again_once_its_module_is_in_place(self):
+        self.saved_together()
+        jobs = {job["path"]: job for job in self.fetch()}
+        self.post("/operation/results", results=[
+            dict(id=jobs[FIRST]["id"], outcome="applied"),
+            dict(id=jobs[SECOND]["id"], outcome="rejected", details={"write_attempted": False, "code": "dependency_failed"})])
+        self.echo(jobs[FIRST])
+        self.ws.auto_sync()
+        self.assertEqual([job["path"] for job in self.fetch() if job["path"] == SECOND], [SECOND])
+
+    def test_an_uncertain_module_holds_its_dependent(self):
+        self.saved_together()
+        self.assertEqual([job["path"] for job in self.fetch(1)], [FIRST])
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE operations SET state='uncertain' WHERE path=?", (FIRST,))
+        self.assertEqual([job["path"] for job in self.fetch()], [THIRD])
+
+    def sync(self, path):
+        with self.ws.connect() as connection:
+            return connection.execute("SELECT * FROM autosync WHERE place='main' AND path=?", (path,)).fetchone()
+
+
+class QueueDuringPlay(BatchCase):
+    def play(self):
+        self.assertEqual(self.post("/heartbeat", mode="Play", epoch=3)["operations"], [])
+
+    def back_to_edit(self, **options):
+        """The plugin starts another epoch for Edit and sends its inventory again."""
+        identifier = str(next(self.requests))
+        fields = dict(epoch=4, snapshot_id=identifier)
+        self.post("/snapshot/start", count=len(self.sources), capabilities=["operation_batch"], **fields, **options)
+        self.post("/snapshot/batch", scripts=list(map(self.script, self.sources)), **fields)
+        self.post("/snapshot/finish", **fields)
+
+    def test_an_edit_queued_before_play_arrives_after_it(self):
+        self.open()
+        operation = self.edit(FIRST)
+        with self.ws.connect() as connection:  # Play lasted longer than any queue deadline
+            connection.execute("UPDATE operations SET created=created-600")
+        self.play()
+        self.assertEqual(self.states(operation), ["queued"])
+        self.back_to_edit()
+        job, = self.fetch(epoch=4)
+        self.assertEqual((job["id"], job["baseline"]), (operation, "return 1\n"))
+        self.assertEqual(self.fetch(epoch=4), [])
+
+    def test_a_script_changed_during_play_is_not_overwritten(self):
+        self.open()
+        changed, moved, kept = self.edit(FIRST), self.edit(SECOND), self.edit(THIRD)
+        self.play()
+        self.sources[FIRST] = "return 'teammate'\n"
+        del self.sources[SECOND]
+        self.back_to_edit()
+        self.assertEqual([job["id"] for job in self.fetch(epoch=4)], [kept])
+        self.assertEqual(self.states(changed, moved), ["expired", "expired"])
+        self.assertEqual(self.row(changed)["result"]["delivery"], "not_delivered")
+        self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), f"return 'new {FIRST}'\n")
+
+    def test_another_instance_with_the_same_path_is_not_the_target(self):
+        self.open()
+        operation = self.edit(FIRST)
+        self.play()
+        record = self.script
+        with patch.object(self, "script", side_effect=lambda path: dict(record(path), metadata=dict(
+                record(path)["metadata"], instance_id="replacement-" + path))):
+            self.back_to_edit()
+        self.assertEqual(self.states(operation), ["expired"])
+
+    def test_a_file_held_meanwhile_stays_here(self):
+        self.open()
+        operation = self.edit(FIRST)
+        with self.ws.connect() as connection:
+            connection.execute("INSERT INTO leases VALUES('main',?,?)", (FIRST, time.time() + 1))
+        self.play()
+        self.back_to_edit()
+        self.assertEqual(self.states(operation), ["expired"])
+
+    def test_a_delivered_edit_becomes_uncertain_and_is_never_sent_again(self):
+        self.open()
+        operation = self.edit(FIRST)
+        self.fetch()
+        self.play()
+        self.assertEqual(self.states(operation), ["uncertain"])
+        self.back_to_edit()
+        for _ in range(3):
+            self.ws.auto_sync()
+            self.assertEqual(self.fetch(epoch=4), [])
+        with self.ws.connect() as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+
+    def test_another_session_or_a_silent_one_ends_the_queue(self):
+        self.open()
+        operation = self.edit(FIRST)
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=heartbeat-3600")
+        self.play()
+        self.assertEqual(self.states(operation), ["expired"])
+        self.back_to_edit()
+        operation = self.edit(SECOND)
+        self.post("/disconnect", epoch=4)
+        self.assertEqual(self.states(operation), ["expired"])
+
+    def test_a_save_during_play_is_sent_after_it(self):
+        self.open()
+        self.play()
+        self.save(FIRST, "return 'during play'\n")
+        self.ws.auto_sync()
+        self.back_to_edit()
+        self.ws.auto_sync()
+        self.ws.auto_sync()
+        self.assertEqual([job["source"] for job in self.fetch(epoch=4)], ["return 'during play'\n"])
+
+
+if __name__ == "__main__":
+    unittest.main()

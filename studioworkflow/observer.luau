@@ -15,7 +15,8 @@ local INVENTORY_SLICE_SECONDS = 0.005
 -- After this long an inventory stops yielding and finishes at once: at a very low frame rate the slices
 -- would otherwise delay the next heartbeat toward the bridge's stale-observer timeout.
 local INVENTORY_YIELD_LIMIT_SECONDS = 3
-local CAPABILITIES = { "poll" }
+local CAPABILITIES = { "operation_batch", "poll" }
+local OPERATION_BATCH = 16
 local POLL_SECONDS = 6
 -- Checked once a second, so with a poll open a heartbeat leaves every two seconds.
 local POLLED_HEARTBEAT_SECONDS = 1.5
@@ -356,7 +357,7 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
         pendingTransportError = nil
     end
 
-    if endpoint == "/operation/result" and decoded.terminal == true and decoded.ok == true then
+    if (endpoint == "/operation/result" or endpoint == "/operation/results") and decoded.terminal == true and decoded.ok == true then
         if decoded.snapshot_required == true or decoded.complete == false then
             initialized = false
         end
@@ -1093,6 +1094,30 @@ local function inventory(expectedEpoch)
 end
 
 local function sendPendingResults(expectedEpoch)
+    while accepted.operation_batch and next(pendingResults) do
+        local results = {}
+
+        for _, result in pendingResults do
+            table.insert(results, result)
+
+            if #results == OPERATION_BATCH then
+                break
+            end
+        end
+
+        local success, message = pcall(post, "/operation/results", { results = results }, expectedEpoch, true)
+
+        if not success then
+            -- An older bridge may have taken over. One at a time works with both, until the next snapshot.
+            accepted.operation_batch = nil
+            error(message, 0)
+        end
+
+        for _, result in results do
+            pendingResults[result.id] = nil
+        end
+    end
+
     for operationId, result in pendingResults do
         post("/operation/result", result, expectedEpoch, true)
         pendingResults[operationId] = nil
@@ -1126,7 +1151,6 @@ local function performOperation(operation, expectedEpoch, attempt)
 
     if operationResults[operation.id] then
         pendingResults[operation.id] = operationResults[operation.id]
-        sendPendingResults(expectedEpoch)
         return
     end
 
@@ -1196,8 +1220,28 @@ local function performOperation(operation, expectedEpoch, attempt)
     local result = { id = operation.id, outcome = outcome, details = { message = reason } }
     operationResults[operation.id] = result
     pendingResults[operation.id] = result
-    flush(expectedEpoch)
-    sendPendingResults(expectedEpoch)
+end
+
+local function refuseOperation(operation, code, message)
+    local result = {
+        id = operation.id,
+        outcome = "rejected",
+        details = { message = message, code = code, write_attempted = false },
+    }
+    operationResults[operation.id] = result
+    pendingResults[operation.id] = result
+end
+
+local function interruptionCode(expectedEpoch, message)
+    if not canEdit() then
+        return "play_mode"
+    elseif expectedEpoch ~= epoch then
+        return "session_changed"
+    elseif message == incompleteSnapshot then
+        return "snapshot_incomplete"
+    end
+
+    return "transfer_interrupted"
 end
 
 local function applyOperation(operation, expectedEpoch)
@@ -1221,23 +1265,7 @@ local function applyOperation(operation, expectedEpoch)
     end
 
     if running and not attempt.writeAttempted and not operationResults[operation.id] then
-        local code = "transfer_interrupted"
-
-        if not canEdit() then
-            code = "play_mode"
-        elseif expectedEpoch ~= epoch then
-            code = "session_changed"
-        elseif message == incompleteSnapshot then
-            code = "snapshot_incomplete"
-        end
-
-        local result = {
-            id = operation.id,
-            outcome = "rejected",
-            details = { message = "Operation interrupted before a source write", code = code, write_attempted = false },
-        }
-        operationResults[operation.id] = result
-        pendingResults[operation.id] = result
+        refuseOperation(operation, interruptionCode(expectedEpoch, message), "Operation interrupted before a source write")
     end
 
     if operationResults[operation.id] then
@@ -1245,6 +1273,49 @@ local function applyOperation(operation, expectedEpoch)
     end
 
     error(message, 0)
+end
+
+local function dependencyFailed(operation)
+    for _, operationId in operation.after or {} do
+        local earlier = operationResults[operationId]
+
+        if not earlier or earlier.outcome ~= "applied" then
+            return true
+        end
+    end
+
+    return false
+end
+
+-- Applies what one heartbeat brought, in order, and reports it together.
+local function applyOperations(operations, expectedEpoch)
+    for position, operation in operations do
+        if typeof(operation) == "table" and typeof(operation.id) == "string"
+            and not operationResults[operation.id] and dependencyFailed(operation) then
+            refuseOperation(operation, "dependency_failed", "A required module was not applied")
+            continue
+        end
+
+        local success, message = pcall(applyOperation, operation, expectedEpoch)
+
+        if not success then
+            -- The bridge counts every operation it handed out as possibly written until it hears otherwise.
+            for later = position + 1, #operations do
+                local waiting = operations[later]
+
+                if running and typeof(waiting) == "table" and typeof(waiting.id) == "string"
+                    and not operationResults[waiting.id] and not attemptedOperations[waiting.id] then
+                    refuseOperation(waiting, interruptionCode(expectedEpoch, message), "Operation interrupted before a source write")
+                end
+            end
+
+            error(message, 0)
+        end
+    end
+
+    -- The new sources go first, so each result finds its write already observed.
+    flush(expectedEpoch)
+    sendPendingResults(expectedEpoch)
 end
 
 local function exportPackage(request, expectedEpoch)
@@ -1511,7 +1582,11 @@ task.spawn(function()
             end
 
             if os.clock() - lastHeartbeat >= (if polling then POLLED_HEARTBEAT_SECONDS else 1) then
-                local response = post("/heartbeat", { operation_chunks = true, package_exports = true }, expectedEpoch, true)
+                local response = post("/heartbeat", {
+                    operation_chunks = true,
+                    package_exports = true,
+                    operation_limit = if accepted.operation_batch then OPERATION_BATCH else nil,
+                }, expectedEpoch, true)
                 local syncWarning = table.concat(response.sync_issues or {}, "\n")
 
                 if syncWarning ~= lastSyncWarning then
@@ -1524,11 +1599,9 @@ task.spawn(function()
 
                 local handled = 0
 
-                if not outboundPaused then
-                    for _, operation in response.operations or {} do
-                        applyOperation(operation, expectedEpoch)
-                        handled += 1
-                    end
+                if not outboundPaused and response.operations and #response.operations > 0 then
+                    applyOperations(response.operations, expectedEpoch)
+                    handled += #response.operations
                 end
 
                 for _, request in response.package_exports or {} do

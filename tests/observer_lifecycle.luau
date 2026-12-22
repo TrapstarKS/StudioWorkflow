@@ -428,6 +428,15 @@ local function newFixture()
             response = table.clone(assert(fixture.operationChunks[payload.id])[payload.position])
         elseif endpoint == "/operation/result" then
             fixture.results[payload.id] = payload
+        elseif endpoint == "/operation/results" then
+            assert(#payload.results >= 1 and #payload.results <= 16)
+
+            for _, result in payload.results do
+                fixture.results[result.id] = result
+            end
+
+            response.terminal = true
+            response.snapshot_required = false
         else
             error("Unexpected request: " .. endpoint)
         end
@@ -484,6 +493,10 @@ local function newFixture()
 
         if cached then
             assert(cached.body == request.Body, "Request identity changed content")
+        end
+
+        if fixture.refusedRoute == endpoint then
+            return { Success = false, StatusCode = 400, Body = "{}" }
         end
 
         local response = if cached then nil else serverResponse(endpoint, payload)
@@ -566,13 +579,13 @@ local function newFixture()
         self:advance(0)
     end
 
-    function fixture:operation(source, chunked)
-        local record = assert(self.mirror["ReplicatedStorage/Example.luau"])
+    function fixture:operation(source, chunked, name)
+        local record = assert(self.mirror["ReplicatedStorage/" .. (name or "Example") .. ".luau"])
         local operation = {
             id = "operation-" .. tostring(#self.requests + #self.operations + 1),
             instance_id = record.metadata.instance_id,
             path = record.path,
-            baseline = self.script.Source,
+            baseline = if name then record.source else self.script.Source,
             source = source,
         }
 
@@ -1481,6 +1494,108 @@ test("a bridge that does not offer the poll never receives one", function(fixtur
     fixture:start()
     fixture:advance(5)
     assert(fixture:count("/poll") == 0 and fixture:count("/heartbeat") >= 5)
+end)
+
+-- Three scripts, and a bridge that grants batches.
+local function batched(fixture)
+    fixture:add("Second", "return 'second'")
+    fixture:add("Third", "return 'third'")
+    fixture.responseHook = function(endpoint, payload, response)
+        if endpoint == "/snapshot/start" then
+            assert(table.find(payload.capabilities, "operation_batch"))
+            response.capabilities = { "operation_batch" }
+        end
+    end
+    fixture:start()
+    fixture:advance(1)
+    return fixture:operation("return 1"), fixture:operation("return 2", false, "Second"), fixture:operation("return 3", false, "Third")
+end
+
+
+
+test("a batch is applied in order and answered in one request", function(fixture)
+    local first, second, third = batched(fixture)
+    local order = {}
+    fixture.afterWrite = function(instance)
+        table.insert(order, instance.Name)
+    end
+    local heartbeats, changes = fixture:count("/heartbeat"), fixture:count("/changes")
+    fixture:advance(1)
+
+    for _, operation in { first, second, third } do
+        assert(fixture.results[operation.id].outcome == "applied")
+        assert(fixture.mirror[operation.path].source == operation.source)
+    end
+
+    assert(table.concat(order, " ") == "Example Second Third")
+    assert(fixture:count("/operation/results") == 1 and fixture:count("/operation/result") == 0)
+    assert(fixture:count("/changes") == changes + 1 and fixture:count("/heartbeat") == heartbeats + 2)
+
+    for _, request in fixture.requests do
+        assert(request.endpoint ~= "/heartbeat" or request.payload.operation_limit == 16)
+    end
+end)
+
+test("a refused write in a batch stops only what depends on it", function(fixture)
+    local first, second, third = batched(fixture)
+    second.after = { first.id }
+    fixture.beforeWrite = function(instance)
+        if instance == fixture.script then
+            fixture:setSource(instance, "return 'teammate'")
+        end
+    end
+    fixture:advance(1)
+    assert(fixture.results[first.id].outcome == "rejected" and fixture.script.Source == "return 'teammate'")
+    local result = fixture.results[second.id]
+    assert(result.outcome == "rejected" and result.details.code == "dependency_failed" and result.details.write_attempted == false)
+    assert(fixture.mirror[second.path].source == "return 'second'")
+    assert(fixture.results[third.id].outcome == "applied" and fixture.writes == 1)
+end)
+
+test("Play in the middle of a batch answers for every write that did not start", function(fixture)
+    local first, second, third = batched(fixture)
+    fixture.beforeWrite = function(instance)
+        if instance ~= fixture.script then
+            fixture:setMode(false)
+        end
+    end
+    fixture:advance(2)
+    assert(fixture.writes == 1 and fixture.updateCalls == 2)
+    assert(fixture:count("/operation/results") == 0)
+    fixture:setMode(true)
+    fixture:advance(2)
+    assert(fixture.results[first.id].outcome == "applied")
+
+    for _, operation in { second, third } do
+        local result = fixture.results[operation.id]
+        assert(result.outcome == "rejected" and result.details.code == "play_mode" and result.details.write_attempted == false)
+    end
+
+    assert(fixture.writes == 1 and fixture:count("/operation/results") == 1)
+end)
+
+test("a bridge that stopped taking batches still receives every result once", function(fixture)
+    local first, second, third = batched(fixture)
+    fixture.refusedRoute = "/operation/results"
+    fixture.responseHook = nil
+    fixture:advance(6)
+
+    for _, operation in { first, second, third } do
+        assert(fixture.results[operation.id].outcome == "applied")
+    end
+
+    assert(fixture:count("/operation/results") == 1 and fixture:count("/operation/result") == 3 and fixture.writes == 3)
+end)
+
+test("a bridge that does not offer batches is asked for one operation at a time", function(fixture)
+    fixture:start()
+    local operation = fixture:operation("return 'alone'")
+    fixture:advance(1)
+    assert(fixture.results[operation.id].outcome == "applied" and fixture:count("/operation/results") == 0)
+
+    for _, request in fixture.requests do
+        assert(request.payload.operation_limit == nil)
+    end
 end)
 
 print("Observer lifecycle: " .. tostring(passed) .. " scenarios passed")

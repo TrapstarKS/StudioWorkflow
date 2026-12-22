@@ -10,7 +10,7 @@ import threading
 import time
 
 
-CAPABILITIES = ("poll",)
+CAPABILITIES = ("operation_batch", "poll")
 ROUTES = ["poll", "wait", "wake"]
 POLL_SECONDS = 6  # the plugin gives its request 8
 WAIT_SECONDS = 25

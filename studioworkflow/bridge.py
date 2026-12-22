@@ -73,7 +73,8 @@ PACKAGE_EXPORT_TIMEOUT_SECONDS = 120
 CLIENT_RETRY_SECONDS, CLIENT_RETRY_LIMIT_SECONDS = 1, 60  # looking up the Studio process behind a session
 # Refusals that prove Studio wrote nothing and that a later attempt can clear.
 RETRYABLE_REJECTIONS = ("play_mode", "snapshot_incomplete", "session_changed", "transfer_interrupted",
-                        "transport_interrupted", "outbound_paused")
+                        "transport_interrupted", "outbound_paused", "dependency_failed")
+OPERATION_BATCH, OPERATION_BATCH_BYTES = 16, 600_000  # operations in one heartbeat, and their serialized size
 
 
 class WorkspaceUnavailable(ValueError):
@@ -677,7 +678,8 @@ class Workspace(LiveSync):
                              "capabilities": "TEXT NOT NULL DEFAULT '[]'"},
                 "operations": {"delivered_at": "REAL", "activity_at": "REAL", "completed_at": "REAL",
                                "observed": "INTEGER NOT NULL DEFAULT 0", "epoch": "INTEGER NOT NULL DEFAULT 0",
-                               "local_base_hash": "TEXT", "source_hash": "TEXT"},
+                               "local_base_hash": "TEXT", "source_hash": "TEXT",
+                               "depends_on": "TEXT NOT NULL DEFAULT '[]'"},
                 "package_exports": {"base_version": "INTEGER", "source": "TEXT NOT NULL DEFAULT 'place'"},
             }.items():
                 columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
@@ -845,14 +847,38 @@ class Workspace(LiveSync):
                 connection.execute("UPDATE sessions SET heartbeat=0 WHERE place=?", (name,))
         return {"invalidated": places, "outbound_paused": True}
 
-    def invalidate_inventory(self, connection, place, reason):
+    def invalidate_inventory(self, connection, place, reason, *, keep_queue=False):
+        """`keep_queue` leaves what was never handed out for `_requeue`, when the same session goes on."""
         connection.execute("UPDATE sessions SET complete=0,expected=-1,snapshot_id='' WHERE place=?", (place,))
         connection.execute("DELETE FROM staging WHERE place=?", (place,))
         connection.execute("DELETE FROM chunks WHERE place=?", (place,))
-        connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE place=? AND state='queued'",
-                           (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place))
+        if not keep_queue:
+            connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE place=? AND state='queued'",
+                               (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place))
         connection.execute("UPDATE operations SET state='uncertain',result=? WHERE place=? AND state='delivered'",
                            (json.dumps({"error": reason, "delivery": "uncertain"}), place))
+
+    @staticmethod
+    def _requeue(connection, place, current):
+        """Moves the work queued before this snapshot to its epoch, when the script is still the one it was
+        written for. Nothing here was ever handed to Studio."""
+        now = time.time()
+        for row in connection.execute("SELECT * FROM operations WHERE place=? AND state='queued' ORDER BY created,rowid",
+                                      (place,)).fetchall():
+            record = connection.execute("""SELECT s.source,s.metadata,l.created AS held FROM scripts s
+                LEFT JOIN leases l ON l.place=s.place AND l.path=s.path WHERE s.place=? AND s.path=?""",
+                                        (place, row["path"])).fetchone()
+            metadata = json.loads(record["metadata"]) if record else {}
+            if (record and row["session"] == current["session"] and not metadata.get("ambiguous")
+                    and metadata.get("instance_id") == row["instance_id"] and record["source"] == row["baseline"]
+                    and not (record["held"] and record["held"] > row["created"])
+                    # A duplicate-name identity is verified again after every epoch.
+                    and ("~g" not in row["path"] or row["epoch"] == current["epoch"])):
+                connection.execute("UPDATE operations SET epoch=?,created=? WHERE id=?", (current["epoch"], now, row["id"]))
+            else:
+                connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE id=?", (
+                    now, json.dumps({"error": "The script changed before this edit was sent", "delivery": "not_delivered"}),
+                    row["id"]))
 
     @staticmethod
     def _retired(connection, place, session):
@@ -987,15 +1013,16 @@ class Workspace(LiveSync):
                 raise ValueError("Observer session ended. Start a fresh session")
             if epoch < current["epoch"]:
                 raise ValueError("Stale observer epoch; start a fresh snapshot")
-            if epoch > current["epoch"]:
-                self.invalidate_inventory(connection, place, "Observer epoch advanced")
-                connection.execute("UPDATE file_identities SET session='' WHERE place=? AND path LIKE '%~g%'", (place,))
-                connection.execute("UPDATE sessions SET epoch=? WHERE place=?", (epoch, place))
             now = time.time()
-            self.maintain_operations(connection, now, place)
             expired = now - current["heartbeat"] >= self.config["heartbeat_timeout_seconds"]
             if expired and self.busy_request_keeps_session_alive(place, current, payload, now):
                 expired = False
+            keep_queue = current["protocol_version"] == 3 and not expired
+            if epoch > current["epoch"]:
+                self.invalidate_inventory(connection, place, "Observer epoch advanced", keep_queue=keep_queue)
+                connection.execute("UPDATE file_identities SET session='' WHERE place=? AND path LIKE '%~g%'", (place,))
+                connection.execute("UPDATE sessions SET epoch=? WHERE place=?", (epoch, place))
+            self.maintain_operations(connection, now, place)
             incomplete_hint = payload.get("snapshot_incomplete") is True
             if (endpoint == "/heartbeat" and mode == current["mode"] == "Edit" and current["complete"]
                     and epoch == current["epoch"] and not expired and not incomplete_hint
@@ -1004,7 +1031,8 @@ class Workspace(LiveSync):
                 return
             if (expired or (mode != "Edit" and (current["complete"] or current["expected"] >= 0))
                     or (incomplete_hint and current["complete"])):
-                self.invalidate_inventory(connection, place, "Observer went offline, entered Play or requested a fresh snapshot")
+                self.invalidate_inventory(connection, place, "Observer went offline, entered Play or requested a fresh snapshot",
+                                          keep_queue=keep_queue)
             connection.execute("UPDATE sessions SET heartbeat=?,mode=? WHERE place=?",
                                (now, mode, place))
         if epoch > current["epoch"] or mode != current["mode"]:
@@ -1137,7 +1165,7 @@ class Workspace(LiveSync):
                 # Order replay against pauses and inventory changes in other processes.
                 connection.execute("BEGIN IMMEDIATE")
                 self._check_cached_delivery(connection, identity, row["created"], inventory_id, response)
-            elif endpoint not in ("/disconnect", "/operation/result"):
+            elif endpoint not in ("/disconnect", "/operation/result", "/operation/results"):
                 current = connection.execute("""SELECT snapshot_id,expected,inventory_id FROM sessions
                     WHERE place=:place AND session=:session AND epoch=:epoch AND unloaded=0 AND NOT EXISTS (
                         SELECT 1 FROM retired_sessions WHERE place=:place AND session=:session)""", identity).fetchone()
@@ -1791,7 +1819,8 @@ class Workspace(LiveSync):
                     return reply(answer)
                 if current and current["protocol_version"] == 3 and current["session"] != session_id:
                     connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, current["session"]))
-                self.invalidate_inventory(connection, place, "Observer started a fresh snapshot")
+                self.invalidate_inventory(connection, place, "Observer started a fresh snapshot", keep_queue=bool(
+                    current and current["session"] == session_id and current["protocol_version"] == protocol_version == 3))
                 # A client snapshot ID can be absent or reused after a reset in the same epoch.
                 inventory_id = secrets.token_hex(16)
                 connection.execute("""INSERT OR REPLACE INTO sessions(
@@ -1835,7 +1864,7 @@ class Workspace(LiveSync):
                 self._end_session(connection, place, current, unloaded=unloaded)
                 return reply({"ok": True})
             if not current or current["session"] != session_id:
-                if endpoint == "/operation/result":
+                if endpoint in ("/operation/result", "/operation/results"):
                     return reply({"ok": True, "terminal": True, "snapshot_required": True})
                 raise ValueError("Observer must start a new complete snapshot")
             if current["unloaded"] or (not current["heartbeat"] and self._retired(connection, place, session_id)):
@@ -1918,6 +1947,7 @@ class Workspace(LiveSync):
                 else:
                     for record in normalized:
                         self.apply_record(connection, place, record, snapshot=True, prevalidated=True)
+                self._requeue(connection, place, current)
                 connection.execute("UPDATE sessions SET complete=1,last_snapshot=? WHERE place=?", (time.time(), place))
                 connection.execute("DELETE FROM staging WHERE place=?", (place,))
                 self.event(connection, place, None, "snapshot", {"scripts": received})
@@ -1937,36 +1967,7 @@ class Workspace(LiveSync):
                 pause = self.outbound_pause(connection, place)
                 restart_required = current["protocol_version"] < self.config.get("minimum_observer_protocol", 1)
                 if current["complete"] and mode == "Edit" and not pause["paused"] and not restart_required:
-                    row = connection.execute("SELECT * FROM operations WHERE place=? AND session=? AND epoch=? AND state='queued' ORDER BY created LIMIT 1",
-                                             (place, session_id, current["epoch"])).fetchone()
-                    if row and not durable:
-                        raise DeliveryNeedsSync()
-                    if row:
-                        job = dict(row)
-                        try:
-                            guid = _delivery_guid(connection, row)
-                        except ValueError:
-                            connection.execute("UPDATE operations SET state='rejected',completed_at=?,result=? WHERE id=?",
-                                               (time.time(), json.dumps({"write_attempted": False,
-                                                "message": "Script identity or baseline changed"}), row["id"]))
-                            job = None
-                    if row and job is not None:
-                        large = len(json.dumps(job, ensure_ascii=False).encode()) > 600000
-                        if large and payload.get("operation_chunks") is not True:
-                            transport_issues.append(row["path"] + ": Reopen Studio to load the installed plugin with large-source support")
-                        elif row["created"] < time.time() - OPERATION_TIMEOUT_SECONDS:
-                            connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE id=?",
-                                               (time.time(), json.dumps({"delivery": "not_delivered", "error": "Queue deadline elapsed"}), row["id"]))
-                        else:
-                            if large:
-                                serialized = json.dumps({"baseline": row["baseline"], "source": row["source"]}, ensure_ascii=False)
-                                job = {key: row[key] for key in ("id", "path", "instance_id")}
-                                job["chunks"] = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
-                            if guid:
-                                job.update(script_guid=guid, session=session_id, epoch=current["epoch"])
-                            jobs.append(job)
-                            connection.execute("UPDATE operations SET state='delivered',delivered_at=?,activity_at=? WHERE id=?",
-                                               (time.time(), time.time(), row["id"]))
+                    jobs, transport_issues = self._hand_out(connection, place, current, payload, durable)
                 exports = []
                 if current["complete"] and mode == "Edit" and not restart_required and payload.get("package_exports") is True:
                     now = time.time()
@@ -2008,38 +2009,16 @@ class Workspace(LiveSync):
                 return reply({"id": payload["id"], "position": position, "total": total,
                         "text": serialized[offset:offset + OPERATION_CHUNK_CHARACTERS]})
             if endpoint == "/operation/result":
-                operation = connection.execute("SELECT * FROM operations WHERE id=? AND place=? AND session=?",
-                                               (payload["id"], place, session_id)).fetchone()
-                if not operation or operation["state"] not in ("delivered", "uncertain", "applied", "rejected", "expired"):
-                    return reply({"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])})
-                if "~g" in operation["path"] and operation["epoch"] != current["epoch"]:
-                    return reply({"ok": True, "terminal": True, "snapshot_required": True})
-                if operation["state"] == "expired" and (json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced") or not operation["delivered_at"]):
-                    return reply({"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])})
-                outcome = payload["outcome"]
-                if outcome not in ("applied", "rejected"):
-                    raise ValueError("Invalid operation outcome")
-                if operation["state"] in ("applied", "rejected"):
-                    if operation["state"] != outcome:
-                        self.invalidate_inventory(connection, place, "Conflicting terminal result needs a fresh snapshot")
-                        return reply({"ok": True, "terminal": True, "state": operation["state"], "snapshot_required": True})
-                    return reply({"ok": True})
-                details = payload.get("details", {})
-                if not isinstance(details, dict):
-                    raise ValueError("Operation details must be an object")
-                connection.execute("UPDATE operations SET state=?,result=?,completed_at=? WHERE id=?",
-                                   (outcome, json.dumps(details), time.time(), operation["id"]))
-                if outcome == "applied":
-                    self.advance_operation_base(connection, operation)
-                    remote = connection.execute("SELECT source,metadata FROM scripts WHERE place=? AND path=?", (place, operation["path"])).fetchone()
-                    metadata = json.loads(remote["metadata"]) if remote else {}
-                    if (remote and remote["source"] == operation["source"] and not metadata.get("ambiguous")
-                            and metadata.get("instance_id") == operation["instance_id"]):
-                        details.update({"observed_sha256": operation["source_hash"] or digest(operation["source"]),
-                                        "observed_at": time.time()})
-                        connection.execute("UPDATE operations SET observed=1,result=? WHERE id=?", (json.dumps(details), operation["id"]))
-                self.event(connection, place, operation["path"], outcome, {"operation": operation["id"]})
-                return reply({"ok": True})
+                return reply(self._settle_operation(connection, place, current, payload))
+            if endpoint == "/operation/results":
+                results = payload["results"]
+                if (not isinstance(results, list) or not 1 <= len(results) <= OPERATION_BATCH
+                        or not all(isinstance(result, dict) for result in results)):
+                    raise ValueError("Invalid operation results")
+                settled = [dict(self._settle_operation(connection, place, current, result), id=result["id"])
+                           for result in results]
+                return reply({"ok": True, "terminal": True, "results": settled,
+                              "snapshot_required": any(answer.get("snapshot_required") for answer in settled)})
             if endpoint == "/package/chunk":
                 export = connection.execute("SELECT * FROM package_exports WHERE id=? AND place=?", (payload.get("id"), place)).fetchone()
                 if not export or export["state"] != "delivered":
@@ -2084,6 +2063,111 @@ class Workspace(LiveSync):
                     connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
                 return reply({"ok": True, "received": received})
             raise ValueError("Unknown endpoint")
+
+    def _hand_out(self, connection, place, current, payload, durable):
+        """The queued operations this heartbeat takes, in order and recorded as delivered, and the reasons
+        some cannot leave."""
+        limit = payload.get("operation_limit", 1)
+        if type(limit) is not int or not 1 <= limit <= OPERATION_BATCH:
+            raise ValueError("Invalid operation limit")
+        queued = connection.execute("""SELECT id FROM operations WHERE place=? AND session=? AND epoch=? AND state='queued'
+            ORDER BY created,rowid LIMIT 64""", (place, current["session"], current["epoch"])).fetchall()
+        if queued and not durable:
+            raise DeliveryNeedsSync()
+        jobs, issues, size = [], [], 0
+
+        def close(row, state, result):
+            connection.execute("UPDATE operations SET state=?,completed_at=?,result=? WHERE id=?",
+                               (state, time.time(), json.dumps(result), row["id"]))
+
+        for identifier, in queued:
+            if len(jobs) == limit:
+                break
+            row = connection.execute("SELECT * FROM operations WHERE id=?", (identifier,)).fetchone()
+            try:
+                guid = _delivery_guid(connection, row)
+            except ValueError:
+                close(row, "rejected", {"write_attempted": False, "message": "Script identity or baseline changed"})
+                continue
+            job = dict(row)
+            depends_on = json.loads(job.pop("depends_on"))
+            length = len(json.dumps(job, ensure_ascii=False).encode())
+            large = length > OPERATION_BATCH_BYTES
+            if large and payload.get("operation_chunks") is not True:
+                issues.append(row["path"] + ": Reopen Studio to load the installed plugin with large-source support")
+                continue
+            if row["created"] < time.time() - OPERATION_TIMEOUT_SECONDS:
+                close(row, "expired", {"delivery": "not_delivered", "error": "Queue deadline elapsed"})
+                continue
+            handed = {earlier["id"] for earlier in jobs}
+            after = [earlier for earlier in depends_on if earlier in handed]
+            states = {self._operation_state(connection, earlier) for earlier in depends_on if earlier not in handed}
+            if states - {"applied", "queued", "delivered", "uncertain"}:
+                close(row, "rejected", {"write_attempted": False, "code": "dependency_failed",
+                                        "message": "A required module was not applied"})
+                continue
+            if states - {"applied"}:
+                continue
+            if jobs and size + length > OPERATION_BATCH_BYTES:
+                break
+            if large:
+                serialized = json.dumps({"baseline": row["baseline"], "source": row["source"]}, ensure_ascii=False)
+                job = {key: row[key] for key in ("id", "path", "instance_id")}
+                job["chunks"] = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
+            if guid:
+                job.update(script_guid=guid, session=current["session"], epoch=current["epoch"])
+            if after:
+                job["after"] = after
+            jobs.append(job)
+            size += length
+            connection.execute("UPDATE operations SET state='delivered',delivered_at=?,activity_at=? WHERE id=?",
+                               (time.time(), time.time(), row["id"]))
+        return jobs, issues
+
+    @staticmethod
+    def _operation_state(connection, identifier):
+        row = connection.execute("SELECT state FROM operations WHERE id=?", (identifier,)).fetchone()
+        return row["state"] if row else "missing"
+
+    def _settle_operation(self, connection, place, current, reported):
+        """Records what the observer reports about one operation, and returns the answer for it."""
+        operation = connection.execute("SELECT * FROM operations WHERE id=? AND place=? AND session=?",
+                                       (reported["id"], place, current["session"])).fetchone()
+        if not operation or operation["state"] not in ("delivered", "uncertain", "applied", "rejected", "expired"):
+            return {"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])}
+        if "~g" in operation["path"] and operation["epoch"] != current["epoch"]:
+            return {"ok": True, "terminal": True, "snapshot_required": True}
+        if operation["state"] == "expired" and (json.loads(operation["result"]).get("delivery") in ("not_delivered", "epoch_fenced")
+                                                or not operation["delivered_at"]):
+            return {"ok": True, "terminal": True, "snapshot_required": not bool(current["complete"])}
+        outcome = reported["outcome"]
+        if outcome not in ("applied", "rejected"):
+            raise ValueError("Invalid operation outcome")
+        if operation["state"] in ("applied", "rejected"):
+            if operation["state"] != outcome:
+                self.invalidate_inventory(connection, place, "Conflicting terminal result needs a fresh snapshot")
+                return {"ok": True, "terminal": True, "state": operation["state"], "snapshot_required": True}
+            return {"ok": True}
+        details = reported.get("details", {})
+        if not isinstance(details, dict):
+            raise ValueError("Operation details must be an object")
+        now = time.time()
+        connection.execute("UPDATE operations SET state=?,result=?,completed_at=? WHERE id=?",
+                           (outcome, json.dumps(details), now, operation["id"]))
+        # The rest of the same batch is still being applied, one file after the other.
+        connection.execute("UPDATE operations SET activity_at=? WHERE place=? AND session=? AND epoch=? AND state='delivered'",
+                           (now, place, current["session"], current["epoch"]))
+        if outcome == "applied":
+            self.advance_operation_base(connection, operation)
+            remote = connection.execute("SELECT source,metadata FROM scripts WHERE place=? AND path=?", (place, operation["path"])).fetchone()
+            metadata = json.loads(remote["metadata"]) if remote else {}
+            if (remote and remote["source"] == operation["source"] and not metadata.get("ambiguous")
+                    and metadata.get("instance_id") == operation["instance_id"]):
+                details.update({"observed_sha256": operation["source_hash"] or digest(operation["source"]),
+                                "observed_at": time.time()})
+                connection.execute("UPDATE operations SET observed=1,result=? WHERE id=?", (json.dumps(details), operation["id"]))
+        self.event(connection, place, operation["path"], outcome, {"operation": operation["id"]})
+        return {"ok": True}
 
     def _readiness(self, connection, place):
         session = connection.execute("""
@@ -2557,9 +2641,10 @@ class Workspace(LiveSync):
                 raise
             if automatic:
                 held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
-                pending = connection.execute("SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered')", (place,)).fetchone()
+                pending = connection.execute("SELECT count(*) FROM operations WHERE place=? AND state IN ('queued','delivered')",
+                                             (place,)).fetchone()[0]
                 blocked = connection.execute("SELECT 1 FROM autosync WHERE place=? AND path=? AND state='blocked'", (place, path)).fetchone()
-                if held or pending or blocked:
+                if held or blocked or pending >= (OPERATION_BATCH if self._batches(session) else 1):
                     return {"state": "waiting"}
             existing = connection.execute("""SELECT id,state,observed FROM operations WHERE place=? AND path=? AND
                 (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))""", (place, path)).fetchone()
@@ -2622,12 +2707,16 @@ class Workspace(LiveSync):
                 for table in ("leases", "deferred_edits"):
                     connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
                 return {"state": "unchanged", "confirmed_sha256": record["hash"]}
+            depends_on = []
             if not ignore_requires and self.config.get("sync_hold_dependents", True):
                 # Read in this transaction, so the answer and the queued operation see one index state.
                 hold = self._required_hold(connection, place, path, source=content)
                 if hold and automatic:
-                    return {"state": "held", "module": hold[1]}
-                if hold:
+                    if hold[0] == "waiting" and self._batches(session):
+                        depends_on = self._queued_modules(connection, session, path, content)
+                    if not depends_on:
+                        return {"state": "held", "module": hold[1]}
+                elif hold:
                     pending = hold[0] == "waiting"
                     reason = (f"This file requires {hold[1]}, whose local edit has not reached the place yet: apply "
                               f"{hold[1]}, wait for its confirmation and apply this file again" if pending
@@ -2660,9 +2749,10 @@ class Workspace(LiveSync):
                 self.set_file_base(connection, place, path, local if source is not None else baseline,
                                    session["session"], metadata["instance_id"])
             self.event(connection, place, path, "queued", event)
-            connection.execute("INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created,epoch,local_base_hash,source_hash) VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?)",
+            connection.execute("""INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created,epoch,
+                    local_base_hash,source_hash,depends_on) VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                                (operation, place, session["session"], path, metadata["instance_id"], baseline, content, time.time(), session["epoch"],
-                                digest(local) if source is not None else None, content_hash))
+                                digest(local) if source is not None else None, content_hash, json.dumps(depends_on)))
             connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)",
                                (place, path, content_hash, time.time(), "queued", "Awaiting Studio confirmation", operation))
             # The same edit stays stored until the place shows it. Anything else stored for the file is obsolete.
@@ -2988,6 +3078,25 @@ class Workspace(LiveSync):
                 waiting = target
         return ("waiting", waiting, "") if waiting else None
 
+    def _batches(self, session):
+        return "operation_batch" in self.session_capabilities(session)
+
+    def _queued_modules(self, connection, session, path, source):
+        """The operations that carry every module edit `path` waits for; none while one is not on its way."""
+        place, found = session["place"], []
+        for target in self._requires(place, path, source):
+            if self._pending_module(connection, place, target) != "":
+                continue
+            if path < target and self._requires_back(connection, place, target, path):
+                continue  # as in _required_hold, this file goes first
+            row = connection.execute("""SELECT id,source FROM operations WHERE place=? AND path=? AND session=? AND epoch=?
+                AND (state IN ('queued','delivered') OR (state='applied' AND observed=0)) ORDER BY rowid DESC LIMIT 1""",
+                                     (place, target, session["session"], session["epoch"])).fetchone()
+            if not row or row["source"] != read_text(self.work_file(place, target)):
+                return []
+            found.append(row["id"])
+        return found
+
     @staticmethod
     def _blocked_detail(hold):
         return (f"Requires {hold[1]}, which {hold[2]}. Sent alone, this file would require a version the place "
@@ -3074,6 +3183,9 @@ class Workspace(LiveSync):
                         (file_identity["session"] != session["session"] or file_identity["instance_id"] != metadata.get("instance_id", "")))
                     if operation and operation["state"] == "rejected":
                         details = json.loads(operation["result"])
+                        if details.get("write_attempted") is False and details.get("code") == "dependency_failed":
+                            operation = None  # the module decides again whether this file can go
+                    if operation and operation["state"] == "rejected":
                         retryable = details.get("write_attempted") is False and details.get("code") in RETRYABLE_REJECTIONS
                         if retryable and session and session["complete"] and session["last_snapshot"] >= (operation["completed_at"] or now) and row["remote"] == operation["baseline"] and metadata.get("instance_id") == operation["instance_id"]:
                             operation = None
@@ -3130,18 +3242,34 @@ class Workspace(LiveSync):
             time.sleep(0)
         busy_places = set()
         holds = self._required_holds(candidates)
-        for place,path,observed_hash in candidates:
-            if place in busy_places or (place, path) in holds:
-                continue
-            try:
-                result = self.queue_apply(place,path,automatic=True,expected_hash=observed_hash)
-                if result["state"] in ("queued", "waiting", "disabled", "paused"):
-                    busy_places.add(place)
-            except WorkspaceUnavailable:
-                continue
-            except ValueError as error:
-                with self.lock, self.connect() as connection:
-                    connection.execute("UPDATE autosync SET state='blocked',detail=? WHERE place=? AND path=?", (str(error),place,path))
+        batching = set()
+        if candidates:
+            with self.connect() as connection:
+                batching = {row["place"] for row in connection.execute("SELECT * FROM sessions") if self._batches(row)}
+
+        def send(files):
+            queued = set()
+            for place,path,observed_hash in files:
+                if place in busy_places:
+                    continue
+                try:
+                    state = self.queue_apply(place,path,automatic=True,expected_hash=observed_hash)["state"]
+                    if state == "queued":
+                        queued.add((place, path))
+                    if state in ("waiting", "disabled", "paused") or state == "queued" and place not in batching:
+                        busy_places.add(place)
+                except WorkspaceUnavailable:
+                    continue
+                except ValueError as error:
+                    with self.lock, self.connect() as connection:
+                        connection.execute("UPDATE autosync SET state='blocked',detail=? WHERE place=? AND path=?", (str(error),place,path))
+            return queued
+
+        send([file for file in candidates if file[:2] not in holds])
+        # A file can travel with the modules it requires once their operations exist, so each round can free more.
+        waiting = [file for file in candidates if file[0] in batching and holds.get(file[:2], ("",))[0] == "waiting"][:64]
+        while waiting and (sent := send(waiting)):
+            waiting = [file for file in waiting if file[:2] not in sent]
         return settling
 
     @batch_paths
