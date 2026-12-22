@@ -28,7 +28,7 @@ description: Edit, hotfix, test or optimize Roblox game scripts in a StudioWorkf
 
 Inspect the loaded schema before using an option. An older connector can miss a field that this page names.
 
-A server started with `--tools short`, as the Claude Code plugin does, shows 13 tools with an `action` instead. This skill and the server's answers use the longer names. `help(topic=NAME)` translates any of them and shows its fields.
+A server started with `--tools short` shows 13 tools with an `action` instead. This skill and the server's answers use the longer names. `help(topic=NAME)` translates any of them and shows its fields.
 
 | Short tool | Actions |
 |---|---|

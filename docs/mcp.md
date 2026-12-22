@@ -50,11 +50,30 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 
 ### The short list
 
-The table above names 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. The Claude Code plugin does this.
+The table above names 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
 
 - Most take an `action`, and each action is one of the 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
-- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 43 names as before, so an installed skill, a permission rule or a script that uses them keeps working. After you switch, a client's permission rules need the new names.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 43 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
+
+#### Rules to redo for the short list
+
+A client matches permission rules, "always allow" answers and hooks by tool name. A `deny` rule or a hook that names `delete_instance` does nothing once the client calls `instances`, and no message says so. Before you turn the list on, move each rule from the names on the right to the one on the left:
+
+| Short tool | Rules saved for |
+| --- | --- |
+| `read` | `read`, `read_script`, `search`, `changes`, `place_diff`, `history`, `check_syntax` |
+| `edit` | `change`, `hold`, `apply`, `pause_sync`, `checkpoint` |
+| `sync` | `wait_synced`, `verify_sync`, `connect`, `disconnect` |
+| `instances` | `explorer`, `get_instance`, `find_instances`, `set_properties`, `create_instance`, `delete_instance`, `undo` |
+| `luau` | `live_luau`, `cloud_luau` |
+| `play` | `play_test`, `seed_assets` |
+| `studio` | `studio`, `studio_tools`, `studio_call` |
+| `place_file` | `rbxl_query` |
+| `cloud` | `experience`, `datastore`, `game_passes`, `developer_products`, `badges`, `bans`, `packages`, `publish_message` |
+| `admin` | `setup`, `update` |
+
+`status` and `console` keep their names. A rule by name covers every action of a short tool: allowing `instances` also allows its `delete`, and allowing `cloud` its writes. To tell them apart, use a hook that reads `action` in the arguments, or keep the longer names. In Claude Code the plugin's names start with `mcp__plugin_studioworkflow_studioworkflow__`. Set `STUDIOWORKFLOW_TOOLS=short` in the environment it starts from to turn the list on.
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 

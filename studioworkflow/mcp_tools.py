@@ -2,7 +2,7 @@
 with the same fields and the same confirmations, and every older name still works in tools/call.
 
 A client only calls what it is shown, so the short list goes to the ones that ask for it with `--tools short`. The
-Claude Code plugin does, since it ships the skill that knows these names."""
+Claude Code plugin does not: permission rules saved with the older names would stop matching without a word."""
 
 from __future__ import annotations
 

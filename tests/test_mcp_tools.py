@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import tempfile
 import threading
 import unittest
@@ -69,6 +70,15 @@ class ShortListTests(unittest.TestCase):
         for tool, (_, _, fields) in mcp.TOOLS.items():
             for action in fields.get("action", {}).get("enum", ()):
                 self.assertIn((tool, action), reached)
+
+    def test_the_documentation_names_every_rule_to_redo(self):
+        page = (Path(__file__).resolve().parents[1] / "docs/mcp.md").read_text(encoding="utf-8")
+        section = page.split("#### Rules to redo for the short list", 1)[1].split("\n## ", 1)[0]
+        rows = {row.split("|")[1].strip(" `"): set(re.findall(r"`(\w+)`", row.split("|")[2]))
+                for row in section.splitlines() if row.startswith("| `")}
+        moved = {name: {tool for tool, _ in actions.values()} | ({"read"} if name == "read" else set())
+                 for name, (_, _, actions) in mcp_tools.SHORT.items() if actions}
+        self.assertEqual(rows, moved)
 
     def test_an_older_call_is_never_changed(self):
         for name in mcp.TOOLS:

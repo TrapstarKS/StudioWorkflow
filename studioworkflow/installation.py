@@ -320,8 +320,8 @@ def claude_plugin(output=None, *, install=False, config_dirs=()):
     plugin = output / "plugins" / "studioworkflow"
     contents = {**{f"skills/studioworkflow/{name}": text for name, text in _skill_files().items()},
                 "commands/setup.md": (PACKAGE_ROOT / "claude/setup.md").read_text(encoding="utf-8")}
-    server = {"mcpServers": {"studioworkflow": {"command": sys.executable,
-                                                "args": ["-m", "studioworkflow.mcp", "--tools", "short"]}}}
+    # Saved deny rules and hooks name the longer tools, so the short list stays the user's choice.
+    server = {"mcpServers": {"studioworkflow": {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]}}}
     # Claude Code caches plugins by version, so the version includes a digest of the contents.
     digest = hashlib.sha256(json.dumps([contents, server], sort_keys=True).encode("utf-8")).hexdigest()[:10]
     version = f"{__version__}+{digest}"
