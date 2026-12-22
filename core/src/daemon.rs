@@ -105,7 +105,7 @@ impl Drop for Reservation {
 
 impl Daemon {
     async fn register(&self, mut data: Value) -> Value {
-        if data["init"]["code"]["fingerprint"] != self.fingerprint.as_str()
+        if self.pool.outdated() || data["init"]["code"]["fingerprint"] != self.fingerprint.as_str()
             || data["package"].as_str().map(Path::new) != Some(self.opts.package.as_path())
         {
             return json!({"ok":false,"reason":"daemon_outdated"});

@@ -1,7 +1,7 @@
 """No installed services, real user state, Studio or task scheduler."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -341,9 +341,9 @@ class Daemon(Fixture):
                         child.kill()
                         child.wait()
 
-    def stop(self, ws):
+    def stop(self, ws, timeout=9):
         supervisor.request_stop(ws.state / "supervisor.stop", ws.config["installation_id"])
-        end = time.monotonic() + 9
+        end = time.monotonic() + timeout
         while installation._supervisor_running(ws) and time.monotonic() < end:
             time.sleep(0.025)
         self.assertFalse(bridge_ports.bridge_locked(ws))
@@ -455,6 +455,27 @@ class Daemon(Fixture):
         self.assertEqual(first, self.register(self.ws))
         self.assertEqual(self.start.call_count, 1)
 
+    def test_slow_close_keeps_the_shared_helper_serving_another_game(self):
+        second = self.workspace("second")
+        for ws in (self.ws, second):
+            self.register(ws)
+            self.assertEqual(self.http(ws)[0], 200)
+        (self.ws.state / "slow-close").touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # Allow one 5 s safety poll if the filesystem notification is missed.
+            stopped = pool.submit(self.stop, self.ws, timeout=14)
+            closing = self.ws.state / "closing"
+            deadline = time.monotonic() + 7
+            while not closing.exists() and time.monotonic() < deadline:
+                time.sleep(0.025)
+            self.assertTrue(closing.exists())
+            self.assertEqual(self.http(second)[0], 200)
+            self.assertFalse(stopped.done())
+            stopped.result(timeout=14)
+        self.assertTrue((self.ws.state / "finished-close").exists())
+        self.assertEqual(self.http(second)[0], 200)
+        self.assertEqual(self.start.call_count, 1)
+
     def test_update_retires_only_an_idle_daemon_and_checks_again_at_registration(self):
         self.register(self.ws)
         other = self.workspace("later")
@@ -473,6 +494,32 @@ class Daemon(Fixture):
         self.register(other)
         self.assertEqual(self.children[0].wait(timeout=8), 0)
         self.assertEqual(self.start.call_count, 2)
+
+    def test_changed_package_releases_only_the_stale_listener_for_python(self):
+        self.register(self.ws)
+        self.assertEqual(self.http(self.ws)[0], 200)
+        other = self.workspace("other")
+        self.listeners.append(other)
+        selected, started = supervisor._select_core(other)
+        self.assertEqual(selected, "rust")
+        (self.package / "updated").touch()
+        try:
+            code, _ = self.http(other)
+        except (ConnectionError, IncompleteRead):
+            pass  # The listener can close before its response reaches the socket.
+        else:
+            self.assertEqual(code, 503)
+        deadline = time.monotonic() + 5
+        while installation._supervisor_running(other) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.assertFalse(bridge_ports.bridge_locked(other))
+        heartbeat = json.loads((other.state / "supervisor.heartbeat").read_text())
+        self.assertEqual((heartbeat["state"], heartbeat["reason"]), ("stopped", "supervisor_error"))
+        self.assertFalse(supervisor._requested_shutdown(other, started))
+        self.assertEqual(supervisor._select_core(other, lost=started), ("python", None))
+        self.assertEqual(supervisor.core_status(other)["reason"], "daemon_outdated")
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.assertEqual(self.start.call_count, 1)
 
     def test_lazy_helper_rejects_a_changed_place_binding(self):
         self.register(self.ws)

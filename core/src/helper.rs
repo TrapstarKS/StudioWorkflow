@@ -6,13 +6,25 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Pending {
     closed: bool,
-    replies: HashMap<u64, mpsc::Sender<Reply>>,
+    replies: HashMap<u64, (PathBuf, mpsc::Sender<Reply>)>,
+}
+
+impl Pending {
+    fn can_abort(&self, id: u64, action: &str) -> bool {
+        // A timed-out caller can still have a transaction in Python until its reply arrives.
+        let Some((root, _)) = self.replies.get(&id) else { return false };
+        // Studio broker calls have no workspace identity. Treat each as a separate owner.
+        action != "close" && self.replies.iter().all(|(other, (owner, _))| {
+            *other == id || (!root.as_os_str().is_empty() && owner == root)
+        })
+    }
 }
 
 type Replies = Arc<Mutex<Pending>>;
@@ -78,7 +90,7 @@ impl Helper {
                 let Ok(mut response) = serde_json::from_str::<Value>(&line) else { break };
                 let (Some(id), Some(status @ 200..=599)) =
                     (response["id"].as_u64(), response["status"].as_u64()) else { break };
-                if let Some(tx) = replies.lock().unwrap().replies.remove(&id) {
+                if let Some((_, tx)) = replies.lock().unwrap().replies.remove(&id) {
                     let _ = tx.send((status as u16, response["body"].take()));
                 }
                 line.clear();
@@ -102,7 +114,7 @@ impl Helper {
         if state.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        state.replies.insert(self.next, tx);
+        state.replies.insert(self.next, (root.to_owned(), tx));
         if self.requests.as_ref().unwrap().try_send(packet).is_err() {
             state.replies.remove(&self.next);
             return Err(io::ErrorKind::WouldBlock.into());
@@ -123,11 +135,16 @@ impl Helper {
 pub struct Pool {
     opts: Arc<Options>,
     process: Arc<Mutex<Option<Helper>>>,
+    outdated: Arc<AtomicBool>,
 }
 
 impl Pool {
     pub fn new(opts: &Options) -> Self {
-        Self { opts: Arc::new(opts.clone()), process: Arc::default() }
+        Self { opts: Arc::new(opts.clone()), process: Arc::default(), outdated: Arc::default() }
+    }
+
+    pub fn outdated(&self) -> bool {
+        self.outdated.load(Ordering::Acquire)
     }
 
     pub fn note_busy(&self, root: &Path, payload: &Value) {
@@ -140,7 +157,7 @@ impl Pool {
     }
 
     pub fn call(&self, root: &Path, request: &Value) -> io::Result<Reply> {
-        let (rx, generation) = {
+        let (rx, id, generation) = {
             let mut state = self.process.lock().unwrap();
             if let Some(helper) = state.as_mut() {
                 if helper.child.try_wait()?.is_some() || helper.pending.lock().unwrap().closed {
@@ -154,28 +171,36 @@ impl Pool {
                 *state = Some(Helper::start(&self.opts)?);
             }
             let h = state.as_mut().unwrap();
-            (h.enqueue(root, request)?, h.pending.clone())
+            (h.enqueue(root, request)?, h.next, h.pending.clone())
         };
-        let timeout = match request["action"].as_str() {
-            Some("/snapshot/finish") => 120,
-            Some("studio") => 135,
-            Some("close") => 5,
+        let action = request["action"].as_str().unwrap_or_default();
+        let timeout = match action {
+            "/snapshot/finish" => 120,
+            "studio" => 135,
+            "close" => 30,
             _ => 15,
         };
         match rx.recv_timeout(Duration::from_secs(timeout)) {
-            Ok(reply) => Ok(reply),
-            Err(_) => {
-                // Never resend. The transaction might have committed before the pipe broke.
-                self.abort(&generation);
-                Err(io::ErrorKind::BrokenPipe.into())
+            Ok(reply) => {
+                // A supervisor started before the update can still have the old fingerprint cached.
+                if reply.0 == 410 {
+                    self.outdated.store(true, Ordering::Release);
+                }
+                Ok(reply)
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Never resend. The transaction might have committed before the pipe broke.
+                self.abort_if_exclusive(&generation, id, action);
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
 
-    fn abort(&self, generation: &Replies) {
+    fn abort_if_exclusive(&self, generation: &Replies, id: u64, action: &str) {
         let mut state = self.process.lock().unwrap();
         if let Some(h) = state.as_mut() {
-            if Arc::ptr_eq(&h.pending, generation) {
+            if Arc::ptr_eq(&h.pending, generation) && generation.lock().unwrap().can_abort(id, action) {
                 let _ = h.child.kill();
                 state.take();
             }
@@ -198,5 +223,31 @@ impl Pool {
                 state.take();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deadline_cannot_interrupt_another_game_or_kill_on_close() {
+        let a = Path::new("first");
+        let b = Path::new("second");
+        let mut pending = Pending::default();
+        pending.replies.insert(1, (a.to_owned(), mpsc::channel().0));
+        assert!(!pending.can_abort(1, "close"));
+        assert!(pending.can_abort(1, "/health"));
+        pending.replies.insert(2, (b.to_owned(), mpsc::channel().0));
+        assert!(!pending.can_abort(1, "/health"));
+        assert!(!pending.can_abort(2, "/snapshot/finish"));
+        pending.replies.remove(&2);
+        assert!(!pending.can_abort(2, "/snapshot/finish"));
+        assert!(pending.can_abort(1, "/health"));
+        pending.replies.insert(3, (PathBuf::new(), mpsc::channel().0));
+        assert!(!pending.can_abort(1, "/health"));
+        pending.replies.remove(&1);
+        pending.replies.insert(4, (PathBuf::new(), mpsc::channel().0));
+        assert!(!pending.can_abort(3, "studio"));
     }
 }

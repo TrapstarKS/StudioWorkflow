@@ -308,6 +308,21 @@ exec(Path(__file__).read_bytes())
 from . import bridge, studio
 import atexit
 
+_identity = code_identity
+def code_identity():
+    identity = _identity()
+    if (Path.cwd() / "updated").exists():
+        identity["fingerprint"] = "replacement"
+    return identity
+
+_read = bridge.read_text
+def _read_locked(path):
+    if path.name == "Example.luau" and (Path.cwd() / "locked").exists():
+        raise PermissionError("editor still writing")
+    return _read(path)
+
+bridge.read_text = _read_locked
+
 def _linger():
     marker = Path.cwd() / "linger"
     if marker.exists():
@@ -349,6 +364,15 @@ _note = bridge.Workspace.note_busy_request
 _changes = bridge.Workspace.changes
 _answer = bridge.Workspace._wait_answer
 _status = bridge.Workspace._status
+_close = bridge.Workspace.close
+
+def _delayed_close(self):
+    if (self.state / 'slow-close').exists():
+        import time
+        (self.state / 'closing').touch()
+        time.sleep(5.5)
+        (self.state / 'finished-close').touch()
+    return _close(self)
 
 def _select(self, place):
     if (self.state / 'many').exists():
@@ -403,6 +427,7 @@ def _closed(self, place, session, epoch):
     (self.state / 'closed').write_text(f'{{place}} {{session}} {{epoch}}')
 
 bridge.Workspace.try_receive = _receive
+bridge.Workspace.close = _delayed_close
 bridge.Workspace.apply_snapshot = _apply
 bridge.Workspace.changes = _select
 bridge.Workspace._wait_answer = _wait
@@ -411,6 +436,43 @@ bridge.Workspace.note_busy_request = _note_busy
 bridge.Workspace.poll_probe = _probe
 bridge.Workspace.poll_closed = _closed
 """, encoding="utf-8")
+
+
+@unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
+class LockedSaveContracts(RustServer, unittest.TestCase):
+    auto_sync = True
+    request = URLContracts.request
+    snapshot = URLContracts.snapshot
+    post = URLContracts.post
+    record = URLContracts.record
+
+    def test_editor_unlock_without_a_second_save_retries_before_the_safety_scan(self):
+        self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        instrument_package(self.package)
+        URLContracts.setUp(self)
+        self.snapshot(protocol=3)
+        lock = self.package / "locked"
+        lock.touch()
+        atomic_write(self.workspace.work_file("main", self.path), "return 123")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.workspace.connect() as db:
+                if db.execute("SELECT 1 FROM autosync WHERE place='main' AND path=? AND state='blocked'",
+                              (self.path,)).fetchone():
+                    break
+            time.sleep(0.02)
+        else:
+            self.fail("the helper did not observe the locked file")
+        lock.unlink()  # Outside the watched workspace.
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            with self.workspace.connect() as db:
+                if db.execute("SELECT 1 FROM operations WHERE state='queued'").fetchone():
+                    break
+            time.sleep(0.02)
+        else:
+            self.fail("no retry before the safety scan")
+        self.assertEqual([op["source"] for op in self.post("/heartbeat", protocol=3)["operations"]], ["return 123"])
 
 
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
