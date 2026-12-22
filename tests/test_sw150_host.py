@@ -466,6 +466,9 @@ class Assets(unittest.TestCase):
     def test_capture_diagnostics_are_typed_and_legacy_frames_stay_unknown(self):
         for item in ({"waited_ms": True}, {"wait_timed_out": 1}, {"viewport_frames_not_rendered": -1},
                      {"viewport_frames": True}, {"viewport_frames": 2**32},
+                     {"fonts_replaced": True}, {"fonts_replaced": -1}, {"thumbnails_missing": 1},
+                     {"thumbnails_missing": [{"id": 0, "where": "Hud", "reason": "other"}]},
+                     {"thumbnails_missing": [{"id": 1, "where": "Hud", "reason": "other"}] * 33},
                      {"missing_visible": [{"id": 1, "where": "Hud", "reason": "arbitrary"}]},
                      {"missing_visible": [{"id": 1, "where": "Hud", "reason": "pending", "source": "private"}]}):
             with self.subTest(item=item), self.assertRaises(ValueError):
@@ -473,6 +476,16 @@ class Assets(unittest.TestCase):
         old = {"captures": [{"frame": 1}]}
         play_assets.capture_details({}, old, {})
         self.assertEqual(old, {"captures": [{"frame": 1}]})
+
+    def test_a_lost_thumbnail_or_font_is_told_and_fails_nothing(self):
+        shot = {"thumbnails_missing": [{"id": 7, "where": "Hud.Face", "reason": "other"},
+                                       {"id": 8, "where": "Hud.token", "reason": "other"}], "fonts_replaced": 2}
+        report, visual = {}, {"captures": [shot]}
+        play_assets.capture_details(report, visual, {})
+        self.assertEqual([row["where"] for row in shot["thumbnails_missing"]], ["Hud.Face", "(redacted)"])
+        self.assertEqual(shot["fonts_replaced"], 2)
+        self.assertNotIn("render_incomplete", visual)
+        self.assertEqual(report, {})
 
     def test_paged_asset_summary_keeps_budget_and_omits_large_samples(self):
         report = response()

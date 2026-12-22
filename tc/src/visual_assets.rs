@@ -527,9 +527,82 @@ pub(super) fn missing_visible(
     (rows, omitted, status)
 }
 
+/// The user or asset whose thumbnail a `rbxthumb://` content names.
+fn thumb_id(content: &str) -> Option<u64> {
+    let lower = content.trim().to_ascii_lowercase();
+    let id = lower.strip_prefix("rbxthumb://")?.split('&').find_map(|pair| pair.strip_prefix("id="))?;
+    id.parse().ok().filter(|id| (1..=i64::MAX as u64).contains(id))
+}
+
+/// Rows for the thumbnails the HUD shows inside `region` that could not be loaded. `state` tells
+/// where the GUI stands with a content. Apart from the asset rows: these ids are no assets of the
+/// place, and a player's picture that Roblox would not give does not fail a run.
+pub(super) fn lost_thumbs(
+    doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rect,
+    state: impl Fn(&str) -> Option<kiu_gui2d::ImageState>,
+) -> Vec<Value> {
+    use kiu_gui2d::ImageState::{Failed, StandIn};
+    let mut lost = BTreeMap::new();
+    for (&r, &bounds) in absolute {
+        let part = bounds.intersect(region);
+        if !part.is_positive()
+            || !(doc.is_a(r, "ImageLabel") || doc.is_a(r, "ImageButton"))
+            || flag(doc, r, "Visible") == Some(false)
+            || matches!(doc.get_prop(r, "ImageTransparency"), Some(Variant::Float32(t)) if t >= 1.)
+        {
+            continue;
+        }
+        let Some(content) = scene::content_of(&doc.dom, r, &["ImageContent", "Image"]) else { continue };
+        let Some(id) = thumb_id(&content) else { continue };
+        if !lost.contains_key(&id)
+            && matches!(state(&content), Some(Failed(_) | StandIn(_)))
+            && shown_part(doc, absolute, r, part).is_some()
+        {
+            lost.insert(id, r);
+        }
+    }
+    lost.into_iter().take(MAX_ROWS)
+        .map(|(id, r)| json!({ "id": id, "where": place(doc, r), "reason": "other" })).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_thumbnail_is_told_only_where_the_picture_shows_it() {
+        use kiu_core::InstanceBuilder;
+        use kiu_gui2d::ImageState;
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
+        let mut absolute = HashMap::new();
+        let mut add = |doc: &mut Doc, name: &str, uri: String, x: f32| {
+            let image = Variant::Content(rbx_types::Content::from_uri(uri));
+            let label = InstanceBuilder::new("ImageLabel").with_name(name).with_property("ImageContent", image);
+            let r = doc.insert_builder(label, gui);
+            absolute.insert(r, Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(8., 8.)));
+            r
+        };
+        let thumb = |id: u64| format!("rbxthumb://type=AvatarHeadShot&id={id}&w=150&h=150");
+        add(&mut doc, "Lost", thumb(11), 0.);
+        add(&mut doc, "Here", thumb(12), 10.);
+        add(&mut doc, "Away", thumb(13), 200.);
+        let clear = add(&mut doc, "Clear", thumb(14), 20.);
+        doc.set_prop(clear, "ImageTransparency", Some(Variant::Float32(1.)));
+        add(&mut doc, "Asset", "rbxassetid://15".into(), 30.);
+        let state = |content: &str| Some(match thumb_id(content) {
+            Some(12) => ImageState::Ready,
+            _ => ImageState::Failed("gone".into()),
+        });
+        let region = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 20.));
+        let rows = lost_thumbs(&doc, &absolute, region, state);
+        assert_eq!(rows, [json!({"id":11, "where":"Hud.Lost", "reason":"other"})]);
+        assert!(lost_thumbs(&doc, &absolute, region, |_| Some(ImageState::Loading)).is_empty());
+        assert_eq!(thumb_id("RBXTHUMB://id=7&type=Asset"), Some(7));
+        assert_eq!(thumb_id("rbxthumb://type=Asset&id=0"), None);
+        assert_eq!(thumb_id("rbxassetid://7"), None);
+    }
 
     #[test]
     fn visible_terrain_and_clothing_report_only_safe_details() {

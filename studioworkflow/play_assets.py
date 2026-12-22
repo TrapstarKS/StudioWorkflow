@@ -429,8 +429,15 @@ def capture_details(report, visual, request):
                 or type(frame.get("wait_timed_out", False)) is not bool
                 or type(frame.get("missing_visible_omitted", 0)) is not int
                 or not 0 <= frame.get("missing_visible_omitted", 0) <= 2**32 - 1
-                or not isinstance(rows, list) or len(rows) > MAX_ASSETS):
+                or not isinstance(rows, list) or len(rows) > MAX_ASSETS
+                or type(frame.get("fonts_replaced", 0)) is not int
+                or not 0 <= frame.get("fonts_replaced", 0) <= 2**32 - 1
+                or not isinstance(frame.get("thumbnails_missing", []), list)
+                or len(frame.get("thumbnails_missing", [])) > 32):
             raise ValueError("Invalid capture asset diagnostics")
+        # Users' pictures, not the place's assets: told, and no reason to fail the run.
+        for row in frame.get("thumbnails_missing", []):
+            _sample(row, visible=True)
         if "viewport_frames_not_rendered" in frame:
             viewports = max(viewports or 0, count)
         for row in rows:

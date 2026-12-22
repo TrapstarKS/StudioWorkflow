@@ -575,6 +575,7 @@ impl Session {
             let mut pixels = std::mem::take(&mut self.pixels);
             let reader = access.clone();
             let drain = std::mem::take(&mut first_draw);
+            let device = self.insets;
             let drawn = self.driver.draw(self.deadline, until, retried, || generation.discard(), move |slot, submit| {
                 let gpu = slot.as_mut().ok_or("missing GPU worker state")?;
                 picture.freeze(&mut gpu.scene, &reader)?;
@@ -599,10 +600,14 @@ impl Session {
                     return Err(kiu_render::GpuError::Lost.to_string());
                 }
                 let composed = gpu.compose(doc, view, area, size, &containers, &shot, until, video_time);
-                let (composed, read) = match composed {
+                let (mut composed, read) = match composed {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
                 };
+                // It lays the HUD out once more: not for each frame of a video.
+                if video_tick.is_none() && !composed.fonts_pending {
+                    composed.fonts_replaced = fonts_replaced(doc, &containers, area, device);
+                }
                 gpu.read_pixels(read, &mut pixels, limit)?;
                 gpu.frames.append_ids(&mut missing);
                 Ok(Ok((build, missing, composed, cam, gpu.stats(), pixels)))
@@ -633,7 +638,9 @@ impl Session {
         if self.incomplete_assets {
             missing["saved_assets"] = json!(true);
         }
-        let Composed { region, loading, held, fonts_pending, missing_visible, omitted, hud_assets } = composed;
+        let Composed {
+            region, loading, held, fonts_pending, missing_visible, omitted, hud_assets, lost_thumbs, fonts_replaced,
+        } = composed;
         let fonts_pending = fonts_pending || gpu.world_fonts_pending;
         hud_assets.append_ids(&mut missing);
         outfit.report(&mut missing);
@@ -692,6 +699,12 @@ impl Session {
             if omitted > 0 {
                 info["missing_visible_omitted"] = json!(omitted);
             }
+        }
+        if !lost_thumbs.is_empty() {
+            info["thumbnails_missing"] = Value::Array(lost_thumbs);
+        }
+        if fonts_replaced > 0 {
+            info["fonts_replaced"] = json!(fonts_replaced);
         }
         if wait.is_some() {
             // Only a wait the capture asked for is reported: it ends early once nothing can still arrive.
@@ -784,6 +797,8 @@ struct Composed {
     missing_visible: Vec<Value>,
     hud_assets: assets::Status,
     omitted: usize,
+    lost_thumbs: Vec<Value>,
+    fonts_replaced: usize,
 }
 
 struct Readback {
@@ -794,6 +809,18 @@ struct Readback {
 }
 
 // A pixel region of the scaled picture, in the points the HUD is laid out in.
+/// How many fonts the screen's text asks for and is drawn without, for good as far as the run knows.
+fn fonts_replaced(doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4]) -> usize {
+    use kiu_gui2d::{GuiInsets, TOPBAR_INSET, UiNeed, measure};
+    let insets = GuiInsets { top: TOPBAR_INSET, device };
+    kiu_gui2d::visible_ui(doc, containers, [area.width(), area.height()], insets).iter()
+        .filter(|used| match &used.need {
+            UiNeed::Font(face) => measure::font_use(face).state == measure::FontState::Replaced,
+            UiNeed::Image(_) => false,
+        })
+        .count()
+}
+
 fn points(region: [u32; 4], scale: f32) -> Rect {
     let [x, y, w, h] = region.map(|v| v as f32 / scale);
     Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
@@ -1316,6 +1343,11 @@ impl Gpu {
             let shown = assets::shown_images(doc, &absolute, points(region, scale));
             assets::missing_visible(doc, &shown, &self.textures)
         };
+        let lost_thumbs = if containers.is_empty() {
+            Vec::new()
+        } else {
+            assets::lost_thumbs(doc, &absolute, points(region, scale), |content| self.gui.image_state(content))
+        };
         let d = self.generation.device();
         let q = self.generation.queue();
         let [x, y, w, h] = region;
@@ -1391,7 +1423,9 @@ impl Gpu {
             },
         );
         buffers.push(enc.finish());
-        let composed = Composed { region, loading: pending, held, fonts_pending, missing_visible, omitted, hud_assets };
+        let composed = Composed {
+            region, loading: pending, held, fonts_pending, missing_visible, omitted, hud_assets, lost_thumbs, fonts_replaced: 0,
+        };
         Ok((composed, Readback { buffers, id, row, size: [w, h] }))
     }
 
@@ -1729,6 +1763,11 @@ mod tests {
         let mut undrawn = ready.clone();
         undrawn["viewport_frames_not_rendered"] = json!(2);
         assert!(complete(&undrawn));
+        // Told, and not a reason to refuse the picture.
+        let mut told = ready.clone();
+        told["thumbnails_missing"] = json!([{"id":7, "where":"Hud.Face", "reason":"other"}]);
+        told["fonts_replaced"] = json!(1);
+        assert!(complete(&told));
         assert_eq!(unrendered(&json!({"captures":[ready, undrawn, {"viewport_frames_not_rendered":1}]})), 2);
         assert_eq!(unrendered(&json!({"captures":[]})), 0);
         assert_eq!(unrendered(&Value::Null), 0);

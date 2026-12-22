@@ -1284,7 +1284,8 @@ def _short_visual(visual, folder):
         missing = shot.get("missing")
         missing = missing if isinstance(missing, dict) else {}
         for key in ("meshes", "textures", "pending", "loading", "saved_assets",
-                    "assets_pending", "ui_pending", "fonts_pending", "sky_missing"):
+                    "assets_pending", "ui_pending", "fonts_pending", "sky_missing",
+                    "fonts_replaced", "thumbnails_missing"):
             value = missing.get(key, shot.get(key))
             if value:
                 item = issues.setdefault(key, {"frames": 0, "samples": []})
