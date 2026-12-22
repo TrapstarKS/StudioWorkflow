@@ -232,6 +232,26 @@ class Requires(BatchCase):
         self.assertEqual(jobs[SECOND]["after"], [jobs[FIRST]["id"]])
         self.assertNotIn("after", jobs[THIRD])
 
+    def test_a_locked_module_holds_only_its_dependent_until_it_opens(self):
+        self.open()
+        self.save(FIRST, "return { value = 1 }\n")
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(THIRD, "return 'independent'\n")
+        locked, read = self.ws.work_file("main", FIRST), bridge.read_text
+
+        def refuse(path):
+            if path == locked:
+                raise PermissionError(13, "in use")
+            return read(path)
+
+        with patch.object(bridge, "read_text", side_effect=refuse):
+            self.ws.auto_sync()
+            self.assertEqual([job["path"] for job in self.fetch()], [THIRD])
+        self.ws.auto_sync(only={("main", FIRST)})
+        jobs = self.fetch()
+        self.assertEqual([job["path"] for job in jobs], [FIRST, SECOND])
+        self.assertEqual(jobs[1]["after"], [jobs[0]["id"]])
+
     def test_without_batches_the_dependent_waits_as_before(self):
         self.sources[SECOND] = "return require(script.Parent.First)\n"
         self.open(capabilities=["poll"])

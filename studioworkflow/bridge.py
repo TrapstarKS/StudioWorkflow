@@ -3170,12 +3170,14 @@ class Workspace(LiveSync):
         return cached[1]
 
     def _pending_module(self, connection, place, target):
-        """None when `target` has no local edit that the place lacks, or that cannot be told. Otherwise
-        "" while the edit is on its way, or the reason it is not."""
+        """None for an unknown target or no local edit. Otherwise "" while saving or sending, or the
+        reason the module is blocked."""
         try:
             local = read_text(self.work_file(place, target))
-        except (OSError, UnicodeError, ValueError):
-            return None
+        except (OSError, UnicodeError, ValueError) as error:
+            if not connection.execute("SELECT 1 FROM file_bases WHERE place=? AND path=?", (place, target)).fetchone():
+                return None
+            return "" if isinstance(error, OSError) else "cannot be read"
         if local is None:
             return None
         row = connection.execute("""SELECT s.source AS remote,b.source AS base,a.state,a.detail
@@ -3236,14 +3238,20 @@ class Workspace(LiveSync):
         """The operations that carry every module edit `path` waits for; none while one is not on its way."""
         place, found = session["place"], []
         for target in self._requires(place, path, source):
-            if self._pending_module(connection, place, target) != "":
+            why = self._pending_module(connection, place, target)
+            if why is None:
                 continue
+            if why:
+                return []
             if path < target and self._requires_back(connection, place, target, path):
                 continue  # as in _required_hold, this file goes first
             row = connection.execute("""SELECT id,source FROM operations WHERE place=? AND path=? AND session=? AND epoch=?
                 AND (state IN ('queued','delivered') OR (state='applied' AND observed=0)) ORDER BY rowid DESC LIMIT 1""",
                                      (place, target, session["session"], session["epoch"])).fetchone()
-            if not row or row["source"] != read_text(self.work_file(place, target)):
+            try:
+                if not row or row["source"] != read_text(self.work_file(place, target)):
+                    return []
+            except (OSError, UnicodeError, ValueError):
                 return []
             found.append(row["id"])
         return found
