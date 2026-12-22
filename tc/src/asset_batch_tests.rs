@@ -212,3 +212,98 @@ fn changing_account_between_request_and_reply_stops_every_download() {
     assert!(held(&broker.grants.ready).is_empty());
     assert_eq!(broker.fatal(), Some(CHANGED));
 }
+
+fn refused(items: &[Value], _: usize) -> (u16, Value) {
+    (200, Value::Array(items.iter().map(|item| error(item, 403)).collect()))
+}
+
+fn save(broker: &Broker<Server>) -> permissions::Snapshot {
+    let saved = Mutex::new(None);
+    broker.confirm().unwrap();
+    broker.save_permissions(&saved);
+    saved.into_inner().unwrap().unwrap()
+}
+
+#[test]
+fn only_the_same_verified_scope_can_reuse_unexpired_permissions() {
+    let home = Folder::new();
+    let other = Folder::new();
+    let first = home.open(7, Some(11), success);
+    assert_eq!(fetch(&first, &[1], soon()), [Ok(sound(1))]);
+    let second = home.open(7, Some(11), success);
+    second.restore_permissions(Some(save(&first))).unwrap();
+    assert_eq!(fetch(&second, &[1], soon()), [Ok(sound(1))]);
+    assert_eq!(second.access(true).grants, [0, 1, 0]);
+    assert_eq!(second.source.bodies.load(Ordering::SeqCst), 0);
+
+    for broker in [home.open(8, Some(11), refused), home.open(7, Some(12), refused),
+                   other.open(7, Some(11), refused), home.open(7, None, refused)] {
+        broker.restore_permissions(Some(save(&first))).unwrap();
+        assert!(held(&broker.grants.ready).is_empty());
+        assert_eq!(fetch(&broker, &[1], soon()), [Err(DENIED)]);
+        assert_eq!((broker.access(true).hits, broker.source.bodies.load(Ordering::SeqCst)), (0, 0));
+    }
+    let signed_out = home.open(7, Some(11), success);
+    signed_out.source.current.store(0, Ordering::SeqCst);
+    assert_eq!(signed_out.restore_permissions(Some(save(&first))), Err(CHANGED));
+    assert!(held(&signed_out.grants.ready).is_empty());
+    assert_eq!(fetch(&signed_out, &[1], soon()), [Err(CHANGED)]);
+    assert!(held(&signed_out.source.posts).is_empty());
+}
+
+#[test]
+fn withdrawn_or_expired_permissions_cannot_read_the_stored_body() {
+    let home = Folder::new();
+    let first = home.open(7, None, success);
+    assert_eq!(fetch(&first, &[1], soon()), [Ok(sound(1))]);
+    for renew in [true, false] {
+        let next = home.open(7, None, refused);
+        next.restore_permissions(Some(save(&first))).unwrap();
+        held(&next.grants.ready).get_mut(&1).unwrap().expires =
+            Instant::now() + if renew { Duration::from_secs(5) } else { Duration::ZERO };
+        if renew {
+            next.renew(soon());
+        }
+        assert_eq!(fetch(&next, &[1], soon()), [Err(DENIED)]);
+        assert!(held(&next.grants.ready).is_empty());
+        assert_eq!(next.access(true).read, 0);
+        assert_eq!(held(&next.source.posts).len(), 1);
+    }
+}
+
+#[test]
+fn renewal_extends_only_an_unchanged_hash_and_temporary_errors_keep_the_original_deadline() {
+    let home = Folder::new();
+    let first = home.open(7, None, success);
+    assert_eq!(fetch(&first, &[1, 2, 3], soon()), [Ok(sound(1)), Ok(sound(2)), Ok(sound(3))]);
+    let next = home.open(7, None, |items, _| {
+        let mut changed = ok(&items[1]);
+        changed["location"] = json!(format!("https://test.rbxcdn.com/{:032x}", 8));
+        (200, json!([ok(&items[0]), changed, error(&items[2], 503)]))
+    });
+    let expires = Instant::now() + Duration::from_secs(5);
+    for grant in held(&first.grants.ready).values_mut() {
+        grant.expires = expires;
+    }
+    next.restore_permissions(Some(save(&first))).unwrap();
+    assert!(next.grants.due.load(Ordering::Acquire));
+    next.renew(soon());
+    let ready = held(&next.grants.ready);
+    assert!(ready[&1].expires > expires);
+    assert!(!ready.contains_key(&2));
+    assert_eq!(ready[&3].expires, expires);
+    assert_eq!(next.source.bodies.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_lost_session_during_renewal_drops_every_ready_entry() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, success);
+    assert_eq!(fetch(&broker, &[1, 2], soon()), [Ok(sound(1)), Ok(sound(2))]);
+    held(&broker.grants.ready).get_mut(&1).unwrap().expires = Instant::now() + Duration::from_secs(5);
+    broker.source.switch_during_post = true;
+    broker.renew(soon());
+    assert_eq!(broker.fatal(), Some(CHANGED));
+    assert!(held(&broker.grants.ready).is_empty());
+    assert_eq!(broker.deliver(2), Err(CHANGED));
+}

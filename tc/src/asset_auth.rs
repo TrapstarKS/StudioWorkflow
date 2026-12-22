@@ -1,4 +1,4 @@
-//! Studio grants belong to one run. A warm hit can reuse the content name, never the signed URL.
+//! A verified session can reuse a short-lived content name, never the signed URL.
 #[path = "asset_cache.rs"]
 mod cache;
 #[path = "asset_select.rs"]
@@ -7,6 +7,8 @@ mod select;
 mod kind;
 #[path = "asset_batch.rs"]
 mod batch;
+#[path = "asset_permissions.rs"]
+mod permissions;
 #[cfg(test)]
 #[path = "asset_batch_tests.rs"]
 mod batch_tests;
@@ -326,6 +328,7 @@ fn status(code: u16) -> Checked<()> {
 struct Location {
     url: String,
     content: String,
+    expires: Instant,
 }
 
 impl std::fmt::Debug for Location {
@@ -387,7 +390,9 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
         url.push('?');
         url.push_str(query);
     }
-    Ok((Location { url, content: content.to_ascii_lowercase() }, actual))
+    Ok((Location {
+        url, content: content.to_ascii_lowercase(), expires: Instant::now() + permissions::TTL,
+    }, actual))
 }
 
 // No cookie, proxy or redirect: the signature reaches the validated host and nothing else.
@@ -823,16 +828,20 @@ impl Drop for Flight<'_> {
 
 // A grant is only useful with the entry its content name authenticates. The signed
 // URL dies with the download, so a missing or damaged entry needs another grant.
+#[derive(Clone)]
 struct Grant {
     expected: Option<Kind>,
     delivered: Kind,
     content: String,
+    expires: Instant,
 }
 
 #[derive(Default)]
 struct Grants {
     ready: Mutex<BTreeMap<u64, Grant>>,
     individual: AtomicBool,
+    renewing: AtomicBool,
+    due: AtomicBool,
     active: Mutex<BTreeSet<u64>>,
     changed: Condvar,
     calls: AtomicUsize,
@@ -1173,6 +1182,7 @@ impl<S: Source> Broker<S> {
         if denied.len() < MAX_ASSETS * 2 {
             denied.insert(source);
         }
+        held(&self.grants.ready).remove(&source);
     }
 
     fn granted(&self, source: u64, kind: Option<Kind>, until: Instant) -> batch::Answer {
@@ -1211,13 +1221,22 @@ impl<S: Source> Broker<S> {
         if let Some(Err(error)) = prepared {
             return Err(error);
         }
-        if let Some(grant) = held(&self.grants.ready).remove(&source)
-            && grant.expected == expected
         {
-            return Ok((grant, None));
+            let mut ready = held(&self.grants.ready);
+            if let Some(grant) = ready.get(&source) {
+                if grant.valid(expected) {
+                    return Ok((grant.clone(), None));
+                }
+                ready.remove(&source);
+            }
         }
-        let (found, delivered) = prepared.unwrap_or_else(|| self.granted(source, expected, until))?;
-        Ok((Grant { expected, delivered, content: found.content.clone() }, Some(found)))
+        let (found, delivered) = match prepared {
+            Some(Ok(answer)) if answer.0.expires > Instant::now() => answer,
+            _ => self.granted(source, expected, until)?,
+        };
+        Ok((Grant {
+            expected, delivered, content: found.content.clone(), expires: found.expires,
+        }, Some(found)))
     }
 
     fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace,
@@ -1274,12 +1293,10 @@ impl<S: Source> Broker<S> {
                 Ok(data)
             });
             if matches!(read, Err(EVICTED)) {
+                held(&self.grants.ready).remove(&source);
                 continue;
             }
             let (data, hit) = read?;
-            if found.is_none() {
-                self.grants.hits.fetch_add(1, Ordering::Relaxed);
-            }
             if hit {
                 // A read of the private cache downloads nothing: it costs none of the budget.
                 held(&self.bytes).read += data.len();
@@ -1291,10 +1308,24 @@ impl<S: Source> Broker<S> {
             if let Some(error) = *live {
                 return Err(error);
             }
+            if grant.expires <= Instant::now() {
+                continue;
+            }
             if self.store.keeps() {
+                if held(&self.denied).contains(&source) {
+                    return Err(DENIED);
+                }
                 let mut ready = held(&self.grants.ready);
-                // Each static id can name at most one extra image.
-                if ready.len() < 2 * MAX_ASSETS {
+                if found.is_none() {
+                    // A renewal can withdraw the grant during a disk read.
+                    if !ready.get(&source).is_some_and(|now| now.matches(&grant)) {
+                        continue;
+                    }
+                    self.grants.hits.fetch_add(1, Ordering::Relaxed);
+                    if grant.due() {
+                        self.grants.due.store(true, Ordering::Release);
+                    }
+                } else if ready.len() < 2 * MAX_ASSETS {
                     ready.insert(source, grant);
                 }
             }
@@ -1319,7 +1350,7 @@ impl<S: Source> Broker<S> {
         outcomes.insert(id, outcome);
     }
 
-    /// One asset of the scope, granted in this request.
+    /// One asset of the scope with a valid grant.
     fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
         self.fetch(id, self.deadline.unwrap_or_else(|| Instant::now() + WINDOW))
     }
@@ -1777,6 +1808,9 @@ impl Live {
     /// written either way: a check that fails is returned for the run to carry beside its report.
     pub fn report(&self, result: &mut Value) -> Result<(), String> {
         let end = self.broker.confirm();
+        if end.is_ok() {
+            self.broker.save_permissions(&permissions::SAVED);
+        }
         let mut access = self.broker.access(true);
         access.evicted = self.broker.store.trim();
         access.report(result);
@@ -1790,8 +1824,11 @@ pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> 
     }
     let options = options(request)?;
     let scope = scope(doc, &options)?;
+    let saved = held(&permissions::SAVED).take();
     let (studio, store) = connect(file, &options)?;
     let broker = Arc::new(Broker::new(studio, store, scope, None).with(&options, true));
+    broker.restore_permissions(saved)?;
+    broker.schedule_renewal();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| CHANNEL)?;
     let address = listener.local_addr().map_err(|_| CHANNEL)?;
     let port = address.port();

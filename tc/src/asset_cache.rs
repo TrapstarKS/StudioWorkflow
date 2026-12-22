@@ -1,4 +1,4 @@
-//! Fixed-size workspace cache. Every lookup requires a grant from this run.
+//! Fixed-size workspace cache. Every lookup requires a current grant.
 #[path = "asset_broker.rs"]
 mod broker;
 pub(super) use broker::Permit;
@@ -295,6 +295,15 @@ impl Cache {
     /// Whether what is downloaded stays for a later request.
     pub(super) fn keeps(&self) -> bool {
         self.dir.is_some()
+    }
+
+    pub(super) fn permission_scope(&self) -> Option<blake3::Hash> {
+        if self.seed || self.policy != Policy::Use {
+            return None;
+        }
+        let mut scope = self.scope.clone();
+        scope.update(self.dir.as_ref()?.path.as_os_str().as_encoded_bytes());
+        Some(scope.finalize())
     }
 
     pub(super) fn label(&self) -> &'static str {

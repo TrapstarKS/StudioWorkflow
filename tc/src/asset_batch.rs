@@ -134,7 +134,7 @@ impl<S: Source> Broker<S> {
         answers
     }
 
-    fn permissions(&self, ids: &[u64], until: Instant, attempts: u32) -> Answers {
+    pub(super) fn permissions(&self, ids: &[u64], until: Instant, attempts: u32) -> Answers {
         let mut answers = self.query(ids, None, until, attempts);
         let refused: Vec<_> = ids.iter().copied().filter(|id| {
             answers.get(id).is_some_and(|answer| matches!(*answer, Err(DENIED)))
@@ -181,7 +181,7 @@ impl<S: Source> Broker<S> {
             let missing: Vec<_> = chunk.iter().copied().filter(|&id| {
                 self.refusal(id).is_none() && !self.scope.conflicts.contains(&id)
                     && !held(&self.denied).contains(&id)
-                    && !held(&self.grants.ready).contains_key(&id)
+                    && !held(&self.grants.ready).get(&id).is_some_and(|grant| grant.valid(self.expected(id)))
             }).collect();
             let prepared = Mutex::new(self.permissions(&missing, until, ATTEMPTS));
             let next = AtomicUsize::new(0);
