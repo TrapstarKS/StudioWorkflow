@@ -23,6 +23,11 @@ const THUMBNAILS: [&str; 13] = [
     "Asset", "Avatar", "AvatarBust", "AvatarHeadShot", "BadgeIcon", "BundleThumbnail", "FontFamily", "GameIcon", "GamePass",
     "GameThumbnail", "GroupIcon", "Look", "Outfit",
 ];
+/// A name with one of these can hold a credential. The host has the same list.
+const SECRETS: [&str; 13] = [
+    "roblosecurity", "bearer", "cookie", "apikey", "api_key", "api-key", "api key", "token", "signature", "secret", "password",
+    "credential", "authorization",
+];
 const FILES: [&str; 10] = ["json", "ttf", "otf", "png", "jpg", "jpeg", "bmp", "tga", "dds", "gif"];
 /// What a reason says, and the words a report has for it. The first comes before the rest: its text repeats a name.
 const REASONS: [(&str, &str); 14] = [
@@ -576,15 +581,32 @@ fn has_key(text: &str) -> bool {
         .any(|run| run.len() >= KEY && run.bytes().any(|b| b.is_ascii_digit()))
 }
 
-/// The path of an object, without the names that can hold an address or a key.
-fn public_place(doc: &Doc, r: Ref) -> String {
-    let public = |name: &str| {
-        !has_key(name) && name.chars().all(|c| {
-            !c.is_ascii() || c.is_ascii_control() || c.is_ascii_alphanumeric() || " _+~#?!(),'[]-".contains(c)
+/// Whether a report may repeat the name of an instance, which can have dots of its own.
+fn public_name(name: &str) -> bool {
+    let whole = name.replace('.', "_").to_ascii_lowercase();
+    !has_key(&whole)
+        && !SECRETS.iter().any(|word| whole.contains(word))
+        && name.chars().all(|c| {
+            !c.is_ascii() || c.is_ascii_control() || c.is_ascii_alphanumeric() || " ._+!(),'[]-".contains(c)
         })
-    };
-    let path = doc.full_name(r);
-    let names: Vec<&str> = path.split('.').map(|name| if public(name) { name } else { REDACTED }).collect();
+}
+
+/// The path of an object, without the names that can hold an address or a key. Each is judged before they are joined:
+/// split at its dots, what follows an address would look like the name of another object.
+fn public_place(doc: &Doc, r: Ref) -> String {
+    let root = doc.root();
+    let mut names = Vec::new();
+    let mut at = r;
+    // A cyclic or absurdly deep tree ends the walk instead of the capture.
+    while names.len() < 256
+        && at != root
+        && let Some(inst) = doc.get(at)
+    {
+        let name = inst.name.as_str();
+        names.push(if public_name(name) { name } else { REDACTED });
+        at = doc.parent_of(at);
+    }
+    names.reverse();
     let path = plain(&names.join("."));
     if path.trim().is_empty() { "PlayerGui".into() } else { path }
 }
@@ -822,6 +844,8 @@ mod tests {
         for (name, told) in [
             ("Row (2), new!", "Hud.Row (2), new!.Face"),
             ("Loja \u{e9}pica\n", "Hud.Loja \u{e9}pica .Face"),
+            ("v1.2 Panel", "Hud.v1.2 Panel.Face"),
+            ("icon.png", "Hud.icon.png.Face"),
             ("clip?signature=MARK", "Hud.(redacted).Face"),
             ("//cdn/clip?MARK", "Hud.(redacted).Face"),
             (long.as_str(), "Hud.(redacted).Face"),
@@ -830,8 +854,35 @@ mod tests {
             let face = doc.insert_builder(InstanceBuilder::new("ImageLabel").with_name("Face"), row);
             assert_eq!(public_place(&doc, face), told, "{name}");
         }
-        let deep = doc.insert_builder(InstanceBuilder::new("Frame").with_name("=.".repeat(MAX_WHERE)), gui);
-        assert_eq!(public_place(&doc, deep).chars().count(), MAX_WHERE);
+        let long = doc.insert_builder(InstanceBuilder::new("Frame").with_name("a.".repeat(MAX_WHERE)), gui);
+        assert_eq!(public_place(&doc, long).chars().count(), MAX_WHERE);
+    }
+
+    #[test]
+    fn no_part_of_a_private_name_with_dots_reaches_a_row() {
+        use kiu_core::InstanceBuilder;
+        use kiu_gui2d::{Undrawn, UndrawnKind};
+        for name in [
+            "clip?signature=v1.MARK", "?signature=v1.MARK", "clip.mp4?MARK", "clip.mp4?v1.MARK", "https://example.invalid/clip.MARK",
+            "Bearer MARK", "Bearer v1.MARK", "bearer.MARK", "Api.Key.MARK", "signature v1.MARK", "a.b=c.MARK",
+        ] {
+            let mut doc = Doc::new(kiu_core::io::new_place(true));
+            let root = doc.root();
+            let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name(name), root);
+            let row = doc.insert_builder(InstanceBuilder::new("Frame").with_name(name), gui);
+            let clip = doc.insert_builder(InstanceBuilder::new("VideoFrame").with_name("Clip"), row);
+            let lost = Undrawn {
+                kind: UndrawnKind::Video, asked: "https://example.invalid/clip".into(), owner: clip, screen: gui, others: 2,
+                reason: "videos are not played yet".into(), drawn: None,
+            };
+            let (rows, omitted) = missing_ui(&doc, vec![lost], |_| Fate::Here);
+            assert_eq!(rows, [json!({
+                "kind":"video", "asked":"a web address", "screen":"(redacted)", "where":"(redacted).(redacted).Clip",
+                "reason":"videos are not played", "others":2,
+            })], "{name}");
+            assert_eq!(omitted, 0);
+            assert!(!Value::Array(rows).to_string().contains("MARK"), "{name}");
+        }
     }
 
     #[test]

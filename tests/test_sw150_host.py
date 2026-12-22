@@ -491,7 +491,7 @@ class Assets(unittest.TestCase):
         report, visual = {}, {"captures": [shot]}
         play_assets.capture_details(report, visual, {})
         self.assertEqual(shot["missing_ui"][:2], [self.ui_row(), dict(font)])
-        self.assertEqual(shot["missing_ui"][2], self.ui_row(asked="(redacted)", where="Hud.(redacted)", reason="unknown"))
+        self.assertEqual(shot["missing_ui"][2], self.ui_row(asked="(redacted)", where="(redacted)", reason="unknown"))
         self.assertNotIn("render_incomplete", visual)
         self.assertEqual(report, {})
 
@@ -510,7 +510,8 @@ class Assets(unittest.TestCase):
                       "(redacted) 400", "an EditableImage"],
             "reason": sorted(play_assets.UI_REASONS) + ["HTTP 429", "cached: HTTP 403", "timeout", "outside", "unknown"],
             "drawn": ["its public thumbnail", "a plain bar", "SourceSansPro-Bold", "rbxassetid://9", "(redacted)"],
-            "where": ["PlayerGui.Hud.Row (2), new!", "PlayerGui.Loja épica.(redacted).Face", "PlayerGui"],
+            "where": ["PlayerGui.Hud.Row (2), new!", "PlayerGui.Loja épica.(redacted).Face", "PlayerGui",
+                      "PlayerGui.Hud.v1.2 Panel.icon.png", "PlayerGui.Api.Key"],
         }
         for key, texts in public.items():
             for text in texts:
@@ -533,27 +534,35 @@ class Assets(unittest.TestCase):
             with self.subTest(reason=text):
                 self.assertEqual(self.told(reason=text)["reason"], "unknown")
 
-    def test_the_interface_rows_leave_out_names_that_can_hold_an_address_or_a_key(self):
-        for name in ("clip?signature=MARK", "//cdn/clip?MARK", "https:MARK", "a1" * 16, "api_key", "MARK@host"):
+    PRIVATE_NAMES = ("clip?signature=v1.MARK", "?signature=v1.MARK", "clip.mp4?MARK", "clip.mp4?v1.MARK", "Bearer MARK",
+                     "Bearer v1.MARK", "bearer.MARK", "signature v1.MARK", "a.b=c.MARK", "clip?signature=MARK",
+                     "https://example.invalid/clip.MARK", "//cdn/clip?MARK", "https:MARK", "MARK@host", "MARK api_key",
+                     "MARK." + "a1" * 16)
+
+    def test_a_path_with_a_sign_of_an_address_or_a_key_is_hidden_whole(self):
+        for name in self.PRIVATE_NAMES:
             for key in ("screen", "where"):
                 with self.subTest(key=key, name=name):
-                    self.assertEqual(self.told(**{key: f"PlayerGui.{name}.Face"})[key], "PlayerGui.(redacted).Face")
-        row = self.ui_row(where="=." * 128)
-        for _ in range(2):  # A report checked again stays inside the limit.
-            play_assets.capture_details({}, {"captures": [{"missing_ui": [row]}]}, {})
-            self.assertEqual(len(row["where"]), 256)
+                    row = self.told(**{key: f"PlayerGui.{name}.Face"})
+                    self.assertEqual(row, self.ui_row(**{key: "(redacted)"}))
 
     def test_no_marked_text_of_the_interface_reaches_the_short_report_or_the_client(self):
         mark = "//example.invalid/clip?signature=MARK"
-        row = self.ui_row(kind="video", asked=mark, screen=mark, where=mark, reason=mark, drawn=mark)
-        shots = [{"frame": n, **({"missing_ui": [dict(row)]} if n == 1 else {})} for n in range(1, 10)]
-        visual = {"captures": shots}
-        play_assets.capture_details({}, visual, {})
-        short = playtest._short_visual(visual, "captures")
-        preview = mcp.play_preview({"ok": True, "visual": short})
-        self.assertIn("missing_ui", preview["visual"])
-        for report in (visual, short, preview):
-            self.assertNotIn("MARK", json.dumps(report))
+        rows = [self.ui_row(kind="video", asked=mark, screen=mark, where=mark, reason=mark, drawn=mark)]
+        rows += [self.ui_row(screen=f"PlayerGui.{name}", where=f"PlayerGui.{name}.Face")
+                 for name in self.PRIVATE_NAMES]
+        for row in rows:
+            with self.subTest(row=row):
+                shots = [{"frame": n, **({"missing_ui": [dict(row)]} if n == 1 else {})} for n in range(1, 10)]
+                visual = {"captures": shots}
+                play_assets.capture_details({}, visual, {})
+                short = playtest._short_visual(visual, "captures")
+                preview = mcp.play_preview({"ok": True, "visual": short})
+                self.assertEqual(preview["visual"]["missing_ui"], shots[0]["missing_ui"])
+                told = shots[0]["missing_ui"][0]
+                self.assertEqual((told["screen"], told["where"]), ("(redacted)", "(redacted)"))
+                for report in (visual, short, preview):
+                    self.assertNotIn("MARK", json.dumps(report))
 
     def test_a_long_capture_keeps_the_first_rows_of_what_the_interface_lacks(self):
         rows = [self.ui_row(where=f"PlayerGui.Hud.Face{n}") for n in range(5)]

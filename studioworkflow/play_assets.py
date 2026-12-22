@@ -47,10 +47,12 @@ UI_ASKED = re.compile(
     r"|a web address|an EditableImage|\(redacted\))(?: \(other text omitted\))?(?: [0-9]{1,4}(?: italic)?)?")
 UI_DRAWN = re.compile(r"its public thumbnail|a plain bar|rbxassetid://[0-9]{1,20}(?: \(other text omitted\))?"
                       r"|[A-Za-z0-9_-]{1,64}|\(redacted\)")
-UI_NAME = re.compile(r"(?:[^\x00-\x7f]|[A-Za-z0-9 _+~#?!(),'\[\]-])*")
+UI_PATH = re.compile(r"(?:[^\x00-\x7f]|[A-Za-z0-9 ._+!(),'\[\]-])*")
 # A run this long with a digit in it can be a key.
 UI_KEY = re.compile(r"(?=[A-Za-z_+-]*[0-9])[A-Za-z0-9_+-]{32,}")
-UI_SECRET = re.compile(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token")
+# A name with one of these can hold a credential. tc has the same list.
+UI_SECRETS = ("roblosecurity", "bearer", "cookie", "apikey", "api_key", "api-key", "api key", "token", "signature",
+              "secret", "password", "credential", "authorization")
 
 
 def positive_id(value):
@@ -174,8 +176,10 @@ def _sample(row, *, visible=False):
         row["where"] = "(redacted)"
 
 
-def _public_name(name):
-    return UI_NAME.fullmatch(name) and not UI_KEY.search(name) and not UI_SECRET.search(name)
+def _public_path(path):
+    # Its names come joined, and a name can have dots of its own: the path is public whole or not at all.
+    return (UI_PATH.fullmatch(path) and not UI_KEY.search(path)
+            and not any(word in path.lower() for word in UI_SECRETS))
 
 
 def _ui_row(row):
@@ -191,7 +195,8 @@ def _ui_row(row):
         if key not in row:
             continue
         if key in ("screen", "where"):
-            row[key] = ".".join(name if _public_name(name) else "(redacted)" for name in text.split("."))[:256]
+            if not _public_path(text):
+                row[key] = "(redacted)"
         elif key == "reason":
             if text not in UI_REASONS and text not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(text):
                 row[key] = "unknown"
