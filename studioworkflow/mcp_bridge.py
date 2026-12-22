@@ -1,0 +1,210 @@
+"""The MCP server's own requests to the sync bridge: which routes it has, the wait for saved files, and the start
+of a bridge that stopped."""
+
+from __future__ import annotations
+
+from contextlib import closing
+import http.client
+import json
+import sqlite3
+import subprocess
+import threading
+import time
+
+from . import bridge_ports, edit_owner
+from .config import read_config
+
+
+CONNECT_SECONDS = 0.3  # Windows retries a refused loopback connect for about 2 s
+REPLY_SECONDS = 5
+REPLY_LIMIT = 4 * 1024 * 1024
+WAIT_PATHS = 200
+# One /wait request. It answers as soon as the files settle, so a short one only lets a cancelled call end early.
+WAIT_SLICE_SECONDS = 5
+
+
+def request(workspace, method, path, body=None, *, timeout=REPLY_SECONDS, on_open=None):
+    """One JSON answer from the bridge that holds this workspace's lock, or None. The key goes to no other listener."""
+    port = workspace.config.get("port")
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return None
+    owner = bridge_ports.health_owner(workspace, port)
+    if owner is None:
+        return None
+    try:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=CONNECT_SECONDS)) as connection:
+            connection.auto_open = False
+            connection.connect()
+            connection.sock.settimeout(timeout)
+            key = bridge_ports.health_key(workspace.state)
+            if not key or bridge_ports.health_owner(workspace, port) != owner:
+                return None
+            if on_open is not None:
+                on_open(connection.close)
+            connection.request(method, path, body=None if body is None else json.dumps(body).encode(),
+                               headers={"X-Studio-Workflow-Key": key, "Content-Type": "application/json"})
+            with closing(connection.getresponse()) as response:
+                text = response.read(REPLY_LIMIT + 1)
+                if response.status != 200 or len(text) > REPLY_LIMIT:
+                    return None
+            answer = json.loads(text)
+            return answer if isinstance(answer, dict) else None
+    except (OSError, ValueError, RecursionError, AttributeError, http.client.HTTPException):
+        return None
+
+
+def routes(workspace):
+    """What this bridge offers beyond 1.6.1, which names no routes. A refused route proves nothing by itself."""
+    answer = request(workspace, "GET", "/health?status=0")
+    listed = answer.get("routes") if answer else None
+    return frozenset(name for name in listed if isinstance(name, str)) if isinstance(listed, list) else frozenset()
+
+
+# --- waiting for saved files ---
+
+def _valid(answer, place, paths):
+    files = answer.get("files") if isinstance(answer, dict) else None
+    return (isinstance(files, list) and answer.get("place") == place and type(answer.get("done")) is bool
+            and all(isinstance(item, dict) and isinstance(item.get("state"), str) for item in files)
+            and [item.get("path") for item in files] == paths)
+
+
+def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
+    """The bridge's last answer about these files and whether the editor behind it still holds the place, or None when
+    this bridge has no /wait or stopped answering. It writes nothing in the place, so the older way can take over at
+    any point."""
+    if not 1 <= len(paths) <= WAIT_PATHS or "wait" not in routes(workspace):
+        return None
+    started = time.monotonic()
+    deadline = started + timeout
+    seconds, flush = 0, True  # the first one only asks, so that Play is told at once
+    while True:
+        answer = request(workspace, "POST", "/wait",
+                         {"place": place, "paths": paths, "timeout_seconds": seconds, "flush": flush},
+                         timeout=seconds + REPLY_SECONDS, on_open=calls.on_give_up)
+        if not _valid(answer, place, paths):
+            return None
+        flush = False
+        now = time.monotonic()
+        confirmed = any(item.get("confirmed") is True for item in answer["files"])
+        # The editor can hand over between that answer and this line.
+        trusted = not confirmed or edit_owner.read(workspace, place).ready
+        final = answer["done"] and trusted
+        if final and now - started < grace:
+            final = not any(item["state"] == "waiting_for_editor" for item in answer["files"])
+        if final or answer.get("state") == "play" or now >= deadline or calls.gave_up():
+            return answer, trusted
+        if answer["done"]:  # /wait would answer the same at once
+            time.sleep(min(next(pauses), max(0, deadline - now)))
+        seconds = round(min(WAIT_SLICE_SECONDS, max(0, deadline - time.monotonic())), 3)
+
+
+# --- a bridge that stopped ---
+
+AUTO_START = False  # the MCP server turns it on, so that a test or a script never starts a bridge by reading
+START_SECONDS = 5.0
+RUNNING_SECONDS = 2.0  # how long a bridge seen running is not looked at again
+FAILED_SECONDS = 30.0
+JUST_STARTED_SECONDS = 10.0  # Studio or the observer calls in again within a few seconds
+
+
+class Watch:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0.0
+        self.answer = None
+        self.started = None
+
+
+WATCHES = {}  # workspace root -> Watch
+WATCHES_LOCK = threading.Lock()
+
+
+def _watch(workspace):
+    with WATCHES_LOCK:
+        return WATCHES.setdefault(str(workspace.root), Watch())
+
+
+def just_started(workspace):
+    started = _watch(workspace).started
+    return started is not None and time.monotonic() - started < JUST_STARTED_SECONDS
+
+
+def held_back(workspace):
+    """Why a stopped bridge stays stopped until someone starts it on purpose, or None."""
+    state = workspace.state
+    if (state / "supervisor.stop").exists():
+        return "it is being stopped or updated"
+    try:
+        with (state / "supervisor.heartbeat").open("rb") as stream:
+            record = json.loads(stream.read(4097))
+        if record.get("state") == "stopped" and record.get("reason") == "stop_requested":
+            return "it was stopped on purpose"
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return "its last state cannot be read"
+    if bridge_ports.bind_failure(workspace, since=time.time() - 3600):
+        return "another program uses its port"
+    if read_config(workspace.root) != workspace.config:
+        return "the workspace configuration changed"
+    index = state / "index.sqlite3"
+    if index.is_file():
+        with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as database:
+            if database.execute("SELECT 1 FROM operations WHERE state IN ('delivered','uncertain') LIMIT 1").fetchone():
+                return "an edit was sent to Studio and its result is unknown. Check that script and history first"
+    return None
+
+
+def _start(workspace):
+    """(running, reason). One launcher across processes when the supervisor offers it."""
+    from . import installation, supervisor
+    elect = getattr(supervisor, "ensure_bridge", None)
+    if elect is not None:
+        answer = elect(workspace, timeout=START_SECONDS)
+        return answer.get("ok") is True, str(answer.get("reason") or answer.get("state") or "no answer")
+    # A supervisor that runs restarts its own bridge.
+    if not installation._supervisor_running(workspace):
+        installation._start_direct(workspace)
+    deadline = time.monotonic() + START_SECONDS
+    while time.monotonic() < deadline:
+        if installation.bridge_health(workspace, 1) is not None:
+            return True, None
+        time.sleep(0.1)
+    return False, f"no answer within {START_SECONDS:g} s"
+
+
+def due(workspace):
+    """Whether ensure would look at the bridge again, for a caller that does not wait for it."""
+    return AUTO_START and time.monotonic() >= _watch(workspace).until
+
+
+def ensure(workspace):
+    """Starts a bridge that ran here and stopped, once however many calls notice it. None when there is nothing to
+    say: it runs, or it never ran in this workspace."""
+    if not AUTO_START:
+        return None
+    watch = _watch(workspace)
+    with watch.lock:
+        if time.monotonic() < watch.until:
+            return watch.answer
+        watch.answer = None
+        try:
+            if bridge_ports.bridge_locked(workspace) or not (workspace.state / "bridge.lock").is_file():
+                watch.until = time.monotonic() + RUNNING_SECONDS
+                return None
+            reason = held_back(workspace)
+            running = False
+            if reason is None:
+                running, reason = _start(workspace)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+            running, reason = False, type(error).__name__
+        now = time.monotonic()
+        if running:
+            watch.started, watch.until = now, now + RUNNING_SECONDS
+            return {"state": "restarted", "note": "The sync bridge had stopped and was started again. Nothing was resent."}
+        watch.until = now + FAILED_SECONDS
+        watch.answer = {"state": "stopped", "reason": reason,
+                        "note": "The sync bridge is not running and was not started, so saved files stay local. "
+                                "connect starts it."}
+        return watch.answer

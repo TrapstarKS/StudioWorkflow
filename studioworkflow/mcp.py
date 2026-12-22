@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
-from . import change, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_transport, studio_lifecycle
+from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_transport, studio_lifecycle
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -638,7 +638,24 @@ def planned_route(target, place, studio):
     return game, alias
 
 
+# These answer from what the bridge does now, so they wait for a stopped one to start. The rest go on meanwhile.
+BRIDGE_TOOLS = {"status", "wait_synced", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
+# These start, stop or replace the bridge themselves.
+BRIDGE_OWNERS = {"setup", "update", "connect", "disconnect", "studio"}
+
+
 def call_local(game, name, function, arguments):
+    started = None
+    if mcp_bridge.AUTO_START and isinstance(game, Game) and name not in BRIDGE_OWNERS:
+        if name in BRIDGE_TOOLS:
+            started = mcp_bridge.ensure(game)
+        elif mcp_bridge.due(game):
+            threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+    value = run_local(game, name, function, arguments)
+    return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
+
+
+def run_local(game, name, function, arguments):
     if not (isinstance(game, Game) and name in ("studio_call", "studio_tools")
             and mcp_transport.retry_safe(name, arguments)):
         return function(game, arguments)
@@ -1366,8 +1383,9 @@ def tool_status(game, a):
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
             "observer": summary,
         }
-        if "auto_reconnect" in info:
-            result["places"][place]["auto_reconnect"] = info["auto_reconnect"]
+        for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
+            if info.get(field):
+                result["places"][place][field] = info[field]
         if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
                 and owner.identity and not summary.get("offline_reads")):
             advice = edit_owner.WAIT
@@ -2078,6 +2096,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
         for state in ("offline", "busy"):
             if any(item["state"] == state for item in results):
                 result[state] = True
+        if any(item["state"] == "waiting_for_editor" for item in results):
+            result["offline"] = True
         notes = {item["note"] for item in results if item.get("note")}
         if notes:
             result["note"] = " | ".join(sorted(notes))
@@ -2123,6 +2143,11 @@ NOTHING_LISTED_NOTE = ("No script file under Files/ is listed as differing from 
 BUSY_NOTE = ("The local index was busy (database is locked) while another process wrote to it, so the place could not "
              "be read and nothing is proven. wait_synced only reads: call it again after retry_after seconds, and do "
              "not save or apply again meanwhile.")
+EDITOR_NOTE = ("The file is saved here and no editor has the place open, so it is not in the place yet. {next} Do not "
+               "report it as synced and do not repeat the save.")
+HELD_NOTE = "A checkout holds this file, so it is not sent. hold action=release or apply sends it when it is ready."
+UNCERTAIN_NOTE = ("This edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script "
+                  "in the place with the file before anything else.")
 # The bridge looks at a saved file again after its debounce (1.5 s by default). Before that an older block can
 # remain, and its copy of the place can be one write ahead of the list of changes.
 SETTLE_SECONDS = 3
@@ -2226,7 +2251,63 @@ def blocked_file(path, issue, operation):
     return result
 
 
+def waited_file(game, place, item, playing, timeout):
+    """One file of the bridge's /wait answer, in the words that wait_synced has always used."""
+    path, state, operation = item["path"], item["state"], item.get("operation_id")
+    detail = item.get("detail") or None
+    if state == "synced":
+        if item.get("confirmed") is True:
+            return {"path": path, "state": "in_sync", "sha256": item.get("local_sha256")}
+        return {"path": path, "state": "unverified", "note": UNPROVEN_NOTE}
+    if state in UNSENT_FILES:
+        return unsent_file(path, state, None, {"state": "current"})
+    if state == "missing":
+        return {"path": path, "state": "not_found", "note": NOT_FOUND_NOTE}
+    if state == "waiting_for_editor":
+        kept = ("It is sent by itself once an editor opens the place." if game.config.get("auto_sync", False) else
+                "Automatic sync is off: apply keeps it for the next editor.")
+        return {"path": path, "state": state, "detail": detail, "operation": operation,
+                "note": EDITOR_NOTE.format(next=kept)}
+    if state in ("blocked", "package"):
+        if operation:
+            with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError):
+                if game.cli("operation", operation).get("state") == "uncertain":
+                    return {"path": path, "state": "uncertain", "operation": operation, "note": UNCERTAIN_NOTE,
+                            "next": f'history operation="{operation}"'}
+        return {**blocked_file(path, {"detail": detail}, operation), "next": "verify_sync"}
+    result = {"path": path, "state": "pending", "operation": operation, "detail": detail}
+    if state == "held":
+        return {**result, "sync": "held", "note": HELD_NOTE}
+    if playing:
+        return {**result, "blocked_by": "play",
+                "note": "The place is in Play. The edit is sent once it is back in Edit: report it as pending instead "
+                        "of polling, and keep Play running."}
+    return {**result, "note": f"Not confirmed within {timeout:g} s; call wait_synced again later (status shows why)"}
+
+
 def wait_synced(game, a, place, paths):
+    """The bridge's own wait when it has one, else polling. Both answer in the same words."""
+    grace = offline_wait_seconds(a)
+    if isinstance(game, Game):
+        timeout = float(a.get("timeout", 60))
+        if mcp_bridge.just_started(game):
+            grace = max(grace, mcp_bridge.JUST_STARTED_SECONDS)
+        started = time.monotonic()
+        answered = mcp_bridge.wait(game, place, paths, timeout=timeout, grace=grace, pauses=backoff(1.0), calls=CALLS)
+        waited = round(time.monotonic() - started, 1)
+        if answered is not None:
+            answer, trusted = answered
+            playing = answer.get("state") == "play"
+            files = answer["files"]
+            if not trusted:  # the editor changed hands, so what it confirmed no longer counts
+                files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
+                         for item in files]
+            return [waited_file(game, place, item, playing, timeout) for item in files], waited or None, None
+        a = {**a, "timeout": max(0.0, timeout - waited)}
+    return poll_synced(game, a, place, paths, grace)
+
+
+def poll_synced(game, a, place, paths, grace):
     """One changes poll per round covers every path. Rounds back off from 0.1 s to 1 s and are never closer than a
     round takes, so a large place is not hammered. Only an edit on its way is waited for: a file in a state that
     no save sends is answered as soon as nothing newer can be learned about it. Every read here is repeated
@@ -2244,8 +2325,7 @@ def wait_synced(game, a, place, paths):
     files = place_files(game, place)
     readable = files is not None and files.is_dir()
     bare = without_workspace(game, place)
-    # Seconds an offline sync may last before this call gives up on it. 0 answers at once.
-    grace = offline_wait_seconds(a)
+    # grace: seconds an offline sync may last before this call gives up on it. 0 answers at once.
     offline = offline_since = busy = None
     bridge_checked = riding = playing = False
     listed, pending, issues, inventory, current, whole = {}, {}, {}, None, False, False
@@ -5601,6 +5681,7 @@ def serve(root: Path | None):
     start = Path(os.environ.get("STUDIOWORKFLOW_ROOT") or root or os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd())
     game = find_target(start.resolve())
     rbxl.KEEP_OPEN = True  # decode a place file once per session, not per query
+    mcp_bridge.AUTO_START = True
     inbox = queue.Queue(maxsize=mcp_transport.MAX_PENDING)
     writing = threading.Lock()
 
