@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import socket
 import sqlite3
 import stat
@@ -31,9 +32,10 @@ import time
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import sync_requires
+from .bridge_live import FolderWatch, LiveSync, ROUTES, SaveClock
 from .websocket_wakeup import Wakeups
 from .config import read_config
 from .config import RESERVED_NAMES
@@ -519,7 +521,7 @@ def batch_paths(method):
     return batched
 
 
-class Workspace:
+class Workspace(LiveSync):
     def __init__(self, root: Path = PROJECT, *, read_only: bool = False):
         self.root = root.resolve()
         self.config = read_config(self.root)
@@ -535,7 +537,6 @@ class Workspace:
         self.compact_cursor = 0
         self.active_requests = set()
         self.studio_clients = {}
-        self.wakeup_generation = 0
         self.operation_hashes = {}
         self.require_cache = {}
         self.require_lock = threading.Lock()
@@ -547,6 +548,7 @@ class Workspace:
         self.pool_size = 0
         self.idle_connections = []
         self.batch = threading.local()
+        self._start_live()
 
         if self.read_only:
             if not self.state.is_dir() or not self.database.is_file():
@@ -670,7 +672,8 @@ class Workspace:
                              "snapshot_id": "TEXT NOT NULL DEFAULT ''", "plugin_transport_error": "TEXT",
                              "plugin_error_reported": "REAL", "script_guids": "INTEGER NOT NULL DEFAULT 0",
                              "unloaded": "INTEGER NOT NULL DEFAULT 0", "plugin_version": "TEXT",
-                             "client_pid": "INTEGER", "client_started": "REAL", "client_name": "TEXT"},
+                             "client_pid": "INTEGER", "client_started": "REAL", "client_name": "TEXT",
+                             "capabilities": "TEXT NOT NULL DEFAULT '[]'"},
                 "operations": {"delivered_at": "REAL", "activity_at": "REAL", "completed_at": "REAL",
                                "observed": "INTEGER NOT NULL DEFAULT 0", "epoch": "INTEGER NOT NULL DEFAULT 0",
                                "local_base_hash": "TEXT", "source_hash": "TEXT"},
@@ -711,10 +714,13 @@ class Workspace:
             timeout = connection.execute("PRAGMA busy_timeout").fetchone()[0]
             if timeout > 3000:
                 connection.execute("PRAGMA busy_timeout=3000")
+        written = connection.total_changes
         try:
             connection.execute("PRAGMA synchronous=" + ("FULL" if durable else "NORMAL"))
             with connection:
                 yield connection
+            if connection.total_changes != written:
+                self.signal_work()
         finally:
             with self.pool_lock:
                 # A connection still inside a transaction (failed rollback) is never reused.
@@ -819,7 +825,6 @@ class Workspace:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT OR REPLACE INTO outbound_control VALUES(?,?,?,?)",
                                (place or "", int(paused), reason, time.time()))
-            self.wakeup_generation += 1
         return {"scope": place, "outbound_paused": paused, "reason": reason}
 
     def invalidate_sessions(self, place: str | None = None, reason: str = "Fresh snapshot required"):
@@ -1774,6 +1779,8 @@ class Workspace:
                     answer = {"ok": True, "place": place, "complete": bool(current["complete"])}
                     if current["script_guids"]:
                         answer["script_guids"] = True
+                    if accepted := self.session_capabilities(current):
+                        answer["capabilities"] = accepted
                     return reply(answer)
                 if current and current["protocol_version"] == 3 and current["session"] != session_id:
                     connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, current["session"]))
@@ -1799,6 +1806,9 @@ class Workspace:
                 if protocol_version == 3 and payload.get("script_guids") is True and not session_id.startswith("tc"):
                     connection.execute("UPDATE sessions SET script_guids=1 WHERE place=?", (place,))
                     answer["script_guids"] = True
+                if accepted := self.accepted_capabilities(payload):
+                    connection.execute("UPDATE sessions SET capabilities=? WHERE place=?", (json.dumps(accepted), place))
+                    answer["capabilities"] = accepted
                 return reply(answer)
             if endpoint == "/disconnect":
                 if protocol_version == 3 and ("epoch" not in payload or payload.get("mode") not in ("Edit", "Play")):
@@ -2269,6 +2279,8 @@ class Workspace:
             if session and not session["session"].startswith("tc") and "plugin_transport_error" in session.keys():
                 if "plugin_version" in session.keys() and _release_version(session["plugin_version"]):
                     result[name]["plugin_version"] = session["plugin_version"]
+                if accepted := self.session_capabilities(session):
+                    result[name]["capabilities"] = accepted
                 if eligible < len(rows):
                     result[name]["identity_warning"] = (
                         f"{len(rows) - eligible} scripts lack an unambiguous identity and cannot receive edits. "
@@ -3080,10 +3092,12 @@ class Workspace:
                     elif self.package_delivery_block(place, metadata):
                         offline = self.config.get("package_mode") == "offline" and isinstance(metadata.get("package"), dict)
                         state, detail = ("package" if offline else "blocked"), self.package_delivery_block(place, metadata)
-                    elif now - changed_at >= debounce:
+                    elif now - changed_at >= debounce or self.ready_saves.get((place, path)) == observed_hash:
                         candidates.append((place,path,observed_hash))
                     else:
                         settling = min(settling or math.inf, changed_at + debounce)
+                    if state not in ("waiting", "pending"):
+                        self.ready_saves.pop((place, path), None)
                     values = (place,path,observed_hash,changed_at,state,detail,operation["id"] if operation else None)
                     if previous is None or tuple(previous) != values:
                         connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)", values)
@@ -3511,10 +3525,21 @@ def make_server(workspace: Workspace, wake=None):
             if urlparse(self.path).path == "/wakeup":
                 wakeups.handle(self)
                 return
-            if urlparse(self.path).path != "/health":
+            url = urlparse(self.path)
+            query = {name: values[-1] for name, values in parse_qs(url.query).items()}
+            if url.path == "/health":
+                body = {"ok": True, "wakeup": wakeups.status(), "code": code, "routes": ROUTES}
+                if query.get("status") != "0":
+                    body["status"] = workspace.status()
+                self.respond(200, body)
+            elif url.path == "/status":
+                place = query.get("place")
+                if place is not None and place not in workspace.config["places"]:
+                    self.respond(400, {"error": "Unknown place"})
+                else:
+                    self.respond(200, {"ok": True, "status": workspace.status(place, compact=query.get("compact") == "1")})
+            else:
                 self.respond(404, {"error": "Not found"})
-                return
-            self.respond(200, {"ok": True, "status": workspace.status(), "wakeup": wakeups.status(), "code": code})
 
         def take_body(self):
             """Windows resets a connection closed with unread data, and the client gets the reset
@@ -3530,17 +3555,38 @@ def make_server(workspace: Workspace, wake=None):
             except (ValueError, OSError):
                 pass
 
+        def dropped(self):
+            """Whether the other side closed this request. A closed socket is readable and has nothing to read."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+            except (OSError, ValueError):
+                return True
+
         def do_POST(self):
             if not self.authenticated():
                 self.take_body()
                 self.respond(401, {"error": "Authentication required"})
                 return
-            if urlparse(self.path).path == "/console":
+            path = urlparse(self.path).path
+            if path in OPEN_ROUTES:
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= MAX_BODY:
                         raise ValueError("Batch must be between 1 and 768 KiB")
-                    self.respond(200, workspace.receive_console(json.loads(self.rfile.read(length))))
+                    payload = json.loads(self.rfile.read(length))
+                    if path == "/console":
+                        answer = workspace.receive_console(payload)
+                    elif not isinstance(payload, dict):
+                        raise ValueError("Expected an object payload")
+                    elif path == "/poll":
+                        answer = workspace.poll(payload, self.dropped, wakeups.stopped.is_set)
+                    elif path == "/wait":
+                        answer = workspace.wait(payload, wakeups.stopped.is_set)
+                    else:
+                        answer = workspace.wake(payload)
+                    if answer is not None:
+                        self.respond(200, answer)
                 except (ValueError, KeyError, TypeError, AttributeError) as error:
                     self.respond(400, {"error": str(error)})
                 except (OSError, sqlite3.Error) as error:
@@ -3586,13 +3632,15 @@ CONSOLE_KEEP = 5000  # newest lines kept per place
 CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit copy
 FULL_SCAN_SECONDS = 30
 IDLE_TICK_SECONDS = 10
+UNWATCHED_TICK_SECONDS = 0.5  # nothing but the scan notices a save there
+OPEN_ROUTES = frozenset({"/console", "/poll", "/wait", "/wake"})  # no receipt, and no answer waits for the index lock
 
 
-def maintenance_timeout(live, settling, now):
+def maintenance_timeout(live, settling, now, tick=1):
     """Seconds. The 0.25 s floor keeps a burst of saves from causing many stat scans per second."""
     if not live:
         return IDLE_TICK_SECONDS
-    return 1 if settling is None else min(1, max(settling - now, 0.25))
+    return tick if settling is None else min(tick, max(settling - now, 0.25))
 
 
 class _RecoverySchedule:
@@ -3647,11 +3695,16 @@ def serve(workspace: Workspace):
     wake = workspace.maintenance_wake
     server = make_server(workspace, wake)
     workspace.pool_connections()
+    watch = FolderWatch([workspace.root / "studio" / place / "Files" for place in workspace.config["places"]], wake)
+    watch.start()
+
     def maintenance():
         fingerprints = {}
+        saves = SaveClock(workspace)
         next_scan = earliest_scan = 0
         last_checkpoint = 0
         last_full_scan = 0
+        last_report = 0
         live = False
         while True:
             if wake.is_set():
@@ -3664,6 +3717,7 @@ def serve(workspace: Workspace):
             settling = None
             try:
                 changed = workspace.archive_local_changes(fingerprints)
+                saves.tick(changed, time.monotonic())
                 workspace.deliver_deferred()
                 # Hashing every script each second takes about a CPU core on large games. Changed and
                 # unfinished files are scanned every tick, everything every 30 s while Studio is connected.
@@ -3672,7 +3726,10 @@ def serve(workspace: Workspace):
                     last_full_scan = time.monotonic()
                 else:
                     settling = workspace.auto_sync(only=changed)
-                workspace.write_sync_status()
+                # It reads every script's metadata, so scans closer than a second share one report.
+                if changed or time.monotonic() - last_report >= 1:
+                    workspace.write_sync_status()
+                    last_report = time.monotonic()
                 if time.monotonic() - last_checkpoint > 300:
                     last_checkpoint = time.monotonic()
                     workspace.compact_index(time.time())
@@ -3689,12 +3746,14 @@ def serve(workspace: Workspace):
                 last_full_scan = 0  # full scan as soon as Studio reconnects
             now = time.monotonic()
             earliest_scan = now + 0.25
-            next_scan = now + maintenance_timeout(live, settling, time.time())
+            tick = 1 if watch.active else UNWATCHED_TICK_SECONDS
+            next_scan = min(now + maintenance_timeout(live, settling, time.time(), tick), saves.due())
             wake.wait(recovery.timeout(next_scan))
     threading.Thread(target=maintenance, daemon=True).start()
     print(json.dumps({"listening": server.server_address, "pid": os.getpid()}), flush=True)
     try:
         server.serve_forever()
     finally:
+        watch.stopped.set()
         server.server_close()
         workspace.close()

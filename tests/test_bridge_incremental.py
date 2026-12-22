@@ -325,13 +325,13 @@ class RecordChunkTest(WorkspaceCase):
         self.workspace.checkout("main", self.path)
         self.local(source + "!")
         before = self.inventory([self.path])
-        generation = self.workspace.wakeup_generation
+        generation = self.workspace.generations.copy()
         with patch.object(bridge, "MAX_RECORD_BYTES", 168):
             with self.assertRaisesRegex(ValueError, "bridge limit.*[Rr]educe the local edit") as error:
                 self.workspace.queue_apply("main", self.path)
             self.assertNotIn("Studio", str(error.exception))
             self.assertEqual(self.inventory([self.path]), before)
-            self.assertEqual(self.workspace.wakeup_generation, generation)
+            self.assertEqual(self.workspace.generations, generation)
             self.local(source)
             with patch.object(bridge.json, "dumps", wraps=json.dumps) as dumps:
                 result = self.workspace.queue_apply("main", self.path)

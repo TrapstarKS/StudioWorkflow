@@ -42,6 +42,7 @@ local function newFixture()
         outboundPaused = false,
         runEdit = true,
         writes = 0,
+        generation = 1,
         updateCalls = 0,
         connected = 0,
         destroyedEvents = 0,
@@ -448,6 +449,29 @@ local function newFixture()
             fixture.beforeRequest(endpoint, payload)
         end
 
+        if endpoint == "/poll" then
+            assert(not fixture.poll, "Overlapping polls")
+            local answer
+
+            if payload.generation ~= fixture.generation then
+                answer = { ok = true, work = true, generation = fixture.generation, epoch = payload.epoch }
+            else
+                local held = { thread = coroutine.running() }
+                fixture.poll = held
+                held.timer = fixture.task.delay(payload.wait_seconds, function()
+                    fixture:answerPoll({ ok = true, work = false, generation = fixture.generation, epoch = payload.epoch })
+                end)
+                answer = coroutine.yield()
+            end
+
+            if answer == "dropped" then
+                error("Simulated connection reset")
+            end
+
+            return { Success = answer ~= "refused", StatusCode = if answer == "refused" then 400 else 200,
+                Body = self:JSONEncode(if answer == "refused" then {} else answer) }
+        end
+
         if fixture.busyResponse then
             local busy = fixture.busyResponse(endpoint, payload)
 
@@ -519,6 +543,19 @@ local function newFixture()
     function fixture:start()
         self.controller = loadObserver(self)
         return self.controller
+    end
+
+    function fixture:answerPoll(answer)
+        local held = assert(self.poll, "No open poll")
+        self.poll = nil
+        self.task.cancel(held.timer)
+        schedule(held.thread, 0, { answer })
+    end
+
+    function fixture:announceWork()
+        self.generation += 1
+        self:answerPoll({ ok = true, work = true, generation = self.generation, epoch = 0 })
+        self:advance(0)
     end
 
     function fixture:release()
@@ -1367,6 +1404,83 @@ test("queued operations drain back to back while idle polling stays at one per s
     assert(fixture:count("/heartbeat") == heartbeats + 4)
     fixture:advance(3)
     assert(fixture:count("/heartbeat") == heartbeats + 7)
+end)
+
+local function polled(fixture)
+    fixture.responseHook = function(endpoint, payload, response)
+        if endpoint == "/snapshot/start" then
+            assert(table.find(payload.capabilities, "poll"))
+            response.capabilities = { "poll" }
+        end
+    end
+    fixture:start()
+    fixture:advance(3)
+    assert(fixture.poll, "The poll is not open")
+end
+
+test("an open poll delivers a save without waiting for the next heartbeat", function(fixture)
+    polled(fixture)
+    local operation = fixture:operation("return 'now'")
+    local before = fixture.now
+    fixture:announceWork()
+    assert(fixture.now == before and fixture.results[operation.id].outcome == "applied")
+    fixture:advance(0.2)
+    assert(fixture.poll, "The next poll did not open")
+end)
+
+test("with a poll open an idle observer sends a heartbeat every two seconds", function(fixture)
+    polled(fixture)
+    local heartbeats, polls = fixture:count("/heartbeat"), fixture:count("/poll")
+    fixture:advance(12)
+    local sent = fixture:count("/heartbeat") - heartbeats
+    assert(sent >= 5 and sent <= 7)
+    assert(fixture:count("/poll") - polls <= 3)
+    assert(fixture.controller.transportStatus().polling)
+end)
+
+test("a dropped poll returns to one-second heartbeats and is opened again", function(fixture)
+    polled(fixture)
+    local polls = fixture:count("/poll")
+    fixture:answerPoll("dropped")
+    fixture:advance(0)
+    assert(not fixture.controller.transportStatus().polling and fixture.controller.transportStatus().retryFailures == 0)
+    local operation = fixture:operation("return 'fallback'")
+    fixture:advance(1.9)
+    assert(fixture:count("/poll") == polls and fixture.results[operation.id].outcome == "applied")
+    fixture:advance(1)
+    assert(fixture:count("/poll") == polls + 1 and fixture.poll)
+    assert(fixture:count("/snapshot/start") == 1)
+end)
+
+test("a refused poll is not repeated before the next snapshot", function(fixture)
+    polled(fixture)
+    local polls = fixture:count("/poll")
+    fixture:answerPoll("refused")
+    fixture:advance(20)
+    assert(fixture:count("/poll") == polls and not fixture.controller.transportStatus().polling)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setMode(true)
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/start") == 2 and fixture:count("/poll") > polls)
+end)
+
+test("a poll that outlives its epoch cannot start work for the new one", function(fixture)
+    polled(fixture)
+    fixture:setMode(false)
+    fixture:advance(1)
+    local requests = fixture:count("/heartbeat")
+    fixture:announceWork()
+    assert(fixture:count("/heartbeat") == requests and fixture.writes == 0)
+    fixture:setMode(true)
+    fixture:advance(2)
+    assert(fixture:count("/snapshot/start") == 2 and fixture.poll)
+end)
+
+test("a bridge that does not offer the poll never receives one", function(fixture)
+    fixture:start()
+    fixture:advance(5)
+    assert(fixture:count("/poll") == 0 and fixture:count("/heartbeat") >= 5)
 end)
 
 print("Observer lifecycle: " .. tostring(passed) .. " scenarios passed")

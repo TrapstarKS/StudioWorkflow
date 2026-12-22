@@ -15,6 +15,10 @@ local INVENTORY_SLICE_SECONDS = 0.005
 -- After this long an inventory stops yielding and finishes at once: at a very low frame rate the slices
 -- would otherwise delay the next heartbeat toward the bridge's stale-observer timeout.
 local INVENTORY_YIELD_LIMIT_SECONDS = 3
+local CAPABILITIES = { "poll" }
+local POLL_SECONDS = 6
+-- Checked once a second, so with a poll open a heartbeat leaves every two seconds.
+local POLLED_HEARTBEAT_SECONDS = 1.5
 
 local function consoleLevel(messageType)
     if messageType == Enum.MessageType.MessageError then
@@ -156,6 +160,10 @@ local guidEnabled = true
 local wakeSignal = Instance.new("BindableEvent")
 local wakePending = false
 local wakeWaiting = false
+local accepted = {}
+local pollThread
+local polling = false
+local pollGeneration = 0
 
 local function signalWake()
     wakePending = true
@@ -237,6 +245,19 @@ local function transportCode(message)
     return "transport_failed"
 end
 
+local function httpRequest(endpoint, payload, requestTimeout)
+    return {
+        Url = configuration.endpoint .. endpoint,
+        Method = "POST",
+        Timeout = requestTimeout,
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["X-Studio-Workflow-Key"] = configuration.key,
+        },
+        Body = HttpService:JSONEncode(payload),
+    }
+end
+
 local function post(endpoint, payload, expectedEpoch, requireEdit)
     checkEpoch(expectedEpoch, requireEdit)
     payload.place_id = game.PlaceId
@@ -251,15 +272,7 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
 
     local requestTimeout = if endpoint == "/snapshot/finish" then 55 else 8
     local requestDeadline = if endpoint == "/snapshot/finish" then 120 else 55
-    local request = {
-        Url = configuration.endpoint .. endpoint,
-        Method = "POST",
-        Headers = {
-            ["Content-Type"] = "application/json",
-            ["X-Studio-Workflow-Key"] = configuration.key,
-        },
-        Body = HttpService:JSONEncode(payload),
-    }
+    local request = httpRequest(endpoint, payload, requestTimeout)
     local deadline = os.clock() + requestDeadline
     local decoded
     local lastTransportError
@@ -373,6 +386,95 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
     end
 
     return decoded
+end
+
+local function pollOnce(expectedEpoch)
+    local response = HttpService:RequestAsync(httpRequest("/poll", {
+        place_id = game.PlaceId,
+        session = session,
+        protocol_version = 3,
+        request_id = HttpService:GenerateGUID(false),
+        epoch = expectedEpoch,
+        mode = "Edit",
+        generation = pollGeneration,
+        wait_seconds = POLL_SECONDS,
+    }, POLL_SECONDS + 2))
+
+    if not response.Success then
+        return nil
+    end
+
+    local answer = HttpService:JSONDecode(response.Body)
+
+    if typeof(answer) ~= "table" or answer.ok ~= true or typeof(answer.generation) ~= "number" then
+        return nil
+    end
+
+    return answer
+end
+
+-- The bridge holds each request until there is work. A poll never carries work: it only brings the next
+-- heartbeat forward, so losing one costs no more than the one-second heartbeat that takes over.
+local function pollForWork()
+    local pollFailures = 0
+
+    while running and accepted.poll do
+        local expectedEpoch = epoch
+
+        if not initialized or serverPaused or not canEdit() then
+            polling = false
+            task.wait(0.5)
+            continue
+        end
+
+        local reached, answer = pcall(pollOnce, expectedEpoch)
+
+        if not running then
+            break
+        end
+
+        if not reached then
+            polling = false
+            pollFailures += 1
+            task.wait(math.min(2 ^ pollFailures, 30))
+        elseif not answer then
+            -- Refused. The next snapshot negotiates again.
+            accepted.poll = nil
+        elseif answer.stale then
+            polling = false
+            lastHeartbeat = 0
+            signalWake()
+            task.wait(0.5)
+        else
+            polling = true
+            pollFailures = 0
+            pollGeneration = answer.generation
+
+            if answer.work and expectedEpoch == epoch then
+                lastHeartbeat = 0
+                signalWake()
+
+                -- Zero until a heartbeat comes back with nothing left to do.
+                while running and lastHeartbeat == 0 and expectedEpoch == epoch do
+                    task.wait(0.1)
+                end
+            end
+        end
+    end
+
+    polling = false
+end
+
+local function accept(capabilities)
+    table.clear(accepted)
+
+    if typeof(capabilities) ~= "table" then
+        return
+    end
+
+    for _, capability in capabilities do
+        accepted[capability] = true
+    end
 end
 
 local function supported(instance)
@@ -839,7 +941,10 @@ local function fullSnapshot(expectedEpoch)
         count = #records,
         snapshot_id = snapshotId,
         script_guids = true,
+        capabilities = CAPABILITIES,
     }, expectedEpoch, true)
+
+    accept(response.capabilities)
 
     if guidEnabled and response.script_guids ~= true then
         guidEnabled = false
@@ -872,6 +977,10 @@ local function fullSnapshot(expectedEpoch)
 
     initialized = true
     lastInventory = os.clock()
+
+    if accepted.poll and (not pollThread or coroutine.status(pollThread) == "dead") then
+        pollThread = task.spawn(pollForWork)
+    end
 end
 
 local function flush(expectedEpoch)
@@ -1297,6 +1406,13 @@ local function stop()
     invalidate()
     stopConsole()
 
+    if pollThread then
+        -- The engine may refuse to cancel a thread inside a request; it then ends with that request.
+        pcall(task.cancel, pollThread)
+        pollThread = nil
+        polling = false
+    end
+
     for _, connection in connections do
         connection:Disconnect()
     end
@@ -1322,24 +1438,15 @@ if plugin then
         stop()
         task.spawn(function()
             pcall(function()
-                HttpService:RequestAsync({
-                    Url = configuration.endpoint .. "/disconnect",
-                    Method = "POST",
-                    Timeout = 1,
-                    Headers = {
-                        ["Content-Type"] = "application/json",
-                        ["X-Studio-Workflow-Key"] = configuration.key,
-                    },
-                    Body = HttpService:JSONEncode({
-                        place_id = game.PlaceId,
-                        session = session,
-                        protocol_version = 3,
-                        request_id = HttpService:GenerateGUID(false),
-                        epoch = finalEpoch,
-                        unloaded = true,
-                        mode = if canEdit() then "Edit" else "Play",
-                    }),
-                })
+                HttpService:RequestAsync(httpRequest("/disconnect", {
+                    place_id = game.PlaceId,
+                    session = session,
+                    protocol_version = 3,
+                    request_id = HttpService:GenerateGUID(false),
+                    epoch = finalEpoch,
+                    unloaded = true,
+                    mode = if canEdit() then "Edit" else "Play",
+                }, 1))
             end)
         end)
     end))
@@ -1353,7 +1460,8 @@ local controller = {
     transportStatus = function()
         return {
             transport = "http",
-            heartbeatInterval = 1,
+            heartbeatInterval = if polling then 2 else 1,
+            polling = polling,
             retryFailures = failures,
             pendingTransportError = if pendingTransportError then pendingTransportError.code else nil,
         }
@@ -1402,7 +1510,7 @@ task.spawn(function()
                 flush(expectedEpoch)
             end
 
-            if os.clock() - lastHeartbeat >= 1 then
+            if os.clock() - lastHeartbeat >= (if polling then POLLED_HEARTBEAT_SECONDS else 1) then
                 local response = post("/heartbeat", { operation_chunks = true, package_exports = true }, expectedEpoch, true)
                 local syncWarning = table.concat(response.sync_issues or {}, "\n")
 
@@ -1429,8 +1537,7 @@ task.spawn(function()
                 end
 
                 if handled > 0 then
-                    -- The bridge hands out one job per heartbeat: while a queue drains, ask for the next one at
-                    -- once instead of a full interval later. An idle bridge still sees one heartbeat per second.
+                    -- While a queue drains, ask for the rest at once instead of a full interval later.
                     lastHeartbeat = 0
                     signalWake()
                 else
