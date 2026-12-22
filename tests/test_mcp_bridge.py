@@ -258,18 +258,22 @@ class RestartTests(BridgeCase):
             return contextlib.closing(SimpleNamespace(
                 close=(state / name).unlink, wrote=(state / name).write_text(text, encoding="utf-8")))
 
-        def stopped(reason):
-            return json.dumps({"state": "stopped", "reason": reason, "at": time.time()})
+        def stopped(**reason):
+            return json.dumps({"state": "stopped", **reason, "at": time.time()})
 
         for name, text, reason in (("supervisor.stop", "{}", "stopped or updated"),
-                                   ("supervisor.heartbeat", stopped("stop_requested"), "on purpose"),
-                                   ("supervisor.heartbeat", stopped("shutdown"), "on purpose")):
+                                   ("supervisor.heartbeat", stopped(reason="stop_requested"), "on purpose"),
+                                   ("supervisor.heartbeat", stopped(reason="shutdown"), "on purpose"),
+                                   ("supervisor.heartbeat", stopped(core="rust"), "on purpose")):
             with self.subTest(name=name, text=text), marker(name, text):
                 mcp_bridge.WATCHES.clear()
                 self.assertIn(reason, mcp_bridge.ensure(self.game)["reason"])
         self.launch.assert_not_called()
-        mcp_bridge.WATCHES.clear()
-        self.assertEqual(mcp_bridge.ensure(self.game)["state"], "restarted")
+        for reason in (None, *mcp_bridge.FAILURES):  # None: no heartbeat at all
+            with self.subTest(reason=reason), (marker("supervisor.heartbeat", stopped(reason=reason)) if reason
+                                               else contextlib.nullcontext()):
+                mcp_bridge.WATCHES.clear()
+                self.assertEqual(mcp_bridge.ensure(self.game)["state"], "restarted")
 
     def test_a_bridge_that_does_not_come_back_is_not_tried_on_every_call(self):
         self.health.return_value = None

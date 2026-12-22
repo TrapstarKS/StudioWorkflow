@@ -111,6 +111,7 @@ AUTO_START = False  # the MCP server turns it on, so that a test or a script nev
 START_SECONDS = 5.0
 RUNNING_SECONDS = 2.0  # how long a bridge seen running is not looked at again
 FAILED_SECONDS = 30.0
+FAILURES = ("supervisor_error", "bridge_bind_failed", "repeated_start_failure")
 JUST_STARTED_SECONDS = 10.0  # Studio or the observer calls in again within a few seconds
 
 
@@ -144,8 +145,9 @@ def held_back(workspace):
     try:
         with (state / "supervisor.heartbeat").open("rb") as stream:
             record = json.loads(stream.read(4097))
-        # "shutdown" is Ctrl+C or a signal. A bridge that died leaves its last heartbeat instead.
-        if record.get("state") == "stopped" and record.get("reason") in ("stop_requested", "shutdown"):
+        # A bridge that died leaves its last heartbeat. One that ended in order is held unless it names a failure:
+        # the Rust core gives no reason.
+        if record.get("state") == "stopped" and record.get("reason") not in FAILURES:
             return "it was stopped on purpose"
     except FileNotFoundError:
         pass
