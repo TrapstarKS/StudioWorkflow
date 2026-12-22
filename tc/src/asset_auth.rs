@@ -1234,20 +1234,36 @@ impl<S: Source> Broker<S> {
 
     // Whether the place of the request may be named. Asked of Roblox once, and a few times more
     // only while no answer came: a refusal is final, and without an answer the place is not used.
-    fn vouched(&self, fetch: Fetch) -> Option<u64> {
-        let place = self.place?;
-        let mut vouched = held(&self.vouched);
+    fn vouched(&self, fetch: Fetch) -> Checked<Option<u64>> {
+        let Some(place) = self.place else { return Ok(None) };
+        let mut vouched = if self.direct {
+            self.vouched.try_lock().map_err(|_| NETWORK)?
+        } else {
+            held(&self.vouched)
+        };
         let tries = match *vouched {
-            Vouched::Confirmed => return Some(place),
+            Vouched::Confirmed => return Ok(Some(place)),
+            Vouched::Refused => return Ok(None),
             Vouched::Unknown(tries) if tries < 3 => tries,
-            _ => return None,
+            _ => return Err(DENIED),
         };
-        *vouched = match self.retry(fetch, |_| self.source.context(place, budget(fetch.until)?)) {
-            Ok(Some(_)) => Vouched::Confirmed,
-            Ok(None) => Vouched::Refused,
-            Err(_) => Vouched::Unknown(tries + 1),
-        };
-        matches!(*vouched, Vouched::Confirmed).then_some(place)
+        // Prefetch shares the lock with visible requests. Never wait out a cooldown here.
+        let fetch = if self.direct { Fetch { wait: false, ..fetch } } else { fetch };
+        match self.retry(fetch, |_| self.source.context(place, budget(fetch.until)?)) {
+            Ok(Some(_)) => {
+                *vouched = Vouched::Confirmed;
+                Ok(Some(place))
+            }
+            Ok(None) => {
+                *vouched = Vouched::Refused;
+                Ok(None)
+            }
+            Err(error @ (LIMITED | cache::BUSY | TIMEOUT)) => Err(if fetch.wait { DENIED } else { error }),
+            Err(_) => {
+                *vouched = Vouched::Unknown(tries + 1);
+                Err(if !fetch.wait && tries + 1 < 3 { NETWORK } else { DENIED })
+            }
+        }
     }
 
     // A single 401 or 403 cannot distinguish a denied asset from a revoked session.
@@ -1256,11 +1272,16 @@ impl<S: Source> Broker<S> {
             // The final verification remains mandatory, even when the asset deadline has passed.
             return self.source.current();
         }
-        let mut verified = held(&self.verified);
+        let mut verified = if self.direct {
+            self.verified.try_lock().map_err(|_| UNSURE)?
+        } else {
+            held(&self.verified)
+        };
         if verified.is_some_and(|at| at.elapsed() < REVERIFY) {
             return Ok(());
         }
-        self.retry(fetch, |_| self.source.check(true))?;
+        let fetch = if self.direct { Fetch { wait: false, ..fetch } } else { fetch };
+        self.retry(fetch, |_| self.source.verify(budget(fetch.until)?))?;
         *verified = Some(Instant::now());
         Ok(())
     }
@@ -1292,10 +1313,8 @@ impl<S: Source> Broker<S> {
             Err(DENIED) => {}
             other => return other,
         }
-        let Some(place) = self.vouched(fetch) else {
-            if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
-                self.deny(source);
-            }
+        let Some(place) = self.vouched(fetch)? else {
+            self.deny(source);
             return Err(DENIED);
         };
         self.contexts[0].fetch_add(1, Ordering::Relaxed);

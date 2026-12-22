@@ -16,6 +16,8 @@ struct Server {
     current: Arc<std::sync::atomic::AtomicU64>,
     switch_during_post: bool,
     place: Option<u64>,
+    context_errors: Mutex<Vec<&'static str>>,
+    require_place: bool,
 }
 
 fn ok(item: &Value) -> Value {
@@ -69,6 +71,9 @@ impl Source for Server {
     }
 
     fn context(&self, place: u64, _: Duration) -> Checked<Option<u64>> {
+        if let Some(error) = held(&self.context_errors).pop() {
+            return Err(error);
+        }
         Ok((self.place == Some(place)).then_some(42))
     }
 
@@ -77,6 +82,9 @@ impl Source for Server {
         assert!(!timeout.is_zero() && timeout <= REQUEST);
         held(&self.singles).push(id);
         held(&self.places).push(place);
+        if self.require_place && place.is_none() {
+            return Err(DENIED);
+        }
         Ok(ok(&json!({"assetId":id})).to_string())
     }
 
@@ -107,6 +115,7 @@ impl Folder {
             reply, posts: Mutex::default(), singles: Mutex::default(), bodies: AtomicUsize::new(0),
             account, current: Arc::new(std::sync::atomic::AtomicU64::new(account)), places: Mutex::default(),
             switch_during_post: false, place, first_body: None,
+            context_errors: Mutex::default(), require_place: false,
         };
         let store = cache::Cache::new(&self.0.join("example.rbxl"), account, place).unwrap();
         let scope = Scope { assets: (1..=129).map(|id| (id, Kind::Sound)).collect(), ..Scope::default() };
@@ -402,6 +411,58 @@ fn a_batch_level_forbidden_response_does_not_deny_any_id() {
     assert!(held(&broker.denied).is_empty());
     assert_eq!(fetch(&broker, &[2], soon()), [Ok(sound(2))]);
     assert_eq!(broker.access(true).contexts, [0, 0]);
+}
+
+#[test]
+fn unanswered_place_checks_are_temporary_for_batch_and_individual_requests() {
+    for individual in [false, true] {
+        let root = Folder::new();
+        let mut broker = root.open(7, Some(9), |items, call| {
+            if items[0]["placeId"].is_null() {
+                (200, Value::Array(items.iter().map(|item| error(item, 403)).collect()))
+            } else {
+                success(items, call)
+            }
+        });
+        broker.direct = true;
+        broker.source.require_place = true;
+        broker.grants.individual.store(individual, Ordering::Relaxed);
+        *held(&broker.source.context_errors) = vec![SLOW, UNSURE];
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        for _ in 0..2 {
+            assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Temporary { status: 503, retry_after: None }));
+            assert!(held(&broker.denied).is_empty());
+            assert_eq!(broker.access(true).contexts, [0, 0]);
+        }
+        assert_eq!(&**source.fetch(request(1), soon()).as_ref().unwrap(), sound(1).as_slice());
+        assert_eq!(broker.access(true).contexts, [1, 1]);
+    }
+}
+
+#[test]
+fn warm_checks_do_not_wait_under_the_place_or_verification_lock_or_charge_a_pause() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), success);
+    broker.direct = true;
+    broker.pace = Duration::from_secs(5);
+    let warm = Fetch { until: soon(), wait: true };
+    let direct = Fetch { wait: false, ..warm };
+    {
+        let _place = held(&broker.vouched);
+        let _account = held(&broker.verified);
+        assert_eq!(broker.vouched(direct), Err(NETWORK));
+        assert_eq!(broker.reverify(direct), Err(UNSURE));
+    }
+    held(&broker.source.context_errors).push(LIMITED);
+    assert_eq!(broker.vouched(warm), Err(LIMITED));
+    for _ in 0..4 {
+        assert_eq!(broker.vouched(direct), Err(LIMITED));
+    }
+    assert_eq!(broker.reverify(warm), Err(LIMITED));
+    assert!(matches!(*held(&broker.vouched), Vouched::Unknown(0)));
+    assert!(held(&broker.verified).is_none());
+    assert_eq!(broker.store.network.limited.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! One permission per id. Only the validated content name survives a transfer.
 use super::{Broker, Checked, DENIED, Fetch, INVALID, Kind, LIMITED, Location, NETWORK, SLOW,
-    MAX_ASSETS, Source, TIMEOUT, Vouched, WORKERS, budget, held, location, status};
+    MAX_ASSETS, Source, TIMEOUT, WORKERS, budget, held, location, status};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -208,17 +208,19 @@ impl<S: Source> Broker<S> {
         if refused.is_empty() {
             return;
         }
-        let Some(place) = self.vouched(fetch) else {
-            let denied = self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused);
-            for id in refused {
-                if denied {
-                    self.deny(id);
+        let place = match self.vouched(fetch) {
+            Ok(Some(place)) => place,
+            outcome => {
+                for id in refused {
+                    if outcome.is_ok() {
+                        self.deny(id);
+                    }
+                    if !send(id, Some(Row::Result(Err(outcome.err().unwrap_or(DENIED))))) {
+                        return;
+                    }
                 }
-                if !send(id, Some(Row::Result(Err(DENIED)))) {
-                    return;
-                }
+                return;
             }
-            return;
         };
         self.contexts[0].fetch_add(refused.len(), Ordering::Relaxed);
         let mut context = self.query(&refused, Some(place), fetch);
