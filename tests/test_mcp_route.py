@@ -83,7 +83,7 @@ class RouteCase(unittest.TestCase):
         (game.state / "play").mkdir(parents=True)
         return game
 
-    def call(self, name, game=None, **arguments):
+    def call(self, name, /, game=None, **arguments):
         return mcp.call_tool(game or self.game, name, arguments)
 
     def keep(self, name, *, age, game=None):

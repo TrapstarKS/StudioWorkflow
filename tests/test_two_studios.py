@@ -747,12 +747,21 @@ class StoredEdits(fixtures.PluginCase):
         self.assertEqual(self.post("/heartbeat")["operations"], [])
 
     def test_a_file_changed_after_the_command_is_not_sent_in_its_name(self):
-        self.store()
-        self.local("return 'unfinished'\n")
-        self.reopen()
-        self.assertEqual(self.ws.deliver_deferred(), set())
-        self.assertEqual(self.operations(), [])
-        self.assertIn("apply it again", self.ws.deferred("main")[0]["detail"])
+        for auto_sync in (False, True):
+            with self.subTest(auto_sync=auto_sync):
+                self.setUp()
+                self.ws.config.update(auto_sync=auto_sync)
+                self.store()
+                self.local("return 'unfinished'\n")
+                self.reopen()
+                self.assertEqual(self.ws.deliver_deferred(), set())
+                self.assertEqual(self.operations(), [])
+                if auto_sync:  # it follows the newer file itself
+                    self.assertEqual(self.ws.deferred("main"), [])
+                else:
+                    stored, = self.ws.deferred("main")
+                    self.assertEqual(stored["state"], "conflict")
+                    self.assertIn("apply it again", stored["detail"])
 
     def test_an_uncertain_write_is_never_sent_again(self):
         self.store()

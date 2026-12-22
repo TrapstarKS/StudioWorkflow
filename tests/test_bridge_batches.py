@@ -550,9 +550,26 @@ class QueueDuringPlay(BatchCase):
         self.play()
         self.assertEqual(self.states(operation), ["uncertain"])
         self.back_to_edit()
+        # The inventory of a later epoch still has the baseline: that write can no longer happen, and a new one may.
+        self.assertEqual(self.states(operation), ["expired"])
+        self.assertEqual(self.row(operation)["result"]["delivery"], "epoch_fenced")
+        sent = []
+        for _ in range(3):
+            self.ws.auto_sync()
+            sent += self.fetch(epoch=4)
+        self.assertEqual([(job["id"] == operation, job["baseline"]) for job in sent], [(False, "return 1\n")])
+
+    def test_a_delivered_edit_stays_uncertain_when_the_script_is_another_after_play(self):
+        self.open()
+        operation = self.edit(FIRST)
+        self.fetch()
+        self.play()
+        self.sources[FIRST] = "return 'teammate'\n"
+        self.back_to_edit()
         for _ in range(3):
             self.ws.auto_sync()
             self.assertEqual(self.fetch(epoch=4), [])
+        self.assertEqual(self.states(operation), ["uncertain"])
         with self.ws.connect() as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
 

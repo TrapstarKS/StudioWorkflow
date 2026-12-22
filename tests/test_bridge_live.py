@@ -377,7 +377,7 @@ class Wait(LiveCase):
         self.post("/snapshot/batch", place_id=2, snapshot_id=identifier, scripts=[self.record()])
         self.post("/snapshot/finish", place_id=2, snapshot_id=identifier)
         self.local("return 'main'\n")
-        self.ws.work_file("hub", self.path).write_text("return 'hub'\n", encoding="utf-8")
+        self.ws.work_file("hub", self.path).write_bytes(b"return 'hub'\n")
         answers = [self.background(lambda place=place: self.ws.wait(
             {"place": place, "paths": [self.path], "timeout_seconds": 10})) for place in ("main", "hub")]
         for place, number, session in (("main", 1, main), ("hub", 2, "plugin-hub")):

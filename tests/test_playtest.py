@@ -630,8 +630,9 @@ class BackgroundPlayToolTest(unittest.TestCase):
         self.assertIn("10 s ago are newer than this saved version", first["place_source"]["caution"])
         self.assertEqual(third["played"], str(self.folder / "lobby-saved-v42.rbxlx"), "an XML place keeps its own suffix")
         self.assertNotIn("caution", third["place_source"])
-        self.assertEqual([path.name for path in self.folder.iterdir()], ["lobby-saved-v42.rbxlx"],
-                         "the older version does not pile up")
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()),
+                         ["lobby-saved-v42.rbxlx", "lobby-saved.json"], "the older version does not pile up")
+        self.assertEqual(json.loads((self.folder / "lobby-saved.json").read_text(encoding="utf-8"))["version"], 42)
 
     def test_local_scripts_sends_the_folder_of_the_place_files(self):
         status = {"place": "lobby", "latest_version": 41, "saved_seconds_ago": 90,
