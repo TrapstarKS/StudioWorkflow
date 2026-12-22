@@ -508,11 +508,12 @@ fn play(
         settings.player_name = player.name.clone();
         settings.user_id = player.user_id;
     }
+    let seed = play::initial_data(&datastores, !persist)?;
     let engine = Engine::start(shared.clone());
     let started = Instant::now();
     engine.play_with(PlayOptions {
         identity,
-        ..play::local_data(datastores.clone(), persist)
+        ..play::local_data(datastores.clone(), persist, seed.as_ref())
     })?;
 
     let wrapped = request["probe"].as_str().filter(|p| !p.trim().is_empty()).map(engine::wrap);

@@ -3025,13 +3025,24 @@ struct Media<'a> {
     run: Option<&'a AssetRun>,
     identity: Option<PlayIdentity>,
     persist: bool,
+    seed: Option<kiu_engine::datastore_admin::StoreCopy>,
 }
 
-pub(crate) fn local_data(folder: PathBuf, persist: bool) -> PlayOptions {
+pub(crate) fn initial_data(folder: &Path, needed: bool) -> Result<Option<kiu_engine::datastore_admin::StoreCopy>, String> {
+    if needed && folder.try_exists().map_err(|e| format!("cannot inspect the local saves: {e}"))? {
+        return kiu_engine::datastore_admin::read_all(folder).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) fn local_data(
+    folder: PathBuf, persist: bool, seed: Option<&kiu_engine::datastore_admin::StoreCopy>,
+) -> PlayOptions {
     PlayOptions {
         local_data: true,
         discard_data: !persist,
-        datastore_dir: (persist || folder.is_dir()).then_some(folder),
+        datastore_dir: persist.then_some(folder),
+        first_data: if persist { None } else { seed.cloned() },
         ..Default::default()
     }
 }
@@ -3039,15 +3050,15 @@ pub(crate) fn local_data(folder: PathBuf, persist: bool) -> PlayOptions {
 #[test]
 fn only_a_profile_writer_saves_changes_and_a_snapshot_can_still_read_its_seed() {
     let absent = PathBuf::new();
-    let empty = local_data(absent.clone(), false);
-    assert!(empty.local_data && empty.discard_data && empty.datastore_dir.is_none());
-    let writer = local_data(absent.clone(), true);
-    assert!(writer.local_data && !writer.discard_data);
-    assert_eq!(writer.datastore_dir, Some(absent));
-    let seed = std::env::temp_dir();
-    let snapshot = local_data(seed.clone(), false);
-    assert!(snapshot.local_data && snapshot.discard_data);
-    assert_eq!(snapshot.datastore_dir, Some(seed));
+    let empty = local_data(absent.clone(), false, None);
+    assert!(empty.local_data && empty.discard_data && empty.datastore_dir.is_none() && empty.first_data.is_none());
+    let seed = kiu_engine::datastore_admin::StoreCopy::default();
+    let writer = local_data(absent.clone(), true, Some(&seed));
+    assert!(writer.local_data && !writer.discard_data && writer.first_data.is_none());
+    assert_eq!(writer.datastore_dir.as_ref(), Some(&absent));
+    let snapshot = local_data(absent, false, Some(&seed));
+    assert!(snapshot.local_data && snapshot.discard_data && snapshot.datastore_dir.is_none());
+    assert!(snapshot.first_data.is_some());
 }
 
 fn play_once(
@@ -3083,7 +3094,7 @@ fn play_once(
         simulated_clock: true,
         paused: true,
         extra_players,
-        ..local_data(datastores, media.persist)
+        ..local_data(datastores, media.persist, media.seed.as_ref())
     })?;
     let play_ms = startup.elapsed().as_millis();
     let mut visual = plan.session(device, startup);
@@ -3240,20 +3251,6 @@ fn play_once(
         probe,
         layout_gaps,
     })
-}
-
-fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_folder(&entry.path(), &target)?;
-        } else if entry.path().extension().is_none_or(|e| e != "lock" && e != "tmp") {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 // --- report ---
@@ -3566,21 +3563,14 @@ pub(crate) fn scripted_with(
     }
     let local = &stage.players[0];
     let identity = active.as_ref().and_then(|run| run.appearance(&local.name, local.user_id));
-    let mut media = Media { run: active.map(|session| session.run), identity, persist };
+    // Freeze the starting saves before the first device can write to the profile.
+    let seed = initial_data(&stage.data_dir.join("datastores"), !persist || plan.devices.len() > 1)?;
+    let mut media = Media { run: active.map(|session| session.run), identity, persist, seed };
     let mut load_ms = 0;
-    // one run per device, all from the same saves: the first on the data folder, the rest on copies
-    // taken before it
-    let base = stage.temp.join("device-base");
-    if plan.devices.len() > 1 && stage.data_dir.is_dir() {
-        copy_folder(&stage.data_dir, &base).map_err(|e| format!("cannot copy the play data for the other devices: {e}"))?;
-    }
     let mut runs = Vec::new();
     for (index, device) in plan.devices.iter().enumerate() {
         media.persist = persist && index == 0;
         let data_dir = if index == 0 { stage.data_dir.clone() } else { stage.temp.join(format!("device-{index}")) };
-        if index > 0 && base.is_dir() {
-            copy_folder(&base, &data_dir).map_err(|e| format!("cannot copy the play data for {}: {e}", device.as_ref().map_or("a device", |d| d.label.as_str())))?;
-        }
         let doc = load()?;
         load_ms = started.elapsed().as_millis();
         runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, &media)?);
@@ -4426,7 +4416,7 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let media = Media { run: None, identity: None, persist: false };
+        let media = Media { run: None, identity: None, persist: false, seed: None };
         let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, &media);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());
