@@ -850,6 +850,12 @@ fn fitting<'a>(items: impl Iterator<Item = &'a scene::NeedItem>) -> usize {
     ).count()
 }
 
+fn missing_sky(faces: &[String; 8], key: impl Fn(&str) -> Option<u64>) -> bool {
+    faces.iter().zip(scene::DEFAULT_SKY).any(|(face, fallback)| {
+        !face.is_empty() && key(face).or_else(|| key(fallback)).is_none()
+    })
+}
+
 fn request_scene(
     manifest: &mut scene::Manifest, doc: &Doc, source: &dyn scene::Sources,
 ) -> (scene::Progress, Option<Duration>) {
@@ -1161,7 +1167,8 @@ impl Gpu {
         self.items_reused = if unchanged { scene.items().len() } else { 0 };
         self.previous = Some(key);
         let absent = manifest.missing();
-        self.sky_missing = scene.sky_pending() || absent.iter().any(|item| item.role == scene::Role::Sky);
+        self.sky_missing = scene.sky_pending() || absent.iter().any(|item| item.role == scene::Role::Sky)
+            || missing_sky(&scene::sky_faces(&doc.dom), kiu_texture::content_key);
         self.world_fonts_pending = scene.fonts_pending() || absent.iter().any(|item| {
             matches!(item.need, scene::Need::Font(_)) && !matches!(item.state, scene::NeedState::Failed(_))
         });
@@ -1411,8 +1418,42 @@ fn crop(doc: &Doc, area: Rect, spec: &Shot, absolute: &HashMap<Ref, Rect>, size:
 }
 
 #[cfg(test)]
+const MAX_BUILDS: usize = 4;
+
+#[cfg(test)]
+#[derive(Default)]
+struct BuildPass {
+    initial: Option<usize>,
+    arrived: bool,
+}
+
+#[cfg(test)]
+impl BuildPass {
+    fn sample(&mut self, here: usize) {
+        self.arrived = here > *self.initial.get_or_insert(here);
+    }
+
+    fn rebuild(&self, builds: usize, fitted: bool) -> bool {
+        // Only the first pass can miss an arrival between the build and the first sample.
+        builds < MAX_BUILDS && (fitted || self.arrived || builds == 1 && self.initial.unwrap_or(0) > 0)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_faces_need_a_local_file_or_a_resolvable_fallback() {
+        let mut faces = <[String; 8]>::default();
+        assert!(!missing_sky(&faces, |_| None));
+        faces[0] = "rbxasset://sky/absent.png".into();
+        assert!(missing_sky(&faces, |_| None));
+        assert!(!missing_sky(&faces, |path| (path == scene::DEFAULT_SKY[0]).then_some(1)));
+        assert!(!missing_sky(&faces, |path| (path == faces[0]).then_some(2)));
+        faces[1] = "rbxasset://sky/also-absent.png".into();
+        assert!(missing_sky(&faces, |path| (path == faces[0]).then_some(2)));
+    }
 
     #[test]
     fn the_visible_manifest_retries_even_if_no_generation_changes() {
@@ -1488,25 +1529,6 @@ mod tests {
             }
         }
         Some(changed)
-    }
-
-    const MAX_BUILDS: usize = 4;
-
-    #[derive(Default)]
-    struct BuildPass {
-        initial: Option<usize>,
-        arrived: bool,
-    }
-
-    impl BuildPass {
-        fn sample(&mut self, here: usize) {
-            self.arrived = here > *self.initial.get_or_insert(here);
-        }
-
-        fn rebuild(&self, builds: usize, fitted: bool) -> bool {
-            // Only the first pass can miss an arrival between the build and the first sample.
-            builds < MAX_BUILDS && (fitted || self.arrived || builds == 1 && self.initial.unwrap_or(0) > 0)
-        }
     }
 
     #[test]
