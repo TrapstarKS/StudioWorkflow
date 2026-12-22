@@ -364,6 +364,15 @@ _note = bridge.Workspace.note_busy_request
 _changes = bridge.Workspace.changes
 _answer = bridge.Workspace._wait_answer
 _status = bridge.Workspace._status
+_close = bridge.Workspace.close
+
+def _delayed_close(self):
+    if (self.state / 'slow-close').exists():
+        import time
+        (self.state / 'closing').touch()
+        time.sleep(5.5)
+        (self.state / 'finished-close').touch()
+    return _close(self)
 
 def _select(self, place):
     if (self.state / 'many').exists():
@@ -418,6 +427,7 @@ def _closed(self, place, session, epoch):
     (self.state / 'closed').write_text(f'{{place}} {{session}} {{epoch}}')
 
 bridge.Workspace.try_receive = _receive
+bridge.Workspace.close = _delayed_close
 bridge.Workspace.apply_snapshot = _apply
 bridge.Workspace.changes = _select
 bridge.Workspace._wait_answer = _wait

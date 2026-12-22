@@ -165,8 +165,12 @@ impl Worker {
                             continue;
                         }
                         job.request["binding"] = config.clone();
-                        let reply = pool.call(&root, &job.request).unwrap_or_else(|_| {
-                            error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
+                        let reply = pool.call(&root, &job.request).unwrap_or_else(|err| {
+                            if err.kind() == io::ErrorKind::TimedOut {
+                                error(504, "Workspace deadline exceeded. Delivery unconfirmed. Inspect status.")
+                            } else {
+                                error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
+                            }
                         });
                         pending.fetch_sub(1, Ordering::Release);
                         if reply.0 == 410 {
