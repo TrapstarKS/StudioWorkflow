@@ -194,6 +194,25 @@ class TextStateCallTest(unittest.TestCase):
         self.listings = [[first], [dict(first, responsive=False)]]
         self.assertIn("not responding", self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit")))
 
+    def test_a_repeated_field_that_disagrees_in_the_second_list_sends_nothing(self):
+        first = dict(ROW, serverMemoryUsage="1 GB", isPlaying=False, is_playing=False)
+        for change in ({"isPlaying": True}, {"is_playing": True}, {"isPlaying": 0}, {"is_playing": 0},
+                       {"place_id": 8}, {"MODE": "Play"}):
+            with self.subTest(change=change):
+                self.listings = [[first], [dict(first, serverMemoryUsage="2 GB", **change)]]
+                self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit"))
+        for same in ({}, {"place_id": "7"}, {"MODE": "Edit"}):
+            with self.subTest(same=same):
+                row = dict(first, **same)
+                self.listings = [[row], [dict(row, serverMemoryUsage="2 GB")]]
+                self.assertEqual(self.call("execute_luau", dict(LUAU, datamodel_type="Edit")), {"ok": True})
+
+    def test_the_type_of_a_session_field_is_part_of_it(self):
+        self.assertNotEqual(mcp.session_key(dict(ROW, isRunning=False)), mcp.session_key(dict(ROW, isRunning=0)))
+        self.assertEqual(mcp.session_key(dict(ROW, placeId="7")), mcp.session_key(ROW))
+        with self.assertRaisesRegex(ValueError, "Conflicting Studio session fields"):
+            mcp.session_key(dict(ROW, isRunning=False, is_running=0))
+
     def test_another_session_place_or_observer_is_not_a_target(self):
         self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit", studio_id="studio-9"))
         self.rows = [dict(ROW), dict(ROW, id="foreign", placeId=8, universeId=80)]

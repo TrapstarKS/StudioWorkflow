@@ -3980,21 +3980,27 @@ SESSION_FIELDS = (studio_session._IDENTITY | studio_session._STATE_MODE | studio
     "state", "datamodeltype", "playing", "isplaying", "isinplay", "isplaytesting", "isplaytestrunning",
     "playtestactive", "inplaymode", "isplaymode", "isinplaymode", "isplaytest", "isplaytestactive", "playtestrunning",
     "isrunning", "ispaused", "playstate", "playteststate", "playstatus", "playteststatus", "playmode", "playtestmode",
-}) - {"id", "placeid"}
+})
 
 
 def session_key(row):
     """What makes a listed window the same session in the same mode: identity, place, process and Play state. Memory
-    usage and other readings change between two lists of one session."""
-    key = {"id": row.get("id"), "placeid": studio_place_id(row["placeId"]) if "placeId" in row else None,
-           "responsive": row.get("responsive") is not False}
+    usage and other readings change between two lists of one session. Values keep their type, since False == 0."""
+    key = {"responsive": row.get("responsive") is not False}
     for name, value in studio_session.session_fields(row).items():
         field = studio_session.normalized(name)
-        if field in SESSION_FIELDS:
-            key[field] = sorted(value, key=str) if isinstance(value, list) else value
+        if field not in SESSION_FIELDS:
+            continue
+        if field == "placeid":
+            value = studio_place_id(value)
+        typed = (sorted((type(item).__name__, str(item)) for item in value) if isinstance(value, list)
+                 else (type(value).__name__, value))
+        if key.setdefault(field, typed) != typed:
+            raise ValueError("Conflicting Studio session fields. Inspect list_roblox_studios. Nothing was sent.")
     return key
 
 
+SESSION_CHANGED = "Studio session changed during the request. Inspect list_roblox_studios."
 STUDIO_BUSY = ("A Studio window is not responding (responsive: false), so nothing was sent. A busy window can be "
                "listed without its place ID, which does not make it another project. Wait, then check "
                "list_roblox_studios again and keep the same studio_id: do not switch to another window.")
@@ -4163,8 +4169,11 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
             for entry in current.values()) != 1):
         # A window that stopped responding during the checks is busy, which is not another session.
         stalled = isinstance(listed, dict) and listed.get("responsive") is False and row.get("responsive") is not False
-        raise ToolError(STUDIO_BUSY if stalled else
-                        "Studio session changed during the request. Inspect list_roblox_studios.")
+        raise ToolError(STUDIO_BUSY if stalled else SESSION_CHANGED)
+    # The state was read before this list, so it has to agree with the later row as well.
+    studio_session.check_identity(state, listed, studio_place_id)
+    if studio_session.play_state(listed, state, requested=requested) != (playing, models):
+        raise ToolError(SESSION_CHANGED)
     if not local and (plugin_action or name in studio_session.GUARDED - studio_session.PERMISSIONS):
         require_no_observer(game, studio_place_id(row["placeId"]))
     return state
