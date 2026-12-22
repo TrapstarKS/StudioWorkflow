@@ -3753,7 +3753,7 @@ mod log_tests {
     use super::*;
 
     fn line(seq: u64, kind: LogKind, source: &str, text: &str) -> LogLine {
-        LogLine { seq, time: 7.5, kind, source: source.into(), text: text.into() }
+        LogLine { seq, time: 7.5, kind, source: source.into(), text: text.into(), location: None }
     }
 
     fn scripted() -> LogMode<'static> {
