@@ -755,3 +755,135 @@ def ensure_bridge(workspace, timeout=5.0):
         return report("starting", "startup_timeout")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return report("offline", "startup_failed")
+
+
+class _SharedStudio:
+    def __init__(self, timeout):
+        if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("StudioMCP needs a positive finite timeout")
+        self.timeout = timeout
+        self.closed = False
+        self.failure = None
+        self._generation = None
+
+    def _call(self, method, params):
+        from .studio import StudioMCPError
+        if self.closed:
+            raise RuntimeError("StudioMCP is closed")
+        deadline = min(time.monotonic() + min(self.timeout, 120), getattr(self, "deadline", math.inf))
+        try:
+            if method == "open":
+                _ensure_daemon(deadline)
+            if self.closed:
+                raise RuntimeError("StudioMCP is closed")
+            reply = _control({"action": "studio", "method": method, "params": params,
+                              "deadline": deadline, "generation": self._generation}, deadline)
+            if reply["ok"]:
+                return reply
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            self.close()
+            self.failure = "StudioMCP disconnected. Response unconfirmed. Check Studio before retrying."
+            raise RuntimeError(self.failure) from error
+        if reply.get("reason") == "studio_rejected":
+            raise StudioMCPError("StudioMCP rejected this request")
+        self.close()
+        self.failure = "StudioMCP session changed or unavailable. Check the target and refresh studio_tools."
+        raise RuntimeError(self.failure)
+
+    def __enter__(self):
+        self._generation = self._call("open", {})["generation"]
+        return self
+
+    def request(self, method, params):
+        if method not in ("tools/list", "tools/call") or not self._generation:
+            raise RuntimeError("Invalid StudioMCP request")
+        return self._call(method, params)["result"]
+
+    def call_tool(self, name, arguments):
+        from .studio import tool_value
+        return tool_value(name, self.request("tools/call", {"name": name, "arguments": arguments}))
+
+    def close(self):
+        self.closed = True
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def studio_proxy(workspace, timeout=120):
+    """Return an unopened StudioMCP client. A shared client never switches broker mid-session."""
+    if workspace.config.get("core") == "rust" and core_status(workspace)["reason"] != "rust_fallback":
+        return _SharedStudio(timeout)
+    from .studio import StudioMCP, studio_mcp_command
+    command = studio_mcp_command()
+    if not command:
+        raise RuntimeError("Cannot find StudioMCP")
+    return StudioMCP(command, timeout=timeout)
+
+
+_PLAY_BUDGET = {"memory_mb": 16384, "cpu": 6, "gpu": 2}
+_PLAY_LIMIT = 3
+
+
+def _valid_cost(cost):
+    return isinstance(cost, dict) and all(
+        type(cost.get(name)) is int and (0 if name == "gpu" else 1) <= cost[name] <= maximum
+        for name, maximum in _PLAY_BUDGET.items()
+    )
+
+
+def _reserve_play(folder, cost, deadline):
+    # Locked slots are live. A crashed caller's stale weight consumes no budget.
+    with _election(folder / "plays.lock", deadline), ExitStack() as free:
+        available = _PLAY_BUDGET.copy()
+        chosen = None
+        for index in range(_PLAY_LIMIT):
+            path = folder / f"play-{index}.lock"
+            record = _safe_file(path.with_suffix(".json"))
+            lock = _safe_file(path).open("a+b")
+            try:
+                lock_file(lock, blocking=False)
+            except BlockingIOError:
+                lock.close()
+                with record.open("rb") as stream:
+                    other = json.loads(stream.read(256))
+                if not _valid_cost(other):
+                    raise RuntimeError("Invalid active Play reservation")
+                for name in available:
+                    available[name] -= other[name]
+            except BaseException:
+                lock.close()
+                raise
+            else:
+                if chosen is None:
+                    chosen = free.enter_context(lock), record
+                else:
+                    lock.close()
+        if not chosen or any(cost[name] > available[name] for name in available):
+            return None
+        lock, path = chosen
+        atomic_write(path, json.dumps(cost), durable=False)
+        free.pop_all()
+        return lock
+
+
+@contextmanager
+def play_slot(memory_mb=4096, cpu=2, gpu=1, timeout=0):
+    """Reserve the process budget alongside the existing per-project Play limit."""
+    cost = {"memory_mb": memory_mb, "cpu": cpu, "gpu": gpu}
+    if not _valid_cost(cost):
+        raise ValueError("Invalid Play resource request")
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Invalid Play timeout")
+    folder = _private_dir()
+    deadline = time.monotonic() + timeout
+    while True:
+        lock = _reserve_play(folder, cost, deadline)
+        if lock is not None:
+            with lock:
+                yield cost
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Play budget in use. Wait for a running Play to finish.")
+        time.sleep(min(remaining, 0.05))

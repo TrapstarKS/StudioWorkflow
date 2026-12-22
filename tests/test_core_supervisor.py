@@ -140,3 +140,137 @@ class Selection(Fixture):
                 self.assertEqual(supervisor.ensure_bridge(self.ws)["state"], "blocked")
             start.assert_not_called()
 
+
+
+class ResourceBudget(Fixture):
+    def test_each_dimension_and_slot_count_are_enforced_across_callers(self):
+        with supervisor.play_slot(gpu=2):
+            with self.assertRaises(TimeoutError), supervisor.play_slot():
+                self.fail("GPU budget exceeded")
+            with supervisor.play_slot(gpu=0):
+                pass
+        for cost in ({"memory_mb": 16384}, {"cpu": 6}):
+            with supervisor.play_slot(**cost), self.assertRaises(TimeoutError), supervisor.play_slot():
+                self.fail("Resource budget exceeded")
+        with ExitStack() as slots:
+            for _ in range(3):
+                slots.enter_context(supervisor.play_slot(100, 1, 0))
+            with self.assertRaises(TimeoutError), supervisor.play_slot(100, 1, 0):
+                self.fail("Slot count exceeded")
+        with supervisor.play_slot(16384, 6, 2) as lease:
+            self.assertEqual(lease, {"memory_mb": 16384, "cpu": 6, "gpu": 2})
+
+    def test_exception_releases_and_unlocked_stale_record_is_ignored(self):
+        with self.assertRaises(RuntimeError), supervisor.play_slot(16384, 6, 2):
+            raise RuntimeError("child exited")
+        with supervisor.play_slot(16384, 6, 2):
+            pass
+        for bad in ({"memory_mb": 0}, {"cpu": True}, {"gpu": -1}):
+            with self.assertRaises(ValueError), supervisor.play_slot(**bad):
+                self.fail("Invalid cost accepted")
+
+    def test_closed_proxy_does_not_affect_the_other_client(self):
+        with patch.object(supervisor, "_ensure_daemon"), patch.object(supervisor, "_control") as call:
+            call.side_effect = [{"ok": True, "generation": "shared"}, {"ok": True, "generation": "shared"},
+                                {"ok": True, "result": {"tools": []}}]
+            with supervisor.studio_proxy(self.ws) as a, supervisor.studio_proxy(self.ws) as b:
+                a.close()
+                self.assertEqual(b.request("tools/list", {}), {"tools": []})
+                self.assertEqual(call.call_args.args[0]["generation"], "shared")
+
+    def test_lost_broker_does_not_retry_a_mutation(self):
+        with patch.object(supervisor, "_ensure_daemon"), patch.object(supervisor, "_control") as call:
+            call.side_effect = [{"ok": True, "generation": "old"}, ConnectionError()]
+            with supervisor.studio_proxy(self.ws) as client:
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    client.call_tool("save_place", {"studio_id": "test"})
+                self.assertTrue(client.closed)
+            self.assertEqual(call.call_count, 2)
+
+
+@unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
+class Daemon(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.package = self.temp / "instrumented"
+        self.package.mkdir()
+        instrument_package(self.package)
+        self.children = []
+
+        def start(folder):
+            child = subprocess.Popen([CORE, "daemon", "--root", str(folder), "--python", sys.executable,
+                                      "--package", str(self.package), "--no-recovery"],
+                                     cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            self.children.append(child)
+            return child
+
+        self.start = self.enterContext(patch.object(supervisor, "_spawn_daemon", side_effect=start))
+        self.addCleanup(self.shutdown)
+        self.listeners = []
+
+    def shutdown(self):
+        try:
+            for ws in self.listeners:
+                if installation._supervisor_running(ws):
+                    self.stop(ws)
+        finally:
+            for child in self.children:
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=8)
+
+    def stop(self, ws):
+        supervisor.request_stop(ws.state / "supervisor.stop", ws.config["installation_id"])
+        end = time.monotonic() + 9
+        while installation._supervisor_running(ws) and time.monotonic() < end:
+            time.sleep(0.025)
+        self.assertFalse(bridge_ports.bridge_locked(ws))
+
+    def http(self, ws, path="/health", payload=None, key=None):
+        client = HTTPConnection("127.0.0.1", ws.config["port"], timeout=8)
+        try:
+            client.request("GET" if payload is None else "POST", path,
+                           json.dumps(payload) if payload is not None else None,
+                           {"X-Studio-Workflow-Key": key or ws.key})
+            response = client.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            client.close()
+
+    def register(self, ws):
+        self.listeners.append(ws)
+        supervisor._register(ws)
+        self.assertTrue(bridge_ports.bridge_locked(ws))
+        return json.loads((ws.state / "supervisor.heartbeat").read_text())["pid"]
+
+    def test_two_workspaces_share_daemon_and_survive_a_listener_failure(self):
+        first = self.register(self.ws)
+        second = self.workspace("second")
+        self.assertEqual(first, self.register(second))
+        self.assertEqual(self.start.call_count, 1)
+        self.assertEqual(self.http(second, key=self.ws.key)[0], 401)
+        self.assertEqual(self.http(second)[1]["core"], "rust")
+        collision = self.workspace("collision")
+        collision.config["port"] = self.ws.config["port"]
+        with self.assertRaises(supervisor.StartupError):
+            supervisor._register(collision)
+        self.assertFalse(bridge_ports.bridge_locked(collision))
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.stop(self.ws)
+        self.assertEqual(self.http(second)[0], 200)
+        self.assertEqual(first, self.register(self.ws))
+        self.assertEqual(self.start.call_count, 1)
+
+    def test_helper_exit_keeps_both_listeners_and_new_requests_can_start_a_helper(self):
+        other = self.workspace("other")
+        self.register(self.ws)
+        self.register(other)
+        self.assertEqual(self.http(other)[0], 200)
+        (self.ws.state / "crash").touch()
+        payload = {"place_id": 1, "session": "plugin", "epoch": 1, "mode": "Edit", "protocol_version": 3,
+                   "request_id": "first", "count": 0, "snapshot_id": "inventory"}
+        self.assertEqual(self.http(self.ws, "/snapshot/start", payload)[0], 503)
+        self.assertEqual(self.http(other, "/health?status=0")[0], 200)
+        self.assertEqual(self.http(other)[0], 200)
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.assertEqual(self.start.call_count, 1)
