@@ -23,6 +23,21 @@ class AssetSummary(unittest.TestCase):
         self.assertIn("? requested · ? ready · 1 pending · 2 refused · main reason HTTP 401.", report["asset_summary"])
         self.assertIn('asset_auth="studio"', report["asset_summary"])
 
+    def test_plain_materials_are_told_and_never_fail_a_guest(self):
+        def run(request, missing, **extra):
+            report = {"ok": True, "visual": {"captures": [{"missing": {"textures": 0, **missing}}], **extra}}
+            playtest._asset_report(request, report)
+            return report
+        plain = run({}, {"plain_materials": [9]})
+        self.assertTrue(plain["ok"])
+        self.assertNotIn("render_incomplete", plain)
+        self.assertEqual(plain["asset_note"], playtest.PLAIN_MATERIALS)
+        lost = run({}, {"plain_materials": [9], "textures": 1}, render_incomplete=True)
+        self.assertFalse(lost["ok"])
+        self.assertTrue(lost["asset_note"].startswith("WARNING: Some content failed to load"))
+        self.assertTrue(lost["asset_note"].endswith(playtest.PLAIN_MATERIALS))
+        self.assertNotIn("asset_note", run({}, {}))
+
     def test_account_refusals_use_validated_counts_without_the_guest_hint(self):
         report = {"ok": True, "asset_auth": "studio", "player": {"from": "default", "user_id": -1},
                   "asset_access": {"scope": "saved_static", "authorized": 2, "downloaded": 1,

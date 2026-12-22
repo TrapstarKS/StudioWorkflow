@@ -421,6 +421,8 @@ class LifecycleProgressTest(unittest.TestCase):
         self.prepare_close()
         other = studio._Window(43, 20, 21, "Other - Roblox Studio")
         self.windows[other.pid] = other
+        # PID 43 can be a real process of the machine running the test.
+        self.enterContext(mock.patch.object(studio, "_has_other_place", side_effect=lambda pid, _: pid == other.pid))
         self.quit.side_effect = lambda target: self.windows.pop(target.pid)
         self.assertTrue(studio.plugin_connected(self.workspace, "main"))
         result = self.close()

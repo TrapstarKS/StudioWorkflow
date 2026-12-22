@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.1 · Windows x64
+
+See [what 1.7.1 corrects](docs/release-1.7.1.md).
+
+- A Play with `asset_auth: "studio"` no longer reports a missing asset because of the default avatar's hair or mood.
+- A Play without an account no longer fails its capture because Roblox refuses material textures to guests. The report lists them in `missing.plain_materials`.
+- A capture waits for its images from the moment the GPU is open and the avatar is dressed, so a cold start no longer uses up the wait.
+- Classic hats and hair with a saved thumbnail camera, older animations stored as XML and mood animations load.
+
 ## 1.7.0 · Windows x64
 
 See [what changes and how to update](docs/release-1.7.0.md).

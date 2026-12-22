@@ -19,9 +19,10 @@ PLAY = "play_test"
 OBSERVER = "studioworkflow-tc"
 WINDOWS_160_ZIP_SHA256 = "19c341fc9d9227b7548754f1483815f194aefa4238b75a6ea472d7e87fcca38b"
 WINDOWS_161_ZIP_SHA256 = "d529d29834b1d7d98494932b0f27a8d2dc7a2301b5db72fe2a3e6a18a1660de1"
+WINDOWS_170_ZIP_SHA256 = "4105cda5052b15c331bff557e4ac44a0c3e7be04e3a4ece2bfa61b59bb1dff51"
 # A release changes these two. Copy the digest from the reviewed ZIP, never from prebuilt.py.
-CURRENT_VERSION = "1.7.0"
-CURRENT_ZIP_SHA256 = "4105cda5052b15c331bff557e4ac44a0c3e7be04e3a4ece2bfa61b59bb1dff51"
+CURRENT_VERSION = "1.7.1"
+CURRENT_ZIP_SHA256 = "66e914389d61f57df17aec8daa38da0ba9ac2b930cc10dbac6dd47c0e9d7a051"
 
 
 class NativeToolsTest(unittest.TestCase):
@@ -228,6 +229,7 @@ class NativeToolsTest(unittest.TestCase):
             self.assertEqual(selected.version, __version__)
             self.assertEqual(selected.sha256, CURRENT_ZIP_SHA256)
             self.assertEqual(prebuilt.WINDOWS_161.sha256, WINDOWS_161_ZIP_SHA256)
+            self.assertEqual(prebuilt.WINDOWS_170.sha256, WINDOWS_170_ZIP_SHA256)
             self.assertNotEqual(selected.sha256, baseline.sha256)
             self.assertNotEqual(selected.sha256, previous.sha256)
             self.assertTrue(selected.url.endswith(f"/v{CURRENT_VERSION}/StudioWorkflow-windows-x64.zip"))

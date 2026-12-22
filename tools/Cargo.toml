@@ -1,6 +1,6 @@
 [package]
 name = "studioworkflow-tools"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2024"
 description = "Offline tools of StudioWorkflow: a Luau syntax check and a reader for Roblox place and model files"
 license = "MIT"

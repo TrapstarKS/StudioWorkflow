@@ -66,6 +66,7 @@ pub(super) struct Status {
     pub(super) here: usize,
     pub(super) lost: usize,
     pub(super) reasons: BTreeMap<String, usize>,
+    plain: BTreeSet<u64>,
     details: BTreeMap<&'static str, BTreeMap<String, Vec<u64>>>,
 }
 
@@ -111,6 +112,7 @@ impl Status {
     }
 
     pub(super) fn append_ids(&self, missing: &mut Value) {
+        note_plain(self.plain.iter().copied(), missing);
         for (kind, groups) in &self.details {
             for (reason, ids) in groups {
                 let list = &mut missing["assets"][*kind][reason.as_str()];
@@ -226,6 +228,25 @@ fn known(key: u64) -> Option<&'static str> {
     super::super::asset_state(key)
 }
 
+/// Roblox serves the textures of its own materials only to an account. Without one the picture shows
+/// their plain colour: the report tells, and the run does not fail for it.
+pub(super) fn plain_materials(absent: &mut Vec<scene::NeedItem>, account: bool) -> Vec<scene::NeedItem> {
+    if account {
+        return Vec::new();
+    }
+    let (plain, rest) = std::mem::take(absent).into_iter().partition(|item| matches!(item.need, scene::Need::Pack(_)));
+    *absent = rest;
+    plain
+}
+
+pub(super) fn note_plain(ids: impl Iterator<Item = u64>, missing: &mut Value) {
+    let mut all: BTreeSet<u64> = ids.collect();
+    all.extend(missing["plain_materials"].as_array().into_iter().flatten().filter_map(Value::as_u64));
+    if !all.is_empty() {
+        missing["plain_materials"] = json!(all);
+    }
+}
+
 /// Bound instance paths repeated in a video report.
 pub(super) fn missing_scene(
     doc: &Doc, items: &[scene::NeedItem], missing: &mut Value, video: bool,
@@ -274,7 +295,9 @@ pub(super) fn material_items(
     }).copied().collect()
 }
 
-pub(super) fn material_status(textures: &kiu_texture::TextureStore, items: &[kiu_render::DrawItem]) -> Status {
+pub(super) fn material_status(
+    textures: &kiu_texture::TextureStore, items: &[kiu_render::DrawItem], account: bool,
+) -> Status {
     let packs: BTreeSet<_> = items.iter()
         .filter(|i| i.texture == 0 || i.texture_studs_per_tile > 0.)
         .filter_map(|i| kiu_render::material::texture_pack(i.material))
@@ -284,6 +307,9 @@ pub(super) fn material_status(textures: &kiu_texture::TextureStore, items: &[kiu
     for id in packs {
         match textures.request_pack(id) {
             Some(Some(pack)) => images.extend([pack.color, pack.normal, pack.roughness, pack.metalness]),
+            Some(None) if !account => {
+                status.plain.insert(id);
+            }
             Some(None) => status.record("pack", id, fate(Held::Failed("request failed"), known(id))),
             None => status.record("pack", id, fate(Held::Loading, known(id))),
         }
@@ -1021,6 +1047,43 @@ mod tests {
         assert_eq!(missing["reasons"]["HTTP 403"], 1);
         assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);
         assert!(!missing.to_string().contains("omit"));
+    }
+
+    #[test]
+    fn a_guest_picture_tells_of_plain_materials_without_failing_for_them() {
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let pack = scene::NeedItem {
+            need: scene::Need::Pack(9),
+            role: scene::Role::Material(256),
+            content: None,
+            owner: doc.service("Workspace").unwrap(), users: 1, pixels: 10.,
+            from: vec![scene::DrawnFrom::Store],
+            state: scene::NeedState::Failed("HTTP 401".into()),
+        };
+        let image = scene::NeedItem { need: scene::Need::Texture(5), role: scene::Role::Decal, ..pack.clone() };
+        let slow = scene::NeedItem { need: scene::Need::Pack(7), state: scene::NeedState::Requested, ..pack.clone() };
+        let all = vec![pack, image, slow];
+        let mut guest = all.clone();
+        let plain = plain_materials(&mut guest, false);
+        assert_eq!(plain.iter().map(|item| item.need).collect::<Vec<_>>(), [scene::Need::Pack(9), scene::Need::Pack(7)]);
+        assert_eq!(guest.iter().map(|item| item.need).collect::<Vec<_>>(), [scene::Need::Texture(5)]);
+        let mut account = all.clone();
+        assert!(plain_materials(&mut account, true).is_empty());
+        assert_eq!(account.len(), all.len());
+
+        let ready = || json!({"meshes":0, "textures":0, "loading":0, "pending":0});
+        let mut missing = ready();
+        note_plain([9, 7, 9].into_iter(), &mut missing);
+        Status { plain: [8, 9].into(), ..Default::default() }.append_ids(&mut missing);
+        assert_eq!(missing["plain_materials"], json!([7, 8, 9]));
+        assert!(super::super::compare::world_ready(&missing));
+        note_plain(std::iter::empty(), &mut missing);
+        assert_eq!(missing["plain_materials"], json!([7, 8, 9]));
+        let mut none = ready();
+        note_plain(std::iter::empty(), &mut none);
+        assert_eq!(none, ready());
+        missing_scene(&doc, &guest, &mut missing, false);
+        assert!(!super::super::compare::world_ready(&missing), "a refused image still fails the picture");
     }
 
     #[test]

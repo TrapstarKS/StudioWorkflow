@@ -111,9 +111,16 @@ WINDOWS_170 = Manifest("1.7.0", "windows-x64",
                            "rbx_query.exe": "0c36411ead86a042f01c996f8e08b66f39f9b8c97b504eab2093953db4c1bab8",
                            "studioworkflow-tc.exe": "efd8cc38fce2d258c82232c4b378de636942bda22d360405826ba62e60f20b2d",
                        })
+WINDOWS_171 = Manifest("1.7.1", "windows-x64",
+                       "66e914389d61f57df17aec8daa38da0ba9ac2b930cc10dbac6dd47c0e9d7a051", {
+                           "luau_check.exe": "e8b408966e887e0f2107b1f2263f632e09446a2029a323081c070f8b2d8bbe39",
+                           "play_test.exe": "613f2f9a9c29b474f4b73dd8d5060619d157c90b4b0256f988e14a9b1711bddb",
+                           "rbx_query.exe": "881d5c9a1a60f14ca5bdd8a6e9979fa10821c0e1ef06af00769903883a7757b4",
+                           "studioworkflow-tc.exe": "2fdb68fa721536d23f7859cad7924ad20f3b25bc8186f67040ce0c43564504b3",
+                       })
 # A new version adds its reviewed manifest here after the final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
-            WINDOWS_170)
+            WINDOWS_170, WINDOWS_171)
 RELEASES = {(release.version, release.target): release for release in _WINDOWS}
 
 

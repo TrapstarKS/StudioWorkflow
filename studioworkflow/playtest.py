@@ -1214,6 +1214,10 @@ def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS, request=N
     return access
 
 
+PLAIN_MATERIALS = ("Materials show their plain color: Roblox serves their textures only to a signed-in account. "
+                   'Use asset_auth="studio" to see them. This does not fail the run.')
+
+
 def _asset_report(request, result):
     _asset_reset(request, result)
     authorized = request.get("asset_auth") == "studio"
@@ -1256,8 +1260,12 @@ def _asset_report(request, result):
         shots = visual.get("captures") if isinstance(visual, dict) else None
         incomplete = isinstance(shots, list) and any(
             any(shot.get(k) for k in ("assets_pending", "ui_pending", "fonts_pending", "sky_missing"))
-            or (isinstance(shot.get("missing"), dict) and any(shot["missing"].values()))
+            or (isinstance(shot.get("missing"), dict)
+                and any(value for key, value in shot["missing"].items() if key != "plain_materials"))
             for shot in shots if isinstance(shot, dict))
+        plain = isinstance(shots, list) and any(
+            isinstance(shot, dict) and isinstance(shot.get("missing"), dict) and shot["missing"].get("plain_materials")
+            for shot in shots)
         partial = authorized and result["asset_access"].get("complete") is False
         if isinstance(visual, dict) and (partial or visual.get("render_incomplete") or report.get("render_incomplete")):
             report.update(ok=False, render_incomplete=True)
@@ -1269,6 +1277,8 @@ def _asset_report(request, result):
             heading = f"{count} asset load failures. " if _integer(count, 1, 2**64 - 1) else ""
             report["asset_note"] = (f"WARNING: {heading}Some content failed to load or was pending. Missing content alone does not "
                                     "confirm a permissions issue. " + hint)
+        if plain and not authorized:
+            report["asset_note"] = f'{report.get("asset_note", "")} {PLAIN_MATERIALS}'.strip()
     play_assets.add_summary(result, capture="capture_dir" in request)
 
 
