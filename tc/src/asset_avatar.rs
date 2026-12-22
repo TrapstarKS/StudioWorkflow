@@ -33,10 +33,53 @@ fn check_counts(tag: &[u8], body: &[u8], remaining: &mut usize, items: usize) ->
             if pairs > MAX_ITEMS || pairs > (body.len() - 4) / 8 {
                 return None;
             }
+            let mut fields = &body[4..];
+            for _ in 0..pairs * 2 {
+                let size = word(fields, 0)?;
+                fields = fields.get(4..)?.get(size..)?;
+            }
         }
         _ => {}
     }
     Some(())
+}
+
+// The block decoder has no per-call limit. Count output before allocating it.
+fn lz4_size(mut input: &[u8]) -> Option<usize> {
+    fn length(input: &mut &[u8], nibble: u8) -> Option<usize> {
+        if nibble < 15 {
+            return Some(nibble.into());
+        }
+        let extra = input.iter().position(|&byte| byte != 255)?;
+        let size = 15 + extra * 255 + usize::from(input[extra]);
+        *input = &input[extra + 1..];
+        Some(size)
+    }
+
+    let mut size = 0usize;
+    while let Some((&token, rest)) = input.split_first() {
+        input = rest;
+        let literals = length(&mut input, token >> 4)?;
+        input = input.get(literals..)?;
+        size = size.checked_add(literals)?;
+        if !input.is_empty() {
+            input = input.get(2..)?;
+            size = size.checked_add(4 + length(&mut input, token & 15)?)?;
+        }
+    }
+    Some(size)
+}
+
+fn expand_control(data: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let body = if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        kiu_mesh::fetch::zstd_limited(data, expected as u64).ok()?
+    } else {
+        if lz4_size(data)? != expected {
+            return None;
+        }
+        kiu_net::replicator::lz4_block(data)?
+    };
+    (body.len() == expected).then_some(body)
 }
 
 fn binary(bytes: &[u8]) -> Option<()> {
@@ -69,8 +112,16 @@ fn binary(bytes: &[u8]) -> Option<()> {
         if tag == b"PRNT" && expanded > 5 + items * 8 {
             return None;
         }
-        if stored == 0 {
-            check_counts(tag, &bytes[offset + 16..offset + 16 + length], &mut remaining, items)?;
+        if matches!(tag, b"INST" | b"PRNT" | b"META") {
+            let data = &bytes[offset + 16..offset + 16 + length];
+            let decoded;
+            let body = if stored == 0 {
+                data
+            } else {
+                decoded = expand_control(data, expanded)?;
+                decoded.as_slice()
+            };
+            check_counts(tag, body, &mut remaining, items)?;
         }
         offset += 16 + length;
         if tag == b"END\0" {
@@ -209,6 +260,69 @@ mod tests {
         assert!(check_counts(b"INST", &body, &mut remaining, 2).is_none());
         assert!(check_counts(b"PRNT", &[0xff; 13], &mut remaining, 2).is_none());
         assert!(check_counts(b"META", &[0xff; 12], &mut remaining, 2).is_none());
+    }
+
+    #[test]
+    fn compressed_control_chunks_obey_the_same_inner_limits_as_plain_chunks() {
+        fn chunk(bytes: &mut Vec<u8>, tag: &[u8; 4], body: &[u8], zstd: bool) {
+            let n = u8::try_from(body.len()).unwrap();
+            let mut encoded = if zstd {
+                let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, n];
+                frame.extend_from_slice(&((u32::from(n) << 3) | 1).to_le_bytes()[..3]);
+                frame
+            } else if n < 15 {
+                vec![n << 4]
+            } else {
+                vec![0xf0, n - 15]
+            };
+            encoded.extend_from_slice(body);
+            bytes.extend_from_slice(tag);
+            bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&u32::from(n).to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&encoded);
+        }
+        let model = |zstd, instances: u32, parents: u32, pairs: u32, key_len: u32| {
+            let mut bytes = b"<roblox!\x89\xff\r\n\x1a\n\0\0".to_vec();
+            bytes.resize(32, 0);
+            bytes[16] = 1;
+            bytes[20] = 1;
+            let mut inst = [0; 21];
+            inst[4] = 4;
+            inst[8..12].copy_from_slice(b"Part");
+            inst[13..17].copy_from_slice(&instances.to_le_bytes());
+            chunk(&mut bytes, b"INST", &inst, zstd);
+            let mut prnt = [0; 13];
+            prnt[1..5].copy_from_slice(&parents.to_le_bytes());
+            chunk(&mut bytes, b"PRNT", &prnt, zstd);
+            let mut meta = [0; 12];
+            meta[..4].copy_from_slice(&pairs.to_le_bytes());
+            meta[4..8].copy_from_slice(&key_len.to_le_bytes());
+            chunk(&mut bytes, b"META", &meta, zstd);
+            bytes.extend_from_slice(b"END\0");
+            bytes.extend_from_slice(&[0; 12]);
+            bytes
+        };
+        for zstd in [true, false] {
+            let mut valid = model(zstd, 1, 1, 1, 0);
+            assert!(binary(&valid).is_some());
+            valid[40] -= 1;
+            assert!(binary(&valid).is_none());
+            assert!(binary(&model(zstd, u32::MAX, 1, 1, 0)).is_none());
+            assert!(binary(&model(zstd, 1, u32::MAX, 1, 0)).is_none());
+            assert!(binary(&model(zstd, 1, 1, u32::MAX, 0)).is_none());
+            assert!(binary(&model(zstd, 1, 1, 1, u32::MAX)).is_none());
+        }
+    }
+
+    #[test]
+    fn lz4_matches_are_charged_before_decoding() {
+        let repeated = [0x1f, b'a', 1, 0, 255, 7, 0x50, 1, 2, 3, 4, 5];
+        assert_eq!(lz4_size(&repeated), Some(287));
+        assert_eq!(expand_control(&repeated, 287).unwrap().len(), 287);
+        assert!(expand_control(&repeated, 286).is_none());
+        assert!(lz4_size(&repeated[..5]).is_none());
+        assert!(expand_control(&[0x10, 1, 0, 0], 5).is_none());
     }
 
     #[test]
