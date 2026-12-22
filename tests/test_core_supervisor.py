@@ -39,6 +39,14 @@ class Fixture(unittest.TestCase):
 
 
 class Selection(Fixture):
+    def test_unknown_daemon_stays_up_and_only_the_new_workspace_uses_python(self):
+        with patch.object(supervisor, "_control", return_value={"ok": True, "pid": 42}) as control, \
+                patch.object(supervisor, "_run_python") as python:
+            supervisor.run(self.ws)
+            python.assert_called_once()
+            self.assertEqual(control.call_count, 1)
+            self.assertEqual(supervisor.core_status(self.ws)["reason"], "daemon_outdated")
+
     def test_default_keeps_existing_launcher(self):
         del self.ws.config["core"]
         with patch.object(supervisor, "_run_python", return_value=True) as run:
@@ -47,6 +55,17 @@ class Selection(Fixture):
         for bad in (None, False, "auto", "Rust", []):
             with self.assertRaisesRegex(ValueError, "core"):
                 config.validate_config(dict(self.ws.config, core=bad))
+
+    def test_error_type_only_and_an_unwritable_log_cannot_block_recovery(self):
+        with patch.object(supervisor, "_register", side_effect=ConnectionError("private detail")), \
+                patch.object(supervisor, "_run_python") as python:
+            supervisor.run(self.ws)
+            log = (self.ws.state / "supervisor.log").read_text(encoding="utf-8")
+            self.assertEqual(log.count("ConnectionError"), 3)
+            self.assertNotIn("private detail", log)
+            with patch.object(supervisor.RotatingLog, "write", side_effect=PermissionError()):
+                supervisor.run(self.workspace("no-log"))
+            self.assertEqual(python.call_count, 2)
 
     def test_three_failures_fall_back_once_and_report_why(self):
         with patch.object(supervisor, "_register", side_effect=OSError()) as register, \
@@ -62,7 +81,8 @@ class Selection(Fixture):
             supervisor.run(self.ws)
             self.assertEqual(supervisor.core_status(self.ws)["failures"], 0)
 
-    def test_startup_failures_reset_after_healthy_shutdown(self):
+    @patch.object(supervisor, "_watch_listener", return_value=False)
+    def test_startup_failures_reset_after_healthy_shutdown(self, watch):
         with patch.object(supervisor, "_register", side_effect=[OSError(), None, None]) as register:
             supervisor.run(self.ws)
             self.assertEqual(register.call_count, 2)
@@ -80,7 +100,8 @@ class Selection(Fixture):
         supervisor._transition(self.ws, "rust", 0)
         self.assertEqual(supervisor.core_status(self.ws)["core"], "rust")
 
-    def test_rapid_crashes_count_even_if_registration_succeeded(self):
+    @patch.object(supervisor, "_watch_listener", return_value=False)
+    def test_rapid_crashes_count_even_if_registration_succeeded(self, watch):
         with patch.object(supervisor, "_register") as register, patch.object(supervisor, "_run_python") as python:
             for _ in range(3):
                 supervisor.run(self.ws)
@@ -91,31 +112,84 @@ class Selection(Fixture):
             python.assert_called_once()
             self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
 
+    def test_watcher_restarts_only_after_unrequested_exit(self):
+        heartbeat = self.ws.state / "supervisor.heartbeat"
+        reasons = iter(("supervisor_error", "stop_requested"))
+
+        def register(workspace):
+            heartbeat.write_text(json.dumps(dict(at=time.time(), core="rust", state="stopped",
+                                                  reason=next(reasons))))
+
+        with patch.object(supervisor, "_register", side_effect=register) as launch, \
+                patch.object(supervisor, "_run_python") as python:
+            self.assertTrue(supervisor.run(self.ws))
+        self.assertEqual(launch.call_count, 2)
+        python.assert_not_called()
+
+    def test_watcher_counts_crashes_even_before_the_first_heartbeat(self):
+        with patch.object(supervisor, "_register", side_effect=[None] * 3) as register, \
+                patch.object(supervisor, "_run_python", return_value=True) as python:
+            self.assertTrue(supervisor.run(self.ws))
+            self.assertEqual(register.call_count, 3)
+            self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
+            python.assert_called_once_with(self.ws, stopped=None)
+
+    def test_watcher_leaves_a_newer_registration_alone(self):
+        def replace(workspace, started, stopped):
+            supervisor._record_core(workspace, "rust", 0, started=started + 1)
+            return True
+
+        with patch.object(supervisor, "_register") as launch, \
+                patch.object(supervisor, "_watch_listener", side_effect=replace):
+            self.assertTrue(supervisor.run(self.ws))
+            launch.assert_called_once()
+
     def pending(self, state):
         with self.ws.connect() as db:
             db.execute("""INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created)
                           VALUES('job','main','session','Example.luau','instance','old','new',?,?)""",
                        (state, time.time()))
 
-    def test_possible_write_blocks_both_transitions(self):
+    def test_return_to_python_removes_only_owned_metrics(self):
+        supervisor._transition(self.ws, "rust", 0)
+        with self.ws.connect() as db:
+            db.executescript((PROJECT / "core/src/metrics.sql").read_text(encoding="utf-8"))
+            db.executescript("""
+                CREATE TRIGGER core_operations_INSERT AFTER INSERT ON operations
+                BEGIN UPDATE core_counts SET revision=revision+1; END;
+                CREATE TRIGGER core_sessions_invalidation AFTER UPDATE ON sessions
+                BEGIN UPDATE core_counts SET revision=revision+1; END;
+                CREATE TRIGGER core_unrelated AFTER INSERT ON operations BEGIN SELECT 1; END;
+            """)
+        self.pending("uncertain")
+        supervisor._transition(self.ws, "python", 3, "rust_fallback")
+        with self.ws.connect() as db:
+            names = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE name GLOB 'core_*'")}
+            self.assertEqual(names, {"core_unrelated"})
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_versions'").fetchone())
+            self.assertEqual(db.execute("SELECT state FROM operations").fetchone()[0], "uncertain")
+
+    def test_possible_write_keeps_python_serving_in_both_directions(self):
         with patch.object(supervisor, "_register") as register, patch.object(supervisor, "_run_python") as python:
             for state in ("queued", "delivered", "uncertain", "applied"):
-                with self.subTest(state=state):
-                    self.pending(state)
-                    with self.assertRaises(supervisor.StartupError):
+                for target in ("rust", "python"):
+                    with self.subTest(state=state, target=target):
+                        if target == "python":
+                            supervisor._transition(self.ws, "rust", 0)
+                        self.ws.config["core"] = target
+                        self.pending(state)
+                        with self.ws.connect() as db:
+                            original = tuple(db.execute("SELECT * FROM operations").fetchone())
+                        python.reset_mock()
                         supervisor.run(self.ws)
-                    self.assertEqual(supervisor.core_status(self.ws)["reason"], "edits_pending")
-                    register.assert_not_called()
-                    with self.ws.connect() as db:
-                        self.assertEqual(db.execute("SELECT state FROM operations").fetchone()[0], state)
-                        db.execute("DELETE FROM operations")
-            supervisor.run(self.ws)
-            self.pending("uncertain")
-            self.ws.config["core"] = "python"
-            with self.assertRaises(supervisor.StartupError):
-                supervisor.run(self.ws)
-            self.assertEqual(supervisor.core_status(self.ws)["core"], "rust")
-            python.assert_not_called()
+                        status = supervisor.core_status(self.ws)
+                        self.assertEqual(status["core"], "python")
+                        self.assertEqual(status["reason"], "edits_pending" if target == "rust" else None)
+                        register.assert_not_called()
+                        python.assert_called_once_with(self.ws, stopped=None)
+                        with self.ws.connect() as db:
+                            self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM operations")], [original])
+                            db.execute("DELETE FROM operations")
 
     def test_concurrent_callers_start_exactly_one_launcher(self):
         barrier = threading.Barrier(2)
@@ -238,6 +312,7 @@ class Daemon(Fixture):
         self.package = self.temp / "instrumented"
         self.package.mkdir()
         instrument_package(self.package)
+        self.enterContext(patch.object(supervisor, "_package_root", return_value=self.package))
         self.children = []
 
         def start(folder):
@@ -290,6 +365,77 @@ class Daemon(Fixture):
         self.assertTrue(bridge_ports.bridge_locked(ws))
         return json.loads((ws.state / "supervisor.heartbeat").read_text())["pid"]
 
+    def test_daemon_loss_then_startup_failures_preserve_receipt_and_queue(self):
+        ws = self.ws
+        self.listeners.append(ws)
+        register = supervisor._register
+        request = dict(place_id=1, session="observer", mode="Edit", epoch=1, protocol_version=3)
+        delivery = dict(request, request_id="once")
+        jobs = []
+        receipt = {}
+
+        def post(path, payload):
+            for _ in range(10):
+                status, reply = self.http(ws, path, payload)
+                self.assertEqual(status, 200)
+                if not reply.get("retry"):
+                    return reply
+                time.sleep(0.2)
+            self.fail("Bridge remained busy")
+
+        def start_then_crash(workspace):
+            if jobs:
+                raise ConnectionError("simulated startup failure")
+            register(workspace)
+            records = [dict(path=f"ReplicatedStorage/{name}.luau", source="return 1",
+                            instance_path=f"ReplicatedStorage.{name}", metadata=dict(instance_id=name),
+                            sync_status="Bridge") for name in ("First", "Second")]
+            snapshot = dict(request, snapshot_id="inventory")
+            post("/snapshot/start", dict(snapshot, request_id="start", count=2))
+            post("/snapshot/batch", dict(snapshot, request_id="batch", scripts=records))
+            post("/snapshot/finish", dict(snapshot, request_id="finish"))
+            for item in records:
+                bridge.atomic_write(ws.work_file("main", item["path"]), "return 2")
+                jobs.append(ws.queue_apply("main", item["path"])["id"])
+            receipt.update(post("/heartbeat", delivery))
+            self.assertEqual([job["id"] for job in receipt["operations"]], jobs[:1])
+            child = self.children[0]
+            child.kill()
+            child.wait(timeout=5)
+            child.stdin.close()
+            self.children.remove(child)
+
+        def recover(workspace, *, stopped):
+            self.assertEqual(supervisor.core_status(workspace)["reason"], "rust_fallback")
+            self.assertEqual(workspace.receive("/heartbeat", delivery), receipt)
+            next_reply = workspace.receive("/heartbeat", dict(delivery, request_id="next"))
+            self.assertEqual([job["id"] for job in next_reply["operations"]], jobs[1:])
+            self.assertEqual(workspace.receive("/heartbeat", dict(delivery, request_id="empty"))["operations"], [])
+            return True
+
+        cancel = threading.Event()
+        timeout = threading.Timer(25, cancel.set)
+        timeout.start()
+        try:
+            with patch.object(supervisor, "_register", side_effect=start_then_crash) as launch, \
+                    patch.object(supervisor, "_run_python", side_effect=recover) as fallback:
+                self.assertTrue(supervisor.run(ws, stopped=cancel))
+                self.assertEqual(launch.call_count, 3)
+                fallback.assert_called_once()
+        finally:
+            timeout.cancel()
+
+    def test_requested_stop_and_daemon_shutdown_are_distinguishable(self):
+        second = self.workspace("second")
+        self.register(self.ws)
+        self.register(second)
+        self.stop(self.ws)
+        self.children[0].stdin.close()
+        self.assertEqual(self.children[0].wait(timeout=10), 0)
+        for workspace, reason in ((self.ws, "stop_requested"), (second, "shutdown")):
+            status = json.loads((workspace.state / "supervisor.heartbeat").read_text())
+            self.assertEqual((status["core"], status["state"], status["reason"]), ("rust", "stopped", reason))
+
     def test_two_workspaces_share_daemon_and_survive_a_listener_failure(self):
         first = self.register(self.ws)
         second = self.workspace("second")
@@ -308,6 +454,25 @@ class Daemon(Fixture):
         self.assertEqual(self.http(second)[0], 200)
         self.assertEqual(first, self.register(self.ws))
         self.assertEqual(self.start.call_count, 1)
+
+    def test_update_retires_only_an_idle_daemon_and_checks_again_at_registration(self):
+        self.register(self.ws)
+        other = self.workspace("later")
+        with patch("studioworkflow.code_identity", return_value={"fingerprint": "different"}):
+            with self.assertRaises(supervisor._DaemonOutdated):
+                supervisor._register(other)
+            with patch.object(supervisor, "_ensure_daemon"), self.assertRaises(supervisor._DaemonOutdated):
+                supervisor._register(other)
+        self.assertFalse(bridge_ports.bridge_locked(other))
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.stop(self.ws)
+        self.package = self.temp / "updated"
+        self.package.mkdir()
+        instrument_package(self.package)
+        supervisor._package_root.return_value = self.package
+        self.register(other)
+        self.assertEqual(self.children[0].wait(timeout=8), 0)
+        self.assertEqual(self.start.call_count, 2)
 
     def test_lazy_helper_rejects_a_changed_place_binding(self):
         self.register(self.ws)

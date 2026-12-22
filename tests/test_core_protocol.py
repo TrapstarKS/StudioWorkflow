@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 import test_protocol_integration as fixtures
-from studioworkflow.bridge import Workspace, WorkspaceUnavailable, atomic_write, make_server
+from studioworkflow.bridge import Workspace, WorkspaceUnavailable, atomic_write, digest, lock_file, make_server
 
 PROJECT = Path(__file__).resolve().parents[1]
 NAME = "sw_core.exe" if os.name == "nt" else "sw_core"
@@ -80,6 +80,80 @@ class URLContracts:
         self.assertEqual(self.request("/console", {})[0], 400)
         with self.assertRaises(WorkspaceUnavailable):
             make_server(self.workspace)
+
+    def test_negotiated_inventory_and_ordered_receipts(self):
+        caps = ["manifest", "operation_batch", "poll"]
+        records, entries = [], []
+        for index in range(16):
+            name = f"Module{index}"
+            item = dict(self.record(f"return {index}"), path=f"ReplicatedStorage/{name}.luau",
+                        instance_path=f"ReplicatedStorage.{name}", metadata={"instance_id": name})
+            records.append(item)
+            entry = item.copy()
+            entry["sha256"] = digest(entry.pop("source"))
+            entries.append(entry)
+        for cycle in range(2):
+            fields = dict(protocol=3, snapshot_id=f"inventory-{cycle}")
+            start = self.post("/snapshot/start", count=len(records), capabilities=caps + ["unknown"], **fields)
+            self.assertEqual(start["capabilities"], caps)
+            manifest = self.post("/snapshot/manifest", entries=entries, **fields)
+            self.assertEqual(manifest["missing"], [] if cycle else [r["path"] for r in records])
+            if not cycle:
+                self.post("/snapshot/batch", scripts=records, **fields)
+            self.assertEqual(self.post("/snapshot/finish", **fields)["scripts"], len(records))
+        self.assertEqual(self.request("/health")[1]["status"]["main"]["capabilities"], caps)
+        generation = self.post("/poll", protocol=3, generation=0, wait_seconds=0)["generation"]
+        ids = []
+        for record in records:
+            path = record["path"]
+            atomic_write(self.workspace.work_file("main", path), "return 100")
+            ids.append(self.workspace.queue_apply("main", path)["id"])
+        with self.workspace.connect() as db:
+            db.execute("UPDATE operations SET depends_on=? WHERE id=?", (json.dumps(ids[:1]), ids[1]))
+        self.assertTrue(self.post("/poll", protocol=3, generation=generation, wait_seconds=1)["work"])
+        fetch = dict(protocol=3, operation_limit=16, request_id="delivery")
+        jobs = self.post("/heartbeat", **fetch)["operations"]
+        self.assertEqual([op["id"] for op in jobs], ids)
+        self.assertEqual(jobs[1]["after"], ids[:1])
+        self.assertFalse(any("depends_on" in op for op in jobs))
+        self.assertEqual(self.post("/heartbeat", **fetch)["operations"], jobs)
+        self.assertEqual(self.post("/heartbeat", protocol=3)["operations"], [])
+        results = [dict(id=identifier, outcome="rejected") for identifier in ids]
+        answer = self.post("/operation/results", protocol=3, results=results, request_id="settle")
+        self.assertEqual(answer, self.post("/operation/results", protocol=3, results=results, request_id="settle"))
+        self.assertEqual([r["id"] for r in answer["results"]], ids)
+
+    def test_play_queue_is_rechecked_at_finish_and_cannot_cross_epochs(self):
+        self.snapshot(protocol=3)
+        atomic_write(self.workspace.work_file("main", self.path), "return 77")
+        job = self.workspace.queue_apply("main", self.path)
+        self.post("/heartbeat", protocol=3, mode="Play", epoch=2)
+        self.post("/heartbeat", protocol=3, epoch=3)
+        fields = dict(protocol=3, epoch=3, snapshot_id="resume")
+        self.post("/snapshot/start", count=1, **fields)
+        self.assertEqual(self.post("/heartbeat", protocol=3, epoch=3)["operations"], [])
+        self.post("/snapshot/batch", scripts=[self.record()], **fields)
+        self.post("/snapshot/finish", **fields)
+        with self.assertRaises(HTTPError) as stale:
+            self.post("/heartbeat", protocol=3, epoch=1)
+        self.assertEqual(stale.exception.code, 409)
+        stale.exception.close()
+        jobs = self.post("/heartbeat", protocol=3, epoch=3)["operations"]
+        self.assertEqual([(item["id"], item["epoch"]) for item in jobs], [(job["id"], 3)])
+
+    def test_reverting_a_save_during_play_withdraws_the_queued_write(self):
+        self.snapshot(protocol=3)
+        file = self.workspace.work_file("main", self.path)
+        atomic_write(file, "return 77")
+        job = self.workspace.queue_apply("main", self.path)
+        self.assertEqual(self.post("/heartbeat", protocol=3, mode="Play", epoch=2)["operations"], [])
+        atomic_write(file, self.record()["source"])
+        self.post("/heartbeat", protocol=3, epoch=3)
+        self.snapshot(protocol=3, epoch=3)
+        self.assertEqual(self.post("/heartbeat", protocol=3, epoch=3)["operations"], [])
+        operation = self.workspace.operation(job["id"])
+        self.assertEqual(operation["state"], "expired")
+        self.assertIsNone(operation["delivered_at"])
 
     def test_heartbeat_receipt_loses_permission(self):
         self.snapshot(protocol=3)
@@ -166,6 +240,8 @@ class RustContracts(RustServer, URLContracts, unittest.TestCase):
         self.assertEqual(self.request("/status?place=main&compact=1", conn=conn)[0], 200)
         self.assertIs(sock, conn.sock)
         wait = {"place": "main", "paths": [self.path], "timeout_seconds": 0}
+        self.assertEqual(self.request("/wait", wait)[1]["files"][0]["state"], "missing")
+        atomic_write(self.workspace.work_file("main", self.path), self.record()["source"])
         self.assertEqual(self.request("/wait", wait)[1]["files"][0]["state"], "waiting_for_editor")
         self.snapshot(protocol=3)
         self.assertTrue(self.request("/wait", wait)[1]["files"][0]["confirmed"])
@@ -230,6 +306,18 @@ __path__ = [{str(PROJECT / 'studioworkflow')!r}]
 __file__ = str(Path(__path__[0]) / '__init__.py')
 exec(Path(__file__).read_bytes())
 from . import bridge, studio
+import atexit
+
+def _linger():
+    marker = Path.cwd() / "linger"
+    if marker.exists():
+        import time
+        with (marker.parent / "exit.lock").open("a+b") as lock:
+            bridge.lock_file(lock, blocking=False)
+            (marker.parent / "exiting").touch()
+            time.sleep(30)
+
+atexit.register(_linger)
 
 class _FakeStudio:
     def __init__(self, command, timeout):
@@ -256,6 +344,42 @@ studio.StudioMCP = _FakeStudio
 studio.studio_mcp_command = lambda: ['mock']
 
 _original = bridge.Workspace.try_receive
+_snapshot = bridge.Workspace.apply_snapshot
+_note = bridge.Workspace.note_busy_request
+_changes = bridge.Workspace.changes
+_answer = bridge.Workspace._wait_answer
+_status = bridge.Workspace._status
+
+def _select(self, place):
+    if (self.state / 'many').exists():
+        if (self.state / 'probed').exists():
+            return dict(changes=[])
+        return dict(changes=[dict(path=f'S/M{{i}}.luau') for i in range(201)])
+    return _changes(self, place)
+
+def _wait(self, place, paths):
+    answer = _answer(self, place, paths)
+    if (self.state / 'many').exists() and not (self.state / 'probed').exists():
+        answer['done'] = False
+        (self.state / 'probed').touch()
+    return answer
+
+def _published(self, *args, **kwargs):
+    if (self.state / 'joining').exists():
+        from . import bridge_recovery
+        bridge_recovery._all_elsewhere = lambda *a: (self.state / 'elsewhere').exists()
+        self.reconnect_status['main'] = dict(state='joining', observer_pid=72, evidence=(1,))
+    return _status(self, *args, **kwargs)
+
+def _note_busy(self, action, payload):
+    _note(self, action, payload)
+    (self.state / ('busy-' + payload['session'])).touch()
+
+def _apply(self, *args, **kwargs):
+    if (self.state / 'delay').exists():
+        import time
+        time.sleep(float((self.state / 'delay').read_text()))
+    return _snapshot(self, *args, **kwargs)
 
 def _receive(self, action, payload, *args):
     if action == '/snapshot/finish' and (self.state / 'hold-finish').exists():
@@ -279,6 +403,11 @@ def _closed(self, place, session, epoch):
     (self.state / 'closed').write_text(f'{{place}} {{session}} {{epoch}}')
 
 bridge.Workspace.try_receive = _receive
+bridge.Workspace.apply_snapshot = _apply
+bridge.Workspace.changes = _select
+bridge.Workspace._wait_answer = _wait
+bridge.Workspace._status = _published
+bridge.Workspace.note_busy_request = _note_busy
 bridge.Workspace.poll_probe = _probe
 bridge.Workspace.poll_closed = _closed
 """, encoding="utf-8")
@@ -297,6 +426,37 @@ class HelperContracts(RustServer, unittest.TestCase):
         instrument_package(self.package)
         URLContracts.setUp(self)
 
+    def test_helper_ignoring_eof_is_reaped_before_exit(self):
+        (self.package / "linger").touch()
+        self.assertEqual(self.request("/health")[0], 200)
+        self.stop_bridge()
+        self.assertTrue((self.package / "exiting").exists())
+        with (self.package / "exit.lock").open("r+b") as lock:
+            lock_file(lock, blocking=False)
+
+    def test_omitted_wait_paths_are_frozen_before_truncation(self):
+        (self.workspace.state / "many").touch()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            wait = executor.submit(self.request, "/wait", dict(place="main", flush=False, timeout_seconds=4))
+            self.marker("probed")
+            self.request("/wake", {"place": "main"})
+            code, body = wait.result(timeout=5)
+        self.assertEqual(code, 200)
+        self.assertNotIn("_wait_paths", body)
+        self.assertEqual((len(body["files"]), body["files_omitted"]), (200, 1))
+        self.assertEqual(body["counts"]["blocked"], 201)
+
+    def test_health_checks_other_editors_again_at_each_read(self):
+        (self.workspace.state / "joining").touch()
+        for elsewhere in (False, True):
+            if elsewhere:
+                (self.workspace.state / "elsewhere").touch()
+            before = time.time()
+            info = self.request("/health")[1]["status"]["main"]["auto_reconnect"]
+            self.assertEqual((info["observer_pid"], info["studio_elsewhere"]), (72, elsewhere))
+            self.assertGreaterEqual(info["studios_checked_at"], before)
+            self.assertNotIn("evidence", info)
+
     def test_slow_snapshot_cannot_queue_a_second_places_heartbeat_behind_it(self):
         self.snapshot(place=2, protocol=3)
         hold = self.workspace.state / "hold-finish"
@@ -309,6 +469,7 @@ class HelperContracts(RustServer, unittest.TestCase):
                 self.assertEqual(self.post("/heartbeat", **fields),
                                  {"ok": True, "retry": True, "retry_after_seconds": 0.2})
                 self.assertFalse(finish.done())
+                self.marker("busy-observer-2")
                 with self.workspace.connect() as db:
                     self.assertIsNone(db.execute(
                         "SELECT 1 FROM request_results WHERE request_id='during-finish'").fetchone())
@@ -316,6 +477,21 @@ class HelperContracts(RustServer, unittest.TestCase):
                 hold.unlink(missing_ok=True)
             finish.result(timeout=5)
         self.assertEqual(self.post("/heartbeat", **fields)["operations"], [])
+
+    def test_snapshot_finish_outlives_both_old_deadlines(self):
+        for epoch, seconds in enumerate((12, 20), 1):
+            with self.subTest(seconds=seconds):
+                self.post("/snapshot/start", epoch=epoch, protocol=3, count=0, snapshot_id="slow")
+                (self.workspace.state / "delay").write_text(str(seconds))
+                payload = dict(place_id=1, session="observer-1", protocol_version=3, mode="Edit",
+                               epoch=epoch, request_id="finish", snapshot_id="slow")
+                conn = HTTPConnection("127.0.0.1", self.port, timeout=35)
+                try:
+                    status, answer = self.request("/snapshot/finish", payload, conn=conn)
+                finally:
+                    conn.close()
+                self.assertEqual(status, 200)
+                self.assertEqual(answer["scripts"], 0)
 
     def test_lost_helper_reply_does_not_reissue_operation(self):
         self.snapshot(protocol=3)
