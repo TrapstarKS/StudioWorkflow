@@ -863,6 +863,14 @@ fn fitting<'a>(items: impl Iterator<Item = &'a scene::NeedItem>) -> usize {
     ).count()
 }
 
+fn request_scene(
+    manifest: &mut scene::Manifest, doc: &Doc, source: &dyn scene::Sources,
+) -> (scene::Progress, Option<Duration>) {
+    // A mesh arrival can start a fit before the fitting generation changes.
+    let progress = manifest.request(&doc.dom, source);
+    (progress, manifest.ask_again_in())
+}
+
 fn session_gui(cache: &std::path::Path, textures: &Arc<kiu_texture::TextureStore>) -> kiu_gui2d::GuiRenderer {
     let images = kiu_gui2d::ImageStore::new(cache.join("images"), Some(textures.clone()));
     kiu_gui2d::GuiRenderer::with_images(images)
@@ -1111,18 +1119,16 @@ impl Gpu {
             let (_, waited) = self.wake.clone().settle_with_retry(until, || {
                 let now = self.generations();
                 let retry = self.manifest.as_mut().and_then(|manifest| {
-                    if manifest.ask_again_in().is_some()
-                        || (fits > 0 && sampled.is_none_or(|last| last[0] != now[0] || last[3] != now[3]))
-                    {
-                        let source = scene::Drawn {
-                            stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
-                            fits: &self.fits,
-                            world: &self.world,
-                        };
-                        manifest.request(&doc.dom, &source);
+                    let source = scene::Drawn {
+                        stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+                        fits: &self.fits,
+                        world: &self.world,
+                    };
+                    let (_, retry) = request_scene(manifest, doc, &source);
+                    if fits > 0 {
                         fits = fitting(manifest.visible());
                     }
-                    manifest.ask_again_in()
+                    retry
                 });
                 if sampled != Some(now) {
                     if sampled.is_none_or(|last| last[1] != now[1]) {
@@ -1312,8 +1318,8 @@ impl Gpu {
             };
             wake.settle_with_retry(until, || {
                 let model = shared.model.read();
-                manifest.request(&model.active().dom, &source);
-                ((), !load.settled(), manifest.ask_again_in())
+                let (_, retry) = request_scene(manifest, model.active(), &source);
+                ((), !load.settled(), retry)
             });
         });
         start.elapsed()
@@ -1337,8 +1343,8 @@ impl Gpu {
             }
         });
         let (_, waited) = self.wake.settle_with_retry(until, || {
-            let progress = manifest.request(&doc.dom, &source);
-            ((), !progress.settled(), manifest.ask_again_in())
+            let (progress, retry) = request_scene(manifest, doc, &source);
+            ((), !progress.settled(), retry)
         });
         self.waited += waited;
     }
@@ -1842,6 +1848,48 @@ mod tests {
         assert!(Arc::ptr_eq(b.images().textures().unwrap(), &second.textures));
         assert!(!Arc::ptr_eq(&first.textures, &second.textures));
         assert!(!Arc::ptr_eq(a.images(), b.images()));
+    }
+
+    #[test]
+    fn a_mesh_arrival_alone_can_start_a_visible_fit() {
+        use scene::{Extra, Need, NeedItem, NeedState, Role, Sources};
+        use std::cell::Cell;
+
+        struct Mesh(Cell<u64>);
+        impl Sources for Mesh {
+            fn generation(&self) -> Option<u64> { Some(self.0.get()) }
+            fn ask(&self, item: &NeedItem, _: Option<&[u8]>) -> NeedState { self.state(item) }
+            fn state(&self, item: &NeedItem) -> NeedState {
+                if item.need == Need::Mesh(17) && self.0.get() == 0 { NeedState::Requested } else { NeedState::Ready }
+            }
+            fn extent(&self, _: u64) -> Option<(Vec3, Vec3)> { None }
+            fn pack(&self, _: u64) -> Option<kiu_texture::TexturePack> { None }
+            fn fit(&self, _: &kiu_core::WeakDom, _: Ref) -> NeedState {
+                if self.0.get() == 0 { NeedState::Requested } else { NeedState::Ready }
+            }
+        }
+
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let owner = doc.service("Workspace").unwrap();
+        let mut manifest = scene::Manifest::open(&doc);
+        manifest.set(Role::Clothing, [Need::Mesh(17), Need::Fit(owner)].map(|need| Extra {
+            need, owner, pixels: 20., content: None, state: NeedState::Unasked,
+        }));
+        manifest.look(&doc.dom, &Camera::default(), [320, 240]);
+        let meshes = Mesh(Cell::new(0));
+        let wake = ready::Wake::default();
+        let mut counts = Vec::new();
+        let until = Instant::now() + Duration::from_secs(1);
+        wake.settle_with_retry(until, || {
+            let (_, retry) = request_scene(&mut manifest, &doc, &meshes);
+            let pending = fitting(manifest.visible());
+            counts.push(pending);
+            if meshes.0.replace(1) == 0 {
+                wake.signal();
+            }
+            ((), pending > 0, retry)
+        });
+        assert_eq!(counts, [1, 0]);
     }
 
     #[test]
