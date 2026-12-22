@@ -70,7 +70,8 @@ class Selection(Fixture):
             supervisor.run(self.ws)
             self.assertEqual(supervisor.core_status(self.ws)["failures"], 0)
 
-    def test_startup_failures_reset_after_healthy_shutdown(self):
+    @patch.object(supervisor, "_watch_listener", return_value=False)
+    def test_startup_failures_reset_after_healthy_shutdown(self, watch):
         with patch.object(supervisor, "_register", side_effect=[OSError(), None, None]) as register:
             supervisor.run(self.ws)
             self.assertEqual(register.call_count, 2)
@@ -88,7 +89,8 @@ class Selection(Fixture):
         supervisor._transition(self.ws, "rust", 0)
         self.assertEqual(supervisor.core_status(self.ws)["core"], "rust")
 
-    def test_rapid_crashes_count_even_if_registration_succeeded(self):
+    @patch.object(supervisor, "_watch_listener", return_value=False)
+    def test_rapid_crashes_count_even_if_registration_succeeded(self, watch):
         with patch.object(supervisor, "_register") as register, patch.object(supervisor, "_run_python") as python:
             for _ in range(3):
                 supervisor.run(self.ws)
@@ -98,6 +100,30 @@ class Selection(Fixture):
             self.assertEqual(register.call_count, 3)
             python.assert_called_once()
             self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
+
+    def test_watcher_restarts_only_after_unrequested_exit(self):
+        heartbeat = self.ws.state / "supervisor.heartbeat"
+        reasons = iter(("supervisor_error", "stop_requested"))
+
+        def register(workspace):
+            heartbeat.write_text(json.dumps(dict(at=time.time(), core="rust", state="stopped",
+                                                  reason=next(reasons))))
+
+        with patch.object(supervisor, "_register", side_effect=register) as launch, \
+                patch.object(supervisor, "_run_python") as python:
+            self.assertTrue(supervisor.run(self.ws))
+        self.assertEqual(launch.call_count, 2)
+        python.assert_not_called()
+
+    def test_watcher_leaves_a_newer_registration_alone(self):
+        def replace(workspace, started, stopped):
+            supervisor._record_core(workspace, "rust", 0, started=started + 1)
+            return True
+
+        with patch.object(supervisor, "_register") as launch, \
+                patch.object(supervisor, "_watch_listener", side_effect=replace):
+            self.assertTrue(supervisor.run(self.ws))
+            launch.assert_called_once()
 
     def pending(self, state):
         with self.ws.connect() as db:

@@ -687,7 +687,8 @@ def _startup_failures(workspace, previous):
             started = json.loads(stream.read(1025)).get("started")
         with _safe_file(workspace.state / "supervisor.heartbeat").open("rb") as stream:
             last = json.loads(stream.read(1025))
-        if (last.get("core") == "rust" and last.get("state") == "running"
+        if (last.get("core") == "rust"
+                and (last.get("state") == "running" or last.get("reason") == "supervisor_error")
                 and type(started) in (int, float) and 0 <= last["at"] - started < 30):
             return min(3, count + 1)
     except (OSError, TypeError, ValueError, AttributeError, KeyError):
@@ -696,21 +697,22 @@ def _startup_failures(workspace, previous):
 
 
 def _select_core(workspace):
+    """Return the selected core and its registration time, used to fence older watchers."""
     from .bridge_ports import bridge_locked
     previous = core_status(workspace)
     if workspace.config.get("core", "python") == "python":
         _transition(workspace, "python", 0)
-        return "python"
+        return "python", None
     failures = _startup_failures(workspace, previous)
     if failures < 3 and _transition(workspace, "rust", failures) == "python":
-        return "python"
+        return "python", None
     while failures < 3:
         started = time.time()
         try:
             _register(workspace)
         except _DaemonOutdated:
             _transition(workspace, "python", 0, "daemon_outdated")
-            return "python"
+            return "python", None
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             if bridge_locked(workspace):
                 raise StartupError("Bridge ownership changed during registration") from None
@@ -718,33 +720,87 @@ def _select_core(workspace):
             _record_core(workspace, "rust", failures, "rust_start_failed")
             continue
         _record_core(workspace, "rust", failures, started=started)
-        return "rust"
+        return "rust", started
     _transition(workspace, "python", failures, "rust_fallback")
-    return "python"
+    return "python", None
+
+
+def _same_registration(workspace, started):
+    with _safe_file(_runtime_path(workspace)).open("rb") as stream:
+        owner = json.loads(stream.read(1025))
+    return (owner.get("installation_id") == workspace.config["installation_id"]
+            and owner.get("core") == "rust" and owner.get("started") == started)
+
+
+def _requested_shutdown(workspace, started):
+    try:
+        with _safe_file(workspace.state / "supervisor.heartbeat").open("rb") as stream:
+            last = json.loads(stream.read(1025))
+        return (last.get("core") == "rust" and last.get("state") == "stopped"
+                and last.get("at", 0) >= started and last.get("reason") != "supervisor_error")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _watch_listener(workspace, started, stopped):
+    from .installation import _supervisor_running
+    cancel = stopped if stopped is not None else threading.Event()
+    old_handlers = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                old_handlers[signum] = signal.signal(signum, lambda signum, frame: cancel.set())
+        while _supervisor_running(workspace):
+            if cancel.wait(2):
+                with _election(workspace.state / "core-select.lock", time.monotonic() + 5):
+                    if _same_registration(workspace, started) and _supervisor_running(workspace):
+                        request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+                return False
+            if not _same_registration(workspace, started):
+                return False
+        return not cancel.is_set()
+    finally:
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
 
 
 def run(workspace, *, stopped=None):
     if workspace.config.get("core", "python") == "python" and not _runtime_path(workspace).exists():
         return _run_python(workspace, stopped=stopped)
     from .bridge_ports import bridge_locked
+    from .config import read_config
     from .installation import _supervisor_running
-    with _election(workspace.state / "core-select.lock", time.monotonic() + 5):
-        stop = workspace.state / "supervisor.stop"
-        with _stop_guard(stop):
-            if _supervisor_running(workspace) or bridge_locked(workspace):
-                return False
-            if _matching_stop(stop, workspace.config["installation_id"]) is not None:
-                stop.unlink(missing_ok=True)
-        selected = _select_core(workspace)
-    if selected == "python":
-        return _run_python(workspace, stopped=stopped)
-    if stopped is not None:
-        # The multi-project CLI owns just this listener, never the entire daemon.
-        while _supervisor_running(workspace):
-            if stopped.wait(2):
-                request_stop(stop, workspace.config["installation_id"])
-                break
-    return True
+    stop = workspace.state / "supervisor.stop"
+    started = None
+    while True:
+        try:
+            with _election(workspace.state / "core-select.lock", time.monotonic() + 5):
+                with _stop_guard(stop):
+                    if _supervisor_running(workspace) or bridge_locked(workspace):
+                        return started is not None
+                    pending = _matching_stop(stop, workspace.config["installation_id"]) is not None
+                    if started is not None:
+                        if (pending or not _same_registration(workspace, started)
+                                or _requested_shutdown(workspace, started)
+                                or (stopped is not None and stopped.is_set())
+                                or workspace.config != read_config(workspace.root)):
+                            return True
+                    elif pending:
+                        stop.unlink(missing_ok=True)
+                selected, started = _select_core(workspace)
+        except BlockingIOError:
+            if started is None:
+                raise
+            # After a daemon crash its helper may still be committing an accepted write.
+            if stopped is None:
+                time.sleep(2)
+            elif stopped.wait(2):
+                return True
+            continue
+        if selected == "python":
+            return _run_python(workspace, stopped=stopped)
+        if not _watch_listener(workspace, started, stopped):
+            return True
 
 
 def ensure_bridge(workspace, timeout=5.0):
