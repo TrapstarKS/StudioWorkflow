@@ -90,41 +90,69 @@ def _process_name(pid):
             api.CloseHandle(w.HANDLE(handle))
 
 
-def _owner(port):
-    if os.name != "nt":
-        return {}
+def _loopback_rows():
+    """(local port, remote port, pid) of loopback TCP sockets. A listener on every interface counts."""
     import ctypes
     from ctypes import wintypes as w
 
-    try:
-        table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
-        for family, stride, offset in ((socket.AF_INET, 24, 8), (socket.AF_INET6, 56, 20)):
-            size = w.DWORD(4096)
-            for _ in range(4):
-                if not 4 <= size.value <= 4_194_304:
-                    break
-                buf = ctypes.create_string_buffer(size.value)
-                result = table(buf, ctypes.byref(size), False, family, 5, 0)  # TCP_TABLE_OWNER_PID_ALL
-                if result == 122:
-                    continue
-                if result:
-                    break
-                count = min(w.DWORD.from_buffer(buf).value, (len(buf) - 4) // stride)
-                for pos in range(4, 4 + count * stride, stride):
-                    if int.from_bytes(buf[pos + offset:pos + offset + 2], "big") != port:
-                        continue
-                    if family == socket.AF_INET:
-                        if buf[pos + 4:pos + 8] not in (bytes(4), b"\x7f\0\0\1"):
-                            continue
-                    elif buf[pos:pos + 16] not in (bytes(16), bytes(15) + b"\1"):
-                        continue
-                    pid = w.DWORD.from_buffer(buf, pos + stride - 4).value
-                    if pid:
-                        return {"pid": pid, "name": _process_name(pid)}
+    table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    # Offsets of the local address, local port, remote address, remote port in MIB_TCP(6)ROW_OWNER_PID.
+    for family, stride, width, offsets, own in (
+            (socket.AF_INET, 24, 4, (4, 8, 12, 16), b"\x7f\0\0\1"),
+            (socket.AF_INET6, 56, 16, (0, 20, 24, 44), bytes(15) + b"\1")):
+        size = w.DWORD(4096)
+        for _ in range(4):
+            if not 4 <= size.value <= 4_194_304:
                 break
+            buf = ctypes.create_string_buffer(size.value)
+            result = table(buf, ctypes.byref(size), False, family, 5, 0)  # TCP_TABLE_OWNER_PID_ALL
+            if result == 122:
+                continue
+            if result:
+                break
+            count = min(w.DWORD.from_buffer(buf).value, (len(buf) - 4) // stride)
+            data = buf.raw
+            for row in range(4, 4 + count * stride, stride):
+                local, local_port, remote, remote_port = (row + offset for offset in offsets)
+                if (data[local:local + width] not in (bytes(width), own)
+                        or data[remote:remote + width] not in (bytes(width), own)):
+                    continue
+                yield (int.from_bytes(data[local_port:local_port + 2], "big"),
+                       int.from_bytes(data[remote_port:remote_port + 2], "big"),
+                       int.from_bytes(data[row + stride - 4:row + stride], "little"))
+            break
+
+
+def _owner(port):
+    if os.name != "nt":
+        return {}
+    try:
+        for local, _, pid in _loopback_rows():
+            if local == port and pid:
+                return {"pid": pid, "name": _process_name(pid)}
     except (OSError, ValueError, AttributeError):
         pass
     return {}
+
+
+def studio_client(port, server_port):
+    """(pid, creation time, exe name) of the Studio process behind an open loopback request, or None.
+
+    Call it while the request is being answered: the row disappears with the connection."""
+    if os.name != "nt":
+        return None
+    from .mcp import process_identity
+    try:
+        found = {pid for local, remote, pid in _loopback_rows() if (local, remote) == (port, server_port) and pid}
+        if len(found) != 1:
+            return None
+        pid, = found
+        identity = process_identity(pid)
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not identity or not identity[0] or not identity[1] or identity[0].casefold() != "robloxstudiobeta.exe":
+        return None
+    return pid, identity[1], identity[0]
 
 
 def _report(port, number, at):

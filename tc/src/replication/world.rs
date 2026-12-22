@@ -125,7 +125,7 @@ impl World {
         let engine = Arc::new(Engine::start(shared.clone()));
         let hands = Hands::start(index, engine.clone(), PlayOptions {
             local_data: true,
-            datastore_dir: Some(data.join("datastores")),
+            discard_data: true,
             simulated_clock: true,
             paused: true,
             extra_players: others.iter().map(|player| PlayIdentity { user_id: player.user_id, name: player.name.clone(), display_name: player.name.clone(), avatar: None }).collect(),

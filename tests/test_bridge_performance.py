@@ -379,6 +379,12 @@ class MaintenanceTest(WorkspaceCase):
         self.assertEqual(maintenance_timeout(True, 100.1, 100), 0.25)
         self.assertEqual(maintenance_timeout(True, 105, 100), 1)
 
+    def test_a_save_that_a_failed_scan_left_overdue_does_not_spin(self):
+        self.assertEqual(bridge.next_scan_at(100, 1, float("inf")), 101)
+        self.assertEqual(bridge.next_scan_at(100, 1, 100.1), 100.1)
+        for due in (100, 99, 0):
+            self.assertEqual(bridge.next_scan_at(100, 1, due), 100.25)
+
 
 class LockFileTest(unittest.TestCase):
     def setUp(self):

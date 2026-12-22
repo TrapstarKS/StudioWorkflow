@@ -91,6 +91,7 @@ class PoolContracts(unittest.TestCase):
         self.request = {"file": str(self.place), "mode": "check"}
         self.env = {"TMPDIR": "scratch"}
         self.enterContext(mock.patch.object(play_pool, "_workers", []))
+        self.enterContext(mock.patch.object(play_pool, "_unsupported_studio", {}))
         self.enterContext(mock.patch.object(play_pool, "_support", {}))
         self.enterContext(mock.patch.object(play_pool, "_large", return_value=False))
         self.enterContext(mock.patch.object(play_pool._Worker, "close"))
@@ -102,6 +103,128 @@ class PoolContracts(unittest.TestCase):
     def dispatch(self):
         return play_pool.run(self.job, [str(self.binary)], self.request, json.dumps(self.request),
                              time.monotonic() + 10, self.env)
+
+    def studio(self, **fields):
+        request = dict(self.request, mode="play", asset_auth="studio", **fields)
+        return play_pool.run(self.job, [str(self.binary), "--asset-auth", "studio"], request,
+                             json.dumps(request), time.monotonic() + 30, self.env)
+
+    @staticmethod
+    def start_worker(worker, *args):
+        worker.process = mock.Mock()
+        worker.process.poll.return_value = None
+        return True
+
+    def test_silent_studio_binary_is_skipped_until_replaced(self):
+        with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
+                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
+                mock.patch.object(subprocess, "Popen") as launch, \
+                mock.patch.object(play_pool._Worker, "exchange", side_effect=subprocess.TimeoutExpired("play_test", 2)):
+            self.assertIs(self.studio(), False)
+            self.assertIsNone(self.studio())
+            launch.assert_called_once()
+            guest = play_pool._take(self.key())
+            self.assertIsNotNone(guest)
+            play_pool._release(guest, False)
+            self.binary.write_bytes(b"updated")
+            self.assertIs(self.studio(), False)
+            self.assertEqual(launch.call_count, 2)
+
+    def test_slow_start_expires_after_ten_minutes_but_an_old_protocol_does_not(self):
+        with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
+                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
+                mock.patch.object(subprocess, "Popen") as launch, \
+                mock.patch.object(play_pool.time, "monotonic", return_value=50) as clock, \
+                mock.patch.object(play_pool._Worker, "exchange",
+                                  side_effect=[subprocess.TimeoutExpired("play_test", 2), {"serve": 1}]):
+            self.assertIs(self.studio(), False)
+            clock.return_value = 649
+            self.assertIsNone(self.studio())
+            launch.assert_called_once()
+            clock.return_value = 650
+            self.assertIs(self.studio(), False)
+            clock.return_value = 90_000
+            self.assertIsNone(self.studio())
+            self.assertEqual(launch.call_count, 2)
+
+    def test_studio_reuse_requires_same_workspace_place_and_channel(self):
+        key = self.key(mode="play", asset_auth="studio")
+        self.assertIsNotNone(key)
+        self.assertNotEqual(key, self.key(mode="play"))
+        self.assertNotEqual(key, self.key(mode="play", asset_auth="studio", asset_place_id=1))
+        other = self.root / "other.rbxl"
+        other.touch()
+        self.assertNotEqual(key, self.key(mode="play", asset_auth="studio", file=str(other)))
+        with play_pool.guest_support(key, self.env) as env:
+            self.assertNotIn("SW_PLAY_GUEST_SUPPORT", env)
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.side_effect = [frame for n in (1, 2) for frame in (
+                {"seq": n, "prepared": True},
+                {"seq": n, "retire": False, "result": {"ok": True, "asset_auth": "studio", "run": n}},
+            )] + [{"seq": 3, "retire": True, "retry_fresh": True}]
+            self.assertEqual(self.studio()[1]["run"], 1)
+            worker, = play_pool._workers
+            self.assertEqual(self.studio()[1]["run"], 2)
+            self.assertEqual(worker.count, 2)
+            self.assertEqual(json.loads(exchange.call_args_list[-2].args[1])["workspace"], key.workspace[0])
+            self.assertEqual(json.loads(exchange.call_args.args[1]), {"start": 2})
+            self.assertIs(self.studio(), False)
+            self.assertFalse(play_pool._workers)
+            worker.close.assert_called_once()
+
+    def test_studio_parallel_runs_use_distinct_processes_and_expire(self):
+        key = self.key(mode="play", asset_auth="studio")
+        first, second = play_pool._take(key), play_pool._take(key)
+        self.assertIsNot(first, second)
+        play_pool._release(first, True)
+        play_pool._release(second, True)
+        self.assertEqual(play_pool._workers, [first])
+        first.used -= play_pool.IDLE_SECONDS
+        next_worker = play_pool._take(key)
+        self.assertIsNot(first, next_worker)
+        self.assertNotIn(first, play_pool._workers)
+        play_pool._release(next_worker, False)
+
+    def test_studio_crash_reaps_worker_before_isolated_fallback(self):
+        folder = self.root / "captures"
+        folder.mkdir()
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.side_effect = play_process.MissingReport("worker died", 1)
+            self.assertIs(self.studio(), False)
+            self.assertFalse(play_pool._workers)
+            exchange.side_effect = subprocess.TimeoutExpired("play_test", 1)
+            self.assertIs(self.studio(capture_dir=str(folder)), False)
+            self.assertFalse(play_pool._workers)
+            (folder / "frame-001.png").touch()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.studio(capture_dir=str(folder))
+            self.assertFalse(play_pool._workers)
+
+    def test_after_start_neither_crash_nor_retry_frame_repeats_the_game(self):
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            for failure in (play_process.MissingReport("worker died", 1), subprocess.TimeoutExpired("play_test", 1),
+                            {"seq": 1, "retire": True, "retry_fresh": True}):
+                exchange.side_effect = [{"seq": 1, "prepared": True}, failure]
+                with self.assertRaises((play_process.MissingReport, subprocess.TimeoutExpired)):
+                    self.studio()
+                self.assertEqual(json.loads(exchange.call_args.args[1]), {"start": 1})
+                self.assertFalse(play_pool._workers)
+
+    def test_studio_discards_oversized_process(self):
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.side_effect = [
+                {"seq": 1, "prepared": True},
+                {"seq": 1, "retire": False, "result": {"ok": True, "asset_auth": "studio"}},
+            ]
+            play_pool._large.return_value = True
+            self.assertEqual(self.studio()[0], 0)
+            self.assertFalse(play_pool._workers)
 
     def key(self, **fields):
         return play_pool._key(self.root, str(self.binary), dict(self.request, **fields), self.env)

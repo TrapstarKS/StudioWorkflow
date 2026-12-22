@@ -114,23 +114,26 @@ def prepare(*, version, target, source, license_file, notices, output):
     for folder in (source, license_file.parent, notices.parent, output.parent):
         check_directory(folder)
     release = prebuilt.Manifest(version, target, "", None)
+    required, optional = release.names, prebuilt.tool_names(target, prebuilt.OPTIONAL)
     # Opening by path alone would accept the wrong case on some filesystems.
-    expected = {name.casefold() for name in release.names}
+    expected = {name.casefold() for name in (*required, *optional)}
     with os.scandir(source) as entries:
         found = {item.name for item in entries if item.name.casefold() in expected}
-    if found != set(release.names):
-        raise ValueError(f"Expected exactly these tool names at the source root: {', '.join(release.names)}")
+    if not set(required) <= found or not found <= {*required, *optional}:
+        raise ValueError(f"Expected exactly these tool names at the source root: {', '.join(required)}, "
+                         f"with or without {', '.join(optional)}")
+    names = (*required, *(name for name in optional if name in found))
 
     inputs = {}
     total = 0
-    for path in [*(source / name for name in release.names), license_file, notices]:
+    for path in [*(source / name for name in names), license_file, notices]:
         info = prebuilt._stat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
             raise ValueError(f"Expected a regular file with one link and a file ID for {path.name}")
         total += info.st_size
         if not 0 < info.st_size <= prebuilt.MEMBER_LIMIT or total > prebuilt.TOTAL_LIMIT:
             raise ValueError("Empty input or uncompressed size limit exceeded")
-        if path.name in release.names:
+        if path.name in names:
             prebuilt._check_header(path, target)
             if target.startswith("macos-") and not os.access(path, os.X_OK):
                 raise ValueError(f"Missing execute permission for {path.name}")
@@ -144,7 +147,7 @@ def prepare(*, version, target, source, license_file, notices, output):
         hashes = {}
         with partial.open("xb") as raw, zipfile.ZipFile(Archive(raw), "w") as bundle:
             for path, info in inputs.items():
-                executable = path.name in release.names
+                executable = path.name in names
                 digest = add_member(bundle, path, info, executable)
                 if executable:
                     hashes[path.name] = digest
@@ -171,7 +174,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", required=True)
     parser.add_argument("--target", required=True, choices=TARGETS)
-    parser.add_argument("--source", required=True, type=Path, help="directory with the four qualified tools")
+    parser.add_argument("--source", required=True, type=Path,
+                        help="directory with the four qualified tools and, where it ships, sw_core")
     parser.add_argument("--reviewed-license", dest="license_file", required=True, type=Path, help=LICENSE)
     parser.add_argument("--reviewed-notices", dest="notices", required=True, type=Path, help=NOTICES)
     parser.add_argument("--output", required=True, type=Path, help="new candidate directory")

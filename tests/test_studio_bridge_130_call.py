@@ -163,6 +163,56 @@ class TextStateCallTest(unittest.TestCase):
         self.listings = [self.rows, [dict(ROW, mode="Play")]]  # Play started between the two looks
         self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit"))
 
+    def test_memory_that_moves_between_two_lists_is_the_same_session(self):
+        def listed(server, client, **fields):
+            row = {k: v for k, v in dict(ROW, **fields).items() if k != "mode"}
+            return [dict(row, state=EDIT + f"\n- Server memory usage: {server} MB\n- Client memory usage: {client} MB")]
+
+        for name, arguments in (("execute_luau", LUAU), ("multi_edit", PATCH)):
+            with self.subTest(tool=name):
+                self.sent.clear()
+                self.listings = [listed(1201, 900), listed(1207.5, 899)]
+                self.assertEqual(self.call(name, dict(arguments, datamodel_type="Edit")), {"ok": True})
+                self.assertEqual(len(self.sent), 1)
+        # Flat fields and one that no version of this tool knows yet.
+        self.listings = [[dict(ROW, serverMemoryUsage="1 GB", frameTime=8)],
+                         [dict(ROW, serverMemoryUsage="2 GB", frameTime=17, responsive=True)]]
+        self.assertEqual(self.call("execute_luau", dict(LUAU, datamodel_type="Edit")), {"ok": True})
+
+    def test_a_session_that_really_changed_is_refused_whatever_its_memory_says(self):
+        first = dict(ROW, serverMemoryUsage="1 GB")
+        for change in ({"id": "studio-2"}, {"name": "Another"}, {"placeId": 8}, {"pid": 99}, {"mode": "Play"},
+                       {"isPlaying": True}):
+            with self.subTest(change=change):
+                self.listings = [[first], [dict(first, serverMemoryUsage="2 GB", **change)]]
+                message = self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit"))
+                self.assertIn("Studio session changed during the request", message)
+        self.listings = [[first], []]
+        self.assertIn("changed", self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit")))
+        self.listings = [[first], [dict(first), dict(first, id="studio-2")]]
+        self.assertIn("changed", self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit")))
+        self.listings = [[first], [dict(first, responsive=False)]]
+        self.assertIn("not responding", self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit")))
+
+    def test_a_repeated_field_that_disagrees_in_the_second_list_sends_nothing(self):
+        first = dict(ROW, serverMemoryUsage="1 GB", isPlaying=False, is_playing=False)
+        for change in ({"isPlaying": True}, {"is_playing": True}, {"isPlaying": 0}, {"is_playing": 0},
+                       {"place_id": 8}, {"MODE": "Play"}):
+            with self.subTest(change=change):
+                self.listings = [[first], [dict(first, serverMemoryUsage="2 GB", **change)]]
+                self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit"))
+        for same in ({}, {"place_id": "7"}, {"MODE": "Edit"}):
+            with self.subTest(same=same):
+                row = dict(first, **same)
+                self.listings = [[row], [dict(row, serverMemoryUsage="2 GB")]]
+                self.assertEqual(self.call("execute_luau", dict(LUAU, datamodel_type="Edit")), {"ok": True})
+
+    def test_the_type_of_a_session_field_is_part_of_it(self):
+        self.assertNotEqual(mcp.session_key(dict(ROW, isRunning=False)), mcp.session_key(dict(ROW, isRunning=0)))
+        self.assertEqual(mcp.session_key(dict(ROW, placeId="7")), mcp.session_key(ROW))
+        with self.assertRaisesRegex(ValueError, "Conflicting Studio session fields"):
+            mcp.session_key(dict(ROW, isRunning=False, is_running=0))
+
     def test_another_session_place_or_observer_is_not_a_target(self):
         self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit", studio_id="studio-9"))
         self.rows = [dict(ROW), dict(ROW, id="foreign", placeId=8, universeId=80)]

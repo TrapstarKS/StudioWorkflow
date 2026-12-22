@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
-from studioworkflow import packages, studio
+from studioworkflow import packages, studio, studio_registry
 
 
 TITLE = "Example - Roblox Studio"
@@ -89,6 +89,75 @@ class WindowsTest(unittest.TestCase):
             self.assertEqual(studio._locate(TITLE), TARGET)
         self.assertEqual(inspect.call_args.args, ([42],))
         self.assertIs(inspect.call_args.kwargs["strict"], True)
+
+    def locate(self, windows, commands=None, **options):
+        commands = commands or {pid: "editor" for pid in windows}
+        def inspect(pids, *, strict, dialog_owner=None):
+            return {pid: windows[pid] for pid in pids}
+        with patch.object(studio, "windows_processes", return_value=commands), \
+                patch.object(studio, "_windows_windows", side_effect=inspect), \
+                patch.object(studio, "_started", return_value=1):
+            return studio._locate(TITLE, **options)
+
+    def test_another_game_loading_or_elevated_does_not_hide_the_target(self):
+        target = [(19, TITLE)]
+        self.assertEqual(self.locate({42: target, 45: []}), TARGET)
+        self.assertEqual(self.locate({45: [], 42: target}), TARGET)
+        self.assertEqual(self.locate({45: [(29, "")], 42: target}), TARGET)
+        self.assertEqual(self.locate({42: target, 45: [(29, "Other - Roblox Studio")]}, {42: "editor", 45: ""}), TARGET)
+
+    def test_a_loading_window_is_never_proof_that_the_place_is_closed(self):
+        for commands in ({45: "editor"}, {45: ""}, {45: "placeId:7"}, {45: "placeId:8 placeId:7"}):
+            for items in ([], [(29, "")], [(29, "Floating panel"), (30, "")]):
+                with self.subTest(commands=commands, items=items), self.assertRaises(studio._StudioUnsafe):
+                    self.locate({45: items}, commands, place_id=7)
+        with self.assertRaises(studio._StudioUnsafe):
+            self.locate({42: [(19, TITLE), (20, "")]})
+        with self.assertRaises(studio._StudioUnsafe):
+            self.locate({42: [(19, TITLE)]}, {42: ""})
+        self.assertIsNone(self.locate({45: []}, {45: "placeId:8"}, place_id=7))
+        with self.assertRaises(studio._StudioUnsafe):
+            self.locate({45: []}, {45: "placeId:8"})
+
+    def test_absence_needs_every_other_window_reported_by_its_own_bridge(self):
+        windows = {45: [(29, "Other - Roblox Studio")], 46: [(30, "Third - Roblox Studio")]}
+        reported = {45: 8, 46: 9}
+        with patch("studioworkflow.mcp.process_identity", side_effect=lambda pid: ("RobloxStudioBeta.exe", float(pid))), \
+                patch.object(studio_registry, "place_of", side_effect=lambda pid, started: reported.get(pid)):
+            self.assertIsNone(self.locate(windows, place_id=7))
+            for change in ({46: None}, {46: 7}):
+                with self.subTest(change=change), patch.dict(reported, change), \
+                        self.assertRaises(studio._StudioUnsafe):
+                    self.locate(windows, place_id=7)
+
+    def test_the_recorded_process_settles_two_windows_with_one_title(self):
+        windows = {42: [(19, TITLE)], 45: [(29, TITLE)]}
+        born = 1 / 1e7 - 11644473600
+        with self.assertRaises(studio._StudioUnsafe):
+            self.locate(windows)
+        for client in ((42, born + 5), (77, born)):
+            with self.subTest(client=client), self.assertRaises(studio._StudioUnsafe):
+                self.locate(windows, client=client)
+        self.assertEqual(self.locate(windows, client=(42, born)), TARGET)
+
+    def test_the_only_window_with_the_title_has_to_be_the_recorded_process(self):
+        born = 1 / 1e7 - 11644473600
+        for windows in ({42: [(19, TITLE)]}, {42: [(19, TITLE)], 45: []}):
+            with self.subTest(windows=windows), self.assertRaises(studio._StudioUnsafe):
+                self.locate(windows, client=(45, born))
+        self.assertEqual(self.locate({42: [(19, TITLE)]}, client=(42, born)), TARGET)
+        self.assertEqual(self.locate({42: [(19, TITLE)]}), TARGET)
+
+    def test_the_recorded_process_still_loading_is_not_an_absent_place(self):
+        # Its launch arguments name the place it had first, so the list of windows leaves it out.
+        identity = ("RobloxStudioBeta.exe", 5.0)
+        with patch("studioworkflow.mcp.process_identity", side_effect=lambda pid: identity):
+            for windows in ({45: []}, {45: [], 46: [(30, TITLE)]}):
+                with self.subTest(windows=windows), self.assertRaisesRegex(studio._StudioUnsafe, "still running"):
+                    self.locate(windows, {pid: "placeId:8" for pid in windows}, client=(45, 5.0), place_id=7)
+            for identity in (None, ("RobloxStudioBeta.exe", 9.0)):  # it exited, and its PID may be in use again
+                with self.subTest(identity=identity):
+                    self.assertIsNone(self.locate({46: []}, {46: "placeId:8"}, client=(45, 5.0), place_id=7))
 
     def test_owned_dialog_prevents_close_marker_and_no_second_quit_is_sent(self):
         original = studio._Session("s", 1, "snapshot", True, True, 99, (5, 98), False)

@@ -1,5 +1,5 @@
 //! ViewportFrames share a bounded texture pool across the HUD and projected world previews.
-use super::assets::{Lacking, Tracked};
+use super::assets::{self, Lacking, Status, Tracked};
 use glam::{Vec3, Vec4};
 use kiu_core::{Doc, Ref, Variant};
 use kiu_render::{Camera, GuiScene, SceneParams, SceneRenderer, Shape, scene, wgpu};
@@ -21,10 +21,17 @@ pub(super) struct Host<'a> {
     pub(super) queue: &'a wgpu::Queue,
     pub(super) main: &'a mut SceneRenderer,
     pub(super) meshes: &'a kiu_mesh::MeshStore,
+    pub(super) fits: &'a kiu_render::layered::FitStore,
     pub(super) textures: &'a kiu_texture::TextureStore,
     pub(super) csg: &'a kiu_csg::CsgStore,
     pub(super) bounds: &'a mut HashMap<u64, (Vec3, Vec3)>,
     pub(super) painter: &'a mut egui_wgpu::Renderer,
+}
+
+fn fits_changed(
+    previous: Option<[u64; 2]>, now: [u64; 2], lacking: &Lacking, mut pending: impl FnMut(Ref) -> bool,
+) -> bool {
+    previous.is_some_and(|at| at != now && lacking.fitting.iter().any(|&model| !pending(model)))
 }
 
 struct Slot {
@@ -33,10 +40,9 @@ struct Slot {
     /// Document, revision and size the picture was drawn from.
     key: (u64, u64, [u32; 2]),
     lacking: Lacking,
-    /// How many of `lacking` had arrived, and how many could still, when it was drawn.
-    here: usize,
-    coming: usize,
-    /// Unions or fitted clothing were not ready, as of these generations of their makers.
+    status: Status,
+    maps: usize,
+    map_status: Status,
     unmade: Option<[u64; 2]>,
     /// The main renderer's uploads and material maps the picture sampled.
     assets: (u64, u64),
@@ -49,7 +55,7 @@ pub(super) struct Frames {
     renderer: Option<SceneRenderer>,
     slots: HashMap<Ref, Slot>,
     capture: u64,
-    settled: [u64; 2],
+    settled: [u64; 3],
     /// World GUIs holding a ViewportFrame, as of a document and tree version.
     world: Option<((u64, u64), Instant, Vec<(Ref, Ref)>)>,
     placed: Vec<Placement>,
@@ -60,6 +66,13 @@ pub(super) struct Frames {
 }
 
 impl Frames {
+    pub(super) fn append_ids(&self, missing: &mut serde_json::Value) {
+        for slot in self.slots.values().filter(|slot| slot.capture == self.capture) {
+            slot.status.append_ids(missing);
+            slot.map_status.append_ids(missing);
+        }
+    }
+
     pub(super) fn begin(&mut self) {
         self.capture += 1;
         self.placed.clear();
@@ -84,14 +97,15 @@ impl Frames {
     pub(super) fn update(
         &mut self, doc: &Doc, listed: &[(Ref, [u32; 2])], host: Host<'_>, shown: &mut HashMap<Ref, egui::TextureId>,
     ) -> bool {
-        let Host { device, queue, main, meshes, textures, csg, bounds, painter } = host;
+        let Host { device, queue, main, meshes, fits, textures, csg, bounds, painter } = host;
         self.drawn = 0;
         self.not_rendered = 0;
         self.coming = 0;
-        let settled = [meshes.generation(), textures.generation()];
+        let settled = [meshes.generation(), textures.generation(), csg.generation()];
         let arrivals = settled != self.settled;
+        let textures_changed = settled[1] != self.settled[1];
         self.settled = settled;
-        let made = [csg.generation(), kiu_render::layered::generation()];
+        let made = [settled[0], kiu_render::layered::generation()];
         let materials = scene::uses_2022_materials(&doc.dom);
         let mut changed = false;
         let mut variants = None;
@@ -113,17 +127,21 @@ impl Frames {
             let key = (doc.serial, doc.version, size);
             if let Some(slot) = self.slots.get_mut(&frame)
                 && slot.key == key
-                && slot.unmade.is_none_or(|at| at == made)
+                && !(textures_changed && slot.maps > 0)
                 && slot.assets == main.asset_state()
+                && !fits_changed(slot.unmade, made, &slot.lacking, |model| {
+                    matches!(fits.fitted(&doc.dom, model, meshes), kiu_render::layered::Lookup::Pending)
+                })
             {
-                let status = (arrivals && !slot.lacking.is_empty()).then(|| slot.lacking.status(meshes, textures));
-                if status.as_ref().is_none_or(|status| status.here == slot.here) {
+                let status = (arrivals && !slot.lacking.is_empty()).then(|| slot.lacking.status(meshes, textures, csg));
+                if status.as_ref().is_none_or(|status| status.here == slot.status.here) {
                     if let Some(status) = status {
-                        slot.coming = status.coming;
+                        slot.status = status;
                     }
                     slot.capture = self.capture;
+                    slot.unmade = slot.unmade.map(|_| made);
                     self.drawn += 1;
-                    self.coming += slot.coming;
+                    self.coming += slot.status.coming + slot.maps + usize::from(slot.unmade.is_some());
                     continue;
                 }
             }
@@ -133,11 +151,14 @@ impl Frames {
                 ready = true;
             }
             let variants = variants.get_or_insert_with(|| scene::Variants::collect(&doc.dom));
-            let mut lacking = Lacking::default();
+            let view = kiu_render::ViewportCull::for_camera(&camera, size);
+            let mut lacking = Lacking::in_view(view);
             let build = {
                 let mut assets = Tracked {
+                    effects: None,
                     inner: scene::StoreAssets {
                         meshes,
+                        fits,
                         textures,
                         csg: Some(csg),
                         mesh_bounds: &mut *bounds,
@@ -147,15 +168,15 @@ impl Frames {
                     },
                     lacking: &mut lacking,
                 };
-                build_under(doc, frame, variants, &mut assets)
+                build_under(doc, frame, variants, &mut assets, view)
             };
             let Some(build) = build else {
                 self.not_rendered += 1;
                 changed |= self.release(frame, painter, shown);
                 continue;
             };
-            let status = lacking.status(meshes, textures);
-            let unmade = (build.loading > 0 || lacking.unions).then_some(made);
+            let status = lacking.status(meshes, textures, csg);
+            let unmade = (build.loading > 0).then_some(made);
             let mut items = build.items;
             items.extend(build.garments.into_iter().map(|g| g.item));
             if items.is_empty() && self.placed.iter().any(|p| p.frame == frame) {
@@ -200,7 +221,8 @@ impl Frames {
             });
             // The maps of a material only a frame draws are asked for here. They land in the main
             // renderer, whose state then differs from the one this picture records.
-            let maps = if materials { scene::request_material_textures(textures, main, device, queue, &items) } else { 0 };
+            let samples = if materials { assets::material_items(view, &items) } else { Vec::new() };
+            let maps = scene::request_material_textures(textures, main, device, queue, &samples);
             main.load_studs(device, queue, &items);
             let assets = main.asset_state();
             renderer.share_assets(main, &items, &decals);
@@ -211,14 +233,15 @@ impl Frames {
             let meshes_drawn: Vec<u64> =
                 items.iter().filter_map(|item| if let Shape::Mesh(key) = item.shape { Some(key) } else { None }).collect();
             self.drawn += 1;
-            self.coming += status.coming + maps;
+            self.coming += status.coming + maps + usize::from(unmade.is_some());
             self.slots.insert(frame, Slot {
                 texture,
                 id,
                 key,
                 lacking,
-                here: status.here,
-                coming: status.coming + maps,
+                status,
+                maps,
+                map_status: assets::material_status(textures, &samples),
                 unmade,
                 assets,
                 meshes: meshes_drawn,
@@ -344,8 +367,16 @@ fn view(doc: &Doc, frame: Ref) -> Option<(Camera, GuiScene)> {
     ))
 }
 
+fn outside_frame(doc: &Doc, part: Ref, view: kiu_render::ViewportCull) -> bool {
+    let Some((at, _)) = scene::cframe_of(&doc.dom, part, "CFrame") else { return false };
+    let size = vector(doc, part, "Size");
+    size.length_squared() > 0.0 && !view.visible(at.extend(size.length() * 0.5).to_array())
+}
+
 /// Everything under `frame`, or None past the instance bound.
-fn build_under(doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut dyn scene::Assets) -> Option<scene::SceneBuild> {
+fn build_under(
+    doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut dyn scene::Assets, view: kiu_render::ViewportCull,
+) -> Option<scene::SceneBuild> {
     let mut out = scene::SceneBuild::default();
     let mut stack = doc.children_of(frame).to_vec();
     let mut read = 0;
@@ -355,7 +386,12 @@ fn build_under(doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut d
             return None;
         }
         stack.extend_from_slice(doc.children_of(r));
+        let loading = out.loading;
         scene::build_instance(&doc.dom, r, variants, assets, &mut out);
+        if out.loading > loading && outside_frame(doc, r, view) {
+            out.missing_meshes = out.missing_meshes.saturating_sub(out.loading - loading);
+            out.loading = loading;
+        }
     }
     Some(out)
 }
@@ -685,6 +721,36 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_can_start_a_fit_but_only_a_finished_fit_invalidates_the_preview() {
+        let mut lacking = Lacking::default();
+        let model = Ref::new();
+        lacking.fitting.insert(model);
+        let before = Some([1, 2]);
+        assert!(!fits_changed(before, [1, 2], &lacking, |_| unreachable!()));
+        let mut started = false;
+        assert!(!fits_changed(before, [2, 2], &lacking, |who| {
+            started = who == model;
+            true
+        }));
+        assert!(started);
+        assert!(!fits_changed(before, [1, 3], &lacking, |_| true));
+        assert!(fits_changed(before, [1, 3], &lacking, |_| false));
+        assert!(!fits_changed(None, [2, 3], &lacking, |_| unreachable!()));
+    }
+
+    #[test]
+    fn only_the_preview_camera_decides_whether_a_fit_can_delay_the_frame() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let (frame, part) = red_cube(&mut doc, root);
+        let (camera, _) = view(&doc, frame).unwrap();
+        let cull = kiu_render::ViewportCull::for_camera(&camera, [120, 120]);
+        assert!(!outside_frame(&doc, part, cull));
+        doc.set_prop(part, "CFrame", Some(cframe(1000., 0., 0.)));
+        assert!(outside_frame(&doc, part, cull));
+    }
+
+    #[test]
     fn the_red_cube_under_a_frame_becomes_its_scene() {
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let root = doc.root();
@@ -694,7 +760,9 @@ mod tests {
         let nested = doc.create("Part", model);
         doc.set_prop(nested, "CFrame", Some(cframe(4., 0., 0.)));
         let variants = scene::Variants::collect(&doc.dom);
-        let build = build_under(&doc, frame, &variants, &mut NoAssets).unwrap();
+        let (camera, _) = view(&doc, frame).unwrap();
+        let cull = kiu_render::ViewportCull::for_camera(&camera, [120, 120]);
+        let build = build_under(&doc, frame, &variants, &mut NoAssets, cull).unwrap();
         assert_eq!(build.items.len(), 2);
         let index = build.refs.iter().position(|r| *r == cube).unwrap();
         let item = &build.items[index];
@@ -804,11 +872,11 @@ mod tests {
         use super::super::{Gpu, Session, Shot};
         let root = ViewportDir::new();
         let mut session = Session::new(root.0.clone(), [256, 256], [0.; 4], Instant::now() + Duration::from_secs(60));
-        session.gpu = Some(Box::new(Gpu::in_cache([0.; 4], None, &root.0).unwrap()));
+        session.cache = root.0.clone();
         let shot = Shot { from: Some([12., 10., 12.]), at: Some([12., 10., 0.]), ..Default::default() };
         for (index, layer) in ["SurfaceGui", "BillboardGui"].into_iter().enumerate() {
             let (doc, _, _, _) = world_cube(layer);
-            session.capture(&doc, &shot, 1, 0, None, None).unwrap();
+            session.capture(super::super::Source::Edit(&std::sync::Arc::new(doc)), &shot, 1, 0, None).unwrap();
             let info = session.shots.last().unwrap();
             assert_eq!(info["viewport_frames"], 1);
             assert_eq!(info["viewport_frames_not_rendered"], 0);
@@ -819,6 +887,18 @@ mod tests {
             let [r, g, b, _] = pixels.get_pixel(128, 128).0.map(i32::from);
             assert!(r > g + 40 && r > b + 40, "{layer}: no red cube at centre");
         }
+        let deadline = session.deadline;
+        let cache = root.0.clone();
+        let first = session.driver.run(deadline, Instant::now(), true, || panic!(), |slot, _| {
+            Ok(slot.take().unwrap().generation.generation())
+        }).unwrap();
+        session.driver.run(deadline, Instant::now(), true, || panic!(), move |_, _| {
+            let generation = kiu_render::headless_gpu(deadline).unwrap();
+            let next = Gpu::in_cache([0.; 4], None, None, &cache, generation).unwrap();
+            assert_eq!(next.generation.generation(), first);
+            assert!(next.target.is_none() && next.readback.is_none());
+            Ok(())
+        }).unwrap();
     }
 
     // Needs a GPU adapter: `cargo test -- --ignored the_red_cube_is_drawn`.
@@ -831,6 +911,7 @@ mod tests {
         let meshes = kiu_mesh::MeshStore::new(cache.join("meshes"));
         let textures = kiu_texture::TextureStore::new(cache.join("textures"));
         let csg = kiu_csg::CsgStore::new(cache.join("csg"));
+        let fits = kiu_render::layered::FitStore::default();
         let mut main = SceneRenderer::new(&device);
         let mut painter = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
         let mut bounds = HashMap::new();
@@ -850,6 +931,7 @@ mod tests {
                 queue: &queue,
                 main: &mut main,
                 meshes: &meshes,
+                fits: &fits,
                 textures: &textures,
                 csg: &csg,
                 bounds: &mut bounds,

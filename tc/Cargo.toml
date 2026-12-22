@@ -14,6 +14,7 @@ kiu-core = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89eddd
 # The Roblox-compatible Luau engine: Edit-context `run` on the live DataModel and the headless
 # Play of `studioworkflow-play`.
 kiu-engine = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+kiu-audio = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
 kiu-render = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e", features = ["scene"] }
 kiu-gui2d = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
 kiu-mesh = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
@@ -32,6 +33,9 @@ mlua = { version = "0.12", features = ["luau", "vendored"] }
 rbx_types = "3.1"
 rbx_reflection = "7"
 xml = "1"
+
+[dev-dependencies]
+kiu-avatar = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

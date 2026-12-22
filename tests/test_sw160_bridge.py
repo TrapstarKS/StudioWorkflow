@@ -84,6 +84,29 @@ class PluginIdentities(PluginCase):
         self.post("/changes", scripts=[self.script])
         self.assertFalse(self.post("/heartbeat")["operations"])
 
+    def test_an_undo_is_not_overwritten_by_the_echo_of_the_write_it_undoes(self):
+        for session, epoch in (("plugin-a", 3), ("plugin-b", 2)):
+            with self.subTest(session=session):
+                self.setUp()
+                self.snapshot(self.script, script_guids=True)
+                self.local("return 2\n")
+                operation = self.ws.queue_apply("main", self.path)["id"]
+                self.post("/heartbeat")
+                self.local("return 1\n")
+                if session != self.session:
+                    self.post("/disconnect")
+                self.session = session
+                fields = dict(epoch=epoch, snapshot_id="again")
+                for _ in range(2):
+                    self.post("/snapshot/start", count=1, script_guids=True, **fields)
+                    self.post("/snapshot/batch", scripts=[dict(self.script, source="return 2\n")], **fields)
+                    self.post("/snapshot/finish", **fields)
+                    self.assertEqual(bridge.read_text(self.ws.work_file("main", self.path)), "return 1\n")
+                    fields["snapshot_id"] = "once more"
+                self.assertEqual(self.ws.operation(operation)["state"], "uncertain")
+                self.ws.auto_sync()
+                self.assertEqual(self.post("/heartbeat", epoch=epoch)["operations"], [])
+
     def test_epoch_change_invalidates_dirty_guid(self):
         self.snapshot(self.script, script_guids=True)
         self.local("return 3\n")

@@ -37,8 +37,10 @@ class ClaudePluginTests(unittest.TestCase):
             plugin = Path(result["plugin"])
             self.assertEqual(json.loads((plugin / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["name"], "studioworkflow")
             server = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["studioworkflow"]
+            # Saved deny rules name the longer tools, so nothing here may turn the short list on.
             self.assertEqual(server, {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]})
             self.assertIn("name: studioworkflow", (plugin / "skills/studioworkflow/SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("delivery_unknown", (plugin / "skills/studioworkflow/pages/instances.md").read_text(encoding="utf-8"))
             self.assertIn("studioworkflow@studioworkflow-local", result["next"][1])
 
     def test_server_finds_the_workspace_from_a_subfolder(self):

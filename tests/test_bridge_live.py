@@ -1,0 +1,536 @@
+"""The long poll, /wait and the save watch. Loopback server and synthetic clocks; no Studio."""
+
+import json
+import socket
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+import test_sw160_bridge as fixtures
+from studioworkflow import bridge, bridge_live
+from studioworkflow.bridge import digest
+
+
+class LiveCase(fixtures.PluginCase):
+    def setUp(self):
+        super().setUp()
+        self.ws.config.update(auto_sync=True, sync_debounce_seconds=1.5)
+
+    def open(self, *scripts, **options):
+        return self.snapshot(*(scripts or (self.record(),)), capabilities=["poll"], **options)
+
+    def request(self, generation=0, **fields):
+        return dict(place_id=1, session=self.session, epoch=2, mode="Edit", protocol_version=3,
+                    request_id=str(next(self.requests)), generation=generation, wait_seconds=0) | fields
+
+    def background(self, function, *arguments):
+        """Starts it and returns a function that waits for (answer, seconds)."""
+        result = {}
+
+        def run():
+            started = time.monotonic()
+            try:
+                result["answer"] = function(*arguments)
+            except Exception as error:
+                result["error"] = error
+            result["seconds"] = time.monotonic() - started
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+
+        def join():
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            if "error" in result:
+                raise result["error"]
+            return result["answer"], result["seconds"]
+        return join
+
+    def confirm(self, job):
+        self.post("/changes", scripts=[self.record(job["source"])])
+        self.post("/operation/result", id=job["id"], outcome="applied")
+
+
+class Capabilities(LiveCase):
+    def test_only_what_both_sides_know_is_granted_and_kept(self):
+        identifier = "snapshot-1"
+        start = self.post("/snapshot/start", count=0, snapshot_id=identifier, capabilities=["poll", "telepathy"])
+        self.assertEqual(start["capabilities"], ["poll"])
+        again = self.post("/snapshot/start", count=0, snapshot_id=identifier, capabilities=["poll"])
+        self.assertEqual(again["capabilities"], ["poll"])
+        self.assertEqual(self.info()["capabilities"], ["poll"])
+
+    def test_an_old_plugin_gets_the_old_answers(self):
+        self.assertNotIn("capabilities", self.snapshot(self.record()))
+        self.assertNotIn("capabilities", self.info())
+        with self.assertRaisesRegex(ValueError, "not negotiated"):
+            self.ws.poll(self.request())
+        self.local("return 2\n")
+        self.ws.queue_apply("main", self.path)
+        self.assertEqual(len(self.post("/heartbeat")["operations"]), 1)
+
+    def test_a_new_snapshot_without_the_list_ends_the_agreement(self):
+        self.open()
+        self.snapshot(self.record())
+        self.assertNotIn("capabilities", self.info())
+
+    def test_the_team_create_observer_does_not_negotiate(self):
+        self.session = "tc2a1234-s1"
+        self.assertNotIn("capabilities", self.open())
+
+    def test_a_list_of_another_type_is_ignored(self):
+        self.assertNotIn("capabilities", self.snapshot(self.record(), capabilities="poll"))
+
+
+class Poll(LiveCase):
+    def current(self):
+        return self.ws.poll(self.request())["generation"]
+
+    def test_a_queued_edit_answers_an_open_poll(self):
+        self.open()
+        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))
+        time.sleep(0.1)
+        self.local("return 2\n")
+        self.ws.queue_apply("main", self.path)
+        answer, seconds = waiting()
+        self.assertTrue(answer["work"])
+        self.assertLess(seconds, 2)
+        # The poll announces; only the heartbeat hands the operation out.
+        with self.ws.connect() as connection:
+            self.assertEqual(connection.execute("SELECT state FROM operations").fetchone()[0], "queued")
+        self.assertEqual(len(self.post("/heartbeat")["operations"]), 1)
+        self.assertFalse(self.ws.poll(self.request(answer["generation"]))["work"])
+
+    def test_a_commit_from_another_process_is_noticed(self):
+        self.open()
+        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))
+        time.sleep(0.1)
+        self.local("return 2\n")
+        bridge.Workspace(self.root).queue_apply("main", self.path)
+        answer, seconds = waiting()
+        self.assertTrue(answer["work"])
+        self.assertLess(seconds, 2)
+
+    def test_pause_export_and_invalidation_are_work_and_a_heartbeat_is_not(self):
+        self.open()
+        generation = self.current()
+
+        def raised():
+            nonlocal generation
+            answer = self.ws.poll(self.request(generation))
+            generation = answer["generation"]
+            return answer["work"]
+
+        self.post("/heartbeat")
+        self.assertFalse(raised())
+        self.ws.set_outbound_paused(True, "test", "main")
+        self.assertTrue(raised())
+        self.ws.set_outbound_paused(False, "", "main")
+        self.assertTrue(raised())
+        with self.ws.connect() as connection:
+            connection.execute("INSERT INTO package_exports(id,place,package_id,state,created,source) "
+                               "VALUES('e','main','1','requested',?,'place')", (time.time(),))
+        self.assertTrue(raised())
+        with self.ws.connect() as connection:
+            self.ws.invalidate_inventory(connection, "main", "test")
+        self.assertTrue(raised())
+        self.assertFalse(raised())
+
+    def test_two_places_do_not_wake_each_other(self):
+        self.open()
+        with self.ws.connect() as connection:
+            before = self.ws.work_generation(connection, "hub")
+        self.local("return 2\n")
+        self.ws.queue_apply("main", self.path)
+        with self.ws.connect() as connection:
+            self.assertEqual(self.ws.work_generation(connection, "hub"), before)
+
+    def test_another_session_epoch_or_an_expired_one_is_stale(self):
+        self.open()
+        for changes in ({"session": "plugin-b"}, {"epoch": 3}):
+            with self.subTest(changes):
+                self.assertIs(self.ws.poll(self.request(**changes))["stale"], True)
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=heartbeat-60")
+        self.assertIs(self.ws.poll(self.request())["stale"], True)
+
+    def test_it_writes_nothing_and_renews_nothing(self):
+        self.open()
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=heartbeat-5")
+            before = [tuple(connection.execute(f"SELECT * FROM {table}").fetchall()[0])
+                      for table in ("sessions", "request_results")]
+        self.ws.poll(self.request())
+        with self.ws.connect() as connection:
+            after = [tuple(connection.execute(f"SELECT * FROM {table}").fetchall()[0])
+                     for table in ("sessions", "request_results")]
+        self.assertEqual(before, after)
+
+    def test_a_dropped_poll_only_makes_recovery_look_sooner(self):
+        self.open()
+        generation = self.current()
+        self.ws.recovery_events.clear()
+        self.assertIsNone(self.ws.poll(self.request(generation, wait_seconds=6), lambda: True))
+        self.assertEqual(self.ws.recovery_events, {"main"})
+        self.assertEqual(self.info()["state"], "ready")
+        self.ws.recovery_events.clear()
+        self.ws.poll_closed("main", "plugin-b", 2)
+        self.assertFalse(self.ws.recovery_events)
+
+    def test_invalid_requests(self):
+        self.open()
+        for changes in ({"wait_seconds": 7}, {"wait_seconds": float("nan")}, {"generation": "1"}, {"mode": "Play"},
+                        {"protocol_version": 2}, {"epoch": -1}, {"place_id": 99}):
+            with self.subTest(changes), self.assertRaises(ValueError):
+                self.ws.poll(self.request(**changes))
+
+    def test_the_probe_says_nothing_when_there_is_nothing(self):
+        self.open()
+        generation = self.current()
+        self.assertIsNone(self.ws.poll_probe(self.request(generation)))
+        self.assertTrue(self.ws.poll_probe(self.request(generation + 1))["work"])
+
+
+class Wait(LiveCase):
+    def ask(self, *paths, **fields):
+        body = {"place": "main", "timeout_seconds": 0} | fields
+        if paths:
+            body["paths"] = list(paths)
+        return self.ws.wait(body)
+
+    def state(self, **fields):
+        item, = self.ask(self.path, **fields)["files"]
+        return item["state"]
+
+    def test_flush_skips_the_debounce_and_the_answer_waits_for_the_place(self):
+        self.open()
+        self.local("return 2\n")
+        waiting = self.background(lambda: self.ask(self.path, timeout_seconds=10))
+        deadline = time.monotonic() + 3
+        while not (jobs := self.post("/heartbeat")["operations"]) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual([job["source"] for job in jobs], ["return 2\n"])
+        self.confirm(jobs[0])
+        answer, seconds = waiting()
+        self.assertLess(seconds, 4)
+        self.assertEqual((answer["done"], answer["timed_out"], answer["state"]), (True, False, "ready"))
+        self.assertEqual(answer["files"], [{
+            "path": self.path, "state": "synced", "detail": "", "operation_id": None,
+            "local_sha256": digest("return 2\n"), "studio_sha256": digest("return 2\n"), "confirmed": True}])
+        self.assertEqual(answer["counts"], {"synced": 1, "waiting": 0, "blocked": 0})
+
+    def test_without_flush_the_debounce_still_holds(self):
+        self.open()
+        self.local("return 2\n")
+        self.assertEqual(self.state(flush=False), "waiting")
+        self.ws.auto_sync()
+        self.assertFalse(self.post("/heartbeat")["operations"])
+
+    def test_a_flushed_text_does_not_carry_over_to_the_next_save(self):
+        self.open()
+        self.local("return 2\n")
+        self.ws.mark_saved({("main", self.path)})
+        self.local("return 3\n")
+        self.ws.auto_sync()
+        self.assertFalse(self.post("/heartbeat")["operations"])
+
+    def test_every_state_that_ends_the_wait(self):
+        self.assertEqual(self.state(), "waiting_for_editor" if self.ws.work_file("main", self.path).exists() else "missing")
+        self.open()
+        self.assertEqual(self.ask("ReplicatedStorage/Nothing.luau")["files"][0]["state"], "missing")
+        extra = self.ws.work_file("main", "ReplicatedStorage/Extra.luau")
+        extra.write_text("return 1\n", encoding="utf-8")
+        self.assertEqual(self.ask("ReplicatedStorage/Extra.luau")["files"][0]["state"], "local_only")
+        self.assertEqual(self.state(), "synced")
+        self.local("return 2\n")
+        self.ws.checkout("main", self.path)
+        self.assertEqual(self.state(), "held")
+        with self.ws.connect() as connection:
+            connection.execute("DELETE FROM leases")
+        self.ws.set_outbound_paused(True, "maintenance", "main")
+        self.assertIn("maintenance", self.ask(self.path)["files"][0]["detail"])
+        self.ws.set_outbound_paused(False, "", "main")
+        self.ws.config["auto_sync"] = False
+        self.assertEqual(self.state(), "blocked")
+        self.ws.config["auto_sync"] = True
+        self.post("/disconnect")
+        answer = self.ask(self.path, timeout_seconds=20)
+        self.assertEqual((answer["done"], answer["files"][0]["state"], answer["files"][0]["confirmed"]),
+                         (True, "waiting_for_editor", False))
+        self.assertLess(answer["elapsed_ms"], 2000)
+
+    def test_an_uncertain_delivery_is_reported_and_not_sent_again(self):
+        self.open()
+        self.local("return 2\n")
+        self.state()
+        self.assertEqual(len(self.post("/heartbeat")["operations"]), 1)
+        self.assertEqual(self.state(), "pending")
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE operations SET state='uncertain'")
+        item, = self.ask(self.path)["files"]
+        self.assertEqual((item["state"], bool(item["operation_id"])), ("blocked", True))
+        self.assertFalse(self.post("/heartbeat")["operations"])
+
+    def test_play_is_waited_for_and_never_confirmed(self):
+        self.open()
+        self.post("/heartbeat", mode="Play", epoch=3)
+        answer = self.ask(self.path)
+        self.assertEqual((answer["done"], answer["timed_out"], answer["files"][0]["confirmed"]), (False, True, False))
+
+    def test_without_paths_it_covers_what_differs(self):
+        self.open()
+        self.assertEqual((self.ask()["done"], self.ask()["files"]), (True, []))
+        self.local("return 2\n")
+        self.assertEqual([item["path"] for item in self.ask()["files"]], [self.path])
+
+    def test_invalid_requests(self):
+        self.open()
+        for body in ({}, {"place": "nowhere"}, {"place": "main", "paths": []}, {"place": "main", "paths": [1]},
+                     {"place": "main", "paths": ["../x.luau"]}, {"place": "main", "timeout_seconds": 26},
+                     {"place": "main", "flush": 1}, {"place": "main", "paths": ["a.luau"] * 201}):
+            with self.subTest(body), self.assertRaises(ValueError):
+                self.ws.wait(body)
+
+    def test_two_places_waiting_at_once_each_get_their_own_answer(self):
+        """Each place has its own plugin session; one delivery cannot settle the other."""
+        self.open()
+        main, self.session = self.session, "plugin-hub"
+        identifier = "hub-1"
+        self.post("/snapshot/start", place_id=2, count=1, snapshot_id=identifier, capabilities=["poll"])
+        self.post("/snapshot/batch", place_id=2, snapshot_id=identifier, scripts=[self.record()])
+        self.post("/snapshot/finish", place_id=2, snapshot_id=identifier)
+        self.local("return 'main'\n")
+        self.ws.work_file("hub", self.path).write_text("return 'hub'\n", encoding="utf-8")
+        answers = [self.background(lambda place=place: self.ws.wait(
+            {"place": place, "paths": [self.path], "timeout_seconds": 10})) for place in ("main", "hub")]
+        for place, number, session in (("main", 1, main), ("hub", 2, "plugin-hub")):
+            self.session = session
+            deadline = time.monotonic() + 3
+            while not (jobs := self.post("/heartbeat", place_id=number)["operations"]) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([job["source"] for job in jobs], [f"return '{place}'\n"])
+            self.post("/changes", place_id=number, scripts=[self.record(jobs[0]["source"])])
+            self.post("/operation/result", place_id=number, id=jobs[0]["id"], outcome="applied")
+        for answer, _ in (join() for join in answers):
+            self.assertEqual((answer["done"], answer["files"][0]["state"]), (True, "synced"))
+
+
+class SaveTiming(LiveCase):
+    def setUp(self):
+        super().setUp()
+        self.clock = bridge_live.SaveClock(self.ws)
+        self.identity = "main", self.path
+
+    def marked(self, changed, now):
+        self.ws.ready_saves.clear()
+        self.clock.tick(changed, now)
+        return self.ws.ready_saves == {self.identity: digest("return 2\n")}
+
+    def waiting(self):
+        self.open()
+        self.local("return 2\n")
+        self.ws.auto_sync()
+
+    def test_a_lone_save_is_ready_after_a_short_quiet(self):
+        self.waiting()
+        self.clock.tick({self.identity}, 0)  # the first scan reports every file
+        self.assertFalse(self.marked({self.identity}, 100))
+        self.assertAlmostEqual(self.clock.due(), 100.3)
+        self.assertFalse(self.marked(set(), 100.2))
+        self.assertTrue(self.marked(set(), 100.3))
+        self.assertEqual(self.clock.due(), float("inf"))
+
+    def test_a_second_save_within_the_debounce_keeps_the_full_wait(self):
+        self.waiting()
+        self.clock.tick(set(), 0)
+        self.marked({self.identity}, 100)
+        self.marked(set(), 100.4)
+        self.marked({self.identity}, 101)
+        self.assertEqual(self.clock.due(), float("inf"))
+        self.assertFalse(self.marked(set(), 103))
+        self.marked({self.identity}, 104)
+        self.assertAlmostEqual(self.clock.due(), 104.3)
+
+    def test_a_write_in_two_halves_is_one_save(self):
+        self.waiting()
+        self.clock.tick(set(), 0)
+        self.marked({self.identity}, 100)
+        self.marked({self.identity}, 100.1)
+        self.assertAlmostEqual(self.clock.due(), 100.4)
+
+    def test_a_longer_debounce_is_a_request_to_wait(self):
+        self.ws.config["sync_debounce_seconds"] = 2
+        self.clock.tick(set(), 0)
+        self.marked({self.identity}, 100)
+        self.assertEqual(self.clock.due(), float("inf"))
+
+    def test_the_mark_sends_the_file_on_the_next_scan(self):
+        self.waiting()
+        self.clock.tick(set(), 0)
+        self.clock.tick({self.identity}, 100)
+        self.clock.tick(set(), 100.3)
+        self.ws.auto_sync(only=set())
+        self.assertEqual([job["source"] for job in self.post("/heartbeat")["operations"]], ["return 2\n"])
+
+    def test_half_of_the_next_save_is_not_taken_for_the_finished_one(self):
+        self.waiting()
+        self.clock.tick(set(), 0)
+        self.clock.tick({self.identity}, 100)
+        self.local("return")  # the next save, cut in the middle
+        self.assertTrue(self.marked(set(), 100.3))
+        self.ws.auto_sync(only=set())
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
+
+
+class Summary(LiveCase):
+    """The status reads every script again only after a write to the inventory."""
+
+    def counted(self):
+        with patch.object(self.ws, "_differing", wraps=self.ws._differing) as read:
+            info = self.info()
+        return info, read.call_count
+
+    def test_an_idle_status_reads_no_script(self):
+        self.open()
+        first, reads = self.counted()
+        self.assertEqual((first["scripts"], first["editable_scripts"], reads), (1, 1, 1))
+        self.post("/heartbeat")
+        again, reads = self.counted()
+        self.assertEqual((again["scripts"], reads), (1, 0))
+        self.assertEqual(self.ws.counters("main"), {"scripts": 1, "editable": 1, "guid": 0})
+
+    def test_every_write_to_the_inventory_is_seen(self):
+        self.open()
+        other = "ReplicatedStorage/Other.luau"
+        steps = [
+            (lambda: self.post("/changes", scripts=[self.record(path=other)]), 2),
+            (lambda: self.post("/changes", scripts=[self.record("return 5\n")]), 2),
+            (lambda: self.post("/changes", scripts=[dict(self.record(path=other), metadata={"ambiguous": True})]), 2),
+            (lambda: self.post("/changes", deleted=[other]), 1)]
+        for index, (write, scripts) in enumerate(steps):
+            self.counted()
+            write()
+            with self.subTest(index=index):
+                info, reads = self.counted()
+                self.assertEqual((info["scripts"], reads), (scripts, 1))
+
+    def test_a_conflict_written_by_another_process_appears(self):
+        self.open()
+        self.counted()
+        other = bridge.Workspace(self.root)
+        self.addCleanup(other.close)
+        with other.connect() as connection:
+            connection.execute("INSERT OR REPLACE INTO file_bases VALUES('main',?,'return 0\n')", (self.path,))
+        info, reads = self.counted()
+        self.assertEqual((reads, [issue["path"] for issue in info["sync_issues"]]), (1, [self.path]))
+
+    def test_a_write_that_rolls_back_is_not_remembered(self):
+        self.open()
+        with self.assertRaises(ZeroDivisionError), self.ws.connect() as connection:
+            connection.execute("DELETE FROM scripts")
+            self.assertEqual(self.ws.counters("main", connection)["scripts"], 0)
+            1 / 0
+        self.post("/changes", scripts=[self.record("return 6\n")])
+        self.assertEqual(self.ws.counters("main")["scripts"], 1)
+
+    def test_an_index_without_versions_is_read_every_time(self):
+        self.open()
+        with self.ws.connect() as connection:
+            for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+                connection.execute(f"DROP TRIGGER {name}")
+            connection.execute("DROP TABLE inventory_versions")
+        self.assertEqual([self.counted()[1] for _ in range(2)], [1, 1])
+
+
+@unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")
+class Folders(LiveCase):
+    def test_a_save_in_a_subfolder_wakes_the_bridge(self):
+        self.open()
+        wake = threading.Event()
+        watch = bridge_live.FolderWatch([self.root / "studio/main/Files", self.root / "studio/absent/Files"], wake)
+        self.assertTrue(watch.start())
+        self.addCleanup(time.sleep, 1.2)  # the handles close before the folder is removed
+        self.addCleanup(watch.stopped.set)
+        time.sleep(0.2)
+        wake.clear()
+        self.local("return 2\n")
+        self.assertTrue(wake.wait(2))
+
+
+class Routes(LiveCase):
+    def setUp(self):
+        super().setUp()
+        self.ws.config["port"] = 0
+        self.server = bridge.make_server(self.ws)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.client = build_opener(ProxyHandler({}))
+
+    def http(self, route, body=None, key=None):
+        request = Request(f"http://127.0.0.1:{self.server.server_port}{route}",
+                          data=None if body is None else json.dumps(body).encode(),
+                          headers={"X-Studio-Workflow-Key": key or self.ws.key})
+        with self.client.open(request, timeout=15) as response:
+            return json.load(response)
+
+    def test_health_without_status_does_not_read_the_index(self):
+        with patch.object(self.ws, "status", side_effect=AssertionError):
+            health = self.http("/health?status=0")
+        self.assertEqual(health["routes"], ["poll", "wait", "wake"])
+        self.assertNotIn("status", health)
+        self.assertIn("main", self.http("/health")["status"])
+
+    def test_status_of_one_place(self):
+        self.open()
+        self.assertEqual(self.http("/status?place=main&compact=1"), {"ok": True, "status": {"main": {"state": "ready"}}})
+        with self.assertRaises(HTTPError) as raised:
+            self.http("/status?place=nowhere")
+        self.assertEqual(raised.exception.code, 400)
+        raised.exception.close()
+
+    def test_new_routes_need_the_key_and_a_valid_body(self):
+        for route in ("/poll", "/wait", "/wake"):
+            for key, code in (("wrong", 401), (None, 400)):
+                with self.subTest(route=route, code=code), self.assertRaises(HTTPError) as raised:
+                    self.http(route, {"place": "nowhere"}, key)
+                self.assertEqual(raised.exception.code, code)
+                raised.exception.close()
+
+    def test_a_poll_whose_socket_closes_is_released(self):
+        self.open()
+        generation = self.http("/poll", self.request())["generation"]
+        self.ws.recovery_events.clear()
+        body = json.dumps(self.request(generation, wait_seconds=6)).encode()
+        with socket.create_connection(("127.0.0.1", self.server.server_port), 5) as connection:
+            connection.sendall((f"POST /poll HTTP/1.1\r\nHost: x\r\nX-Studio-Workflow-Key: {self.ws.key}\r\n"
+                                f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+            time.sleep(0.4)
+            self.assertFalse(self.ws.recovery_events)
+        deadline = time.monotonic() + 3
+        while not self.ws.recovery_events and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.ws.recovery_events, {"main"})
+
+    def test_an_open_wait_does_not_block_the_plugin(self):
+        self.open()
+        self.post("/heartbeat", mode="Play", epoch=3)
+        waiting = self.background(self.http, "/wait", {"place": "main", "paths": [self.path], "timeout_seconds": 1})
+        started = time.monotonic()
+        self.http("/heartbeat", self.request(epoch=3, mode="Play"))
+        self.assertLess(time.monotonic() - started, 0.9)
+        self.assertTrue(waiting()[0]["timed_out"])
+
+    def test_wake_starts_a_scan(self):
+        self.ws.maintenance_wake.clear()
+        self.assertEqual(self.http("/wake", {"place": "main"}), {"ok": True})
+        self.assertTrue(self.ws.maintenance_wake.is_set())
+
+
+if __name__ == "__main__":
+    unittest.main()

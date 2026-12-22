@@ -3,7 +3,7 @@ description: Configure a StudioWorkflow game folder and Studio plugin, then repo
 argument-hint: "[place id or alias=id,...] [game folder]"
 ---
 
-Set up StudioWorkflow for a Roblox game with the `studioworkflow` MCP tools. Arguments: $ARGUMENTS
+Set up StudioWorkflow for a Roblox game with the `studioworkflow` MCP tools. With the short tool list, `setup` is `admin` with `action: "setup"`, `seed_assets` is `play` with `action: "assets"`, and `help` translates any other name. Arguments: $ARGUMENTS
 
 1. Call `status`. Verify the intended folder, place aliases and existing configuration. If all requested mappings are already configured, skip to step 4. For an isolated trial stop before calling `setup`. It installs a real Studio plugin and has no temporary plugin directory option. Use CLI `init` with a fresh workspace and temporary `--plugins-dir` for trials.
 2. Obtain only missing information for the requested installation.

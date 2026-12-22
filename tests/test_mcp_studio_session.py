@@ -272,6 +272,22 @@ class StudioSessionTests(unittest.TestCase):
         self.rows = [PROJECT]
         self.blocked("open_place", args, confirm=True)
 
+    def test_another_game_may_change_while_a_place_opens_but_not_the_windows(self):
+        args = {"studio_id": "home", "place_id": 7}
+        other = dict(PROJECT, id="other", placeId=8, name="Other")
+        listings = []
+        self.proxy.call_tool.side_effect = lambda name, arguments: {"studios": deepcopy(listings.pop(0))}
+        for after, said in (([HOME, dict(other, placeId=7)], "already open"), ([HOME], "changed before opening"),
+                            ([HOME, other, dict(other, id="new")], "changed before opening"),
+                            ([dict(PROJECT, id="home"), other], "changed before opening")):
+            with self.subTest(after=after):
+                listings[:] = [[HOME, other], after]
+                self.assertIn(said, self.blocked("open_place", args, confirm=True))
+        listings[:] = [[HOME, dict(other, serverMemoryUsage="1 GB")],
+                       [HOME, dict(other, serverMemoryUsage="2 GB", mode="Play")]]
+        self.call("open_place", args, confirm=True)
+        self.assertEqual(self.sent, [("open_place", args)])
+
     def test_template_must_come_from_the_same_start_page(self):
         self.rows = [HOME, dict(HOME, id="second")]
         args = {"studio_id": "home", "place_id": 91}
