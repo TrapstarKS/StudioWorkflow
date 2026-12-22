@@ -28,4 +28,4 @@ Issues = "https://github.com/TrapstarKS/StudioWorkflow/issues"
 include = ["studioworkflow*"]
 
 [tool.setuptools.package-data]
-studioworkflow = ["observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md"]
+studioworkflow = ["observer.luau", "package_apply.luau", "studio_instances.luau", "skill/SKILL.md", "claude/setup.md"]

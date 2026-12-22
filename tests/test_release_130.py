@@ -24,7 +24,7 @@ from studioworkflow import (__main__ as cli, __version__, code_identity, mcp, pa
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_DATA = ("observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md")
+PACKAGE_DATA = ("observer.luau", "package_apply.luau", "studio_instances.luau", "skill/SKILL.md", "claude/setup.md")
 PACKAGE_SOURCES = (
     "studioworkflow/__init__.py", "studioworkflow/__main__.py",
     "studioworkflow/bridge.py", "studioworkflow/bridge_recovery.py",
