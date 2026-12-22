@@ -369,9 +369,9 @@ def read_mirror(path: Path) -> str | None:
         return None
 
 
-_TC_EXITS = {"stop_requested", "signal", "duplicate_login", "studio_open", "universe_lookup_failed",
-             "panic", "unrecorded"}
-_TC_ERRORS = {"join_failed", "join_timeout", "session_lost", "panic", "universe_lookup_failed",
+_TC_EXITS = {"stop_requested", "signal", "duplicate_login", "studio_open", "studio_unidentified",
+             "universe_lookup_failed", "panic", "unrecorded"}
+_TC_ERRORS = {"join_failed", "join_timeout", "session_lost", "studio_unidentified", "panic", "universe_lookup_failed",
               "observer_exited_without_reason", "studio_place_or_universe_conflict"}
 _TC_BRIDGE_ERRORS = {"bridge_unreachable", "record_too_large", "bridge_protocol_error"}
 _PLUGIN_ERRORS = {"private_ip_blocked", "timeout", "connect_failed", "http_disabled",
@@ -591,6 +591,11 @@ class Workspace(LiveSync):
                 CREATE TABLE IF NOT EXISTS retired_sessions (
                     place TEXT NOT NULL, session TEXT NOT NULL,
                     PRIMARY KEY(place,session)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS studio_recovery (
+                    place TEXT PRIMARY KEY, session TEXT NOT NULL, client_pid INTEGER NOT NULL,
+                    client_started REAL NOT NULL, identify_by REAL, expires REAL,
+                    decision TEXT, child TEXT
                 ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS scripts (
                     place TEXT NOT NULL, path TEXT NOT NULL, instance_path TEXT NOT NULL,

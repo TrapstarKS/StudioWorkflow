@@ -63,7 +63,8 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 - Read `source` and `age_seconds` on every instance answer. `saved_version` and `last_export` are a file, not the place now.
 - Two games can be open at once. Always name the place, and pin `arguments.studio_id` in `studio_call`.
 - On `studio_open` (exit 4), leave Studio running. Another place in the same universe can block the join. Use the saved copy for reads.
-- On `studio_identification_timeout`, automatic recovery stopped. Keep pending edits and wait for a new verified session.
+- On `studio_unidentified` (exit 5), the observer spent 20 seconds waiting for identification across join attempts. Use the saved copy. Retry `connect` once Studio opens a place or closes and the observer has exited. Check uncertain deliveries against the new Edit inventory. Never resend them.
+- On `studio_identification_timeout`, automatic recovery stopped for that session, even across bridge restarts. Keep pending edits and wait for a new verified session.
 - `bridge_start` in an answer means that the sync bridge had stopped. `restarted` needs nothing from you, and `starting` only a few seconds. For `stopped`, read `reason` before `connect`.
 - With the shared bridge, `rust_fallback` means Python took over this workspace. Keep the index and receipts. Check pending operations before retrying an edit.
 - Send independent reads together. Edits to one place run in the order sent.

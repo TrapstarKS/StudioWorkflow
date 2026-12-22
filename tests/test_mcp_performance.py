@@ -530,6 +530,10 @@ class PollingTests(unittest.TestCase):
             process.poll.return_value = 1
             with self.assertRaisesRegex(mcp.ToolError, r"code 1\. See \.studio-workflow/tc-lobby\.log"):
                 mcp.tool_connect(self.game, {"place": "lobby"})
+            calls.clear()
+            process.poll.return_value = 5
+            with self.assertRaisesRegex(mcp.ToolError, r'code 5\. An open Studio could not be identified.*source="saved"'):
+                mcp.tool_connect(self.game, {"place": "lobby"})
 
 
 if __name__ == "__main__":

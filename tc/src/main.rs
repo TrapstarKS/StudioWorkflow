@@ -15,6 +15,7 @@ mod save;
 use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
 use kiu_net::drafts::DraftStore;
+use kiu_net::guard::StudioLook;
 use kiu_net::live::{JoinStage, LiveSession, Mode};
 use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
@@ -23,11 +24,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EXIT_STUDIO_TOOK_OVER: i32 = 3;
 const EXIT_STUDIO_OPEN: i32 = 4;
+const EXIT_STUDIO_UNIDENTIFIED: i32 = 5;
 const EXIT_CONFIG: i32 = 2;
 const OBSERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -195,6 +198,14 @@ impl Status {
         }
     }
 
+    fn finish_if_studio_blocks(&mut self, verdict: StudioLook) -> Option<i32> {
+        match verdict {
+            StudioLook::Free => None,
+            StudioLook::Open => Some(self.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN)),
+            StudioLook::Unknown => Some(self.finish("exited", UNIDENTIFIED, EXIT_STUDIO_UNIDENTIFIED)),
+        }
+    }
+
     fn finish(&mut self, state: &str, reason: &str, code: i32) -> i32 {
         self.set("state", json!(state));
         self.set("exit_reason", json!(reason));
@@ -204,6 +215,8 @@ impl Status {
             self.set("last_error", json!(reason));
         } else if code == EXIT_STUDIO_OPEN {
             self.set("last_error", json!("studio_place_or_universe_conflict"));
+        }
+        if matches!(code, EXIT_STUDIO_OPEN | EXIT_STUDIO_UNIDENTIFIED) {
             self.set("join_stage", Value::Null);
         }
         self.set("collaborators", json!([]));
@@ -272,30 +285,219 @@ struct Session {
 
 enum Ended {
     StudioOpen,
+    StudioUnknown,
     StudioTookOver,
     Stopped,
     Lost(&'static str),
 }
 
-fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Status, stop: &Path,
-        mut studio_open: impl Fn() -> bool + Clone + Send + 'static) -> Result<Session, Ended> {
+/// Keep the reason for refusing this join across callbacks.
+#[derive(Clone, Default)]
+struct Refusal {
+    open: Arc<AtomicBool>,
+    unknown: Arc<AtomicBool>,
+}
+
+impl Refusal {
+    fn gives_up(&self, look: StudioLook) -> bool {
+        match look {
+            StudioLook::Free => return false,
+            StudioLook::Open => self.open.store(true, Ordering::Release),
+            StudioLook::Unknown => self.unknown.store(true, Ordering::Release),
+        }
+        true
+    }
+
+    /// A Studio seen with the place is never reported as a doubt.
+    fn explain(&self, end: Ended) -> Ended {
+        match end {
+            Ended::StudioUnknown if self.open.load(Ordering::Acquire) => Ended::StudioOpen,
+            Ended::StudioOpen if self.unknown.load(Ordering::Acquire) && !self.open.load(Ordering::Acquire) => Ended::StudioUnknown,
+            end => end,
+        }
+    }
+}
+
+fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Status,
+        checks: &StudioChecks) -> Result<Session, Ended> {
+    let refusal = Refusal::default();
+    let (last, watch) = (refusal.clone(), refusal.clone());
+    let mut studio_open = || {
+        let found = checks.look();
+        found == StudioLook::Open && watch.gives_up(found)
+    };
     status.set("state", json!("joining"));
     status.write(true);
-    // The engine asks again right before it sends our ticket, which is what would end a Studio's session.
-    let check = studio_open.clone();
-    let stop_file = stop.to_owned();
-    let guard = move || stopping(&stop_file) || check() || stopping(&stop_file);
+    // A Studio can open after our initial check.
+    let final_check = checks.clone();
+    let guard = move || last.gives_up(final_check.look()) || stopping(&final_check.stop);
     let session = LiveSession::connect_guarded(universe, place, mode, Some(Box::new(guard)))
         .map_err(|_| Ended::Lost("join_failed"))?;
     let client = Client::with_session(session, universe, place, "studioworkflow".into(), DraftStore::new(drafts));
-    enter(client, status, stop, &mut studio_open)
+    enter(client, status, &checks.stop, &checks.doubt, &mut studio_open).map_err(|end| refusal.explain(end))
 }
 
 const STUDIO_LOOK: Duration = Duration::from_secs(1);
+const STUDIO_DOUBT: Duration = Duration::from_secs(20);
+const QUERY_LIMIT: Duration = Duration::from_secs(2);
+const STOP_POLL: Duration = Duration::from_millis(50);
+const UNIDENTIFIED: &str = "studio_unidentified";
+
+#[derive(Default)]
+struct Doubt {
+    spent: Duration,
+    since: Option<Instant>,
+}
+
+impl Doubt {
+    fn begin(&mut self, at: Instant) {
+        self.since.get_or_insert(at);
+    }
+
+    fn until(&self) -> Option<Instant> {
+        self.since.map(|at| at + STUDIO_DOUBT.saturating_sub(self.spent))
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.until().is_some_and(|until| now >= until)
+    }
+
+    fn clear(&mut self, now: Instant) {
+        if let Some(at) = self.since.take() {
+            self.spent += now.saturating_duration_since(at);
+        }
+    }
+}
+
+struct Query {
+    until: Instant,
+    reply: mpsc::SyncSender<StudioLook>,
+}
+
+#[derive(Clone)]
+struct StudioChecks {
+    requests: mpsc::SyncSender<Query>,
+    doubt: Arc<Mutex<Doubt>>,
+    stop: PathBuf,
+    guarded: bool,
+}
+
+impl StudioChecks {
+    fn new(stop: PathBuf, mut probe: impl FnMut() -> StudioLook + Send + 'static) -> Self {
+        // One worker even if an OS lookup stalls. Each caller can abandon its own answer.
+        let (requests, rx) = mpsc::sync_channel::<Query>(1);
+        let path = stop.clone();
+        let _ = std::thread::Builder::new().name("studio-check".into()).spawn(move || {
+            while let Ok(query) = rx.recv() {
+                if stopping(&path) || Instant::now() >= query.until {
+                    continue;
+                }
+                let found = probe();
+                if !stopping(&path) && Instant::now() < query.until {
+                    let _ = query.reply.send(found);
+                }
+            }
+        });
+        Self { requests, stop, doubt: Arc::default(), guarded: true }
+    }
+
+    fn limit(&self, until: Instant) -> Instant {
+        self.doubt.lock().unwrap().until().map_or(until, |deadline| until.min(deadline))
+    }
+
+    fn finish_attempt(&mut self, result: &Result<Session, Ended>) {
+        // An explicit takeover applies to the first attempt only, even if its guard never ran.
+        self.guarded = true;
+        match result {
+            Ok(_) => self.doubt = Arc::default(),
+            Err(Ended::StudioUnknown) => self.doubt.lock().unwrap().begin(Instant::now()),
+            Err(_) => {}
+        }
+    }
+
+    fn pause(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        while !stopping(&self.stop) {
+            let remaining = self.limit(until).saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(STOP_POLL.min(remaining));
+        }
+    }
+
+    fn look(&self) -> StudioLook {
+        if stopping(&self.stop) {
+            return StudioLook::Unknown;
+        }
+        if !self.guarded {
+            return StudioLook::Free;
+        }
+        let began = Instant::now();
+        let until = self.limit(began + QUERY_LIMIT);
+        if began >= until {
+            return StudioLook::Unknown;
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.requests.try_send(Query { until, reply }).is_ok() {
+            loop {
+                let remaining = self.limit(until).saturating_duration_since(Instant::now());
+                if remaining.is_zero() || stopping(&self.stop) {
+                    break;
+                }
+                match rx.recv_timeout(STOP_POLL.min(remaining)) {
+                    Ok(found) if found != StudioLook::Unknown && !stopping(&self.stop) => {
+                        let mut doubt = self.doubt.lock().unwrap();
+                        let now = Instant::now();
+                        if now >= until || doubt.expired(now) {
+                            break;
+                        }
+                        // A slow, otherwise healthy join must not spend the rest of this budget.
+                        if found == StudioLook::Free {
+                            doubt.clear(now);
+                        }
+                        return found;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => break,
+                }
+            }
+        }
+        self.doubt.lock().unwrap().begin(began);
+        StudioLook::Unknown
+    }
+}
+
+fn settle(checks: &StudioChecks, status: &mut Status) -> StudioLook {
+    loop {
+        let found = checks.look();
+        let waiting = status.value["last_error"] == UNIDENTIFIED;
+        if found != StudioLook::Unknown {
+            if waiting {
+                status.set("last_error", Value::Null);
+            }
+            return found;
+        }
+        if stopping(&checks.stop) || checks.doubt.lock().unwrap().expired(Instant::now()) {
+            return found;
+        }
+        if !waiting {
+            if status.value["state"] != "reconnecting" {
+                status.set("state", json!("joining"));
+            }
+            status.set("last_error", json!(UNIDENTIFIED));
+            status.set("join_stage", Value::Null);
+            status.event("an open Studio cannot be identified yet; waiting before the join");
+        }
+        status.write(!waiting);
+        checks.pause(STUDIO_LOOK);
+    }
+}
 
 /// Roblox can take minutes to answer, and the last session of an account to get in ends the one before it. A
 /// Studio that opens this place meanwhile has to be seen first. Dropping the client cancels the join.
-fn enter(mut client: Client, status: &mut Status, stop: &Path, studio_open: &mut dyn FnMut() -> bool) -> Result<Session, Ended> {
+fn enter(mut client: Client, status: &mut Status, stop: &Path, doubt: &Mutex<Doubt>,
+         studio_open: &mut dyn FnMut() -> bool) -> Result<Session, Ended> {
     let mut scratch = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
     let started = Instant::now();
     let mut looked = (JoinStage::SignIn, started);
@@ -305,6 +507,9 @@ fn enter(mut client: Client, status: &mut Status, stop: &Path, studio_open: &mut
         match &client.state {
             State::Ended(reason) => return Err(ended(reason)),
             State::Joining { stage, instances, .. } => {
+                if *stage <= JoinStage::Handshake && doubt.lock().unwrap().expired(Instant::now()) {
+                    return Err(Ended::StudioUnknown);
+                }
                 // Handshake starts before the ticket. Receiving proves the server accepted the join.
                 if *stage <= JoinStage::Handshake && (*stage != looked.0 || looked.1.elapsed() >= STUDIO_LOOK) {
                     if studio_open() {
@@ -337,6 +542,8 @@ fn enter(mut client: Client, status: &mut Status, stop: &Path, studio_open: &mut
 fn ended(reason: &str) -> Ended {
     if kiu_net::client::is_duplicate_login(reason) {
         Ended::StudioTookOver
+    } else if kiu_net::live::is_studio_lookup_timeout(reason) {
+        Ended::StudioUnknown
     } else if kiu_net::live::is_occupied(reason) {
         Ended::StudioOpen
     } else {
@@ -942,15 +1149,19 @@ fn studios_elsewhere(health: &Value, alias: &str, pid: u32, now: f64) -> bool {
 }
 
 fn place_in_studio(health: &Value, alias: &str, universe: u64, place: u64,
-                   look: impl FnOnce() -> kiu_net::guard::OpenInStudio) -> bool {
+                   look: impl FnOnce() -> kiu_net::guard::OpenInStudio) -> StudioLook {
+    studio_verdict(health, alias, place, || kiu_net::guard::studio_look(universe, place, &look()))
+}
+
+fn studio_verdict(health: &Value, alias: &str, place: u64, lookup: impl FnOnce() -> StudioLook) -> StudioLook {
     if active_plugin(health, alias, place) {
-        return true;
+        return StudioLook::Open;
     }
-    let conflict = kiu_net::guard::studio_conflict(universe, place, &look()).is_some();
-    if conflict && studios_elsewhere(health, alias, std::process::id(), now()) {
+    let found = lookup();
+    if found == StudioLook::Open && studios_elsewhere(health, alias, std::process::id(), now()) {
         eprintln!("{} Studio may still have this place or its universe open despite a different place report", timestamp());
     }
-    conflict
+    found
 }
 
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
@@ -999,24 +1210,26 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
     let mode = if options.read_only { Mode::ReadOnly } else { Mode::Edit };
     let drafts = workspace.state.join("tc-drafts").join(workspace.place_id.to_string());
     let mut retry = 0u32;
+    let (health, alias, place) = (observer.bridge.health(), options.alias.clone(), workspace.place_id);
+    let mut checks = StudioChecks::new(stop.clone(), move || {
+        place_in_studio(&health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio)
+    });
+    checks.guarded = !options.take_over;
     let mut saves = save::Saves::default();
 
     let code = loop {
         if stopping(&stop) {
             break 0;
         }
-        let guarded = !options.take_over || retry > 0;
-        let (health, alias, place) = (observer.bridge.health(), options.alias.clone(), workspace.place_id);
-        let studio_open = move || guarded && place_in_studio(
-            &health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio);
-        let occupied = studio_open();
+        let found = settle(&checks, status);
         if stopping(&stop) {
             break 0;
         }
-        if occupied {
-            return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN);
+        if let Some(code) = status.finish_if_studio_blocks(found) {
+            return code;
         }
-        let joined = join(universe, place, mode, drafts.clone(), status, &stop, studio_open);
+        let joined = join(universe, place, mode, drafts.clone(), status, &checks);
+        checks.finish_attempt(&joined);
         let end = match joined {
             Ok(mut session) => {
                 retry = 0;
@@ -1038,6 +1251,12 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 break 0;
             }
             Ended::StudioOpen => return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN),
+            Ended::StudioUnknown => {
+                observer.bridge.release();
+                status.set("last_error", json!(UNIDENTIFIED));
+                status.write(true);
+                checks.pause(STUDIO_LOOK);
+            }
             Ended::StudioTookOver => return handover(status, &mut observer.bridge),
             Ended::Lost(reason) => {
                 observer.bridge.release();
@@ -1047,13 +1266,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 status.set("state", json!("reconnecting"));
                 status.set("last_error", json!(reason));
                 status.write(true);
-                let until = Instant::now() + wait;
-                while Instant::now() < until {
-                    if stopping(&stop) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+                checks.pause(wait);
             }
         }
     };
