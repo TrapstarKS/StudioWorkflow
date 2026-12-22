@@ -2772,7 +2772,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn step(&mut self, index: usize, step: &Step) -> (bool, Value) {
+    fn step(&mut self, index: usize, step: &Step) -> Result<(bool, Value), String> {
         let errors = self.log.problems.errors;
         self.sample();
         let started = self.watched.clone();
@@ -2810,6 +2810,10 @@ impl<'a> Run<'a> {
                 }
             }
             outcome = self.act(index, step, round);
+            // Even an optional shot cannot resume a writer behind a stalled model reader.
+            if self.visual.as_ref().is_some_and(|session| session.model_blocked) {
+                return Err("capture timed out reading the model, Play terminated".into());
+            }
             if outcome.ok && self.running() {
                 if let Some(after) = &step.after {
                     outcome = Outcome { target: outcome.target.take(), value: outcome.value.take(), note: outcome.note.take(), ..self.wait(after, step, WAIT_TIMEOUT) };
@@ -2935,7 +2939,7 @@ impl<'a> Run<'a> {
         if self.plan.full {
             entry.insert("t".into(), json!(round(self.now())));
         }
-        (outcome.ok, Value::Object(entry))
+        Ok((outcome.ok, Value::Object(entry)))
     }
 
     fn shorten(&self, value: &Value) -> Value {
@@ -3131,7 +3135,7 @@ fn play_once(
             break;
         }
         let start = Instant::now();
-        let (ok, mut entry) = run.step(index, step);
+        let (ok, mut entry) = run.step(index, step)?;
         if let Some(v) = &mut run.visual {
             entry["ms"] = json!(start.elapsed().as_millis());
             entry["frames"] = json!(v.frames);

@@ -369,6 +369,7 @@ pub struct Session {
     deadline: Instant,
     cache: PathBuf,
     driver: driver::Driver<Option<Box<Gpu>>>,
+    pub(super) model_blocked: bool,
     pub(super) stores: Option<Arc<kiu_engine::assets::AssetStores>>,
     pub(super) prefetch_hud: bool,
     hud_revision: Option<[u64; 4]>,
@@ -390,6 +391,7 @@ impl Session {
             deadline,
             cache: kiu_mesh::fetch::cache_root(),
             driver: driver::Driver::default(),
+            model_blocked: false,
             stores: None,
             prefetch_hud: false,
             hud_revision: None,
@@ -488,6 +490,8 @@ impl Session {
             let stores = self.stores.clone();
             let insets = self.insets;
             let cache = self.cache.clone();
+            let access = driver::ModelAccess::default();
+            let reader = access.clone();
             let initialized = self.driver.run(self.deadline, allowed, retried, || generation.discard(), move |slot, _| {
                 if slot.as_ref().is_none_or(|gpu| !Arc::ptr_eq(&gpu.generation, &worker)) {
                     let gpu = Gpu::in_cache(insets, shared.as_deref(), stores.as_deref(), &cache, worker)
@@ -498,6 +502,7 @@ impl Session {
                 gpu.begin();
                 let init = start.elapsed().as_millis();
                 let waited = if let (Some((cam, load)), Some(shared)) = (warm, shared) {
+                    let _reading = reader.enter()?;
                     gpu.wait_for_avatar(&shared, &cam, size, &load, until)
                 } else {
                     Duration::ZERO
@@ -506,6 +511,10 @@ impl Session {
             });
             let (init, waited) = match initialized {
                 Ok(times) => times,
+                Err(error) if access.close_while_reading() => {
+                    self.model_blocked = true;
+                    return Err(error);
+                }
                 Err(_) if !retried && Instant::now() < self.deadline => {
                     retried = true;
                     continue;
@@ -521,8 +530,10 @@ impl Session {
             let picture = input.clone();
             let shot = spec.clone();
             let mut pixels = std::mem::take(&mut self.pixels);
+            let reader = access.clone();
             let drawn = self.driver.run(self.deadline, until, retried, || generation.discard(), move |slot, limit| {
                 let gpu = slot.as_mut().ok_or("missing GPU worker state")?;
+                let reading = time.map(|_| reader.enter()).transpose()?;
                 let scene = picture.read(|doc| {
                     let cam = shot.camera(doc, aspect)?;
                     let containers = if hud {
@@ -542,6 +553,7 @@ impl Session {
                     let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, video_round);
                     Ok::<_, String>((cam, containers, missing))
                 });
+                drop(reading);
                 let (cam, containers, mut missing) = match scene {
                     Ok(scene) => scene,
                     Err(error) => return Ok(Err((error, false))),
@@ -554,7 +566,9 @@ impl Session {
                 if gpu.generation.is_lost() {
                     return Err(kiu_render::GpuError::Lost.to_string());
                 }
+                let reading = time.map(|_| reader.enter()).transpose()?;
                 let composed = picture.read(|doc| gpu.compose(doc, view, area, size, &containers, &shot, until, video_time));
+                drop(reading);
                 let (composed, read) = match composed {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
@@ -572,6 +586,10 @@ impl Session {
                     if rendered && self.recording.is_none() {
                         self.frames = frame;
                     }
+                    return Err(error);
+                }
+                Err(error) if access.close_while_reading() => {
+                    self.model_blocked = true;
                     return Err(error);
                 }
                 Err(_) if !retried && Instant::now() < self.deadline => retried = true,

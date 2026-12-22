@@ -1,8 +1,36 @@
 //! A blocked submission cannot enforce its own timeout.
 use std::sync::{Arc, Weak, mpsc};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 type Work<S> = Box<dyn FnOnce(&mut S) + Send>;
+
+const IDLE: u8 = 0;
+const READING: u8 = 1;
+const CLOSED: u8 = 2;
+
+/// One worker per attempt. Closing the gate also prevents a late second read for the HUD.
+#[derive(Clone, Default)]
+pub(super) struct ModelAccess(Arc<AtomicU8>);
+
+pub(super) struct Reading<'a>(&'a ModelAccess);
+
+impl ModelAccess {
+    pub(super) fn enter(&self) -> Result<Reading<'_>, String> {
+        self.0.compare_exchange(IDLE, READING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Reading(self)).map_err(|_| "capture expired before reading the model".into())
+    }
+
+    pub(super) fn close_while_reading(&self) -> bool {
+        self.0.swap(CLOSED, Ordering::AcqRel) == READING
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.0.compare_exchange(READING, IDLE, Ordering::Release, Ordering::Relaxed);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Driver<S> {
@@ -73,6 +101,26 @@ impl<S: Default + 'static> Driver<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_holding_the_model_must_end_play_and_never_reopen_the_gate() {
+        let access = ModelAccess::default();
+        let worker = access.clone();
+        let read = worker.enter().unwrap();
+        assert!(access.close_while_reading());
+        drop(read);
+        assert!(worker.enter().is_err());
+    }
+
+    #[test]
+    fn a_timeout_between_world_and_hud_reads_allows_a_retry_but_no_late_read() {
+        let access = ModelAccess::default();
+        let worker = access.clone();
+        drop(worker.enter().unwrap());
+        assert!(!access.close_while_reading());
+        assert!(worker.enter().is_err());
+        assert!(ModelAccess::default().enter().is_ok());
+    }
 
     #[test]
     fn only_the_initial_attempt_reserves_time_for_recovery() {
