@@ -226,6 +226,8 @@ class RustContracts(RustServer, URLContracts, unittest.TestCase):
         self.assertEqual(self.request("/status?place=main&compact=1", conn=conn)[0], 200)
         self.assertIs(sock, conn.sock)
         wait = {"place": "main", "paths": [self.path], "timeout_seconds": 0}
+        self.assertEqual(self.request("/wait", wait)[1]["files"][0]["state"], "missing")
+        atomic_write(self.workspace.work_file("main", self.path), self.record()["source"])
         self.assertEqual(self.request("/wait", wait)[1]["files"][0]["state"], "waiting_for_editor")
         self.snapshot(protocol=3)
         self.assertTrue(self.request("/wait", wait)[1]["files"][0]["confirmed"])
