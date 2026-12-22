@@ -744,9 +744,11 @@ def ensure_bridge(workspace, timeout=5.0):
         with _election(workspace.state / "bridge-wake.lock", deadline):
             child = None
             while True:
-                if (workspace.state / "supervisor.stop").exists():
+                locked = bridge_locked(workspace)
+                # An offline stop leaves a marker for the next launcher to consume.
+                if (workspace.state / "supervisor.stop").exists() and (locked or _supervisor_running(workspace)):
                     return report("blocked", "stopping")
-                if bridge_locked(workspace):
+                if locked:
                     health, problem = probe_bridge(workspace, min(_remaining(deadline), 1))
                     if health and health.get("ok") is True:
                         return report("online")
@@ -830,8 +832,8 @@ def studio_proxy(workspace, timeout=120):
     return StudioMCP(command, timeout=timeout)
 
 
-_PLAY_BUDGET = {"memory_mb": 16384, "cpu": 6, "gpu": 2}
-_PLAY_LIMIT = 3
+_PLAY_LIMIT = 5
+_PLAY_BUDGET = {"memory_mb": 4096 * _PLAY_LIMIT, "cpu": 2 * _PLAY_LIMIT, "gpu": _PLAY_LIMIT}
 
 
 def _valid_cost(cost):
@@ -841,9 +843,10 @@ def _valid_cost(cost):
     )
 
 
-def _reserve_play(folder, cost, deadline):
+def _reserve_play(folder, cost):
     # Locked slots are live. A crashed caller's stale weight consumes no budget.
-    with _election(folder / "plays.lock", deadline), ExitStack() as free:
+    # Even a non-waiting caller needs a turn to inspect the budget.
+    with _election(folder / "plays.lock", time.monotonic() + 1), ExitStack() as free:
         available = _PLAY_BUDGET.copy()
         chosen = None
         for index in range(_PLAY_LIMIT):
@@ -887,7 +890,7 @@ def play_slot(memory_mb=4096, cpu=2, gpu=1, timeout=0):
     folder = _private_dir()
     deadline = time.monotonic() + timeout
     while True:
-        lock = _reserve_play(folder, cost, deadline)
+        lock = _reserve_play(folder, cost)
         if lock is not None:
             with lock:
                 yield cost

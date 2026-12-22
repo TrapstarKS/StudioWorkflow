@@ -6,7 +6,7 @@ use kiu_render::scene::{self, Assets, MeshInfo};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-// Past this a frame falls back to the stores' own counts.
+// A capture never waits for the entire background queue.
 const MAX_TRACKED: usize = 16_384;
 const MAX_ROWS: usize = 32;
 const MAX_SHOWN: usize = 4096;
@@ -16,11 +16,13 @@ const MAX_REASONS: usize = 8;
 /// The assets one scene build asked for and did not get.
 #[derive(Default)]
 pub(super) struct Lacking {
+    pub(super) view: Option<kiu_render::ViewportCull>,
+    outside: bool,
     meshes: BTreeSet<u64>,
     textures: BTreeSet<u64>,
+    pub(super) fitting: std::collections::HashSet<Ref>,
     pub(super) overflow: bool,
-    /// A union was not ready. Its store names neither the key nor whether it failed.
-    pub(super) unions: bool,
+    unions: BTreeSet<u64>,
 }
 
 /// Where the assets of a `Lacking` stand.
@@ -30,9 +32,27 @@ pub(super) struct Status {
     pub(super) here: usize,
     pub(super) lost: usize,
     pub(super) reasons: BTreeMap<String, usize>,
+    details: BTreeMap<&'static str, BTreeMap<String, Vec<u64>>>,
 }
 
 impl Status {
+    pub(super) fn record(&mut self, kind: &'static str, id: u64, fate: Fate) {
+        let reason = match &fate {
+            Fate::Here => None,
+            Fate::Coming => Some("pending"),
+            Fate::Lost(why) => Some(why.as_str()),
+        };
+        if let Some(reason) = reason {
+            let groups = self.details.entry(kind).or_default();
+            if let Some(ids) = groups.get_mut(reason) {
+                ids.push(id);
+            } else {
+                groups.insert(reason.to_owned(), vec![id]);
+            }
+        }
+        self.note(fate);
+    }
+
     fn note(&mut self, fate: Fate) {
         match fate {
             Fate::Coming => self.coming += 1,
@@ -49,14 +69,52 @@ impl Status {
     }
 
     pub(super) fn report(&self, missing: &mut Value) {
+        self.append_ids(missing);
         if self.lost > 0 {
             missing["lost"] = json!(self.lost);
             missing["reasons"] = json!(self.reasons);
         }
     }
+
+    pub(super) fn append_ids(&self, missing: &mut Value) {
+        for (kind, groups) in &self.details {
+            for (reason, ids) in groups {
+                let list = &mut missing["assets"][*kind][reason.as_str()];
+                if let Some(previous) = list.as_array_mut() {
+                    previous.extend(ids.iter().copied().map(Value::from));
+                } else {
+                    *list = json!(ids);
+                }
+            }
+        }
+    }
+}
+
+/// The world and several embedded views can all use the same resource.
+pub(super) fn normalize(missing: &mut Value) {
+    let Some(kinds) = missing.get_mut("assets").and_then(Value::as_object_mut) else { return };
+    let mut remaining = MAX_TRACKED;
+    let mut omitted = 0;
+    for groups in kinds.values_mut().filter_map(Value::as_object_mut) {
+        for ids in groups.values_mut().filter_map(Value::as_array_mut) {
+            ids.sort_unstable_by_key(Value::as_u64);
+            ids.dedup();
+            omitted += ids.len().saturating_sub(remaining);
+            ids.truncate(remaining);
+            remaining -= ids.len();
+        }
+    }
+    if omitted != 0 {
+        missing["tracking_limit"] = json!(true);
+        missing["assets_omitted"] = json!(omitted);
+    }
 }
 
 impl Lacking {
+    pub(super) fn in_view(view: kiu_render::ViewportCull) -> Self {
+        Self { view: Some(view), ..Default::default() }
+    }
+
     fn add(set: &mut BTreeSet<u64>, overflow: &mut bool, id: u64) {
         if set.len() < MAX_TRACKED {
             set.insert(id);
@@ -66,26 +124,33 @@ impl Lacking {
     }
 
     pub(super) fn mesh(&mut self, id: u64) {
-        Self::add(&mut self.meshes, &mut self.overflow, id);
+        if !self.outside {
+            Self::add(&mut self.meshes, &mut self.overflow, id);
+        }
     }
 
     pub(super) fn texture(&mut self, content: &str) {
-        if let Some(key) = kiu_texture::content_key(content) {
+        if !self.outside && let Some(key) = kiu_texture::content_key(content) {
             Self::add(&mut self.textures, &mut self.overflow, key);
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.meshes.is_empty() && self.textures.is_empty() && !self.overflow
+        self.meshes.is_empty() && self.textures.is_empty() && self.unions.is_empty() && !self.overflow
     }
 
-    pub(super) fn status(&self, meshes: &kiu_mesh::MeshStore, textures: &kiu_texture::TextureStore) -> Status {
+    pub(super) fn status(
+        &self, meshes: &kiu_mesh::MeshStore, textures: &kiu_texture::TextureStore, csg: &kiu_csg::CsgStore,
+    ) -> Status {
         let mut status = Status::default();
         for &id in &self.meshes {
-            status.note(mesh_fate(meshes, id));
+            status.record("mesh", id, mesh_fate(meshes.get(id), id));
         }
         for &key in &self.textures {
-            status.note(texture_fate(textures, key));
+            status.record("texture", key, texture_fate(textures, key));
+        }
+        for &key in &self.unions {
+            status.record("union", key, mesh_fate(csg.get(key), key));
         }
         status
     }
@@ -112,7 +177,8 @@ pub(super) fn fate(held: Held<'_>, known: Option<&'static str>) -> Fate {
     match (held, known) {
         (Held::Ready, _) => Fate::Here,
         (Held::Failed(text), _) => Fate::Lost(super::super::asset_cause(known, text)),
-        (Held::Loading, None | Some("pending")) | (Held::Absent, Some("pending")) => Fate::Coming,
+        (Held::Loading, None | Some("pending" | "http_429" | "network" | "cache_busy"))
+        | (Held::Absent, Some("pending")) => Fate::Coming,
         (Held::Loading | Held::Absent, Some(reason)) => Fate::Lost(reason.to_string()),
         // Nothing is in flight: the next build asks again.
         (Held::Absent, None) => Fate::Here,
@@ -126,8 +192,75 @@ fn known(key: u64) -> Option<&'static str> {
     super::super::asset_state(key)
 }
 
-fn mesh_fate(store: &kiu_mesh::MeshStore, id: u64) -> Fate {
-    let state = store.get(id);
+/// Bound instance paths repeated in a video report.
+pub(super) fn missing_scene(
+    doc: &Doc, items: &[scene::NeedItem], missing: &mut Value, video: bool,
+) {
+    let mut status = Status::default();
+    let mut sites = Vec::new();
+    let mut fitting = Vec::new();
+    for item in items {
+        let Some((kind, id)) = item.need.asset() else {
+            if fitting.len() < MAX_ROWS {
+                fitting.push(place(doc, item.owner));
+            }
+            continue;
+        };
+        let state = match &item.state {
+            scene::NeedState::Ready => continue,
+            scene::NeedState::Failed(error) => fate(Held::Failed(error), known(id)),
+            scene::NeedState::Unasked | scene::NeedState::Requested | scene::NeedState::Retrying(_) => {
+                fate(Held::Loading, known(id))
+            }
+        };
+        status.record(kind, id, state);
+        if !video && sites.len() < MAX_ROWS {
+            sites.push(json!({"kind":kind, "id":id, "where":place(doc, item.owner)}));
+        }
+    }
+    status.append_ids(missing);
+    if !sites.is_empty() {
+        missing["visible"] = Value::Array(sites);
+    }
+    if !fitting.is_empty() {
+        missing["fitting"] = json!(fitting);
+    }
+}
+
+/// Keep one item per visible material for retries when a pack or one of its images arrives.
+pub(super) fn material_items(
+    view: kiu_render::ViewportCull, items: &[kiu_render::DrawItem],
+) -> Vec<kiu_render::DrawItem> {
+    let mut seen = BTreeSet::new();
+    items.iter().filter(|i| {
+        (i.texture == 0 || i.texture_studs_per_tile > 0.)
+            && !seen.contains(&i.material)
+            && view.visible(i.position.extend(i.size.length() * 0.5).to_array())
+            && seen.insert(i.material)
+    }).copied().collect()
+}
+
+pub(super) fn material_status(textures: &kiu_texture::TextureStore, items: &[kiu_render::DrawItem]) -> Status {
+    let packs: BTreeSet<_> = items.iter()
+        .filter(|i| i.texture == 0 || i.texture_studs_per_tile > 0.)
+        .filter_map(|i| kiu_render::material::texture_pack(i.material))
+        .collect();
+    let mut status = Status::default();
+    let mut images = BTreeSet::new();
+    for id in packs {
+        match textures.request_pack(id) {
+            Some(Some(pack)) => images.extend([pack.color, pack.normal, pack.roughness, pack.metalness]),
+            Some(None) => status.record("pack", id, fate(Held::Failed("request failed"), known(id))),
+            None => status.record("pack", id, fate(Held::Loading, known(id))),
+        }
+    }
+    for key in images.into_iter().filter(|&key| key != 0) {
+        status.record("material", key, texture_fate(textures, key));
+    }
+    status
+}
+
+fn mesh_fate(state: Option<kiu_mesh::MeshState>, id: u64) -> Fate {
     let held = match &state {
         Some(kiu_mesh::MeshState::Ready(_)) => Held::Ready,
         Some(kiu_mesh::MeshState::Failed(text)) => Held::Failed(text.as_str()),
@@ -137,7 +270,7 @@ fn mesh_fate(store: &kiu_mesh::MeshStore, id: u64) -> Fate {
     fate(held, known(id))
 }
 
-fn texture_fate(store: &kiu_texture::TextureStore, key: u64) -> Fate {
+pub(super) fn texture_fate(store: &kiu_texture::TextureStore, key: u64) -> Fate {
     let state = store.get(key);
     let held = match &state {
         Some(kiu_texture::TextureState::Ready(_)) => Held::Ready,
@@ -154,9 +287,28 @@ fn texture_fate(store: &kiu_texture::TextureStore, key: u64) -> Fate {
 pub(super) struct Tracked<'a, 'b> {
     pub(super) inner: scene::StoreAssets<'a>,
     pub(super) lacking: &'b mut Lacking,
+    pub(super) effects: Option<(&'b super::ready::Wake, std::time::Instant, &'b mut std::time::Duration)>,
+}
+
+impl Tracked<'_, '_> {
+    // Effects advance the simulation once. Resolve their texture before handing it to that step.
+    fn wait_effect(&mut self, content: &str) {
+        let Some((wake, until, waited)) = &mut self.effects else { return };
+        let Some((key, _)) = self.inner.textures.request_content(content) else { return };
+        let (_, elapsed) = wake.settle(*until, || ((), texture_fate(self.inner.textures, key) == Fate::Coming));
+        **waited += elapsed;
+    }
 }
 
 impl Assets for Tracked<'_, '_> {
+    fn fit(&mut self, dom: &WeakDom, model: Ref) -> kiu_render::layered::Lookup {
+        let fit = self.inner.fit(dom, model);
+        if matches!(fit, kiu_render::layered::Lookup::Pending) {
+            self.lacking.fitting.insert(model);
+        }
+        fit
+    }
+
     fn mesh(&mut self, id: u64) -> Option<MeshInfo> {
         let found = self.inner.mesh(id);
         if found.is_none() {
@@ -174,10 +326,12 @@ impl Assets for Tracked<'_, '_> {
     }
 
     fn begin_part(&mut self, sphere: Option<[f32; 4]>) {
+        self.lacking.outside = self.lacking.view.zip(sphere).is_some_and(|(view, bounds)| !view.visible(bounds));
         self.inner.begin_part(sphere);
     }
 
     fn texture(&mut self, content: &str) -> Option<u64> {
+        self.wait_effect(content);
         let found = self.inner.texture(content);
         if found.is_none() {
             self.lacking.texture(content);
@@ -205,11 +359,20 @@ impl Assets for Tracked<'_, '_> {
 
     fn union(&mut self, dom: &WeakDom, r: Ref) -> Option<MeshInfo> {
         let found = self.inner.union(dom, r);
-        self.lacking.unions |= found.is_none();
+        if found.is_none() && !self.lacking.outside
+            && let Some(source) = dom.get_by_ref(r).and_then(kiu_csg::union_source)
+        {
+            let key = match source {
+                kiu_csg::UnionSource::Inline(bytes) => kiu_csg::inline_key(bytes),
+                kiu_csg::UnionSource::Asset(id) => id,
+            };
+            Lacking::add(&mut self.lacking.unions, &mut self.lacking.overflow, key);
+        }
         found
     }
 
     fn texture_image(&mut self, content: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
+        self.wait_effect(content);
         let found = self.inner.texture_image(content);
         if found.is_none() {
             self.lacking.texture(content);
@@ -266,6 +429,25 @@ fn image_id(doc: &Doc, r: Ref) -> Option<u64> {
     id.filter(|id| (1..=i64::MAX as u64).contains(id))
 }
 
+/// Before the first layout, walk only the enabled part of the player's HUD.
+pub(super) fn hud_images(doc: &Doc, root: Ref) -> Vec<u64> {
+    let mut ids = BTreeSet::new();
+    let mut stack = vec![root];
+    for _ in 0..MAX_TRACKED {
+        let Some(r) = stack.pop() else { break };
+        if flag(doc, r, "Visible") == Some(false) || flag(doc, r, "Enabled") == Some(false) {
+            continue;
+        }
+        if let Some(id) = image_id(doc, r)
+            && !matches!(doc.get_prop(r, "ImageTransparency"), Some(Variant::Float32(t)) if t >= 1.)
+        {
+            ids.insert(id);
+        }
+        stack.extend(doc.children_of(r).iter().take(MAX_TRACKED - stack.len()).copied());
+    }
+    ids.into_iter().collect()
+}
+
 /// The asset images the HUD draws inside `region`, by id, with the object showing each.
 pub(super) fn shown_images(doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rect) -> BTreeMap<u64, Ref> {
     let mut shown = BTreeMap::new();
@@ -315,8 +497,16 @@ fn held_by(doc: &Doc, absolute: &HashMap<Ref, Rect>, pending: usize, fate: impl 
     pending > lost
 }
 
-pub(super) fn held(doc: &Doc, absolute: &HashMap<Ref, Rect>, textures: &kiu_texture::TextureStore, pending: usize) -> bool {
-    held_by(doc, absolute, pending, |id| texture_fate(textures, id))
+pub(super) fn held(
+    doc: &Doc, absolute: &HashMap<Ref, Rect>, textures: &kiu_texture::TextureStore, pending: usize, shown: &[u64],
+) -> bool {
+    held_by(doc, absolute, pending, |id| {
+        let fate = texture_fate(textures, id);
+        if fate == Fate::Coming && shown.binary_search(&id).is_err() {
+            return Fate::Lost("outside_crop".into());
+        }
+        fate
+    })
 }
 
 // The host refuses a report whose `where` holds anything it cannot print.
@@ -327,11 +517,16 @@ fn place(doc: &Doc, r: Ref) -> String {
 }
 
 /// Rows `{id, where, reason}` for the shown images that are not drawn, and how many more were left out.
-pub(super) fn missing_visible(doc: &Doc, shown: &BTreeMap<u64, Ref>, textures: &kiu_texture::TextureStore) -> (Vec<Value>, usize) {
+pub(super) fn missing_visible(
+    doc: &Doc, shown: &BTreeMap<u64, Ref>, textures: &kiu_texture::TextureStore,
+) -> (Vec<Value>, usize, Status) {
+    let mut status = Status::default();
     let mut rows = Vec::new();
     let mut omitted = 0;
     for (&id, &r) in shown {
-        let reason = match texture_fate(textures, id) {
+        let state = texture_fate(textures, id);
+        status.record("hud", id, state.clone());
+        let reason = match state {
             Fate::Here => continue,
             Fate::Coming => "pending".to_string(),
             Fate::Lost(reason) => reason,
@@ -342,7 +537,7 @@ pub(super) fn missing_visible(doc: &Doc, shown: &BTreeMap<u64, Ref>, textures: &
             omitted += 1;
         }
     }
-    (rows, omitted)
+    (rows, omitted, status)
 }
 
 #[cfg(test)]
@@ -350,10 +545,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visible_terrain_and_clothing_report_only_safe_details() {
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let owner = doc.service("Workspace").unwrap();
+        let terrain = scene::NeedItem {
+            need: scene::Need::Pack(7),
+            role: scene::Role::Terrain(1),
+            content: Some("omit content".into()),
+            owner, users: 1, pixels: 10.,
+            from: vec![scene::DrawnFrom::Store],
+            state: scene::NeedState::Failed("HTTP 403: omit details".into()),
+        };
+        let fit = scene::NeedItem {
+            need: scene::Need::Fit(owner),
+            role: scene::Role::Clothing,
+            state: scene::NeedState::Requested,
+            ..terrain.clone()
+        };
+        let mut missing = json!({});
+        let hidden = scene::NeedItem { pixels: 0., ..fit.clone() };
+        let done = scene::NeedItem { state: scene::NeedState::Ready, ..fit.clone() };
+        let failed = scene::NeedItem { state: scene::NeedState::Failed("missing".into()), ..fit.clone() };
+        assert_eq!(super::super::fitting([&hidden, &done, &failed, &terrain].into_iter()), 0);
+        assert_eq!(super::super::fitting([&hidden, &done, &failed, &fit].into_iter()), 1);
+        missing_scene(&doc, &[terrain, fit], &mut missing, false);
+        assert_eq!(missing["assets"]["pack"]["HTTP 403"], json!([7]));
+        assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);
+        assert!(!missing.to_string().contains("omit"));
+    }
+
+    #[test]
     fn only_assets_that_can_still_arrive_are_awaited() {
         assert_eq!(fate(Held::Ready, Some("http_403")), Fate::Here);
         assert_eq!(fate(Held::Loading, None), Fate::Coming);
         assert_eq!(fate(Held::Loading, Some("pending")), Fate::Coming);
+        for reason in ["network", "http_429", "cache_busy"] {
+            assert_eq!(fate(Held::Loading, Some(reason)), Fate::Coming);
+            assert_eq!(fate(Held::Failed("request failed"), Some(reason)), Fate::Lost(reason.into()));
+        }
         assert_eq!(fate(Held::Absent, Some("pending")), Fate::Coming);
         assert_eq!(fate(Held::Absent, None), Fate::Here);
         for reason in ["outside", "not_selected", "time_limit", "byte_limit", "timeout", "http_403", "http_404"] {
@@ -443,6 +672,103 @@ mod tests {
         assert!(shown_images(&doc, &absolute, Rect::from_min_max(egui::pos2(400., 0.), egui::pos2(500., 50.))).is_empty());
         doc.set_prop(inside, "Name", Some(Variant::String("A\nB".into())));
         assert_eq!(place(&doc, inside), "Hud.Panel.A B");
+    }
+
+    #[test]
+    fn missing_ids_are_bounded_after_deduplication() {
+        let mut missing = json!({"assets":{"mesh":{"pending": (1..=MAX_TRACKED + 2).collect::<Vec<_>>()}}});
+        missing["assets"]["mesh"]["pending"].as_array_mut().unwrap().push(json!(1));
+        normalize(&mut missing);
+        assert_eq!(missing["assets"]["mesh"]["pending"].as_array().unwrap().len(), MAX_TRACKED);
+        assert_eq!(missing["tracking_limit"], true);
+        assert_eq!(missing["assets_omitted"], 2);
+    }
+
+    #[test]
+    fn one_picture_budget_is_shared_across_all_reasons_and_kinds() {
+        let mut missing = json!({"assets":{
+            "mesh":{"pending":(1..=MAX_TRACKED).collect::<Vec<_>>()},
+            "texture":{"pending":[1,2,2],"http_403":[3,4]},
+            "hud":{"outside":[5]}
+        }});
+        normalize(&mut missing);
+        let total: usize = missing["assets"].as_object().unwrap().values()
+            .flat_map(|reasons| reasons.as_object().unwrap().values())
+            .map(|ids| ids.as_array().unwrap().len()).sum();
+        assert_eq!(total, MAX_TRACKED);
+        assert_eq!(missing["assets_omitted"], 5);
+        assert_eq!(missing["tracking_limit"], true);
+    }
+
+    #[test]
+    fn denied_image_and_pending_image_outside_crop_do_not_hold_the_picture() {
+        use super::super::{Shot, asset_cutoff, hud_wait};
+        use kiu_engine::assets::*;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+        struct Deny(Mutex<mpsc::Receiver<()>>);
+        impl AssetSource for Deny {
+            fn fetch(&self, request: AssetRequest, deadline: Instant) -> AssetBytes {
+                if request.key.id == 12 {
+                    let _ = self.0.lock().unwrap().recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+                Err(AssetFailure::Permanent { status: 403 })
+            }
+        }
+        let scope = AssetScope { workspace: [1; 32], account_id: 1, place_id: 0, universe_id: 0 };
+        let budget = AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 };
+        let pool = AssetStores::new(scope, std::env::temp_dir(), budget);
+        let (done, blocked) = mpsc::channel();
+        let run = pool.begin(scope, Some(Arc::new(Deny(Mutex::new(blocked))))).unwrap();
+        let textures = &run.stores().textures;
+        let (send, receive) = mpsc::channel();
+        textures.set_on_ready(move || { let _ = send.send(()); });
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let gui = doc.insert_builder(kiu_core::InstanceBuilder::new("ScreenGui"), doc.root());
+        let mut absolute = HashMap::new();
+        for (id, x) in [(11, 0.), (12, 40.)] {
+            let image = Variant::Content(rbx_types::Content::from_uri(format!("rbxassetid://{id}")));
+            let label = kiu_core::InstanceBuilder::new("ImageLabel").with_property("ImageContent", image);
+            let rect = Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(8., 8.));
+            absolute.insert(doc.insert_builder(label, gui), rect);
+        }
+        let _ = textures.request(11);
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(texture_fate(textures, 11), Fate::Lost("HTTP 403".into()));
+        let _ = textures.request(12);
+        let crop = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20., 20.));
+        let shown = shown_images(&doc, &absolute, crop).into_keys().collect::<Vec<_>>();
+        assert_eq!(shown, [11]);
+        assert!(held(&doc, &absolute, textures, 2, &[11, 12]));
+        let wake = super::super::ready::Wake::default();
+        let (_, waited) = wake.settle(Instant::now() + Duration::from_secs(2), || {
+            ((), held(&doc, &absolute, textures, 2, &shown))
+        });
+        assert_eq!(waited, Duration::ZERO);
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80., 40.));
+        let size = [80, 40];
+        let full = Shot::default();
+        assert_eq!(hud_wait(&doc, area, size, &full, &absolute, textures, 2), Some(vec![11, 12]));
+        let (rows, omitted, status) = missing_visible(&doc, &shown_images(&doc, &absolute, crop), textures);
+        assert_eq!((status.lost, status.coming, rows.len(), omitted), (1, 0, 1, 0));
+        assert_eq!(rows[0]["id"], 11);
+        assert_eq!(rows[0]["reason"], "HTTP 403");
+        for ms in [500, 2000, 30_000] {
+            let shot = Shot::parse(&json!({"region":[0,0,20,20], "wait_assets":ms as f64 / 1000.})).unwrap();
+            let start = Instant::now();
+            let until = asset_cutoff(start, start + Duration::from_secs(60), shot.wait_assets, None, None);
+            assert_eq!(until - start, Duration::from_millis(ms));
+            let (held, waited) = wake.settle(until, || {
+                let pending = hud_wait(&doc, area, size, &shot, &absolute, textures, 2).is_some();
+                (pending, pending)
+            });
+            assert!(!held);
+            assert_eq!(waited, Duration::ZERO);
+        }
+        done.send(()).unwrap();
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(texture_fate(textures, 12), Fate::Lost("HTTP 403".into()));
+        assert!(hud_wait(&doc, area, size, &full, &absolute, textures, 2).is_none());
     }
 
     #[test]

@@ -142,27 +142,61 @@ class Selection(Fixture):
         marker = self.ws.state / "supervisor.stop"
         marker.write_text(self.ws.config["installation_id"])
         with patch.object(installation, "_start_direct") as start:
-            self.assertEqual(supervisor.ensure_bridge(self.ws)["reason"], "stopping")
+            for locked, running in ((True, False), (False, True), (True, True)):
+                with patch.object(bridge_ports, "bridge_locked", return_value=locked), \
+                        patch.object(installation, "_supervisor_running", return_value=running):
+                    self.assertEqual(supervisor.ensure_bridge(self.ws)["reason"], "stopping")
             marker.unlink()
             with patch.object(bridge_ports, "bridge_locked", return_value=True), \
                     patch.object(installation, "probe_bridge", return_value=(None, "owner_changed")):
                 self.assertEqual(supervisor.ensure_bridge(self.ws)["state"], "blocked")
             start.assert_not_called()
 
+    def test_stop_while_offline_does_not_disable_the_next_call(self):
+        marker = self.ws.state / "supervisor.stop"
+        for core in ("python", "rust"):
+            self.ws.config["core"] = core
+            supervisor.request_stop(marker, self.ws.config["installation_id"])
+
+            def launch(workspace):
+                self.assertTrue(marker.exists())
+                marker.unlink()  # run consumes it under the stop guard
+                return Mock()
+
+            with patch.object(config, "read_config", return_value=self.ws.config), \
+                    patch.object(installation, "_start_direct", side_effect=launch) as start, \
+                    patch.object(bridge_ports, "bridge_locked", side_effect=[False, True]), \
+                    patch.object(installation, "probe_bridge", return_value=({"ok": True}, None)):
+                self.assertTrue(supervisor.ensure_bridge(self.ws)["ok"])
+                start.assert_called_once_with(self.ws)
 
 
 class ResourceBudget(Fixture):
+    def test_five_default_plays_can_start_together_with_zero_budget_wait(self):
+        start = threading.Barrier(5)
+        reserved = threading.Barrier(5)
+
+        def play():
+            start.wait(timeout=5)
+            with supervisor.play_slot(timeout=0):
+                reserved.wait(timeout=5)
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(play) for _ in range(5)]
+            for future in futures:
+                future.result(timeout=10)
+
     def test_each_dimension_and_slot_count_are_enforced_across_callers(self):
-        with supervisor.play_slot(gpu=2):
+        with supervisor.play_slot(gpu=5):
             with self.assertRaises(TimeoutError), supervisor.play_slot():
                 self.fail("GPU budget exceeded")
             with supervisor.play_slot(gpu=0):
                 pass
-        for cost in ({"memory_mb": 16384}, {"cpu": 6}):
+        for cost in ({"memory_mb": 20480}, {"cpu": 10}):
             with supervisor.play_slot(**cost), self.assertRaises(TimeoutError), supervisor.play_slot():
                 self.fail("Resource budget exceeded")
         with ExitStack() as slots:
-            for _ in range(3):
+            for _ in range(5):
                 slots.enter_context(supervisor.play_slot(100, 1, 0))
             with self.assertRaises(TimeoutError), supervisor.play_slot(100, 1, 0):
                 self.fail("Slot count exceeded")

@@ -1,23 +1,39 @@
-//! Studio grants belong to one run. A warm hit can reuse the content name, never the signed URL.
+//! A verified session can reuse a short-lived content name, never the signed URL.
 #[path = "asset_cache.rs"]
 mod cache;
 #[path = "asset_select.rs"]
 mod select;
+#[path = "asset_kind.rs"]
+mod kind;
+#[path = "asset_batch.rs"]
+mod batch;
+#[path = "asset_permissions.rs"]
+mod permissions;
+#[path = "asset_direct.rs"]
+mod direct;
+#[cfg(test)]
+#[path = "asset_batch_tests.rs"]
+mod batch_tests;
 
+use kind::{Kind, image_id};
 use kiu_core::Doc;
 use kiu_net::account::Session;
 use select::{Scope, Tier};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_ASSETS: usize = 16384;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const LARGE_BYTES: usize = 16 * 1024 * 1024;
 // What a request may download without asset_bytes. A read of the private cache costs none of it.
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MOST_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -84,6 +100,7 @@ impl Gate {
     }
 
     // An urgent caller takes the next free turn before any other that waits.
+    #[cfg(test)]
     fn enter(&self, urgent: bool) -> Turn<'_> {
         self.acquire(urgent, None).expect("unbounded turn")
     }
@@ -269,94 +286,6 @@ pub fn local_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind {
-    Mesh,
-    Texture,
-    Decal,
-    Sound,
-    Animation,
-}
-
-impl Kind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Mesh => "mesh",
-            Self::Texture => "texture",
-            Self::Decal => "decal",
-            Self::Sound => "sound",
-            Self::Animation => "animation",
-        }
-    }
-
-    fn property(class: &str, property: &str) -> Option<Self> {
-        match (class, property) {
-            ("MeshPart" | "SpecialMesh", "MeshId" | "MeshContent") => Some(Self::Mesh),
-            ("MeshPart" | "SpecialMesh", "TextureID" | "TextureId" | "TextureContent")
-            | ("Texture" | "Decal" | "ParticleEmitter" | "Beam" | "Trail", "Texture" | "TextureContent")
-            | ("ImageLabel" | "ImageButton", "Image" | "ImageContent" | "HoverImage" | "PressedImage")
-            | ("SurfaceAppearance" | "MaterialVariant", "ColorMap" | "MetalnessMap" | "NormalMap" | "RoughnessMap"
-                | "ColorMapContent" | "MetalnessMapContent" | "NormalMapContent" | "RoughnessMapContent" | "EmissiveMaskContent")
-            | ("Sky", "SkyboxBk" | "SkyboxDn" | "SkyboxFt" | "SkyboxLf" | "SkyboxRt" | "SkyboxUp" | "SunTextureId" | "MoonTextureId") => Some(Self::Texture),
-            ("Sound", "SoundId" | "AudioContent") => Some(Self::Sound),
-            ("Animation", "AnimationId" | "AnimationContent") => Some(Self::Animation),
-            _ => None,
-        }
-    }
-
-    fn target(self) -> (&'static str, &'static str, u64) {
-        match self {
-            Self::Mesh => ("meshes", "mesh", 4),
-            Self::Texture => ("textures", "img", 1),
-            Self::Decal => ("decals", "xml", 13),
-            Self::Sound => ("audio", "audio", 3),
-            Self::Animation => ("anims", "rbxm", 24),
-        }
-    }
-
-    // The kind a delivery says it is, for an id that only text names.
-    fn delivered(type_id: u64) -> Option<Self> {
-        [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation].into_iter()
-            .find(|kind| kind.target().2 == type_id)
-    }
-
-    fn accepts(self, bytes: &[u8]) -> bool {
-        if !(16..=MAX_BYTES).contains(&bytes.len()) {
-            return false;
-        }
-        match self {
-            Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit(),
-            Self::Decal => decal_id(bytes).is_some(),
-            Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))
-                .with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
-                .is_some_and(|(w,h)| (1..=4096).contains(&w) && (1..=4096).contains(&h)),
-            Self::Animation => bytes.starts_with(b"<roblox!\x89\xff\r\n\x1a\n"),
-            Self::Sound => bytes.starts_with(b"OggS") || bytes.starts_with(b"ID3")
-                || bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE"
-                || bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0,
-        }
-    }
-
-    fn valid_download(self, bytes: &[u8]) -> bool {
-        if self != Self::Texture {
-            return self.accepts(bytes);
-        }
-        if !(16..=MAX_BYTES).contains(&bytes.len()) {
-            return false;
-        }
-        let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else {
-            return false;
-        };
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(80 * 1024 * 1024);
-        reader.limits(limits);
-        let _turn = DECODES.enter(false);
-        reader.decode().is_ok_and(|image| image.width() > 0 && image.height() > 0)
-    }
-}
-
 fn numeric_id(value: &str) -> Option<u64> {
     let digits = ["rbxassetid://", "https://www.roblox.com/asset/?id=", "http://www.roblox.com/asset/?id=",
         "https://www.roblox.com/asset?id=", "http://www.roblox.com/asset?id="]
@@ -367,10 +296,9 @@ fn numeric_id(value: &str) -> Option<u64> {
     digits.parse().ok().filter(|&id| id > 0 && id <= i64::MAX as u64)
 }
 
-// The assets the saved place names where this request reads: its properties, and the text under
-// the paths it chose. A script file played over the place never adds to them.
+// The shared, immutable part of a Play's scope. Runtime requests are tracked separately.
 fn scope(doc: &Doc, options: &Options) -> Result<Scope, String> {
-    select::scan(doc, &select::Wanted {
+    select::live(doc, &select::Wanted {
         paths: &options.paths, whole: options.whole, follow: options.follow, limit: options.limit,
     })
 }
@@ -390,6 +318,8 @@ fn status(code: u16) -> Checked<()> {
         204 => Err(EMPTY),
         401 => Err(EXPIRED),
         403 => Err(DENIED),
+        408 => Err(SLOW),
+        500..=599 => Err(NETWORK),
         429 => Err(LIMITED),
         300..=399 => Err(REDIRECT),
         404 => Err(UNAVAILABLE),
@@ -404,6 +334,7 @@ fn status(code: u16) -> Checked<()> {
 struct Location {
     url: String,
     content: String,
+    expires: Instant,
 }
 
 impl std::fmt::Debug for Location {
@@ -431,13 +362,17 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
             return Err(INVALID);
         }
     }
-    let actual = match (kind, body.get("assetTypeId").map(Value::as_u64)) {
-        (Some(kind), None) => kind,
-        (Some(kind), Some(told)) if told == Some(kind.target().2) => kind,
-        (Some(Kind::Texture), Some(Some(13))) => Kind::Decal,
-        (None, Some(Some(told))) => Kind::delivered(told).ok_or(INVALID)?,
-        _ => return Err(INVALID),
+    let actual = match body.get("assetTypeId") {
+        Some(value) => Kind::delivered(value.as_u64().ok_or(INVALID)?).ok_or(INVALID)?,
+        None => kind.ok_or(INVALID)?,
     };
+    if let Some(expected) = kind
+        && actual != expected
+        && !(expected == Kind::Texture && actual.wrapper().is_some())
+        && !matches!((expected, actual), (Kind::FontFamily, Kind::FontFace))
+    {
+        return Err(INVALID);
+    }
     let address = match (body.get("location"), body.get("locations")) {
         (Some(one), None) => one.as_str(),
         (None, Some(many)) if many.as_array().is_some_and(|a| a.len() == 1) => many[0]["location"].as_str(),
@@ -461,61 +396,9 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
         url.push('?');
         url.push_str(query);
     }
-    Ok((Location { url, content: content.to_ascii_lowercase() }, actual))
-}
-
-// Only a delivery explicitly typed as a Decal can name a single additional image.
-fn decal_id(bytes: &[u8]) -> Option<u64> {
-    use xml::reader::{EventReader, XmlEvent};
-    if bytes.len() > 64 * 1024 || bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
-        return None;
-    }
-    let mut path = Vec::<String>::new();
-    let mut decal = false;
-    let mut texture = false;
-    let mut result = None;
-    for event in EventReader::new(bytes) {
-        match event.ok()? {
-            XmlEvent::StartElement { name, attributes, .. } => {
-                if path.len() >= 8 || name.namespace.is_some() {
-                    return None;
-                }
-                let attr = |key: &str| attributes.iter()
-                    .find(|a| a.name.local_name == key && a.name.namespace.is_none()).map(|a| a.value.as_str());
-                if name.local_name == "Item" {
-                    if decal || path != ["roblox"] || attr("class") != Some("Decal") {
-                        return None;
-                    }
-                    decal = true;
-                }
-                if name.local_name == "Content" && attr("name") == Some("Texture") {
-                    if !decal || texture || result.is_some() || path != ["roblox", "Item", "Properties"] {
-                        return None;
-                    }
-                    texture = true;
-                } else if texture && (path.len() != 4 || name.local_name != "url" || result.is_some()) {
-                    return None;
-                }
-                path.push(name.local_name);
-            }
-            XmlEvent::Characters(value) if texture => {
-                if result.is_some() || path.len() != 5 {
-                    return None;
-                }
-                result = Some(numeric_id(value.trim())?);
-            }
-            XmlEvent::EndElement { .. } => {
-                if texture && path.len() == 4 {
-                    result?;
-                    texture = false;
-                }
-                path.pop()?;
-            }
-            XmlEvent::ProcessingInstruction { .. } => return None,
-            _ => {}
-        }
-    }
-    result
+    Ok((Location {
+        url, content: content.to_ascii_lowercase(), expires: Instant::now() + permissions::TTL,
+    }, actual))
 }
 
 // No cookie, proxy or redirect: the signature reaches the validated host and nothing else.
@@ -575,7 +458,7 @@ struct Outcome {
     stage: &'static str,
     // None while only text names the id and no delivery has told its kind.
     kind: Option<Kind>,
-    // The decal's image, when that is what failed.
+    // A wrapper's image, when that is what failed.
     related: u64,
     hit: bool,
     tier: Tier,
@@ -605,6 +488,8 @@ pub struct Access {
     late: usize,
     spent: usize,
     statics: usize,
+    limited: bool,
+    runtime: usize,
     outside: usize,
     on_demand: bool,
     whole: bool,
@@ -614,6 +499,7 @@ pub struct Access {
     read: usize,
     shares: [Share; 3],
     rows: Vec<Value>,
+    more: Vec<Value>,
     // Ids the request left out or the place does not name: never asked for, listed with the failed.
     left: Vec<(u64, &'static str)>,
     skipped: usize,
@@ -683,6 +569,12 @@ impl Access {
             "time_limit":self.late, "byte_limit":self.spent,
             "mode":if self.on_demand { "on_demand" } else { "batch" },
         });
+        if self.runtime != 0 {
+            result["asset_scope"]["runtime"] = json!(self.runtime);
+        }
+        if self.limited {
+            result["asset_scope"]["limited"] = json!(true);
+        }
         let mut tiers = json!({"skipped":self.skipped});
         for (tier, share) in Tier::ALL.into_iter().zip(&self.shares) {
             tiers[tier.label()] = json!({
@@ -698,9 +590,12 @@ impl Access {
             "selection":{"instances":self.chosen[0], "scripts":self.chosen[1], "followed_modules":self.chosen[2]},
             "broker":{"grant_requests":self.grants[0], "grant_hits":self.grants[1], "http_429":self.grants[2]},
         });
+        if !self.more.is_empty() {
+            result["asset_report"]["additional_failures"] = json!(self.more);
+        }
         if !self.complete() {
             result["asset_note"] = json!(format!(
-                "{} of {total} saved assets asked for are unavailable. Check asset_access.reasons and Studio permissions. Rendering may be incomplete.",
+                "{} of {total} assets asked for are unavailable. Check asset_access.reasons and Studio permissions. Rendering may be incomplete.",
                 self.failed));
         }
     }
@@ -730,8 +625,19 @@ fn verify_principal(code: u16, text: &str, principal: u64) -> Checked<()> {
 }
 
 trait Source: Send + Sync {
+    const BATCH: bool = false;
+    fn post(&self, _body: &[u8], _place: Option<u64>, _timeout: Duration) -> Checked<(u16, String)> {
+        Err(INVALID)
+    }
+
     /// Whether the Studio account is still the one that started. `verify` asks Roblox.
     fn check(&self, verify: bool) -> Checked<()>;
+    fn verify(&self, _timeout: Duration) -> Checked<()> {
+        self.check(true)
+    }
+    fn current(&self) -> Checked<()> {
+        self.check(false)
+    }
     /// The experience of `place`, when Roblox says this account edits it: only then does Studio
     /// ask for assets in the place's name. None is a refusal. An error got no answer.
     fn context(&self, _place: u64, _budget: Duration) -> Checked<Option<u64>> {
@@ -785,23 +691,54 @@ impl Studio {
 }
 
 impl Source for Studio {
+    const BATCH: bool = true;
+
+    fn current(&self) -> Checked<()> {
+        // A batch boundary must not reuse the brief worker-local sign-in check.
+        *held(&self.seen) = None;
+        self.check(false)
+    }
+
+    fn post(&self, body: &[u8], place: Option<u64>, timeout: Duration) -> Checked<(u16, String)> {
+        let values;
+        let headers;
+        let extra: &[(&str, &str)] = if let Some(place) = place {
+            let Some((confirmed, universe)) = *held(&self.edits) else { return Err(DENIED) };
+            if confirmed != place {
+                return Err(DENIED);
+            }
+            values = (place.to_string(), universe.to_string());
+            headers = [("Roblox-Place-Id", values.0.as_str()), ("Roblox-Universe-Id", values.1.as_str())];
+            &headers
+        } else {
+            &[]
+        };
+        self.session.post_csrf_with_timeout("https://assetdelivery.roblox.com/v1/assets/batch",
+            "application/json", body, extra, Some(timeout)).map_err(unanswered)
+    }
+
     fn check(&self, verify: bool) -> Checked<()> {
+        if verify {
+            return self.verify(REQUEST);
+        }
         {
             // Reading the Studio sign-in costs a credential lookup: parallel workers share one.
             let mut seen = held(&self.seen);
-            if verify || seen.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+            if seen.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
                 if kiu_mesh::studio_user_id() != Some(self.principal) {
                     return Err(CHANGED);
                 }
                 *seen = Some(Instant::now());
             }
         }
-        if verify {
-            let (code, text) = self.session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", REQUEST)
-                .map_err(|_| UNSURE)?;
-            verify_principal(code, &text, self.principal)?;
-        }
         Ok(())
+    }
+
+    fn verify(&self, timeout: Duration) -> Checked<()> {
+        self.current()?;
+        let (code, text) = self.session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", timeout)
+            .map_err(|_| UNSURE)?;
+        verify_principal(code, &text, self.principal)
     }
 
     fn context(&self, place: u64, budget: Duration) -> Checked<Option<u64>> {
@@ -841,39 +778,62 @@ impl Source for Studio {
     }
 }
 
-fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant) -> Checked<(Studio, cache::Cache)> {
+// Resolve the active account explicitly. Ambient lookups are disabled after the first Play.
+fn sign_in<T>(principal: u64, by_id: impl FnOnce(u64) -> Option<String>,
+              fallback: impl FnOnce() -> Option<String>,
+              validate: impl FnOnce(kiu_net::Redacted) -> Checked<(u64, T)>) -> Checked<T> {
+    let credential = by_id(principal).filter(|s| !s.is_empty())
+        .or_else(fallback).filter(|s| !s.is_empty())
+        .ok_or("asset_auth: Studio session unavailable or unverified")?;
+    let (account, session) = validate(kiu_net::Redacted::new(credential))?;
+    if account != principal {
+        return Err(CHANGED);
+    }
+    kiu_mesh::use_account_cache(0);
+    Ok(session)
+}
+
+fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant,
+          pinned: Option<u64>) -> Checked<(Studio, cache::Cache)> {
     let principal = kiu_mesh::studio_user_id().filter(|id| *id != 0).ok_or("asset_auth: no active Studio account")?;
+    if pinned.is_some_and(|account| account != principal) {
+        return Err(CHANGED);
+    }
     let store = cache::Cache::new(file, principal, place)?.with(policy);
-    let _turn = store.network.turn(until)?;
-    let session = Session::from_studio().map_err(|error| {
-        let message = error.to_string();
-        if message.contains("429") { LIMITED }
-        else if message.contains("expired") || message.contains("401") { EXPIRED }
-        else if message.contains("403") || message.contains("refused") { DENIED }
-        else { "asset_auth: Studio session unavailable or unverified" }
+    let _turn = store.network.acquire(until, true)?;
+    let session = sign_in(principal, kiu_mesh::studio_roblosecurity_of, kiu_mesh::roblosecurity, |credential| {
+        let session = Session::validate(credential).map_err(|error| {
+            let message = error.to_string();
+            if message.contains("429") { LIMITED }
+            else if message.contains("expired") || message.contains("401") { EXPIRED }
+            else if message.contains("403") || message.contains("refused") { DENIED }
+            else { "asset_auth: Studio session unavailable or unverified" }
+        })?;
+        Ok((session.profile.id, session))
     });
     if matches!(session, Err(LIMITED)) {
         store.network.throttle(Duration::from_secs(2), until)?;
     }
     let session = session?;
-    if session.profile.id != principal {
+    if kiu_mesh::studio_user_id() != Some(principal) {
         return Err(CHANGED);
     }
     // The session owns its transport. The CDN client never receives credentials.
-    kiu_mesh::use_account_cache(0);
     let cdn: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
         .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into();
     Ok((Studio { session: Arc::new(session), principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) }, store))
 }
 
-fn connect(file: &Path, options: &Options) -> Result<(Studio, cache::Cache), String> {
+fn connect(file: &Path, options: &Options, pinned: Option<u64>, live: bool) -> Result<(Studio, cache::Cache), String> {
     let (file, place, policy) = (file.to_owned(), options.place, options.cache);
-    let until = Instant::now() + Duration::from_secs(30);
+    let timeout = if live { options.timeout.min(Duration::from_secs(15)) } else { Duration::from_secs(30) };
+    let until = Instant::now() + timeout;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(studio(&file, place, policy, until));
+        let _ = tx.send(studio(&file, place, policy, until, pinned));
     }).map_err(|_| "asset_auth: cannot start asset preparation")?;
-    Ok(rx.recv_timeout(Duration::from_secs(30)).map_err(|_| TIMEOUT)??)
+    let verified = rx.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| TIMEOUT)??;
+    Ok(verified)
 }
 
 #[derive(Default)]
@@ -931,15 +891,21 @@ impl Drop for Flight<'_> {
 
 // A grant is only useful with the entry its content name authenticates. The signed
 // URL dies with the download, so a missing or damaged entry needs another grant.
+#[derive(Clone)]
 struct Grant {
     expected: Option<Kind>,
     delivered: Kind,
     content: String,
+    expires: Instant,
 }
 
 #[derive(Default)]
 struct Grants {
     ready: Mutex<BTreeMap<u64, Grant>>,
+    deferred: Mutex<BTreeMap<u64, Instant>>,
+    individual: AtomicBool,
+    renewing: AtomicBool,
+    due: AtomicBool,
     active: Mutex<BTreeSet<u64>>,
     changed: Condvar,
     calls: AtomicUsize,
@@ -969,10 +935,30 @@ impl Drop for GrantTurn<'_> {
     }
 }
 
+fn engine_pack(id: u64) -> bool {
+    kiu_render::material::TEXTURE_PACKS.iter().any(|&(_, pack)| pack == id)
+}
+
+#[derive(Clone, Copy)]
+struct Fetch {
+    until: Instant,
+    wait: bool,
+}
+
+impl Fetch {
+    fn attempts(self) -> u32 {
+        if self.wait { ATTEMPTS } else { 1 }
+    }
+}
+
 struct Broker<S> {
     source: S,
+    direct: bool,
     store: cache::Cache,
     scope: Scope,
+    limit: usize,
+    runtime: Mutex<BTreeSet<u64>>,
+    names: Mutex<BTreeMap<u64, String>>,
     // A seed has one deadline. A Play gives each delivery its own window.
     deadline: Option<Instant>,
     // The first pause after an HTTP 429. It doubles on every further one.
@@ -1007,6 +993,10 @@ impl<S: Source> Broker<S> {
     fn new(source: S, store: cache::Cache, scope: Scope, deadline: Option<Instant>) -> Self {
         Self {
             source, store, scope, deadline,
+            direct: false,
+            limit: MAX_ASSETS,
+            runtime: Mutex::default(),
+            names: Mutex::default(),
             pace: Duration::from_secs(1),
             total: TOTAL_BYTES,
             keep: 0,
@@ -1033,6 +1023,7 @@ impl<S: Source> Broker<S> {
     // A Play keeps half of the budget for what its request chose, since the engine asks for
     // the rest at any moment. A seed asks in its own order and keeps nothing.
     fn with(mut self, options: &Options, live: bool) -> Self {
+        self.limit = options.limit;
         self.total = options.bytes;
         self.bytes = Mutex::new(Bytes { left: options.bytes, ..Bytes::default() });
         self.rest = options.rest;
@@ -1051,15 +1042,90 @@ impl<S: Source> Broker<S> {
         *held(&self.fatal)
     }
 
+    fn close(&self, error: &'static str) {
+        held(&self.fatal).get_or_insert(error);
+        self.store.close();
+        held(&self.grants.ready).clear();
+        let _bytes = held(&self.bytes);
+        self.freed.notify_all();
+    }
+
+    // Only the in-process source may introduce an id.
+    fn register(&self, id: u64) {
+        if self.deadline.is_some() || self.rest == Rest::Skip || !(1..=i64::MAX as u64).contains(&id)
+            || self.scope.names(id)
+        {
+            return;
+        }
+        let mut runtime = held(&self.runtime);
+        if runtime.len() < self.limit.saturating_sub(self.scope.len()) && runtime.insert(id) {
+            held(&self.outside).remove(&id);
+        }
+    }
+
+    fn known(&self, id: u64) -> bool {
+        self.scope.names(id) || held(&self.runtime).contains(&id)
+    }
+
+    fn observe(&self, doc: &Doc, ids: &[u64]) {
+        let mut wanted = if ids.is_empty() {
+            let mut ids = held(&self.runtime).clone();
+            ids.extend(held(&self.outside).iter().copied());
+            let outcomes = held(&self.outcomes);
+            ids.retain(|id| outcomes.get(id).is_none_or(|outcome| outcome.error.is_some()));
+            ids
+        } else {
+            ids.iter().copied().take(MAX_ASSETS).collect()
+        };
+        let names = held(&self.names);
+        wanted.retain(|id| !names.contains_key(id) && !self.scope.named.contains_key(id));
+        drop(names);
+        if !wanted.is_empty() {
+            let found = select::locate(doc, wanted);
+            let mut names = held(&self.names);
+            let free = MAX_ASSETS.saturating_sub(names.len());
+            names.extend(found.into_iter().take(free));
+        }
+    }
+
+    // A pack or family can name assets without an instance of their own. Only carry the origin.
+    fn links(&self, id: u64, kind: Kind, data: &[u8]) {
+        let children: Vec<u64> = match kind {
+            Kind::TexturePack => {
+                let Some(pack) = kiu_texture::parse_texture_pack(data) else { return };
+                vec![pack.color, pack.normal, pack.roughness, pack.metalness, pack.height]
+            }
+            Kind::FontFamily => {
+                let Ok(family) = serde_json::from_slice::<Value>(data) else { return };
+                let Some(faces) = family["faces"].as_array() else { return };
+                faces.iter().filter_map(|face| numeric_id(face["assetId"].as_str()?)).collect()
+            }
+            _ => return,
+        };
+        let mut names = held(&self.names);
+        let origin = self.scope.named.get(&id).or_else(|| names.get(&id)).cloned()
+            .or_else(|| engine_pack(id).then(|| "MaterialService".into()));
+        let Some(origin) = origin else { return };
+        for child in children {
+            if child != 0 && child != id && names.len() < MAX_ASSETS && !self.scope.named.contains_key(&child) {
+                names.entry(child).or_insert_with(|| origin.clone());
+            }
+        }
+    }
+
     // Why an id is never asked for, when it is not: counted, with no question to Roblox and no
     // byte of the budget.
     fn refusal(&self, id: u64) -> Option<&'static str> {
         if !self.scope.names(id) {
-            let mut outside = held(&self.outside);
-            if outside.len() < MAX_ASSETS {
-                outside.insert(id);
+            // Match register's lock order so a newly registered id cannot also land outside.
+            let runtime = held(&self.runtime);
+            if !runtime.contains(&id) {
+                let mut outside = held(&self.outside);
+                if (1..=i64::MAX as u64).contains(&id) && outside.len() < MAX_ASSETS {
+                    outside.insert(id);
+                }
+                return Some(OUTSIDE);
             }
-            return Some(OUTSIDE);
         }
         if self.rest == Rest::Skip && !chosen(&self.scope, self.wide, id) {
             held(&self.skipped).insert(id);
@@ -1076,18 +1142,23 @@ impl<S: Source> Broker<S> {
     }
 
     // Release the HTTP permit before waiting. A cache hit never needs one.
-    fn retry<T>(&self, until: Instant, call: impl Fn(&Arc<cache::Permit>) -> Checked<T>) -> Checked<T> {
-        for attempt in 0..ATTEMPTS {
+    fn retry<T>(&self, fetch: Fetch, call: impl Fn(&Arc<cache::Permit>) -> Checked<T>) -> Checked<T> {
+        let until = fetch.until;
+        for _ in 0..fetch.attempts() {
             if let Some(error) = self.fatal() {
                 return Err(error);
             }
-            let turn = Arc::new(self.store.network.turn(until)?);
+            let turn = Arc::new(self.store.network.acquire(until, fetch.wait)?);
             if let Some(error) = self.fatal() {
                 return Err(error);
             }
             budget(until)?;
             match call(&turn) {
-                Err(LIMITED) => self.store.network.throttle(self.pace * (1u32 << attempt), until)?,
+                Err(LIMITED) => self.store.network.throttle(self.pace, until)?,
+                Ok(result) => {
+                    self.store.network.success();
+                    return Ok(result);
+                }
                 Err(error) if error != UNSURE && reason(error).is_none() => {
                     held(&self.fatal).get_or_insert(error);
                     held(&self.grants.ready).clear();
@@ -1103,15 +1174,18 @@ impl<S: Source> Broker<S> {
     // what is still kept for the chosen and the visible. What a download does not use comes
     // back: a request that finds too little waits for those in flight, and is refused only when
     // none of them can give it more.
-    fn reserve(&self, id: u64, until: Instant) -> Checked<(Tier, usize)> {
+    fn reserve(&self, id: u64, limit: usize, until: Instant) -> Checked<(Tier, usize)> {
         let mut bytes = held(&self.bytes);
         loop {
+            if let Some(error) = self.fatal() {
+                return Err(error);
+            }
             // Read after each wait: a capture may have shown the image meanwhile.
             let tier = self.tier(id);
             let kept = if tier == Tier::Lazy { self.keep.saturating_sub(bytes.first) } else { 0 };
             let free = bytes.left.saturating_sub(kept);
-            if free >= MAX_BYTES || free > 0 && bytes.out == 0 {
-                let take = free.min(MAX_BYTES);
+            if free >= limit || free > 0 && bytes.out == 0 {
+                let take = free.min(limit);
                 bytes.left -= take;
                 bytes.out += take;
                 return Ok((tier, take));
@@ -1148,7 +1222,7 @@ impl<S: Source> Broker<S> {
         {
             let mut shown = held(&self.shown);
             for &id in ids {
-                if self.scope.names(id) && shown.len() < MAX_ASSETS {
+                if self.known(id) && shown.len() < MAX_ASSETS {
                     shown.insert(id);
                 }
             }
@@ -1160,7 +1234,7 @@ impl<S: Source> Broker<S> {
 
     // Whether the place of the request may be named. Asked of Roblox once, and a few times more
     // only while no answer came: a refusal is final, and without an answer the place is not used.
-    fn vouched(&self, until: Instant) -> Option<u64> {
+    fn vouched(&self, fetch: Fetch) -> Option<u64> {
         let place = self.place?;
         let mut vouched = held(&self.vouched);
         let tries = match *vouched {
@@ -1168,7 +1242,7 @@ impl<S: Source> Broker<S> {
             Vouched::Unknown(tries) if tries < 3 => tries,
             _ => return None,
         };
-        *vouched = match self.retry(until, |_| self.source.context(place, budget(until)?)) {
+        *vouched = match self.retry(fetch, |_| self.source.context(place, budget(fetch.until)?)) {
             Ok(Some(_)) => Vouched::Confirmed,
             Ok(None) => Vouched::Refused,
             Err(_) => Vouched::Unknown(tries + 1),
@@ -1177,12 +1251,16 @@ impl<S: Source> Broker<S> {
     }
 
     // A single 401 or 403 cannot distinguish a denied asset from a revoked session.
-    fn reverify(&self, until: Instant) -> Checked<()> {
+    fn reverify(&self, fetch: Fetch) -> Checked<()> {
+        if self.direct && fetch.until.saturating_duration_since(Instant::now()) < REQUEST {
+            // The final verification remains mandatory, even when the asset deadline has passed.
+            return self.source.current();
+        }
         let mut verified = held(&self.verified);
         if verified.is_some_and(|at| at.elapsed() < REVERIFY) {
             return Ok(());
         }
-        self.retry(until, |_| self.source.check(true))?;
+        self.retry(fetch, |_| self.source.check(true))?;
         *verified = Some(Instant::now());
         Ok(())
     }
@@ -1191,65 +1269,86 @@ impl<S: Source> Broker<S> {
     // request that names its place, as Studio's own requests do: a refused asset is asked for
     // once more that way. Only the place the host vouches for is named, only after Roblox
     // confirmed that this account edits its experience, and Roblox still decides each asset.
-    fn granted(&self, source: u64, kind: Option<Kind>, until: Instant) -> Checked<(Location, Kind)> {
-        if held(&self.denied).contains(&source) {
-            return Err(DENIED);
+    fn ask(&self, source: u64, kind: Option<Kind>, place: Option<u64>, fetch: Fetch) -> batch::Answer {
+        self.retry(fetch, |turn| {
+            self.source.check(false)?;
+            let remaining = budget(fetch.until)?;
+            self.grants.calls.fetch_add(1, Ordering::Relaxed);
+            let text = self.source.grant(source, remaining, place, turn)?;
+            location(&text, kind)
+        })
+    }
+
+    fn deny(&self, source: u64) {
+        let mut denied = held(&self.denied);
+        if denied.len() < MAX_ASSETS * 2 {
+            denied.insert(source);
         }
-        let ask = |place: Option<u64>| -> Checked<(Location, Kind)> {
-            self.retry(until, |turn| {
-                self.source.check(false)?;
-                let remaining = budget(until)?;
-                self.grants.calls.fetch_add(1, Ordering::Relaxed);
-                let text = self.source.grant(source, remaining, place, turn)?;
-                location(&text, kind)
-            })
-        };
-        let refused = match ask(None) {
-            Err(DENIED) => DENIED,
+        held(&self.grants.ready).remove(&source);
+    }
+
+    fn granted(&self, source: u64, kind: Option<Kind>, fetch: Fetch) -> batch::Answer {
+        match self.ask(source, kind, None, fetch) {
+            Err(DENIED) => {}
             other => return other,
-        };
-        let Some(place) = self.vouched(until) else {
+        }
+        let Some(place) = self.vouched(fetch) else {
             if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
-                let mut denied = held(&self.denied);
-                if denied.len() < MAX_ASSETS * 2 {
-                    denied.insert(source);
-                }
+                self.deny(source);
             }
-            return Err(refused);
+            return Err(DENIED);
         };
         self.contexts[0].fetch_add(1, Ordering::Relaxed);
-        let found = ask(Some(place));
+        self.granted_in_place(source, kind, place, fetch)
+    }
+
+    fn granted_in_place(&self, source: u64, kind: Option<Kind>, place: u64, fetch: Fetch) -> batch::Answer {
+        let found = self.ask(source, kind, Some(place), fetch);
         match found {
             Ok(_) => {
                 self.contexts[1].fetch_add(1, Ordering::Relaxed);
             }
-            Err(DENIED) => {
-                let mut denied = held(&self.denied);
-                if denied.len() < MAX_ASSETS * 2 {
-                    denied.insert(source);
-                }
-            }
+            Err(DENIED) => self.deny(source),
             Err(_) => {}
         }
         found
     }
 
-    fn authorized(&self, source: u64, expected: Option<Kind>, until: Instant) -> Checked<(Grant, Option<Location>)> {
-        budget(until)?;
+    fn authorized(&self, source: u64, expected: Option<Kind>, fetch: Fetch,
+                  prepared: Option<batch::Row>) -> Checked<(Grant, Option<Location>)> {
+        budget(fetch.until)?;
         if let Some(error) = self.fatal() {
             return Err(error);
         }
         self.source.check(false)?;
-        if let Some(grant) = held(&self.grants.ready).remove(&source)
-            && grant.expected == expected
-        {
-            return Ok((grant, None));
+        if held(&self.denied).contains(&source) {
+            return Err(DENIED);
         }
-        let (found, delivered) = self.granted(source, expected, until)?;
-        Ok((Grant { expected, delivered, content: found.content.clone() }, Some(found)))
+        if let Some(batch::Row::Result(Err(error))) = prepared {
+            return Err(error);
+        }
+        {
+            let mut ready = held(&self.grants.ready);
+            if let Some(grant) = ready.get(&source) {
+                if grant.valid(expected) {
+                    return Ok((grant.clone(), None));
+                }
+                ready.remove(&source);
+            }
+        }
+        let (found, delivered) = match prepared {
+            Some(batch::Row::Result(Ok(answer))) if answer.0.expires > Instant::now() => answer,
+            Some(batch::Row::InPlace(place)) => self.granted_in_place(source, expected, place, fetch)?,
+            _ => self.granted(source, expected, fetch)?,
+        };
+        Ok((Grant {
+            expected, delivered, content: found.content.clone(), expires: found.expires,
+        }, Some(found)))
     }
 
-    fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace) -> Checked<(Vec<u8>, bool)> {
+    fn attempt(&self, id: u64, kind: Option<Kind>, fetch: Fetch, trace: &mut Trace,
+               mut prepared: Option<batch::Row>) -> Checked<(Vec<u8>, bool)> {
+        let until = fetch.until;
         const EVICTED: &str = "asset_auth: previously granted entry no longer cached";
         let mut all_hits = true;
         let mut expected = kind;
@@ -1258,13 +1357,15 @@ impl<S: Source> Broker<S> {
             trace.stage = "permission";
             trace.kind = expected;
             let _turn = self.grants.enter(source, until)?;
-            let (grant, found) = self.authorized(source, expected, until)?;
+            let (grant, found) = self.authorized(source, expected, fetch, prepared.take())?;
             let delivered = grant.delivered;
             trace.kind = Some(delivered);
-            if delivered == Kind::Decal && source != id {
+            if delivered.wrapper().is_some() && source != id {
                 return Err(INVALID);
             }
-            if source == id && matches!(delivered, Kind::Texture | Kind::Decal) && self.scope.loose.contains(&id) {
+            if source == id && (delivered == Kind::Texture || delivered.wrapper().is_some())
+                && !self.scope.assets.contains_key(&id)
+            {
                 // An image only script text names is most often an icon a script puts on the
                 // interface: it is served with the visible, as one a capture shows.
                 self.show(&[id]);
@@ -1274,9 +1375,9 @@ impl<S: Source> Broker<S> {
             let (stage, fetched, served) = (&mut trace.stage, &mut trace.bytes, &mut trace.tier);
             let read = self.store.content(source, delivered, &grant.content, until, || {
                 let found = found.as_ref().ok_or(EVICTED)?;
-                let (tier, reserved) = self.reserve(id, until)?;
+                let (tier, reserved) = self.reserve(id, delivered.limit(), until)?;
                 *served = tier;
-                let received = self.retry(until, |_| {
+                let received = self.retry(fetch, |_| {
                     self.source.check(false)?;
                     self.source.content(found, reserved, until)
                 });
@@ -1287,7 +1388,7 @@ impl<S: Source> Broker<S> {
                 *fetched += used;
                 // Under a partial reservation it is the request's budget that ended, not the asset's.
                 let ended = if gone { SPENT } else { KEPT };
-                let data = received.map_err(|error| if over && reserved < MAX_BYTES { ended } else { error })?;
+                let data = received.map_err(|error| if over && reserved < delivered.limit() { ended } else { error })?;
                 // An account that changed during the download must not publish.
                 self.source.check(false)?;
                 if let Some(error) = self.fatal() {
@@ -1300,12 +1401,10 @@ impl<S: Source> Broker<S> {
                 Ok(data)
             });
             if matches!(read, Err(EVICTED)) {
+                held(&self.grants.ready).remove(&source);
                 continue;
             }
             let (data, hit) = read?;
-            if found.is_none() {
-                self.grants.hits.fetch_add(1, Ordering::Relaxed);
-            }
             if hit {
                 // A read of the private cache downloads nothing: it costs none of the budget.
                 held(&self.bytes).read += data.len();
@@ -1317,19 +1416,34 @@ impl<S: Source> Broker<S> {
             if let Some(error) = *live {
                 return Err(error);
             }
+            if grant.expires <= Instant::now() {
+                continue;
+            }
             if self.store.keeps() {
+                if held(&self.denied).contains(&source) {
+                    return Err(DENIED);
+                }
                 let mut ready = held(&self.grants.ready);
-                // Each static id can name at most one extra image.
-                if ready.len() < 2 * MAX_ASSETS {
+                if found.is_none() {
+                    // A renewal can withdraw the grant during a disk read.
+                    if !ready.get(&source).is_some_and(|now| now.matches(&grant)) {
+                        continue;
+                    }
+                    self.grants.hits.fetch_add(1, Ordering::Relaxed);
+                    if grant.due() {
+                        self.grants.due.store(true, Ordering::Release);
+                    }
+                } else if ready.len() < 2 * MAX_ASSETS {
                     ready.insert(source, grant);
                 }
             }
             drop(live);
-            if delivered == Kind::Decal {
-                trace.source = decal_id(&data).filter(|&child| child != id).ok_or(INVALID)?;
+            if delivered.wrapper().is_some() {
+                trace.source = image_id(delivered, &data).filter(|&child| child != id).ok_or(INVALID)?;
                 expected = Some(Kind::Texture);
                 continue;
             }
+            self.links(id, delivered, &data);
             return Ok((data, all_hits));
         }
     }
@@ -1344,34 +1458,44 @@ impl<S: Source> Broker<S> {
         outcomes.insert(id, outcome);
     }
 
-    /// One asset of the scope, granted in this request.
+    /// One asset of the scope with a valid grant.
+    #[cfg(test)]
     fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
         self.fetch(id, self.deadline.unwrap_or_else(|| Instant::now() + WINDOW))
     }
 
     fn fetch(&self, id: u64, until: Instant) -> Checked<Vec<u8>> {
+        self.fetch_with(id, Fetch { until, wait: true }, None)
+    }
+
+    fn expected(&self, id: u64) -> Option<Kind> {
+        self.scope.assets.get(&id).copied().or_else(|| engine_pack(id).then_some(Kind::TexturePack))
+    }
+
+    fn fetch_with(&self, id: u64, fetch: Fetch, prepared: Option<batch::Row>) -> Checked<Vec<u8>> {
         if let Some(error) = self.refusal(id) {
             return Err(error);
         }
         if let Some(error) = self.fatal() {
             return Err(error);
         }
-        let kind = self.scope.assets.get(&id).copied();
+        let kind = self.expected(id);
         let _flight = Flight::new(&self.flying, id);
         let mut trace = Trace { source: id, kind, stage: "permission", bytes: 0, tier: self.tier(id) };
-        let result = if self.scope.conflicts.contains(&id) { Err(INVALID) } else { self.attempt(id, kind, until, &mut trace) };
+        let result = if self.scope.conflicts.contains(&id) { Err(INVALID) }
+            else { self.attempt(id, kind, fetch, &mut trace, prepared) };
         // A cache hit reserves nothing: it is counted in the tier the asset has now.
         let tier = if trace.bytes == 0 { self.tier(id) } else { trace.tier };
         let error = match result {
             Ok((data, hit)) => {
-                let kind = kind.or(trace.kind);
+                let kind = trace.kind.or(kind);
                 self.record(id, Outcome { error: None, stage: trace.stage, kind, related: id, hit, tier, bytes: trace.bytes });
                 return Ok(data);
             }
             Err(error) => error,
         };
         let error = match (error, trace.stage) {
-            (EXPIRED | DENIED, "permission") => match self.reverify(until) {
+            (EXPIRED | DENIED, "permission") => match self.reverify(fetch) {
                 // Being unable to ask is not proof that the session is gone.
                 Err(lost) if lost != UNSURE && reason(lost).is_none() => lost,
                 _ => error,
@@ -1398,6 +1522,10 @@ impl<S: Source> Broker<S> {
 
     // A few assets at a time, in the order given.
     fn each(&self, ids: &[u64], until: Instant) {
+        if S::BATCH {
+            self.fetch_batch(ids, Fetch { until, wait: true }, |_, _| {});
+            return;
+        }
         let next = AtomicUsize::new(0);
         let work = || {
             while self.fatal().is_none() {
@@ -1455,11 +1583,28 @@ impl<S: Source> Broker<S> {
         if let Some(error) = self.fatal() {
             return Err(error);
         }
+        if self.direct {
+            let until = Instant::now() + Duration::from_secs(6);
+            for attempt in 0..4 {
+                let Ok(timeout) = budget(until) else { break };
+                let delay = match self.source.verify(timeout) {
+                    Ok(()) => return self.source.current(),
+                    Err(UNSURE) => self.pace.min(Duration::from_millis(100)),
+                    Err(LIMITED) => self.pace,
+                    Err(error) => return Err(error),
+                } * (1u32 << attempt);
+                if attempt == 3 || delay >= until.saturating_duration_since(Instant::now()) {
+                    break;
+                }
+                std::thread::sleep(delay);
+            }
+            return Err(UNVERIFIED);
+        }
         // The deadline bounds the assets, not this last question.
         let until = Instant::now() + WINDOW;
         let mut wait = self.pace / 2;
         for last in [false, false, false, true] {
-            match self.retry(until, |_| self.source.check(true)) {
+            match self.retry(Fetch { until, wait: true }, |_| self.source.check(true)) {
                 Err(UNSURE) if !last => std::thread::sleep(wait),
                 Err(UNSURE) => break,
                 other => return other,
@@ -1479,6 +1624,7 @@ impl<S: Source> Broker<S> {
             bytes: spent,
             read,
             statics: self.scope.len(),
+            limited: self.scope.limited,
             on_demand,
             whole: self.whole,
             budget: self.total,
@@ -1495,25 +1641,44 @@ impl<S: Source> Broker<S> {
         for (&id, outcome) in outcomes.iter() {
             access.count(id, outcome);
             if let Some(reason) = outcome.error.and_then(reason) {
-                failed.push((outcome.tier, id, reason, outcome.kind));
+                failed.push((outcome.tier, id, reason, outcome.kind, outcome.related));
             }
         }
         drop(outcomes);
         // The chosen first: they are what the request was made for.
         failed.sort_by_key(|row| (row.0, row.1));
-        for (tier, id, reason, kind) in failed.into_iter().take(LISTED) {
-            let mut row = json!({"id":id, "reason":reason, "tier":tier.label(), "kind":kind.map_or("unknown", Kind::label)});
-            if let Some(place) = self.scope.named.get(&id).filter(|place| !place.is_empty()) {
-                row["where"] = json!(place);
-            }
-            access.rows.push(row);
-        }
         let skipped: Vec<u64> = held(&self.skipped).iter().copied().collect();
-        let outside: Vec<u64> = held(&self.outside).iter().copied().collect();
+        let runtime = held(&self.runtime);
+        let outside: Vec<u64> = held(&self.outside).difference(&runtime).copied().collect();
+        access.runtime = runtime.len();
+        drop(runtime);
         access.skipped = skipped.len();
         access.outside = outside.len();
         access.left = skipped.into_iter().map(|id| (id, "not_selected"))
             .chain(outside.into_iter().map(|id| (id, "outside"))).collect();
+        let names = held(&self.names);
+        let origin = |id: u64| {
+            names.get(&id).or_else(|| self.scope.named.get(&id))
+                .map(String::as_str).filter(|name| !name.is_empty())
+                .unwrap_or_else(|| if engine_pack(id) { "MaterialService" }
+                    else if self.scope.names(id) { "saved place" }
+                    else { "runtime" })
+        };
+        for (tier, id, reason, kind, related) in failed {
+            let mut row = json!({"id":id, "reason":reason, "tier":tier.label(),
+                "kind":kind.map_or("unknown", Kind::label), "where":origin(id)});
+            if related != id {
+                row["related_id"] = json!(related);
+            }
+            if access.rows.len() < LISTED {
+                access.rows.push(row);
+            } else {
+                access.more.push(row);
+            }
+        }
+        for &(id, reason) in &access.left {
+            access.more.push(json!({"id":id, "reason":reason, "where":origin(id)}));
+        }
         access
     }
 
@@ -1525,8 +1690,9 @@ impl<S: Source> Broker<S> {
 
     // What a capture may tell of an image it shows: why it is missing, or that it is on its way.
     fn state(&self, id: u64) -> Option<&'static str> {
-        if !self.scope.names(id) {
-            return Some("outside");
+        if !self.known(id) {
+            return (self.rest == Rest::Skip || self.deadline.is_some() || held(&self.outside).contains(&id))
+                .then_some("outside");
         }
         if self.rest == Rest::Skip && !chosen(&self.scope, self.wide, id) {
             return Some("not_selected");
@@ -1542,43 +1708,29 @@ impl<S: Source> Broker<S> {
     }
 }
 
-// The engine side of a Play: ids in, bytes out. No address, signature or session crosses it.
-trait Deliver: Send + Sync {
-    fn refusal(&self, id: u64) -> Option<&'static str>;
-    fn deliver(&self, id: u64) -> Checked<Vec<u8>>;
-    // Whether a request for it passes ahead of the lazy ones that wait.
-    fn urgent(&self, id: u64) -> bool;
-    fn state(&self, id: u64) -> Option<&'static str>;
-    fn prefer(&self, ids: &[u64]);
+// Only the synchronous capture callbacks consult the active run. Delivery uses a run-bound Weak.
+struct Resident {
+    principal: Option<u64>,
+    active: Option<Weak<Broker<Studio>>>,
 }
 
-impl<S: Source> Deliver for Broker<S> {
-    fn refusal(&self, id: u64) -> Option<&'static str> {
-        Broker::refusal(self, id)
-    }
+static RESIDENT: Mutex<Resident> = Mutex::new(Resident { principal: None, active: None });
 
-    fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
-        Broker::deliver(self, id)
-    }
+fn current() -> Option<Arc<Broker<Studio>>> {
+    RESIDENT.try_lock().ok()?.active.as_ref()?.upgrade()
+}
 
-    fn urgent(&self, id: u64) -> bool {
-        self.tier(id) != Tier::Lazy
-    }
-
-    fn state(&self, id: u64) -> Option<&'static str> {
-        Broker::state(self, id)
-    }
-
-    // An id the request may not ask for stays where it was: showing it grants nothing.
-    fn prefer(&self, ids: &[u64]) {
-        self.show(ids);
+/// Associate runtime references with the current instance names without starting downloads.
+pub(crate) fn observe(doc: &Doc, ids: &[u64]) {
+    if let Some(channel) = current() {
+        channel.observe(doc, ids);
     }
 }
 
 /// Why an image a capture shows is missing, as this run's report names it, or "pending" while it
 /// is being fetched. None when it was delivered, or when nothing has asked for it. It only reads.
 pub(crate) fn capture_reason(id: u64) -> Option<&'static str> {
-    current()?.assets.state(id)
+    current()?.state(id)
 }
 
 /// Images a capture shows. Asked for from now on, they pass ahead of the lazy assets and may
@@ -1586,51 +1738,15 @@ pub(crate) fn capture_reason(id: u64) -> Option<&'static str> {
 /// fetched here and no id enters the scope. Told before the capture draws, none is refused first.
 pub(crate) fn prioritize_visible(ids: &[u64]) {
     if let Some(channel) = current() {
-        channel.assets.prefer(ids);
+        channel.show(ids);
     }
 }
 
-// The engine downloads from an address. This one is a loopback listener of this process, with a
-// path only this process knows, that answers with content the broker authorized and checked.
-struct Channel {
-    assets: Arc<dyn Deliver>,
-    base: String,
-    token: blake3::Hash,
-    turns: Gate,
-    open: AtomicUsize,
-    closed: AtomicBool,
-}
-
-// The engine resolver passes an id but no run identity. Never rebind it to
-// another account. Only the guest workers are eligible for process reuse.
-static LIVE: OnceLock<Weak<Channel>> = OnceLock::new();
-
-fn current() -> Option<Arc<Channel>> {
-    LIVE.get()?.upgrade().filter(|channel| !channel.closed.load(Ordering::Acquire))
-}
-
-fn token() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    // Each state is keyed by the system's randomness.
-    (0..4u32).map(|part| format!("{:016x}", RandomState::new().hash_one((std::process::id(), part)))).collect()
-}
-
-fn resolve(id: u64) -> Result<String, kiu_mesh::fetch::FetchError> {
-    let refused = |why: &str| kiu_mesh::fetch::FetchError::Account(why.into());
-    let channel = current().ok_or_else(|| refused(OUTSIDE))?;
-    if let Some(why) = channel.assets.refusal(id) {
-        return Err(refused(why));
-    }
-    Ok(format!("{}{id}", channel.base))
-}
-
-// What the engine's downloader does with each: it asks again after 401, 429 (once the pause it
-// is told has passed) and 5xx, and keeps any other refusal for the run.
 fn http_code(error: &'static str) -> u16 {
     match error {
         EXPIRED => 401,
         UNAVAILABLE => 404,
-        TIMEOUT => 408,
+        TIMEOUT => 503,
         BYTE_LIMIT | SPENT | KEPT => 413,
         EMPTY | INVALID | REDIRECT => 422,
         LIMITED => 429,
@@ -1639,106 +1755,32 @@ fn http_code(error: &'static str) -> u16 {
     }
 }
 
-// The request line of the engine's client: "GET /<token>/<id> HTTP/1.1".
-fn asked(head: &[u8], channel: &Channel) -> Option<u64> {
-    let line = std::str::from_utf8(head.split(|&b| b == b'\r').next()?).ok()?;
-    let (token, id) = line.strip_prefix("GET /")?.strip_suffix(" HTTP/1.1")?.split_once('/')?;
-    // Hashes compare in constant time.
-    if blake3::hash(token.as_bytes()) != channel.token || id.is_empty() || id.len() > 19
-        || !id.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    id.parse().ok()
-}
-
-fn answer(mut stream: TcpStream, channel: &Channel) {
-    let until = Instant::now() + REQUEST;
-    let _ = stream.set_write_timeout(Some(TRANSFER));
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return;
-        }
-        match stream.read(&mut chunk) {
-            Ok(count) if count > 0 && head.len() + count <= 8192 => head.extend_from_slice(&chunk[..count]),
-            _ => return,
-        }
-    }
-    let outcome = match asked(&head, channel) {
-        Some(id) => {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            match channel.turns.acquire(channel.assets.urgent(id), Some(deadline)) {
-                None => Err(cache::BUSY),
-                Some(_) if channel.closed.load(Ordering::Acquire) => return,
-                Some(_turn) => channel.assets.deliver(id),
-            }
-        }
-        None => Err(OUTSIDE),
-    };
-    if channel.closed.load(Ordering::Acquire) {
-        return;
-    }
-    let (code, body) = match outcome {
-        Ok(body) => (200, body),
-        Err(error) => (http_code(error), Vec::new()),
-    };
-    let head = format!(
-        "HTTP/1.1 {code} Asset\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-        body.len(), if code == 429 { "Retry-After: 2\r\n" } else { "" });
-    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body)).and_then(|_| stream.flush());
-    let _ = stream.shutdown(Shutdown::Write);
-}
-
-fn serve(listener: TcpListener) {
-    for stream in listener.incoming() {
-        let Some(channel) = current() else { break };
-        let Ok(stream) = stream else {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        };
-        // The engine's stores open a few dozen connections at most. More are not the engine's.
-        if channel.open.fetch_add(1, Ordering::AcqRel) >= 64 {
-            channel.open.fetch_sub(1, Ordering::AcqRel);
-            continue;
-        }
-        let worker = channel.clone();
-        let started = std::thread::Builder::new().name("asset-auth".into()).spawn(move || {
-            answer(stream, &worker);
-            worker.open.fetch_sub(1, Ordering::AcqRel);
-        });
-        if started.is_err() {
-            channel.open.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
+// The 1.6 transport remains a test fixture for its wire-level refusal checks.
+#[cfg(test)]
+include!("asset_http_fixture.rs");
 
 /// A Play's access to the saved place's assets, granted as the engine asks for them.
 pub struct Live {
     broker: Arc<Broker<Studio>>,
     options: Options,
-    channel: Arc<Channel>,
-    address: std::net::SocketAddr,
-    server: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.channel.closed.store(true, Ordering::Release);
-        held(&self.broker.fatal).get_or_insert(CHANNEL);
-        held(&self.broker.grants.ready).clear();
-        // Wake accept without a polling loop on every frame.
-        if let Some(server) = self.server.take()
-            && TcpStream::connect_timeout(&self.address, Duration::from_millis(250)).is_ok()
-        {
-            let _ = server.join();
-        }
+        self.broker.close(CHANNEL);
+        held(&RESIDENT).active = None;
     }
 }
 
 impl Live {
+    pub fn principal(&self) -> u64 {
+        self.broker.source.principal
+    }
+
+    pub fn source(&self) -> Arc<dyn kiu_mesh::fetch::AssetSource> {
+        direct::source(&self.broker)
+    }
+
     pub fn check_scope(&self, doc: &Doc) -> Result<(), String> {
         if self.broker.scope != scope(doc, &self.options)? {
             return Err("asset_auth: saved asset list changed between devices".into());
@@ -1755,6 +1797,12 @@ impl Live {
     /// written either way: a check that fails is returned for the run to carry beside its report.
     pub fn report(&self, result: &mut Value) -> Result<(), String> {
         let end = self.broker.confirm();
+        if let Err(error) = end {
+            self.broker.close(error);
+            *held(&permissions::SAVED) = None;
+        } else {
+            self.broker.save_permissions(&permissions::SAVED);
+        }
         let mut access = self.broker.access(true);
         access.evicted = self.broker.store.trim();
         access.report(result);
@@ -1763,37 +1811,30 @@ impl Live {
 }
 
 pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> {
-    if LIVE.get().is_some() {
+    let mut resident = RESIDENT.try_lock().map_err(|_| CHANNEL)?;
+    if resident.active.is_some() {
         return Err(CHANNEL.into());
     }
+    let saved = held(&permissions::SAVED).take();
     let options = options(request)?;
     let scope = scope(doc, &options)?;
-    let (studio, store) = connect(file, &options)?;
-    let broker = Arc::new(Broker::new(studio, store, scope, None).with(&options, true));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| CHANNEL)?;
-    let address = listener.local_addr().map_err(|_| CHANNEL)?;
-    let port = address.port();
-    let token = token();
-    let channel = Arc::new(Channel {
-        assets: broker.clone(),
-        base: format!("http://127.0.0.1:{port}/{token}/"),
-        token: blake3::hash(token.as_bytes()),
-        turns: Gate::new(WORKERS),
-        open: AtomicUsize::new(0),
-        closed: AtomicBool::new(false),
-    });
-    if LIVE.set(Arc::downgrade(&channel)).is_err() {
-        return Err(CHANNEL.into());
+    let (studio, store) = connect(file, &options, resident.principal, true)?;
+    let mut broker = Broker::new(studio, store, scope, None).with(&options, true);
+    broker.direct = true;
+    broker.restore_permissions(saved)?;
+    let broker = Arc::new(broker);
+    // A legacy caller without the per-run source must fail closed.
+    kiu_mesh::fetch::set_cloud_asset_resolver(|_| Err(kiu_mesh::fetch::FetchError::Account(CHANNEL.into())));
+    resident.principal = Some(broker.source.principal);
+    resident.active = Some(Arc::downgrade(&broker));
+    drop(resident);
+    broker.schedule_renewal();
+    if broker.store.keeps() && (options.rest == Rest::All || options.wide || !options.paths.is_empty()) {
+        let warm = Arc::clone(&broker);
+        let limit = options.timeout;
+        let _ = std::thread::Builder::new().name("asset-prefetch".into()).spawn(move || warm.warm(limit));
     }
-    let server = std::thread::Builder::new().name("asset-auth".into()).spawn(move || serve(listener)).map_err(|_| CHANNEL)?;
-    let live = Live { broker, options, channel, address, server: Some(server) };
-    // Ids outside the saved place are refused, and the engine never holds a signed address.
-    kiu_mesh::fetch::set_cloud_asset_resolver(resolve);
-    live.broker.warm(live.options.timeout);
-    if let Some(error) = live.broker.fatal() {
-        return Err(error.into());
-    }
-    Ok(live)
+    Ok(Live { broker, options })
 }
 
 fn selection(request: &Value) -> Result<Option<BTreeSet<u64>>, String> {
@@ -1824,7 +1865,9 @@ pub fn seed(request: &Value) -> Result<Value, String> {
     local_file(file)?;
     let doc = kiu_core::io::load_place(file).map(Doc::new).map_err(|_| "seed_assets: cannot read saved place")?;
     cache::require_workspace(file)?;
-    let scope = scope(&doc, &options)?;
+    let scope = select::scan(&doc, &select::Wanted {
+        paths: &options.paths, whole: options.whole, follow: options.follow, limit: options.limit,
+    })?;
     drop(doc);
     // With paths, a seed asks for what they chose unless the request says all. The ids only
     // choose among the assets the place names: they never add one.
@@ -1837,7 +1880,7 @@ pub fn seed(request: &Value) -> Result<Value, String> {
         return Err("seed_assets: none of the ids is a static asset of the saved place".into());
     }
     let outside: Vec<u64> = wanted.iter().flatten().copied().filter(|&id| !scope.names(id)).collect();
-    let (studio, mut store) = connect(file, &options)?;
+    let (studio, mut store) = connect(file, &options, None, false)?;
     store.require_disk()?;
     let broker = Broker::new(studio, store, scope, Some(Instant::now() + options.timeout)).with(&options, false);
     for id in outside {
@@ -2158,6 +2201,125 @@ mod tests {
     }
 
     #[test]
+    fn delivered_types_choose_bounded_validators() {
+        let metadata = |ty: u64| json!({"assetTypeId":ty, "location":format!("https://a.rbxcdn.com/{HASH}")}).to_string();
+        for (ty, kind) in [(39, Kind::Union), (63, Kind::TexturePack), (73, Kind::FontFamily), (74, Kind::FontFace)] {
+            assert_eq!(location(&metadata(ty), None).unwrap().1, kind);
+            assert!(!kind.accepts(SOUND));
+        }
+        assert!(location(&metadata(5), None).is_err());
+        for (ty, class, prop) in [(11, "Shirt", "ShirtTemplate"), (12, "Pants", "PantsTemplate"), (2, "ShirtGraphic", "Graphic")] {
+            let kind = location(&metadata(ty), Kind::Texture).unwrap().1;
+            let xml = format!(r#"<roblox><Item class="{class}"><Properties><Content name="{prop}"><url>rbxassetid://17</url></Content></Properties></Item></roblox>"#);
+            assert!(kind.valid_download(xml.as_bytes()));
+            assert_eq!(image_id(kind, xml.as_bytes()), Some(17));
+            assert!(!kind.accepts(xml.replace(class, "Script").as_bytes()));
+        }
+        let mut union = [0; 32];
+        union[..14].copy_from_slice(b"<roblox!\x89\xff\r\n\x1a\n");
+        assert!(Kind::Union.accepts(&union));
+        let pack = b"<roblox><TexturePack_Version>1</TexturePack_Version><Color>17</Color></roblox>";
+        assert!(Kind::TexturePack.accepts(pack));
+        assert!(!Kind::TexturePack.accepts(&pack[..48]));
+        assert!(Kind::FontFamily.accepts(br#"{"faces":[{"assetId":"rbxassetid://18"}]}"#));
+        assert!(!Kind::FontFamily.accepts(br#"{"faces":[{"assetId":"file:///x"}]}"#));
+        let mut face = [0; 32];
+        face[1] = 1;
+        face[5] = 1;
+        face[12..16].copy_from_slice(b"head");
+        face[23] = 28;
+        face[27] = 4;
+        assert!(Kind::FontFace.accepts(&face));
+        assert!(!Kind::FontFace.accepts(&face[..31]));
+        assert_eq!(http_code(status(408).unwrap_err()), 503);
+        assert_eq!(http_code(status(502).unwrap_err()), 503);
+    }
+
+    #[test]
+    fn runtime_ids_require_their_own_account_grant_and_show_the_current_instance() {
+        let root = workspace();
+        let file = root.join("one.rbxl");
+        let mut doc = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
+        let options = options_of(json!({"asset_auth":"studio","asset_limit":1}));
+        let run = |principal: u64, doc: &Doc| {
+            let source = Fake {
+                check: signed_in,
+                grant: |id: u64| -> Checked<String> {
+                    assert_eq!(id, 42);
+                    if principal == 8 { Err(DENIED) } else { Ok(reply()) }
+                },
+                content: sound,
+            };
+            let store = cache::Cache::new(&file, principal, None).unwrap();
+            let broker = Broker::new(source, store, Scope::default(), None).with(&options, true);
+            broker.observe(doc, &[42]);
+            assert_eq!(broker.state(42), None);
+            assert_eq!(broker.deliver(42), Err(OUTSIDE));
+            for id in [0, u64::MAX, 42, 43] {
+                Deliver::register(&broker, id);
+            }
+            assert_eq!(broker.deliver(43), Err(OUTSIDE));
+            let answer = broker.deliver(42);
+            (answer, reported(&broker.finish(true).unwrap()))
+        };
+        // This property appears after reading the saved place.
+        let top = doc.root();
+        doc.insert_builder(InstanceBuilder::new("Sound").with_name("Bell")
+            .with_property("SoundId", Variant::String("rbxassetid://42".into())), top);
+        let (bytes, first) = run(7, &doc);
+        assert_eq!(bytes.unwrap(), SOUND);
+        assert_eq!(first["asset_scope"]["runtime"], 1);
+        assert_eq!(first["asset_scope"]["outside"], 1);
+        let (denied, second) = run(8, &doc);
+        assert_eq!(denied, Err(DENIED));
+        assert_eq!(second["asset_access"]["cache_hits"], 0);
+        assert_eq!(second["asset_report"]["failed"][0], json!({
+            "id":42, "where":"Bell", "reason":"http_403", "tier":"lazy", "kind":"unknown"
+        }));
+        assert_eq!(run(7, &doc).1["asset_access"]["cache_hits"], 1);
+        for (deadline, rest) in [(Some(soon()), Rest::All), (None, Rest::Skip)] {
+            let source = Fake { check: signed_in, grant: granted, content: offline };
+            let mut broker = Broker::new(source, cache::Cache::new(&file, 7, None).unwrap(), Scope::default(), deadline);
+            broker.rest = rest;
+            broker.register(42);
+            assert_eq!(broker.deliver(42), Err(OUTSIDE));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn material_children_inherit_an_origin_but_never_a_grant() {
+        let root = workspace();
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        let pack = kiu_render::material::TEXTURE_PACKS[0].1;
+        let data = b"<roblox><TexturePack_Version>1</TexturePack_Version><Color>17</Color></roblox>";
+        let source = Fake {
+            check: signed_in,
+            grant: |id: u64| -> Checked<String> {
+                if id == pack {
+                    Ok(json!({"location":format!("https://a.rbxcdn.com/{HASH}"), "assetTypeId":63}).to_string())
+                } else {
+                    Err(DENIED)
+                }
+            },
+            content: |_: &Location, _: usize| -> Checked<Vec<u8>> { Ok(data.to_vec()) },
+        };
+        let scope = Scope {
+            assets: BTreeMap::from([(pack, Kind::TexturePack)]),
+            named: BTreeMap::from([(pack, "Floor".into())]),
+            ..Default::default()
+        };
+        let broker = Broker::new(source, store, scope, None);
+        assert_eq!(broker.deliver(pack).unwrap(), data.as_slice());
+        assert_eq!(broker.deliver(17), Err(OUTSIDE));
+        broker.register(17);
+        assert_eq!(broker.deliver(17), Err(DENIED));
+        assert_eq!(reported(&broker.finish(true).unwrap())["asset_report"]["failed"][0]["where"], "Floor");
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn delivery_cannot_supply_a_redirect_credentials_or_an_arbitrary_destination() {
         for prefix in ["http://c0.rbxcdn.com", "https://a@c0.rbxcdn.com", "https://c0.rbxcdn.com.evil",
                        "https://c0.rbxcdn.com:44", "https://evil.example", "https://127.0.0.1", "https://evil%2frbxcdn.com",
@@ -2382,6 +2544,10 @@ mod tests {
         let listed = report["asset_report"]["failed"].as_array().unwrap();
         assert_eq!(listed.len(), 20);
         assert_eq!(listed[19]["id"], 20);
+        let more = report["asset_report"]["additional_failures"].as_array().unwrap();
+        assert_eq!(more.len(), 17);
+        assert_eq!(more[16]["id"], 37);
+        assert_eq!(more[16]["reason"], "time_limit");
         assert_eq!(report["asset_report"]["failed_truncated"], true);
         assert_eq!(report["asset_failures"].as_array().unwrap().len(), 37);
         assert_eq!(report["asset_report"]["broker"]["grant_requests"], 0);
@@ -2509,7 +2675,8 @@ mod tests {
         assert_eq!(info["by_tier"]["paths"], json!({"asked":2,"loaded":2,"failed":0,"cache_hits":0,"bytes":2 * size}));
         assert_eq!(info["by_tier"]["lazy"], json!({"asked":4,"loaded":2,"failed":2,"cache_hits":0,"bytes":2 * size}));
         assert_eq!(info["failed"], json!([
-            {"id":5,"reason":"byte_limit","tier":"lazy","kind":"sound"}, {"id":6,"reason":"byte_limit","tier":"lazy","kind":"sound"},
+            {"id":5,"reason":"byte_limit","tier":"lazy","kind":"sound","where":"saved place"},
+            {"id":6,"reason":"byte_limit","tier":"lazy","kind":"sound","where":"saved place"},
         ]));
         assert_eq!(info["failed_truncated"], false);
         // What the chosen do not use, the rest may: the reserve is not a second limit.
@@ -2622,6 +2789,36 @@ mod tests {
     }
 
     #[test]
+    fn direct_confirmation_retries_only_unanswered_or_limited_checks() {
+        let root = workspace();
+        let file = root.join("one.rbxl");
+        for (first, expected, tries) in [
+            (UNSURE, Ok(()), 2), (LIMITED, Ok(()), 2),
+            (REVOKED, Err(REVOKED), 1), (CHANGED, Err(CHANGED), 1),
+        ] {
+            let checks = AtomicUsize::new(0);
+            let source = Fake {
+                check: |verify| if verify && checks.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(first)
+                } else { Ok(()) },
+                grant: granted, content: offline,
+            };
+            let mut broker = open(source, &file, 7, assets(), false, soon());
+            broker.direct = true;
+            assert_eq!(broker.confirm(), expected);
+            assert_eq!(checks.load(Ordering::Relaxed), tries);
+        }
+        let source = Fake {
+            check: |_: bool| Err(UNSURE), grant: granted, content: offline,
+        };
+        let mut broker = open(source, &file, 7, assets(), false, soon());
+        broker.direct = true;
+        assert_eq!(broker.confirm(), Err(UNVERIFIED));
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn revocation_and_account_changes_are_global_failures() {
         assert_eq!(verify_principal(200, r#"{"id":7}"#, 7), Ok(()));
         assert_eq!(verify_principal(200, r#"{"id":8}"#, 7), Err(CHANGED));
@@ -2702,7 +2899,7 @@ mod tests {
     fn decal_texture_requires_a_separate_grant_even_after_seed() {
         let root = workspace();
         let xml: &[u8] = br#"<roblox><Item class="Decal"><Properties><Content name="Texture"><url>rbxassetid://42</url></Content></Properties></Item></roblox>"#;
-        assert_eq!(decal_id(xml), Some(42));
+        assert_eq!(image_id(Kind::Decal, xml), Some(42));
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         let png: Vec<u8> = png.into_inner();
@@ -2736,7 +2933,7 @@ mod tests {
         let text = std::str::from_utf8(xml).unwrap();
         for bad in [text.replace("Decal", "Model"), text.replace("42", "42?extra"),
             text.replace("</Properties>", "<Item class=\"Script\"/></Properties>"), format!("<!DOCTYPE roblox>{text}")] {
-            assert!(decal_id(bad.as_bytes()).is_none());
+            assert!(image_id(Kind::Decal, bad.as_bytes()).is_none());
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -3276,8 +3473,8 @@ mod tests {
         let secret = token();
         assert!(secret.len() == 64 && secret != token() && secret.bytes().all(|b| b.is_ascii_hexdigit()));
         let channel = Channel {
-            assets: broker.clone(), base: String::new(), token: blake3::hash(secret.as_bytes()),
-            turns: Gate::new(2), open: AtomicUsize::new(0), closed: AtomicBool::new(false),
+            assets: broker.clone(), token: blake3::hash(secret.as_bytes()),
+            turns: Gate::new(2), closed: AtomicBool::new(false),
         };
         assert_eq!(asked(format!("GET /{secret}/12 HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(), &channel), Some(12));
         for line in [format!("GET /{secret}x/12 HTTP/1.1"), "GET /12 HTTP/1.1".to_string(), format!("POST /{secret}/12 HTTP/1.1"),
@@ -3317,7 +3514,7 @@ mod tests {
             {"id":2,"reason":"http_404"}, {"id":3,"reason":"http_429"}, {"id":4,"reason":"outside"},
         ]));
         // The engine asks again after 401, 429 and 503, and keeps any other answer for the run.
-        for (error, code) in [(EXPIRED, 401), (DENIED, 403), (UNAVAILABLE, 404), (TIMEOUT, 408), (BYTE_LIMIT, 413), (SPENT, 413), (KEPT, 413), (INVALID, 422),
+        for (error, code) in [(EXPIRED, 401), (DENIED, 403), (UNAVAILABLE, 404), (TIMEOUT, 503), (BYTE_LIMIT, 413), (SPENT, 413), (KEPT, 413), (INVALID, 422),
             (EMPTY, 422), (REDIRECT, 422), (LIMITED, 429), (NETWORK, 503), (SLOW, 503), (cache::BUSY, 503), (OUTSIDE, 403),
             (NOT_SELECTED, 403), (REVOKED, 403), (CHANGED, 403)] {
             assert_eq!(http_code(error), code);

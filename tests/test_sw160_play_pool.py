@@ -103,6 +103,79 @@ class PoolContracts(unittest.TestCase):
         return play_pool.run(self.job, [str(self.binary)], self.request, json.dumps(self.request),
                              time.monotonic() + 10, self.env)
 
+    def studio(self, **fields):
+        request = dict(self.request, mode="play", asset_auth="studio", **fields)
+        return play_pool.run(self.job, [str(self.binary), "--asset-auth", "studio"], request,
+                             json.dumps(request), time.monotonic() + 30, self.env)
+
+    @staticmethod
+    def start_worker(worker, *args):
+        worker.process = mock.Mock()
+        worker.process.poll.return_value = None
+        return True
+
+    def test_studio_reuse_requires_same_workspace_place_and_channel(self):
+        key = self.key(mode="play", asset_auth="studio")
+        self.assertIsNotNone(key)
+        self.assertNotEqual(key, self.key(mode="play"))
+        self.assertNotEqual(key, self.key(mode="play", asset_auth="studio", asset_place_id=1))
+        other = self.root / "other.rbxl"
+        other.touch()
+        self.assertNotEqual(key, self.key(mode="play", asset_auth="studio", file=str(other)))
+        with play_pool.guest_support(key, self.env) as env:
+            self.assertNotIn("SW_PLAY_GUEST_SUPPORT", env)
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.side_effect = [
+                {"seq": n, "retire": False, "result": {"ok": True, "asset_auth": "studio", "run": n}}
+                for n in (1, 2)
+            ] + [{"seq": 3, "retire": True, "retry_fresh": True}]
+            self.assertEqual(self.studio()[1]["run"], 1)
+            worker, = play_pool._workers
+            self.assertEqual(self.studio()[1]["run"], 2)
+            self.assertEqual(worker.count, 2)
+            self.assertEqual(json.loads(exchange.call_args.args[1])["workspace"], key.workspace[0])
+            self.assertIs(self.studio(), False)
+            self.assertFalse(play_pool._workers)
+            worker.close.assert_called_once()
+
+    def test_studio_parallel_runs_use_distinct_processes_and_expire(self):
+        key = self.key(mode="play", asset_auth="studio")
+        first, second = play_pool._take(key), play_pool._take(key)
+        self.assertIsNot(first, second)
+        play_pool._release(first, True)
+        play_pool._release(second, True)
+        self.assertEqual(play_pool._workers, [first])
+        first.used -= play_pool.IDLE_SECONDS
+        next_worker = play_pool._take(key)
+        self.assertIsNot(first, next_worker)
+        self.assertNotIn(first, play_pool._workers)
+        play_pool._release(next_worker, False)
+
+    def test_studio_crash_reaps_worker_before_isolated_fallback(self):
+        folder = self.root / "captures"
+        folder.mkdir()
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.side_effect = play_process.MissingReport("worker died", 1)
+            self.assertIs(self.studio(), False)
+            self.assertFalse(play_pool._workers)
+            exchange.side_effect = subprocess.TimeoutExpired("play_test", 1)
+            self.assertIs(self.studio(capture_dir=str(folder)), False)
+            self.assertFalse(play_pool._workers)
+            (folder / "frame-001.png").touch()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.studio(capture_dir=str(folder))
+            self.assertFalse(play_pool._workers)
+
+    def test_studio_discards_oversized_process(self):
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            exchange.return_value = {"seq": 1, "retire": False, "result": {"ok": True, "asset_auth": "studio"}}
+            play_pool._large.return_value = True
+            self.assertEqual(self.studio()[0], 0)
+            self.assertFalse(play_pool._workers)
+
     def key(self, **fields):
         return play_pool._key(self.root, str(self.binary), dict(self.request, **fields), self.env)
 
