@@ -24,7 +24,7 @@ use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
 use kiu_engine::Emulation;
 use kiu_engine::PlayIdentity;
-use kiu_engine::assets::AssetStores;
+use kiu_engine::assets::{AssetRun, AssetStores};
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -3015,22 +3015,39 @@ fn reconcile_comparisons(
     }
 }
 
-pub(crate) fn shared(doc: Doc, stores: Option<&Arc<AssetStores>>, drawing: bool) -> Arc<Shared> {
+pub(crate) fn shared(doc: Doc, run: Option<&AssetRun>, drawing: bool) -> Arc<Shared> {
     let model = Model::new(doc, None);
-    let Some(stores) = stores else { return Shared::new(model) };
-    Shared::with_stores(model, kiu_engine::Stores {
-        meshes: Some(stores.meshes.clone()),
-        textures: Some(stores.textures.clone()),
-        csg: Some(stores.csg.clone()),
-        anims: Some(stores.anims.clone()),
-        audio: Some(kiu_audio::AudioEngine::with_store(kiu_audio::OutputMode::Silent, stores.audio.clone())),
-        no_drawing: !drawing,
-    })
+    let Some(run) = run else { return Shared::new(model) };
+    Shared::with_stores(model, kiu_engine::Stores::of_run(run, kiu_audio::OutputMode::Silent, !drawing))
 }
 
 struct Media<'a> {
-    stores: Option<&'a Arc<AssetStores>>,
+    run: Option<&'a AssetRun>,
     identity: Option<PlayIdentity>,
+    persist: bool,
+}
+
+pub(crate) fn local_data(folder: PathBuf, persist: bool) -> PlayOptions {
+    PlayOptions {
+        local_data: true,
+        discard_data: !persist,
+        datastore_dir: (persist || folder.is_dir()).then_some(folder),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_a_profile_writer_saves_changes_and_a_snapshot_can_still_read_its_seed() {
+    let absent = PathBuf::new();
+    let empty = local_data(absent.clone(), false);
+    assert!(empty.local_data && empty.discard_data && empty.datastore_dir.is_none());
+    let writer = local_data(absent.clone(), true);
+    assert!(writer.local_data && !writer.discard_data);
+    assert_eq!(writer.datastore_dir, Some(absent));
+    let seed = std::env::temp_dir();
+    let snapshot = local_data(seed.clone(), false);
+    assert!(snapshot.local_data && snapshot.discard_data);
+    assert_eq!(snapshot.datastore_dir, Some(seed));
 }
 
 fn play_once(
@@ -3038,8 +3055,7 @@ fn play_once(
     media: &Media<'_>,
 ) -> Result<Played, String> {
     let startup = Instant::now();
-    let stores = media.stores;
-    let shared = shared(doc, stores, plan.output.is_some());
+    let shared = shared(doc, media.run, plan.output.is_some());
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.to_path_buf();
@@ -3055,20 +3071,19 @@ fn play_once(
     } else if plan.output.is_some() {
         shared.set_viewport_size([1280., 720.]);
     }
-    if stores.is_none() && plan.output.is_some() {
+    if media.run.is_none() && plan.output.is_some() {
         *shared.meshes.lock() = Some(Arc::new(kiu_mesh::MeshStore::new(kiu_mesh::MeshStore::default_cache_dir())));
         *shared.csg.lock() = Some(Arc::new(kiu_csg::CsgStore::new(kiu_csg::CsgStore::default_cache_dir())));
     }
     let engine = Engine::start(shared.clone());
+    let datastores = data_dir.join("datastores");
     let extra_players = stage.players[1..].iter().map(|p| PlayIdentity { user_id: p.user_id, name: p.name.clone(), display_name: p.name.clone(), avatar: None }).collect();
     engine.play_with(PlayOptions {
         identity: media.identity.clone(),
-        local_data: true,
-        datastore_dir: Some(data_dir.join("datastores")),
         simulated_clock: true,
         paused: true,
         extra_players,
-        ..Default::default()
+        ..local_data(datastores, media.persist)
     })?;
     let play_ms = startup.elapsed().as_millis();
     let mut visual = plan.session(device, startup);
@@ -3524,14 +3539,14 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
 
 /// `scripted_with` for a host that knows beforehand whether its assets are complete.
 pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, incomplete_assets: bool) -> Result<Value, String> {
-    scripted_with(request, load, stage, &|| incomplete_assets, None)
+    scripted_with(request, load, stage, &|| incomplete_assets, None, true)
 }
 
 /// `load` must return a fresh copy of the place on each call. `assets_failed` tells whether an
 /// asset the host answers for itself has failed so far: it is asked as the run goes.
 pub(crate) fn scripted_with(
     request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool,
-    active: Option<avatar::Session<'_>>,
+    active: Option<avatar::Session<'_>>, persist: bool,
 ) -> Result<Value, String> {
     if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
@@ -3551,7 +3566,7 @@ pub(crate) fn scripted_with(
     }
     let local = &stage.players[0];
     let identity = active.as_ref().and_then(|run| run.appearance(&local.name, local.user_id));
-    let media = Media { stores, identity };
+    let mut media = Media { run: active.map(|session| session.run), identity, persist };
     let mut load_ms = 0;
     // one run per device, all from the same saves: the first on the data folder, the rest on copies
     // taken before it
@@ -3561,6 +3576,7 @@ pub(crate) fn scripted_with(
     }
     let mut runs = Vec::new();
     for (index, device) in plan.devices.iter().enumerate() {
+        media.persist = persist && index == 0;
         let data_dir = if index == 0 { stage.data_dir.clone() } else { stage.temp.join(format!("device-{index}")) };
         if index > 0 && base.is_dir() {
             copy_folder(&base, &data_dir).map_err(|e| format!("cannot copy the play data for {}: {e}", device.as_ref().map_or("a device", |d| d.label.as_str())))?;
@@ -4409,7 +4425,7 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let media = Media { stores: None, identity: None };
+        let media = Media { run: None, identity: None, persist: false };
         let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, &media);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());

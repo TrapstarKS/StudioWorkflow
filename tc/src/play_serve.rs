@@ -287,6 +287,7 @@ pub(super) struct Active {
 }
 
 impl Active {
+    #[cfg(test)]
     pub(super) fn stores(&self) -> &Arc<AssetStores> {
         self.run.stores()
     }
@@ -740,7 +741,7 @@ mod tests {
         let previous = first.run.generation();
         let old_fonts = Fonts(Arc::downgrade(&first.run));
         assert!(matches!(old_fonts.fetch(77), Ok(FontBytes::Memory(b)) if &*b == b"sample"));
-        let first_game = play::shared(doc(), Some(first.stores()), false);
+        let first_game = play::shared(doc(), Some(&first.run), false);
         assert!(Arc::ptr_eq(&first_game.mesh_store(), &first.stores().meshes));
         first_game.stats.lock().time = 14.;
         first_game.settings.lock().player_name = "old player".into();
@@ -757,7 +758,7 @@ mod tests {
         assert!(Arc::ptr_eq(&pool, &res.pool.as_ref().unwrap().1));
         assert_ne!(previous, second.run.generation());
         assert!(matches!(Fonts(Arc::downgrade(&second.run)).fetch(77), Err(FontError::Refused(_))));
-        let game = play::shared(doc(), Some(second.stores()), true);
+        let game = play::shared(doc(), Some(&second.run), true);
         assert!(game.avatar.lock().is_none());
         assert!(Arc::ptr_eq(&game.texture_store(), &second.stores().textures));
         assert!(Arc::ptr_eq(&game.anims, &second.stores().anims));
