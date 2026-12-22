@@ -1,8 +1,36 @@
 //! A blocked submission cannot enforce its own timeout.
 use std::sync::{Arc, Weak, mpsc};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 type Work<S> = Box<dyn FnOnce(&mut S) + Send>;
+
+const IDLE: u8 = 0;
+const READING: u8 = 1;
+const CLOSED: u8 = 2;
+
+/// One worker per attempt. Closing the gate also prevents a late second read for the HUD.
+#[derive(Clone, Default)]
+pub(super) struct ModelAccess(Arc<AtomicU8>);
+
+pub(super) struct Reading<'a>(&'a ModelAccess);
+
+impl ModelAccess {
+    pub(super) fn enter(&self) -> Result<Reading<'_>, String> {
+        self.0.compare_exchange(IDLE, READING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Reading(self)).map_err(|_| "capture expired before reading the model".into())
+    }
+
+    pub(super) fn close_while_reading(&self) -> bool {
+        self.0.swap(CLOSED, Ordering::AcqRel) == READING
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.0.compare_exchange(READING, IDLE, Ordering::Release, Ordering::Relaxed);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Driver<S> {
@@ -11,11 +39,16 @@ pub(super) struct Driver<S> {
 }
 
 fn cutoff(now: Instant, deadline: Instant, retry: bool) -> Instant {
-    if retry {
+    if retry || now >= deadline {
         deadline
     } else {
         now + (deadline.saturating_duration_since(now) / 2).min(Duration::from_secs(4))
     }
+}
+
+enum Progress<T> {
+    Submitting(Instant),
+    Done(Result<T, String>),
 }
 
 impl<S: Default + 'static> Driver<S> {
@@ -42,6 +75,13 @@ impl<S: Default + 'static> Driver<S> {
         &mut self, deadline: Instant, assets_until: Instant, retry: bool, discard: impl FnOnce(),
         task: impl FnOnce(&mut S, Instant) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        self.draw(deadline, assets_until, retry, discard, move |state, submit| task(state, submit()))
+    }
+
+    pub(super) fn draw<T: Send + 'static>(
+        &mut self, deadline: Instant, assets_until: Instant, retry: bool, discard: impl FnOnce(),
+        task: impl FnOnce(&mut S, Box<dyn FnOnce() -> Instant>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         if self.sender.is_none() {
             self.start()?;
         }
@@ -49,20 +89,32 @@ impl<S: Default + 'static> Driver<S> {
         if now >= deadline {
             return Err("real_seconds expired before GPU submission".into());
         }
-        let until = cutoff(assets_until.clamp(now, deadline), deadline, retry);
-        let (tx, rx) = mpsc::sync_channel(1);
+        // Scene assembly may itself upload buffers. Bound a stuck upload separately.
+        let mut until = deadline.min(assets_until.clamp(now, deadline) + Duration::from_secs(12));
+        let (tx, rx) = mpsc::sync_channel(2);
         let job = Box::new(move |state: &mut S| {
-            let _ = tx.send(task(state, until));
+            let notice = tx.clone();
+            let submit = Box::new(move || {
+                let limit = cutoff(Instant::now().max(assets_until), deadline, retry);
+                if notice.send(Progress::Submitting(limit)).is_err() {
+                    return Instant::now();
+                }
+                limit
+            });
+            let _ = tx.send(Progress::Done(task(state, submit)));
         });
         if self.sender.as_ref().unwrap().try_send(job).is_err() {
             self.sender = None;
             return Err("GPU worker unavailable".into());
         }
-        let error = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok(value)) => return Ok(value),
-            Ok(Err(error)) => error,
-            Err(mpsc::RecvTimeoutError::Timeout) => "GPU timed out".to_owned(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => "GPU worker stopped".to_owned(),
+        let error = loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Progress::Submitting(limit)) => until = limit,
+                Ok(Progress::Done(Ok(value))) => return Ok(value),
+                Ok(Progress::Done(Err(error))) => break error,
+                Err(mpsc::RecvTimeoutError::Timeout) => break "GPU timed out".to_owned(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break "GPU worker stopped".to_owned(),
+            }
         };
         self.sender = None;
         discard();
@@ -75,11 +127,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_timeout_holding_the_model_must_end_play_and_never_reopen_the_gate() {
+        let access = ModelAccess::default();
+        let worker = access.clone();
+        let read = worker.enter().unwrap();
+        assert!(access.close_while_reading());
+        drop(read);
+        assert!(worker.enter().is_err());
+    }
+
+    #[test]
+    fn a_timeout_between_world_and_hud_reads_allows_a_retry_but_no_late_read() {
+        let access = ModelAccess::default();
+        let worker = access.clone();
+        drop(worker.enter().unwrap());
+        assert!(!access.close_while_reading());
+        assert!(worker.enter().is_err());
+        assert!(ModelAccess::default().enter().is_ok());
+    }
+
+    #[test]
     fn only_the_initial_attempt_reserves_time_for_recovery() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(6);
         assert_eq!(cutoff(now, deadline, false), now + Duration::from_secs(3));
         assert_eq!(cutoff(now, deadline, true), deadline);
+        assert_eq!(cutoff(deadline + Duration::from_secs(1), deadline, false), deadline);
+    }
+
+    #[test]
+    fn submission_budget_starts_after_scene_assembly_and_keeps_the_original_deadline() {
+        let mut driver = Driver::<()>::default();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(15);
+        let (built, limit) = driver.draw(deadline, now, false, || panic!(), |_, submit| {
+            let built = Instant::now();
+            Ok((built, submit()))
+        }).unwrap();
+        assert!(limit >= cutoff(built, deadline, false));
+        assert!(limit <= deadline);
+        let heavy = now + Duration::from_secs(10);
+        assert_eq!(cutoff(heavy, deadline, false), heavy + Duration::from_millis(2500));
     }
 
     #[test]
