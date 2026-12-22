@@ -18,13 +18,15 @@ MAX_TIMEOUT = 900
 OPTIONS = ("asset_paths", "asset_rest", "asset_bytes", "asset_timeout", "asset_cache", "asset_scope",
            "follow_requires", "preload_ui")
 MAX_ID = 2**63 - 1
-MAX_LOG = 2 * 1024 * 1024
+# Room for two lists of up to MAX_ASSETS instance names (160 Unicode characters each).
+MAX_LOG = 28 * 1024 * 1024
 KEEP_LOGS = 64
 KEEP_BYTES = 32 * 1024 * 1024
 MAX_SCAN = 4096
 MAX_PRUNE = 16
 RUN = re.compile(r"run-[0-9a-f]{24}")
-KINDS = ("mesh", "texture", "decal", "sound", "animation", "image", "clothing", "sky", "script", "unknown")
+KINDS = ("union", "texture_pack", "font_family", "font_face",
+         "mesh", "texture", "decal", "sound", "animation", "image", "clothing", "sky", "script", "unknown")
 ACCESS_REASONS = {"http_401", "http_403", "http_404", "http_429", "empty", "invalid", "redirect", "network", "cache_busy"}
 ACCESS_REASONS.update(("outside", "not_selected", "byte_limit", "time_limit", "timeout", "pending"))
 RETRYABLE = {"time_limit", "byte_limit", "timeout", "pending", "network", "cache_busy", "request_failed",
@@ -136,13 +138,14 @@ def _validate_rows(rows, truncated):
 def _sample(row, *, visible=False):
     keys = {"id", "reason", "where"}
     if not visible:
-        keys.update(("kind", "visible_in_captures", "tier"))
+        keys.update(("kind", "visible_in_captures", "tier", "related_id"))
     if not isinstance(row, dict) or row.keys() - keys:
         raise ValueError("Invalid asset sample")
     _validate_rows([{"id": row.get("id"), "reason": row.get("reason")}], False)
     where = row.get("where", None if visible else "")
     frames = row.get("visible_in_captures", [])
     if (not isinstance(where, str) or len(where) > 512 or not where.isprintable()
+            or not positive_id(row.get("related_id", 1))
             or row.get("kind", "unknown") not in KINDS
             or row.get("tier", "lazy") not in ("paths", "visible", "lazy")
             or not isinstance(frames, list) or len(frames) > 2048
@@ -207,12 +210,28 @@ def validate_report(result, budget):
         _sample(row)
         if row["reason"] not in access["reasons"] or row.get("tier", "lazy") not in groups:
             raise ValueError(invalid)
+    if "additional_failures" in report:
+        more = report["additional_failures"]
+        if not isinstance(more, list) or len(more) > MAX_ASSETS * 2:
+            raise ValueError(invalid)
+        seen = {row["id"] for row in failed}
+        for row in more:
+            _sample(row)
+            if row["id"] in seen or not row.get("where"):
+                raise ValueError(invalid)
+            seen.add(row["id"])
+            if row["reason"] not in ("not_selected", "outside") and (
+                    row["reason"] not in access["reasons"] or row.get("tier") not in groups):
+                raise ValueError(invalid)
     fields = ("budget_bytes", "used_bytes", "reserve_bytes", "cache_hits", "cache_bytes", "cache", "cache_evicted",
-              "by_tier", "failed", "failed_truncated", "place_context", "selection", "broker")
+              "by_tier", "failed", "failed_truncated", "additional_failures", "place_context", "selection", "broker")
     result["asset_report"] = {key: report[key] for key in fields if key in report}
 
 
 def short_report(report, limit=8):
+    if "additional_failures" in report:
+        report = dict(report)
+        del report["additional_failures"]
     if len(report["failed"]) <= limit:
         return report
     return dict(report, failed=report["failed"][:limit], failed_truncated=True)
@@ -379,7 +398,11 @@ def _location(root):
     return CaptureArea(state / "captures"), state / "asset-failures"
 
 
-def _save(root, run, rows, truncated, job):
+def _record_bytes(record):
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _save(root, run, rows, truncated, job, details):
     area, folder = _location(root)
     with area.directory(folder, create=True):
         try:
@@ -388,9 +411,13 @@ def _save(root, run, rows, truncated, job):
             with contextlib.suppress(FileExistsError):
                 area.publish(folder / ".key", os.urandom(32), job)
         record = {"asset_failures": rows, "asset_failures_truncated": truncated}
-        data = json.dumps(record, separators=(",", ":")).encode("ascii")
-        record["integrity"] = _tag(area, folder, run, data)
-        area.publish(folder / (run + ".json"), json.dumps(record, separators=(",", ":")).encode("ascii"), job)
+        if details:
+            record["asset_details"] = details
+        record["integrity"] = _tag(area, folder, run, _record_bytes(record))
+        data = _record_bytes(record)
+        if len(data) > MAX_LOG:
+            raise ValueError("Oversized asset log")
+        area.publish(folder / (run + ".json"), data, job)
         with contextlib.suppress(OSError, ValueError):
             _prune(area, folder, run)
 
@@ -398,12 +425,13 @@ def _save(root, run, rows, truncated, job):
 def _verified_rows(area, folder, run):
     record = _read(area, folder / (run + ".json"), MAX_LOG)
     report = json.loads(record, object_pairs_hook=play_recovery._unique)
-    if not isinstance(report, dict) or report.keys() != {"asset_failures", "asset_failures_truncated", "integrity"}:
+    if (not isinstance(report, dict) or report.keys() - {"asset_details"}
+            != {"asset_failures", "asset_failures_truncated", "integrity"}):
         raise ValueError
     rows = report["asset_failures"]
     _validate_rows(rows, report["asset_failures_truncated"])
     tag = report.pop("integrity")
-    data = json.dumps(report, separators=(",", ":")).encode("ascii")
+    data = _record_bytes(report)
     if not isinstance(tag, str) or not tag.isascii() or not hmac.compare_digest(tag, _tag(area, folder, run, data)):
         raise ValueError
     return rows
@@ -489,18 +517,29 @@ def collect(result, job, *, captures=None):
         raise ValueError("Asset failures require a top-level report")
     for key in ("asset_failure_run", "asset_failure_count", "asset_retry_count"):
         result.pop(key, None)
-    if not result.keys() & {"asset_failures", "asset_failures_truncated"}:
+    report = result.get("asset_report", {})
+    details = report.pop("additional_failures", []) if isinstance(report, dict) else []
+    if not details and not result.keys() & {"asset_failures", "asset_failures_truncated"}:
         return
-    rows = result.pop("asset_failures", None)
-    truncated = result.pop("asset_failures_truncated", None)
+    if not result.keys() & {"asset_failures", "asset_failures_truncated"}:
+        rows, truncated = [], False
+    else:
+        rows = result.pop("asset_failures", None)
+        truncated = result.pop("asset_failures_truncated", None)
     _validate_rows(rows, truncated)
     result.update(asset_failure_count=len(rows), asset_retry_count=len(_retry_ids(rows)),
                   asset_failures_truncated=truncated)
-    if rows:
+    if rows or details:
         root = getattr(job, "workspace", None)
         if root is None and captures is not None and captures.standard:
             root = captures.root
         if root is not None:
             run = "run-" + os.urandom(12).hex()
-            _save(root, run, rows, truncated, job)
+            private = []
+            if details:
+                for group in (report.get("failed", []), details):
+                    for detail in group:
+                        _sample(detail)
+                        private.append({k: detail[k] for k in ("id", "reason", "related_id", "where") if k in detail})
+            _save(root, run, rows, truncated, job, private)
             result["asset_failure_run"] = run

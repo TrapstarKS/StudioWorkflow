@@ -154,6 +154,27 @@ class PreparePrebuiltTest(unittest.TestCase):
                         if os.name != "nt" and target.startswith("macos-"):
                             self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o755)
 
+    def test_the_core_enters_the_package_only_when_supplied_with_its_exact_name(self):
+        for target, name in (("windows-x64", "sw_core.exe"), ("macos-arm64", "sw_core")):
+            with self.subTest(target=target):
+                args = self.inputs(target)
+                core = args["source"] / name
+                core.write_bytes({"windows-x64": PE, "macos-arm64": ARM}[target] + b"core")
+                core.chmod(0o700)
+                pin = pack.prepare(**args)
+                manifest = args["output"] / "manifest.json"
+                with mock.patch.dict(os.environ, {prebuilt.MANIFEST_ENV: str(manifest), prebuilt.PIN_ENV: pin}):
+                    release = prebuilt.selected(target)
+                    self.assertEqual(release.names, (*prebuilt.tool_names(target), name))
+                    self.assertEqual(release.files[name], sha(core.read_bytes()))
+                    folder = prebuilt.install(release, args["output"] / release.asset)
+                    self.assertEqual((folder / name).read_bytes(), core.read_bytes())
+        args = self.inputs()
+        (args["source"] / "SW_CORE.EXE").write_bytes(PE)
+        with self.assertRaisesRegex(ValueError, "with or without sw_core.exe"):
+            pack.prepare(**args)
+        self.assertFalse(args["output"].exists())
+
     def test_candidate_manifest_selects_new_play_beside_same_version_windows_pin(self):
         old, new = self.inputs(), self.inputs()
         name = "play_test.exe"

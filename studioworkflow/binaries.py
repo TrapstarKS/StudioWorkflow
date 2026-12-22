@@ -1,4 +1,4 @@
-"""Locating the Rust binaries. tools/ builds from public crates; tc/ needs the private kiustudio engine.
+"""Locating the Rust binaries. tools/ and core/ build from public crates; tc/ needs the private kiustudio engine.
 
 A machine that changed CARGO_TARGET_DIR has builds in both places, so pick the newest rather than the first found."""
 
@@ -20,12 +20,14 @@ OVERRIDES = {
     "play_test": "STUDIOWORKFLOW_PLAY_TEST",
     "rbx_query": "STUDIOWORKFLOW_RBX_QUERY",
     "luau_check": "STUDIOWORKFLOW_LUAU_CHECK",
+    "sw_core": "STUDIOWORKFLOW_CORE",
 }
 CRATES = {
     "studioworkflow-tc": "tc",
     "play_test": "tc",
     "rbx_query": "tools",
     "luau_check": "tools",
+    "sw_core": "core",
 }
 PRIVATE_ENGINE = ("tc/ builds only with read access to kiustudio, a private repository; without it, work through "
                   "Roblox Studio with the plugin (file sync, check_syntax and rbxl_query do not use this binary)")
@@ -65,7 +67,7 @@ def configured_target(repository):
 def target_folders(repository=None):
     """tc/target is searched for every binary because older checkouts built rbx_query and luau_check there."""
     root = Path(repository or REPOSITORY)
-    folders = [root / crate / "target" for crate in ("tc", "tools")]
+    folders = [root / crate / "target" for crate in ("tc", "tools", "core")]
     configured = configured_target(root)
     if configured and configured not in folders:
         folders.append(configured)
@@ -198,6 +200,12 @@ def cargo_binary(name, repository=None, search=on_path, hint=None):
     if prebuilt.host_target():
         setup = "Run python -m studioworkflow.prebuilt in the setup venv for available tools. "
     raise RuntimeError(f"{name} is not built; {setup}{hint or build_hint(repository, name)}{needs}")
+
+
+def core_binary(repository=None):
+    """(path, source) of sw_core, or (None, "missing"): it is optional and the Python bridge does its work without it.
+    A copy that fails verification raises RuntimeError like any other tool, so damage is never read as absence."""
+    return _resolve("sw_core", repository, on_path, fresh=True)
 
 
 def _freshness(name, path, origin, digest, mtime, source, latest):
