@@ -3,31 +3,35 @@ each game's StudioMCP connection answers one call at a time."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import threading
 
 
 # Beyond this many unfinished calls the request loop stops taking new ones.
 MAX_LIVE = 128
 NONE = frozenset()
-# A call whose place cannot be resolved is about to be refused. Until then it is ordered against its peers only.
-UNRESOLVED = frozenset({("unresolved",)})
 
 
 @dataclass(frozen=True)
 class Plan:
     """after: keys whose earlier holders must finish first. A barrier waits for every earlier call of its project
-    and holds back every later one. project None overlaps all of them."""
+    and holds back every later one. project None overlaps all of them. route is the (project, alias, aliases) that
+    the keys were made for: the call must run there and nowhere else."""
     after: frozenset = NONE
     holds: frozenset = NONE
     barrier: bool = False
     project: str | None = None
+    route: tuple | None = None
 
     def waits_for(self, earlier):
         if self.after & earlier.holds:
             return True
         return ((self.barrier or earlier.barrier)
                 and (self.project is None or earlier.project is None or self.project == earlier.project))
+
+
+# The place of this call could not be resolved, so it has no place in line and must not run.
+LOST = Plan()
 
 
 class Ticket:
@@ -96,8 +100,8 @@ STUDIO_READS = {"list_roblox_studios", "get_studio_state", "get_console_output",
 
 
 def plan(name, arguments, locate):
-    """The order one tool call keeps. locate(place, studio=False) returns (project, place aliases) and may raise:
-    the call itself then says what is wrong."""
+    """The order one tool call keeps. locate(place, studio=False) returns (project, alias or None, aliases) and may
+    raise, which gives LOST. Plans that change nothing leave the route to the call."""
     a = arguments if isinstance(arguments, dict) else {}
     place = a.get("place")
     # Reads name their project only when the route already does: looking it up would cost each of them a disk read.
@@ -116,9 +120,13 @@ def plan(name, arguments, locate):
     if name == "setup":
         return Plan(barrier=True)
     try:
-        project, aliases = locate(place, studio=name in ("studio_call", "studio_tools"))
+        project, alias, aliases = locate(place, studio=name in ("studio_call", "studio_tools"))
     except Exception:
-        return Plan(after=UNRESOLVED, holds=UNRESOLVED)
+        return LOST
+    return replace(ordered(name, a, project, aliases), route=(project, alias, frozenset(aliases)))
+
+
+def ordered(name, a, project, aliases):
     if name == "update":
         return Plan(barrier=True, project=project)
 

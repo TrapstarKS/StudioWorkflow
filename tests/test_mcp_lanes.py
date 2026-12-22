@@ -16,7 +16,7 @@ def locate(place, studio=False):
     project, _, alias = (place or "").partition("/")
     if project not in ("alpha", "beta"):
         raise mcp.ToolError("Unknown place")
-    return project, [alias] if alias else ["arena", "main"]
+    return project, alias or None, [alias] if alias else ["arena", "main"]
 
 
 def plan(name, **arguments):
@@ -77,12 +77,17 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(bool(found.after or found.holds or found.barrier), not known)
         self.assertTrue(self.order(plan("a_new_tool", place="alpha/main"), plan("apply", place="alpha/main")))
 
-    def test_a_call_whose_place_is_unknown_still_gets_a_plan(self):
-        lost = plan("apply", place="nowhere/main")
-        self.assertTrue(self.order(lost, lost))
-        self.assertFalse(self.order(plan("apply", place="alpha/main"), lost))
-        for message in ({}, {"params": None}, {"params": {"name": ["x"]}}, {"params": {"name": "apply", "arguments": 3}}):
-            self.assertIsInstance(mcp.call_plan(object(), message), mcp_lanes.Plan)
+    def test_a_call_whose_place_is_unknown_is_lost_and_a_read_is_not(self):
+        self.assertIs(plan("apply", place="nowhere/main"), mcp_lanes.LOST)
+        self.assertIsNot(plan("status", place="nowhere/main"), mcp_lanes.LOST)
+        for params in (None, {"name": ["x"]}, {"name": "apply", "arguments": 3}):
+            self.assertIs(mcp.call_plan(object(), {"params": params}), mcp_lanes.LOST)
+        self.assertIs(mcp.call_plan(object(), {}), mcp_lanes.LOST)
+
+    def test_a_plan_that_orders_a_call_names_where_it_runs(self):
+        self.assertEqual(plan("apply", place="alpha/main").route, ("alpha", "main", frozenset({"main"})))
+        self.assertEqual(plan("pause_sync", place="alpha").route, ("alpha", None, frozenset({"arena", "main"})))
+        self.assertIsNone(plan("read", place="alpha/main").route)
 
 
 class LaneTests(unittest.TestCase):
@@ -168,9 +173,10 @@ class TwoGamesTests(unittest.TestCase):
         self.stand = Stand()
         self.enterContext(mock.patch.dict(mcp.TOOLS, {
             name: (self.stand.tool(name), *mcp.TOOLS[name][1:]) for name in self.TOOLS}))
-        catalog = mcp.Catalog(base)
-        self.addCleanup(catalog.close)
-        self.client = Client(catalog)
+        self.base, self.projects = base, projects
+        self.catalog = mcp.Catalog(base)
+        self.addCleanup(self.catalog.close)
+        self.client = Client(self.catalog)
         self.addCleanup(self.finish)
 
     def finish(self):
@@ -254,6 +260,76 @@ class TwoGamesTests(unittest.TestCase):
         self.stand.release("wait_synced:beta")
         self.assertEqual(self.client.answer(kept)["game"], "beta")
         self.assertNotIn(stopped, self.client.replies)
+
+    def register(self, name, alias):
+        root = self.base / name
+        root.mkdir()
+        (root / "studio-workflow.json").write_text(json.dumps({
+            "version": 1, "installation_id": "3" * 16, "port": 8643, "places": {alias: {"place_id": 31}}}),
+            encoding="utf-8")
+        projects = {**self.projects, name: {"root": str(root), "installation_id": "3" * 16}}
+        (self.base / "studio-workflows.json").write_text(json.dumps({"version": 1, "projects": projects}),
+                                                         encoding="utf-8")
+
+    def test_calls_sent_during_a_setup_are_routed_after_it(self):
+        entered, proceed = threading.Event(), threading.Event()
+        self.addCleanup(proceed.set)
+
+        def setup(target, a):
+            entered.set()
+            proceed.wait(10)
+            self.register("gamma", "solo")
+            return {"project": "gamma"}
+
+        self.stand.held.add("bare")
+        with mock.patch.dict(mcp.TOOLS, {"setup": (setup, *mcp.TOOLS["setup"][1:])}):
+            made = self.client.request("tools/call", name="setup", arguments={})
+            self.assertTrue(entered.wait(10))
+            bare = self.call("apply", "solo", path="bare")
+            full = self.call("apply", "gamma/solo", path="full")
+            until(lambda: self.client.inbox.qsize() == 2)
+            self.assertEqual([call.id for call in list(self.calls.active)], [made], "neither was routed yet")
+            proceed.set()
+            self.client.answer(made)
+            self.running("bare")
+            self.waiting(full)
+            self.assertEqual(self.stand.started, ["bare"])
+            self.stand.release("bare")
+            self.assertEqual([self.client.answer(call)["game"] for call in (bare, full)], ["gamma", "gamma"])
+        self.assertEqual(self.stand.ended, ["bare", "full"])
+
+    def test_a_write_that_could_not_be_put_in_line_is_refused(self):
+        select, failures = self.catalog._select, [OSError("the catalog is being replaced")]
+
+        def flaky(place, *, studio=False):
+            if failures:
+                raise failures.pop()
+            return select(place, studio=studio)
+
+        with mock.patch.object(self.catalog, "_select", side_effect=flaky):
+            refused = self.client.reply(self.call("apply", "alpha/main", path="lost"))["result"]
+            self.assertTrue(refused["isError"])
+            self.assertIn("Nothing was run", refused["content"][0]["text"])
+            self.assertEqual(self.stand.started, [])
+            self.assertEqual(self.client.answer(self.call("apply", "alpha/main", path="found"))["label"], "found")
+
+    def test_a_write_runs_where_its_line_is_even_if_the_name_moves(self):
+        self.stand.held.add("first")
+        self.register("gamma", "solo")
+        first = self.call("apply", "gamma/solo", path="first")
+        self.running("first")
+        second = self.call("apply", "solo", path="second")
+        self.waiting(second)
+        with mock.patch.object(self.catalog, "_select", return_value=("beta", "main")):
+            self.stand.release("first")
+            self.assertEqual(self.client.answer(second)["game"], "gamma")
+        self.client.answer(first)
+
+    def test_a_project_whose_places_changed_in_line_is_refused(self):
+        plan = mcp_lanes.Plan(route=("alpha", None, frozenset({"main"})))
+        with mock.patch.object(self.calls, "plan", return_value=plan), \
+                self.assertRaisesRegex(mcp.ToolError, "Nothing was run"):
+            mcp.planned_route(self.catalog, "alpha", False)
 
     def test_a_closed_client_still_gets_the_calls_it_sent(self):
         self.stand.held.add("first")

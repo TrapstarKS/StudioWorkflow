@@ -604,13 +604,32 @@ def call_tool(target, name, arguments):
         place = arguments["place"]
         if not isinstance(place, str) or not place.strip() or place.endswith("/"):
             raise ToolError(f"Choose a project or project/alias for {name}.")
-    game, alias = target.route(arguments.get("place"), studio=name in ("studio_call", "studio_tools"))
+    game, alias = planned_route(target, arguments.get("place"), name in ("studio_call", "studio_tools"))
     arguments = {**arguments}
     if alias:
         arguments["place"] = alias
     else:
         arguments.pop("place", None)
     return call_local(game, name, function, arguments)
+
+
+ROUTE_MOVED = ("The configured projects or places changed while this call was being put in line, so it could have run "
+               "beside another one. Nothing was run. Check status, then call it again.")
+
+
+def planned_route(target, place, studio):
+    """Catalog.route, held to the project and place whose line this call waited in."""
+    plan = CALLS.plan()
+    if plan is None or plan.route is None and plan is not mcp_lanes.LOST:
+        return target.route(place, studio=studio)
+    if plan is mcp_lanes.LOST:
+        target.route(place, studio=studio)  # says what is wrong, if it still is
+        raise ToolError(ROUTE_MOVED)
+    project, alias, aliases = plan.route
+    game = target.game(project)
+    if alias is None and not aliases.issuperset(game.config["places"]):
+        raise ToolError(ROUTE_MOVED)
+    return game, alias
 
 
 def call_local(game, name, function, arguments):
@@ -5313,6 +5332,10 @@ class Calls:
     def _call(self):
         return getattr(self.local, "call", None)
 
+    def plan(self):
+        """The mcp_lanes.Plan that this thread's call was admitted with, or None."""
+        return getattr(getattr(self._call(), "turn", None), "plan", None)
+
     def _drop(self, call):
         self.active.remove(call)
         if call.waiting:
@@ -5466,14 +5489,16 @@ def load_tool_modules():
 
 
 def lane_places(target, place, *, studio=False):
-    """(project, aliases) that a call can change. Without a place, that is every place of the project."""
+    """(project, alias or None, aliases) that a call can change. Without an alias, every place of the project."""
     if isinstance(target, Catalog):
         project, alias = target._select(place, studio=studio)
         if alias:
-            return project, [alias]
-        entry = target._entry(target.projects.read(), project)
-        return project, sorted(read_config(Path(entry["root"]))["places"])
-    return "", [place] if place else sorted(target.config["places"])
+            return project, alias, [alias]
+        root = Path(target._entry(target.projects.read(), project)["root"]).resolve()
+        game = target._games.get(project)  # an open Game keeps the configuration it started with
+        config = game.config if game is not None and game.root == root else read_config(root)
+        return project, None, sorted(config["places"])
+    return "", place or None, [place] if place else sorted(target.config["places"])
 
 
 def call_plan(target, message):
@@ -5483,7 +5508,7 @@ def call_plan(target, message):
         params = message["params"]
         return mcp_lanes.plan(params["name"], params.get("arguments", {}), functools.partial(lane_places, target))
     except Exception:  # the call itself says what is wrong with it
-        return mcp_lanes.Plan(after=mcp_lanes.UNRESOLVED, holds=mcp_lanes.UNRESOLVED)
+        return mcp_lanes.LOST
 
 
 def answer_requests(game, inbox, send):
@@ -5516,6 +5541,9 @@ def answer_requests(game, inbox, send):
             run(message, ticket)
         if ticket.free and waits_for_play(message):
             # A launch or a poll keeps its place in line until it answers or starts to wait for its report.
+            ticket.done.wait()
+        elif ticket.plan.barrier and ticket.plan.project is None:
+            # setup can add the project or place that the next call names, so nothing is routed before it ends.
             ticket.done.wait()
     lanes.drain()
 

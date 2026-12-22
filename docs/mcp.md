@@ -153,7 +153,7 @@ Send independent calls at once. Replies carry the request ID and can arrive in a
 | Edits to one place | One at a time, in the order sent. Other places and games do not wait |
 | `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection |
 | `studio` open, save and close, `live_luau` that writes, `checkpoint` | Also after a `wait_synced` already running for that place |
-| `setup`, `update` | Alone: `setup` in the whole server, `update` in its project |
+| `setup`, `update` | Alone: `setup` in the whole server, `update` in its project. No later request is read until `setup` ends |
 
 A read sent beside a write may answer first. To read the result of a write, wait for its reply. Cancelling a call that is still in line removes it and nothing is sent. A `studio_call` compares two window lists before acting: memory and other readings may differ, but another ID, place, process, name or Play state still refuses it with `Studio session changed`.
 
