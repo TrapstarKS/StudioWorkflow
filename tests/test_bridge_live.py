@@ -385,7 +385,6 @@ class SaveTiming(LiveCase):
         self.assertEqual(self.post("/heartbeat")["operations"], [])
 
 
-@unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")
 class Summary(LiveCase):
     """The status reads every script again only after a write to the inventory."""
 
@@ -446,6 +445,7 @@ class Summary(LiveCase):
         self.assertEqual([self.counted()[1] for _ in range(2)], [1, 1])
 
 
+@unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")
 class Folders(LiveCase):
     def test_a_save_in_a_subfolder_wakes_the_bridge(self):
         self.open()
