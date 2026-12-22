@@ -97,25 +97,27 @@ class Selection(Fixture):
                           VALUES('job','main','session','Example.luau','instance','old','new',?,?)""",
                        (state, time.time()))
 
-    def test_possible_write_blocks_both_transitions(self):
+    def test_possible_write_keeps_python_serving_in_both_directions(self):
         with patch.object(supervisor, "_register") as register, patch.object(supervisor, "_run_python") as python:
             for state in ("queued", "delivered", "uncertain", "applied"):
-                with self.subTest(state=state):
-                    self.pending(state)
-                    with self.assertRaises(supervisor.StartupError):
+                for target in ("rust", "python"):
+                    with self.subTest(state=state, target=target):
+                        if target == "python":
+                            supervisor._transition(self.ws, "rust", 0)
+                        self.ws.config["core"] = target
+                        self.pending(state)
+                        with self.ws.connect() as db:
+                            original = tuple(db.execute("SELECT * FROM operations").fetchone())
+                        python.reset_mock()
                         supervisor.run(self.ws)
-                    self.assertEqual(supervisor.core_status(self.ws)["reason"], "edits_pending")
-                    register.assert_not_called()
-                    with self.ws.connect() as db:
-                        self.assertEqual(db.execute("SELECT state FROM operations").fetchone()[0], state)
-                        db.execute("DELETE FROM operations")
-            supervisor.run(self.ws)
-            self.pending("uncertain")
-            self.ws.config["core"] = "python"
-            with self.assertRaises(supervisor.StartupError):
-                supervisor.run(self.ws)
-            self.assertEqual(supervisor.core_status(self.ws)["core"], "rust")
-            python.assert_not_called()
+                        status = supervisor.core_status(self.ws)
+                        self.assertEqual(status["core"], "python")
+                        self.assertEqual(status["reason"], "edits_pending" if target == "rust" else None)
+                        register.assert_not_called()
+                        python.assert_called_once_with(self.ws, stopped=None)
+                        with self.ws.connect() as db:
+                            self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM operations")], [original])
+                            db.execute("DELETE FROM operations")
 
     def test_concurrent_callers_start_exactly_one_launcher(self):
         barrier = threading.Barrier(2)

@@ -635,10 +635,9 @@ def _record_core(workspace, core, failures, reason=None, *, started=None):
 
 def _transition(workspace, core, failures, reason=None):
     """Change owner only under the transport lock and an exclusive writer reservation."""
-    with _safe_file(workspace.state / "bridge.lock").open("a+b") as lock:
-        lock_file(lock, blocking=False)
-        with _safe_file(workspace.state / "core-helper.lock").open("a+b") as helper:
-            lock_file(helper, blocking=False)
+    with _election(workspace.state / "bridge.lock", time.monotonic() + 0.25), \
+            _safe_file(workspace.state / "core-helper.lock").open("a+b") as helper:
+        lock_file(helper, blocking=False)
         previous = core_status(workspace)
         if previous["reason"] == "runtime_unverified":
             raise StartupError("Cannot confirm the previous bridge owner")
@@ -646,12 +645,14 @@ def _transition(workspace, core, failures, reason=None):
             path = _safe_file(workspace.state / "index.sqlite3")
             with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.25)) as db:
                 db.execute("BEGIN IMMEDIATE")
-                if _pending(db):
+                # Python must be able to reopen the index to reconcile uncertain deliveries.
+                if core == "rust" and _pending(db):
                     _record_core(workspace, previous["core"], failures, "edits_pending")
-                    raise StartupError("Bridge switch refused: pending or uncertain edits")
+                    return previous["core"]
                 _record_core(workspace, core, failures, reason)
         else:
             _record_core(workspace, core, failures, reason)
+        return core
 
 
 def _startup_failures(workspace, previous):
@@ -678,10 +679,8 @@ def _select_core(workspace):
         _transition(workspace, "python", 0)
         return "python"
     failures = _startup_failures(workspace, previous)
-    if previous["core"] == "rust" and previous["reason"] == "edits_pending":
-        failures = 0  # Try the same owner while switching is unsafe.
-    if failures < 3:
-        _transition(workspace, "rust", failures)
+    if failures < 3 and _transition(workspace, "rust", failures) == "python":
+        return "python"
     while failures < 3:
         started = time.time()
         try:
@@ -823,7 +822,8 @@ class _SharedStudio:
 
 def studio_proxy(workspace, timeout=120):
     """Return an unopened StudioMCP client. A shared client never switches broker mid-session."""
-    if workspace.config.get("core") == "rust" and core_status(workspace)["reason"] != "rust_fallback":
+    if workspace.config.get("core") == "rust" and core_status(workspace)["reason"] not in (
+            "rust_fallback", "edits_pending"):
         return _SharedStudio(timeout)
     from .studio import StudioMCP, studio_mcp_command
     command = studio_mcp_command()
