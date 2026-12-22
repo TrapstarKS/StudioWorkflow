@@ -172,17 +172,31 @@ class Selection(Fixture):
 
 
 class ResourceBudget(Fixture):
+    def test_five_default_plays_can_start_together_with_zero_budget_wait(self):
+        start = threading.Barrier(5)
+        reserved = threading.Barrier(5)
+
+        def play():
+            start.wait(timeout=5)
+            with supervisor.play_slot(timeout=0):
+                reserved.wait(timeout=5)
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(play) for _ in range(5)]
+            for future in futures:
+                future.result(timeout=10)
+
     def test_each_dimension_and_slot_count_are_enforced_across_callers(self):
-        with supervisor.play_slot(gpu=2):
+        with supervisor.play_slot(gpu=5):
             with self.assertRaises(TimeoutError), supervisor.play_slot():
                 self.fail("GPU budget exceeded")
             with supervisor.play_slot(gpu=0):
                 pass
-        for cost in ({"memory_mb": 16384}, {"cpu": 6}):
+        for cost in ({"memory_mb": 20480}, {"cpu": 10}):
             with supervisor.play_slot(**cost), self.assertRaises(TimeoutError), supervisor.play_slot():
                 self.fail("Resource budget exceeded")
         with ExitStack() as slots:
-            for _ in range(3):
+            for _ in range(5):
                 slots.enter_context(supervisor.play_slot(100, 1, 0))
             with self.assertRaises(TimeoutError), supervisor.play_slot(100, 1, 0):
                 self.fail("Slot count exceeded")
