@@ -118,11 +118,17 @@ class WaitTests(BridgeCase):
         self.assertEqual(result["state"], "pending")
 
     def test_play_answers_at_once(self):
-        self.answers = [reply(item("A.luau", "waiting"), state="play")]
-        started = time.monotonic()
-        result = self.wait(timeout=30)
-        self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual((result["state"], result["blocked_by"]), ("pending", "play"))
+        playing = reply(item("A.luau", "waiting"), state="play")
+        # The place entered Play before its first complete inventory.
+        early = {**playing, "state": "refreshing",
+                 "reason": "Studio is playing. Return to Edit mode for a fresh snapshot"}
+        for answer in (playing, early):
+            with self.subTest(state=answer["state"]):
+                self.answers = [answer]
+                started = time.monotonic()
+                result = self.wait(timeout=30)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertEqual((result["state"], result["blocked_by"]), ("pending", "play"))
 
     def test_an_uncertain_delivery_is_named_and_not_sent_again(self):
         self.answers = [reply(item("A.luau", "blocked", operation_id="op", detail="Delivery is uncertain"))]

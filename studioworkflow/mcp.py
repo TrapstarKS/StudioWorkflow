@@ -2300,7 +2300,7 @@ def wait_synced(game, a, place, paths):
         waited = round(time.monotonic() - started, 1)
         if answered is not None:
             answer, trusted = answered
-            playing = answer.get("state") == "play"
+            playing = mcp_bridge.in_play(answer)
             files = answer["files"]
             if not trusted:  # the editor changed hands, so what it confirmed no longer counts
                 files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
@@ -2457,7 +2457,7 @@ def poll_synced(game, a, place, paths, grace):
                     state = generation.state if generation.state in ("play", "refreshing") else "offline"
                     sync = {"state": state, "reason": edit_owner.WAIT}
         # Nothing is sent during Play, so make one pass instead of waiting out the timeout.
-        playing = sync.get("state") == "play" or "playing" in str(sync.get("reason") or "")
+        playing = mcp_bridge.in_play(sync)
         offline = None
         if not busy and len(results) < len(paths) and not playing:
             # Without a running bridge and a live sync nothing is delivered. Say so rather than wait out the timeout.

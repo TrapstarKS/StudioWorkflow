@@ -69,6 +69,12 @@ def _valid(answer, place, paths):
             and [item.get("path") for item in files] == paths)
 
 
+def in_play(readiness):
+    """Whether the editor is in Play. Before the first complete inventory the state reads refreshing and only the
+    reason says so."""
+    return readiness.get("state") == "play" or "playing" in str(readiness.get("reason") or "")
+
+
 def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
     """The bridge's last answer about these files and whether the editor behind it still holds the place, or None when
     this bridge has no /wait or stopped answering. It writes nothing in the place, so the older way can take over at
@@ -92,7 +98,7 @@ def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
         final = answer["done"] and trusted
         if final and now - started < grace:
             final = not any(item["state"] == "waiting_for_editor" for item in answer["files"])
-        if final or answer.get("state") == "play" or now >= deadline or calls.gave_up():
+        if final or in_play(answer) or now >= deadline or calls.gave_up():
             return answer, trusted
         if answer["done"]:  # /wait would answer the same at once
             time.sleep(min(next(pauses), max(0, deadline - now)))
