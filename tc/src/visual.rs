@@ -302,6 +302,18 @@ fn compact_missing(missing: &mut Value) {
     }
 }
 
+fn asset_cutoff(
+    now: Instant, deadline: Instant, asked: Option<Duration>, later_video: bool, previous: Option<&Value>,
+) -> Instant {
+    let reserve = Duration::from_millis(250);
+    let stalled = later_video && previous.is_some_and(|shot| {
+        shot["assets_pending"].as_u64().unwrap_or(0) > 0 || shot["ui_pending"].as_u64().unwrap_or(0) > 0
+            || shot["fonts_pending"] == true
+    });
+    let ms = if stalled { 32 } else if later_video { 250 } else { 1800 };
+    now + asked.unwrap_or(Duration::from_millis(ms)).min(deadline.saturating_duration_since(now).saturating_sub(reserve))
+}
+
 pub struct Session {
     pub shots: Vec<Value>,
     journal: Option<progress::Journal>,
@@ -395,8 +407,6 @@ impl Session {
         } else {
             vec![]
         };
-        let frame_budget = Duration::from_millis(250);
-        let budget = if video_tick.is_some() && round > 0 { frame_budget } else { Duration::from_millis(1800) };
         let wait = spec.wait_assets.filter(|_| round == 0);
         let video_time = if self.recording.is_some() { time } else { None };
         let frame = self.frames + 1;
@@ -420,9 +430,7 @@ impl Session {
             let init = start.elapsed().as_millis();
             let gpu = self.gpu.as_mut().unwrap();
             let until = *cutoff.get_or_insert_with(|| {
-                let now = Instant::now();
-                let remaining = self.deadline.saturating_duration_since(now);
-                now + wait.unwrap_or(budget).min(remaining.saturating_sub(frame_budget))
+                asset_cutoff(Instant::now(), self.deadline, wait, video_tick.is_some() && round > 0, self.shots.last())
             });
             gpu.begin();
             gpu.guis.collect(doc);
@@ -471,9 +479,13 @@ impl Session {
             if let Some(previous) = self.shots.last()
                 && missing["assets"].is_object()
                 && let Some(first) = previous["missing"]["assets_from_frame"].as_u64().or_else(|| previous["frame"].as_u64())
-                && let Some(source) = self.shots.get(first.saturating_sub(1) as usize)
+                && let Ok(at) = self.shots.binary_search_by_key(&first, |shot| shot["frame"].as_u64().unwrap_or(0))
+                && let Some(source) = self.shots.get(at)
                 && missing["assets"] == source["missing"]["assets"]
             {
+                if missing["assets"].as_object().is_some_and(|kinds| kinds.keys().all(|k| k == "hud")) {
+                    missing["hud_only"] = json!(true);
+                }
                 missing.as_object_mut().unwrap().remove("assets");
                 missing["assets_from_frame"] = json!(first);
             }
@@ -681,6 +693,10 @@ fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> 
     Some(changed)
 }
 
+fn rebuild(builds: usize, initial: usize, here: usize, fitted: bool) -> bool {
+    builds < 4 && (fitted || here > initial || builds == 1 && initial > 0)
+}
+
 struct Gpu {
     generation: Arc<kiu_render::HeadlessGpu>,
     manifest: Option<scene::Manifest>,
@@ -753,7 +769,7 @@ impl Gpu {
             .unwrap_or_else(|| Arc::new(kiu_csg::CsgStore::new(cache.join("csg"))));
         let ctx = egui::Context::default();
         let wake = ready::Wake::default();
-        wake.attach(&meshes, &textures, &csg, &ctx);
+        wake.attach(&meshes, &textures, &csg, gui.images());
         Ok(Self {
             generation,
             manifest: None,
@@ -887,8 +903,13 @@ impl Gpu {
 
         let materials = scene::uses_2022_materials(&doc.dom);
         let mut final_build = false;
+        let mut builds = 0;
         let (mut b, lacking, status, maps, samples) = loop {
-            let before = self.generations();
+            builds += 1;
+            let fit = self.manifest.as_ref().is_some_and(|manifest| manifest.visible().any(|item|
+                matches!(item.need, scene::Need::Fit(_)) && matches!(item.state, scene::NeedState::Requested)
+            ));
+            let before_fit = kiu_render::layered::generation();
             key.made = self.made();
             let mut lacking = assets::Lacking::in_view(view);
             let b = self.build(doc, &mut lacking);
@@ -896,6 +917,7 @@ impl Gpu {
             let mut maps = [samples.len(), usize::from(!b.terrain.indices.is_empty())];
             let mut sampled: Option<Generations> = None;
             let mut status = assets::Status::default();
+            let mut initial = None;
             let (_, waited) = self.wake.clone().settle(until, || {
                 let now = self.generations();
                 if sampled != Some(now) {
@@ -908,17 +930,17 @@ impl Gpu {
                         }
                     }
                     status = self.status(&lacking);
+                    initial.get_or_insert(status.here);
                     self.settled = now;
                     sampled = Some(now);
                 }
-                let fitting = b.loading > 0 && kiu_render::layered::pending() > 0;
+                let fitting = fit && before_fit == now[3] && kiu_render::layered::pending() > 0;
                 ((), status.coming > 0 || maps != [0, 0] || fitting)
             });
             self.waited += waited;
             // Coalesce the whole wave. A texture behind a mesh can start a new one.
-            let arrived = status.here > 0 && before[..3] != self.settled[..3];
-            let fitted = b.loading > 0 && before[3] != self.settled[3];
-            if final_build || !(arrived || fitted) {
+            let fitted = fit && before_fit != self.settled[3];
+            if final_build || !rebuild(builds, initial.unwrap_or(0), status.here, fitted) {
                 break (b, lacking, status, maps, samples);
             }
             final_build = Instant::now() >= until;
@@ -1500,6 +1522,35 @@ mod tests {
         // A crop away from the icon names none.
         let corner = Shot::parse(&json!({"region":[400, 250, 100, 100]})).unwrap();
         assert!(named(&ctx, &mut hud, &doc, container, &corner).is_empty());
+    }
+
+    #[test]
+    fn rebuilds_require_new_visible_results_and_stop_at_four() {
+        assert!(!rebuild(1, 0, 0, false));
+        assert!(rebuild(1, 1, 1, false));
+        assert!(!rebuild(2, 1, 1, false));
+        assert!(rebuild(2, 1, 2, false));
+        assert!(rebuild(3, 1, 1, true));
+        assert!(!rebuild(4, 1, 2, true));
+    }
+
+    #[test]
+    fn only_stalled_video_frames_shorten_the_default_wait() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let ample = after(60_000);
+        assert_eq!(asset_cutoff(start, ample, None, false, None), after(1800));
+        assert_eq!(asset_cutoff(start, ample, None, true, None), after(250));
+        for previous in [json!({"ui_pending":2}), json!({"assets_pending":1}), json!({"fonts_pending":true})] {
+            assert_eq!(asset_cutoff(start, ample, None, true, Some(&previous)), after(32));
+            assert_eq!(asset_cutoff(start, ample, None, false, Some(&previous)), after(1800));
+        }
+        for ms in [500, 2000, 30_000] {
+            let wait = Some(Duration::from_millis(ms));
+            assert_eq!(asset_cutoff(start, ample, wait, false, None), after(ms));
+            assert_eq!(asset_cutoff(start, after(400), wait, false, None), after(150));
+            assert_eq!(asset_cutoff(start, after(200), wait, false, None), start);
+        }
     }
 
     #[test]

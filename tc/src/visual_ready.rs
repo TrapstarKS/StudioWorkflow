@@ -30,7 +30,7 @@ fn shared_events(wake: &Wake) {
 impl Wake {
     pub(super) fn attach(
         &self, meshes: &kiu_mesh::MeshStore, textures: &kiu_texture::TextureStore,
-        csg: &kiu_csg::CsgStore, ctx: &egui::Context,
+        csg: &kiu_csg::CsgStore, images: &kiu_gui2d::ImageStore,
     ) {
         let notify = || {
             let wake = self.clone();
@@ -40,14 +40,7 @@ impl Wake {
         textures.set_on_ready(notify());
         csg.set_on_ready(notify());
         shared_events(self);
-        let repaint = notify();
-        let owner = std::thread::current().id();
-        ctx.set_repaint_observer(move |request| {
-            // Uploads queued for the next GUI pass and completed background image loads.
-            if request.delay == Duration::from_nanos(1) || std::thread::current().id() != owner {
-                repaint();
-            }
-        });
+        images.set_on_ready(notify());
     }
 
     fn signal(&self) {

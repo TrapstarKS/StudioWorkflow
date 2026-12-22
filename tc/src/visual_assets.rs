@@ -92,11 +92,20 @@ impl Status {
 /// The world and several embedded views can all use the same resource.
 pub(super) fn normalize(missing: &mut Value) {
     let Some(kinds) = missing.get_mut("assets").and_then(Value::as_object_mut) else { return };
+    let mut remaining = MAX_TRACKED;
+    let mut omitted = 0;
     for groups in kinds.values_mut().filter_map(Value::as_object_mut) {
         for ids in groups.values_mut().filter_map(Value::as_array_mut) {
             ids.sort_unstable_by_key(Value::as_u64);
             ids.dedup();
+            omitted += ids.len().saturating_sub(remaining);
+            ids.truncate(remaining);
+            remaining -= ids.len();
         }
+    }
+    if omitted != 0 {
+        missing["tracking_limit"] = json!(true);
+        missing["assets_omitted"] = json!(omitted);
     }
 }
 
@@ -182,7 +191,7 @@ fn known(key: u64) -> Option<&'static str> {
     super::super::asset_state(key)
 }
 
-/// Keep the full ID list, but bound instance paths repeated in a video report.
+/// Bound instance paths repeated in a video report.
 pub(super) fn missing_scene(
     doc: &Doc, items: &[scene::NeedItem], missing: &mut Value, video: bool,
 ) {
@@ -191,7 +200,9 @@ pub(super) fn missing_scene(
     let mut fitting = Vec::new();
     for item in items {
         let Some((kind, id)) = item.need.asset() else {
-            fitting.push(place(doc, item.owner));
+            if fitting.len() < MAX_ROWS {
+                fitting.push(place(doc, item.owner));
+            }
             continue;
         };
         let state = match &item.state {
@@ -646,6 +657,63 @@ mod tests {
         assert!(shown_images(&doc, &absolute, Rect::from_min_max(egui::pos2(400., 0.), egui::pos2(500., 50.))).is_empty());
         doc.set_prop(inside, "Name", Some(Variant::String("A\nB".into())));
         assert_eq!(place(&doc, inside), "Hud.Panel.A B");
+    }
+
+    #[test]
+    fn missing_ids_are_bounded_after_deduplication() {
+        let mut missing = json!({"assets":{"mesh":{"pending": (1..=MAX_TRACKED + 2).collect::<Vec<_>>()}}});
+        missing["assets"]["mesh"]["pending"].as_array_mut().unwrap().push(json!(1));
+        normalize(&mut missing);
+        assert_eq!(missing["assets"]["mesh"]["pending"].as_array().unwrap().len(), MAX_TRACKED);
+        assert_eq!(missing["tracking_limit"], true);
+        assert_eq!(missing["assets_omitted"], 2);
+    }
+
+    #[test]
+    fn denied_image_and_pending_image_outside_crop_do_not_hold_the_picture() {
+        use kiu_engine::assets::*;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+        struct Deny(Mutex<mpsc::Receiver<()>>);
+        impl AssetSource for Deny {
+            fn fetch(&self, request: AssetRequest, deadline: Instant) -> AssetBytes {
+                if request.key.id == 12 {
+                    let _ = self.0.lock().unwrap().recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+                Err(AssetFailure::Permanent { status: 403 })
+            }
+        }
+        let scope = AssetScope { workspace: [1; 32], account_id: 1, place_id: 0, universe_id: 0 };
+        let budget = AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 };
+        let pool = AssetStores::new(scope, std::env::temp_dir(), budget);
+        let (done, blocked) = mpsc::channel();
+        let run = pool.begin(scope, Some(Arc::new(Deny(Mutex::new(blocked))))).unwrap();
+        let textures = &run.stores().textures;
+        let (send, receive) = mpsc::channel();
+        textures.set_on_ready(move || { let _ = send.send(()); });
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let gui = doc.insert_builder(kiu_core::InstanceBuilder::new("ScreenGui"), doc.root());
+        let mut absolute = HashMap::new();
+        for (id, x) in [(11, 0.), (12, 40.)] {
+            let image = Variant::Content(rbx_types::Content::from_uri(format!("rbxassetid://{id}")));
+            let label = kiu_core::InstanceBuilder::new("ImageLabel").with_property("ImageContent", image);
+            let rect = Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(8., 8.));
+            absolute.insert(doc.insert_builder(label, gui), rect);
+        }
+        let _ = textures.request(11);
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(texture_fate(textures, 11), Fate::Lost(_)));
+        let _ = textures.request(12);
+        let crop = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20., 20.));
+        let shown = shown_images(&doc, &absolute, crop).into_keys().collect::<Vec<_>>();
+        assert_eq!(shown, [11]);
+        assert!(held(&doc, &absolute, textures, 2, &[11, 12]));
+        let wake = super::super::ready::Wake::default();
+        let (_, waited) = wake.settle(Instant::now() + Duration::from_secs(2), || {
+            ((), held(&doc, &absolute, textures, 2, &shown))
+        });
+        assert_eq!(waited, Duration::ZERO);
+        done.send(()).unwrap();
     }
 
     #[test]

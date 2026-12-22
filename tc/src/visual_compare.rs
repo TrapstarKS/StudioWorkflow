@@ -232,7 +232,8 @@ struct Frame {
 }
 
 pub(super) fn world_ready(missing: &Value) -> bool {
-    if missing.get("assets").is_some() || missing.get("assets_from_frame").is_some()
+    if missing["assets"].as_object().is_some_and(|kinds| kinds.keys().any(|k| k != "hud"))
+        || (missing.get("assets_from_frame").is_some() && missing["hud_only"] != true)
         || missing.get("fitting").is_some() || missing["tracking_limit"] == true
     {
         return false;
