@@ -1305,10 +1305,12 @@ class Workspace(LiveSync):
                                   (operation["place"], operation["path"])).fetchone()
         identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?",
                                       (operation["place"], operation["path"])).fetchone()
-        same_identity = not identity or (identity["session"] == operation["session"] and identity["instance_id"] == operation["instance_id"])
+        # A new epoch clears the session of a duplicate name. The base still advances, and the name stays unowned.
+        session = identity["session"] if identity else operation["session"]
+        same_identity = not identity or (session in ("", operation["session"]) and identity["instance_id"] == operation["instance_id"])
         if not external_unchanged and same_identity and base and base["source"] in (operation["baseline"], operation["source"]):
             self.set_file_base(connection, operation["place"], operation["path"], operation["source"],
-                               operation["session"], operation["instance_id"])
+                               session, operation["instance_id"])
             # A newer edit stored meanwhile was written on top of this one, not against another's change. Shared
             # source never was in the file, so an edit stored over it stays a conflict.
             if operation["local_base_hash"] in (None, operation["source_hash"]):
