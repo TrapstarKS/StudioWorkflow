@@ -15,6 +15,8 @@ mod perf;
 pub mod replication;
 #[path = "visual.rs"]
 mod visual;
+#[path = "visual_avatar.rs"]
+pub(crate) mod avatar;
 #[path = "video.rs"]
 mod video;
 
@@ -2687,9 +2689,9 @@ impl<'a> Run<'a> {
         match &step.action {
             Action::Capture(spec) => {
                 let now = self.now();
-                let doc = self.shared.model.read();
                 let tick = step.video.map(|_| self.frames);
-                match self.visual.as_mut().unwrap().capture(doc.active(), spec, index + 1, round, Some((&self.shared, now)), tick) {
+                let source = visual::Source::Play(&self.shared, &self.engine, now);
+                match self.visual.as_mut().unwrap().capture(source, spec, index + 1, round, tick) {
                     Ok(frame) => Outcome { value: Some(frame), ..Outcome::done() },
                     Err(error) => Outcome::fail(error),
                 }
@@ -3026,11 +3028,17 @@ pub(crate) fn shared(doc: Doc, stores: Option<&Arc<AssetStores>>, drawing: bool)
     })
 }
 
+struct Media<'a> {
+    stores: Option<&'a Arc<AssetStores>>,
+    identity: Option<PlayIdentity>,
+}
+
 fn play_once(
     plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage, assets_failed: &dyn Fn() -> bool,
-    stores: Option<&Arc<AssetStores>>,
+    media: &Media<'_>,
 ) -> Result<Played, String> {
     let startup = Instant::now();
+    let stores = media.stores;
     let shared = shared(doc, stores, plan.output.is_some());
     {
         let mut settings = shared.settings.lock();
@@ -3054,6 +3062,7 @@ fn play_once(
     let engine = Engine::start(shared.clone());
     let extra_players = stage.players[1..].iter().map(|p| PlayIdentity { user_id: p.user_id, name: p.name.clone(), display_name: p.name.clone(), avatar: None }).collect();
     engine.play_with(PlayOptions {
+        identity: media.identity.clone(),
         local_data: true,
         datastore_dir: Some(data_dir.join("datastores")),
         simulated_clock: true,
@@ -3064,6 +3073,7 @@ fn play_once(
     let play_ms = startup.elapsed().as_millis();
     let mut visual = plan.session(device, startup);
     if let Some(session) = &mut visual {
+        session.avatar = media.identity.as_ref().and_then(|id| id.avatar.clone()).map(avatar::Camera::new);
         session.incomplete_assets = assets_failed();
         session.warm_hud(&shared);
     }
@@ -3521,13 +3531,14 @@ pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: 
 /// asset the host answers for itself has failed so far: it is asked as the run goes.
 pub(crate) fn scripted_with(
     request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool,
-    stores: Option<&Arc<AssetStores>>,
+    active: Option<avatar::Session<'_>>,
 ) -> Result<Value, String> {
     if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
     let plan = Plan::parse(request, stage.players.len())?;
     let started = Instant::now();
+    let stores = active.as_ref().map(|session| session.run.stores());
     if plan.edit {
         let mut report = plan.inspect(&load()?, started, assets_failed, stores)?;
         if request.get("asset_auth").is_none() {
@@ -3538,6 +3549,9 @@ pub(crate) fn scripted_with(
         }
         return Ok(report);
     }
+    let local = &stage.players[0];
+    let identity = active.as_ref().and_then(|run| run.appearance(&local.name, local.user_id));
+    let media = Media { stores, identity };
     let mut load_ms = 0;
     // one run per device, all from the same saves: the first on the data folder, the rest on copies
     // taken before it
@@ -3553,7 +3567,7 @@ pub(crate) fn scripted_with(
         }
         let doc = load()?;
         load_ms = started.elapsed().as_millis();
-        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, stores)?);
+        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, &media)?);
     }
     let mut report = if let [only] = runs.as_mut_slice() {
         run_json(&plan, only, stage)
@@ -3659,7 +3673,7 @@ impl Plan {
         for (i, step) in self.steps.iter().enumerate() {
             let Action::Capture(spec) = &step.action else {unreachable!()};
             for round in 0..step.times {
-                if let Err(error) = session.capture(doc, spec, i + 1, round, None, None) {
+                if let Err(error) = session.capture(visual::Source::Edit(doc), spec, i + 1, round, None) {
                     failed = Some(i+1);
                     reason = error;
                     break;
@@ -4395,7 +4409,8 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, None);
+        let media = Media { stores: None, identity: None };
+        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, &media);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());
         let mut played = result.unwrap();

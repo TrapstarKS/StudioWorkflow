@@ -334,12 +334,19 @@ fn asset_cutoff(
     now + asked.unwrap_or(Duration::from_millis(ms)).min(deadline.saturating_duration_since(now).saturating_sub(reserve))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Edit(&'a Doc),
+    Play(&'a kiu_engine::Shared, &'a kiu_engine::Engine, f64),
+}
+
 pub struct Session {
     pub shots: Vec<Value>,
     journal: Option<progress::Journal>,
     pub frames: u32,
     pub(super) incomplete_assets: bool,
     pub(super) recording: Option<video::Recording>,
+    pub(super) avatar: Option<super::avatar::Camera>,
     pixels: Vec<u8>,
     size: [u32; 2],
     insets: [f32; 4],
@@ -360,6 +367,7 @@ impl Session {
             frames: 0,
             incomplete_assets: false,
             recording: None,
+            avatar: None,
             pixels: Vec::new(),
             size,
             insets,
@@ -407,11 +415,13 @@ impl Session {
         self.journal.as_ref().map(progress::Journal::status)
     }
 
-    pub fn capture(
-        &mut self, doc: &Doc, spec: &Shot, step: usize, round: u32, play: Option<(&kiu_engine::Shared, f64)>,
-        video_tick: Option<u64>,
+    pub(super) fn capture(
+        &mut self, source: Source<'_>, spec: &Shot, step: usize, round: u32, video_tick: Option<u64>,
     ) -> Result<Value, String> {
-        let time = play.map(|(_, t)| t);
+        let (shared, time) = match source {
+            Source::Play(shared, _, time) => (Some(shared), Some(time)),
+            Source::Edit(_) => (None, None),
+        };
         let start = Instant::now();
         if start >= self.deadline {
             return Err("real_seconds expired before capture".into());
@@ -423,27 +433,24 @@ impl Session {
         let [w, h] = self.size;
 
         let size = spec.scaled_size(self.size)?;
-        let cam = spec.camera(doc, size[0] as f32 / size[1] as f32)?;
+        let aspect = size[0] as f32 / size[1] as f32;
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
         let hud = spec.hud.unwrap_or(time.is_some());
-        let containers = if hud {
-            vec![player_gui(doc).ok_or("HUD needs PlayerGui in Play")?]
-        } else {
-            vec![]
-        };
         let wait = spec.wait_assets.filter(|_| round == 0);
         let video_round = video_tick.map(|_| round);
         let video_time = if self.recording.is_some() { time } else { None };
         let frame = self.frames + 1;
         let until = asset_cutoff(start, self.deadline, wait, video_round, self.shots.last());
+        let mut actor = self.avatar.as_mut();
+        let mut outfit = super::avatar::Frame::default();
         let mut retried = false;
         if self.gpu.as_ref().is_some_and(|gpu| gpu.generation.is_lost()) {
             self.gpu = None;
         }
-        let (init, build, mut missing, composed) = loop {
+        let (init, build, mut missing, composed, cam) = loop {
             if self.gpu.is_none() {
                 let cache = kiu_mesh::fetch::cache_root();
-                match Gpu::in_cache(self.insets, play.map(|(shared, _)| shared), self.stores.as_deref(), &cache, self.deadline) {
+                match Gpu::in_cache(self.insets, shared, self.stores.as_deref(), &cache, self.deadline) {
                     Ok(gpu) => self.gpu = Some(Box::new(gpu)),
                     Err(kiu_render::GpuError::Lost) if !retried && Instant::now() < self.deadline => {
                         retried = true;
@@ -455,6 +462,38 @@ impl Session {
             let init = start.elapsed().as_millis();
             let gpu = self.gpu.as_mut().unwrap();
             gpu.begin();
+            if let (Some(avatar), Source::Play(shared, engine, _)) = (actor.take(), source) {
+                let visible = {
+                    let model = shared.model.read();
+                    let doc = model.active();
+                    let cam = spec.camera(doc, aspect)?;
+                    let visible = super::avatar::visible(doc, kiu_render::ViewportCull::for_camera(&cam, size));
+                    if visible && !avatar.load.settled() {
+                        gpu.visible(doc, &cam, size, Instant::now());
+                    }
+                    visible
+                };
+                // step(0) needs a write lock. It consumes arrivals without advancing game time.
+                if visible {
+                    outfit = avatar.frame(|load| {
+                        gpu.wake.settle(until, || ((), !load.settled()));
+                    }, || engine.step(0))?;
+                }
+            }
+            let model;
+            let doc = match source {
+                Source::Edit(doc) => doc,
+                Source::Play(shared, _, _) => {
+                    model = shared.model.read();
+                    model.active()
+                }
+            };
+            let cam = spec.camera(doc, aspect)?;
+            let containers = if hud {
+                vec![player_gui(doc).ok_or("HUD needs PlayerGui in Play")?]
+            } else {
+                vec![]
+            };
             gpu.guis.collect(doc);
             if gpu.guis.count() > 0 {
                 gpu.world_frames = gpu.frames.in_world(doc, &cam, size, video_tick.is_some());
@@ -504,7 +543,7 @@ impl Session {
                         Ok((gpu, pixels)) => {
                             self.gpu = Some(gpu);
                             self.pixels = pixels;
-                            break (init, build, missing, composed);
+                            break (init, build, missing, composed, cam);
                         }
                         Err(error) => error,
                     }
@@ -523,6 +562,7 @@ impl Session {
         let Composed { region, loading, held, fonts_pending, missing_visible, omitted, hud_assets } = composed;
         gpu.frames.append_ids(&mut missing);
         hud_assets.append_ids(&mut missing);
+        outfit.report(&mut missing);
         assets::normalize(&mut missing);
         if self.recording.is_some() {
             compact_missing(&mut missing);
@@ -566,7 +606,7 @@ impl Session {
         let mut info = json!({"path":path,"width":width,"height":height,"origin":[x,y],"frame":self.frames,"game_time":time,
             "ms":{"init":init,"scene":build-init,"draw_read":read-build,"png":elapsed-read,"total":elapsed},
             "missing":missing,"ui_pending":loading,"fonts_pending":fonts_pending,
-            "assets_pending":gpu.awaiting + gpu.frames.coming,"sky_missing":gpu.sky_missing,
+            "assets_pending":gpu.awaiting + gpu.frames.coming + usize::from(outfit.pending),"sky_missing":gpu.sky_missing,
             "run":compare::run_id(&self.dir)});
         let undrawn = gpu.frames.not_rendered + gpu.world_frames;
         if gpu.frames.drawn + undrawn > 0 {
@@ -581,8 +621,8 @@ impl Session {
         }
         if wait.is_some() {
             // Only a wait the capture asked for is reported: it ends early once nothing can still arrive.
-            info["waited_ms"] = json!(gpu.waited.as_millis().min(u128::from(u32::MAX)) as u64);
-            info["wait_timed_out"] = json!(gpu.awaiting + gpu.frames.coming > 0 || held || fonts_pending);
+            info["waited_ms"] = json!((gpu.waited + outfit.waited).as_millis().min(u128::from(u32::MAX)) as u64);
+            info["wait_timed_out"] = json!(gpu.awaiting + gpu.frames.coming > 0 || held || fonts_pending || outfit.pending);
         }
         if round == 0 {
             info["complete"] = json!(complete(&info));
@@ -1719,6 +1759,19 @@ mod tests {
         assert!(rebuild(2, 1, 2, false));
         assert!(rebuild(3, 1, 1, true));
         assert!(!rebuild(4, 1, 2, true));
+    }
+
+    #[test]
+    fn a_missing_avatar_keeps_the_world_out_of_comparisons() {
+        let mut missing = json!({"meshes":0,"textures":0,"loading":0,"pending":0});
+        assert!(compare::world_ready(&missing));
+        for reason in ["pending", "unavailable"] {
+            missing["avatar"] = json!(reason);
+            assert!(!compare::world_ready(&missing));
+        }
+        missing.as_object_mut().unwrap().remove("avatar");
+        missing["assets"]["avatar"] = json!({"http_403":[1]});
+        assert!(!compare::world_ready(&missing));
     }
 
     #[test]

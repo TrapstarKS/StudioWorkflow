@@ -876,7 +876,7 @@ mod tests {
         let shot = Shot { from: Some([12., 10., 12.]), at: Some([12., 10., 0.]), ..Default::default() };
         for (index, layer) in ["SurfaceGui", "BillboardGui"].into_iter().enumerate() {
             let (doc, _, _, _) = world_cube(layer);
-            session.capture(&doc, &shot, 1, 0, None, None).unwrap();
+            session.capture(super::super::Source::Edit(&doc), &shot, 1, 0, None).unwrap();
             let info = session.shots.last().unwrap();
             assert_eq!(info["viewport_frames"], 1);
             assert_eq!(info["viewport_frames_not_rendered"], 0);

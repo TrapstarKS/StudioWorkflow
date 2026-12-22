@@ -282,12 +282,17 @@ pub(super) struct Resources {
 
 pub(super) struct Active {
     run: Arc<AssetRun>,
+    account: u64,
     fonts: Option<FontSourceGuard>,
 }
 
 impl Active {
     pub(super) fn stores(&self) -> &Arc<AssetStores> {
         self.run.stores()
+    }
+
+    pub(super) fn session(&self) -> play::avatar::Session<'_> {
+        play::avatar::Session { account: self.account, run: &self.run }
     }
 }
 
@@ -370,7 +375,7 @@ impl Resources {
         });
         let run = Arc::new(pool.begin(scope, source).map_err(|_| "cannot start asset preparation")?);
         let fonts = kiu_gui2d::measure::use_font_source(run.generation(), Arc::new(Fonts(Arc::downgrade(&run))));
-        Ok(Active { run, fonts: Some(fonts) })
+        Ok(Active { run, account, fonts: Some(fonts) })
     }
 }
 
@@ -727,6 +732,7 @@ mod tests {
         let res = &mut worker.resources;
         let permit = || Some(Arc::new(Source(true)) as Arc<dyn AssetSource>);
         let first = res.begin(&file, Some(1), 7, permit()).unwrap();
+        assert_eq!(first.session().account, 7);
         assert!(first.fonts.is_some());
         assert!(res.begin(&file, Some(1), 7, permit()).is_err());
         let pool = res.pool.as_ref().unwrap().1.clone();
@@ -743,6 +749,7 @@ mod tests {
         assert!(res.begin(&file, Some(1), 0, None).is_err());
         assert!(res.begin(&file, Some(1), 7, None).is_err());
         assert!(res.begin(&file, Some(1), 8, permit()).is_err());
+        assert_eq!(res.owner.as_ref().unwrap().principal, 7);
         assert!(res.begin(&file, Some(2), 7, permit()).is_err());
         let second = res.begin(&file, Some(1), 7, Some(Arc::new(Source(false)))).unwrap();
         assert!(second.fonts.is_some());
@@ -751,6 +758,7 @@ mod tests {
         assert_ne!(previous, second.run.generation());
         assert!(matches!(Fonts(Arc::downgrade(&second.run)).fetch(77), Err(FontError::Refused(_))));
         let game = play::shared(doc(), Some(second.stores()), true);
+        assert!(game.avatar.lock().is_none());
         assert!(Arc::ptr_eq(&game.texture_store(), &second.stores().textures));
         assert!(Arc::ptr_eq(&game.anims, &second.stores().anims));
         assert!(!Arc::ptr_eq(&first_game.audio_engine(), &game.audio_engine()));

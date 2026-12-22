@@ -467,7 +467,7 @@ fn play(
             players,
             allow_http,
         };
-        let mut result = play::scripted_with(request, &load, &stage, &assets_failed, stores)?;
+        let mut result = play::scripted_with(request, &load, &stage, &assets_failed, active.as_ref().map(play_serve::Active::session))?;
         drop(active);
         if let Some(live) = &live {
             close_assets(live, &mut result);
@@ -498,6 +498,7 @@ fn play(
         }
         return Ok(result);
     }
+    let identity = active.as_ref().and_then(|run| run.session().appearance(&player.name, player.user_id));
     let shared = play::shared(load()?, stores, false);
     {
         let mut settings = shared.settings.lock();
@@ -508,7 +509,7 @@ fn play(
     }
     let engine = Engine::start(shared.clone());
     let started = Instant::now();
-    engine.play_with(PlayOptions { local_data: true, datastore_dir: Some(datastores.clone()), ..Default::default() })?;
+    engine.play_with(PlayOptions { identity, local_data: true, datastore_dir: Some(datastores.clone()), ..Default::default() })?;
 
     let wrapped = request["probe"].as_str().filter(|p| !p.trim().is_empty()).map(engine::wrap);
     let first = wrapped.as_ref().map(|w| engine.run(&w.code, target, PROBE_CHUNK, Duration::from_secs(30)));
