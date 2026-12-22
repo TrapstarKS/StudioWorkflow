@@ -535,7 +535,7 @@ mod observer {
     }
 
     #[test]
-    fn only_a_join_the_bridge_verified_skips_the_studio_guard() {
+    fn the_bridge_report_belongs_to_one_join_only() {
         let health = json!({"ok":true, "status":{"main":{
             "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
         }}});
@@ -561,6 +561,32 @@ mod observer {
         for now in [102.0, 160.0, 99.0] {
             assert!(!crate::studios_elsewhere(&health, "main", 43, now));
         }
+    }
+
+    fn other_place_report() -> Value {
+        json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true,
+                              "observer_pid":std::process::id(), "studios_checked_at":crate::now()}
+        }}})
+    }
+
+    #[test]
+    fn another_place_in_the_same_universe_vetoes_the_first_rejoin() {
+        let health = other_place_report();
+        let mut open = kiu_net::guard::OpenInStudio::default();
+        open.places.insert(21);
+        open.universes.insert(10);
+        assert!(crate::place_in_studio(&health, "main", 10, 20, || open.clone()));
+        assert!(!crate::place_in_studio(&health, "main", 11, 20, || open));
+    }
+
+    #[test]
+    fn a_studio_opened_after_the_bridge_reply_vetoes_the_ticket() {
+        let health = other_place_report();
+        let mut open = kiu_net::guard::OpenInStudio::default();
+        assert!(!crate::place_in_studio(&health, "main", 10, 20, || open.clone()));
+        open.places.insert(20);
+        assert!(crate::place_in_studio(&health, "main", 10, 20, || open));
     }
 
     /// Plays the part of Roblox while the observer tries to get in. `studio_open` answers each look.

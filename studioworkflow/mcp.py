@@ -1583,7 +1583,7 @@ def connect_locked(game, a):
         code = process.poll()
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
-            hint = {4: "Roblox Studio has this place open. " + edit_owner.WAIT,
+            hint = {4: "Roblox Studio may have this place or another place in its universe open. " + edit_owner.WAIT,
                     2: f"Configuration error; see {log_file}"}.get(code, f"See {log_file}")
             raise ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
         if CALLS.gave_up():
