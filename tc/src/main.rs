@@ -902,12 +902,17 @@ fn active_plugin(health: &Value, alias: &str, place: u64) -> bool {
         && row["heartbeat_age_seconds"].as_f64().is_some_and(|age| age >= 0.0)
 }
 
-/// Every open Studio told its own bridge, seconds before this observer started, that it has another place.
-/// The engine guard can still name a place that a closed Studio had open. The proof is for one process.
-fn studios_elsewhere(health: &Value, alias: &str, pid: u32) -> bool {
+/// The bridge looks at the open Studios for the request that comes right before the join.
+const STUDIOS_CHECK_SECONDS: f64 = 2.0;
+
+/// Every open Studio has just told its own bridge that it has another place. The engine guard can still
+/// name a place that a closed Studio had open. The proof is for one process, and an old one proves nothing:
+/// a Studio may have opened since.
+fn studios_elsewhere(health: &Value, alias: &str, pid: u32, now: f64) -> bool {
     let reconnect = &health["status"][alias]["auto_reconnect"];
     health["ok"] == true && reconnect["state"] == "joining" && reconnect["studio_elsewhere"] == true
         && reconnect["observer_pid"].as_u64() == Some(u64::from(pid))
+        && reconnect["studios_checked_at"].as_f64().is_some_and(|at| (0.0..STUDIOS_CHECK_SECONDS).contains(&(now - at)))
 }
 
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
@@ -964,7 +969,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         }
         let occupied = (!options.take_over || retry > 0) && {
             let health = observer.bridge.health().unwrap_or_default();
-            let verified = retry == 0 && studios_elsewhere(&health, &options.alias, std::process::id());
+            let verified = retry == 0 && studios_elsewhere(&health, &options.alias, std::process::id(), now());
             active_plugin(&health, &options.alias, workspace.place_id)
                 || (!verified
                     && kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()).is_some())

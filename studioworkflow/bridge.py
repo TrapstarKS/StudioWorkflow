@@ -2475,8 +2475,8 @@ class Workspace(LiveSync):
                 result[name]["studio_process"] = {"pid": session["client_pid"], "started": session["client_started"]}
             reconnect = self.reconnect_status.get(name)
             if reconnect is not None:
-                result[name]["auto_reconnect"] = {key: value for key, value in reconnect.copy().items()
-                                                   if key != "next_check_monotonic"}
+                from .bridge_recovery import published
+                result[name]["auto_reconnect"] = published(reconnect)
             if session and not session["session"].startswith("tc") and "plugin_transport_error" in session.keys():
                 if "plugin_version" in session.keys() and _release_version(session["plugin_version"]):
                     result[name]["plugin_version"] = session["plugin_version"]

@@ -537,17 +537,29 @@ mod observer {
     #[test]
     fn only_a_join_the_bridge_verified_skips_the_studio_guard() {
         let health = json!({"ok":true, "status":{"main":{
-            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43}
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
         }}});
-        assert!(crate::studios_elsewhere(&health, "main", 43));
-        assert!(!crate::studios_elsewhere(&health, "main", 44));
-        assert!(!crate::studios_elsewhere(&health, "other", 43));
-        assert!(!crate::studios_elsewhere(&Value::Null, "main", 43));
+        assert!(crate::studios_elsewhere(&health, "main", 43, 100.5));
+        assert!(!crate::studios_elsewhere(&health, "main", 44, 100.5));
+        assert!(!crate::studios_elsewhere(&health, "other", 43, 100.5));
+        assert!(!crate::studios_elsewhere(&Value::Null, "main", 43, 100.5));
         for (field, value) in [("state", json!("connected")), ("studio_elsewhere", json!(false)),
-                               ("studio_elsewhere", Value::Null), ("observer_pid", Value::Null)] {
+                               ("studio_elsewhere", Value::Null), ("observer_pid", Value::Null),
+                               ("studios_checked_at", Value::Null), ("studios_checked_at", json!("now"))] {
             let mut changed = health.clone();
             changed["status"]["main"]["auto_reconnect"][field] = value;
-            assert!(!crate::studios_elsewhere(&changed, "main", 43));
+            assert!(!crate::studios_elsewhere(&changed, "main", 43, 100.5));
+        }
+    }
+
+    #[test]
+    fn an_old_look_at_the_open_studios_does_not_skip_the_guard() {
+        let health = json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
+        }}});
+        assert!(crate::studios_elsewhere(&health, "main", 43, 100.0));
+        for now in [102.0, 160.0, 99.0] {
+            assert!(!crate::studios_elsewhere(&health, "main", 43, now));
         }
     }
 

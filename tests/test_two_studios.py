@@ -207,6 +207,7 @@ class TwoStudios(resume.ResumeCase):
         self.images[pid] = STUDIO, self.now - 100
         self.studios.return_value = self.studios.return_value | {pid}
         if place:
+            self.titles[pid] = ["Other - Roblox Studio"]
             studio_registry.announce(pid, self.now - 100, place)
 
     def quit(self, pid=17):
@@ -215,6 +216,10 @@ class TwoStudios(resume.ResumeCase):
 
     def reconnect(self):
         return self.ws.reconnect_status["main"]
+
+    def seen(self):
+        """What the observer reads right before it joins."""
+        return self.info()["auto_reconnect"]
 
     def game(self):
         self.previous()
@@ -230,8 +235,61 @@ class TwoStudios(resume.ResumeCase):
         self.tick(0.1)
         self.spawn.assert_called_once()
         self.assertEqual(self.spawn.call_args.args[0], ["verified", "--root", str(self.ws.root), "--place", "main"])
-        self.assertEqual((self.reconnect()["state"], self.reconnect()["studio_elsewhere"]), ("joining", True))
-        self.assertEqual(self.reconnect()["observer_pid"], self.child.pid)
+        seen = self.seen()
+        self.assertEqual((seen["state"], seen["studio_elsewhere"]), ("joining", True))
+        self.assertEqual((seen["observer_pid"], seen["studios_checked_at"]), (self.child.pid, self.now + 0.1))
+        self.assertNotIn("Main", json.dumps(seen))
+
+    def rejoin(self):
+        """This game closes while the other stays open, and the observer has started but not joined yet."""
+        self.other()
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        self.tick(0.1)
+        self.spawn.assert_called_once()
+        self.assertIs(self.seen()["studio_elsewhere"], True)
+
+    def test_a_studio_that_opens_after_the_start_takes_the_exemption_back(self):
+        for place in (None, 1, 2):
+            with self.subTest(place=place):
+                self.setUp()
+                self.rejoin()
+                self.other(19, place)
+                self.titles[19] = []  # still loading, so nobody can say where it is
+                self.at(0.5)
+                self.assertIs(self.seen()["studio_elsewhere"], False)
+
+    def test_a_studio_that_opens_during_the_look_takes_the_exemption_back(self):
+        self.rejoin()
+        self.studios.side_effect = [{18}, {18, 19}]
+        self.assertIs(self.seen()["studio_elsewhere"], False)
+
+    def test_the_other_studio_changing_place_takes_the_exemption_back(self):
+        self.rejoin()
+        for titles in (["Roblox Studio"], [], ["Main - Roblox Studio"]):
+            with self.subTest(titles=titles):
+                self.titles[18] = titles
+                self.assertIs(self.seen()["studio_elsewhere"], False)
+        self.titles[18] = ["Other - Roblox Studio"]
+        self.assertIs(self.seen()["studio_elsewhere"], True)
+        studio_registry.withdraw(18, self.now - 100)
+        self.assertIs(self.seen()["studio_elsewhere"], False)
+
+    def test_no_open_studio_exempts_nothing(self):
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        self.tick(0.1)
+        self.spawn.assert_called_once()
+        self.assertIs(self.seen()["studio_elsewhere"], False)
+        self.other(place=1)
+        self.assertIs(self.seen()["studio_elsewhere"], False)
+
+    def test_a_process_list_that_fails_exempts_nothing(self):
+        self.rejoin()
+        self.studios.side_effect = OSError
+        self.assertIs(self.seen()["studio_elsewhere"], False)
 
     def test_a_guess_about_the_other_studio_leaves_the_observer_its_own_check(self):
         for launched, titles in (({2}, ["Other - Roblox Studio"]), ({2}, [])):
@@ -244,7 +302,7 @@ class TwoStudios(resume.ResumeCase):
                 self.quit()
                 self.tick(0.1)
                 self.spawn.assert_called_once()
-                self.assertIs(self.reconnect()["studio_elsewhere"], False)
+                self.assertIs(self.seen()["studio_elsewhere"], False)
 
     def test_a_report_the_window_contradicts_is_not_proof(self):
         self.other()
@@ -253,7 +311,7 @@ class TwoStudios(resume.ResumeCase):
         self.post("/disconnect")
         self.quit()
         self.tick(0.1)
-        self.assertIs(self.reconnect()["studio_elsewhere"], False)
+        self.assertIs(self.seen()["studio_elsewhere"], False)
 
     def test_a_request_in_flight_postpones_the_start_and_keeps_the_place(self):
         self.game()
@@ -329,7 +387,7 @@ class TwoStudios(resume.ResumeCase):
         self.assertEqual(self.reconnect()["reason"], "unidentified_studio")
         self.tick(recovery.HOME_SECONDS + 1)
         self.spawn.assert_called_once()
-        self.assertIs(self.reconnect()["studio_elsewhere"], False)
+        self.assertIs(self.seen()["studio_elsewhere"], False)
 
     def test_a_crash_is_noticed_by_its_process_and_frees_the_session(self):
         self.other()
