@@ -225,6 +225,7 @@ mod tests {
         let pack = |class| encode(item("Folder").with_child(item("StringValue")
             .with_child(item("Animation").with_child(item(class)))));
         let valid = pack("NumberValue");
+        assert_eq!(Kind::AnimationPack.label(), "animation");
         for ty in 48..=56 {
             assert_eq!(Kind::delivered(ty), Some(Kind::AnimationPack));
             assert!(Kind::delivered(ty).unwrap().accepts(&valid));
