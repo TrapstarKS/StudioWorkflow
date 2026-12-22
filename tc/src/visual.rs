@@ -714,6 +714,13 @@ impl BuildPass {
     }
 }
 
+fn fitting<'a>(items: impl Iterator<Item = &'a scene::NeedItem>) -> usize {
+    items.filter(|item| item.pixels > 0.0
+        && matches!(item.need, scene::Need::Fit(_))
+        && !matches!(item.state, scene::NeedState::Ready | scene::NeedState::Failed(_))
+    ).count()
+}
+
 struct Gpu {
     generation: Arc<kiu_render::HeadlessGpu>,
     manifest: Option<scene::Manifest>,
@@ -924,13 +931,11 @@ impl Gpu {
         let mut builds = 0;
         let (mut b, lacking, status, maps, samples) = loop {
             builds += 1;
-            let fit = self.manifest.as_ref().is_some_and(|manifest| manifest.visible().any(|item|
-                matches!(item.need, scene::Need::Fit(_)) && matches!(item.state, scene::NeedState::Requested)
-            ));
-            let before_fit = kiu_render::layered::generation();
+            let initial_fits = self.manifest.as_ref().map_or(0, |m| fitting(m.visible()));
+            let mut fits = initial_fits;
             key.made = self.made();
             let mut lacking = assets::Lacking::in_view(view);
-            let b = self.build(doc, &mut lacking);
+            let mut b = self.build(doc, &mut lacking);
             let samples = if materials { assets::material_items(view, &b.items) } else { Vec::new() };
             let mut maps = [samples.len(), usize::from(!b.terrain.indices.is_empty())];
             let mut sampled: Option<Generations> = None;
@@ -939,6 +944,16 @@ impl Gpu {
             let (_, waited) = self.wake.clone().settle(until, || {
                 let now = self.generations();
                 if sampled != Some(now) {
+                    if fits > 0 && sampled.is_none_or(|last| last[3] != now[3])
+                        && let Some(manifest) = &mut self.manifest
+                    {
+                        let source = scene::Drawn {
+                            stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+                            world: &self.world,
+                        };
+                        manifest.request(&doc.dom, &source);
+                        fits = fitting(manifest.visible());
+                    }
                     if sampled.is_none_or(|last| last[1] != now[1]) {
                         if maps[0] > 0 {
                             maps[0] = self.material_maps(&samples);
@@ -952,13 +967,14 @@ impl Gpu {
                     self.settled = now;
                     sampled = Some(now);
                 }
-                let fitting = fit && before_fit == now[3] && kiu_render::layered::pending() > 0;
-                ((), status.coming > 0 || maps != [0, 0] || fitting)
+                ((), status.coming > 0 || maps != [0, 0] || fits > 0)
             });
             self.waited += waited;
             // Coalesce the whole wave. A texture behind a mesh can start a new one.
-            let fitted = fit && before_fit != self.settled[3];
-            if final_build || !pass.rebuild(builds, fitted) {
+            if final_build || !pass.rebuild(builds, fits < initial_fits) {
+                // The full scene can include characters outside the camera.
+                b.missing_meshes = b.missing_meshes.saturating_sub(b.loading) + fits;
+                b.loading = fits;
                 break (b, lacking, status, maps, samples);
             }
             final_build = Instant::now() >= until;

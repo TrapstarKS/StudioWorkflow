@@ -553,6 +553,11 @@ mod tests {
             ..terrain.clone()
         };
         let mut missing = json!({});
+        let hidden = scene::NeedItem { pixels: 0., ..fit.clone() };
+        let done = scene::NeedItem { state: scene::NeedState::Ready, ..fit.clone() };
+        let failed = scene::NeedItem { state: scene::NeedState::Failed("missing".into()), ..fit.clone() };
+        assert_eq!(super::super::fitting([&hidden, &done, &failed, &terrain].into_iter()), 0);
+        assert_eq!(super::super::fitting([&hidden, &done, &failed, &fit].into_iter()), 1);
         missing_scene(&doc, &[terrain, fit], &mut missing, false);
         assert_eq!(missing["assets"]["pack"]["HTTP 403"], json!([7]));
         assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);

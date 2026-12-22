@@ -157,7 +157,7 @@ impl Frames {
                     },
                     lacking: &mut lacking,
                 };
-                build_under(doc, frame, variants, &mut assets)
+                build_under(doc, frame, variants, &mut assets, view)
             };
             let Some(build) = build else {
                 self.not_rendered += 1;
@@ -356,8 +356,16 @@ fn view(doc: &Doc, frame: Ref) -> Option<(Camera, GuiScene)> {
     ))
 }
 
+fn outside_frame(doc: &Doc, part: Ref, view: kiu_render::ViewportCull) -> bool {
+    let Some((at, _)) = scene::cframe_of(&doc.dom, part, "CFrame") else { return false };
+    let size = vector(doc, part, "Size");
+    size.length_squared() > 0.0 && !view.visible(at.extend(size.length() * 0.5).to_array())
+}
+
 /// Everything under `frame`, or None past the instance bound.
-fn build_under(doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut dyn scene::Assets) -> Option<scene::SceneBuild> {
+fn build_under(
+    doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut dyn scene::Assets, view: kiu_render::ViewportCull,
+) -> Option<scene::SceneBuild> {
     let mut out = scene::SceneBuild::default();
     let mut stack = doc.children_of(frame).to_vec();
     let mut read = 0;
@@ -367,7 +375,12 @@ fn build_under(doc: &Doc, frame: Ref, variants: &scene::Variants, assets: &mut d
             return None;
         }
         stack.extend_from_slice(doc.children_of(r));
+        let loading = out.loading;
         scene::build_instance(&doc.dom, r, variants, assets, &mut out);
+        if out.loading > loading && outside_frame(doc, r, view) {
+            out.missing_meshes = out.missing_meshes.saturating_sub(out.loading - loading);
+            out.loading = loading;
+        }
     }
     Some(out)
 }
@@ -697,6 +710,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_preview_camera_decides_whether_a_fit_can_delay_the_frame() {
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let (frame, part) = red_cube(&mut doc, root);
+        let (camera, _) = view(&doc, frame).unwrap();
+        let cull = kiu_render::ViewportCull::for_camera(&camera, [120, 120]);
+        assert!(!outside_frame(&doc, part, cull));
+        doc.set_prop(part, "CFrame", Some(cframe(1000., 0., 0.)));
+        assert!(outside_frame(&doc, part, cull));
+    }
+
+    #[test]
     fn the_red_cube_under_a_frame_becomes_its_scene() {
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let root = doc.root();
@@ -706,7 +731,9 @@ mod tests {
         let nested = doc.create("Part", model);
         doc.set_prop(nested, "CFrame", Some(cframe(4., 0., 0.)));
         let variants = scene::Variants::collect(&doc.dom);
-        let build = build_under(&doc, frame, &variants, &mut NoAssets).unwrap();
+        let (camera, _) = view(&doc, frame).unwrap();
+        let cull = kiu_render::ViewportCull::for_camera(&camera, [120, 120]);
+        let build = build_under(&doc, frame, &variants, &mut NoAssets, cull).unwrap();
         assert_eq!(build.items.len(), 2);
         let index = build.refs.iter().position(|r| *r == cube).unwrap();
         let item = &build.items[index];

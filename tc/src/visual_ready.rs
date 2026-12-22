@@ -7,24 +7,34 @@ type Signal = (Mutex<u64>, Condvar);
 #[derive(Clone, Default)]
 pub(super) struct Wake(Arc<Signal>);
 
-fn shared_events(wake: &Wake) {
-    static SUBSCRIBERS: Mutex<Vec<Weak<Signal>>> = Mutex::new(Vec::new());
-    static INIT: Once = Once::new();
-    fn signal_all() {
-        let mut listeners = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
+#[derive(Default)]
+struct Subscribers(Mutex<Vec<Weak<Signal>>>);
+
+impl Subscribers {
+    fn add(&self, wake: &Wake) {
+        let mut listeners = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|weak| weak.strong_count() > 0);
+        listeners.push(Arc::downgrade(&wake.0));
+    }
+
+    fn signal_all(&self) {
+        let mut listeners = self.0.lock().unwrap_or_else(|e| e.into_inner());
         listeners.retain(|weak| {
             let Some(signal) = weak.upgrade() else { return false };
             Wake(signal).signal();
             true
         });
     }
+}
+
+fn shared_events(wake: &Wake) {
+    static SUBSCRIBERS: Subscribers = Subscribers(Mutex::new(Vec::new()));
+    static INIT: Once = Once::new();
     INIT.call_once(|| {
-        kiu_render::layered::set_on_ready(signal_all);
-        kiu_gui2d::measure::set_on_face_ready(signal_all);
+        kiu_render::layered::set_on_ready(|| SUBSCRIBERS.signal_all());
+        kiu_gui2d::measure::set_on_face_ready(|| SUBSCRIBERS.signal_all());
     });
-    let mut listeners = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
-    listeners.retain(|weak| weak.strong_count() > 0);
-    listeners.push(Arc::downgrade(&wake.0));
+    SUBSCRIBERS.add(wake);
 }
 
 impl Wake {
@@ -33,8 +43,12 @@ impl Wake {
         csg: &kiu_csg::CsgStore, images: &kiu_gui2d::ImageStore,
     ) {
         let notify = || {
-            let wake = self.clone();
-            move || wake.signal()
+            let weak = Arc::downgrade(&self.0);
+            move || {
+                if let Some(signal) = weak.upgrade() {
+                    Wake(signal).signal();
+                }
+            }
         };
         meshes.set_on_ready(notify());
         textures.set_on_ready(notify());
@@ -82,6 +96,22 @@ mod tests {
         status.record("mesh", 17, state);
         let pending = status.coming > 0;
         (status, pending)
+    }
+
+    #[test]
+    fn shared_fit_and_font_events_reach_every_live_capture() {
+        let listeners = Subscribers::default();
+        let a = Wake::default();
+        let b = Wake::default();
+        listeners.add(&a);
+        listeners.add(&b);
+        listeners.signal_all();
+        assert_eq!(*a.0.0.lock().unwrap(), 1);
+        assert_eq!(*b.0.0.lock().unwrap(), 1);
+        drop(a);
+        listeners.signal_all();
+        assert_eq!(*b.0.0.lock().unwrap(), 2);
+        assert_eq!(listeners.0.lock().unwrap().len(), 1);
     }
 
     #[test]
