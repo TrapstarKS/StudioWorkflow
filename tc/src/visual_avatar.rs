@@ -3,7 +3,7 @@ use kiu_core::{Doc, Ref, Variant};
 use kiu_engine::{AvatarLoad, PlayIdentity, assets::AssetRun, files::Files};
 use kiu_render::{ViewportCull, scene};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) struct Session<'a> {
     pub account: u64,
@@ -73,13 +73,8 @@ impl Camera {
     }
 
     pub(super) fn frame(
-        &mut self, wait: impl FnOnce(&AvatarLoad), step: impl FnOnce() -> Result<u32, String>,
+        &mut self, waited: Duration, step: impl FnOnce() -> Result<u32, String>,
     ) -> Result<Frame, String> {
-        let start = Instant::now();
-        if !self.load.settled() {
-            wait(&self.load);
-        }
-        let waited = start.elapsed();
         // If the last piece arrives during step, flush it on the next frame too.
         let pending = !self.load.settled();
         if !self.applied {
@@ -135,6 +130,7 @@ mod tests {
     use kiu_engine::assets::{AssetBudget, AssetBytes, AssetFailure, AssetKind, AssetRequest, AssetScope, AssetSource, AssetStores};
     use kiu_engine::Avatar;
     use std::sync::Arc;
+    use std::time::Instant;
 
     struct Catalog;
 
@@ -223,8 +219,9 @@ mod tests {
         frame.report(&mut missing);
         assert_eq!(missing["assets"]["avatar"], json!({"http_403":[70]}));
         let mut camera = Camera::new(id.avatar.unwrap());
-        assert!(!camera.frame(|_| panic!(), || Ok(0)).unwrap().pending);
-        assert!(!camera.frame(|_| panic!(), || panic!()).unwrap().pending);
+        assert!(camera.load.wait_until(Instant::now()));
+        assert!(!camera.frame(Duration::ZERO, || Ok(0)).unwrap().pending);
+        assert!(!camera.frame(Duration::ZERO, || panic!()).unwrap().pending);
     }
 
     #[test]

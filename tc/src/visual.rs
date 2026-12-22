@@ -481,13 +481,14 @@ impl Session {
                 None
             };
             let in_view = visible.is_some();
-            let warm = visible.filter(|_| actor.as_ref().is_some_and(|a| !a.load.settled()));
+            let warm = visible.zip(actor.as_ref().filter(|a| !a.load.settled()).map(|a| a.load.clone()));
+            let allowed = if warm.is_some() { until } else { start };
             let worker = generation.clone();
             let shared = shared.cloned();
             let stores = self.stores.clone();
             let insets = self.insets;
             let cache = self.cache.clone();
-            let initialized = self.driver.run(self.deadline, start, retried, || generation.discard(), move |slot, _| {
+            let initialized = self.driver.run(self.deadline, allowed, retried, || generation.discard(), move |slot, _| {
                 if slot.as_ref().is_none_or(|gpu| !Arc::ptr_eq(&gpu.generation, &worker)) {
                     let gpu = Gpu::in_cache(insets, shared.as_deref(), stores.as_deref(), &cache, worker)
                         .map_err(|error| error.to_string())?;
@@ -495,28 +496,27 @@ impl Session {
                 }
                 let gpu = slot.as_mut().unwrap();
                 gpu.begin();
-                if let (Some(cam), Some(shared)) = (warm, shared) {
-                    let model = shared.model.read();
-                    gpu.visible(model.active(), &cam, size, Instant::now());
-                }
-                Ok(gpu.wake.clone())
+                let init = start.elapsed().as_millis();
+                let waited = if let (Some((cam, load)), Some(shared)) = (warm, shared) {
+                    gpu.wait_for_avatar(&shared, &cam, size, &load, until)
+                } else {
+                    Duration::ZERO
+                };
+                Ok((init, waited))
             });
-            let wake = match initialized {
-                Ok(wake) => wake,
+            let (init, waited) = match initialized {
+                Ok(times) => times,
                 Err(_) if !retried && Instant::now() < self.deadline => {
                     retried = true;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let init = start.elapsed().as_millis();
             if let (Some(avatar), Source::Play(_, engine, _)) = (actor.take(), source)
                 && in_view
             {
                 // No reader may hold the model when step(0) applies the new appearance.
-                outfit = avatar.frame(|load| {
-                    wake.settle(until, || ((), !load.settled()));
-                }, || engine.step(0))?;
+                outfit = avatar.frame(waited, || engine.step(0))?;
             }
             let picture = input.clone();
             let shot = spec.clone();
@@ -1276,6 +1276,47 @@ impl Gpu {
         });
         self.pass(doc, area, containers, None, time);
         self.viewports(doc, scale, true);
+    }
+
+    fn wait_for_avatar(
+        &mut self, shared: &kiu_engine::Shared, cam: &Camera, size: [u32; 2],
+        load: &kiu_engine::AvatarLoad, until: Instant,
+    ) -> Duration {
+        self.visible(shared.model.read().active(), cam, size, Instant::now());
+        let start = Instant::now();
+        if start >= until || load.settled() {
+            return Duration::ZERO;
+        }
+        let manifest = self.manifest.as_mut().unwrap();
+        if manifest.progress().settled() {
+            load.wait_until(until);
+            return start.elapsed();
+        }
+        // One deadline for both sources. Keep transient scene requests moving while dressing.
+        std::thread::scope(|scope| {
+            let wake = &self.wake;
+            let waiter = std::thread::Builder::new().name("play-appearance".into()).spawn_scoped(scope, move || {
+                load.wait_until(until);
+                wake.signal();
+            });
+            if waiter.is_err() {
+                let remaining = until.saturating_duration_since(Instant::now());
+                let delay = manifest.ask_again_in().unwrap_or(remaining).min(remaining);
+                load.wait_until((Instant::now() + delay).min(until));
+                return;
+            }
+            let source = scene::Drawn {
+                stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+                fits: &self.fits,
+                world: &self.world,
+            };
+            wake.settle_with_retry(until, || {
+                let model = shared.model.read();
+                manifest.request(&model.active().dom, &source);
+                ((), !load.settled(), manifest.ask_again_in())
+            });
+        });
+        start.elapsed()
     }
 
     fn visible(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], until: Instant) {

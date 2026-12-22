@@ -58,7 +58,7 @@ impl Wake {
         images.set_on_ready(self.on_ready());
     }
 
-    fn signal(&self) {
+    pub(super) fn signal(&self) {
         let (epoch, changed) = &*self.0;
         let mut n = epoch.lock().unwrap_or_else(|e| e.into_inner());
         *n = n.wrapping_add(1);
