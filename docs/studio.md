@@ -32,7 +32,7 @@ Call `connect` again after that Studio opens a place or closes. A new attempt re
 
 On Windows, when the plugin was tied to a specific process, the bridge allows 90 seconds to identify an unreadable process, an unknown window or the original Studio back on its start page. The first inconclusive check starts the clock. At the deadline, `auto_reconnect.state` becomes `unverified` with reason `studio_identification_timeout`. An observer that the bridge started and that leaves with exit code 5 ends the attempt with the same reason. The workspace index preserves the deadline and the decision across bridge restarts. That session cannot trigger another automatic attempt. Preserve pending edits and wait for a new verified session. A known window still on the place continues to block the join for as long as it stays open.
 
-**1.6.1 on Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
+**Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
 
 With workspace `auto_reconnect` enabled (the default), automatic recovery requires evidence from the same bridge run.
 
@@ -104,7 +104,7 @@ Once validation and delivery finish, verify which session owns Edit and inspect 
 
 #### Save through Team Create
 
-**1.6.1.** The observer can exchange edits while Studio is closed and request a saved version on the same Team Create connection. Live behavior remains unverified. It does not publish or require an Open Cloud write. Omit `--notes` and MCP `notes` on this route.
+**1.6.1 or later.** The observer can exchange edits while Studio is closed and request a saved version on the same Team Create connection. Live behavior remains unverified. It does not publish or require an Open Cloud write. Omit `--notes` and MCP `notes` on this route.
 
 - Verify the configured place, updated host and observer, a single active writable Edit owner, the same session and epoch, and fresh complete inventory. Require the intended edits to be observed with no pending writes, conflicts, sync blocks or outstanding save. An observer capability flag such as `save_version: true` only describes the binary. The public `save` action predates this capability.
 - With an old or read-only observer, unsupported host, ambiguous ownership or stale sync, inspect status and the diagnostic. Preserve the session. Do not update, restart or switch routes automatically.

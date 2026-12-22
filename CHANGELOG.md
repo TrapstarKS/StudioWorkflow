@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.7.0 · Windows x64
+
+See [what changes and how to update](docs/release-1.7.0.md).
+
+- Saved scripts reach Studio sooner: the bridge tells the plugin that an edit is ready, and a file locked by another program is read again without a new save.
+- Independent MCP calls run together, and `wait_synced` waits inside the bridge. A bridge that stopped by accident is started once.
+- Instance reads and edits use the same call with the place in the observer, in Studio or closed.
+- Each Studio window is tied to its own place, so two games no longer hold each other. A window that cannot be identified is left alone.
+- A Play picture waits only for what the camera sees, shows the player's avatar and lists what the interface is missing. Play processes can be reused between runs.
+- The agent skill is a short page that names the longer ones. A list of 13 tools is optional, and every older name stays.
+- Setup checks the new tools before it replaces the working version.
+
 ## 1.6.1 · Windows x64
 
 See [editing, delivery and saved versions](docs/release-1.6.1.md).

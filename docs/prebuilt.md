@@ -2,13 +2,13 @@
 
 Both setup scripts verify or download the tools of the new version in the checkout's virtual environment before pip replaces the installed one, so a failed download leaves the working version in place. They run `python -I -m studioworkflow.prebuilt` again after the upgrade and before initializing the workspace, which reuses the same files. The installer never invokes Cargo. Set `STUDIOWORKFLOW_SKIP_BINARIES=1` to skip this step for plugin-only setup. The [manual setup guide](setup.md) covers the plugin and workspace.
 
-| Package target | 1.6.1 setup |
+| Package target | 1.7.0 setup |
 | --- | --- |
-| `windows-x64` | [1.6.1 for Windows x64](release-1.6.1.md). Require matching SHA-256 pins for the ZIP and all four executables. |
+| `windows-x64` | [1.7.0 for Windows x64](release-1.7.0.md). Require matching SHA-256 pins for the ZIP and all four executables. |
 | `macos-arm64` | Local qualification only. No published pin or native validation yet |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
 
-The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. For 1.6.1 on Windows x64, native setup stops if neither a matching release pin nor a trusted local manifest is available. Use a [reviewed manifest](#qualify-a-local-archive) and local ZIP until a published pin is available. The same rule applies to every later version. Both channels reject older registered Windows ZIPs, known older Play and Team Create executables, and all four executables from 1.6.0. On macOS, setup without a pin or supplied archive warns and continues with the plugin. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
+The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. For 1.7.0 on Windows x64, native setup stops if neither a matching release pin nor a trusted local manifest is available. Use a [reviewed manifest](#qualify-a-local-archive) and local ZIP until a published pin is available. The same rule applies to every later version. Both channels reject older registered Windows ZIPs, known older Play and Team Create executables, and all four executables from 1.6.0. On macOS, setup without a pin or supplied archive warns and continues with the plugin. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
 
 ## Install or repair
 
@@ -107,7 +107,7 @@ export STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256="${TRUSTED_MANIFEST_SHA256:?trust
 
 Keep the manifest available and both manifest variables set for the trial CLI and MCP server. Restart the trial server. Before any smoke test, confirm that all four effective paths are under `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/` and that each file's SHA-256 matches the approved manifest. Stop on any mismatch. A missing local installation must fail lookup. Use a temporary `--plugins-dir` for setup tests, never Studio's actual plugins folder. The ZIP is only needed during installation. Unset both manifest variables to return to published pins.
 
-For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.6.0 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.6.1 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
+For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.6.1 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.7.0 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
 
 ## Preparing a release
 
@@ -116,6 +116,6 @@ For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.6.0
 3. On each target before releasing it, validate clean installs, upgrades, repair, paths with spaces and Unicode, permissions, CLI and MCP discovery, the four real tools, cancellation and cleanup. Use mocks or disposable places. Exercise visual capture separately with explicit GPU access. Verify installed and distributed bytes against the reviewed hashes before publishing.
 4. Run one heavy operation at a time on each computer. Public CI runs its Python, public Rust (`tools/` and `core/`) and mocked plugin jobs side by side on separate hosts. It provides no evidence of private engine builds or real Mac viewport capture. Require native evidence for each target before claiming support.
 
-**Identical Windows executables.** Unchanged inputs can produce identical `luau_check` or `rbx_query` bytes across versions. A digest identifies bytes without establishing how they were built. If any executable matches a 1.6.0 digest, stop before pinning or publishing. Preserve the build records. For an authorized investigation, rebuild just the affected target from the reviewed sources with locked dependencies and a fresh isolated target directory. Compare like stages and submit the evidence for review. The 1.6.1 guard still rejects a match. Never relabel, modify or repackage a binary to bypass it.
+**Identical Windows executables.** Unchanged inputs can produce identical `luau_check` or `rbx_query` bytes across versions. A digest identifies bytes without establishing how they were built. If any executable matches a 1.6.0 digest, stop before pinning or publishing. Preserve the build records. For an authorized investigation, rebuild just the affected target from the reviewed sources with locked dependencies and a fresh isolated target directory. Compare like stages and submit the evidence for review. The guard still rejects a match. Never relabel, modify or repackage a binary to bypass it.
 
 **Source archive.** Set `STUDIOWORKFLOW_TEST_SDIST` to the exact candidate `.tar.gz` and require `ReleaseContractTest.test_sdist_matches_rbx_query_sources` to run against the tree that produced it. The comparison covers the save and recovery sources, their tests, build metadata and release notes. Each required file must occur once as a regular file under the versioned root and match the source size and SHA-256, including line endings. A skipped test leaves the archive unqualified.
