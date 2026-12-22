@@ -594,6 +594,23 @@ fn player_gui(doc: &Doc) -> Option<Ref> {
 // Meshes, textures, unions and fitted clothing.
 type Generations = [u64; 4];
 
+struct HudWatch {
+    stores: Generations,
+    faces: Option<u64>,
+    images: Option<u64>,
+    visible: Vec<(u64, assets::Fate)>,
+    raced: bool,
+}
+
+impl HudWatch {
+    fn changed(&self, stores: Generations, faces: u64, images: u64, state: impl Fn(u64) -> assets::Fate) -> bool {
+        self.raced
+            || self.faces.is_some_and(|n| n != faces)
+            || self.images.is_some_and(|n| n != images)
+            || (self.stores[1] != stores[1] && self.visible.iter().any(|(id, old)| state(*id) != *old))
+    }
+}
+
 // The stores also load what no picture asked for, so their generations alone say nothing about a
 // scene. An installed scene is watched through the assets it lacks (`Gpu::arrived`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1251,7 +1268,22 @@ impl Gpu {
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
         let layers = !containers.is_empty() || self.frames.has_world();
-        let ((output, absolute, pending, fonts_pending, held), waited) = self.wake.clone().settle(until, || {
+        let mut watch: Option<HudWatch> = None;
+        let mut painted = None;
+        let (_, waited) = self.wake.clone().settle(until, || {
+            let stores = self.generations();
+            let faces = kiu_gui2d::measure::face_generation();
+            let images = self.gui.images().generation();
+            if let Some(last) = &mut watch
+                && !last.changed(stores, faces, images, |id| assets::texture_fate(&self.textures, id))
+            {
+                let changed = self.frames.coming > 0 && last.stores != stores
+                    && self.viewports(doc, scale, !containers.is_empty());
+                last.stores = stores;
+                if !changed {
+                    return ((), last.images.is_some() || last.faces.is_some() || self.frames.coming > 0);
+                }
+            }
             let mut pass = self.pass(doc, area, containers, Some(id), video_time);
             // A ViewportFrame drawn now is composited by the next pass.
             if layers && self.viewports(doc, scale, !containers.is_empty()) {
@@ -1273,10 +1305,21 @@ impl Gpu {
                 }
                 let held = shown.is_some();
                 let due = held || fonts_pending || self.frames.coming > 0;
-                break ((output, absolute, pending, fonts_pending, held), due);
+                if due {
+                    let visible = shown.unwrap_or_default().into_iter()
+                        .map(|key| (key, assets::texture_fate(&self.textures, key))).collect();
+                    // A texture could have changed between painting and reading its state.
+                    let raced = held && self.textures.generation() != stores[1];
+                    watch = Some(HudWatch {
+                        stores, faces: fonts_pending.then_some(faces), images: held.then_some(images), visible, raced,
+                    });
+                }
+                painted = Some((output, absolute, pending, fonts_pending, held));
+                break ((), due);
             }
         });
         self.waited += waited;
+        let (output, absolute, pending, fonts_pending, held) = painted.expect("the first probe paints the HUD");
         let jobs = self.ctx.tessellate(output.shapes, scale);
         let region = crop(doc, area, spec, &absolute, size);
         let region = match region {
@@ -1642,6 +1685,26 @@ mod tests {
             assert_eq!(asset_cutoff(start, after(400), wait, None, None), after(150));
             assert_eq!(asset_cutoff(start, after(200), wait, None, None), start);
         }
+    }
+
+    #[test]
+    fn unrelated_arrivals_do_not_paint_the_hud() {
+        let mut watch = HudWatch {
+            stores: [0; 4], faces: None, images: Some(0), visible: vec![(7, assets::Fate::Coming)], raced: false,
+        };
+        for n in 1..100 {
+            assert!(!watch.changed([n; 4], n, 0, |id| {
+                assert_eq!(id, 7);
+                assets::Fate::Coming
+            }));
+        }
+        assert!(watch.changed([1; 4], 0, 0, |_| assets::Fate::Here));
+        assert!(watch.changed([1; 4], 0, 0, |_| assets::Fate::Lost("HTTP 403".into())));
+        assert!(watch.changed([0; 4], 0, 1, |_| unreachable!()));
+        watch.faces = Some(0);
+        assert!(watch.changed([0; 4], 1, 0, |_| unreachable!()));
+        watch.raced = true;
+        assert!(watch.changed([0; 4], 0, 0, |_| unreachable!()));
     }
 
     #[test]
