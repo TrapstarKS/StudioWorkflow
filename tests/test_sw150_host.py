@@ -144,6 +144,41 @@ class Assets(unittest.TestCase):
         resolve.assert_not_called()
         self.run.assert_not_called()
 
+    def test_runtime_references_share_the_limit_and_cannot_enter_a_seed(self):
+        report = response()
+        report["asset_scope"] = dict(static=0, runtime=1, asked=1, outside=0,
+                                     time_limit=0, byte_limit=0, mode="on_demand")
+        options = dict(OPTIONS, asset_rest="lazy", asset_limit=1)
+        self.assertEqual(playtest._asset_access(report, request=options)["authorized"], 1)
+        for count in (True, -1, 0, 2):
+            report["asset_scope"]["runtime"] = count
+            with self.assertRaises(RuntimeError):
+                playtest._asset_access(report, request=options)
+        report["asset_scope"]["runtime"] = 1
+        with self.assertRaises(RuntimeError):
+            playtest._asset_access(report, request=OPTIONS)
+        report["asset_scope"]["mode"] = "batch"
+        with self.assertRaises(RuntimeError):
+            playtest._asset_access(report, request=options, seed=True)
+
+    def test_complete_failure_details_are_checked_redacted_and_kept_out_of_previews(self):
+        result = response()
+        report = result["asset_report"]
+        result["asset_access"].update(total=3, failed=2, reasons={"http_403": {"count": 2}})
+        report["by_tier"]["lazy"].update(asked=2, failed=2)
+        report["failed"] = [{"id": 5, "where": "Map.Arch", "reason": "http_403", "kind": "union"}]
+        report["failed_truncated"] = True
+        detail = {"id": 6, "related_id": 7, "where": "token", "reason": "http_403", "kind": "clothing", "tier": "lazy"}
+        report["additional_failures"] = [detail]
+        play_assets.validate_report(result, 2**31)
+        self.assertEqual(detail["where"], "(redacted)")
+        self.assertNotIn("additional_failures", play_assets.short_report(result["asset_report"]))
+        self.assertEqual(result["asset_report"]["additional_failures"], [detail])
+        for bad in ({"id": 5}, {"url": "private"}, {"related_id": False}, {"reason": "invalid"}, {"where": ""}):
+            result["asset_report"]["additional_failures"] = [dict(detail, **bad)]
+            with self.assertRaises(ValueError):
+                play_assets.validate_report(result, 2**31)
+
     def test_budget_and_report_must_match(self):
         for bad in ({"budget_bytes": 1}, {"used_bytes": False}, {"used_bytes": 2**31 + 1},
                     {"cache_hits": 0}, {"failed": [{"id": 1, "reason": "private"}]},

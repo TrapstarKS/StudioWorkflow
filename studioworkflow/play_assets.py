@@ -24,7 +24,8 @@ KEEP_BYTES = 32 * 1024 * 1024
 MAX_SCAN = 4096
 MAX_PRUNE = 16
 RUN = re.compile(r"run-[0-9a-f]{24}")
-KINDS = ("mesh", "texture", "decal", "sound", "animation", "image", "clothing", "sky", "script", "unknown")
+KINDS = ("union", "texture_pack", "font_family", "font_face",
+         "mesh", "texture", "decal", "sound", "animation", "image", "clothing", "sky", "script", "unknown")
 ACCESS_REASONS = {"http_401", "http_403", "http_404", "http_429", "empty", "invalid", "redirect", "network", "cache_busy"}
 ACCESS_REASONS.update(("outside", "not_selected", "byte_limit", "time_limit", "timeout", "pending"))
 RETRYABLE = {"time_limit", "byte_limit", "timeout", "pending", "network", "cache_busy", "request_failed",
@@ -136,13 +137,14 @@ def _validate_rows(rows, truncated):
 def _sample(row, *, visible=False):
     keys = {"id", "reason", "where"}
     if not visible:
-        keys.update(("kind", "visible_in_captures", "tier"))
+        keys.update(("kind", "visible_in_captures", "tier", "related_id"))
     if not isinstance(row, dict) or row.keys() - keys:
         raise ValueError("Invalid asset sample")
     _validate_rows([{"id": row.get("id"), "reason": row.get("reason")}], False)
     where = row.get("where", None if visible else "")
     frames = row.get("visible_in_captures", [])
     if (not isinstance(where, str) or len(where) > 512 or not where.isprintable()
+            or not positive_id(row.get("related_id", 1))
             or row.get("kind", "unknown") not in KINDS
             or row.get("tier", "lazy") not in ("paths", "visible", "lazy")
             or not isinstance(frames, list) or len(frames) > 2048
@@ -207,12 +209,28 @@ def validate_report(result, budget):
         _sample(row)
         if row["reason"] not in access["reasons"] or row.get("tier", "lazy") not in groups:
             raise ValueError(invalid)
+    if "additional_failures" in report:
+        more = report["additional_failures"]
+        if not isinstance(more, list) or len(more) > MAX_ASSETS * 2:
+            raise ValueError(invalid)
+        seen = {row["id"] for row in failed}
+        for row in more:
+            _sample(row)
+            if row["id"] in seen or not row.get("where"):
+                raise ValueError(invalid)
+            seen.add(row["id"])
+            if row["reason"] not in ("not_selected", "outside") and (
+                    row["reason"] not in access["reasons"] or row.get("tier") not in groups):
+                raise ValueError(invalid)
     fields = ("budget_bytes", "used_bytes", "reserve_bytes", "cache_hits", "cache_bytes", "cache", "cache_evicted",
-              "by_tier", "failed", "failed_truncated", "place_context", "selection", "broker")
+              "by_tier", "failed", "failed_truncated", "additional_failures", "place_context", "selection", "broker")
     result["asset_report"] = {key: report[key] for key in fields if key in report}
 
 
 def short_report(report, limit=8):
+    if "additional_failures" in report:
+        report = dict(report)
+        del report["additional_failures"]
     if len(report["failed"]) <= limit:
         return report
     return dict(report, failed=report["failed"][:limit], failed_truncated=True)

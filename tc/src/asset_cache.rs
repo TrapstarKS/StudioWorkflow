@@ -2,7 +2,7 @@
 #[path = "asset_broker.rs"]
 mod broker;
 pub(super) use broker::Permit;
-use super::{Checked, INVALID, Kind, MAX_BYTES, TIMEOUT, held};
+use super::{Checked, INVALID, Kind, LARGE_BYTES, MAX_BYTES, TIMEOUT, held};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{ErrorKind, Read, Write};
@@ -20,10 +20,10 @@ const LOCKS: usize = 256;
 pub(super) const BUSY: &str = "asset_auth: busy private cache slot";
 // (largest payload, slots), for the 16384 assets one place may name. Slot counts are multiples of
 // LOCKS, so every probe of a key shares its lock. A file is as large as its payload, so the bound
-// (about 6.6 GiB if every slot were full) is far above what a place uses.
-const TIERS: [(usize, usize); 5] = [
+// (about 10.6 GiB if every slot were full) is far above what a place uses.
+const TIERS: [(usize, usize); 6] = [
     (16 * 1024, 8192), (64 * 1024, 8192), (256 * 1024, 8192),
-    (1024 * 1024, 2048), (MAX_BYTES, 512),
+    (1024 * 1024, 2048), (MAX_BYTES, 512), (LARGE_BYTES, 256),
 ];
 // v1 keyed entries by file path and CDN host, and is left untouched.
 const FOLDER: &str = "private-play-assets-v2";
@@ -367,7 +367,7 @@ impl Cache {
     fn key(&self, id: u64, kind: Kind, content: &str) -> blake3::Hash {
         let mut key = self.scope.clone();
         key.update(&id.to_le_bytes());
-        key.update(&kind.target().2.to_le_bytes());
+        key.update(&(kind as u64).to_le_bytes());
         key.update(content.as_bytes());
         key.finalize()
     }
@@ -753,8 +753,10 @@ mod tests {
 
     #[test]
     fn every_slot_count_keeps_the_probes_of_a_key_under_one_lock() {
+        assert_eq!(TIERS[5], (16 * 1024 * 1024, LOCKS));
+        assert!(TIERS[..5].iter().all(|&(limit, _)| limit <= MAX_BYTES));
         for (limit, count) in TIERS {
-            assert!(count % LOCKS == 0 && count <= usize::from(u16::MAX) + 1 && limit <= MAX_BYTES);
+            assert!(count % LOCKS == 0 && count <= usize::from(u16::MAX) + 1 && limit <= LARGE_BYTES);
         }
         assert!(TIERS.iter().map(|tier| tier.1).sum::<usize>() >= 16384);
     }

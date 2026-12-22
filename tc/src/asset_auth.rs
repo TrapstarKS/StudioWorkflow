@@ -3,7 +3,10 @@
 mod cache;
 #[path = "asset_select.rs"]
 mod select;
+#[path = "asset_kind.rs"]
+mod kind;
 
+use kind::{Kind, image_id};
 use kiu_core::Doc;
 use kiu_net::account::Session;
 use select::{Scope, Tier};
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_ASSETS: usize = 16384;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const LARGE_BYTES: usize = 16 * 1024 * 1024;
 // What a request may download without asset_bytes. A read of the private cache costs none of it.
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MOST_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -269,94 +273,6 @@ pub fn local_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind {
-    Mesh,
-    Texture,
-    Decal,
-    Sound,
-    Animation,
-}
-
-impl Kind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Mesh => "mesh",
-            Self::Texture => "texture",
-            Self::Decal => "decal",
-            Self::Sound => "sound",
-            Self::Animation => "animation",
-        }
-    }
-
-    fn property(class: &str, property: &str) -> Option<Self> {
-        match (class, property) {
-            ("MeshPart" | "SpecialMesh", "MeshId" | "MeshContent") => Some(Self::Mesh),
-            ("MeshPart" | "SpecialMesh", "TextureID" | "TextureId" | "TextureContent")
-            | ("Texture" | "Decal" | "ParticleEmitter" | "Beam" | "Trail", "Texture" | "TextureContent")
-            | ("ImageLabel" | "ImageButton", "Image" | "ImageContent" | "HoverImage" | "PressedImage")
-            | ("SurfaceAppearance" | "MaterialVariant", "ColorMap" | "MetalnessMap" | "NormalMap" | "RoughnessMap"
-                | "ColorMapContent" | "MetalnessMapContent" | "NormalMapContent" | "RoughnessMapContent" | "EmissiveMaskContent")
-            | ("Sky", "SkyboxBk" | "SkyboxDn" | "SkyboxFt" | "SkyboxLf" | "SkyboxRt" | "SkyboxUp" | "SunTextureId" | "MoonTextureId") => Some(Self::Texture),
-            ("Sound", "SoundId" | "AudioContent") => Some(Self::Sound),
-            ("Animation", "AnimationId" | "AnimationContent") => Some(Self::Animation),
-            _ => None,
-        }
-    }
-
-    fn target(self) -> (&'static str, &'static str, u64) {
-        match self {
-            Self::Mesh => ("meshes", "mesh", 4),
-            Self::Texture => ("textures", "img", 1),
-            Self::Decal => ("decals", "xml", 13),
-            Self::Sound => ("audio", "audio", 3),
-            Self::Animation => ("anims", "rbxm", 24),
-        }
-    }
-
-    // The kind a delivery says it is, for an id that only text names.
-    fn delivered(type_id: u64) -> Option<Self> {
-        [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation].into_iter()
-            .find(|kind| kind.target().2 == type_id)
-    }
-
-    fn accepts(self, bytes: &[u8]) -> bool {
-        if !(16..=MAX_BYTES).contains(&bytes.len()) {
-            return false;
-        }
-        match self {
-            Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit(),
-            Self::Decal => decal_id(bytes).is_some(),
-            Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))
-                .with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
-                .is_some_and(|(w,h)| (1..=4096).contains(&w) && (1..=4096).contains(&h)),
-            Self::Animation => bytes.starts_with(b"<roblox!\x89\xff\r\n\x1a\n"),
-            Self::Sound => bytes.starts_with(b"OggS") || bytes.starts_with(b"ID3")
-                || bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE"
-                || bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0,
-        }
-    }
-
-    fn valid_download(self, bytes: &[u8]) -> bool {
-        if self != Self::Texture {
-            return self.accepts(bytes);
-        }
-        if !(16..=MAX_BYTES).contains(&bytes.len()) {
-            return false;
-        }
-        let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else {
-            return false;
-        };
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(80 * 1024 * 1024);
-        reader.limits(limits);
-        let _turn = DECODES.enter(false);
-        reader.decode().is_ok_and(|image| image.width() > 0 && image.height() > 0)
-    }
-}
-
 fn numeric_id(value: &str) -> Option<u64> {
     let digits = ["rbxassetid://", "https://www.roblox.com/asset/?id=", "http://www.roblox.com/asset/?id=",
         "https://www.roblox.com/asset?id=", "http://www.roblox.com/asset?id="]
@@ -367,8 +283,7 @@ fn numeric_id(value: &str) -> Option<u64> {
     digits.parse().ok().filter(|&id| id > 0 && id <= i64::MAX as u64)
 }
 
-// The assets the saved place names where this request reads: its properties, and the text under
-// the paths it chose. A script file played over the place never adds to them.
+// The shared, immutable part of a Play's scope. Runtime requests are tracked separately.
 fn scope(doc: &Doc, options: &Options) -> Result<Scope, String> {
     select::scan(doc, &select::Wanted {
         paths: &options.paths, whole: options.whole, follow: options.follow, limit: options.limit,
@@ -390,6 +305,8 @@ fn status(code: u16) -> Checked<()> {
         204 => Err(EMPTY),
         401 => Err(EXPIRED),
         403 => Err(DENIED),
+        408 => Err(SLOW),
+        500..=599 => Err(NETWORK),
         429 => Err(LIMITED),
         300..=399 => Err(REDIRECT),
         404 => Err(UNAVAILABLE),
@@ -431,13 +348,17 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
             return Err(INVALID);
         }
     }
-    let actual = match (kind, body.get("assetTypeId").map(Value::as_u64)) {
-        (Some(kind), None) => kind,
-        (Some(kind), Some(told)) if told == Some(kind.target().2) => kind,
-        (Some(Kind::Texture), Some(Some(13))) => Kind::Decal,
-        (None, Some(Some(told))) => Kind::delivered(told).ok_or(INVALID)?,
-        _ => return Err(INVALID),
+    let actual = match body.get("assetTypeId") {
+        Some(value) => Kind::delivered(value.as_u64().ok_or(INVALID)?).ok_or(INVALID)?,
+        None => kind.ok_or(INVALID)?,
     };
+    if let Some(expected) = kind
+        && actual != expected
+        && !(expected == Kind::Texture && actual.wrapper().is_some())
+        && !matches!((expected, actual), (Kind::FontFamily, Kind::FontFace))
+    {
+        return Err(INVALID);
+    }
     let address = match (body.get("location"), body.get("locations")) {
         (Some(one), None) => one.as_str(),
         (None, Some(many)) if many.as_array().is_some_and(|a| a.len() == 1) => many[0]["location"].as_str(),
@@ -462,60 +383,6 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
         url.push_str(query);
     }
     Ok((Location { url, content: content.to_ascii_lowercase() }, actual))
-}
-
-// Only a delivery explicitly typed as a Decal can name a single additional image.
-fn decal_id(bytes: &[u8]) -> Option<u64> {
-    use xml::reader::{EventReader, XmlEvent};
-    if bytes.len() > 64 * 1024 || bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
-        return None;
-    }
-    let mut path = Vec::<String>::new();
-    let mut decal = false;
-    let mut texture = false;
-    let mut result = None;
-    for event in EventReader::new(bytes) {
-        match event.ok()? {
-            XmlEvent::StartElement { name, attributes, .. } => {
-                if path.len() >= 8 || name.namespace.is_some() {
-                    return None;
-                }
-                let attr = |key: &str| attributes.iter()
-                    .find(|a| a.name.local_name == key && a.name.namespace.is_none()).map(|a| a.value.as_str());
-                if name.local_name == "Item" {
-                    if decal || path != ["roblox"] || attr("class") != Some("Decal") {
-                        return None;
-                    }
-                    decal = true;
-                }
-                if name.local_name == "Content" && attr("name") == Some("Texture") {
-                    if !decal || texture || result.is_some() || path != ["roblox", "Item", "Properties"] {
-                        return None;
-                    }
-                    texture = true;
-                } else if texture && (path.len() != 4 || name.local_name != "url" || result.is_some()) {
-                    return None;
-                }
-                path.push(name.local_name);
-            }
-            XmlEvent::Characters(value) if texture => {
-                if result.is_some() || path.len() != 5 {
-                    return None;
-                }
-                result = Some(numeric_id(value.trim())?);
-            }
-            XmlEvent::EndElement { .. } => {
-                if texture && path.len() == 4 {
-                    result?;
-                    texture = false;
-                }
-                path.pop()?;
-            }
-            XmlEvent::ProcessingInstruction { .. } => return None,
-            _ => {}
-        }
-    }
-    result
 }
 
 // No cookie, proxy or redirect: the signature reaches the validated host and nothing else.
@@ -575,7 +442,7 @@ struct Outcome {
     stage: &'static str,
     // None while only text names the id and no delivery has told its kind.
     kind: Option<Kind>,
-    // The decal's image, when that is what failed.
+    // A wrapper's image, when that is what failed.
     related: u64,
     hit: bool,
     tier: Tier,
@@ -605,6 +472,7 @@ pub struct Access {
     late: usize,
     spent: usize,
     statics: usize,
+    runtime: usize,
     outside: usize,
     on_demand: bool,
     whole: bool,
@@ -614,6 +482,7 @@ pub struct Access {
     read: usize,
     shares: [Share; 3],
     rows: Vec<Value>,
+    more: Vec<Value>,
     // Ids the request left out or the place does not name: never asked for, listed with the failed.
     left: Vec<(u64, &'static str)>,
     skipped: usize,
@@ -683,6 +552,9 @@ impl Access {
             "time_limit":self.late, "byte_limit":self.spent,
             "mode":if self.on_demand { "on_demand" } else { "batch" },
         });
+        if self.runtime != 0 {
+            result["asset_scope"]["runtime"] = json!(self.runtime);
+        }
         let mut tiers = json!({"skipped":self.skipped});
         for (tier, share) in Tier::ALL.into_iter().zip(&self.shares) {
             tiers[tier.label()] = json!({
@@ -698,9 +570,12 @@ impl Access {
             "selection":{"instances":self.chosen[0], "scripts":self.chosen[1], "followed_modules":self.chosen[2]},
             "broker":{"grant_requests":self.grants[0], "grant_hits":self.grants[1], "http_429":self.grants[2]},
         });
+        if !self.more.is_empty() {
+            result["asset_report"]["additional_failures"] = json!(self.more);
+        }
         if !self.complete() {
             result["asset_note"] = json!(format!(
-                "{} of {total} saved assets asked for are unavailable. Check asset_access.reasons and Studio permissions. Rendering may be incomplete.",
+                "{} of {total} assets asked for are unavailable. Check asset_access.reasons and Studio permissions. Rendering may be incomplete.",
                 self.failed));
         }
     }
@@ -969,10 +844,17 @@ impl Drop for GrantTurn<'_> {
     }
 }
 
+fn engine_pack(id: u64) -> bool {
+    kiu_render::material::TEXTURE_PACKS.iter().any(|&(_, pack)| pack == id)
+}
+
 struct Broker<S> {
     source: S,
     store: cache::Cache,
     scope: Scope,
+    limit: usize,
+    runtime: Mutex<BTreeSet<u64>>,
+    names: Mutex<BTreeMap<u64, String>>,
     // A seed has one deadline. A Play gives each delivery its own window.
     deadline: Option<Instant>,
     // The first pause after an HTTP 429. It doubles on every further one.
@@ -1007,6 +889,9 @@ impl<S: Source> Broker<S> {
     fn new(source: S, store: cache::Cache, scope: Scope, deadline: Option<Instant>) -> Self {
         Self {
             source, store, scope, deadline,
+            limit: MAX_ASSETS,
+            runtime: Mutex::default(),
+            names: Mutex::default(),
             pace: Duration::from_secs(1),
             total: TOTAL_BYTES,
             keep: 0,
@@ -1033,6 +918,7 @@ impl<S: Source> Broker<S> {
     // A Play keeps half of the budget for what its request chose, since the engine asks for
     // the rest at any moment. A seed asks in its own order and keeps nothing.
     fn with(mut self, options: &Options, live: bool) -> Self {
+        self.limit = options.limit;
         self.total = options.bytes;
         self.bytes = Mutex::new(Bytes { left: options.bytes, ..Bytes::default() });
         self.rest = options.rest;
@@ -1051,12 +937,75 @@ impl<S: Source> Broker<S> {
         *held(&self.fatal)
     }
 
+    // Only the in-process resolver may introduce an id. Seeds and local HTTP clients cannot.
+    fn register(&self, id: u64) {
+        if self.deadline.is_some() || self.rest == Rest::Skip || !(1..=i64::MAX as u64).contains(&id)
+            || self.scope.names(id)
+        {
+            return;
+        }
+        let mut runtime = held(&self.runtime);
+        if runtime.len() < self.limit.saturating_sub(self.scope.len()) && runtime.insert(id) {
+            held(&self.outside).remove(&id);
+        }
+    }
+
+    fn known(&self, id: u64) -> bool {
+        self.scope.names(id) || held(&self.runtime).contains(&id)
+    }
+
+    fn observe(&self, doc: &Doc, ids: &[u64]) {
+        let mut wanted = if ids.is_empty() {
+            let mut ids = held(&self.runtime).clone();
+            ids.extend(held(&self.outside).iter().copied());
+            let outcomes = held(&self.outcomes);
+            ids.retain(|id| outcomes.get(id).is_none_or(|outcome| outcome.error.is_some()));
+            ids
+        } else {
+            ids.iter().copied().take(MAX_ASSETS).collect()
+        };
+        let names = held(&self.names);
+        wanted.retain(|id| !names.contains_key(id) && !self.scope.named.contains_key(id));
+        drop(names);
+        if !wanted.is_empty() {
+            let found = select::locate(doc, wanted);
+            let mut names = held(&self.names);
+            let free = MAX_ASSETS.saturating_sub(names.len());
+            names.extend(found.into_iter().take(free));
+        }
+    }
+
+    // A pack or family can name assets without an instance of their own. Only carry the origin.
+    fn links(&self, id: u64, kind: Kind, data: &[u8]) {
+        let children: Vec<u64> = match kind {
+            Kind::TexturePack => {
+                let Some(pack) = kiu_texture::parse_texture_pack(data) else { return };
+                vec![pack.color, pack.normal, pack.roughness, pack.metalness, pack.height]
+            }
+            Kind::FontFamily => {
+                let Ok(family) = serde_json::from_slice::<Value>(data) else { return };
+                let Some(faces) = family["faces"].as_array() else { return };
+                faces.iter().filter_map(|face| numeric_id(face["assetId"].as_str()?)).collect()
+            }
+            _ => return,
+        };
+        let mut names = held(&self.names);
+        let origin = self.scope.named.get(&id).or_else(|| names.get(&id)).cloned()
+            .or_else(|| engine_pack(id).then(|| "MaterialService".into()));
+        let Some(origin) = origin else { return };
+        for child in children {
+            if child != 0 && child != id && names.len() < MAX_ASSETS && !self.scope.named.contains_key(&child) {
+                names.entry(child).or_insert_with(|| origin.clone());
+            }
+        }
+    }
+
     // Why an id is never asked for, when it is not: counted, with no question to Roblox and no
     // byte of the budget.
     fn refusal(&self, id: u64) -> Option<&'static str> {
-        if !self.scope.names(id) {
+        if !self.known(id) {
             let mut outside = held(&self.outside);
-            if outside.len() < MAX_ASSETS {
+            if (1..=i64::MAX as u64).contains(&id) && outside.len() < MAX_ASSETS {
                 outside.insert(id);
             }
             return Some(OUTSIDE);
@@ -1103,15 +1052,15 @@ impl<S: Source> Broker<S> {
     // what is still kept for the chosen and the visible. What a download does not use comes
     // back: a request that finds too little waits for those in flight, and is refused only when
     // none of them can give it more.
-    fn reserve(&self, id: u64, until: Instant) -> Checked<(Tier, usize)> {
+    fn reserve(&self, id: u64, limit: usize, until: Instant) -> Checked<(Tier, usize)> {
         let mut bytes = held(&self.bytes);
         loop {
             // Read after each wait: a capture may have shown the image meanwhile.
             let tier = self.tier(id);
             let kept = if tier == Tier::Lazy { self.keep.saturating_sub(bytes.first) } else { 0 };
             let free = bytes.left.saturating_sub(kept);
-            if free >= MAX_BYTES || free > 0 && bytes.out == 0 {
-                let take = free.min(MAX_BYTES);
+            if free >= limit || free > 0 && bytes.out == 0 {
+                let take = free.min(limit);
                 bytes.left -= take;
                 bytes.out += take;
                 return Ok((tier, take));
@@ -1148,7 +1097,7 @@ impl<S: Source> Broker<S> {
         {
             let mut shown = held(&self.shown);
             for &id in ids {
-                if self.scope.names(id) && shown.len() < MAX_ASSETS {
+                if self.known(id) && shown.len() < MAX_ASSETS {
                     shown.insert(id);
                 }
             }
@@ -1261,10 +1210,12 @@ impl<S: Source> Broker<S> {
             let (grant, found) = self.authorized(source, expected, until)?;
             let delivered = grant.delivered;
             trace.kind = Some(delivered);
-            if delivered == Kind::Decal && source != id {
+            if delivered.wrapper().is_some() && source != id {
                 return Err(INVALID);
             }
-            if source == id && matches!(delivered, Kind::Texture | Kind::Decal) && self.scope.loose.contains(&id) {
+            if source == id && (delivered == Kind::Texture || delivered.wrapper().is_some())
+                && !self.scope.assets.contains_key(&id)
+            {
                 // An image only script text names is most often an icon a script puts on the
                 // interface: it is served with the visible, as one a capture shows.
                 self.show(&[id]);
@@ -1274,7 +1225,7 @@ impl<S: Source> Broker<S> {
             let (stage, fetched, served) = (&mut trace.stage, &mut trace.bytes, &mut trace.tier);
             let read = self.store.content(source, delivered, &grant.content, until, || {
                 let found = found.as_ref().ok_or(EVICTED)?;
-                let (tier, reserved) = self.reserve(id, until)?;
+                let (tier, reserved) = self.reserve(id, delivered.limit(), until)?;
                 *served = tier;
                 let received = self.retry(until, |_| {
                     self.source.check(false)?;
@@ -1287,7 +1238,7 @@ impl<S: Source> Broker<S> {
                 *fetched += used;
                 // Under a partial reservation it is the request's budget that ended, not the asset's.
                 let ended = if gone { SPENT } else { KEPT };
-                let data = received.map_err(|error| if over && reserved < MAX_BYTES { ended } else { error })?;
+                let data = received.map_err(|error| if over && reserved < delivered.limit() { ended } else { error })?;
                 // An account that changed during the download must not publish.
                 self.source.check(false)?;
                 if let Some(error) = self.fatal() {
@@ -1325,11 +1276,12 @@ impl<S: Source> Broker<S> {
                 }
             }
             drop(live);
-            if delivered == Kind::Decal {
-                trace.source = decal_id(&data).filter(|&child| child != id).ok_or(INVALID)?;
+            if delivered.wrapper().is_some() {
+                trace.source = image_id(delivered, &data).filter(|&child| child != id).ok_or(INVALID)?;
                 expected = Some(Kind::Texture);
                 continue;
             }
+            self.links(id, delivered, &data);
             return Ok((data, all_hits));
         }
     }
@@ -1356,7 +1308,7 @@ impl<S: Source> Broker<S> {
         if let Some(error) = self.fatal() {
             return Err(error);
         }
-        let kind = self.scope.assets.get(&id).copied();
+        let kind = self.scope.assets.get(&id).copied().or_else(|| engine_pack(id).then_some(Kind::TexturePack));
         let _flight = Flight::new(&self.flying, id);
         let mut trace = Trace { source: id, kind, stage: "permission", bytes: 0, tier: self.tier(id) };
         let result = if self.scope.conflicts.contains(&id) { Err(INVALID) } else { self.attempt(id, kind, until, &mut trace) };
@@ -1364,7 +1316,7 @@ impl<S: Source> Broker<S> {
         let tier = if trace.bytes == 0 { self.tier(id) } else { trace.tier };
         let error = match result {
             Ok((data, hit)) => {
-                let kind = kind.or(trace.kind);
+                let kind = trace.kind.or(kind);
                 self.record(id, Outcome { error: None, stage: trace.stage, kind, related: id, hit, tier, bytes: trace.bytes });
                 return Ok(data);
             }
@@ -1495,25 +1447,40 @@ impl<S: Source> Broker<S> {
         for (&id, outcome) in outcomes.iter() {
             access.count(id, outcome);
             if let Some(reason) = outcome.error.and_then(reason) {
-                failed.push((outcome.tier, id, reason, outcome.kind));
+                failed.push((outcome.tier, id, reason, outcome.kind, outcome.related));
             }
         }
         drop(outcomes);
         // The chosen first: they are what the request was made for.
         failed.sort_by_key(|row| (row.0, row.1));
-        for (tier, id, reason, kind) in failed.into_iter().take(LISTED) {
-            let mut row = json!({"id":id, "reason":reason, "tier":tier.label(), "kind":kind.map_or("unknown", Kind::label)});
-            if let Some(place) = self.scope.named.get(&id).filter(|place| !place.is_empty()) {
-                row["where"] = json!(place);
-            }
-            access.rows.push(row);
-        }
         let skipped: Vec<u64> = held(&self.skipped).iter().copied().collect();
         let outside: Vec<u64> = held(&self.outside).iter().copied().collect();
         access.skipped = skipped.len();
         access.outside = outside.len();
         access.left = skipped.into_iter().map(|id| (id, "not_selected"))
             .chain(outside.into_iter().map(|id| (id, "outside"))).collect();
+        access.runtime = held(&self.runtime).len();
+        let names = held(&self.names);
+        let origin = |id: u64| {
+            names.get(&id).or_else(|| self.scope.named.get(&id))
+                .map(String::as_str).filter(|name| !name.is_empty())
+                .unwrap_or_else(|| if engine_pack(id) { "MaterialService" } else { "runtime" })
+        };
+        for (tier, id, reason, kind, related) in failed {
+            let mut row = json!({"id":id, "reason":reason, "tier":tier.label(),
+                "kind":kind.map_or("unknown", Kind::label), "where":origin(id)});
+            if related != id {
+                row["related_id"] = json!(related);
+            }
+            if access.rows.len() < LISTED {
+                access.rows.push(row);
+            } else {
+                access.more.push(row);
+            }
+        }
+        for &(id, reason) in &access.left {
+            access.more.push(json!({"id":id, "reason":reason, "where":origin(id)}));
+        }
         access
     }
 
@@ -1525,8 +1492,9 @@ impl<S: Source> Broker<S> {
 
     // What a capture may tell of an image it shows: why it is missing, or that it is on its way.
     fn state(&self, id: u64) -> Option<&'static str> {
-        if !self.scope.names(id) {
-            return Some("outside");
+        if !self.known(id) {
+            return (self.rest == Rest::Skip || self.deadline.is_some() || held(&self.outside).contains(&id))
+                .then_some("outside");
         }
         if self.rest == Rest::Skip && !chosen(&self.scope, self.wide, id) {
             return Some("not_selected");
@@ -1544,6 +1512,8 @@ impl<S: Source> Broker<S> {
 
 // The engine side of a Play: ids in, bytes out. No address, signature or session crosses it.
 trait Deliver: Send + Sync {
+    fn register(&self, id: u64);
+    fn observe(&self, doc: &Doc, ids: &[u64]);
     fn refusal(&self, id: u64) -> Option<&'static str>;
     fn deliver(&self, id: u64) -> Checked<Vec<u8>>;
     // Whether a request for it passes ahead of the lazy ones that wait.
@@ -1553,6 +1523,14 @@ trait Deliver: Send + Sync {
 }
 
 impl<S: Source> Deliver for Broker<S> {
+    fn register(&self, id: u64) {
+        Broker::register(self, id);
+    }
+
+    fn observe(&self, doc: &Doc, ids: &[u64]) {
+        Broker::observe(self, doc, ids);
+    }
+
     fn refusal(&self, id: u64) -> Option<&'static str> {
         Broker::refusal(self, id)
     }
@@ -1572,6 +1550,13 @@ impl<S: Source> Deliver for Broker<S> {
     // An id the request may not ask for stays where it was: showing it grants nothing.
     fn prefer(&self, ids: &[u64]) {
         self.show(ids);
+    }
+}
+
+/// Associate runtime references with the current instance names without starting downloads.
+pub(crate) fn observe(doc: &Doc, ids: &[u64]) {
+    if let Some(channel) = current() {
+        channel.assets.observe(doc, ids);
     }
 }
 
@@ -1618,6 +1603,7 @@ fn token() -> String {
 fn resolve(id: u64) -> Result<String, kiu_mesh::fetch::FetchError> {
     let refused = |why: &str| kiu_mesh::fetch::FetchError::Account(why.into());
     let channel = current().ok_or_else(|| refused(OUTSIDE))?;
+    channel.assets.register(id);
     if let Some(why) = channel.assets.refusal(id) {
         return Err(refused(why));
     }
@@ -1630,7 +1616,7 @@ fn http_code(error: &'static str) -> u16 {
     match error {
         EXPIRED => 401,
         UNAVAILABLE => 404,
-        TIMEOUT => 408,
+        TIMEOUT => 503,
         BYTE_LIMIT | SPENT | KEPT => 413,
         EMPTY | INVALID | REDIRECT => 422,
         LIMITED => 429,
@@ -1787,7 +1773,7 @@ pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> 
     }
     let server = std::thread::Builder::new().name("asset-auth".into()).spawn(move || serve(listener)).map_err(|_| CHANNEL)?;
     let live = Live { broker, options, channel, address, server: Some(server) };
-    // Ids outside the saved place are refused, and the engine never holds a signed address.
+    // The engine never holds a signed address.
     kiu_mesh::fetch::set_cloud_asset_resolver(resolve);
     live.broker.warm(live.options.timeout);
     if let Some(error) = live.broker.fatal() {
@@ -2158,6 +2144,125 @@ mod tests {
     }
 
     #[test]
+    fn delivered_types_choose_bounded_validators() {
+        let metadata = |ty: u64| json!({"assetTypeId":ty, "location":format!("https://a.rbxcdn.com/{HASH}")}).to_string();
+        for (ty, kind) in [(39, Kind::Union), (63, Kind::TexturePack), (73, Kind::FontFamily), (74, Kind::FontFace)] {
+            assert_eq!(location(&metadata(ty), None).unwrap().1, kind);
+            assert!(!kind.accepts(SOUND));
+        }
+        assert!(location(&metadata(5), None).is_err());
+        for (ty, class, prop) in [(11, "Shirt", "ShirtTemplate"), (12, "Pants", "PantsTemplate"), (2, "ShirtGraphic", "Graphic")] {
+            let kind = location(&metadata(ty), Kind::Texture).unwrap().1;
+            let xml = format!(r#"<roblox><Item class="{class}"><Properties><Content name="{prop}"><url>rbxassetid://17</url></Content></Properties></Item></roblox>"#);
+            assert!(kind.valid_download(xml.as_bytes()));
+            assert_eq!(image_id(kind, xml.as_bytes()), Some(17));
+            assert!(!kind.accepts(xml.replace(class, "Script").as_bytes()));
+        }
+        let mut union = [0; 32];
+        union[..14].copy_from_slice(b"<roblox!\x89\xff\r\n\x1a\n");
+        assert!(Kind::Union.accepts(&union));
+        let pack = b"<roblox><TexturePack_Version>1</TexturePack_Version><Color>17</Color></roblox>";
+        assert!(Kind::TexturePack.accepts(pack));
+        assert!(!Kind::TexturePack.accepts(&pack[..48]));
+        assert!(Kind::FontFamily.accepts(br#"{"faces":[{"assetId":"rbxassetid://18"}]}"#));
+        assert!(!Kind::FontFamily.accepts(br#"{"faces":[{"assetId":"file:///x"}]}"#));
+        let mut face = [0; 32];
+        face[1] = 1;
+        face[5] = 1;
+        face[12..16].copy_from_slice(b"head");
+        face[23] = 28;
+        face[27] = 4;
+        assert!(Kind::FontFace.accepts(&face));
+        assert!(!Kind::FontFace.accepts(&face[..31]));
+        assert_eq!(http_code(status(408).unwrap_err()), 503);
+        assert_eq!(http_code(status(502).unwrap_err()), 503);
+    }
+
+    #[test]
+    fn runtime_ids_require_their_own_account_grant_and_show_the_current_instance() {
+        let root = workspace();
+        let file = root.join("one.rbxl");
+        let mut doc = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
+        let options = options_of(json!({"asset_auth":"studio","asset_limit":1}));
+        let run = |principal: u64, doc: &Doc| {
+            let source = Fake {
+                check: signed_in,
+                grant: |id: u64| -> Checked<String> {
+                    assert_eq!(id, 42);
+                    if principal == 8 { Err(DENIED) } else { Ok(reply()) }
+                },
+                content: sound,
+            };
+            let store = cache::Cache::new(&file, principal, None).unwrap();
+            let broker = Broker::new(source, store, Scope::default(), None).with(&options, true);
+            broker.observe(doc, &[42]);
+            assert_eq!(broker.state(42), None);
+            assert_eq!(broker.deliver(42), Err(OUTSIDE));
+            for id in [0, u64::MAX, 42, 43] {
+                Deliver::register(&broker, id);
+            }
+            assert_eq!(broker.deliver(43), Err(OUTSIDE));
+            let answer = broker.deliver(42);
+            (answer, reported(&broker.finish(true).unwrap()))
+        };
+        // This property appears after reading the saved place.
+        let top = doc.root();
+        doc.insert_builder(InstanceBuilder::new("Sound").with_name("Bell")
+            .with_property("SoundId", Variant::String("rbxassetid://42".into())), top);
+        let (bytes, first) = run(7, &doc);
+        assert_eq!(bytes.unwrap(), SOUND);
+        assert_eq!(first["asset_scope"]["runtime"], 1);
+        assert_eq!(first["asset_scope"]["outside"], 1);
+        let (denied, second) = run(8, &doc);
+        assert_eq!(denied, Err(DENIED));
+        assert_eq!(second["asset_access"]["cache_hits"], 0);
+        assert_eq!(second["asset_report"]["failed"][0], json!({
+            "id":42, "where":"Bell", "reason":"http_403", "tier":"lazy", "kind":"unknown"
+        }));
+        assert_eq!(run(7, &doc).1["asset_access"]["cache_hits"], 1);
+        for (deadline, rest) in [(Some(soon()), Rest::All), (None, Rest::Skip)] {
+            let source = Fake { check: signed_in, grant: granted, content: offline };
+            let mut broker = Broker::new(source, cache::Cache::new(&file, 7, None).unwrap(), Scope::default(), deadline);
+            broker.rest = rest;
+            broker.register(42);
+            assert_eq!(broker.deliver(42), Err(OUTSIDE));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn material_children_inherit_an_origin_but_never_a_grant() {
+        let root = workspace();
+        let store = cache::Cache::new(&root.join("one.rbxl"), 7, None).unwrap();
+        let pack = kiu_render::material::TEXTURE_PACKS[0].1;
+        let data = b"<roblox><TexturePack_Version>1</TexturePack_Version><Color>17</Color></roblox>";
+        let source = Fake {
+            check: signed_in,
+            grant: |id: u64| -> Checked<String> {
+                if id == pack {
+                    Ok(json!({"location":format!("https://a.rbxcdn.com/{HASH}"), "assetTypeId":63}).to_string())
+                } else {
+                    Err(DENIED)
+                }
+            },
+            content: |_: &Location, _: usize| -> Checked<Vec<u8>> { Ok(data.to_vec()) },
+        };
+        let scope = Scope {
+            assets: BTreeMap::from([(pack, Kind::TexturePack)]),
+            named: BTreeMap::from([(pack, "Floor".into())]),
+            ..Default::default()
+        };
+        let broker = Broker::new(source, store, scope, None);
+        assert_eq!(broker.deliver(pack).unwrap(), data.as_slice());
+        assert_eq!(broker.deliver(17), Err(OUTSIDE));
+        broker.register(17);
+        assert_eq!(broker.deliver(17), Err(DENIED));
+        assert_eq!(reported(&broker.finish(true).unwrap())["asset_report"]["failed"][0]["where"], "Floor");
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn delivery_cannot_supply_a_redirect_credentials_or_an_arbitrary_destination() {
         for prefix in ["http://c0.rbxcdn.com", "https://a@c0.rbxcdn.com", "https://c0.rbxcdn.com.evil",
                        "https://c0.rbxcdn.com:44", "https://evil.example", "https://127.0.0.1", "https://evil%2frbxcdn.com",
@@ -2382,6 +2487,10 @@ mod tests {
         let listed = report["asset_report"]["failed"].as_array().unwrap();
         assert_eq!(listed.len(), 20);
         assert_eq!(listed[19]["id"], 20);
+        let more = report["asset_report"]["additional_failures"].as_array().unwrap();
+        assert_eq!(more.len(), 17);
+        assert_eq!(more[16]["id"], 37);
+        assert_eq!(more[16]["reason"], "time_limit");
         assert_eq!(report["asset_report"]["failed_truncated"], true);
         assert_eq!(report["asset_failures"].as_array().unwrap().len(), 37);
         assert_eq!(report["asset_report"]["broker"]["grant_requests"], 0);
@@ -2702,7 +2811,7 @@ mod tests {
     fn decal_texture_requires_a_separate_grant_even_after_seed() {
         let root = workspace();
         let xml: &[u8] = br#"<roblox><Item class="Decal"><Properties><Content name="Texture"><url>rbxassetid://42</url></Content></Properties></Item></roblox>"#;
-        assert_eq!(decal_id(xml), Some(42));
+        assert_eq!(image_id(Kind::Decal, xml), Some(42));
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         let png: Vec<u8> = png.into_inner();
@@ -2736,7 +2845,7 @@ mod tests {
         let text = std::str::from_utf8(xml).unwrap();
         for bad in [text.replace("Decal", "Model"), text.replace("42", "42?extra"),
             text.replace("</Properties>", "<Item class=\"Script\"/></Properties>"), format!("<!DOCTYPE roblox>{text}")] {
-            assert!(decal_id(bad.as_bytes()).is_none());
+            assert!(image_id(Kind::Decal, bad.as_bytes()).is_none());
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -3317,7 +3426,7 @@ mod tests {
             {"id":2,"reason":"http_404"}, {"id":3,"reason":"http_429"}, {"id":4,"reason":"outside"},
         ]));
         // The engine asks again after 401, 429 and 503, and keeps any other answer for the run.
-        for (error, code) in [(EXPIRED, 401), (DENIED, 403), (UNAVAILABLE, 404), (TIMEOUT, 408), (BYTE_LIMIT, 413), (SPENT, 413), (KEPT, 413), (INVALID, 422),
+        for (error, code) in [(EXPIRED, 401), (DENIED, 403), (UNAVAILABLE, 404), (TIMEOUT, 503), (BYTE_LIMIT, 413), (SPENT, 413), (KEPT, 413), (INVALID, 422),
             (EMPTY, 422), (REDIRECT, 422), (LIMITED, 429), (NETWORK, 503), (SLOW, 503), (cache::BUSY, 503), (OUTSIDE, 403),
             (NOT_SELECTED, 403), (REVOKED, 403), (CHANGED, 403)] {
             assert_eq!(http_code(error), code);
