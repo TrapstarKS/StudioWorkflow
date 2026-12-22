@@ -66,6 +66,7 @@ impl Wake {
     }
 
     /// Only a face change can replace a stand-in on the already drawn world panels.
+    #[cfg(test)]
     pub(super) fn world_fonts(
         &self, until: Instant, epoch: impl Fn() -> u64, mut draw: impl FnMut() -> bool,
     ) -> (bool, Duration) {
@@ -98,6 +99,7 @@ impl Wake {
         let mut waited = Duration::ZERO;
         loop {
             let before = *epoch.lock().unwrap_or_else(|e| e.into_inner());
+            let began = Instant::now();
             let (snapshot, pending, retry) = probe();
             if !pending {
                 return (snapshot, waited);
@@ -107,7 +109,8 @@ impl Wake {
             if now >= until {
                 return (snapshot, waited);
             }
-            let delay = retry.map_or(until - now, |interval| interval.min(until - now));
+            // Scene construction consumes part of the retry interval too.
+            let delay = retry.map_or(until - now, |interval| interval.saturating_sub(now - began).min(until - now));
             let _result = changed.wait_timeout_while(latest, delay, |n| *n == before)
                 .unwrap_or_else(|e| e.into_inner());
             waited += now.elapsed();

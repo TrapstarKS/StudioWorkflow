@@ -218,7 +218,7 @@ pub(super) fn missing_scene(
             sites.push(json!({"kind":kind, "id":id, "where":place(doc, item.owner)}));
         }
     }
-    status.append_ids(missing);
+    status.report(missing);
     if !sites.is_empty() {
         missing["visible"] = Value::Array(sites);
     }
@@ -570,6 +570,8 @@ mod tests {
         assert_eq!(super::super::fitting([&hidden, &done, &failed, &fit].into_iter()), 1);
         missing_scene(&doc, &[terrain, fit], &mut missing, false);
         assert_eq!(missing["assets"]["pack"]["HTTP 403"], json!([7]));
+        assert_eq!(missing["lost"], 1);
+        assert_eq!(missing["reasons"]["HTTP 403"], 1);
         assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);
         assert!(!missing.to_string().contains("omit"));
     }

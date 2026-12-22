@@ -867,6 +867,52 @@ mod tests {
     }
 
     #[test]
+    fn incremental_frame_matches_a_fresh_picture_after_color_and_pose_edits() {
+        use super::super::{Gpu, Shot};
+        let root = ViewportDir::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let generation = kiu_render::headless_gpu(deadline).unwrap();
+        let fresh = || Gpu::in_cache([0.; 4], None, None, &root.0, generation.clone()).unwrap();
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let place = doc.root();
+        let materials = doc.service("MaterialService").unwrap_or_else(|| doc.create("MaterialService", place));
+        doc.set_prop(materials, "Use2022Materials", Some(Variant::Bool(false)));
+        let ws = doc.service("Workspace").unwrap();
+        let part = doc.create("Part", ws);
+        let color = |r, b| Some(Variant::Color3(rbx_types::Color3::new(r, 0., b)));
+        doc.set_prop(part, "Color", color(1., 0.));
+        doc.set_prop(part, "Size", Some(Variant::Vector3(rbx_types::Vector3::new(4., 4., 2.))));
+        doc.set_prop(part, "CFrame", Some(cframe(0., 10., 0.)));
+        let mut camera = Camera { position: Vec3::new(0., 10., 9.), ..Default::default() };
+        camera.look_at(Vec3::new(0., 10., 0.));
+        let draw = |gpu: &mut Gpu, doc: &mut Doc| {
+            let size = [96, 128];
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96., 128.));
+            let changes = scene::Changes::drain(doc);
+            gpu.begin();
+            let until = Instant::now() + Duration::from_secs(2);
+            gpu.world(doc, &camera, size, Some(0.), until, true, changes);
+            let view = gpu.world.render(generation.device(), generation.queue(), size, &camera, &gpu.params);
+            let (_, read) = gpu.compose(doc, view, area, size, &[], &Shot::default(), until, Some(0.)).unwrap();
+            let mut pixels = Vec::new();
+            gpu.read_pixels(read, &mut pixels, deadline).unwrap();
+            pixels
+        };
+        let mut gpu = fresh();
+        let before = draw(&mut gpu, &mut doc);
+        doc.set_prop(part, "Color", color(0., 1.));
+        let recolored = draw(&mut gpu, &mut doc);
+        assert!(recolored != before);
+        doc.set_prop(part, "CFrame", Some(cframe(1., 10., 0.)));
+        let moved = draw(&mut gpu, &mut doc);
+        assert!(moved != recolored);
+        drop(gpu);
+        let rebuilt = draw(&mut fresh(), &mut doc);
+        assert_eq!(rebuilt.len(), 96 * 128 * 4);
+        assert!(moved == rebuilt, "incremental and fresh RGBA frames differ");
+    }
+
+    #[test]
     #[ignore = "explicit capture on a GPU adapter"]
     fn a_world_preview_draws_the_red_cube_in_the_final_png() {
         use super::super::{Gpu, Session, Shot};
