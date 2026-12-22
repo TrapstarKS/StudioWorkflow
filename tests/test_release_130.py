@@ -81,6 +81,10 @@ class ReleaseContractTest(unittest.TestCase):
         self.assertIn("studioworkflow*", config["tool"]["setuptools"]["packages"]["find"]["include"])
         data = config["tool"]["setuptools"]["package-data"]["studioworkflow"]
         self.assertCountEqual(data, PACKAGE_DATA)
+        # A resource that is not declared works in the checkout and is missing from the wheel.
+        resources = {path for path in source_paths("studioworkflow/**/*")
+                     if not path.endswith(".py") and "/__pycache__/" not in path}
+        self.assertEqual(resources, {f"studioworkflow/{name}" for name in PACKAGE_DATA})
         for resource in ("skill/SKILL.md", "claude/setup.md"):
             self.assertIn("asset_auth", (ROOT / "studioworkflow" / resource).read_text(encoding="utf-8"))
 

@@ -49,6 +49,7 @@ jobs:
         run: |
           import os
           from pathlib import Path
+          import tomllib
           from studioworkflow import replication
 
           source = Path(os.environ["GITHUB_WORKSPACE"]) / "studioworkflow"
@@ -58,7 +59,8 @@ jobs:
           modules = {p.name for p in source.glob("*.py")}
           if modules != {p.name for p in installed.glob("*.py")}:
               raise SystemExit("Installed Python modules differ from the checkout")
-          resources = ("observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md")
+          project = tomllib.loads((source.parent / "pyproject.toml").read_text(encoding="utf-8"))
+          resources = project["tool"]["setuptools"]["package-data"]["studioworkflow"]
           for name in (*sorted(modules), *resources):
               if (installed / name).read_bytes() != (source / name).read_bytes():
                   raise SystemExit(f"Wheel differs from the checkout: {name}")
@@ -110,7 +112,7 @@ jobs:
           tools, suites = {
               "tools": ((("rbx_query", rbxl.query_binary), ("luau_check", syntax.checker_binary)),
                         ("test_rbxl.py", "test_syntax.py")),
-              "core": ((("sw_core", lambda: binaries.core_binary()[0]),), 
+              "core": ((("sw_core", lambda: binaries.core_binary()[0]),),
                        ("test_core_protocol.py", "test_core_supervisor.py")),
           }[os.environ["CRATE"]]
           for name, lookup in tools:
