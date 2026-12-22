@@ -2116,10 +2116,20 @@ def _has_other_place(pid, place_id):
     return studio_registry.place_of(pid, identity[1]) not in (None, int(place_id))
 
 
+def _still_running(client):
+    """False only when the Studio process recorded for the plugin session verifiably exited."""
+    from .mcp import process_identity
+    identity = process_identity(client[0])
+    return identity is not None and (not identity[1] or identity[1] == client[1])
+
+
 def _locate(title, client=None, place_id=None):
     """`client` is the (pid, creation time) recorded for the plugin session. When it is known, the window has
     to belong to that process: another game can have the same title."""
     windows = _studio_windows(title, place_id)
+    if client and os.name == "nt" and client[0] not in windows and _still_running(client):
+        raise _StudioUnsafe("The Studio that reported this place is still running and its window cannot be read. "
+                            "Wait for it to finish loading or closing.")
     if not windows:
         return None
     matches = [(pid, token) for pid, (token, name) in windows.items() if title and name == title]
@@ -2238,6 +2248,16 @@ class _Selection:
     access: _StudioAccess
     baseline: dict | None = None
 
+    def _require_owner(self, client):
+        """A title never proves which Studio has the place. The process of the plugin session does, or the PID
+        StudioMCP reports for it, or every other open Studio having another place."""
+        if client and os.name == "nt" or self.access.identity.get("pid") is not None:
+            return  # _locate and check_window compared that process with this window
+        running = windows_processes(FocusGuard.STUDIO) if os.name == "nt" else _mac_commands(names_only=True)
+        if not all(_has_other_place(pid, self.access.place_id) for pid in set(running) - {self.window.pid}):
+            raise _StudioUnsafe("More than one Studio is open and nothing proves which one has this place. "
+                                "Wait for the plugin to connect, or save and close the other Studio by hand.")
+
     def verify(self, workspace, place):
         self.access.check_window(self.window)
         if _locate(self.window.title, self.session.client, self.access.place_id) != self.window:
@@ -2247,6 +2267,7 @@ class _Selection:
         if state.client != self.session.client and (
                 self.session.client or _locate(self.window.title, state.client, self.access.place_id) != self.window):
             raise _StudioUnsafe("Another Studio process reports this place now. Check the place before retrying.")
+        self._require_owner(state.client)
         birth = self.window.started
         if os.name == "nt":
             birth = birth / 1e7 - 11644473600  # FILETIME to Unix seconds

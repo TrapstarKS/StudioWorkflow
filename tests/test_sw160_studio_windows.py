@@ -148,6 +148,17 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(self.locate({42: [(19, TITLE)]}, client=(42, born)), TARGET)
         self.assertEqual(self.locate({42: [(19, TITLE)]}), TARGET)
 
+    def test_the_recorded_process_still_loading_is_not_an_absent_place(self):
+        # Its launch arguments name the place it had first, so the list of windows leaves it out.
+        identity = ("RobloxStudioBeta.exe", 5.0)
+        with patch("studioworkflow.mcp.process_identity", side_effect=lambda pid: identity):
+            for windows in ({45: []}, {45: [], 46: [(30, TITLE)]}):
+                with self.subTest(windows=windows), self.assertRaisesRegex(studio._StudioUnsafe, "still running"):
+                    self.locate(windows, {pid: "placeId:8" for pid in windows}, client=(45, 5.0), place_id=7)
+            for identity in (None, ("RobloxStudioBeta.exe", 9.0)):  # it exited, and its PID may be in use again
+                with self.subTest(identity=identity):
+                    self.assertIsNone(self.locate({46: []}, {46: "placeId:8"}, client=(45, 5.0), place_id=7))
+
     def test_owned_dialog_prevents_close_marker_and_no_second_quit_is_sent(self):
         original = studio._Session("s", 1, "snapshot", True, True, 99, (5, 98), False)
         with patch.object(studio, "_session", return_value=original), \

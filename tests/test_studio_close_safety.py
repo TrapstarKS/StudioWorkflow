@@ -151,6 +151,28 @@ class CloseSafetyTest(IsolatedTest):
                 self.assert_blocked()
                 self.assertEqual(self.save.call_count, 0 if saved else 1)
 
+    def test_a_title_alone_never_picks_between_two_open_studios(self):
+        self.rows = [{key: value for key, value in IDLE.items() if key != "pid"}]
+        self.patch("_mac_commands", return_value={42: "studio", 43: "studio"})
+        elsewhere = self.patch("_has_other_place", return_value=False)
+        for status in (SAFE, UNSAFE):
+            with self.subTest(status=status):
+                self.status.return_value = status
+                self.assertIn("nothing proves", self.assert_blocked()["note"])
+        self.save.assert_not_called()
+        self.assertEqual({call.args for call in elsewhere.call_args_list}, {(43, "5")})
+        # The other Studio's own bridge says it has another place, so only this one is left.
+        elsewhere.return_value = True
+        self.status.return_value = SAFE
+        self.windows.side_effect = [{42: (11, TITLE)}, {42: (11, TITLE)}, {43: (12, OTHER)}]
+        self.assertEqual(self.close()["state"], "closed")
+
+    def test_one_open_studio_without_a_pid_still_closes(self):
+        self.rows = [{key: value for key, value in IDLE.items() if key != "pid"}]
+        self.patch("_mac_commands", return_value={42: "studio"})
+        self.windows.side_effect = [{42: (11, TITLE)}, {42: (11, TITLE)}, {}]
+        self.assertEqual(self.close()["state"], "closed")
+
     def test_reassigned_studio_id_after_save_never_closes_either_window(self):
         self.status.side_effect = [UNSAFE, SAFE]
 
