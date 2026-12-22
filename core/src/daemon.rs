@@ -208,6 +208,17 @@ impl Daemon {
     }
 }
 
+async fn accepted<T>(next: io::Result<T>) -> Option<T> {
+    match next {
+        Ok(client) => Some(client),
+        Err(_) => {
+            // Back off on exhausted handles without taking down registered listeners.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            None
+        }
+    }
+}
+
 pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     let _lock = acquire(&opts.root.join("daemon.lock"))?;
     let key = fs::read(opts.root.join("control.key"))?;
@@ -245,7 +256,7 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
                 break;
             }
             next = socket.accept() => {
-                let (stream, peer) = next?;
+                let Some((stream, peer)) = accepted(next).await else { continue };
                 if !peer.ip().is_loopback() { continue; }
                 let Ok(permit) = daemon.slots.clone().try_acquire_owned() else { continue };
                 let daemon = daemon.clone();
@@ -268,4 +279,22 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     }
     let _ = fs::remove_file(port);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_accept_backs_off_then_allows_the_next_client() {
+        let started = Instant::now();
+        let mut clients = Vec::new();
+        for next in [Err(io::Error::other("accept failed")), Ok(7)] {
+            if let Some(client) = accepted(next).await {
+                clients.push(client);
+            }
+        }
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(clients, vec![7]);
+    }
 }
