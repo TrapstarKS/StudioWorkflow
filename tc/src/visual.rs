@@ -651,6 +651,17 @@ fn crop_images(doc: &Doc, area: Rect, size: [u32; 2], spec: &Shot, absolute: &Ha
     assets::shown_images(doc, absolute, region).into_keys().collect()
 }
 
+fn hud_wait(
+    doc: &Doc, area: Rect, size: [u32; 2], spec: &Shot, absolute: &HashMap<Ref, Rect>,
+    textures: &kiu_texture::TextureStore, pending: usize,
+) -> Option<Vec<u64>> {
+    if pending == 0 {
+        return None;
+    }
+    let shown = crop_images(doc, area, size, spec, absolute);
+    assets::held(doc, absolute, textures, pending, &shown).then_some(shown)
+}
+
 /// Passes on the images a picture shows when they are not the ones last told: another screen or
 /// crop names its own before anything asks for them.
 fn tell(last: &mut Vec<u64>, ids: Vec<u64>, sink: impl FnOnce(&[u64])) {
@@ -1243,9 +1254,7 @@ impl Gpu {
             let (output, absolute) = pass;
             let pending = if !containers.is_empty() && self.gui.layer_images_pending() { self.gui.pending_images() } else { 0 };
             let fonts_pending = !containers.is_empty() && self.gui.fonts_pending();
-            let held = pending > 0 && assets::held(
-                doc, &absolute, &self.textures, pending, &crop_images(doc, area, size, spec, &absolute),
-            );
+            let held = hud_wait(doc, area, size, spec, &absolute, &self.textures, pending).is_some();
             let due = held || fonts_pending || self.frames.coming > 0;
             ((output, absolute, pending, fonts_pending, held), due)
         });

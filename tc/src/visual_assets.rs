@@ -676,6 +676,7 @@ mod tests {
 
     #[test]
     fn denied_image_and_pending_image_outside_crop_do_not_hold_the_picture() {
+        use super::super::{Shot, asset_cutoff, hud_wait};
         use kiu_engine::assets::*;
         use std::sync::{Arc, Mutex, mpsc};
         use std::time::{Duration, Instant};
@@ -707,7 +708,7 @@ mod tests {
         }
         let _ = textures.request(11);
         receive.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(texture_fate(textures, 11), Fate::Lost(_)));
+        assert_eq!(texture_fate(textures, 11), Fate::Lost("HTTP 403".into()));
         let _ = textures.request(12);
         let crop = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20., 20.));
         let shown = shown_images(&doc, &absolute, crop).into_keys().collect::<Vec<_>>();
@@ -718,7 +719,30 @@ mod tests {
             ((), held(&doc, &absolute, textures, 2, &shown))
         });
         assert_eq!(waited, Duration::ZERO);
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80., 40.));
+        let size = [80, 40];
+        let full = Shot::default();
+        assert_eq!(hud_wait(&doc, area, size, &full, &absolute, textures, 2), Some(vec![11, 12]));
+        let (rows, omitted, status) = missing_visible(&doc, &shown_images(&doc, &absolute, crop), textures);
+        assert_eq!((status.lost, status.coming, rows.len(), omitted), (1, 0, 1, 0));
+        assert_eq!(rows[0]["id"], 11);
+        assert_eq!(rows[0]["reason"], "HTTP 403");
+        for ms in [500, 2000, 30_000] {
+            let shot = Shot::parse(&json!({"region":[0,0,20,20], "wait_assets":ms as f64 / 1000.})).unwrap();
+            let start = Instant::now();
+            let until = asset_cutoff(start, start + Duration::from_secs(60), shot.wait_assets, None, None);
+            assert_eq!(until - start, Duration::from_millis(ms));
+            let (held, waited) = wake.settle(until, || {
+                let pending = hud_wait(&doc, area, size, &shot, &absolute, textures, 2).is_some();
+                (pending, pending)
+            });
+            assert!(!held);
+            assert_eq!(waited, Duration::ZERO);
+        }
         done.send(()).unwrap();
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(texture_fate(textures, 12), Fate::Lost("HTTP 403".into()));
+        assert!(hud_wait(&doc, area, size, &full, &absolute, textures, 2).is_none());
     }
 
     #[test]
