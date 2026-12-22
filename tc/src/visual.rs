@@ -499,11 +499,12 @@ impl Session {
                 }
                 Err(error) => return Err(error.to_string()),
             };
-            let visible = if let (Some(_), Source::Play(shared, _, _)) = (&actor, source) {
+            let visible = if let (Some(avatar), Source::Play(shared, _, _)) = (&actor, source) {
                 let model = shared.model.read();
                 let doc = model.active();
                 let cam = spec.camera(doc, aspect)?;
-                super::avatar::visible(doc, kiu_render::ViewportCull::for_camera(&cam, size)).then_some(cam)
+                let view = kiu_render::ViewportCull::for_camera(&cam, size);
+                super::avatar::visible(doc, view, |character| avatar.load.dresses(character)).then_some(cam)
             } else {
                 None
             };
