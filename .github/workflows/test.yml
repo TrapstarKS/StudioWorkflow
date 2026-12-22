@@ -110,7 +110,8 @@ jobs:
           tools, suites = {
               "tools": ((("rbx_query", rbxl.query_binary), ("luau_check", syntax.checker_binary)),
                         ("test_rbxl.py", "test_syntax.py")),
-              "core": ((("sw_core", lambda: binaries.core_binary()[0]),), ("test_core_protocol.py",)),
+              "core": ((("sw_core", lambda: binaries.core_binary()[0]),), 
+                       ("test_core_protocol.py", "test_core_supervisor.py")),
           }[os.environ["CRATE"]]
           for name, lookup in tools:
               expected = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / binaries.file_name(name)
