@@ -952,10 +952,11 @@ mod tests {
             gpu.begin();
             // Allow local sky textures to settle while the mesh is behind the camera.
             let until = Instant::now() + if visible { Duration::ZERO } else { Duration::from_secs(20) };
-            gpu.world(&doc, &camera, [96, 128], Some(0.), until, true, changes, &Default::default());
+            let missing = gpu.world(&doc, &camera, [96, 128], Some(0.), until, true, changes, &Default::default());
             assert!(gpu.scene.waiting() > 0);
             assert_eq!(gpu.scene.waiting_visible() > 0, visible);
             assert_eq!(gpu.awaiting > 0, visible);
+            assert_eq!(missing["outside_view"], if visible { 0 } else { 1 });
         }
         drop(release);
     }
