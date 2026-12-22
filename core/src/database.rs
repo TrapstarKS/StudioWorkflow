@@ -79,6 +79,13 @@ pub fn handle(db: &mut Connection, init: &Value, dependencies: bool, request: &V
     }
 }
 
+pub fn console_connection(path: &std::path::Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    Ok(db)
+}
+
 pub fn console(db: &mut Connection, init: &Value, payload: &Value) -> Result<Reply> {
     let Some(place) = alias(init, &payload["place_id"]) else {
         return Ok(error(400, "Place is not allowlisted"));
@@ -290,6 +297,23 @@ fn job_json(row: &rusqlite::Row<'_>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_waits_for_short_writes_and_rolls_back_malformed_batches() -> Result<()> {
+        let mut db = console_connection(std::path::Path::new(":memory:"))?;
+        let setting = |name: &str| db.query_row(name, [], |r| r.get::<_, i64>(0));
+        assert_eq!(setting("PRAGMA busy_timeout")?, 3000);
+        assert_eq!(setting("PRAGMA synchronous")?, 1);
+        db.execute_batch("CREATE TABLE console(seq INTEGER PRIMARY KEY,place TEXT,at REAL,source TEXT,level TEXT,text TEXT);")?;
+        let init = json!({"places":{"main":1}});
+        let mut payload = json!({"place_id":1,"source":"edit","lines":[{"text":"first"},{}]});
+        assert_eq!(console(&mut db, &init, &payload)?.0, 400);
+        payload["lines"][1] = json!({"text":"second"});
+        let (status, reply) = console(&mut db, &init, &payload)?;
+        assert_eq!(status, 200);
+        assert_eq!(reply["seq"], 2);
+        Ok(())
+    }
 
     #[test]
     fn simple_paths_are_a_subset_of_workspace_paths() {

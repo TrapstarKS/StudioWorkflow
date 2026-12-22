@@ -20,7 +20,8 @@ pub fn retry() -> Reply {
 }
 
 fn busy(request: &Value) -> Reply {
-    if request["payload"]["protocol_version"].as_u64().is_some_and(|v| v >= 2) {
+    if request["action"] != "/console"
+        && request["payload"]["protocol_version"].as_u64().is_some_and(|v| v >= 2) {
         retry()
     } else {
         error(503, "Bridge busy")
@@ -33,12 +34,15 @@ struct Message {
 }
 
 #[derive(Clone)]
-pub struct Client(mpsc::Sender<Message>);
+pub struct Client {
+    inbox: mpsc::Sender<Message>,
+    logs: mpsc::WeakSender<Message>,
+}
 
 impl Client {
     pub async fn stop(&self) {
         let (response, _) = oneshot::channel();
-        let _ = self.0.send(Message { request: json!({"action":"stop"}), response }).await;
+        let _ = self.inbox.send(Message { request: json!({"action":"stop"}), response }).await;
     }
 
     pub async fn call(&self, request: Value) -> Reply {
@@ -47,8 +51,12 @@ impl Client {
 
     async fn call_with_timeout(&self, request: Value, limit: Duration) -> Reply {
         let (response, rx) = oneshot::channel();
-        if let Err(rejected) = self.0.try_send(Message { request, response }) {
-            return busy(&rejected.into_inner().request);
+        let job = Message { request, response };
+        if job.request["action"] == "/console" {
+            let Some(logs) = self.logs.upgrade() else { return error(503, "Bridge stopped") };
+            forward(&logs, job);
+        } else {
+            forward(&self.inbox, job);
         }
         match tokio::time::timeout(limit, rx).await {
             Ok(Ok(reply)) => reply,
@@ -102,9 +110,7 @@ impl Worker {
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='client_pid')",
             [], |row| row.get(0),
         )?;
-        let console = Connection::open(opts.root.join(".studio-workflow/index.sqlite3"))?;
-        console.busy_timeout(Duration::from_secs(3))?;
-        console.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        let console = database::console_connection(&opts.root.join(".studio-workflow/index.sqlite3"))?;
         Ok(Self { pool, root: opts.root.clone(), db, init, dependencies, tracks_studio, console: Some(console) })
     }
 
@@ -123,6 +129,8 @@ impl Worker {
 
     pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<()>) {
         let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let (logs, mut batches) = mpsc::channel::<Message>(32);
+        let client = Client { inbox: tx, logs: logs.downgrade() };
         let (stopped, done) = oneshot::channel();
         let mut console = self.console.take().unwrap();
         let thread = std::thread::spawn(move || {
@@ -130,7 +138,6 @@ impl Worker {
             let pending = AtomicUsize::new(0);
             let stopping = AtomicBool::new(false);
             let (fallback, mut compat) = mpsc::channel::<Message>(32);
-            let (logs, mut batches) = mpsc::channel::<Message>(32);
             let (pool, root, config) = (self.pool.clone(), self.root.clone(), self.init.clone());
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -151,18 +158,19 @@ impl Worker {
                 scope.spawn(|| {
                     while let Some(job) = batches.blocking_recv() {
                         if stopping.load(Ordering::Acquire) { break; }
+                        if job.response.is_closed() { continue; }
                         let reply = database::console(&mut console, &config, &job.request["payload"])
-                            .unwrap_or_else(|_| error(500, "Console transaction failed"));
+                            .unwrap_or_else(|err| match err.sqlite_error_code() {
+                                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) =>
+                                    error(503, "Console database busy"),
+                                _ => error(500, "Console transaction failed"),
+                            });
                         let _ = job.response.send(reply);
                     }
                 });
                 while let Some(job) = rx.blocking_recv() {
                     if job.request["action"] == "stop" { break; }
                     if job.response.is_closed() { continue; }
-                    if job.request["action"] == "/console" {
-                        forward(&logs, job);
-                        continue;
-                    }
                     let heartbeat = job.request["action"] == "/heartbeat";
                     let plugin = heartbeat && self.tracks_studio
                         && !job.request["payload"]["session"].as_str().is_some_and(|s| s.starts_with("tc"));
@@ -201,7 +209,7 @@ impl Worker {
             drop(self);
             let _ = stopped.send(());
         });
-        (Client(tx), thread, done)
+        (client, thread, done)
     }
 }
 
@@ -221,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn neither_full_queue_accepts_a_request_that_it_asks_the_observer_to_retry() {
         let (tx, mut rx) = mpsc::channel(1);
-        let client = Client(tx.clone());
+        let client = Client { inbox: tx.clone(), logs: tx.downgrade() };
         let (response, _first) = oneshot::channel();
         assert!(tx.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
         for version in [2, 3] {
@@ -240,9 +248,30 @@ mod tests {
     async fn client_deadline_cancels_queued_work_without_authorizing_replay() {
         let (tx, mut rx) = mpsc::channel(1);
         let request = json!({"action":"/heartbeat","payload":{"protocol_version":3}});
-        let (status, body) = Client(tx).call_with_timeout(request, Duration::from_millis(1)).await;
+        let client = Client { logs: tx.downgrade(), inbox: tx };
+        let (status, body) = client.call_with_timeout(request, Duration::from_millis(1)).await;
         assert_eq!(status, 504);
         assert!(body.get("retry").is_none());
         assert!(rx.try_recv().unwrap().response.is_closed());
+    }
+
+    #[tokio::test]
+    async fn console_has_an_independent_queue_and_does_not_keep_the_writer_alive() {
+        let (inbox, mut requests) = mpsc::channel(1);
+        let (logs, mut batches) = mpsc::channel(1);
+        let client = Client { inbox, logs: logs.downgrade() };
+        let (response, _rx) = oneshot::channel();
+        assert!(client.inbox.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
+        let request = json!({"action":"/console","payload":{"lines":[]}});
+        let (reply, ()) = tokio::join!(client.call(request.clone()), async {
+            let batch = tokio::time::timeout(Duration::from_secs(1), batches.recv()).await.unwrap().unwrap();
+            assert_eq!(batch.request, request);
+            batch.response.send((200, json!({"seq":5}))).unwrap();
+        });
+        assert_eq!(reply, (200, json!({"seq":5})));
+        assert_eq!(requests.try_recv().unwrap().request["action"], "first");
+        drop(logs);
+        assert!(batches.recv().await.is_none());
+        assert_eq!(client.call(request).await.0, 503);
     }
 }
