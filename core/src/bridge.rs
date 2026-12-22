@@ -118,7 +118,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
         slots: Semaphore::new(96), waits: Semaphore::new(96),
     });
     let shutdown = if let Some(registration) = registration {
-        daemon::heartbeat(&state, true);
+        let _ = daemon::heartbeat(&state, None);
         let _ = registration.ready.send(());
         Some(registration.shutdown)
     } else {
@@ -128,6 +128,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
     };
     let other = app.clone();
     let eof = crate::monitor_eof(options.stop_on_eof);
+    let mut reason = "shutdown";
     let result = tokio::select! {
         result = listener(v4, app) => result,
         result = async move {
@@ -150,16 +151,20 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
                 }
                 tokio::select! {
                     _ = events.stop.notified() => (),
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) =>
-                        daemon::heartbeat(&state, true),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        let _ = daemon::heartbeat(&state, None);
+                    }
                 }
             }
-        }, if managed => Ok(()),
+        }, if managed => {
+            reason = "stop_requested";
+            Ok(())
+        },
     };
     client.stop().await;
     let _ = thread.join();
-    if managed && result.is_ok() {
-        daemon::heartbeat(&state, false);
+    if managed {
+        let _ = daemon::heartbeat(&state, Some(if result.is_err() { "supervisor_error" } else { reason }));
     }
     drop(lock);
     result?;

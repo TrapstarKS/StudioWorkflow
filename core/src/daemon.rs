@@ -46,12 +46,12 @@ fn publish(path: &Path, data: &str) -> io::Result<()> {
     result
 }
 
-pub fn heartbeat(state: &Path, running: bool) {
+pub fn heartbeat(state: &Path, reason: Option<&str>) -> io::Result<()> {
     let record = json!({
         "at":crate::database::now(),"pid":std::process::id(),"core":"rust",
-        "state":if running {"running"} else {"stopped"}
+        "state":if reason.is_none() {"running"} else {"stopped"}, "reason":reason
     });
-    let _ = publish(&state.join("supervisor.heartbeat"), &record.to_string());
+    publish(&state.join("supervisor.heartbeat"), &record.to_string())
 }
 
 pub fn stopping(state: &Path, installation: &str) -> bool {
@@ -63,7 +63,10 @@ pub fn stopping(state: &Path, installation: &str) -> bool {
     if fs::metadata(&stop).is_ok_and(|m| m.len() == installation.len() as u64)
         && fs::read_to_string(&stop).is_ok_and(|s| s == installation)
     {
-        let _ = fs::remove_file(stop);
+        // A crash while draining the queues must not undo an accepted stop.
+        if heartbeat(state, Some("stop_requested")).is_ok() {
+            let _ = fs::remove_file(stop);
+        }
         return true;
     }
     false

@@ -301,6 +301,17 @@ class Daemon(Fixture):
         self.assertTrue(bridge_ports.bridge_locked(ws))
         return json.loads((ws.state / "supervisor.heartbeat").read_text())["pid"]
 
+    def test_requested_stop_and_daemon_shutdown_are_distinguishable(self):
+        second = self.workspace("second")
+        self.register(self.ws)
+        self.register(second)
+        self.stop(self.ws)
+        self.children[0].stdin.close()
+        self.assertEqual(self.children[0].wait(timeout=10), 0)
+        for workspace, reason in ((self.ws, "stop_requested"), (second, "shutdown")):
+            status = json.loads((workspace.state / "supervisor.heartbeat").read_text())
+            self.assertEqual((status["core"], status["state"], status["reason"]), ("rust", "stopped", reason))
+
     def test_two_workspaces_share_daemon_and_survive_a_listener_failure(self):
         first = self.register(self.ws)
         second = self.workspace("second")
