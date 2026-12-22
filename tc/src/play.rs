@@ -2116,6 +2116,30 @@ fn player_env(players: &[Player], player: usize) -> String {
     out
 }
 
+// Commands have no timestamps. With pictures, date them at most one short step late.
+fn step_batch(
+    frames: u32, pictures: bool, mut step: impl FnMut(u32) -> Result<u32, String>,
+    mut collect: impl FnMut(u32),
+) -> Result<u32, (u32, String)> {
+    let mut done = 0;
+    while done < frames {
+        let left = frames - done;
+        let part = if pictures { left.min(CHUNK) } else { left };
+        let n = step(part).map_err(|error| (done, error))?;
+        if n > part {
+            return Err((done, format!("stepped {n} of {part} requested frames")));
+        }
+        done += n;
+        if pictures {
+            collect(done);
+        }
+        if n != part {
+            break;
+        }
+    }
+    Ok(done)
+}
+
 impl<'a> Run<'a> {
     fn now(&self) -> f64 {
         self.frames as f64 * FRAME
@@ -2157,6 +2181,9 @@ impl<'a> Run<'a> {
 
     // Pollers must see replies from a short final batch. Timed work checks its own target.
     fn advance(&mut self, frames: u32) -> bool {
+        if frames == 0 {
+            return self.running();
+        }
         if !self.can_advance() {
             return false;
         }
@@ -2166,21 +2193,27 @@ impl<'a> Run<'a> {
         if let Some(session) = &mut self.perf {
             session.before_step();
         }
-        match self.engine.step(frames) {
+        let start = self.frames;
+        let stepped = step_batch(frames, self.visual.is_some(), |part| self.engine.step(part), |done| {
+            if let Some(visual) = &mut self.visual {
+                visual.collect_effects(&self.shared, (start + u64::from(done)) as f64 * FRAME);
+            }
+        });
+        match stepped {
             Ok(done) => {
                 if let Some(session) = &mut self.perf {
                     session.after_step(&self.engine, done);
                 }
                 self.frames += u64::from(done);
                 if let Some(visual) = &mut self.visual {
-                    visual.collect_effects(&self.shared, self.frames as f64 * FRAME);
                     visual.warm_hud(&self.shared);
                 }
                 if done != frames {
                     self.stop = Some(Stop::Engine(format!("stepped {done} of {frames} frames")));
                 }
             }
-            Err(error) => {
+            Err((done, error)) => {
+                self.frames += u64::from(done);
                 self.stop = Some(Stop::Engine(error));
                 return false;
             }
@@ -4447,6 +4480,34 @@ mod perf_tests {
 #[cfg(test)]
 mod visual_tests {
     use super::*;
+
+    #[test]
+    fn pictures_date_effects_in_short_steps_without_changing_the_batch_total() {
+        let mut steps = Vec::new();
+        let mut at = Vec::new();
+        let done = step_batch(601, true, |n| { steps.push(n); Ok(n) }, |n| at.push(n));
+        assert_eq!(done, Ok(601));
+        assert_eq!(steps.len(), 101);
+        assert_eq!(&steps[..100], &[6; 100]);
+        assert_eq!(steps[100], 1);
+        assert_eq!(at, (6..=600).step_by(6).chain([601]).collect::<Vec<u32>>());
+        steps.clear();
+        assert_eq!(step_batch(600, false, |n| { steps.push(n); Ok(n) }, |_| panic!()), Ok(600));
+        assert_eq!(steps, [600]);
+    }
+
+    #[test]
+    fn effect_steps_stop_on_empty_short_or_failed_batches() {
+        assert_eq!(step_batch(0, true, |_| panic!(), |_| panic!()), Ok(0));
+        let mut at = Vec::new();
+        assert_eq!(step_batch(8, true, |n| Ok(if n == 2 { 1 } else { n }), |n| at.push(n)), Ok(7));
+        assert_eq!(at, [6, 7]);
+        at.clear();
+        let result = step_batch(8, true, |n| if n == 2 { Err("stopped".into()) } else { Ok(n) }, |n| at.push(n));
+        assert_eq!(result, Err((6, "stopped".into())));
+        assert_eq!(at, [6]);
+        assert_eq!(step_batch(8, true, |_| Ok(0), |n| assert_eq!(n, 0)), Ok(0));
+    }
 
     fn comparison_step() -> Value {
         json!({"capture":{"from":[0,0,10],"at":[0,0,0],"compare":{"run":"run-abc12345","frame":99}},"times":2})
