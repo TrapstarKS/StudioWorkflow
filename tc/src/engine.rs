@@ -565,7 +565,7 @@ mod log_tests {
     use super::*;
 
     fn line(kind: LogKind, text: &str) -> LogLine {
-        LogLine { seq: 1, time: 0.0, kind, source: "server".into(), text: text.into() }
+        LogLine { seq: 1, time: 0.0, kind, source: "server".into(), text: text.into(), location: None }
     }
 
     #[test]

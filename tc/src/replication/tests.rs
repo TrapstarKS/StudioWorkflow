@@ -636,7 +636,7 @@ fn requests_for_replication_never_reach_the_shared_play() {
 }
 
 fn log(problems: &mut engine::Problems, kind: LogKind, text: String) {
-    problems.record(&LogLine { seq: 1, time: 0.0, kind, source: "server".into(), text }, 0.0);
+    problems.record(&LogLine { seq: 1, time: 0.0, kind, source: "server".into(), text, location: None }, 0.0);
 }
 
 // a world that keeps `limit` groups and logged these, the warnings first and every line twice
