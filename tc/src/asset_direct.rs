@@ -1,8 +1,8 @@
 //! One source belongs to one run. Late callers can never acquire the next run's broker.
 use super::{Broker, CHANNEL, EXPIRED, KEPT, Kind, LIMITED, NETWORK, SLOW, Source, TIMEOUT,
-    cache, held, http_code};
+    cache, http_code};
 use kiu_mesh::fetch::{AssetBytes, AssetFailure, AssetKind, AssetRequest, AssetSource, Priority};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 struct Direct<S>(Weak<Broker<S>>);
@@ -11,16 +11,19 @@ pub(super) fn source<S: Source + 'static>(broker: &Arc<Broker<S>>) -> Arc<dyn As
     Arc::new(Direct(Arc::downgrade(broker)))
 }
 
-fn matches_request(kind: AssetKind, data: &[u8]) -> bool {
+// Bodies are checked on receipt and on cache reads. File signatures alone cannot
+// distinguish an animation, a union and a wearable in binary model format.
+fn matches_request(kind: AssetKind, delivered: Kind) -> bool {
     match kind {
-        AssetKind::Texture | AssetKind::Image => Kind::Texture.accepts(data),
-        AssetKind::Pack => Kind::TexturePack.accepts(data),
-        AssetKind::Mesh => Kind::Mesh.accepts(data),
-        AssetKind::Csg => Kind::Union.accepts(data),
-        AssetKind::Font => Kind::FontFace.accepts(data) || Kind::FontFamily.accepts(data),
-        AssetKind::Sound => Kind::Sound.accepts(data),
-        AssetKind::Animation => Kind::Animation.accepts(data),
-        AssetKind::Other => true, // Already checked against the delivery type.
+        AssetKind::Texture | AssetKind::Image => delivered == Kind::Texture,
+        AssetKind::Pack => delivered == Kind::TexturePack,
+        AssetKind::Mesh => delivered == Kind::Mesh,
+        AssetKind::Csg => delivered == Kind::Union,
+        AssetKind::Font => matches!(delivered, Kind::FontFace | Kind::FontFamily),
+        AssetKind::Sound => delivered == Kind::Sound,
+        AssetKind::Animation => delivered == Kind::Animation,
+        // PreloadAsync may request an id before the caller knows its type.
+        AssetKind::Other => true,
     }
 }
 
@@ -57,23 +60,44 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
     }
 
     fn fetch_batch(&self, requests: &[AssetRequest], deadline: Instant) -> Vec<AssetBytes> {
+        let mut results = vec![Err(AssetFailure::Closed); requests.len()];
+        self.fetch_batch_each(requests, deadline, &mut |index, result| {
+            results[index] = result;
+            true
+        });
+        if !self.0.upgrade().is_some_and(|broker| broker.check_run()) {
+            results.fill(Err(AssetFailure::Closed));
+        }
+        results
+    }
+
+    fn fetch_batch_each(&self, requests: &[AssetRequest], deadline: Instant,
+                        emit: &mut dyn FnMut(usize, AssetBytes) -> bool) {
         if requests.is_empty() {
-            return Vec::new();
+            return;
         }
-        let closed = || vec![Err(AssetFailure::Closed); requests.len()];
-        let Some(broker) = self.0.upgrade() else { return closed() };
-        if !broker.check_run() {
-            return closed();
-        }
+        let fail = |error, emit: &mut dyn FnMut(usize, AssetBytes) -> bool| {
+            for index in 0..requests.len() {
+                if !emit(index, Err(error)) {
+                    break;
+                }
+            }
+        };
+        let Some(broker) = self.0.upgrade().filter(|broker| broker.check_run()) else {
+            return fail(AssetFailure::Closed, emit);
+        };
         if Instant::now() >= deadline {
-            return vec![Err(broker.failure(TIMEOUT)); requests.len()];
+            return fail(broker.failure(TIMEOUT), emit);
         }
+
         let mut ids = Vec::with_capacity(requests.len());
+        let mut files = Vec::with_capacity(requests.len());
         let mut visible = Vec::new();
         for request in requests {
             let id = request.key.id;
             broker.register(id);
             ids.push(id);
+            files.push(request.key.kind == AssetKind::Other);
             if request.priority == Priority::Visible {
                 visible.push(id);
             }
@@ -81,22 +105,56 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
         if !visible.is_empty() {
             broker.show(&visible);
         }
-        let results = Mutex::new(closed());
-        broker.fetch_batch(&ids, super::Fetch { until: deadline, wait: false }, |indices, result| {
-            let bytes: AssetBytes = result.map(Arc::from).map_err(|error| broker.failure(error));
-            for &index in indices {
-                let answer = match &bytes {
-                    Ok(data) if !matches_request(requests[index].key.kind, data) =>
-                        Err(AssetFailure::Permanent { status: 422 }),
-                    _ => bytes.clone(),
-                };
-                held(&results)[index] = answer;
-            }
+
+        // Only the caller can invoke emit. Dropping the receiver stops late workers from
+        // publishing into a closed run and bounds the number of bodies waiting in memory.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let producer = Arc::clone(&broker);
+        let fetch = super::Fetch { until: deadline, wait: false };
+        let started = std::thread::Builder::new().name("asset-results".into()).spawn(move || {
+            producer.fetch_batch(&ids, &files, fetch, |indices, result| {
+                let answer = result.map(|(kind, data)| (kind, Arc::<[u8]>::from(data)))
+                    .map_err(|error| producer.failure(error));
+                tx.send((indices.to_vec(), answer)).is_ok()
+            });
         });
-        if !broker.check_run() {
-            return closed();
+        if started.is_err() {
+            return fail(broker.failure(NETWORK), emit);
         }
-        broker.schedule_renewal();
-        results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())
+
+        let mut pending = vec![true; requests.len()];
+        let missing = 'results: loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (indices, result) = match rx.recv_timeout(remaining) {
+                Ok(row) => row,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break broker.failure(TIMEOUT),
+                Err(_) => break broker.failure(NETWORK),
+            };
+            for index in indices {
+                if !broker.check_run() {
+                    break 'results AssetFailure::Closed;
+                }
+                let answer = match &result {
+                    Ok((kind, data)) if matches_request(requests[index].key.kind, *kind) => Ok(Arc::clone(data)),
+                    Ok(_) => Err(AssetFailure::Permanent { status: 422 }),
+                    Err(error) => Err(*error),
+                };
+                pending[index] = false;
+                if !emit(index, answer) {
+                    return;
+                }
+            }
+        };
+        drop(rx);
+        let active = broker.check_run();
+        let missing = if active { missing } else { AssetFailure::Closed };
+        for (index, waiting) in pending.into_iter().enumerate() {
+            if waiting && !emit(index, Err(missing)) {
+                return;
+            }
+        }
+        if active {
+            broker.schedule_renewal();
+        }
     }
 }

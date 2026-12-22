@@ -1,5 +1,6 @@
 """Bounded private failure records. A retry is always filtered against the newly authorized source."""
 
+from collections import Counter
 import contextlib
 import hmac
 import json
@@ -170,6 +171,7 @@ def validate_report(result, budget):
     if (type(report.get("budget_bytes")) is not int or report["budget_bytes"] != budget
             or not count(report.get("used_bytes"), budget) or report["used_bytes"] != access["bytes"]
             or not count(report.get("cache_hits")) or report["cache_hits"] != access["cache_hits"]
+            or not count(report.get("pending", 0), MAX_ASSETS - access["total"])
             or not isinstance(tiers, dict) or tiers.keys() - {"paths", "visible", "lazy", "skipped"}
             or not count(tiers.get("skipped", 0))
             or not isinstance(failed, list) or len(failed) > 32
@@ -224,8 +226,105 @@ def validate_report(result, budget):
                     row["reason"] not in access["reasons"] or row.get("tier") not in groups):
                 raise ValueError(invalid)
     fields = ("budget_bytes", "used_bytes", "reserve_bytes", "cache_hits", "cache_bytes", "cache", "cache_evicted",
-              "by_tier", "failed", "failed_truncated", "additional_failures", "place_context", "selection", "broker")
+              "by_tier", "failed", "failed_truncated", "additional_failures", "place_context", "selection", "broker",
+              "pending")
     result["asset_report"] = {key: report[key] for key in fields if key in report}
+
+
+def _valid_count(value):
+    return type(value) is int and 0 <= value < 2**32
+
+
+def _reason_counts(raw):
+    reasons = Counter()
+    if isinstance(raw, dict):
+        for reason, count in raw.items():
+            if not _valid_count(count) or not count:
+                continue
+            if (not isinstance(reason, str) or len(reason) > 48
+                    or reason not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(reason)):
+                reason = "unknown"
+            key = reason.removeprefix("cached: ").removeprefix("cached_").lower().replace(" ", "_")
+            reasons[key] += count
+    return reasons
+
+
+def _row_reasons(rows):
+    if not isinstance(rows, list):
+        return Counter()
+    return _reason_counts(Counter(row["reason"] for row in rows if isinstance(row, dict)
+                                  and isinstance(row.get("reason"), str)))
+
+
+def _legacy_counts(result):
+    # Old guests can report the same loss in the log, retry rows and every frame.
+    reasons = _reason_counts(result.get("assets_failed_why"))
+    reasons |= _row_reasons(result.get("asset_failures"))
+    visual = result.get("visual")
+    shots = visual.get("captures") if isinstance(visual, dict) else None
+    frame = shots[-1] if isinstance(shots, list) and shots else visual
+    pending = 0
+    if isinstance(frame, dict):
+        if _valid_count(frame.get("assets_pending")):
+            pending = frame["assets_pending"]
+        missing = frame.get("missing")
+        if isinstance(missing, dict):
+            reasons |= _reason_counts(missing.get("reasons"))
+        reasons |= _row_reasons(frame.get("missing_visible"))
+    pending = max(pending, reasons.pop("pending", 0))
+    failed = result.get("assets_failed")
+    refused = max(failed if _valid_count(failed) else 0, sum(reasons.values()))
+    return pending, refused, reasons
+
+
+def add_summary(result, *, capture=False):
+    """Prefer final counts over frame samples. Never reproduce arbitrary error text."""
+    result.pop("asset_summary", None)
+    counts = result.pop("asset_counts", None)
+    access = result.get("asset_access")
+    if access is not None and "total" in access:
+        report = result.get("asset_report", {})
+        ready = access["authorized"]
+        reasons = _reason_counts({key: detail["count"] for key, detail in access["reasons"].items()})
+        for key, count in (("outside", result.get("asset_scope", {}).get("outside", 0)),
+                           ("not_selected", report.get("by_tier", {}).get("skipped", 0))):
+            if count:
+                reasons[key] = max(count, reasons[key])
+        pending = report.get("pending", 0) + reasons.pop("pending", 0)
+        refused = sum(reasons.values())
+        requested = ready + pending + refused
+    elif counts is not None and access is None:
+        keys = ("requested", "ready", "pending", "refused")
+        if not isinstance(counts, dict) or not all(_valid_count(counts.get(k)) for k in keys):
+            raise ValueError("Invalid asset_counts from play_test")
+        requested, ready, pending, refused = (counts[k] for k in keys)
+        reasons = _reason_counts(counts.get("reasons"))
+        if requested != ready + pending + refused or sum(reasons.values()) > refused:
+            raise ValueError("Inconsistent asset_counts from play_test")
+        result["asset_counts"] = {key: counts[key] for key in keys}
+        result["asset_counts"]["reasons"] = dict(reasons)
+    else:
+        runs = result.get("runs")
+        devices = [run for run in runs if isinstance(run, dict)] if isinstance(runs, list) else []
+        if not (capture or access or any(report.get(k) for report in [result, *devices]
+                                         for k in ("visual", "assets_failed", "assets_failed_why", "asset_failures"))):
+            return
+        pending, refused, reasons = _legacy_counts(result)
+        if devices:
+            totals = [_legacy_counts(run) for run in devices]
+            pending = max(pending, sum(row[0] for row in totals))
+            refused = max(refused, sum(row[1] for row in totals))
+            reasons |= sum((row[2] for row in totals), Counter())
+        ready = access["authorized"] if access else "?"
+        requested = ready + pending + refused if access else "?"
+    main = min(reasons, key=lambda key: (-reasons[key], key)) if reasons else (
+        "unknown" if refused else "pending" if pending else "none")
+    label = main.replace("_", " ").replace("http ", "HTTP ")
+    line = (f"Assets · {requested} requested · {ready} ready · {pending} pending · {refused} refused"
+            f" · main reason {label}.")
+    if access is None and reasons.keys() & {"http_401", "http_403", "forbidden"}:
+        line += ' Use asset_auth="studio" with an authorized Studio account.'
+    result["asset_summary"] = line
 
 
 def short_report(report, limit=8):

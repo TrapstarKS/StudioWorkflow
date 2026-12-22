@@ -11,10 +11,14 @@ struct Server {
     singles: Mutex<Vec<u64>>,
     places: Mutex<Vec<Option<u64>>>,
     bodies: AtomicUsize,
+    files: BTreeMap<u64, (u64, Vec<u8>)>,
+    first_body: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     account: u64,
     current: Arc<std::sync::atomic::AtomicU64>,
     switch_during_post: bool,
     place: Option<u64>,
+    context_errors: Mutex<Vec<&'static str>>,
+    require_place: bool,
 }
 
 fn ok(item: &Value) -> Value {
@@ -68,6 +72,9 @@ impl Source for Server {
     }
 
     fn context(&self, place: u64, _: Duration) -> Checked<Option<u64>> {
+        if let Some(error) = held(&self.context_errors).pop() {
+            return Err(error);
+        }
         Ok((self.place == Some(place)).then_some(42))
     }
 
@@ -76,13 +83,24 @@ impl Source for Server {
         assert!(!timeout.is_zero() && timeout <= REQUEST);
         held(&self.singles).push(id);
         held(&self.places).push(place);
-        Ok(ok(&json!({"assetId":id})).to_string())
+        if self.require_place && place.is_none() {
+            return Err(DENIED);
+        }
+        let mut answer = ok(&json!({"assetId":id}));
+        if let Some((kind, _)) = self.files.get(&id) {
+            answer["assetTypeId"] = json!(kind);
+        }
+        Ok(answer.to_string())
     }
 
     fn content(&self, location: &Location, _: usize, _: Instant) -> Checked<Vec<u8>> {
         self.check(false)?;
         self.bodies.fetch_add(1, Ordering::SeqCst);
-        Ok(sound(u64::from_str_radix(&location.content, 16).unwrap()))
+        let id = u64::from_str_radix(&location.content, 16).unwrap();
+        if id == 1 && let Some(gate) = &self.first_body {
+            held(gate).recv_timeout(Duration::from_secs(5)).map_err(|_| SLOW)?;
+        }
+        Ok(self.files.get(&id).map_or_else(|| sound(id), |(_, bytes)| bytes.clone()))
     }
 }
 
@@ -101,7 +119,8 @@ impl Folder {
         let source = Server {
             reply, posts: Mutex::default(), singles: Mutex::default(), bodies: AtomicUsize::new(0),
             account, current: Arc::new(std::sync::atomic::AtomicU64::new(account)), places: Mutex::default(),
-            switch_during_post: false, place,
+            switch_during_post: false, place, first_body: None, files: BTreeMap::new(),
+            context_errors: Mutex::default(), require_place: false,
         };
         let store = cache::Cache::new(&self.0.join("example.rbxl"), account, place).unwrap();
         let scope = Scope { assets: (1..=129).map(|id| (id, Kind::Sound)).collect(), ..Scope::default() };
@@ -120,11 +139,13 @@ impl Drop for Folder {
 
 fn fetch(broker: &Broker<Server>, ids: &[u64], until: Instant) -> Vec<Checked<Vec<u8>>> {
     let results = Mutex::new(vec![None; ids.len()]);
-    broker.fetch_batch(ids, Fetch { until, wait: !broker.direct }, |positions, result| {
+    broker.fetch_batch(ids, &[], Fetch { until, wait: !broker.direct }, |positions, result| {
+        let result = result.map(|(_, bytes)| bytes);
         let mut rows = held(&results);
         for &index in positions {
             assert!(rows[index].replace(result.clone()).is_none());
         }
+        true
     });
     results.into_inner().unwrap().into_iter().map(Option::unwrap).collect()
 }
@@ -138,15 +159,90 @@ fn request(id: u64) -> AssetRequest {
 }
 
 #[test]
+fn untyped_preloads_accept_validated_files_only() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, success);
+    broker.direct = true;
+    broker.grants.individual.store(true, Ordering::Relaxed);
+    broker.scope.assets.insert(1, Kind::Texture);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    broker.source.files.insert(1, (1, png.clone()));
+    broker.source.files.insert(3, (10, sound(3)));
+    broker.source.files.insert(4, (3, png.clone()));
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let requests = [1, 2, 3, 4].map(|id| {
+        let mut raw = request(id);
+        raw.key.kind = AssetKind::Other;
+        raw
+    });
+    let rows = source.fetch_batch(&requests, soon());
+    assert_eq!(rows[0].as_deref().unwrap(), png.as_slice());
+    assert_eq!(rows[1].as_deref().unwrap(), sound(2).as_slice());
+    for row in &rows[2..] {
+        assert_eq!(row, &Err(AssetFailure::Permanent { status: 422 }));
+    }
+    assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Permanent { status: 422 }));
+}
+
+#[test]
+fn an_avatar_file_arrives_before_its_separately_authorized_texture() {
+    fn shirts(items: &[Value], _: usize) -> (u16, Value) {
+        (200, Value::Array(items.iter().map(|item| {
+            let mut row = ok(item);
+            row["assetTypeId"] = json!(11);
+            row
+        }).collect()))
+    }
+    let xml = br#"<roblox version="4"><Item class="Shirt" referent="RBX0"><Properties><Content name="ShirtTemplate"><url>rbxassetid://2</url></Content></Properties></Item></roblox>"#;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let mut shirt = request(1);
+    shirt.key.kind = AssetKind::Other;
+    let mut texture = request(1);
+    texture.key.kind = AssetKind::Texture;
+    for denied in [false, true] {
+        let home = Folder::new();
+        let mut broker = home.open(7, None, shirts);
+        broker.direct = true;
+        broker.scope.assets.insert(1, Kind::Texture);
+        broker.source.files.insert(1, (11, xml.to_vec()));
+        broker.source.files.insert(2, (1, png.clone()));
+        broker.source.require_place = denied;
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        let mut seen = Vec::new();
+        source.fetch_batch_each(&[texture, shirt, shirt], soon(), &mut |index, result| {
+            seen.push(index);
+            match index {
+                0 if denied => assert_eq!(result, Err(AssetFailure::Permanent { status: 403 })),
+                0 => assert_eq!(&*result.unwrap(), png.as_slice()),
+                _ => assert_eq!(&*result.unwrap(), xml.as_slice()),
+            }
+            true
+        });
+        assert_eq!(seen, [1, 2, 0]);
+        assert_eq!(*held(&broker.source.posts), [vec![1]]);
+        assert_eq!(*held(&broker.source.singles), [2]);
+        assert_eq!(&*source.fetch(shirt, soon()).unwrap(), xml.as_slice());
+        assert_eq!(*held(&broker.source.singles), [2]);
+    }
+}
+
+#[test]
 fn two_authenticated_plays_validate_separately_after_ambient_access_is_disabled() {
     let home = Folder::new();
     let saved = Mutex::new(None);
     let mut validations = 0;
     for expected_posts in [1, 0] {
-        let mut broker = sign_in(7, |id| Some(id.to_string()), || panic!("unexpected fallback"), |_| {
+        let (mut broker, unindexed) = sign_in(7, |id| Some(id.to_string()), || panic!("unexpected fallback"), |_| {
             validations += 1;
             Ok((7, home.open(7, Some(9), success)))
-        }).unwrap();
+        }, || panic!("unexpected reuse")).unwrap();
+        assert!(!unindexed);
         assert_eq!(kiu_mesh::account_cache(), Some(0));
         broker.direct = true;
         broker.restore_permissions(held(&saved).take()).unwrap();
@@ -160,7 +256,97 @@ fn two_authenticated_plays_validate_separately_after_ambient_access_is_disabled(
         assert_eq!(source.fetch(request(2), soon()), Err(AssetFailure::Closed));
     }
     assert_eq!(validations, 2);
-    assert_eq!(sign_in(7, |_| None, || Some(8.to_string()), |_| Ok((8, ()))), Err(CHANGED));
+    assert_eq!(sign_in(7, |_| None, || Some(8.to_string()), |_| Ok((8, ())), || panic!()), Err(CHANGED));
+}
+
+#[test]
+fn an_unindexed_session_requires_new_online_confirmation_for_every_play() {
+    let (first, unindexed) = sign_in(7, |_| None, || Some(7.to_string()), |_| Ok((7, 42)), || panic!()).unwrap();
+    assert!(unindexed);
+    let again = |answer: Checked<u64>| sign_in(7, |_| None, || None, |_| panic!(), || Ok((answer?, first)));
+    assert_eq!(again(Ok(7)), Ok((42, true)));
+    assert_eq!(again(Ok(8)), Err(CHANGED));
+    assert_eq!(again(Err(REVOKED)), Err(REVOKED));
+    assert_eq!(again(Err(UNVERIFIED)), Err(UNVERIFIED));
+    assert_eq!(sign_in::<()>(7, |_| Some(7.to_string()), || None, |_| Err(EXPIRED), || panic!()), Err(EXPIRED));
+}
+
+#[test]
+fn a_slow_body_cannot_hold_ready_indices_or_their_negatives() {
+    let home = Folder::new();
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut broker = home.open(7, None, |items, _| {
+        (200, json!([error(&items[2], 403), ok(&items[1]), ok(&items[0])]))
+    });
+    broker.direct = true;
+    broker.store = broker.store.with(cache::Policy::Off);
+    broker.source.first_body = Some(Mutex::new(gate));
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let mut wrong = request(2);
+    wrong.key.kind = AssetKind::Mesh;
+    let requests = [request(1), request(2), request(2), wrong, request(3)];
+    let mut events = Vec::new();
+    let mut rows = vec![None; requests.len()];
+    let caller = std::thread::current().id();
+    source.fetch_batch_each(&requests, soon(), &mut |index, result| {
+        assert_eq!(std::thread::current().id(), caller);
+        assert!(rows[index].replace(result).is_none());
+        events.push(index);
+        if events.len() == 4 {
+            let mut report = json!({});
+            broker.access(true).report(&mut report);
+            assert_eq!(report["asset_report"]["pending"], 1);
+            assert_eq!(report["asset_access"]["total"], 2);
+            release.send(()).unwrap();
+        }
+        true
+    });
+    assert_eq!(events.last(), Some(&0));
+    assert_eq!(broker.access(true).pending, 0);
+    let rows: Vec<_> = rows.into_iter().map(Option::unwrap).collect();
+    assert_eq!(&**rows[0].as_ref().unwrap(), sound(1).as_slice());
+    assert!(Arc::ptr_eq(rows[1].as_ref().unwrap(), rows[2].as_ref().unwrap()));
+    assert_eq!(rows[3], Err(AssetFailure::Permanent { status: 422 }));
+    assert_eq!(rows[4], Err(AssetFailure::Permanent { status: 403 }));
+}
+
+#[test]
+fn streaming_stops_at_cancellation_and_rechecks_the_account_between_indices() {
+    for cancel in [true, false] {
+        let home = Folder::new();
+        let mut broker = home.open(7, None, success);
+        broker.direct = true;
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        let mut seen = Vec::new();
+        source.fetch_batch_each(&[request(1), request(1)], soon(), &mut |index, answer| {
+            seen.push(index);
+            if index == 0 {
+                assert!(answer.is_ok());
+                broker.source.current.store(8, Ordering::SeqCst);
+            } else {
+                assert_eq!(answer, Err(AssetFailure::Closed));
+            }
+            !cancel
+        });
+        assert_eq!(seen, if cancel { vec![0] } else { vec![0, 1] });
+    }
+}
+
+#[test]
+fn expired_batches_return_temporary_results_without_starting_downloads() {
+    let home = Folder::new();
+    let broker = Arc::new(home.open(7, None, success));
+    let source = direct::source(&broker);
+    let mut seen = Vec::new();
+    source.fetch_batch_each(&[request(1), request(2)], Instant::now(), &mut |index, answer| {
+        assert_eq!(answer, Err(AssetFailure::Temporary { status: 408, retry_after: None }));
+        seen.push(index);
+        true
+    });
+    assert_eq!(seen, [0, 1]);
+    assert!(held(&broker.source.posts).is_empty());
 }
 
 #[test]
@@ -210,6 +396,24 @@ fn direct_delivery_returns_temporary_errors_to_the_scheduler_without_sleeping() 
     assert_eq!(source.fetch(request(3), soon()), results[2]);
     assert_eq!(held(&broker.source.posts).len(), 1);
     assert_eq!(broker.store.network.limited.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn only_successful_grants_reset_the_service_limit_streak() {
+    let root = Folder::new();
+    let broker = root.open(7, Some(9), success);
+    let network = &broker.store.network;
+    let attempt = Fetch { until: soon(), wait: false };
+    network.throttle(Duration::ZERO, soon()).unwrap();
+    assert_eq!(broker.vouched(attempt), Ok(Some(9)));
+    broker.reverify(attempt).unwrap();
+    broker.retry(attempt, |_| Ok(())).unwrap();
+    assert_eq!(network.streak(), 1);
+    broker.ask(1, Some(Kind::Sound), None, attempt).unwrap();
+    assert_eq!(network.streak(), 0);
+    network.throttle(Duration::ZERO, soon()).unwrap();
+    assert_eq!(fetch(&broker, &[1], soon()), [Ok(sound(1))]);
+    assert_eq!(network.streak(), 0);
 }
 
 #[test]
@@ -323,6 +527,98 @@ fn a_batch_level_forbidden_response_does_not_deny_any_id() {
     assert!(held(&broker.denied).is_empty());
     assert_eq!(fetch(&broker, &[2], soon()), [Ok(sound(2))]);
     assert_eq!(broker.access(true).contexts, [0, 0]);
+}
+
+#[test]
+fn unanswered_place_checks_are_temporary_for_batch_and_individual_requests() {
+    for individual in [false, true] {
+        let root = Folder::new();
+        let mut broker = root.open(7, Some(9), |items, call| {
+            if items[0]["placeId"].is_null() {
+                (200, Value::Array(items.iter().map(|item| error(item, 403)).collect()))
+            } else {
+                success(items, call)
+            }
+        });
+        broker.direct = true;
+        broker.source.require_place = true;
+        broker.grants.individual.store(individual, Ordering::Relaxed);
+        *held(&broker.source.context_errors) = vec![SLOW, UNSURE, NETWORK, UNSURE];
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        for _ in 0..4 {
+            assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Temporary { status: 503, retry_after: None }));
+            assert!(held(&broker.denied).is_empty());
+            assert_eq!(broker.access(true).contexts, [0, 0]);
+        }
+        assert_eq!(&**source.fetch(request(1), soon()).as_ref().unwrap(), sound(1).as_slice());
+        assert_eq!(broker.access(true).contexts, [1, 1]);
+    }
+}
+
+#[test]
+fn unanswered_place_checks_saturate_in_play_but_stop_in_a_seed() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), success);
+    let attempt = Fetch { until: soon(), wait: false };
+    *held(&broker.source.context_errors) = vec![UNSURE; 4];
+    for expected in [NETWORK, NETWORK, DENIED, DENIED] {
+        assert_eq!(broker.vouched(attempt), Err(expected));
+    }
+    assert_eq!(held(&broker.source.context_errors).len(), 1);
+    broker.direct = true;
+    *held(&broker.vouched) = Vouched::Unknown(u8::MAX);
+    assert_eq!(broker.vouched(attempt), Err(NETWORK));
+    assert_eq!(broker.vouched(attempt), Ok(Some(9)));
+}
+
+#[test]
+fn visible_request_joins_the_place_check_in_progress() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), success);
+    broker.direct = true;
+    held(&broker.source.context_errors).push(UNSURE);
+    let turn = broker.grants.enter(None, soon()).unwrap();
+    std::thread::scope(|threads| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let broker = &broker;
+        let waiter = threads.spawn(move || {
+            tx.send(()).unwrap();
+            broker.vouched(Fetch { until: soon(), wait: false })
+        });
+        rx.recv_timeout(REQUEST).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        *held(&broker.vouched) = Vouched::Confirmed;
+        drop(turn);
+        assert_eq!(waiter.join().unwrap(), Ok(Some(9)));
+    });
+    assert_eq!(held(&broker.source.context_errors).len(), 1);
+}
+
+#[test]
+fn warm_checks_do_not_wait_under_the_place_or_verification_lock_or_charge_a_pause() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), success);
+    broker.direct = true;
+    broker.pace = Duration::from_secs(5);
+    let warm = Fetch { until: soon(), wait: true };
+    let direct = Fetch { wait: false, ..warm };
+    {
+        let _place = broker.grants.enter(None, soon()).unwrap();
+        let _account = held(&broker.verified);
+        let short = Fetch { until: Instant::now() + Duration::from_millis(10), ..direct };
+        assert_eq!(broker.vouched(short), Err(NETWORK));
+        assert_eq!(broker.reverify(direct), Err(UNSURE));
+    }
+    held(&broker.source.context_errors).push(LIMITED);
+    assert_eq!(broker.vouched(warm), Err(LIMITED));
+    for _ in 0..4 {
+        assert_eq!(broker.vouched(direct), Err(LIMITED));
+    }
+    assert_eq!(broker.reverify(warm), Err(LIMITED));
+    assert!(matches!(*held(&broker.vouched), Vouched::Unknown(0)));
+    assert!(held(&broker.verified).is_none());
+    assert_eq!(broker.store.network.limited.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -88,7 +88,13 @@ impl<S: Source> Broker<S> {
             }
             let keys: Vec<_> = group.iter().map(|&(id, _)| id).collect();
             let fetch = super::Fetch { until, wait: false };
-            let mut replies = self.permissions(&keys, fetch);
+            let mut replies = BTreeMap::new();
+            self.permissions(&keys, fetch, |id, row| {
+                if let Some(row) = row {
+                    replies.insert(id, row);
+                }
+                true
+            });
             for &(id, previous) in group {
                 let answer = match replies.remove(&id) {
                     Some(super::batch::Row::Result(answer)) => answer,
