@@ -252,6 +252,7 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     let mut eof = crate::monitor_eof(daemon.opts.stop_on_eof);
     let mut retired = daemon.shutdown.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = retired.changed() => {
