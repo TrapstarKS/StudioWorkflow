@@ -698,8 +698,9 @@ class Workspace(LiveSync):
             connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
             # A version that rises with every write to the inventory, whichever process or release makes it.
             connection.execute("CREATE TABLE IF NOT EXISTS inventory_versions (place TEXT PRIMARY KEY, version INTEGER NOT NULL)")
-            connection.executemany("INSERT OR IGNORE INTO inventory_versions VALUES(?,1)",
-                                   [(place,) for place in self.config["places"]])
+            # A random start: an index created again never repeats a version that a running process still keeps.
+            connection.executemany("INSERT OR IGNORE INTO inventory_versions VALUES(?,?)",
+                                   [(place, secrets.randbits(48)) for place in self.config["places"]])
             for table, update in (("scripts", "UPDATE OF source,metadata"), ("file_bases", "UPDATE"), ("file_identities", "UPDATE")):
                 for name, event, row in (("insert", "INSERT", "NEW"), ("update", update, "NEW"), ("delete", "DELETE", "OLD")):
                     connection.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_{name}_version AFTER {event} ON {table}

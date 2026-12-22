@@ -940,7 +940,8 @@ local function sendManifest(records, expectedEpoch, snapshotId)
     local missing = {}
     local entries = {}
     local bytes = 0
-    local sliceStarted = os.clock()
+    local manifestStarted = os.clock()
+    local sliceStarted = manifestStarted
 
     local function send()
         local response = post("/snapshot/manifest", { entries = entries, snapshot_id = snapshotId }, expectedEpoch, true)
@@ -961,7 +962,8 @@ local function sendManifest(records, expectedEpoch, snapshotId)
 
         entries = {}
         bytes = 0
-        sliceStarted = os.clock()
+        manifestStarted = os.clock()
+        sliceStarted = manifestStarted
     end
 
     for _, record in records do
@@ -978,10 +980,14 @@ local function sendManifest(records, expectedEpoch, snapshotId)
 
         if bytes > MANIFEST_BYTES then
             send()
-        elseif os.clock() - sliceStarted >= INVENTORY_SLICE_SECONDS then
-            task.wait()
-            checkEpoch(expectedEpoch, true)
-            sliceStarted = os.clock()
+        else
+            local now = os.clock()
+
+            if now - sliceStarted >= INVENTORY_SLICE_SECONDS and now - manifestStarted < INVENTORY_YIELD_LIMIT_SECONDS then
+                task.wait()
+                checkEpoch(expectedEpoch, true)
+                sliceStarted = os.clock()
+            end
         end
     end
 
