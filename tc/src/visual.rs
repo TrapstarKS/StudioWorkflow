@@ -531,7 +531,7 @@ impl Session {
             let shot = spec.clone();
             let mut pixels = std::mem::take(&mut self.pixels);
             let reader = access.clone();
-            let drawn = self.driver.run(self.deadline, until, retried, || generation.discard(), move |slot, limit| {
+            let drawn = self.driver.draw(self.deadline, until, retried, || generation.discard(), move |slot, submit| {
                 let gpu = slot.as_mut().ok_or("missing GPU worker state")?;
                 let reading = time.map(|_| reader.enter()).transpose()?;
                 let scene = picture.read(|doc| {
@@ -559,6 +559,7 @@ impl Session {
                     Err(error) => return Ok(Err((error, false))),
                 };
                 let build = start.elapsed().as_millis();
+                let limit = submit();
                 if Instant::now() >= limit || gpu.generation.is_lost() {
                     return Err("GPU unavailable after building the scene".into());
                 }
