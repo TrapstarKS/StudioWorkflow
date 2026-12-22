@@ -59,11 +59,14 @@ def _launch_places(pid):
 
 
 def _elsewhere(titles, launched, place_id, own_title):
-    """True: this Studio has another place. False: it may have this one. None: a start page, or still loading."""
+    """What windows and launch arguments suggest. True: another place. False: it may have this one. None: a
+    start page, or still loading. None of it is proof, so the observer keeps its own Studio check."""
+    if launched and place_id in launched:
+        return False
     loaded = [title for title in titles if title.endswith(LOADED_TITLE)]
     if loaded:
         return bool(own_title) and own_title not in loaded
-    if launched is None or place_id in launched:
+    if launched is None:
         return False
     # A start page may have closed the place it was launched with and be opening this one.
     return True if launched and not titles else None
@@ -220,6 +223,7 @@ class _Bound:
     gone_at: float | None = None
     next_check: float = 0
     homes: dict = field(default_factory=dict)
+    proven: bool = False  # every other open Studio reported another place itself, seconds ago
 
 
 def _timely(watch, terminal):
@@ -606,7 +610,8 @@ class Recovery:
             bound.title = titles[0]
 
     def _other_studios(self, place, bound):
-        """Why another running Studio may still have this place, or None when each one is provably elsewhere."""
+        """Why another running Studio may still have this place, or None when each one seems to be elsewhere.
+        `bound.proven` says whether that is certain."""
         from . import studio, studio_registry
         ws = self.workspace
         place_id = ws.config["places"][place]["place_id"]
@@ -615,6 +620,7 @@ class Recovery:
         own_title = bound.title or studio._cached_title(ws, place_id)
         homes = {}
         reason = None
+        bound.proven = True
         for pid in sorted(pids):
             identity = _identity(pid)
             if identity is None:
@@ -626,7 +632,10 @@ class Recovery:
             if reported is not None:
                 if reported == place_id:
                     reason = "place_open_in_another_studio"
+                elif own_title and own_title in titles.get(pid, []):
+                    bound.proven = False  # it may have changed place since that report
                 continue
+            bound.proven = False
             elsewhere = _elsewhere(titles.get(pid, []), _launch_places(pid), place_id, own_title)
             if elsewhere is None:
                 key = pid, identity[1]
@@ -738,14 +747,23 @@ class Recovery:
                     # A crashed Studio never said goodbye, and its session would refuse the observer.
                     ws._end_session(db, place, row)
                 db.commit()
-                self._drop(place, bound)
+
+                def verify():
+                    if any(key[0] == place for key in ws.active_requests):
+                        raise ValueError("Observer request pending")
+
+                # The bound session is dropped only after the start, so a refusal here is tried again.
                 self._start(place, executable, record["mode"], operation, guard, stream, absent_at=bound.gone_at,
-                            studio_elsewhere=not bound.homes)  # an idle start page is only an inference
+                            verify=verify, studio_elsewhere=bound.proven)
+                self.bound.pop(place, None)
+                self.dropped[place] = bound.session
             operation.finish({"state": "joining"})
 
-    def _start(self, place, executable, mode, operation, guard, stream, *, absent_at, verify=None, **evidence):
+    def _start(self, place, executable, mode, operation, guard, stream, *, absent_at, verify=None,
+               studio_elsewhere=False):
         """Launch the observer. The caller holds the observer lock, the lifecycle record and the index.
-        The observer reads `evidence` from the bridge status before it joins."""
+        Before it joins, the observer reads `studio_elsewhere` from the bridge status. It is valid for the
+        process named beside it only, so an observer started by anything else keeps its own Studio check."""
         from . import mcp
         ws = self.workspace
         command = [executable, "--root", str(ws.root), "--place", place]
@@ -763,8 +781,11 @@ class Recovery:
             # The observer acquires the same lock at startup. Keep the lifecycle lock.
             stream.close()
             started = time.time()
-            self._report(place, "joining", studio_absent_since=absent_at, started_at=started, **evidence)
-            self.joining[place] = _Joining(mcp.spawn(command, subprocess.DEVNULL), started, mode)
+            self._report(place, "joining", studio_absent_since=absent_at, started_at=started)
+            child = mcp.spawn(command, subprocess.DEVNULL)
+            self.joining[place] = _Joining(child, started, mode)
+            self._report(place, "joining", studio_absent_since=absent_at, started_at=started,
+                         observer_pid=child.pid, studio_elsewhere=studio_elsewhere)
 
     def _resume(self, place, watch):
         from . import studio_lifecycle

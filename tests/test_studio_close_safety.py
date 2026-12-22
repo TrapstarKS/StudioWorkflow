@@ -299,6 +299,7 @@ class NativeBoundaryTest(IsolatedTest):
                "protocol_version": 2, "snapshot_id": "snapshot", "pending": 0, "last_operation": 1, "last_edit": 98}
         query = self.workspace.connect.return_value.__enter__.return_value.execute
         query.return_value.fetchone.return_value = row
+        query.return_value.fetchall.return_value = []
         self.assertEqual(studio._session(self.workspace, "main"), SESSION)
         for update in ({"session": "tc123-s1"}, {"complete": 0}, {"mode": "Server"}, {"pending": 1}):
             query.return_value.fetchone.return_value = row | update

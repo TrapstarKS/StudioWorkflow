@@ -70,6 +70,7 @@ MAX_OPERATION_CHUNKS = 1000
 MAX_PACKAGE_CHUNKS = 64
 PACKAGE_CHUNK_CHARACTERS = 600_000
 PACKAGE_EXPORT_TIMEOUT_SECONDS = 120
+CLIENT_RETRY_SECONDS, CLIENT_RETRY_LIMIT_SECONDS = 1, 60  # looking up the Studio process behind a session
 # Refusals that prove Studio wrote nothing and that a later attempt can clear.
 RETRYABLE_REJECTIONS = ("play_mode", "snapshot_incomplete", "session_changed", "transfer_interrupted",
                         "transport_interrupted", "outbound_paused")
@@ -1521,8 +1522,8 @@ class Workspace(LiveSync):
     def resolve_client(self, endpoint, payload, port, server_port):
         """The Studio process behind this open loopback request: (pid, creation time, exe name) or None.
 
-        Looked up on every snapshot start and once per plugin session otherwise. The request body never
-        supplies a PID."""
+        Looked up on every snapshot start, and on heartbeats until it succeeds once for the session, less
+        and less often. The request body never supplies a PID."""
         session = payload.get("session")
         if (endpoint not in ("/snapshot/start", "/heartbeat") or payload.get("protocol_version") != 3
                 or not isinstance(session, str) or session.startswith("tc")):
@@ -1531,7 +1532,8 @@ class Workspace(LiveSync):
             known = self.studio_clients.get(self.place_name(payload.get("place_id")))
         except ValueError:
             return None
-        if endpoint == "/heartbeat" and known and known["session"] == session:
+        if (endpoint == "/heartbeat" and known and known["session"] == session
+                and (known["client"] or time.monotonic() < known["retry"])):
             return None
         from .bridge_ports import studio_client
         return studio_client(port, server_port)
@@ -1557,10 +1559,15 @@ class Workspace(LiveSync):
                 return
             if known is None or known["session"] != session or client and client != known["client"]:
                 known = self.studio_clients[place] = {
-                    "session": session, "client": client, "refresh": now + studio_registry.REFRESH_SECONDS}
+                    "session": session, "client": client, "refresh": now + studio_registry.REFRESH_SECONDS,
+                    "retry": now + CLIENT_RETRY_SECONDS, "delay": CLIENT_RETRY_SECONDS}
                 if client:
                     studio_registry.announce(*client[:2], place_id)
-            elif known["client"] and now >= known["refresh"]:
+            elif not known["client"]:
+                if now >= known["retry"]:
+                    known["delay"] = min(known["delay"] * 2, CLIENT_RETRY_LIMIT_SECONDS)
+                    known["retry"] = now + known["delay"]
+            elif now >= known["refresh"]:
                 known["refresh"] = now + studio_registry.REFRESH_SECONDS
                 try:
                     studio_registry.refresh(*known["client"][:2])
@@ -2524,9 +2531,10 @@ class Workspace(LiveSync):
             return {"action": resolution["action"], "file": str(self.work_file(place, path)), "applied_to_studio": False, "held": True}
 
     def queue_apply(self, place, path, automatic=False, expected_hash=None, *, source=None, force=False,
-                    expected_studio_hash=None, ignore_requires=False):
+                    expected_studio_hash=None, ignore_requires=False, deferred=None):
         """`ignore_requires` sends a file whose required module is not settled in the place. `force`
-        does not: it only overrides a source conflict of the file itself."""
+        does not: it only overrides a source conflict of the file itself. `deferred` is the stored edit this
+        delivers: it queues only while that row, its base and a writable owner are all still there."""
         path = safe_relative(path)
         if source is not None and not isinstance(source, str):
             raise ValueError("Source must be text")
@@ -2564,6 +2572,8 @@ class Workspace(LiveSync):
                                     hint=f"operation {existing['id']}")
             record = connection.execute("SELECT * FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
+            if deferred is not None and not self._still_deferred(connection, deferred, base):
+                return {"state": "withdrawn"}
             if not record or not base:
                 raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
             if expected_studio_hash is not None and record["hash"] != expected_studio_hash:
@@ -2658,6 +2668,9 @@ class Workspace(LiveSync):
             # The same edit stays stored until the place shows it. Anything else stored for the file is obsolete.
             connection.execute("""DELETE FROM deferred_edits WHERE place=? AND path=?
                 AND (state='conflict' OR source_hash<>?)""", (place, path, content_hash))
+            # Whoever queued it: without this link a refused write would look like one never sent.
+            connection.execute("UPDATE deferred_edits SET operation_id=? WHERE place=? AND path=?",
+                               (operation, place, path))
         with self.lock:
             self.wakeup_generation += 1
         return {"id": operation, "state": "queued"}
@@ -2739,19 +2752,31 @@ class Workspace(LiveSync):
                 detail = str(error)
             if operation:
                 sent.add(place)
-            if not (settled or detail or operation):
+            if not (settled or detail):
                 continue
             with self.lock, self.connect() as connection:
                 self._begin(connection)
-                # An apply that replaced this edit meanwhile keeps its own row.
-                key = place, path, edit["source_hash"], edit["created"]
+                # An apply that replaced or sent this edit meanwhile keeps its own row.
+                key = place, path, edit["source_hash"], edit["created"], edit["operation_id"]
+                same = "place=? AND path=? AND source_hash=? AND created=? AND operation_id IS ?"
                 if settled:
-                    connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=? AND source_hash=? AND created=?", key)
+                    connection.execute(f"DELETE FROM deferred_edits WHERE {same}", key)
                 else:
-                    connection.execute("""UPDATE deferred_edits SET state=?,detail=?,operation_id=?
-                        WHERE place=? AND path=? AND source_hash=? AND created=?""",
-                        ("conflict" if detail else "waiting", detail or "", operation, *key))
+                    connection.execute(f"UPDATE deferred_edits SET state='conflict',detail=? WHERE {same}", (detail, *key))
         return sent
+
+    def _still_deferred(self, connection, edit, base):
+        """Whether a stored edit may be queued now, asked inside the transaction that queues it. A drop, a
+        rebase or another apply can land between reading the row and this point."""
+        from . import edit_owner
+        row = connection.execute("SELECT * FROM deferred_edits WHERE place=? AND path=?",
+                                 (edit["place"], edit["path"])).fetchone()
+        if row is None or tuple(row) != tuple(edit) or row["state"] != "waiting":
+            return False
+        if base is None or digest(base["source"]) != row["base_hash"]:
+            return False
+        owner = edit_owner.read(self, edit["place"], db=connection)
+        return owner.ready and not owner.read_only
 
     def _deliver_edit(self, edit):
         """(settled, conflict detail, operation id) for one stored edit. All None means wait."""
@@ -2763,6 +2788,8 @@ class Workspace(LiveSync):
                                            (edit["operation_id"],)).fetchone() if edit["operation_id"] else None
         if script and script["hash"] == edit["source_hash"]:
             return True, None, None
+        if edit["operation_id"] and not operation:
+            return None, "The record of this delivery is missing; compare with Studio, rebase and apply it again", None
         if operation:
             state, result = operation["state"], json.loads(operation["result"])
             if state == "superseded" or state == "applied" and operation["observed"]:
@@ -2780,7 +2807,7 @@ class Workspace(LiveSync):
             return None, "The local file changed after this edit was stored; apply it again", None
         if not base or digest(base["source"]) != edit["base_hash"]:
             return None, "The recorded base changed after this edit was stored; rebase and apply it again", None
-        result = self.queue_apply(place, path, expected_hash=edit["source_hash"])
+        result = self.queue_apply(place, path, expected_hash=edit["source_hash"], deferred=edit)
         return result["state"] == "unchanged" or None, None, result.get("id")
 
     def resume(self, place, path):

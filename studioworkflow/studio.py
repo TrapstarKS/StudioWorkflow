@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
 from . import bridge_ports, edit_owner, observer_save, packages, publication, studio_lifecycle, studio_session
-from .bridge import atomic_write, closed_marker as _closed_marker, is_link, lock_file
+from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
 from .packages import APIKeyError, CloudError
 from .progress import Progress
 
@@ -2117,7 +2117,8 @@ def _has_other_place(pid, place_id):
 
 
 def _locate(title, client=None, place_id=None):
-    """`client` is the (pid, creation time) recorded for the plugin session. It only settles equal titles."""
+    """`client` is the (pid, creation time) recorded for the plugin session. When it is known, the window has
+    to belong to that process: another game can have the same title."""
     windows = _studio_windows(title, place_id)
     if not windows:
         return None
@@ -2125,10 +2126,11 @@ def _locate(title, client=None, place_id=None):
     if (not matches and place_id is not None and os.name == "nt"
             and all(_has_other_place(pid, place_id) for pid in windows)):
         return None
-    if len(matches) > 1 and client and os.name == "nt":
-        own = [match for match in matches if match[0] == client[0]]
-        if own and abs(_started(client[0]) / 1e7 - 11644473600 - client[1]) < 0.001:
-            matches = own
+    if matches and client and os.name == "nt":
+        matches = [match for match in matches if match[0] == client[0]]
+        if not matches or abs(_started(client[0]) / 1e7 - 11644473600 - client[1]) >= 0.001:
+            raise _StudioUnsafe("The window with this title is not the Studio that reported this place. "
+                                "Check other sessions and wait for the plugin to connect.")
     if len(matches) != 1:
         raise _StudioUnsafe("Expected one matching Studio window. Check the place name, other sessions and dialogs.")
     pid, token = matches[0]
@@ -2192,6 +2194,7 @@ def _session(workspace, place):
                     (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)))
                 OR EXISTS(SELECT 1 FROM autosync WHERE place=s.place AND state NOT IN ('synced','package')) AS pending
             FROM sessions s WHERE place=?""", (place,)).fetchone()
+        stored = bool(Workspace._deferred(connection, place))
     if not row:
         return None
     edit = (row["mode"] == "Edit" and row["protocol_version"] >= workspace.config.get("minimum_observer_protocol", 1)
@@ -2200,7 +2203,7 @@ def _session(workspace, place):
     client = ((row["client_pid"], row["client_started"])
               if "client_pid" in row.keys() and row["client_pid"] and row["client_started"] else None)
     return _Session(row["session"], row["epoch"], row["snapshot_id"], edit, bool(row["complete"]),
-                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"]), client)
+                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"]) or stored, client)
 
 
 def _require_absence(workspace, place, original):
@@ -2240,6 +2243,10 @@ class _Selection:
         if _locate(self.window.title, self.session.client, self.access.place_id) != self.window:
             raise _StudioUnsafe("The original Studio process or window changed. Check the place before retrying.")
         state = _require_session(workspace, place, self.session)
+        # The process can become known after the window was chosen, and it may be another one.
+        if state.client != self.session.client and (
+                self.session.client or _locate(self.window.title, state.client, self.access.place_id) != self.window):
+            raise _StudioUnsafe("Another Studio process reports this place now. Check the place before retrying.")
         birth = self.window.started
         if os.name == "nt":
             birth = birth / 1e7 - 11644473600  # FILETIME to Unix seconds

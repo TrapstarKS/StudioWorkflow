@@ -902,11 +902,12 @@ fn active_plugin(health: &Value, alias: &str, place: u64) -> bool {
         && row["heartbeat_age_seconds"].as_f64().is_some_and(|age| age >= 0.0)
 }
 
-/// The bridge identified the place of every open Studio before it started this observer. The engine guard
-/// can still name a place that a closed Studio had open.
-fn studios_elsewhere(health: &Value, alias: &str) -> bool {
+/// Every open Studio told its own bridge, seconds before this observer started, that it has another place.
+/// The engine guard can still name a place that a closed Studio had open. The proof is for one process.
+fn studios_elsewhere(health: &Value, alias: &str, pid: u32) -> bool {
     let reconnect = &health["status"][alias]["auto_reconnect"];
     health["ok"] == true && reconnect["state"] == "joining" && reconnect["studio_elsewhere"] == true
+        && reconnect["observer_pid"].as_u64() == Some(u64::from(pid))
 }
 
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
@@ -963,7 +964,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         }
         let occupied = (!options.take_over || retry > 0) && {
             let health = observer.bridge.health().unwrap_or_default();
-            let verified = retry == 0 && studios_elsewhere(&health, &options.alias);
+            let verified = retry == 0 && studios_elsewhere(&health, &options.alias, std::process::id());
             active_plugin(&health, &options.alias, workspace.place_id)
                 || (!verified
                     && kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()).is_some())

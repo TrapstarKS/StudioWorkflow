@@ -140,6 +140,14 @@ class WindowsTest(unittest.TestCase):
                 self.locate(windows, client=client)
         self.assertEqual(self.locate(windows, client=(42, born)), TARGET)
 
+    def test_the_only_window_with_the_title_has_to_be_the_recorded_process(self):
+        born = 1 / 1e7 - 11644473600
+        for windows in ({42: [(19, TITLE)]}, {42: [(19, TITLE)], 45: []}):
+            with self.subTest(windows=windows), self.assertRaises(studio._StudioUnsafe):
+                self.locate(windows, client=(45, born))
+        self.assertEqual(self.locate({42: [(19, TITLE)]}, client=(42, born)), TARGET)
+        self.assertEqual(self.locate({42: [(19, TITLE)]}), TARGET)
+
     def test_owned_dialog_prevents_close_marker_and_no_second_quit_is_sent(self):
         original = studio._Session("s", 1, "snapshot", True, True, 99, (5, 98), False)
         with patch.object(studio, "_session", return_value=original), \

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import test_sw160_bridge as fixtures
 import test_sw161_close_resume as resume
-from studioworkflow import bridge, bridge_ports, bridge_recovery as recovery, mcp, studio_registry
+from studioworkflow import bridge, bridge_ports, bridge_recovery as recovery, mcp, studio, studio_registry
 from studioworkflow.bridge import digest
 
 
@@ -100,6 +100,26 @@ class ProcessBinding(RegistryCase):
             self.assertIsNone(self.ws.resolve_client("/heartbeat", payload, 50001, 8647))
             self.assertIsNotNone(self.ws.resolve_client("/snapshot/start", payload, 50001, 8647))
         self.assertEqual(lookup.call_count, 2)
+
+    def test_a_lookup_that_failed_at_the_start_is_tried_again_less_and_less_often(self):
+        payload = dict(place_id=1, session="plugin-a", protocol_version=3)
+        self.clock = 100.0
+        self.enterContext(patch.object(bridge, "time", SimpleNamespace(
+            monotonic=lambda: self.clock, time=time.time, sleep=time.sleep)))
+        self.snapshot()  # the first lookup found nothing
+        with patch.object(bridge_ports, "studio_client", return_value=None) as lookup:
+            for second in range(60):
+                self.clock = 100.0 + second
+                client = self.ws.resolve_client("/heartbeat", payload, 50001, 8647)
+                self.ws._track_studio("/heartbeat", payload, client)
+            self.assertLess(lookup.call_count, 8)
+            self.assertGreater(lookup.call_count, 3)
+            lookup.return_value = 17, 12.5, STUDIO
+            self.clock += 61
+            self.clients["plugin-a"] = self.ws.resolve_client("/heartbeat", payload, 50001, 8647)
+        self.post("/heartbeat")
+        self.assertEqual(self.row()["client_pid"], 17)
+        self.assertIsNone(self.ws.resolve_client("/heartbeat", payload, 50001, 8647))
 
     def test_a_restarted_bridge_learns_the_process_from_the_next_heartbeat(self):
         self.snapshot()
@@ -211,6 +231,46 @@ class TwoStudios(resume.ResumeCase):
         self.spawn.assert_called_once()
         self.assertEqual(self.spawn.call_args.args[0], ["verified", "--root", str(self.ws.root), "--place", "main"])
         self.assertEqual((self.reconnect()["state"], self.reconnect()["studio_elsewhere"]), ("joining", True))
+        self.assertEqual(self.reconnect()["observer_pid"], self.child.pid)
+
+    def test_a_guess_about_the_other_studio_leaves_the_observer_its_own_check(self):
+        for launched, titles in (({2}, ["Other - Roblox Studio"]), ({2}, [])):
+            with self.subTest(titles=titles):
+                self.setUp()
+                self.game()
+                self.other(place=None)
+                self.launched[18], self.titles[18] = launched, titles
+                self.post("/disconnect")
+                self.quit()
+                self.tick(0.1)
+                self.spawn.assert_called_once()
+                self.assertIs(self.reconnect()["studio_elsewhere"], False)
+
+    def test_a_report_the_window_contradicts_is_not_proof(self):
+        self.other()
+        self.titles[18] = ["Main - Roblox Studio"]
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        self.tick(0.1)
+        self.assertIs(self.reconnect()["studio_elsewhere"], False)
+
+    def test_a_request_in_flight_postpones_the_start_and_keeps_the_place(self):
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        start = self.recovery._start
+
+        def late(*arguments, **options):
+            self.ws.active_requests.add(("main", "plugin-b", 0, "1"))
+            return start(*arguments, **options)
+        with patch.object(self.recovery, "_start", side_effect=late):
+            self.tick(0.1)
+        self.spawn.assert_not_called()
+        self.assertIn("main", self.recovery.bound)
+        self.ws.active_requests.clear()
+        self.tick(10)
+        self.spawn.assert_called_once()
 
     def test_the_other_game_opening_and_closing_changes_nothing_here(self):
         self.game()
@@ -250,7 +310,8 @@ class TwoStudios(resume.ResumeCase):
 
     def test_window_and_launch_evidence_for_a_game_without_a_bridge(self):
         cases = (([], None, False), ([], {1}, False), ([], {2}, True), (["Roblox Studio"], {2, 1}, False),
-                 (["Main - Roblox Studio"], {2}, False), (["Other - Roblox Studio"], {1}, True))
+                 (["Main - Roblox Studio"], {2}, False), (["Other - Roblox Studio"], {1}, False),
+                 (["Other - Roblox Studio"], {2}, True), (["Other - Roblox Studio"], None, True))
         for titles, launched, expected in cases:
             with self.subTest(titles=titles, launched=launched):
                 self.assertIs(recovery._elsewhere(titles, launched, 1, "Main - Roblox Studio"), expected)
@@ -449,6 +510,75 @@ class StoredEdits(fixtures.PluginCase):
                     connection.execute("UPDATE operations SET state='rejected',result=?", (json.dumps(result),))
                 self.ws.deliver_deferred()
                 self.assertEqual(len(self.operations()), sent)
+
+    def intercept(self, meanwhile):
+        """Runs `meanwhile` between reading the stored edit and the transaction that would queue it."""
+        queue = self.ws.queue_apply
+
+        def late(*arguments, **options):
+            meanwhile()
+            return queue(*arguments, **options)
+        with patch.object(self.ws, "queue_apply", side_effect=late):
+            return self.ws.deliver_deferred()
+
+    def test_an_edit_dropped_while_it_was_being_sent_is_not_queued(self):
+        self.store()
+        self.reopen()
+        self.assertEqual(self.intercept(lambda: self.ws.drop_deferred("main", self.path)), set())
+        self.assertEqual(self.operations(), [])
+
+    def test_a_rebase_while_it_was_being_sent_does_not_lend_it_the_new_base(self):
+        self.store()
+        self.reopen()
+
+        def rebase():
+            self.post("/changes", scripts=[self.record("return 'studio'\n")])
+            self.ws.rebase("main", self.path, keep="local")
+        self.assertEqual(self.intercept(rebase), set())
+        self.assertEqual(self.operations(), [])
+
+    def test_an_owner_that_stopped_being_writable_receives_nothing(self):
+        self.store()
+        self.reopen()
+        self.assertEqual(self.intercept(lambda: self.post("/heartbeat", mode="Play", epoch=3)), set())
+        self.assertEqual(self.operations(), [])
+        self.assertEqual(self.ws.deferred("main")[0]["state"], "waiting")
+
+    def test_a_crash_right_after_queueing_keeps_the_link_to_the_operation(self):
+        self.store()
+        self.reopen()
+        with self.ws.connect() as connection:
+            row, = self.ws._deferred(connection, "main")
+        _, _, operation = self.ws._deliver_edit(row)  # nothing after its commit ran
+        self.assertEqual(self.ws.deferred("main")[0]["operation_id"], operation)
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE operations SET state='rejected',result=?",
+                               (json.dumps({"write_attempted": True, "error": "no"}),))
+        for _ in range(2):
+            self.assertEqual(self.ws.deliver_deferred(), set())
+        self.assertEqual(len(self.operations()), 1)
+        self.assertEqual(self.ws.deferred("main")[0]["state"], "conflict")
+
+    def test_an_apply_of_the_same_text_is_the_delivery_of_the_stored_edit(self):
+        self.store()
+        self.reopen()
+        operation = self.ws.queue_apply("main", self.path)["id"]
+        self.assertEqual(self.ws.deferred("main")[0]["operation_id"], operation)
+        with self.ws.connect() as connection:
+            connection.execute("DELETE FROM operations")
+        self.assertEqual(self.ws.deliver_deferred(), set())
+        self.assertIn("missing", self.ws.deferred("main")[0]["detail"])
+
+    def test_closing_studio_waits_for_a_stored_edit(self):
+        self.reopen()
+        self.assertFalse(studio._session(self.ws, "main").pending)
+        self.post("/disconnect")
+        self.store()
+        self.reopen(session="plugin-c")
+        self.assertTrue(studio._session(self.ws, "main").pending)
+        with self.ws.connect() as connection:
+            connection.execute("DROP TABLE deferred_edits")
+        self.assertFalse(studio._session(self.ws, "main").pending)
 
     def test_the_stored_edit_survives_a_bridge_restart(self):
         self.store()

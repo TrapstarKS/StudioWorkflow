@@ -537,15 +537,17 @@ mod observer {
     #[test]
     fn only_a_join_the_bridge_verified_skips_the_studio_guard() {
         let health = json!({"ok":true, "status":{"main":{
-            "auto_reconnect":{"state":"joining", "studio_elsewhere":true}
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43}
         }}});
-        assert!(crate::studios_elsewhere(&health, "main"));
-        assert!(!crate::studios_elsewhere(&health, "other"));
-        assert!(!crate::studios_elsewhere(&Value::Null, "main"));
-        for (field, value) in [("state", json!("connected")), ("studio_elsewhere", json!(false)), ("studio_elsewhere", Value::Null)] {
+        assert!(crate::studios_elsewhere(&health, "main", 43));
+        assert!(!crate::studios_elsewhere(&health, "main", 44));
+        assert!(!crate::studios_elsewhere(&health, "other", 43));
+        assert!(!crate::studios_elsewhere(&Value::Null, "main", 43));
+        for (field, value) in [("state", json!("connected")), ("studio_elsewhere", json!(false)),
+                               ("studio_elsewhere", Value::Null), ("observer_pid", Value::Null)] {
             let mut changed = health.clone();
             changed["status"]["main"]["auto_reconnect"][field] = value;
-            assert!(!crate::studios_elsewhere(&changed, "main"));
+            assert!(!crate::studios_elsewhere(&changed, "main", 43));
         }
     }
 
