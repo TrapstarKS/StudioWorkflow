@@ -632,6 +632,9 @@ trait Source: Send + Sync {
 
     /// Whether the Studio account is still the one that started. `verify` asks Roblox.
     fn check(&self, verify: bool) -> Checked<()>;
+    fn verify(&self, _timeout: Duration) -> Checked<()> {
+        self.check(true)
+    }
     fn current(&self) -> Checked<()> {
         self.check(false)
     }
@@ -702,22 +705,27 @@ impl Source for Studio {
     }
 
     fn check(&self, verify: bool) -> Checked<()> {
+        if verify {
+            return self.verify(REQUEST);
+        }
         {
             // Reading the Studio sign-in costs a credential lookup: parallel workers share one.
             let mut seen = held(&self.seen);
-            if verify || seen.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+            if seen.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
                 if kiu_mesh::studio_user_id() != Some(self.principal) {
                     return Err(CHANGED);
                 }
                 *seen = Some(Instant::now());
             }
         }
-        if verify {
-            let (code, text) = self.session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", REQUEST)
-                .map_err(|_| UNSURE)?;
-            verify_principal(code, &text, self.principal)?;
-        }
         Ok(())
+    }
+
+    fn verify(&self, timeout: Duration) -> Checked<()> {
+        self.current()?;
+        let (code, text) = self.session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", timeout)
+            .map_err(|_| UNSURE)?;
+        verify_principal(code, &text, self.principal)
     }
 
     fn context(&self, place: u64, budget: Duration) -> Checked<Option<u64>> {
@@ -757,26 +765,44 @@ impl Source for Studio {
     }
 }
 
+// Resolve the active account explicitly. Ambient lookups are disabled after the first Play.
+fn sign_in<T>(principal: u64, by_id: impl FnOnce(u64) -> Option<String>,
+              fallback: impl FnOnce() -> Option<String>,
+              validate: impl FnOnce(kiu_net::Redacted) -> Checked<(u64, T)>) -> Checked<T> {
+    let credential = by_id(principal).filter(|s| !s.is_empty())
+        .or_else(fallback).filter(|s| !s.is_empty())
+        .ok_or("asset_auth: Studio session unavailable or unverified")?;
+    let (account, session) = validate(kiu_net::Redacted::new(credential))?;
+    if account != principal {
+        return Err(CHANGED);
+    }
+    kiu_mesh::use_account_cache(0);
+    Ok(session)
+}
+
 fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant,
-          pinned: Option<u64>, live: bool) -> Checked<(Studio, cache::Cache)> {
+          pinned: Option<u64>) -> Checked<(Studio, cache::Cache)> {
     let principal = kiu_mesh::studio_user_id().filter(|id| *id != 0).ok_or("asset_auth: no active Studio account")?;
     if pinned.is_some_and(|account| account != principal) {
         return Err(CHANGED);
     }
     let store = cache::Cache::new(file, principal, place)?.with(policy);
-    let _turn = store.network.acquire(until, !live)?;
-    let session = Session::from_studio().map_err(|error| {
-        let message = error.to_string();
-        if message.contains("429") { LIMITED }
-        else if message.contains("expired") || message.contains("401") { EXPIRED }
-        else if message.contains("403") || message.contains("refused") { DENIED }
-        else { "asset_auth: Studio session unavailable or unverified" }
+    let _turn = store.network.acquire(until, true)?;
+    let session = sign_in(principal, kiu_mesh::studio_roblosecurity_of, kiu_mesh::roblosecurity, |credential| {
+        let session = Session::validate(credential).map_err(|error| {
+            let message = error.to_string();
+            if message.contains("429") { LIMITED }
+            else if message.contains("expired") || message.contains("401") { EXPIRED }
+            else if message.contains("403") || message.contains("refused") { DENIED }
+            else { "asset_auth: Studio session unavailable or unverified" }
+        })?;
+        Ok((session.profile.id, session))
     });
     if matches!(session, Err(LIMITED)) {
         store.network.throttle(Duration::from_secs(2), until)?;
     }
     let session = session?;
-    if session.profile.id != principal {
+    if kiu_mesh::studio_user_id() != Some(principal) {
         return Err(CHANGED);
     }
     // The session owns its transport. The CDN client never receives credentials.
@@ -787,14 +813,13 @@ fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant
 
 fn connect(file: &Path, options: &Options, pinned: Option<u64>, live: bool) -> Result<(Studio, cache::Cache), String> {
     let (file, place, policy) = (file.to_owned(), options.place, options.cache);
-    let timeout = if live { options.timeout.min(REQUEST) } else { Duration::from_secs(30) };
+    let timeout = if live { options.timeout.min(Duration::from_secs(15)) } else { Duration::from_secs(30) };
     let until = Instant::now() + timeout;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(studio(&file, place, policy, until, pinned, live));
+        let _ = tx.send(studio(&file, place, policy, until, pinned));
     }).map_err(|_| "asset_auth: cannot start asset preparation")?;
     let verified = rx.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| TIMEOUT)??;
-    kiu_mesh::use_account_cache(0);
     Ok(verified)
 }
 
@@ -1523,8 +1548,21 @@ impl<S: Source> Broker<S> {
             return Err(error);
         }
         if self.direct {
-            self.source.check(true)?;
-            return self.source.current();
+            let until = Instant::now() + Duration::from_secs(6);
+            for attempt in 0..4 {
+                let Ok(timeout) = budget(until) else { break };
+                let delay = match self.source.verify(timeout) {
+                    Ok(()) => return self.source.current(),
+                    Err(UNSURE) => self.pace.min(Duration::from_millis(100)),
+                    Err(LIMITED) => self.pace,
+                    Err(error) => return Err(error),
+                } * (1u32 << attempt);
+                if attempt == 3 || delay >= until.saturating_duration_since(Instant::now()) {
+                    break;
+                }
+                std::thread::sleep(delay);
+            }
+            return Err(UNVERIFIED);
         }
         // The deadline bounds the assets, not this last question.
         let until = Instant::now() + WINDOW;
@@ -2710,6 +2748,36 @@ mod tests {
         assert!(Deliver::urgent(&broker, 5) && !Deliver::urgent(&broker, 6));
         let access = broker.access(true);
         assert_eq!((access.shares[1].loaded, access.shares[2].failed), (1, 1));
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn direct_confirmation_retries_only_unanswered_or_limited_checks() {
+        let root = workspace();
+        let file = root.join("one.rbxl");
+        for (first, expected, tries) in [
+            (UNSURE, Ok(()), 2), (LIMITED, Ok(()), 2),
+            (REVOKED, Err(REVOKED), 1), (CHANGED, Err(CHANGED), 1),
+        ] {
+            let checks = AtomicUsize::new(0);
+            let source = Fake {
+                check: |verify| if verify && checks.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(first)
+                } else { Ok(()) },
+                grant: granted, content: offline,
+            };
+            let mut broker = open(source, &file, 7, assets(), false, soon());
+            broker.direct = true;
+            assert_eq!(broker.confirm(), expected);
+            assert_eq!(checks.load(Ordering::Relaxed), tries);
+        }
+        let source = Fake {
+            check: |_: bool| Err(UNSURE), grant: granted, content: offline,
+        };
+        let mut broker = open(source, &file, 7, assets(), false, soon());
+        broker.direct = true;
+        assert_eq!(broker.confirm(), Err(UNVERIFIED));
         drop(broker);
         fs::remove_dir_all(root).unwrap();
     }

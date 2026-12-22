@@ -135,6 +135,32 @@ fn request(id: u64) -> AssetRequest {
 }
 
 #[test]
+fn two_authenticated_plays_validate_separately_after_ambient_access_is_disabled() {
+    let home = Folder::new();
+    let saved = Mutex::new(None);
+    let mut validations = 0;
+    for expected_posts in [1, 0] {
+        let mut broker = sign_in(7, |id| Some(id.to_string()), || panic!("unexpected fallback"), |_| {
+            validations += 1;
+            Ok((7, home.open(7, Some(9), success)))
+        }).unwrap();
+        assert_eq!(kiu_mesh::account_cache(), Some(0));
+        broker.direct = true;
+        broker.restore_permissions(held(&saved).take()).unwrap();
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        assert_eq!(&**source.fetch(request(2), soon()).as_ref().unwrap(), sound(2).as_slice());
+        assert_eq!(held(&broker.source.posts).len(), expected_posts);
+        broker.confirm().unwrap();
+        broker.save_permissions(&saved);
+        broker.close(CHANNEL);
+        assert_eq!(source.fetch(request(2), soon()), Err(AssetFailure::Closed));
+    }
+    assert_eq!(validations, 2);
+    assert_eq!(sign_in(7, |_| None, || Some(8.to_string()), |_| Ok((8, ()))), Err(CHANGED));
+}
+
+#[test]
 fn direct_delivery_shares_one_body_and_rejects_late_callbacks_after_close() {
     let home = Folder::new();
     let mut broker = home.open(7, Some(9), success);
