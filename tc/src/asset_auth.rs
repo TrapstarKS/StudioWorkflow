@@ -864,6 +864,7 @@ struct Grant {
 #[derive(Default)]
 struct Grants {
     ready: Mutex<BTreeMap<u64, Grant>>,
+    deferred: Mutex<BTreeMap<u64, Instant>>,
     individual: AtomicBool,
     renewing: AtomicBool,
     due: AtomicBool,

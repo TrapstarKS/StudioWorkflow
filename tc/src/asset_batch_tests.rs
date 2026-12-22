@@ -164,7 +164,7 @@ fn direct_delivery_shares_one_body_and_rejects_late_callbacks_after_close() {
 fn direct_delivery_returns_temporary_errors_to_the_scheduler_without_sleeping() {
     let home = Folder::new();
     let mut broker = home.open(7, None, |items, _| {
-        (200, json!([error(&items[0], 408), error(&items[1], 503), error(&items[2], 429)]))
+        (200, json!([error(&items[0], 408), error(&items[1], 503), error(&items[2], 429), ok(&items[3])]))
     });
     broker.direct = true;
     broker.pace = Duration::from_secs(5);
@@ -173,11 +173,28 @@ fn direct_delivery_returns_temporary_errors_to_the_scheduler_without_sleeping() 
     let timeout = Err(AssetFailure::Temporary { status: 408, retry_after: None });
     assert_eq!(source.fetch(request(1), Instant::now()), timeout);
     assert!(held(&broker.source.posts).is_empty());
-    let results = source.fetch_batch(&[request(1), request(2), request(3)], soon());
+    let results = source.fetch_batch(&[request(1), request(2), request(3), request(4)], soon());
     assert_eq!(results[0], timeout);
     assert_eq!(results[1], Err(AssetFailure::Temporary { status: 503, retry_after: None }));
     assert_eq!(results[2], Err(AssetFailure::Temporary { status: 429, retry_after: Some(broker.pace) }));
+    assert_eq!(&**results[3].as_ref().unwrap(), sound(4).as_slice());
     assert_eq!(source.fetch(request(3), soon()), results[2]);
+    assert_eq!(held(&broker.source.posts).len(), 1);
+    assert_eq!(broker.store.network.limited.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_service_wide_rate_limit_defers_other_ids_without_prolonging_the_pause() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, |_, _| (429, Value::Null));
+    broker.direct = true;
+    broker.pace = Duration::from_secs(5);
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    for id in [1, 2] {
+        assert_eq!(source.fetch(request(id), soon()),
+                   Err(AssetFailure::Temporary { status: 429, retry_after: Some(broker.pace) }));
+    }
     assert_eq!(held(&broker.source.posts).len(), 1);
     assert_eq!(broker.store.network.limited.load(Ordering::Relaxed), 1);
 }

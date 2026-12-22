@@ -1,6 +1,6 @@
 //! One permission per id. Only the validated content name survives a transfer.
 use super::{ATTEMPTS, Broker, Checked, DENIED, INVALID, Kind, LIMITED, Location, NETWORK, SLOW,
-    Source, TIMEOUT, Vouched, WORKERS, budget, held, location, status};
+    MAX_ASSETS, Source, TIMEOUT, Vouched, WORKERS, budget, held, location, status};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -100,11 +100,25 @@ impl<S: Source> Broker<S> {
     fn query(&self, ids: &[u64], place: Option<u64>, until: Instant, attempts: u32) -> Answers {
         let mut pending = ids.to_vec();
         let mut answers = Answers::new();
+        if self.direct {
+            let mut deferred = held(&self.grants.deferred);
+            let now = Instant::now();
+            pending.retain(|id| {
+                if deferred.get(id).is_some_and(|due| *due > now) {
+                    answers.insert(*id, Err(LIMITED));
+                    return false;
+                }
+                deferred.remove(id);
+                true
+            });
+        }
         for attempt in 0..attempts {
             if pending.is_empty() || self.grants.individual.load(Ordering::Relaxed) {
                 break;
             }
-            let mut batch = match self.post_once(&pending, place, until) {
+            let response = self.post_once(&pending, place, until);
+            let service_limited = matches!(response, Err(LIMITED));
+            let mut batch = match response {
                 Ok(Some(batch)) => batch,
                 Ok(None) => {
                     self.grants.individual.store(true, Ordering::Relaxed);
@@ -112,17 +126,19 @@ impl<S: Source> Broker<S> {
                 }
                 Err(error) => pending.iter().map(|&id| (id, Err(error))).collect(),
             };
-            let mut limited = false;
+            let mut limited = Vec::new();
             pending.retain(|id| {
                 let Some(answer) = batch.remove(id) else { return false };
-                limited |= matches!(answer, Err(LIMITED));
+                if matches!(answer, Err(LIMITED)) {
+                    limited.push(*id);
+                }
                 if matches!(answer, Err(LIMITED | NETWORK | SLOW)) && attempt + 1 < attempts {
                     return true;
                 }
                 answers.insert(*id, answer);
                 false
             });
-            if limited {
+            if service_limited {
                 if self.direct && !self.store.network.cooldown().is_zero() {
                     break;
                 }
@@ -130,8 +146,24 @@ impl<S: Source> Broker<S> {
                     answers.extend(pending.iter().map(|&id| (id, Err(error))));
                     break;
                 }
-            } else if !pending.is_empty() {
-                let delay = self.pace.min(Duration::from_millis(100)) * (1u32 << attempt);
+                continue;
+            }
+            // A rate-limited row in a successful reply must not block its siblings' bodies.
+            if !limited.is_empty() {
+                self.store.network.limited.fetch_add(limited.len(), Ordering::Relaxed);
+                if self.direct {
+                    let mut deferred = held(&self.grants.deferred);
+                    let due = Instant::now() + self.pace;
+                    for &id in &limited {
+                        if deferred.len() < MAX_ASSETS {
+                            deferred.insert(id, due);
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let base = if limited.is_empty() { self.pace.min(Duration::from_millis(100)) } else { self.pace };
+                let delay = base * (1u32 << attempt);
                 if delay >= until.saturating_duration_since(Instant::now()) {
                     answers.extend(pending.iter().map(|&id| (id, Err(TIMEOUT))));
                     break;
