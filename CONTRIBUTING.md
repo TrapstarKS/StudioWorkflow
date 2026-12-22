@@ -146,7 +146,8 @@ python -m unittest discover -s tests -v
 ```
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
-- `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
+- `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol`, `tests.test_core_supervisor` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
+- A new suite that skips without a public binary goes into the build job of `.github/workflows/test.yml`, which refuses skips, and into `SUITES` of `tests/edit_cycle.py`. `tests.test_edit_cycle` compares the lists.
 - The Luau fixtures need Lune (CI uses v0.10.5) and skip without it. In the lifecycle fixture, `readCost`, `onFrameYield` and `singleDelivery` drive the timing and queue scenarios.
 - The optional observer benchmarks `scan_cost` and `apply_cost` use mock sessions. Run only the requested benchmark in isolation with single-job Cargo and serial test threads. Do not replace a binary used by a running observer.
 - Never install a test plugin into a real Studio plugins folder, and never test against a real game. Use mocks, or a place made for the test.
