@@ -974,20 +974,27 @@ local function sendManifest(records, expectedEpoch, snapshotId)
             metadata = record.metadata,
             sha256 = sourceHash(record.source),
         }
-        recordsByPath[record.path] = record
-        table.insert(entries, entry)
-        bytes += #HttpService:JSONEncode(entry) + 1
+        local length = #HttpService:JSONEncode(entry) + 1
 
-        if bytes > MANIFEST_BYTES then
-            send()
+        if length > MANIFEST_BYTES then
+            -- Names and metadata alone fill a request, so this script goes whole, as without a manifest.
+            table.insert(missing, record)
         else
-            local now = os.clock()
-
-            if now - sliceStarted >= INVENTORY_SLICE_SECONDS and now - manifestStarted < INVENTORY_YIELD_LIMIT_SECONDS then
-                task.wait()
-                checkEpoch(expectedEpoch, true)
-                sliceStarted = os.clock()
+            if bytes + length > MANIFEST_BYTES then
+                send()
             end
+
+            recordsByPath[record.path] = record
+            table.insert(entries, entry)
+            bytes += length
+        end
+
+        local now = os.clock()
+
+        if now - sliceStarted >= INVENTORY_SLICE_SECONDS and now - manifestStarted < INVENTORY_YIELD_LIMIT_SECONDS then
+            task.wait()
+            checkEpoch(expectedEpoch, true)
+            sliceStarted = os.clock()
         end
     end
 

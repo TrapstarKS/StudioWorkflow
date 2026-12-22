@@ -174,6 +174,20 @@ class Requires(BatchCase):
         self.ws.auto_sync()
         self.assertIn(FIRST, self.sync(SECOND)["detail"])
 
+    def test_the_dependency_and_the_separators_count_in_the_size_of_a_batch(self):
+        self.saved_together()
+        with self.ws.connect() as connection:
+            rows = [dict(row) for row in connection.execute("SELECT * FROM operations")]
+        for row in rows:
+            row.pop("depends_on")
+        limit = sum(len(json.dumps(row, ensure_ascii=False).encode()) for row in rows) + 10
+        with patch.object(bridge, "OPERATION_BATCH_BYTES", limit):
+            jobs = self.fetch()
+        self.assertEqual({job["path"] for job in jobs}, {FIRST, THIRD})
+        self.assertLessEqual(len(json.dumps(jobs, ensure_ascii=False).encode()), limit)
+        self.post("/operation/results", results=[dict(id=job["id"], outcome="applied") for job in jobs])
+        self.assertEqual([job["path"] for job in self.fetch()], [SECOND])
+
     def test_a_dependent_goes_again_once_its_module_is_in_place(self):
         self.saved_together()
         jobs = {job["path"]: job for job in self.fetch()}

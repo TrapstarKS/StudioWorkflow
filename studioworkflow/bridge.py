@@ -2168,7 +2168,13 @@ class Workspace(LiveSync):
                 continue
             job = dict(row)
             depends_on = json.loads(job.pop("depends_on"))
-            length = len(json.dumps(job, ensure_ascii=False).encode())
+            handed = {earlier["id"] for earlier in jobs}
+            after = [earlier for earlier in depends_on if earlier in handed]
+            extra = {"script_guid": guid, "session": current["session"], "epoch": current["epoch"]} if guid else {}
+            if after:
+                extra["after"] = after
+            job.update(extra)
+            length = len(json.dumps(job, ensure_ascii=False).encode()) + 2  # and its separator in the list
             large = length > OPERATION_BATCH_BYTES
             if large and payload.get("operation_chunks") is not True:
                 issues.append(row["path"] + ": Reopen Studio to load the installed plugin with large-source support")
@@ -2176,8 +2182,6 @@ class Workspace(LiveSync):
             if row["created"] < time.time() - OPERATION_TIMEOUT_SECONDS:
                 close(row, "expired", {"delivery": "not_delivered", "error": "Queue deadline elapsed"})
                 continue
-            handed = {earlier["id"] for earlier in jobs}
-            after = [earlier for earlier in depends_on if earlier in handed]
             states = {self._operation_state(connection, earlier) for earlier in depends_on if earlier not in handed}
             if states - {"applied", "queued", "delivered", "uncertain"}:
                 close(row, "rejected", {"write_attempted": False, "code": "dependency_failed",
@@ -2189,12 +2193,8 @@ class Workspace(LiveSync):
                 break
             if large:
                 serialized = json.dumps({"baseline": row["baseline"], "source": row["source"]}, ensure_ascii=False)
-                job = {key: row[key] for key in ("id", "path", "instance_id")}
+                job = {key: row[key] for key in ("id", "path", "instance_id")} | extra
                 job["chunks"] = (len(serialized) + OPERATION_CHUNK_CHARACTERS - 1) // OPERATION_CHUNK_CHARACTERS
-            if guid:
-                job.update(script_guid=guid, session=current["session"], epoch=current["epoch"])
-            if after:
-                job["after"] = after
             jobs.append(job)
             size += length
             connection.execute("UPDATE operations SET state='delivered',delivered_at=?,activity_at=? WHERE id=?",

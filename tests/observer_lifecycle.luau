@@ -1666,6 +1666,39 @@ test("a new snapshot sends only the sources the bridge never saw", function(fixt
     assert(fixture.mirror["ReplicatedStorage/Second.luau"].source == "return 'second'")
 end)
 
+test("a manifest is cut before its size limit and a longer entry goes whole", function(fixture)
+    for index = 1, 3 do
+        fixture:add("Long" .. index .. string.rep("a", 90000), "return " .. index)
+    end
+
+    fixture:add("Longer" .. string.rep("a", 250000), "return 'longer'")
+    fixture.responseHook = function(endpoint, _, response)
+        if endpoint == "/snapshot/start" then
+            response.capabilities = { "manifest" }
+        end
+    end
+    fixture:start()
+    fixture:advance(1)
+    local entries = 0
+
+    for _, request in fixture.requests do
+        if request.endpoint == "/snapshot/manifest" then
+            entries += #request.payload.entries
+            assert(#request.body < 401000)
+        end
+    end
+
+    assert(fixture:count("/snapshot/manifest") == 2 and entries == 4)
+    assert(fixture:count("/snapshot/finish") == 1)
+    local received = 0
+
+    for _ in fixture.mirror do
+        received += 1
+    end
+
+    assert(received == 5)
+end)
+
 test("a bridge that does not offer the manifest receives every source", function(fixture)
     fixture:start()
     fixture:advance(1)
