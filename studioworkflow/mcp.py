@@ -4269,7 +4269,7 @@ def studio_destination(game, a, args, place_ids, sessions):
             raise ToolError("This place already has a Studio session. No second open was sent.")
 
 
-def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugin_action):
+def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugin_action, *, edit_only=False):
     if "get_studio_state" not in tools:
         raise ToolError("Studio must advertise get_studio_state to verify this action.")
     probe = {"studio_id": row["id"]}
@@ -4305,6 +4305,8 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
     studio_session.check_identity(state, listed, studio_place_id)
     if studio_session.play_state(listed, state, requested=requested) != (playing, models):
         raise ToolError(SESSION_CHANGED)
+    if edit_only and playing:  # the Edit data model stays available during Play
+        raise ToolError(mcp_route.IN_PLAY)
     if not local and (plugin_action or name in studio_session.GUARDED - studio_session.PERMISSIONS):
         require_no_observer(game, studio_place_id(row["placeId"]))
     return state
@@ -4328,7 +4330,7 @@ def tool_studio_call(game, a):
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a, *, settle=1.5):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -4382,6 +4384,7 @@ def dispatch_studio(game, a, *, settle=1.5):
         raise ToolError("Studio does not advertise studio_id for this tool. No action was sent.")
     if scoped and "list_roblox_studios" not in tools:
         raise ToolError("Studio does not advertise list_roblox_studios. Cannot verify this session.")
+    checked = False
     if "studio_id" in properties or "studio_id" in required:
         place_ids = studio_place_scope(game, a, selected)
         row, sessions = select_studio(game, proxy, place_ids, selected, name, local, settle=settle)
@@ -4398,7 +4401,11 @@ def dispatch_studio(game, a, *, settle=1.5):
             game._studio_listing = None
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
-            studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action)
+            studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
+                             edit_only=edit_only)
+            checked = True
+    if edit_only and not checked:
+        raise ToolError("Studio does not say whether it is in Play")
     if not scoped and "datamodel_type" in properties:
         arguments.setdefault("datamodel_type", "Edit")
     if scoped:

@@ -34,11 +34,13 @@ class FakeStudio:
         self.answer = answer or (lambda request: {"ok": True, "result": {"path": "game", "items": []}})
         self.sent = []
         self.process = self.failure = None
-        self.closed = False
+        self.closed = self.playing = False
 
     def call_tool(self, name, arguments):
         if name == "list_roblox_studios":
             return {"studios": [dict(row) for row in self.rows]}
+        if self.playing:
+            return {"playState": "Playing", "availableDataModelTypes": ["Edit", "Client", "Server"]}
         return {"playState": "Stopped", "availableDataModelTypes": ["Edit"]}
 
     def request(self, method, params):
@@ -351,6 +353,21 @@ class WriteRouteTests(RouteCase):
                     self.call("set_properties", **self.EDIT)
         self.assertEqual(self.game.window.sent, [])
         self.assertFalse(self.recorded())
+
+    def test_no_edit_leaves_during_a_play_that_only_studio_knows_about(self):
+        self.game.window.playing = True
+        edits = (("set_properties", self.EDIT), ("create_instance", {"parent": "Workspace", "class": "Part"}),
+                 ("delete_instance", {"path": "Workspace.Part", "confirm": True}),
+                 ("live_luau", {"code": "return 1", "confirm": True}))
+        for view in (CLOSED, edit_owner.View("offline"), edit_owner.View("ready", edit_owner.PLUGIN)):
+            self.owner.return_value = view
+            for tool, arguments in edits:
+                with self.subTest(view=view.state, tool=tool), \
+                        self.assertRaisesRegex(mcp.ToolError, "Studio is in Play.*Nothing was sent"):
+                    self.call(tool, **arguments)
+        self.assertEqual(self.game.window.sent, [])
+        self.assertFalse(self.recorded())
+        self.assertEqual(self.call("explorer")["source"], "studio")  # reading does not disturb the test
 
     def test_studio_that_closed_before_the_edit_left_is_not_an_unknown_result(self):
         self.game.window.rows = []

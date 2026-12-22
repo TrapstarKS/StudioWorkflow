@@ -122,11 +122,11 @@ def studio_answer(reply):
     raise ValueError("Studio's answer was cut or not understood. Ask for less with path, depth or limit")
 
 
-def ask_studio(host, game, place, code, *, settle):
+def ask_studio(host, game, place, code, *, settle, edit_only=False):
     """What execute_luau returned from the Edit DataModel of this place's window. Every check of studio_call applies.
-    An error that carries `sent` came after the code left."""
+    With edit_only nothing leaves while Studio is in Play. An error that carries `sent` came after the code left."""
     call = {"tool": "execute_luau", "place": place, "arguments": {"code": code, "datamodel_type": "Edit"}}
-    return host.dispatch_studio(game, call, settle=settle)
+    return host.dispatch_studio(game, call, settle=settle, edit_only=edit_only)
 
 
 def settle_seconds(view):
@@ -405,6 +405,7 @@ def read_saved(host, game, place, operation, fields, tried):
 # --- writes ---
 
 NOT_SENT = "Nothing was sent."
+IN_PLAY = "Studio is in Play, so an edit of the place waits. Keep Play running"
 LOST = "Delivery unknown. Read the instance back before anything else and do not repeat the write."
 UNKNOWN_DETAILS = {"code": "delivery_unknown",
                    "action": "Read the instance back before any other edit. Do not repeat this one."}
@@ -428,9 +429,8 @@ def write(host, game, place, operation, fields):
                              f"{NOT_SENT}") from absent
     view = edit_owner.read(game, place)
     if view.state == "play":
-        raise host.ToolError(f"Studio is in Play, so an edit of the place waits. Keep Play running. {NOT_SENT} For a "
-                             "temporary change in the running test use studio_call execute_luau with "
-                             "arguments.datamodel_type.") from absent
+        raise host.ToolError(f"{IN_PLAY}. {NOT_SENT} For a temporary change in the running test use studio_call "
+                             "execute_luau with arguments.datamodel_type.") from absent
     if view.state in ("recovering", "unverified", "refreshing") or view.source == edit_owner.OBSERVER and view.ready:
         raise host.ToolError(f"{edit_owner.WAIT} {NOT_SENT}") from absent
     if not studio_running():
@@ -446,7 +446,7 @@ def write(host, game, place, operation, fields):
         raise host.ToolError(f"Another call is using this Studio. {NOT_SENT}")
     left = False
     try:
-        reply = ask_studio(host, game, place, code, settle=settle_seconds(view))
+        reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True)
         left = True
         result = reply if operation == "run" else studio_answer(reply)
     except Answered as error:
