@@ -104,6 +104,17 @@ class Poll(LiveCase):
         self.assertEqual(len(self.post("/heartbeat")["operations"]), 1)
         self.assertFalse(self.ws.poll(self.request(answer["generation"]))["work"])
 
+    def test_the_first_poll_after_a_restart_finds_the_edit_queued_meanwhile(self):
+        self.open()
+        self.ws.first_generation = 1
+        generation = self.current()
+        self.local("return 2\n")
+        with patch.object(bridge_live.secrets, "randbelow", return_value=7):
+            restarted = bridge.Workspace(self.root)
+        restarted.queue_apply("main", self.path)
+        self.assertTrue(restarted.poll(self.request(generation))["work"])
+        self.assertTrue(restarted.poll(self.request(generation + 1))["work"])
+
     def test_a_commit_from_another_process_is_noticed(self):
         self.open()
         waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -36,6 +37,7 @@ class LiveSync:
         self.work = threading.Condition()
         self.activity = 0  # rises with every commit of this process
         self.work_marks = {}
+        self.first_generation = 1 + secrets.randbelow(1_000_000)
         self.generations = {}
         self.ready_saves = {}
 
@@ -66,8 +68,8 @@ class LiveSync:
         return json.loads(session["capabilities"])
 
     def work_generation(self, connection, place):
-        """A number that changes when the plugin has something to fetch. It lives in this process only, so
-        after a restart the first poll of every plugin answers at once."""
+        """A number that changes when the plugin has something to fetch. It lives in this process only and
+        starts anywhere, so after a restart the first poll of every plugin answers at once."""
         session = connection.execute("SELECT expected<0 AS stale FROM sessions WHERE place=?", (place,)).fetchone()
         # Rows are never deleted from these tables, so a higher rowid is a newer request.
         queued = connection.execute("SELECT max(rowid) FROM operations WHERE place=? AND state='queued'",
@@ -79,9 +81,9 @@ class LiveSync:
         with self.work:
             old = self.work_marks.get(place, (0, 0, False, False))
             if queued > old[0] or export > old[1] or paused != old[2] or stale and not old[3]:
-                self.generations[place] = self.generations.get(place, 1) + 1
+                self.generations[place] = self.generations.get(place, self.first_generation) + 1
             self.work_marks[place] = max(queued, old[0]), max(export, old[1]), paused, stale
-            return self.generations.get(place, 1)
+            return self.generations.get(place, self.first_generation)
 
     def _poll_request(self, payload):
         generation, epoch = payload.get("generation"), payload.get("epoch")
