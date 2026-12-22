@@ -15,7 +15,7 @@ mod save;
 use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
 use kiu_net::drafts::DraftStore;
-use kiu_net::live::{LiveSession, Mode};
+use kiu_net::live::{JoinStage, LiveSession, Mode};
 use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -268,24 +268,42 @@ struct Session {
 }
 
 enum Ended {
+    StudioOpen,
     StudioTookOver,
     Stopped,
     Lost(&'static str),
 }
 
-fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Status, stop: &Path) -> Result<Session, Ended> {
+fn join(universe: u64, place: u64, mode: Mode, drafts: PathBuf, status: &mut Status, stop: &Path,
+        studio_open: &mut dyn FnMut() -> bool) -> Result<Session, Ended> {
     status.set("state", json!("joining"));
     status.write(true);
     let session = LiveSession::connect(universe, place, mode).map_err(|_| Ended::Lost("join_failed"))?;
-    let mut client = Client::with_session(session, universe, place, "studioworkflow".into(), DraftStore::new(drafts));
+    let client = Client::with_session(session, universe, place, "studioworkflow".into(), DraftStore::new(drafts));
+    enter(client, status, stop, studio_open)
+}
+
+const STUDIO_LOOK: Duration = Duration::from_secs(1);
+
+/// Roblox can take minutes to answer, and the last session of an account to get in ends the one before it. A
+/// Studio that opens this place meanwhile has to be seen first. Dropping the client cancels the join.
+fn enter(mut client: Client, status: &mut Status, stop: &Path, studio_open: &mut dyn FnMut() -> bool) -> Result<Session, Ended> {
     let mut scratch = Doc::new(WeakDom::new(InstanceBuilder::new("DataModel")));
     let started = Instant::now();
+    let mut looked = (JoinStage::SignIn, started);
     loop {
         client.poll(&mut scratch, Duration::from_millis(50));
         log_messages(&mut client, status);
         match &client.state {
             State::Ended(reason) => return Err(ended(reason)),
             State::Joining { stage, instances, .. } => {
+                // Past Connecting the server already has our ticket: a Studio that comes later is the one that stays.
+                if *stage <= JoinStage::Connecting && (*stage != looked.0 || looked.1.elapsed() >= STUDIO_LOOK) {
+                    if studio_open() {
+                        return Err(Ended::StudioOpen);
+                    }
+                    looked = (*stage, Instant::now());
+                }
                 status.set("join_stage", json!(format!("{stage:?}")));
                 status.set("instances", json!(instances));
                 status.write(false);
@@ -915,6 +933,14 @@ fn studios_elsewhere(health: &Value, alias: &str, pid: u32, now: f64) -> bool {
         && reconnect["studios_checked_at"].as_f64().is_some_and(|at| (0.0..STUDIOS_CHECK_SECONDS).contains(&(now - at)))
 }
 
+/// Whether a Studio here may have this place open. The bridge's proof counts only for the first join.
+fn place_in_studio(bridge: &Bridge, alias: &str, universe: u64, place: u64, first: bool) -> bool {
+    let health = bridge.health().unwrap_or_default();
+    active_plugin(&health, alias, place)
+        || (!(first && studios_elsewhere(&health, alias, std::process::id(), now()))
+            && kiu_net::guard::studio_conflict(universe, place, &kiu_net::guard::open_in_studio()).is_some())
+}
+
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
     status.set("session", json!(bridge.session()));
     status.set("epoch", json!(bridge.epoch()));
@@ -967,20 +993,19 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         if stopping(&stop) {
             break 0;
         }
-        let occupied = (!options.take_over || retry > 0) && {
-            let health = observer.bridge.health().unwrap_or_default();
-            let verified = retry == 0 && studios_elsewhere(&health, &options.alias, std::process::id(), now());
-            active_plugin(&health, &options.alias, workspace.place_id)
-                || (!verified
-                    && kiu_net::guard::studio_conflict(universe, workspace.place_id, &kiu_net::guard::open_in_studio()).is_some())
-        };
+        let (first, guarded) = (retry == 0, !options.take_over || retry > 0);
+        let bridge = &observer.bridge;
+        let mut studio_open =
+            || guarded && place_in_studio(bridge, &options.alias, universe, workspace.place_id, first);
+        let occupied = studio_open();
         if stopping(&stop) {
             break 0;
         }
         if occupied {
             return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN);
         }
-        let end = match join(universe, workspace.place_id, mode, drafts.clone(), status, &stop) {
+        let joined = join(universe, workspace.place_id, mode, drafts.clone(), status, &stop, &mut studio_open);
+        let end = match joined {
             Ok(mut session) => {
                 retry = 0;
                 observer.identities.clear();
@@ -1000,6 +1025,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
                 observer.bridge.release();
                 break 0;
             }
+            Ended::StudioOpen => return status.finish("studio-open", "studio_open", EXIT_STUDIO_OPEN),
             Ended::StudioTookOver => return handover(status, &mut observer.bridge),
             Ended::Lost(reason) => {
                 observer.bridge.release();
