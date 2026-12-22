@@ -363,6 +363,9 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
         other => return Err(format!("local_scripts is the folder of the place's script files, and there is no folder {other}")),
     };
 
+    if cached.is_none() && request["capture_dir"].is_string() {
+        kiu_render::prewarm_headless();
+    }
     let read_doc = || if let Some(doc) = cached {
         Ok(engine::scratch_copy(doc))
     } else {

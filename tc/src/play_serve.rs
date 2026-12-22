@@ -366,6 +366,9 @@ impl Worker {
 
     fn job(&mut self, mut request: Value, temp: &Path) -> Result<Value, String> {
         let file = Path::new(request["file"].as_str().ok_or("file is required")?);
+        if request["capture_dir"].is_string() {
+            kiu_render::prewarm_headless();
+        }
         let hit = self.load(file)?;
         let place = self.place.as_mut().unwrap();
         let mut reuse = reusable(&request);

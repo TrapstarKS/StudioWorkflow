@@ -388,11 +388,6 @@ impl Session {
 
         let size = spec.scaled_size(self.size)?;
         let cam = spec.camera(doc, size[0] as f32 / size[1] as f32)?;
-        if self.gpu.is_none() {
-            self.gpu = Some(Box::new(Gpu::new(self.insets, play.map(|(shared, _)| shared))?))
-        }
-        let gpu = self.gpu.as_mut().unwrap();
-        let init = start.elapsed().as_millis();
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
         let hud = spec.hud.unwrap_or(time.is_some());
         let containers = if hud {
@@ -403,41 +398,71 @@ impl Session {
         let frame_budget = Duration::from_millis(250);
         let budget = if video_tick.is_some() && round > 0 { frame_budget } else { Duration::from_millis(1800) };
         let wait = spec.wait_assets.filter(|_| round == 0);
-        let now = Instant::now();
-        // Leave room to draw and write the PNG when real_seconds is the tighter limit.
-        let remaining = self.deadline.saturating_duration_since(now);
-        let until = now + wait.unwrap_or(budget).min(remaining.saturating_sub(frame_budget));
         let video_time = if self.recording.is_some() { time } else { None };
-        gpu.begin();
-        gpu.guis.collect(doc);
-        if gpu.guis.count() > 0 {
-            gpu.world_frames = gpu.frames.in_world(doc, &cam, size, video_tick.is_some());
+        let frame = self.frames + 1;
+        let mut cutoff = None;
+        let mut retried = false;
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.generation.is_lost()) {
+            self.gpu = None;
         }
-        // The HUD is laid out first: what the picture shows is asked for before the world waits.
-        let primed = !containers.is_empty();
-        if primed {
-            gpu.prime(doc, area, size, &containers, spec, video_time);
-        } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
-            gpu.viewports(doc, spec.scale.unwrap_or(1.), false);
-        }
-        let mut missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, video_tick.is_some());
+        let (init, build, mut missing, composed) = loop {
+            if self.gpu.is_none() {
+                let cache = kiu_mesh::fetch::cache_root();
+                match Gpu::in_cache(self.insets, play.map(|(shared, _)| shared), &cache, self.deadline) {
+                    Ok(gpu) => self.gpu = Some(Box::new(gpu)),
+                    Err(kiu_render::GpuError::Lost) if !retried && Instant::now() < self.deadline => {
+                        retried = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            let init = start.elapsed().as_millis();
+            let gpu = self.gpu.as_mut().unwrap();
+            let until = *cutoff.get_or_insert_with(|| {
+                let now = Instant::now();
+                let remaining = self.deadline.saturating_duration_since(now);
+                now + wait.unwrap_or(budget).min(remaining.saturating_sub(frame_budget))
+            });
+            gpu.begin();
+            gpu.guis.collect(doc);
+            if gpu.guis.count() > 0 {
+                gpu.world_frames = gpu.frames.in_world(doc, &cam, size, video_tick.is_some());
+            }
+            if !containers.is_empty() {
+                gpu.prime(doc, area, size, &containers, spec, video_time);
+            } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
+                gpu.viewports(doc, spec.scale.unwrap_or(1.), false);
+            }
+            let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, video_tick.is_some());
+            let build = start.elapsed().as_millis();
+            if Instant::now() >= self.deadline {
+                return Err("real_seconds expired building the scene".into());
+            }
+            if !gpu.generation.is_lost() {
+                let view = gpu.world.render(&gpu.device, &gpu.queue, size, &cam, &gpu.params);
+                if self.recording.is_none() {
+                    // Count a failed optional crop, but never count a device retry twice.
+                    self.frames = frame;
+                }
+                let composed = gpu.compose(
+                    doc, view, area, size, &containers, spec, self.deadline, until, video_time, &mut self.pixels,
+                );
+                if !gpu.generation.is_lost() {
+                    break (init, build, missing, composed?);
+                }
+            }
+            self.gpu = None;
+            if retried || Instant::now() >= self.deadline {
+                return Err(kiu_render::GpuError::Lost.to_string());
+            }
+            retried = true;
+        };
+        let gpu = self.gpu.as_mut().unwrap();
         if self.incomplete_assets {
             missing["saved_assets"] = json!(true);
         }
-        let build = start.elapsed().as_millis();
-        if Instant::now() >= self.deadline {
-            return Err("real_seconds expired building the scene".into());
-        }
-        let view = gpu.world.render(&gpu.device, &gpu.queue, size, &cam, &gpu.params);
-        let frame = self.frames + 1;
-        if self.recording.is_none() {
-            // Ordinary captures count attempts, including a failed optional crop.
-            self.frames = frame;
-        }
-        let Composed { region, loading, held, fonts_pending, missing_visible, omitted, hud_assets } = gpu.compose(
-            doc, view, area, size, &containers, spec, self.deadline, until, video_time,
-            &mut self.pixels,
-        )?;
+        let Composed { region, loading, held, fonts_pending, missing_visible, omitted, hud_assets } = composed;
         gpu.frames.append_ids(&mut missing);
         hud_assets.append_ids(&mut missing);
         assets::normalize(&mut missing);
@@ -657,6 +682,7 @@ fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> 
 }
 
 struct Gpu {
+    generation: Arc<kiu_render::HeadlessGpu>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     world: SceneRenderer,
@@ -698,20 +724,27 @@ struct Gpu {
     world_frames: usize,
 }
 impl Gpu {
-    fn new(insets: [f32; 4], shared: Option<&kiu_engine::Shared>) -> Result<Self, String> {
-        Self::in_cache(insets, shared, &kiu_mesh::fetch::cache_root())
-    }
-
-    fn in_cache(insets: [f32; 4], shared: Option<&kiu_engine::Shared>, cache: &std::path::Path) -> Result<Self, String> {
-        let (device, queue) = kiu_render::headless_device().ok_or("no GPU adapter for capture")?;
+    fn in_cache(
+        insets: [f32; 4], shared: Option<&kiu_engine::Shared>, cache: &std::path::Path, deadline: Instant,
+    ) -> Result<Self, kiu_render::GpuError> {
+        let generation = kiu_render::headless_gpu(deadline)?;
+        let device = generation.device().clone();
+        let queue = generation.queue().clone();
+        let world = generation.new_renderer()?;
         let textures = shared
             .map(|s| s.texture_store())
             .unwrap_or_else(|| Arc::new(kiu_texture::TextureStore::new(cache.join("textures"))));
         let meshes = shared
             .and_then(|s| s.meshes.lock().clone())
             .unwrap_or_else(|| Arc::new(kiu_mesh::MeshStore::new(cache.join("meshes"))));
-        kiu_gui2d::set_texture_store(textures.clone());
-        let mut gui = kiu_gui2d::GuiRenderer::new(cache.join("images"));
+        let images = kiu_gui2d::ImageStore::new(cache.join("images"), Some(textures.clone()));
+        let mut gui = kiu_gui2d::GuiRenderer::with_images(images);
+        let guis = {
+            static CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = CREATION.lock().unwrap_or_else(|e| e.into_inner());
+            kiu_gui2d::set_texture_store(textures.clone());
+            kiu_render::world_gui::WorldGuis::new(&device)
+        };
         gui.set_device_insets(insets);
         let csg = shared
             .and_then(|s| s.csg.lock().clone())
@@ -720,7 +753,8 @@ impl Gpu {
         let wake = ready::Wake::default();
         wake.attach(&meshes, &textures, &csg, &ctx);
         Ok(Self {
-            world: SceneRenderer::new(&device),
+            generation,
+            world,
             meshes,
             csg,
             textures,
@@ -730,7 +764,7 @@ impl Gpu {
             effects: kiu_render::effects::Effects::new(),
             last_time: 0.,
             params: Default::default(),
-            guis: kiu_render::world_gui::WorldGuis::new(&device),
+            guis,
             gui,
             ctx,
             painter: egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default()),
@@ -1202,7 +1236,7 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
-        q.submit(buffers.into_iter().chain([enc.finish()]));
+        let submission = q.submit(buffers.into_iter().chain([enc.finish()]));
         self.painter.free_texture(&id);
         let slice = buffer.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1210,7 +1244,7 @@ impl Gpu {
             let _ = tx.send(result);
         });
         d.poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index: Some(submission),
             timeout: Some(deadline.saturating_duration_since(Instant::now())),
         })
         .map_err(|e| format!("GPU timeout: {e:?}"))?;

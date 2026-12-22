@@ -1,9 +1,27 @@
 //! Notifications are hints. Only the state of the assets in the picture decides readiness.
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once, Weak};
 use std::time::{Duration, Instant};
 
+type Signal = (Mutex<u64>, Condvar);
+
 #[derive(Clone, Default)]
-pub(super) struct Wake(Arc<(Mutex<u64>, Condvar)>);
+pub(super) struct Wake(Arc<Signal>);
+
+fn fitting_events(wake: &Wake) {
+    static SUBSCRIBERS: Mutex<Vec<Weak<Signal>>> = Mutex::new(Vec::new());
+    static INIT: Once = Once::new();
+    INIT.call_once(|| kiu_render::layered::set_on_ready(|| {
+        let mut listeners = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|weak| {
+            let Some(signal) = weak.upgrade() else { return false };
+            Wake(signal).signal();
+            true
+        });
+    }));
+    let mut listeners = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
+    listeners.retain(|weak| weak.strong_count() > 0);
+    listeners.push(Arc::downgrade(&wake.0));
+}
 
 impl Wake {
     pub(super) fn attach(
@@ -17,6 +35,7 @@ impl Wake {
         meshes.set_on_ready(notify());
         textures.set_on_ready(notify());
         csg.set_on_ready(notify());
+        fitting_events(self);
         let repaint = notify();
         let owner = std::thread::current().id();
         ctx.set_repaint_observer(move |request| {
