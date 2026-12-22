@@ -41,7 +41,7 @@ SDIST_GUIDES = (
     "docs/studio.md", "docs/mcp.md", "docs/play-test.md", "docs/api-diagnostics.md",
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
     "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
-    "docs/release-1.6.0.md", "docs/release-1.6.1.md",
+    "docs/release-1.6.0.md", "docs/release-1.6.1.md", "docs/release-1.7.0.md",
 )
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",

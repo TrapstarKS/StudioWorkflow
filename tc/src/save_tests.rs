@@ -300,7 +300,7 @@ fn explicit_foreign_owner_or_play_never_completes_a_save() {
     for (key, value) in [
         ("place_id", json!(21)), ("session", json!("tc12-s2")), ("session", json!("plugin")),
         ("epoch", json!(1)), ("epoch", json!(false)), ("mode", json!("Play")),
-        ("plugin_version", json!("1.6.1")),
+        ("plugin_version", json!("1.7.0")),
     ] {
         let mut changed = bound.clone();
         changed[key] = value;

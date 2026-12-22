@@ -20,7 +20,7 @@ OBSERVER = "studioworkflow-tc"
 WINDOWS_160_ZIP_SHA256 = "19c341fc9d9227b7548754f1483815f194aefa4238b75a6ea472d7e87fcca38b"
 WINDOWS_161_ZIP_SHA256 = "d529d29834b1d7d98494932b0f27a8d2dc7a2301b5db72fe2a3e6a18a1660de1"
 # A release changes these two. Copy the digest from the reviewed ZIP, never from prebuilt.py.
-CURRENT_VERSION = "1.6.1"
+CURRENT_VERSION = "1.7.0"
 CURRENT_ZIP_SHA256 = WINDOWS_161_ZIP_SHA256
 
 
