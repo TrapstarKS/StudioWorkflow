@@ -41,14 +41,15 @@ class PrebuiltTest(unittest.TestCase):
         self.host = self.enterContext(mock.patch.object(prebuilt, "host_target", return_value="windows-x64"))
         self.stderr = self.enterContext(mock.patch.object(sys, "stderr", io.StringIO()))
 
-    def bundle(self, target="windows-x64", *, header=None, extra=(), omit=None, link=None):
+    def bundle(self, target="windows-x64", *, header=None, extra=(), omit=None, link=None, core=False):
         self.host.return_value = target
         if header is None:
             header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL}[target]
-        release = prebuilt.Manifest("1.1.0", target, "", None)
+        release = prebuilt.Manifest(prebuilt.__version__, target, "", None)
+        names = release.names + (prebuilt.tool_names(target, prebuilt.OPTIONAL) if core else ())
         hashes = {}
         with zipfile.ZipFile(self.archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-            for name in release.names:
+            for name in names:
                 data = header + name.encode()
                 hashes[name] = sha(data)
                 if name == omit:
@@ -74,6 +75,14 @@ class PrebuiltTest(unittest.TestCase):
     def publish_fixture(self):
         release = replace(self.bundle(extra=("../bad", "extra.exe", "NOTICE.txt")), files=None)
         self.enterContext(mock.patch.dict(prebuilt.RELEASES, {("1.1.0", "windows-x64"): release}))
+        return release
+
+    def publish(self, version, **options):
+        """Setup of `version` finds this release pinned, as after `pip install` of that version."""
+        self.enterContext(mock.patch.object(prebuilt, "__version__", version))
+        self.enterContext(mock.patch.object(binaries, "file_name", side_effect=lambda name: name + ".exe"))
+        release = self.bundle(**options)
+        self.enterContext(mock.patch.dict(prebuilt.RELEASES, {(version, "windows-x64"): release}))
         return release
 
     def legacy_windows_layout(self, release):
@@ -143,6 +152,90 @@ class PrebuiltTest(unittest.TestCase):
         names = ("studioworkflow-tc.exe", "play_test.exe", "rbx_query.exe", "luau_check.exe")
         self.assertCountEqual(digest.call_args_list, [mock.call(folder / name) for name in names])
         self.download.assert_called_once_with(release.url, timeout=60)
+
+    def test_new_installation_with_the_core_needs_one_download_and_no_build(self):
+        release = self.publish("9.0.0", core=True)
+        self.assertIn("sw_core.exe", release.names)
+        prebuilt.main([])
+        folder = prebuilt.directory(release)
+        self.assertEqual({p.name for p in folder.iterdir()}, set(release.names))
+        with mock.patch.object(binaries, "built", side_effect=AssertionError("looked for a local build")):
+            self.assertEqual(binaries.core_binary(self.root), (folder / "sw_core.exe", "prebuilt"))
+            self.assertEqual(binaries.cargo_binary("play_test", self.root), folder / "play_test.exe")
+        prebuilt.main([])
+        self.download.assert_called_once_with(release.url, timeout=60)
+        (folder / "sw_core.exe").write_bytes(PE + b"damaged")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            binaries.core_binary(self.root)
+
+    def test_package_without_the_core_is_complete(self):
+        release = self.publish("9.0.0")
+        prebuilt.main([])
+        self.assertEqual({p.name for p in prebuilt.directory(release).iterdir()}, set(prebuilt.tool_names("windows-x64")))
+        with mock.patch.object(binaries, "built", return_value=None):
+            self.assertEqual(binaries.core_binary(self.root), (None, "missing"))
+
+    def test_upgrade_from_161_installs_beside_it_and_goes_back_without_a_download(self):
+        old = self.publish("1.6.1")
+        prebuilt.main([])
+        before = {p: p.read_bytes() for p in prebuilt.directory(old).iterdir()}
+        with mock.patch.object(prebuilt, "__version__", "9.0.0"):
+            new = self.bundle(core=True)
+            with mock.patch.dict(prebuilt.RELEASES, {("9.0.0", "windows-x64"): new}):
+                self.assertIsNone(prebuilt.installed("play_test.exe"), "the 1.6.1 tools are not 9.0.0 tools")
+                prebuilt.main([])
+                self.assertEqual(prebuilt.installed("sw_core.exe"), prebuilt.directory(new) / "sw_core.exe")
+        self.assertEqual(self.download.call_count, 2)
+        self.assertNotEqual(prebuilt.directory(old), prebuilt.directory(new))
+        self.assertEqual({p: p.read_bytes() for p in prebuilt.directory(old).iterdir()}, before)
+        prebuilt.main([])
+        self.assertEqual(prebuilt.installed("play_test.exe"), prebuilt.directory(old) / "play_test.exe")
+        self.assertIsNone(prebuilt.installed("sw_core.exe"))
+        self.assertEqual(self.download.call_count, 2)
+
+    def test_a_listed_core_that_is_absent_or_different_installs_nothing(self):
+        release = self.publish("9.0.0", core=True, omit="sw_core.exe")
+        with self.assertRaisesRegex(ValueError, "exactly one ZIP entry named sw_core.exe"):
+            prebuilt.install(release)
+        release = self.bundle(core=True)
+        changed = replace(release, files={**release.files, "sw_core.exe": sha(b"other")})
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch for sw_core.exe"):
+            prebuilt.install(changed, self.archive)
+        self.assertEqual(list(prebuilt.directory(release).parent.iterdir()), [])
+
+    def test_a_manifest_cannot_add_other_tools(self):
+        release = self.publish("9.0.0", core=True)
+        for files in ({**release.files, "helper.exe": "a" * 64}, {**release.files, "sw_core.exe": "bad"},
+                      {"sw_core.exe": release.files["sw_core.exe"]}, ["sw_core.exe"], "sw_core.exe", 5):
+            with self.subTest(files=files):
+                self.trust(replace(release, files=files))
+                with self.assertRaisesRegex(ValueError, "exactly the four"):
+                    prebuilt.selected("windows-x64")
+
+    def test_files_held_for_a_moment_are_installed_and_a_longer_hold_replaces_nothing(self):
+        previous = self.publish("1.6.1")
+        prebuilt.main([])
+        rename, held = Path.rename, []
+
+        def busy(path, target):
+            if held:
+                held.pop()
+                raise PermissionError(13, "Access is denied")
+            return rename(path, target)
+
+        with mock.patch.object(prebuilt, "__version__", "9.0.0"), \
+                mock.patch.object(Path, "rename", autospec=True, side_effect=busy), \
+                mock.patch.object(prebuilt.time, "sleep"):
+            release = self.bundle(core=True)
+            parent = prebuilt.directory(release).parent
+            held[:] = [None] * 9
+            with self.assertRaisesRegex(ValueError, "Nothing was installed or replaced"):
+                prebuilt.install(release, self.archive)
+            self.assertEqual(list(parent.iterdir()), [prebuilt.directory(previous)])
+            held[:] = [None] * 2
+            self.assertEqual(prebuilt.install(release, self.archive), prebuilt.directory(release))
+        for name in previous.names:
+            self.assertEqual(sha((prebuilt.directory(previous) / name).read_bytes()), previous.files[name])
 
     def test_download_without_read1_uses_bounded_reads(self):
         release = self.publish_fixture()

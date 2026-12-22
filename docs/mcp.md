@@ -407,13 +407,14 @@ The `studio` action `open` interrupts the shared observer. Coordinate first. The
 | `play_test` | `STUDIOWORKFLOW_PLAY_TEST` | `tc/` |
 | `rbx_query` (`rbxl_query`) | `STUDIOWORKFLOW_RBX_QUERY` | `tools/` |
 | `luau_check` (`check_syntax`) | `STUDIOWORKFLOW_LUAU_CHECK` | `tools/` |
+| `sw_core` ([optional bridge](prebuilt.md#optional-rust-bridge)) | `STUDIOWORKFLOW_CORE` | `core/` |
 
 Lookup runs separately for each executable on the host running the CLI or MCP server.
 
 1. A nonempty override selects that file directly. Use a native absolute path such as `C:\Local Tools\play_test.exe` on Windows or `/opt/Local Tools/play_test` on macOS. Relative paths, including `C:play_test.exe`, stop lookup. The server does not expand `~` or variables. Unset the override or leave it empty to resume discovery. MCP `play_test` rejects executable arguments.
 2. MCP `play_test` and CLI `play-test` check the [workspace-specific binary](#workspace-specific-play-binary).
 3. Check the [selected package](prebuilt.md) in the venv. Execution rehashes the requested tool. An integrity failure or an unusable [local manifest installation](setup.md#qualify-an-offline-package) blocks fallback.
-4. With no selected installation, use the newest release build under `tc/target`, `tools/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
+4. With no selected installation, use the newest release build under `tc/target`, `tools/target`, `core/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
 For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.6.1 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.6.1 native package targets Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
@@ -430,7 +431,7 @@ Read MCP `status.binaries.play_test` and `status.binaries["studioworkflow-tc"]` 
 
 For a preview, call MCP `update` with `{"binaries":true}`. Omit `confirm` and `restart`. The expected `confirmation_required` error gives guidance without installing anything.
 
-After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. The CLI equivalent is `studioworkflow update --binaries --confirm`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs all four tools. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
+After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. The CLI equivalent is `studioworkflow update --binaries --confirm`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs every tool of the package. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
 
 On Windows, when the only blocker is the [workspace Play copy](#workspace-specific-play-binary), this authorization can replace it with the verified package executable. Confirm permission to replace that copy first. The installer checks for active Play processes, stages the replacement, keeps a verified `.bak` for changed bytes and rechecks selection and hashes. Look for `replaced[].backup`, `previous_sha256` and `sha256`. An identical verified copy can yield an empty replacement list.
 

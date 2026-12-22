@@ -11,12 +11,12 @@ git clone https://github.com/TrapstarKS/StudioWorkflow.git
 cd StudioWorkflow
 ```
 
-Use Git and Python 3.11 or newer. Rust is needed only for `tools/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. For a coordinated change, keep development and review static. After integration and worker shutdown the coordinator alone prepares a clean environment and runs validation. Keep one heavy operation active across all repositories, hosts and CI. No concurrent builds, tests, watchers or measurements.
+Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. For a coordinated change, keep development and review static. After integration and worker shutdown the coordinator alone prepares a clean environment and runs validation. Keep one heavy operation active on that computer across all repositories. No concurrent builds, tests, watchers or measurements there. CI jobs run side by side on their own hosts.
 
 On macOS use a native Python interpreter.
 
 ```sh
-export CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 RUST_TEST_THREADS=1
+export CARGO_BUILD_JOBS=6 RAYON_NUM_THREADS=1 RUST_TEST_THREADS=1
 python3 -m venv .venv
 .venv/bin/python -m pip install .
 ```
@@ -24,14 +24,14 @@ python3 -m venv .venv
 On Windows x64 use PowerShell.
 
 ```powershell
-$env:CARGO_BUILD_JOBS = "1"
+$env:CARGO_BUILD_JOBS = "6"
 $env:RAYON_NUM_THREADS = "1"
 $env:RUST_TEST_THREADS = "1"
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install .
 ```
 
-Use the venv interpreter for `python` below. Reuse trusted build caches. Monitor CPU, RAM, disk and GPU, pause under pressure and leave GPU tests disabled unless explicitly requested.
+Use the venv interpreter for `python` below. Use half of the processor threads for `CARGO_BUILD_JOBS`, here 6 of 12. Reuse trusted build caches. Monitor CPU, RAM, disk and GPU, pause under pressure and leave GPU tests disabled unless explicitly requested.
 
 ## Layout
 
@@ -103,17 +103,22 @@ For coordinated work the same validation window and coordinator-only rule apply.
 | Headless Play | `.\.venv\Scripts\python.exe tests/edit_cycle.py play` | `.venv/bin/python tests/edit_cycle.py play` |
 | Both private binaries and their Rust tests | `.\.venv\Scripts\python.exe tests/edit_cycle.py tc --rust-tests` | `.venv/bin/python tests/edit_cycle.py tc --rust-tests` |
 
-Choose `syntax` or `query` for one public tool, `tools` for both, and `observer` for Team Create alone.
+Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the optional Rust bridge
+and `observer` for Team Create alone.
 For shared changes use the entire affected crate or `all` when unsure. Every scope runs the protocol
 integration suite. Native scopes add the corresponding Python suites. The observer suite uses mock
 transport. Add `--rust-tests` for serial Rust tests of the selected binaries. Use `tc --rust-tests`
 to include the Play tests compiled into the observer harness. GPU tests stay disabled.
 
 `python` never requests a native executable. Native scopes always ask Cargo to build the selected
-targets with `--locked --profile edit -j 1`. Keep a stable, trusted `CARGO_TARGET_DIR` dedicated to
+targets with `--locked --profile edit -j 6`. Keep a stable, trusted `CARGO_TARGET_DIR` dedicated to
 this checkout (relative paths start at the checkout root), or keep each crate's default `target`.
 Only matching Cargo artifacts under `<target>/edit` reach Python through absolute, child-only
 binary overrides. A missing or unexpected artifact stops the cycle. No installed tool is substituted.
+
+To build `tc/` with a local engine checkout, keep a Cargo configuration outside this repository with
+`[patch]` paths and its own absolute `resolver.lockfile-path` (Cargo 1.97 or newer), and pass it as
+`--engine-config FILE`. The committed manifest and lock stay untouched. A release never uses it.
 
 Compare stage and total times across a cold run, a repeat and a one-line change on the same host.
 Cold means the profile's `deps` folder was absent. Cargo reports each binary as fresh or compiled.
@@ -126,15 +131,17 @@ Keep the full release validation below.
 Run one command at a time from the checkout during final validation. Omit both `tc/` commands without private access and record the resulting coverage gap. Build the release executables before running Python integration tests. Make sure a packaged tool or workspace override is not masking the candidate.
 
 ```sh
-cargo test --release --locked -j 1 --manifest-path tools/Cargo.toml -- --test-threads=1
-cargo build --release --locked -j 1 --manifest-path tools/Cargo.toml
-cargo test --release --locked -j 1 --manifest-path tc/Cargo.toml -- --test-threads=1
-cargo build --release --locked -j 1 --manifest-path tc/Cargo.toml
+cargo test --release --locked -j 6 --manifest-path tools/Cargo.toml -- --test-threads=1
+cargo build --release --locked -j 6 --manifest-path tools/Cargo.toml
+cargo test --release --locked -j 6 --manifest-path core/Cargo.toml -- --test-threads=1
+cargo build --release --locked -j 6 --manifest-path core/Cargo.toml
+cargo test --release --locked -j 6 --manifest-path tc/Cargo.toml -- --test-threads=1
+cargo build --release --locked -j 6 --manifest-path tc/Cargo.toml
 python -m unittest discover -s tests -v
 ```
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
-- `tests.test_rbxl`, `tests.test_syntax` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
+- `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
 - The Luau fixtures need Lune (CI uses v0.10.5) and skip without it. In the lifecycle fixture, `readCost`, `onFrameYield` and `singleDelivery` drive the timing and queue scenarios.
 - The optional observer benchmarks `scan_cost` and `apply_cost` use mock sessions. Run only the requested benchmark in isolation with single-job Cargo and serial test threads. Do not replace a binary used by a running observer.
 - Never install a test plugin into a real Studio plugins folder, and never test against a real game. Use mocks, or a place made for the test.
@@ -160,7 +167,7 @@ Run this sequence on **native Windows x64 and then native macOS arm64**, using o
 2. Use [isolated setup](docs/setup.md#isolated-setup) with an empty workspace and temporary plugins directory on each OS. Repeat CLI `init` separately from the wheel with its own temporary paths. Test spaces and Unicode, both owned project skills and preservation of existing instructions. Generate the Claude marketplace with `claude-plugin --output TEMP_DIR` without `--install`. Skip login startup, account access and cloud credentials. Never install test plugins into real Studio or client configurations.
 3. [Qualify the archive](docs/prebuilt.md#qualify-a-local-archive) with independently approved pins. Check clean install, reuse, upgrade, corrupted bytes, permissions, repair and discovery by the installed CLI and MCP. Verify the exact four executable hashes and target. Smoke-test queries, syntax, disposable Play, timeouts, cancellation and cleanup. Use only mock transport for observer and session lifecycle tests. Record any unverified native behavior separately.
 4. Check the [API fixtures](docs/api-diagnostics.md), [performance references](docs/performance.md) and [process measurements](docs/measure-play.md) separately. Compare identical workloads. Separate build differences from profiling overhead. When explicitly authorized, validate [visual comparisons](docs/visual-comparison.md) in a separate GPU pass with disposable fixtures, including late asset failures. Record observations per platform.
-5. Keep public CI jobs sequential and read-only. Coordinate any native validation outside that workflow. Record the wheel, archive and executable SHA-256 values after signing where applicable. Include notices. Exclude workspace files, generated plugins, private source, keys, mirrors, logs and captures. Hold publication on material failures or missing required platform evidence.
+5. Keep public CI read-only. Coordinate any native validation outside that workflow. Record the wheel, archive and executable SHA-256 values after signing where applicable. Include notices. Exclude workspace files, generated plugins, private source, keys, mirrors, logs and captures. Hold publication on material failures or missing required platform evidence.
 
 ## Bugs and security
 
