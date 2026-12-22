@@ -105,11 +105,11 @@ WINDOWS_161 = Manifest("1.6.1", "windows-x64",
                            "studioworkflow-tc.exe": "821838d606971cbed6f653894827d80956db53e8e420edbe48ca504dd486e63f",
                        })
 WINDOWS_170 = Manifest("1.7.0", "windows-x64",
-                       "3b94fa73aec3694b71d16bea6b1f03efe81c9142829507bb568b5d89eb89d84d", {
-                           "luau_check.exe": "130b4196fffede9464947b26bc918d5a0e286ebd1d5dd51979838443c135a289",
-                           "play_test.exe": "87a270fd56f20d262285475413c502dd0a3c8b90595eaf401fc2ea124e793ee1",
-                           "rbx_query.exe": "88daa9c37e86ab559772fa221cbdef1a6b576bd31d8707f29294638582d87879",
-                           "studioworkflow-tc.exe": "39c51fbfe58b906efc57773bd73e4ce61d21ba200c91e48d068bf55310b705fa",
+                       "4105cda5052b15c331bff557e4ac44a0c3e7be04e3a4ece2bfa61b59bb1dff51", {
+                           "luau_check.exe": "ada71e13d5193867205717ce2dc18ddc5a18b9fc21dcc8dc7e281221b4a25259",
+                           "play_test.exe": "398ab18c4d4d21de7a96664fe921713b3cfb2d19799b32d9662c0bfe8008eb13",
+                           "rbx_query.exe": "0c36411ead86a042f01c996f8e08b66f39f9b8c97b504eab2093953db4c1bab8",
+                           "studioworkflow-tc.exe": "efd8cc38fce2d258c82232c4b378de636942bda22d360405826ba62e60f20b2d",
                        })
 # A new version adds its reviewed manifest here after the final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,

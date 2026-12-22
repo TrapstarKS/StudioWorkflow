@@ -65,6 +65,8 @@ impl Network {
         held(&self.pause).saturating_duration_since(Instant::now())
     }
 
+    /// `wait` covers a cooldown. A taken slot is always waited for: a refusal here would spend one
+    /// of the caller's retries and could leave the asset out.
     pub(in super::super) fn acquire(&self, until: Instant, wait: bool) -> Checked<Permit> {
         let mut index = self.next.fetch_add(1, Ordering::Relaxed);
         let mut polls = 0u64;
@@ -97,12 +99,6 @@ impl Network {
             }
             index = index.wrapping_add(1);
             polls += 1;
-            if !wait {
-                if polls >= WORKERS as u64 {
-                    return Err(BUSY);
-                }
-                continue;
-            }
             if polls % 2 == 0 {
                 let backoff = Duration::from_millis((polls * 2).min(45) + slot as u64);
                 std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));

@@ -466,6 +466,25 @@ fn a_service_wide_rate_limit_defers_other_ids_without_prolonging_the_pause() {
 }
 
 #[test]
+fn a_play_waits_for_an_http_slot_instead_of_losing_the_asset() {
+    let root = Folder::new();
+    let mut broker = root.open(7, None, success);
+    broker.direct = true;
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let taken: Vec<_> = (0..WORKERS).map(|_| broker.store.network.turn(soon()).unwrap()).collect();
+    std::thread::scope(|threads| {
+        let waiter = threads.spawn(|| source.fetch_batch(&[request(1), request(2)], soon()));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "a taken slot must not fail the request");
+        drop(taken);
+        for (id, result) in [1, 2].into_iter().zip(waiter.join().unwrap()) {
+            assert_eq!(&*result.unwrap(), sound(id).as_slice());
+        }
+    });
+}
+
+#[test]
 fn direct_delivery_invalidates_the_source_on_logout_or_account_change() {
     for logout in [true, false] {
         let home = Folder::new();
