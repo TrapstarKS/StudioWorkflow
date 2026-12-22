@@ -24,6 +24,8 @@ For Studio controls, match a responsive window to the configured place and selec
 
 The observer checks for a Studio conflict before joining and again before sending the ticket, including on the first automatic rejoin. A bridge report of another place cannot override a match for the place or its universe. Exit code 4 (`studio_open`) can also mean an old log still suggests a conflict. Leave Studio running and use the saved copy for reads until the conflict clears.
 
+On Windows, when the plugin was tied to a specific process, the bridge allows 90 seconds to identify an unreadable process, an unknown window or the original Studio back on its start page. The first inconclusive check starts the clock. At the deadline, `auto_reconnect.state` becomes `unverified` with reason `studio_identification_timeout`. That session cannot trigger another automatic attempt. Preserve pending edits and wait for a new verified session. A known window still on the place continues to block the join for as long as it stays open.
+
 **1.6.1 on Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
 
 With workspace `auto_reconnect` enabled (the default), automatic recovery requires evidence from the same bridge run.

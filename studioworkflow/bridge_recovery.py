@@ -43,6 +43,7 @@ def windows_pids(*names):
 
 LOADED_TITLE = " - Roblox Studio"
 HOME_SECONDS = 60  # a start page unchanged for this long is not opening a place
+IDENTIFY_SECONDS = HOME_SECONDS + 30  # allow one more check at maximum backoff
 TITLE_SECONDS = 60
 
 
@@ -255,6 +256,7 @@ class _Bound:
     gone: float | None = None
     gone_at: float | None = None
     next_check: float = 0
+    identify_by: float | None = None
     homes: dict = field(default_factory=dict)
 
 
@@ -586,6 +588,16 @@ class Recovery:
         watch.terminal = terminal
         self._resume(place, watch)
 
+    def _wait_identity(self, place, bound, state, reason, delay):
+        now = time.monotonic()
+        if bound.identify_by is None:
+            bound.identify_by = now + IDENTIFY_SECONDS
+        delay = min(delay, bound.identify_by - now)
+        if delay <= 0:
+            return self._drop(place, bound, "studio_identification_timeout")
+        bound.next_check = now + delay
+        self._wait(place, state, reason, delay)
+
     def _tick_bound(self, place, row, now):
         ws = self.workspace
         session, pid, started = row["session"], row["client_pid"], row["client_started"]
@@ -602,22 +614,39 @@ class Recovery:
             else:
                 ws.reconnect_status.pop(place, None)
         if row["heartbeat"] and now - row["heartbeat"] < 3:
-            if bound.silent is not None or bound.gone is not None:
-                bound.silent = bound.gone = bound.gone_at = None
+            if bound.silent is not None or bound.gone is not None or bound.identify_by is not None:
+                bound.silent = bound.gone = bound.gone_at = bound.identify_by = None
+                bound.next_check = 0
+                bound.homes.clear()
                 self._wait(place, "monitoring")
             return self._read_title(bound)
+        if bound.identify_by is not None and time.monotonic() >= bound.identify_by:
+            return self._drop(place, bound, "studio_identification_timeout")
         if time.monotonic() < bound.next_check:
             return
-        identity = _identity(pid)
+        try:
+            identity = _identity(pid)
+        except (OSError, RuntimeError):
+            return self._wait_identity(place, bound, "verifying_exit", "unreadable_studio", 5)
         if identity is not None and not identity[1]:
-            return self._wait(place, "verifying_exit", "unreadable_studio")
+            return self._wait_identity(place, bound, "verifying_exit", "unreadable_studio", 5)
         if identity is not None and identity[1] == started:
-            self._read_title(bound)
-            if not row["heartbeat"]:
+            if not row["heartbeat"] or now - row["heartbeat"] >= ws.config["heartbeat_timeout_seconds"]:
                 # The plugin said goodbye and Studio is still closing, or went back to its start page.
                 if bound.silent is None:
                     bound.silent = time.monotonic()
+                    bound.title_at = 0
                 elapsed = time.monotonic() - bound.silent
+                if bound.identify_by is not None or time.monotonic() >= bound.title_at:
+                    try:
+                        titles = _titles([pid]).get(pid, [])
+                    except (OSError, RuntimeError):
+                        titles = []
+                    if not bound.title or titles != [bound.title]:
+                        return self._wait_identity(place, bound, "verifying_exit", "studio_running",
+                                                   min(5, 0.4 + elapsed))
+                    bound.identify_by = None
+                    bound.title_at = time.monotonic() + TITLE_SECONDS
                 self._wait(place, "verifying_exit", "studio_running", 0.4 + elapsed if elapsed < 5 else None)
             return
         # Gone, even when its PID already belongs to another process.
@@ -626,6 +655,10 @@ class Recovery:
         waiting = self._rejoin(place, bound)
         if waiting:
             delay = min(30, 0.5 + (time.monotonic() - bound.gone) / 4)
+            if waiting[1] in ("unidentified_studio", "unreadable_studio"):
+                return self._wait_identity(place, bound, *waiting, delay)
+            if waiting[1] == "place_open_in_another_studio":
+                bound.identify_by = None
             bound.next_check = time.monotonic() + delay
             self._wait(place, *waiting, delay)
 
@@ -643,6 +676,12 @@ class Recovery:
 
     def _other_studios(self, place, bound):
         """Why another running Studio may still have this place, or None when each one seems to be elsewhere."""
+        try:
+            return self._inspect_studios(place, bound)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return "unreadable_studio"
+
+    def _inspect_studios(self, place, bound):
         from . import studio, studio_registry
         ws = self.workspace
         place_id = ws.config["places"][place]["place_id"]
@@ -770,6 +809,8 @@ class Recovery:
                 reason = self._other_studios(place, bound)
                 if reason:
                     return "waiting_other_studio", reason
+                if bound.identify_by is not None and time.monotonic() >= bound.identify_by:
+                    return self._drop(place, bound, "studio_identification_timeout")
                 if row["heartbeat"]:
                     # A crashed Studio never said goodbye, and its session would refuse the observer.
                     ws._end_session(db, place, row)
