@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -42,11 +42,15 @@ impl Client {
     }
 
     pub async fn call(&self, request: Value) -> Reply {
+        self.call_with_timeout(request, Duration::from_secs(10)).await
+    }
+
+    async fn call_with_timeout(&self, request: Value, limit: Duration) -> Reply {
         let (response, rx) = oneshot::channel();
         if let Err(rejected) = self.0.try_send(Message { request, response }) {
             return busy(&rejected.into_inner().request);
         }
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        match tokio::time::timeout(limit, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => error(503, "Bridge stopped"),
             Err(_) => error(504, "Bridge deadline exceeded. Delivery unconfirmed. Check status."),
@@ -122,7 +126,8 @@ impl Worker {
         let (stopped, done) = oneshot::channel();
         let mut console = self.console.take().unwrap();
         let thread = std::thread::spawn(move || {
-            let occupied = AtomicBool::new(false);
+            // Count before enqueue. A dequeued job is busy even before the pipe write starts.
+            let pending = AtomicUsize::new(0);
             let stopping = AtomicBool::new(false);
             let (fallback, mut compat) = mpsc::channel::<Message>(32);
             let (logs, mut batches) = mpsc::channel::<Message>(32);
@@ -131,13 +136,15 @@ impl Worker {
                 scope.spawn(|| {
                     while let Some(mut job) = compat.blocking_recv() {
                         if stopping.load(Ordering::Acquire) { break; }
-                        if job.response.is_closed() { continue; }
-                        occupied.store(true, Ordering::Release);
+                        if job.response.is_closed() {
+                            pending.fetch_sub(1, Ordering::Release);
+                            continue;
+                        }
                         job.request["binding"] = config.clone();
                         let reply = pool.call(&root, &job.request).unwrap_or_else(|_| {
                             error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
                         });
-                        occupied.store(false, Ordering::Release);
+                        pending.fetch_sub(1, Ordering::Release);
                         let _ = job.response.send(reply);
                     }
                 });
@@ -159,7 +166,6 @@ impl Worker {
                     let heartbeat = job.request["action"] == "/heartbeat";
                     let plugin = heartbeat && self.tracks_studio
                         && !job.request["payload"]["session"].as_str().is_some_and(|s| s.starts_with("tc"));
-                    let available = !occupied.load(Ordering::Acquire) && fallback.capacity() == 32;
                     let result = if plugin {
                         // Keep the socket-to-Studio binding and its registry fresh.
                         Ok(None)
@@ -168,9 +174,12 @@ impl Worker {
                     };
                     let reply = match result {
                         Ok(Some(reply)) => reply,
-                        Ok(None) if heartbeat && !available => busy(&job.request),
+                        Ok(None) if heartbeat && pending.load(Ordering::Acquire) != 0 => busy(&job.request),
                         Ok(None) => {
-                            forward(&fallback, job);
+                            pending.fetch_add(1, Ordering::Relaxed);
+                            if !forward(&fallback, job) {
+                                pending.fetch_sub(1, Ordering::Release);
+                            }
                             continue;
                         }
                         Err(err) => {
@@ -196,9 +205,26 @@ impl Worker {
     }
 }
 
-fn forward(channel: &mpsc::Sender<Message>, job: Message) {
+fn forward(channel: &mpsc::Sender<Message>, job: Message) -> bool {
     if let Err(rejected) = channel.try_send(job) {
         let job = rejected.into_inner();
         let _ = job.response.send(busy(&job.request));
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_deadline_cancels_queued_work_without_authorizing_replay() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let request = json!({"action":"/heartbeat","payload":{"protocol_version":3}});
+        let (status, body) = Client(tx).call_with_timeout(request, Duration::from_millis(1)).await;
+        assert_eq!(status, 504);
+        assert!(body.get("retry").is_none());
+        assert!(rx.try_recv().unwrap().response.is_closed());
     }
 }

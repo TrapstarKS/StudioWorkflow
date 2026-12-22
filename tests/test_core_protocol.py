@@ -1,5 +1,6 @@
 """The same HTTP contracts on disposable workspaces for both bridge implementations."""
 
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 import os
@@ -257,6 +258,12 @@ studio.studio_mcp_command = lambda: ['mock']
 _original = bridge.Workspace.try_receive
 
 def _receive(self, action, payload, *args):
+    if action == '/snapshot/finish' and (self.state / 'hold-finish').exists():
+        import time
+        (self.state / 'finishing').touch()
+        until = time.monotonic() + 8
+        while (self.state / 'hold-finish').exists() and time.monotonic() < until:
+            time.sleep(0.01)
     result = _original(self, action, payload, *args)
     marker = self.state / 'crash'
     if marker.exists():
@@ -289,6 +296,26 @@ class HelperContracts(RustServer, unittest.TestCase):
         self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
         instrument_package(self.package)
         URLContracts.setUp(self)
+
+    def test_slow_snapshot_cannot_queue_a_second_places_heartbeat_behind_it(self):
+        self.snapshot(place=2, protocol=3)
+        hold = self.workspace.state / "hold-finish"
+        hold.touch()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            finish = executor.submit(self.snapshot, place=1, protocol=3)
+            try:
+                self.marker("finishing")
+                fields = dict(place=2, protocol=3, capabilities=[], request_id="during-finish")
+                self.assertEqual(self.post("/heartbeat", **fields),
+                                 {"ok": True, "retry": True, "retry_after_seconds": 0.2})
+                self.assertFalse(finish.done())
+                with self.workspace.connect() as db:
+                    self.assertIsNone(db.execute(
+                        "SELECT 1 FROM request_results WHERE request_id='during-finish'").fetchone())
+            finally:
+                hold.unlink(missing_ok=True)
+            finish.result(timeout=5)
+        self.assertEqual(self.post("/heartbeat", **fields)["operations"], [])
 
     def test_lost_helper_reply_does_not_reissue_operation(self):
         self.snapshot(protocol=3)
