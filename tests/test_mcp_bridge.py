@@ -138,6 +138,21 @@ class WaitTests(BridgeCase):
         self.assertEqual((result["state"], result["operation"]), ("uncertain", "op"))
         self.assertIn("never sent again", result["note"])
 
+    def test_an_edit_that_left_is_never_shown_as_waiting_to_be_sent(self):
+        cases = (("waiting_for_editor", "offline", "delivered", "uncertain"),
+                 ("waiting_for_editor", "offline", "uncertain", "uncertain"),
+                 ("waiting_for_editor", "offline", "queued", "waiting_for_editor"),
+                 ("pending", "play", "delivered", "uncertain"), ("pending", "play", "queued", "pending"),
+                 ("pending", "refreshing", "delivered", "uncertain"),
+                 ("pending", "ready", "delivered", "pending"), ("held", "ready", "uncertain", "uncertain"))
+        for file, place, operation, expected in cases:
+            with self.subTest(file=file, place=place, operation=operation), \
+                    mock.patch.object(self.game, "cli", return_value={"id": "op", "state": operation}):
+                self.answers = [reply(item("A.luau", file, operation_id="op"), state=place)]
+                result = self.wait(timeout=0.2, offline_wait=0)
+                self.assertEqual((result["state"], result["operation"]), (expected, "op"))
+                self.assertEqual("never sent again" in result["note"], expected == "uncertain")
+
     def test_every_state_of_the_bridge_has_words(self):
         for state in ("synced", "held", "waiting_for_editor", "blocked", "package", "unbased", "local_only", "missing",
                       "waiting", "pending"):

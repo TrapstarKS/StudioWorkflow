@@ -2254,8 +2254,17 @@ def blocked_file(path, issue, operation):
     return result
 
 
-def waited_file(game, place, item, playing, timeout):
-    """One file of the bridge's /wait answer, in the words that wait_synced has always used."""
+def edit_left(game, operation, *, answering):
+    """Whether this edit left and its result is unknown. One on its way counts when no editor in Edit can answer."""
+    state = None
+    with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError):
+        state = game.cli("operation", operation).get("state")
+    return state == "uncertain" or state == "delivered" and not answering
+
+
+def waited_file(game, place, item, playing, timeout, *, ready=True):
+    """One file of the bridge's /wait answer, in the words that wait_synced has always used. ready: an editor in Edit
+    has the place."""
     path, state, operation = item["path"], item["state"], item.get("operation_id")
     detail = item.get("detail") or None
     if state == "synced":
@@ -2266,17 +2275,16 @@ def waited_file(game, place, item, playing, timeout):
         return unsent_file(path, state, None, {"state": "current"})
     if state == "missing":
         return {"path": path, "state": "not_found", "note": NOT_FOUND_NOTE}
+    if operation and edit_left(game, operation,
+                               answering=ready and not playing and state != "waiting_for_editor"):
+        return {"path": path, "state": "uncertain", "operation": operation, "note": UNCERTAIN_NOTE,
+                "next": f'history operation="{operation}"'}
     if state == "waiting_for_editor":
         kept = ("It is sent by itself once an editor opens the place." if game.config.get("auto_sync", False) else
                 "Automatic sync is off: apply keeps it for the next editor.")
         return {"path": path, "state": state, "detail": detail, "operation": operation,
                 "note": EDITOR_NOTE.format(next=kept)}
     if state in ("blocked", "package"):
-        if operation:
-            with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError):
-                if game.cli("operation", operation).get("state") == "uncertain":
-                    return {"path": path, "state": "uncertain", "operation": operation, "note": UNCERTAIN_NOTE,
-                            "next": f'history operation="{operation}"'}
         return {**blocked_file(path, {"detail": detail}, operation), "next": "verify_sync"}
     result = {"path": path, "state": "pending", "operation": operation, "detail": detail}
     if state == "held":
@@ -2305,7 +2313,9 @@ def wait_synced(game, a, place, paths):
             if not trusted:  # the editor changed hands, so what it confirmed no longer counts
                 files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
                          for item in files]
-            return [waited_file(game, place, item, playing, timeout) for item in files], waited or None, None
+            ready = answer.get("state") == "ready"
+            return ([waited_file(game, place, item, playing, timeout, ready=ready) for item in files],
+                    waited or None, None)
         a = {**a, "timeout": max(0.0, timeout - waited)}
     return poll_synced(game, a, place, paths, grace)
 
