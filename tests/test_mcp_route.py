@@ -203,6 +203,26 @@ class ReadRouteTests(RouteCase):
             self.call("explorer")
         self.assertEqual(self.game.window.sent, [])
 
+    def test_a_window_that_changed_places_during_a_read_gives_way_to_the_saved_copy(self):
+        self.keep("main-last.rbxl", age=60)
+        self.query.side_effect = lambda query: {"matches": [], "total": 0, "truncated": False}
+        self.game.window.answer = lambda request: {
+            "ok": False, "error": f"{mcp_route.OTHER_PLACE} 99 open, not 7", "restored": True}
+        answer = self.call("find_instances", name="Part")
+        self.assertEqual(answer["source"], "last_export")
+        self.assertIn("has place 99 open", answer["live"])
+        self.assertIn(f"`{mcp_route.OTHER_PLACE} ", mcp_route.SCRIPT.read_text(encoding="utf-8"))
+
+    def test_a_read_gives_studio_seconds_and_an_edit_keeps_the_usual_time(self):
+        seen, window = [], self.game.window
+        window.answer = lambda request: seen.append(getattr(window, "deadline", None)) or {
+            "ok": True, "result": {"path": "Workspace.Part", "items": []}}
+        before = time.monotonic()
+        self.call("explorer")
+        self.call("set_properties", path="Workspace.Part", properties={"Anchored": True})
+        self.assertLessEqual(seen[0] - before, mcp_route.READ_SECONDS + 5)
+        self.assertIsNone(seen[1])
+
     def test_two_games_in_different_states_answer_side_by_side(self):
         other = self.new_game(8)
         other.live.side_effect = None

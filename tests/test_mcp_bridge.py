@@ -198,7 +198,7 @@ class RestartTests(BridgeCase):
     def elected(self, workspace, timeout):
         installation._start_direct(workspace)
         running = installation.bridge_health(workspace, 1) is not None
-        return {"ok": running, "state": "online" if running else "starting", "reason": None}
+        return {"ok": running, "state": "online" if running else "offline", "reason": None}
 
     def test_a_bridge_that_stopped_starts_once_for_many_calls(self):
         gate, answers = threading.Barrier(6), []
@@ -281,6 +281,19 @@ class RestartTests(BridgeCase):
             first, second = mcp_bridge.ensure(self.game), mcp_bridge.ensure(self.game)
         self.assertEqual((first["state"], first), ("stopped", second))
         self.launch.assert_called_once()
+
+    def test_a_bridge_that_is_slow_to_start_is_looked_at_again_soon(self):
+        slow = {"ok": False, "state": "starting", "reason": "startup_timeout"}
+        with mock.patch.object(supervisor, "ensure_bridge", return_value=slow) as elect:
+            first = mcp_bridge.ensure(self.game)
+            self.assertEqual((first["state"], mcp_bridge.ensure(self.game)), ("starting", first))
+            self.assertTrue(mcp_bridge.just_started(self.game))
+            elect.assert_called_once()
+            watch = mcp_bridge.WATCHES[str(self.game.root)]
+            self.assertLessEqual(watch.until - time.monotonic(), mcp_bridge.RUNNING_SECONDS)
+            watch.until, self.locked.return_value = 0.0, True
+            self.assertIsNone(mcp_bridge.ensure(self.game))
+            elect.assert_called_once()
 
     def test_a_running_bridge_or_a_folder_that_never_had_one_is_left_alone(self):
         self.locked.return_value = True

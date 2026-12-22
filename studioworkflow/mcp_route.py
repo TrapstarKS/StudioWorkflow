@@ -5,6 +5,7 @@ mcp.py runs as __main__ in the server, so its functions pass their own module as
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -145,6 +146,20 @@ def settle_seconds(view):
 
 # --- reads ---
 
+READ_SECONDS = 10  # a busy Studio gives way to the saved copy after this
+OTHER_PLACE = "this Studio window has place"  # how studio_instances.luau begins that refusal
+
+
+@contextlib.contextmanager
+def answer_within(game, seconds):
+    proxy = game.studio()
+    proxy.deadline = time.monotonic() + seconds
+    try:
+        yield
+    finally:
+        vars(proxy).pop("deadline", None)
+
+
 def read(host, game, place, operation, fields):
     """Every source only reads, so one that ends in the middle gives way to the next."""
     try:
@@ -163,16 +178,21 @@ def read(host, game, place, operation, fields):
             try:
                 code = studio_code(operation, fields, game.place_id(place))
                 settle = settle_seconds(edit_owner.read(game, place))
-                result = studio_answer(ask_studio(host, game, place, code, settle=settle))
+                with answer_within(game, READ_SECONDS):
+                    result = studio_answer(ask_studio(host, game, place, code, settle=settle))
                 return stamped(filled(result, operation, fields), STUDIO, 0)
             except Answered as error:
-                raise host.ToolError(f"Studio: {error}") from error
+                if not str(error).startswith(OTHER_PLACE):
+                    raise host.ToolError(f"Studio: {error}") from error
+                tried.append(f"Studio: {short(error)}")
             except (host.ToolError, RuntimeError, ValueError, OSError) as error:
                 if host.CALLS.gave_up():
                     raise
                 tried.append(f"Studio: {short(error)}")
             finally:
                 turn.release()
+                # Another call may use this Studio now: giving up on the saved copy must not close it.
+                host.CALLS.on_give_up(lambda: None)
     else:
         tried.append("Studio: not running")
     try:
