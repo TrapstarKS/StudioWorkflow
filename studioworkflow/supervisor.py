@@ -606,6 +606,7 @@ def _register(workspace):
     _ensure_daemon(deadline)
     config = workspace.config
     registration = {"installation_id": config["installation_id"], "port": config["port"],
+                    "implicit": "core" not in config,
                     "code": code_identity(), "timeout": config["heartbeat_timeout_seconds"],
                     "minimum_observer_protocol": config["minimum_observer_protocol"],
                     "places": {name: item["place_id"] for name, item in config["places"].items()}}
@@ -624,6 +625,19 @@ def _register(workspace):
 
 def _runtime_path(workspace):
     return workspace.state / "core-runtime.json"
+
+
+def helper_busy(workspace):
+    """A draining helper can outlive both the listener and its supervisor lock."""
+    try:
+        with _safe_file(workspace.state / "core-helper.lock").open("r+b") as helper:
+            try:
+                lock_file(helper, blocking=False)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
 
 
 def core_status(workspace):
@@ -776,7 +790,8 @@ def _select_core(workspace, *, lost=None):
                     failures += 1
                     _record_core(workspace, "rust", failures, "rust_start_failed")
             except TimeoutError:
-                if bridge_locked(workspace) and _supervisor_running(workspace) and _same_registration(workspace, started):
+                if (bridge_locked(workspace) and _supervisor_running(workspace)
+                        and _same_registration(workspace, started)):
                     return "rust", started
                 raise StartupError("Bridge ownership changed during registration") from None
             continue

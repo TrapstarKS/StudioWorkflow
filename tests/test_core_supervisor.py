@@ -66,15 +66,18 @@ class Selection(Fixture):
                 self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
 
     def test_disk_full_cannot_launch_an_unrecorded_listener(self):
-        self.pending("delivered")
         supervisor._transition(self.ws, "python", 0)
         path = supervisor._runtime_path(self.ws)
         before = path.read_bytes()
         with patch.object(supervisor, "atomic_write", side_effect=OSError(errno.ENOSPC, "full")), \
                 patch.object(supervisor.time, "sleep") as delay, patch.object(supervisor, "_register") as launch:
-            with self.assertRaises(OSError):
-                supervisor._select_core(self.ws)
-            self.assertEqual(delay.call_count, 3)
+            for pending in (False, True):
+                if pending:
+                    self.pending("delivered")
+                with self.assertRaises(OSError):
+                    supervisor._select_core(self.ws)
+                self.assertEqual(delay.call_count, 3)
+                delay.reset_mock()
             launch.assert_not_called()
             self.assertEqual(path.read_bytes(), before)
         self.assertEqual(supervisor._select_core(self.ws), ("python", None))
@@ -115,6 +118,21 @@ class Selection(Fixture):
             heartbeat.write_text(json.dumps(dict(core="rust", state="stopped", reason="stop_requested",
                                                  started=started, at=at)))
             self.assertEqual(supervisor._requested_shutdown(self.ws, 20), expected)
+
+    def test_update_never_relaunches_while_a_helper_still_owns_the_writer(self):
+        supervisor._transition(self.ws, "rust", 0)
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 51]
+        clock.time.return_value = 0
+        with patch.object(installation, "time", clock), patch.object(installation, "_read_record", return_value={}), \
+                patch.object(installation, "_record_matches"), patch.object(installation, "preflight", return_value=None), \
+                patch.object(installation, "bind_failure", return_value=None), patch.object(supervisor, "request_stop"), \
+                patch.object(installation, "bridge_health", side_effect=[{"ok": True}, None]), \
+                patch.object(installation, "_start_direct") as start, \
+                (self.ws.state / "core-helper.lock").open("a+b") as owner:
+            bridge.lock_file(owner, blocking=False)
+            self.assertEqual(installation.restart_bridge(self.ws)["status"], "stop_unconfirmed")
+            start.assert_not_called()
 
     def test_update_waits_for_rust_drain_without_extending_the_health_check(self):
         supervisor._transition(self.ws, "rust", 0)
@@ -398,6 +416,23 @@ class ResourceBudget(Fixture):
 
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
 class Daemon(Fixture):
+    def test_orphaned_helper_releases_a_stuck_close_after_daemon_loss(self):
+        self.register(self.ws)
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.assertTrue(supervisor.helper_busy(self.ws))
+        (self.package / "short-drain").touch()
+        (self.ws.state / "slow-close").touch()
+        child = self.children[0]
+        child.kill()
+        child.wait(timeout=5)
+        child.stdin.close()
+        self.children.remove(child)
+        deadline = time.monotonic() + 4
+        while supervisor.helper_busy(self.ws) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.assertFalse(supervisor.helper_busy(self.ws))
+        self.assertFalse((self.ws.state / "finished-close").exists())
+
     def test_repeated_helper_crashes_fall_back_only_for_the_affected_workspace(self):
         other = self.workspace("other")
         self.register(other)
@@ -457,6 +492,16 @@ class Daemon(Fixture):
         with patch.object(supervisor, "DEFAULT_CORE", "rust"):
             self.assertEqual(supervisor._select_core(self.ws)[0], "rust")
         self.assertEqual(self.http(self.ws)[1]["core"], "rust")
+
+    def test_removing_explicit_rust_during_registration_invalidates_the_attempt(self):
+        self.listeners.append(self.ws)
+        supervisor._transition(self.ws, "rust", 0, started=time.time())
+        saved = dict(self.ws.config)
+        del saved["core"]
+        (self.ws.root / "studio-workflow.json").write_text(json.dumps(saved), encoding="utf-8")
+        with self.assertRaises(supervisor.StartupError):
+            supervisor._register(self.ws)
+        self.assertFalse(bridge_ports.bridge_locked(self.ws))
 
     def setUp(self):
         super().setUp()

@@ -63,7 +63,8 @@ fn confirm_registration(root: &Path, init: &Value) -> Result<()> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("studio-workflow.json"))?)?;
     let places = init["places"].as_object().ok_or("Missing places")?;
     let implicit = config.get("core").is_none();
-    if (!implicit && config["core"] != "rust") || config["installation_id"] != init["installation_id"]
+    if implicit != init["implicit"].as_bool().unwrap_or(false)
+        || (!implicit && config["core"] != "rust") || config["installation_id"] != init["installation_id"]
         || config["port"] != init["port"]
         || config["places"].as_object().map(|p| p.len()) != Some(places.len())
         || places.iter().any(|(name, id)| config["places"][name.as_str()]["place_id"] != *id)

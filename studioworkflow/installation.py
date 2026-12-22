@@ -1096,7 +1096,7 @@ def _restart_error(phase, error):
 
 def restart_bridge(workspace, timeout=20):
     from . import code_fingerprint
-    from .supervisor import core_status, request_stop
+    from .supervisor import core_status, helper_busy, request_stop
 
     phase = "Startup validation"
     requested = stopped = False
@@ -1114,9 +1114,11 @@ def restart_bridge(workspace, timeout=20):
             requested = True
             phase = "Waiting for bridge shutdown"
             # Rust may finish a 15 s call and then drain the helper for another 30 s.
-            drain = max(timeout, 50) if core_status(workspace)["core"] == "rust" else timeout
+            rust = core_status(workspace)["core"] == "rust"
+            drain = max(timeout, 50) if rust else timeout
             deadline = time.monotonic() + drain
-            while _supervisor_running(workspace) or bridge_health(workspace, 1) is not None:
+            while (_supervisor_running(workspace) or bridge_health(workspace, 1) is not None
+                   or (rust and helper_busy(workspace))):
                 if time.monotonic() >= deadline:
                     raise TimeoutError
                 time.sleep(0.5)

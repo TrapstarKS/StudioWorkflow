@@ -307,8 +307,18 @@ __file__ = str(Path(__path__[0]) / '__init__.py')
 exec(Path(__file__).read_bytes())
 from . import bridge, studio
 import atexit
+import threading
 
 _identity = code_identity
+_timer = threading.Timer
+
+def _drain_timer(seconds, target, *args, **kwargs):
+    if target is os._exit and seconds == 150 and (Path.cwd() / "short-drain").exists():
+        seconds = 1
+    return _timer(seconds, target, *args, **kwargs)
+
+threading.Timer = _drain_timer
+
 def code_identity():
     identity = _identity()
     if (Path.cwd() / "updated").exists():
