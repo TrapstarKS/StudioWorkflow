@@ -683,6 +683,8 @@ fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> 
 
 struct Gpu {
     generation: Arc<kiu_render::HeadlessGpu>,
+    manifest: Option<scene::Manifest>,
+    prioritized: Vec<u64>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     world: SceneRenderer,
@@ -754,6 +756,8 @@ impl Gpu {
         wake.attach(&meshes, &textures, &csg, &ctx);
         Ok(Self {
             generation,
+            manifest: None,
+            prioritized: Vec::new(),
             world,
             meshes,
             csg,
@@ -1046,7 +1050,37 @@ impl Gpu {
         self.viewports(doc, scale, true);
     }
 
+    fn visible(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], until: Instant) {
+        let manifest = self.manifest.get_or_insert_with(|| scene::Manifest::open(doc));
+        manifest.follow(doc);
+        manifest.look(&doc.dom, cam, size);
+        let source = scene::Drawn {
+            stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+            world: &self.world,
+        };
+        let ids = manifest.visible().filter_map(|item| item.need.asset().map(|(_, id)| id))
+            .filter(|id| *id != 0 && *id & kiu_texture::LOCAL_BIT == 0).collect();
+        tell(&mut self.prioritized, ids, |ids| {
+            super::prefer_assets(ids);
+            if !ids.is_empty() {
+                super::observe_assets(doc, ids);
+            }
+        });
+        let mut fits = None;
+        let (_, waited) = self.wake.settle(until, || {
+            let now = kiu_render::layered::generation();
+            let progress = if fits.replace(now) == Some(now) {
+                manifest.refresh(&source)
+            } else {
+                manifest.request(&doc.dom, &source)
+            };
+            ((), !progress.settled())
+        });
+        self.waited += waited;
+    }
+
     fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant, video: bool) -> Value {
+        self.visible(doc, cam, size, until);
         let faces = scene::sky_faces(&doc.dom);
         let update_sky = self.sky.as_ref() != Some(&faces);
         let mut sky_keys = Vec::new();
@@ -1111,6 +1145,17 @@ impl Gpu {
             self.refs = Vec::new();
         }
         self.guis.frame(d, q, &mut self.world, doc, cam, size, &self.params);
+        if let Some(manifest) = &mut self.manifest {
+            let source = scene::Drawn {
+                stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+                world: &self.world,
+            };
+            let progress = manifest.refresh(&source);
+            if progress.coming + progress.failed > 0 {
+                self.awaiting = self.awaiting.max(progress.coming);
+                assets::missing_scene(doc, &manifest.missing(), &mut missing, video);
+            }
+        }
         missing
     }
 

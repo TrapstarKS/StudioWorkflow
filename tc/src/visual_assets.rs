@@ -182,6 +182,39 @@ fn known(key: u64) -> Option<&'static str> {
     super::super::asset_state(key)
 }
 
+/// Keep the full ID list, but bound instance paths repeated in a video report.
+pub(super) fn missing_scene(
+    doc: &Doc, items: &[scene::NeedItem], missing: &mut Value, video: bool,
+) {
+    let mut status = Status::default();
+    let mut sites = Vec::new();
+    let mut fitting = Vec::new();
+    for item in items {
+        let Some((kind, id)) = item.need.asset() else {
+            fitting.push(place(doc, item.owner));
+            continue;
+        };
+        let state = match &item.state {
+            scene::NeedState::Ready => continue,
+            scene::NeedState::Failed(error) => fate(Held::Failed(error), known(id)),
+            scene::NeedState::Unasked | scene::NeedState::Requested | scene::NeedState::Retrying(_) => {
+                fate(Held::Loading, known(id))
+            }
+        };
+        status.record(kind, id, state);
+        if !video && sites.len() < MAX_ROWS {
+            sites.push(json!({"kind":kind, "id":id, "where":place(doc, item.owner)}));
+        }
+    }
+    status.append_ids(missing);
+    if !sites.is_empty() {
+        missing["visible"] = Value::Array(sites);
+    }
+    if !fitting.is_empty() {
+        missing["fitting"] = json!(fitting);
+    }
+}
+
 /// Keep one item per visible material for retries when a pack or one of its images arrives.
 pub(super) fn material_items(
     view: kiu_render::ViewportCull, items: &[kiu_render::DrawItem],
@@ -490,6 +523,30 @@ pub(super) fn missing_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_terrain_and_clothing_report_only_safe_details() {
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let owner = doc.service("Workspace").unwrap();
+        let terrain = scene::NeedItem {
+            need: scene::Need::Pack(7),
+            role: scene::Role::Terrain(1),
+            content: Some("omit content".into()),
+            owner, users: 1, pixels: 10.,
+            state: scene::NeedState::Failed("HTTP 403: omit details".into()),
+        };
+        let fit = scene::NeedItem {
+            need: scene::Need::Fit(owner),
+            role: scene::Role::Clothing,
+            state: scene::NeedState::Requested,
+            ..terrain.clone()
+        };
+        let mut missing = json!({});
+        missing_scene(&doc, &[terrain, fit], &mut missing, false);
+        assert_eq!(missing["assets"]["pack"]["HTTP 403"], json!([7]));
+        assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);
+        assert!(!missing.to_string().contains("omit"));
+    }
 
     #[test]
     fn only_assets_that_can_still_arrive_are_awaited() {

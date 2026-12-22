@@ -7,17 +7,21 @@ type Signal = (Mutex<u64>, Condvar);
 #[derive(Clone, Default)]
 pub(super) struct Wake(Arc<Signal>);
 
-fn fitting_events(wake: &Wake) {
+fn shared_events(wake: &Wake) {
     static SUBSCRIBERS: Mutex<Vec<Weak<Signal>>> = Mutex::new(Vec::new());
     static INIT: Once = Once::new();
-    INIT.call_once(|| kiu_render::layered::set_on_ready(|| {
+    fn signal_all() {
         let mut listeners = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
         listeners.retain(|weak| {
             let Some(signal) = weak.upgrade() else { return false };
             Wake(signal).signal();
             true
         });
-    }));
+    }
+    INIT.call_once(|| {
+        kiu_render::layered::set_on_ready(signal_all);
+        kiu_gui2d::measure::set_on_face_ready(signal_all);
+    });
     let mut listeners = SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
     listeners.retain(|weak| weak.strong_count() > 0);
     listeners.push(Arc::downgrade(&wake.0));
@@ -35,7 +39,7 @@ impl Wake {
         meshes.set_on_ready(notify());
         textures.set_on_ready(notify());
         csg.set_on_ready(notify());
-        fitting_events(self);
+        shared_events(self);
         let repaint = notify();
         let owner = std::thread::current().id();
         ctx.set_repaint_observer(move |request| {
