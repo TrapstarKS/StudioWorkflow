@@ -97,9 +97,9 @@ impl Frame {
                 if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_alphanumeric()) {
                     return None;
                 }
-                Some((id.parse::<u64>().ok()?, reason))
+                Some((kind.ends_with("Animation"), id.parse::<u64>().ok()?, reason))
             });
-            let Some((id, reason)) = parsed else {
+            let Some((animation, id, reason)) = parsed else {
                 if !self.pending {
                     missing["avatar"] = json!("unavailable");
                 }
@@ -113,7 +113,12 @@ impl Frame {
                 None if reason == "still on its way" && self.pending => "pending".into(),
                 _ => "unavailable".into(),
             };
-            let list = &mut missing["assets"]["avatar"][key];
+            // A missing motion clip does not remove a visible part of the avatar.
+            let list = if animation {
+                &mut missing["avatar_animations"][key]
+            } else {
+                &mut missing["assets"]["avatar"][key]
+            };
             if let Some(ids) = list.as_array_mut() {
                 ids.push(json!(id));
             } else {
@@ -237,6 +242,27 @@ mod tests {
             run.close();
         }
         assert_eq!(accounts, [7, 8]);
+    }
+
+    #[test]
+    fn rejected_animations_are_informational_but_a_missing_shirt_still_blocks_comparison() {
+        let mut shot = json!({
+            "ui_pending":0, "fonts_pending":false, "sky_missing":false, "assets_pending":0,
+            "missing":{"meshes":0, "textures":0, "loading":0, "pending":0},
+        });
+        Frame {
+            missing: vec!["IdleAnimation 21: http 422".into(), "WalkAnimation 22: http 422".into()],
+            ..Frame::default()
+        }.report(&mut shot["missing"]);
+        assert_eq!(shot["missing"]["avatar_animations"], json!({"http_422":[21,22]}));
+        assert!(shot["missing"].get("assets").is_none());
+        assert!(super::super::visual::complete(&shot));
+        Frame {
+            missing: vec!["Shirt 23: http 422".into()],
+            ..Frame::default()
+        }.report(&mut shot["missing"]);
+        assert_eq!(shot["missing"]["assets"]["avatar"], json!({"http_422":[23]}));
+        assert!(!super::super::visual::complete(&shot));
     }
 
     #[test]
