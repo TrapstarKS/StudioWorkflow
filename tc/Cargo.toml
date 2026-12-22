@@ -34,6 +34,9 @@ rbx_types = "3.1"
 rbx_reflection = "7"
 xml = "1"
 
+[dev-dependencies]
+kiu-avatar = { git = "https://github.com/kiuindu/kiustudio", rev = "f0b32e2a89edddb8ec5c8fc3baecbdeb9b18300e" }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -58,27 +58,57 @@ impl Wake {
         images.set_on_ready(self.on_ready());
     }
 
-    fn signal(&self) {
+    pub(super) fn signal(&self) {
         let (epoch, changed) = &*self.0;
         let mut n = epoch.lock().unwrap_or_else(|e| e.into_inner());
         *n = n.wrapping_add(1);
         changed.notify_all();
     }
 
+    /// Only a face change can replace a stand-in on the already drawn world panels.
+    pub(super) fn world_fonts(
+        &self, until: Instant, epoch: impl Fn() -> u64, mut draw: impl FnMut() -> bool,
+    ) -> (bool, Duration) {
+        let mut painted = None;
+        self.settle(until, || {
+            let current = epoch();
+            if painted == Some(current) {
+                return (true, true);
+            }
+            painted = Some(current);
+            let pending = draw();
+            (pending, pending)
+        })
+    }
+
     /// Read the epoch before looking in the stores. A concurrent completion cannot slip
     /// between the last read and sleeping, and no store lock is taken under this lock.
     pub(super) fn settle<T>(&self, until: Instant, mut probe: impl FnMut() -> (T, bool)) -> (T, Duration) {
+        self.settle_with_retry(until, || {
+            let (snapshot, pending) = probe();
+            (snapshot, pending, None)
+        })
+    }
+
+    /// A transient failure may become eligible for another request without a store event.
+    pub(super) fn settle_with_retry<T>(
+        &self, until: Instant, mut probe: impl FnMut() -> (T, bool, Option<Duration>),
+    ) -> (T, Duration) {
         let (epoch, changed) = &*self.0;
         let mut waited = Duration::ZERO;
         loop {
             let before = *epoch.lock().unwrap_or_else(|e| e.into_inner());
-            let (snapshot, pending) = probe();
-            let now = Instant::now();
-            if !pending || now >= until {
+            let (snapshot, pending, retry) = probe();
+            if !pending {
                 return (snapshot, waited);
             }
             let latest = epoch.lock().unwrap_or_else(|e| e.into_inner());
-            let _result = changed.wait_timeout_while(latest, until - now, |n| *n == before)
+            let now = Instant::now();
+            if now >= until {
+                return (snapshot, waited);
+            }
+            let delay = retry.map_or(until - now, |interval| interval.min(until - now));
+            let _result = changed.wait_timeout_while(latest, delay, |n| *n == before)
                 .unwrap_or_else(|e| e.into_inner());
             waited += now.elapsed();
         }
@@ -97,6 +127,46 @@ mod tests {
         status.record("mesh", 17, state);
         let pending = status.coming > 0;
         (status, pending)
+    }
+
+    #[test]
+    fn transient_failure_retries_without_an_arrival_but_not_after_the_budget() {
+        let wake = Wake::default();
+        let mut requests = 0;
+        let until = Instant::now() + Duration::from_secs(5);
+        let (ready, _) = wake.settle_with_retry(until, || {
+            requests += 1;
+            (Instant::now() < until, requests == 1, Some(Duration::from_millis(1)))
+        });
+        assert!(ready);
+        assert_eq!(requests, 2);
+        let (_, waited) = wake.settle_with_retry(Instant::now(), || {
+            requests += 1;
+            ((), true, Some(Duration::from_secs(30)))
+        });
+        assert_eq!(requests, 3);
+        assert_eq!(waited, Duration::ZERO);
+    }
+
+    #[test]
+    fn world_font_arriving_during_draw_repaints_before_the_photo() {
+        let wake = Wake::default();
+        let generation = std::cell::Cell::new(1);
+        let mut draws = 0;
+        let (pending, _) = wake.world_fonts(Instant::now() + Duration::from_secs(1), || generation.get(), || {
+            draws += 1;
+            if draws == 1 {
+                generation.set(2);
+                wake.signal();
+                true
+            } else {
+                false
+            }
+        });
+        assert!(!pending);
+        assert_eq!(draws, 2);
+        let (pending, _) = wake.world_fonts(Instant::now(), || 3, || true);
+        assert!(pending);
     }
 
     #[test]

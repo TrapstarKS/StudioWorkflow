@@ -872,11 +872,11 @@ mod tests {
         use super::super::{Gpu, Session, Shot};
         let root = ViewportDir::new();
         let mut session = Session::new(root.0.clone(), [256, 256], [0.; 4], Instant::now() + Duration::from_secs(60));
-        session.gpu = Some(Box::new(Gpu::in_cache([0.; 4], None, None, &root.0, session.deadline).unwrap()));
+        session.cache = root.0.clone();
         let shot = Shot { from: Some([12., 10., 12.]), at: Some([12., 10., 0.]), ..Default::default() };
         for (index, layer) in ["SurfaceGui", "BillboardGui"].into_iter().enumerate() {
             let (doc, _, _, _) = world_cube(layer);
-            session.capture(&doc, &shot, 1, 0, None, None).unwrap();
+            session.capture(super::super::Source::Edit(&std::sync::Arc::new(doc)), &shot, 1, 0, None).unwrap();
             let info = session.shots.last().unwrap();
             assert_eq!(info["viewport_frames"], 1);
             assert_eq!(info["viewport_frames_not_rendered"], 0);
@@ -887,10 +887,18 @@ mod tests {
             let [r, g, b, _] = pixels.get_pixel(128, 128).0.map(i32::from);
             assert!(r > g + 40 && r > b + 40, "{layer}: no red cube at centre");
         }
-        let first = session.gpu.take().unwrap().generation.generation();
-        let next = Gpu::in_cache([0.; 4], None, None, &root.0, session.deadline).unwrap();
-        assert_eq!(next.generation.generation(), first);
-        assert!(next.target.is_none() && next.readback.is_none());
+        let deadline = session.deadline;
+        let cache = root.0.clone();
+        let first = session.driver.run(deadline, Instant::now(), true, || panic!(), |slot, _| {
+            Ok(slot.take().unwrap().generation.generation())
+        }).unwrap();
+        session.driver.run(deadline, Instant::now(), true, || panic!(), move |_, _| {
+            let generation = kiu_render::headless_gpu(deadline).unwrap();
+            let next = Gpu::in_cache([0.; 4], None, None, &cache, generation).unwrap();
+            assert_eq!(next.generation.generation(), first);
+            assert!(next.target.is_none() && next.readback.is_none());
+            Ok(())
+        }).unwrap();
     }
 
     // Needs a GPU adapter: `cargo test -- --ignored the_red_cube_is_drawn`.

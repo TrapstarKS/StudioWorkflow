@@ -1,0 +1,141 @@
+//! A blocked submission cannot enforce its own timeout.
+use std::sync::{Arc, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+type Work<S> = Box<dyn FnOnce(&mut S) + Send>;
+
+#[derive(Default)]
+pub(super) struct Driver<S> {
+    sender: Option<mpsc::SyncSender<Work<S>>>,
+    workers: Vec<Weak<()>>,
+}
+
+fn cutoff(now: Instant, deadline: Instant, retry: bool) -> Instant {
+    if retry {
+        deadline
+    } else {
+        now + (deadline.saturating_duration_since(now) / 2).min(Duration::from_secs(4))
+    }
+}
+
+impl<S: Default + 'static> Driver<S> {
+    fn start(&mut self) -> Result<(), String> {
+        self.workers.retain(|worker| worker.strong_count() != 0);
+        if self.workers.len() >= 2 {
+            return Err("GPU workers still blocked".into());
+        }
+        let (tx, rx) = mpsc::sync_channel::<Work<S>>(1);
+        let alive = Arc::new(());
+        self.workers.push(Arc::downgrade(&alive));
+        std::thread::Builder::new().name("play-draw".into()).spawn(move || {
+            let _alive = alive;
+            let mut state = S::default();
+            for job in rx {
+                job(&mut state);
+            }
+        }).map_err(|_| "cannot start GPU worker")?;
+        self.sender = Some(tx);
+        Ok(())
+    }
+
+    pub(super) fn run<T: Send + 'static>(
+        &mut self, deadline: Instant, assets_until: Instant, retry: bool, discard: impl FnOnce(),
+        task: impl FnOnce(&mut S, Instant) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        if self.sender.is_none() {
+            self.start()?;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("real_seconds expired before GPU submission".into());
+        }
+        let until = cutoff(assets_until.clamp(now, deadline), deadline, retry);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job = Box::new(move |state: &mut S| {
+            let _ = tx.send(task(state, until));
+        });
+        if self.sender.as_ref().unwrap().try_send(job).is_err() {
+            self.sender = None;
+            return Err("GPU worker unavailable".into());
+        }
+        let error = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => error,
+            Err(mpsc::RecvTimeoutError::Timeout) => "GPU timed out".to_owned(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => "GPU worker stopped".to_owned(),
+        };
+        self.sender = None;
+        discard();
+        Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_initial_attempt_reserves_time_for_recovery() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(6);
+        assert_eq!(cutoff(now, deadline, false), now + Duration::from_secs(3));
+        assert_eq!(cutoff(now, deadline, true), deadline);
+    }
+
+    #[test]
+    fn resources_live_and_drop_on_the_same_worker() {
+        struct Handle(std::thread::ThreadId, mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                let _ = self.1.send(std::thread::current().id());
+            }
+        }
+        let mut driver = Driver::<Option<Handle>>::default();
+        let (done, dropped) = mpsc::channel();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        let thread = driver.run(deadline, now, false, || panic!(), move |slot, _| {
+            let id = std::thread::current().id();
+            *slot = Some(Handle(id, done));
+            Ok(id)
+        }).unwrap();
+        assert_ne!(thread, std::thread::current().id());
+        let same = driver.run(deadline, now, false, || panic!(), |slot, _| Ok(slot.as_ref().unwrap().0)).unwrap();
+        assert_eq!(thread, same);
+        drop(driver);
+        assert_eq!(dropped.recv_timeout(Duration::from_secs(5)).unwrap(), thread);
+    }
+
+    #[test]
+    fn hung_submission_is_discarded_from_the_caller_and_only_once() {
+        let mut driver = Driver::<()>::default();
+        let caller = std::thread::current().id();
+        let mut retired = 0;
+        let (release, blocked) = mpsc::channel();
+        let first = driver.run(Instant::now() + Duration::from_millis(100), Instant::now(), false, || {
+            assert_eq!(std::thread::current().id(), caller);
+            retired += 1;
+        }, move |_, _| {
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            Ok(1)
+        });
+        assert!(first.is_err());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(driver.run(deadline, Instant::now(), true, || retired += 1, move |_, until| {
+            assert_eq!(until, deadline);
+            Ok(2)
+        }), Ok(2));
+        assert_eq!(retired, 1);
+        let _ = release.send(());
+    }
+
+    #[test]
+    fn no_discard_before_work_or_on_success() {
+        let mut driver = Driver::<()>::default();
+        assert!(driver.run(Instant::now(), Instant::now(), false, || panic!(), |_, _| Ok(1)).is_err());
+        for _ in 0..3 {
+            assert_eq!(driver.run(Instant::now() + Duration::from_secs(2), Instant::now(), false, || panic!(), |_, _| Ok(2)), Ok(2));
+        }
+        assert_eq!(driver.workers.len(), 1);
+    }
+}

@@ -27,6 +27,7 @@ RETRY_SECONDS = 15
 _lock = threading.Lock()
 _workers = []
 _support = {}
+_unsupported_studio = {}
 _closed = False
 
 
@@ -259,7 +260,7 @@ class _Worker:
         if studio:
             env = dict(environment)
             env.pop("SW_PLAY_GUEST_SUPPORT", None)
-            expected["asset_auth"] = "studio"
+            expected.update(serve=2, asset_auth="studio")
         else:
             env = dict(self.leases.enter_context(guest_support(self.key, environment)))
             env.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"), folder))
@@ -273,8 +274,21 @@ class _Worker:
             self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30)
         else:
             self.close_tree = lambda: play_process._kill_group(self.process)
-        reply = self.exchange(job, None, min(deadline, time.monotonic() + 2))
-        return type(reply.get("serve")) is int and reply == expected
+        handshake = time.monotonic() + 2
+        try:
+            reply = self.exchange(job, None, min(deadline, handshake))
+        except subprocess.TimeoutExpired:
+            if not studio or deadline < handshake:
+                raise
+            reply = {}
+        if type(reply.get("serve")) is int and reply == expected:
+            return True
+        if studio:
+            with _lock:
+                if len(_unsupported_studio) >= 8:
+                    del _unsupported_studio[next(iter(_unsupported_studio))]
+                _unsupported_studio[self.key.binary] = None
+        return False
 
 
 def _expire(worker, stamp):
@@ -288,7 +302,7 @@ def _expire(worker, stamp):
 def _take(key):
     discard = []
     with _lock:
-        if _closed:
+        if _closed or key.studio and key.binary in _unsupported_studio:
             return None
         now = time.monotonic()
         for worker in list(_workers):
@@ -423,6 +437,15 @@ def run(job, command, request, text, deadline, environment):
         if (studio and type(frame.get("seq")) is int and frame["seq"] == worker.count
                 and frame.get("retire") is True and frame.get("retry_fresh") is True and "result" not in frame):
             return False
+        if studio and "prepared" in frame:
+            if (frame.get("prepared") is not True or type(frame.get("seq")) is not int
+                    or frame != {"seq": worker.count, "prepared": True}):
+                raise play_process.MissingReport("Invalid play_test preparation.", worker.process.poll())
+            # Once start leaves the host even a broken pipe can mean scripts ran.
+            payload = json.dumps({"start": worker.count}) + "\n"
+            frame = worker.exchange(job, payload.encode("ascii"), deadline)
+        elif studio and not (isinstance(frame.get("result"), dict) and isinstance(frame["result"].get("error"), str)):
+            raise play_process.MissingReport("Invalid play_test preparation.", worker.process.poll())
         report = frame.get("result")
         if (type(frame.get("seq")) is not int or frame["seq"] != worker.count or
                 type(frame.get("retire")) is not bool or not isinstance(report, dict) or

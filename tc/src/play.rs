@@ -15,6 +15,8 @@ mod perf;
 pub mod replication;
 #[path = "visual.rs"]
 mod visual;
+#[path = "visual_avatar.rs"]
+pub(crate) mod avatar;
 #[path = "video.rs"]
 mod video;
 
@@ -22,7 +24,7 @@ use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
 use kiu_engine::Emulation;
 use kiu_engine::PlayIdentity;
-use kiu_engine::assets::AssetStores;
+use kiu_engine::assets::{AssetRun, AssetStores};
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -2687,9 +2689,9 @@ impl<'a> Run<'a> {
         match &step.action {
             Action::Capture(spec) => {
                 let now = self.now();
-                let doc = self.shared.model.read();
                 let tick = step.video.map(|_| self.frames);
-                match self.visual.as_mut().unwrap().capture(doc.active(), spec, index + 1, round, Some((&self.shared, now)), tick) {
+                let source = visual::Source::Play(&self.shared, &self.engine, now);
+                match self.visual.as_mut().unwrap().capture(source, spec, index + 1, round, tick) {
                     Ok(frame) => Outcome { value: Some(frame), ..Outcome::done() },
                     Err(error) => Outcome::fail(error),
                 }
@@ -3013,25 +3015,58 @@ fn reconcile_comparisons(
     }
 }
 
-pub(crate) fn shared(doc: Doc, stores: Option<&Arc<AssetStores>>, drawing: bool) -> Arc<Shared> {
+pub(crate) fn shared(doc: Doc, run: Option<&AssetRun>, drawing: bool) -> Arc<Shared> {
     let model = Model::new(doc, None);
-    let Some(stores) = stores else { return Shared::new(model) };
-    Shared::with_stores(model, kiu_engine::Stores {
-        meshes: Some(stores.meshes.clone()),
-        textures: Some(stores.textures.clone()),
-        csg: Some(stores.csg.clone()),
-        anims: Some(stores.anims.clone()),
-        audio: Some(kiu_audio::AudioEngine::with_store(kiu_audio::OutputMode::Silent, stores.audio.clone())),
-        no_drawing: !drawing,
-    })
+    let Some(run) = run else { return Shared::new(model) };
+    Shared::with_stores(model, kiu_engine::Stores::of_run(run, kiu_audio::OutputMode::Silent, !drawing))
+}
+
+struct Media<'a> {
+    run: Option<&'a AssetRun>,
+    identity: Option<PlayIdentity>,
+    persist: bool,
+    seed: Option<kiu_engine::datastore_admin::StoreCopy>,
+}
+
+pub(crate) fn initial_data(folder: &Path, needed: bool) -> Result<Option<kiu_engine::datastore_admin::StoreCopy>, String> {
+    if needed && folder.try_exists().map_err(|e| format!("cannot inspect the local saves: {e}"))? {
+        return kiu_engine::datastore_admin::read_all(folder).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) fn local_data(
+    folder: PathBuf, persist: bool, seed: Option<&kiu_engine::datastore_admin::StoreCopy>,
+) -> PlayOptions {
+    PlayOptions {
+        local_data: true,
+        discard_data: !persist,
+        datastore_dir: persist.then_some(folder),
+        first_data: if persist { None } else { seed.cloned() },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_a_profile_writer_saves_changes_and_a_snapshot_can_still_read_its_seed() {
+    let absent = PathBuf::new();
+    let empty = local_data(absent.clone(), false, None);
+    assert!(empty.local_data && empty.discard_data && empty.datastore_dir.is_none() && empty.first_data.is_none());
+    let seed = kiu_engine::datastore_admin::StoreCopy::default();
+    let writer = local_data(absent.clone(), true, Some(&seed));
+    assert!(writer.local_data && !writer.discard_data && writer.first_data.is_none());
+    assert_eq!(writer.datastore_dir.as_ref(), Some(&absent));
+    let snapshot = local_data(absent, false, Some(&seed));
+    assert!(snapshot.local_data && snapshot.discard_data && snapshot.datastore_dir.is_none());
+    assert!(snapshot.first_data.is_some());
 }
 
 fn play_once(
     plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage, assets_failed: &dyn Fn() -> bool,
-    stores: Option<&Arc<AssetStores>>,
+    media: &Media<'_>,
 ) -> Result<Played, String> {
     let startup = Instant::now();
-    let shared = shared(doc, stores, plan.output.is_some());
+    let shared = shared(doc, media.run, plan.output.is_some());
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.to_path_buf();
@@ -3047,23 +3082,24 @@ fn play_once(
     } else if plan.output.is_some() {
         shared.set_viewport_size([1280., 720.]);
     }
-    if stores.is_none() && plan.output.is_some() {
+    if media.run.is_none() && plan.output.is_some() {
         *shared.meshes.lock() = Some(Arc::new(kiu_mesh::MeshStore::new(kiu_mesh::MeshStore::default_cache_dir())));
         *shared.csg.lock() = Some(Arc::new(kiu_csg::CsgStore::new(kiu_csg::CsgStore::default_cache_dir())));
     }
     let engine = Engine::start(shared.clone());
+    let datastores = data_dir.join("datastores");
     let extra_players = stage.players[1..].iter().map(|p| PlayIdentity { user_id: p.user_id, name: p.name.clone(), display_name: p.name.clone(), avatar: None }).collect();
     engine.play_with(PlayOptions {
-        local_data: true,
-        datastore_dir: Some(data_dir.join("datastores")),
+        identity: media.identity.clone(),
         simulated_clock: true,
         paused: true,
         extra_players,
-        ..Default::default()
+        ..local_data(datastores, media.persist, media.seed.as_ref())
     })?;
     let play_ms = startup.elapsed().as_millis();
     let mut visual = plan.session(device, startup);
     if let Some(session) = &mut visual {
+        session.avatar = media.identity.as_ref().and_then(|id| id.avatar.clone()).map(avatar::Camera::new);
         session.incomplete_assets = assets_failed();
         session.warm_hud(&shared);
     }
@@ -3215,20 +3251,6 @@ fn play_once(
         probe,
         layout_gaps,
     })
-}
-
-fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_folder(&entry.path(), &target)?;
-        } else if entry.path().extension().is_none_or(|e| e != "lock" && e != "tmp") {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 // --- report ---
@@ -3514,22 +3536,23 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
 
 /// `scripted_with` for a host that knows beforehand whether its assets are complete.
 pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, incomplete_assets: bool) -> Result<Value, String> {
-    scripted_with(request, load, stage, &|| incomplete_assets, None)
+    scripted_with(request, load, stage, &|| incomplete_assets, None, true)
 }
 
 /// `load` must return a fresh copy of the place on each call. `assets_failed` tells whether an
 /// asset the host answers for itself has failed so far: it is asked as the run goes.
 pub(crate) fn scripted_with(
     request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool,
-    stores: Option<&Arc<AssetStores>>,
+    active: Option<avatar::Session<'_>>, persist: bool,
 ) -> Result<Value, String> {
     if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
     let plan = Plan::parse(request, stage.players.len())?;
     let started = Instant::now();
+    let stores = active.as_ref().map(|session| session.run.stores());
     if plan.edit {
-        let mut report = plan.inspect(&load()?, started, assets_failed, stores)?;
+        let mut report = plan.inspect(load()?, started, assets_failed, stores)?;
         if request.get("asset_auth").is_none() {
             visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
         }
@@ -3538,22 +3561,19 @@ pub(crate) fn scripted_with(
         }
         return Ok(report);
     }
+    let local = &stage.players[0];
+    let identity = active.as_ref().and_then(|run| run.appearance(&local.name, local.user_id));
+    // Freeze the starting saves before the first device can write to the profile.
+    let seed = initial_data(&stage.data_dir.join("datastores"), !persist || plan.devices.len() > 1)?;
+    let mut media = Media { run: active.map(|session| session.run), identity, persist, seed };
     let mut load_ms = 0;
-    // one run per device, all from the same saves: the first on the data folder, the rest on copies
-    // taken before it
-    let base = stage.temp.join("device-base");
-    if plan.devices.len() > 1 && stage.data_dir.is_dir() {
-        copy_folder(&stage.data_dir, &base).map_err(|e| format!("cannot copy the play data for the other devices: {e}"))?;
-    }
     let mut runs = Vec::new();
     for (index, device) in plan.devices.iter().enumerate() {
+        media.persist = persist && index == 0;
         let data_dir = if index == 0 { stage.data_dir.clone() } else { stage.temp.join(format!("device-{index}")) };
-        if index > 0 && base.is_dir() {
-            copy_folder(&base, &data_dir).map_err(|e| format!("cannot copy the play data for {}: {e}", device.as_ref().map_or("a device", |d| d.label.as_str())))?;
-        }
         let doc = load()?;
         load_ms = started.elapsed().as_millis();
-        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, stores)?);
+        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, &media)?);
     }
     let mut report = if let [only] = runs.as_mut_slice() {
         run_json(&plan, only, stage)
@@ -3648,8 +3668,9 @@ impl Plan {
     }
 
     fn inspect(
-        &self, doc: &Doc, started: Instant, assets_failed: &dyn Fn() -> bool, stores: Option<&Arc<AssetStores>>,
+        &self, doc: Doc, started: Instant, assets_failed: &dyn Fn() -> bool, stores: Option<&Arc<AssetStores>>,
     ) -> Result<Value, String> {
+        let doc = Arc::new(doc);
         let load_ms = started.elapsed().as_millis();
         let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
         session.stores = stores.cloned();
@@ -3659,7 +3680,7 @@ impl Plan {
         for (i, step) in self.steps.iter().enumerate() {
             let Action::Capture(spec) = &step.action else {unreachable!()};
             for round in 0..step.times {
-                if let Err(error) = session.capture(doc, spec, i + 1, round, None, None) {
+                if let Err(error) = session.capture(visual::Source::Edit(&doc), spec, i + 1, round, None) {
                     failed = Some(i+1);
                     reason = error;
                     break;
@@ -4395,7 +4416,8 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, None);
+        let media = Media { run: None, identity: None, persist: false, seed: None };
+        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, &media);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());
         let mut played = result.unwrap();

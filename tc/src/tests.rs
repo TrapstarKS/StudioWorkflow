@@ -3465,7 +3465,7 @@ long.Parent = layout
     }
 
     fn line(kind: LogKind, source: &str, text: &str) -> LogLine {
-        LogLine { seq: 0, time: 0.0, kind, source: source.into(), text: text.into() }
+        LogLine { seq: 0, time: 0.0, kind, source: source.into(), text: text.into(), location: None }
     }
 
     #[test]

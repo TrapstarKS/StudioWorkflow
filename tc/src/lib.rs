@@ -401,12 +401,14 @@ fn play(
         };
         Some(resources.begin(&file, request["asset_place_id"].as_u64(), account, source)?)
     };
-    let stores = active.as_ref().map(play_serve::Active::stores);
+    let session = active.as_ref().map(play_serve::Active::session);
+    resources.authorize_start()?;
     let assets_failed = || live.as_ref().is_some_and(asset_auth::Live::failed);
     let profile = match request["profile_dir"].as_str() {
         Some(dir) => Some(open_profile(Path::new(dir), request["reset_profile"].as_bool() == Some(true), temp)?),
         None => None,
     };
+    let persist = profile.as_ref().is_some_and(|profile| profile.mode == "write");
     let mut request = request.clone();
     if request["user"].is_null() && !request["players"][0].is_null() {
         request["user"] = request["players"][0].clone();
@@ -466,7 +468,7 @@ fn play(
             players,
             allow_http,
         };
-        let mut result = play::scripted_with(request, &load, &stage, &assets_failed, stores)?;
+        let mut result = play::scripted_with(request, &load, &stage, &assets_failed, session, persist)?;
         drop(active);
         if let Some(live) = &live {
             close_assets(live, &mut result);
@@ -497,7 +499,8 @@ fn play(
         }
         return Ok(result);
     }
-    let shared = play::shared(load()?, stores, false);
+    let identity = session.as_ref().and_then(|run| run.appearance(&player.name, player.user_id));
+    let shared = play::shared(load()?, session.map(|s| s.run), false);
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.clone();
@@ -505,9 +508,13 @@ fn play(
         settings.player_name = player.name.clone();
         settings.user_id = player.user_id;
     }
+    let seed = play::initial_data(&datastores, !persist)?;
     let engine = Engine::start(shared.clone());
     let started = Instant::now();
-    engine.play_with(PlayOptions { local_data: true, datastore_dir: Some(datastores.clone()), ..Default::default() })?;
+    engine.play_with(PlayOptions {
+        identity,
+        ..play::local_data(datastores.clone(), persist, seed.as_ref())
+    })?;
 
     let wrapped = request["probe"].as_str().filter(|p| !p.trim().is_empty()).map(engine::wrap);
     let first = wrapped.as_ref().map(|w| engine.run(&w.code, target, PROBE_CHUNK, Duration::from_secs(30)));
