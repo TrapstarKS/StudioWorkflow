@@ -735,7 +735,7 @@ mod tests {
         let doc = || engine::scratch_copy(&worker.place.as_ref().unwrap().base);
         let res = &mut worker.resources;
         let permit = || Some(Arc::new(Source(true)) as Arc<dyn AssetSource>);
-        let first = res.begin(&file, Some(1), 7, permit()).unwrap();
+        let mut first = res.begin(&file, Some(1), 7, permit()).unwrap();
         assert_eq!(first.session().account, 7);
         assert!(first.fonts.is_some());
         assert!(res.begin(&file, Some(1), 7, permit()).is_err());
@@ -748,7 +748,24 @@ mod tests {
         assert!(Arc::ptr_eq(&first_game.mesh_store(), &first.stores().meshes));
         first_game.stats.lock().time = 14.;
         first_game.settings.lock().player_name = "old player".into();
+
+        // The cached bytes cease to be accessible as soon as the run closes.
+        struct OnDetach(Arc<AssetRun>, mpsc::Sender<bool>);
+        impl FontSource for OnDetach {
+            fn fetch(&self, _: u64) -> Result<FontBytes, FontError> {
+                Err(FontError::Refused("unused".into()))
+            }
+        }
+        impl Drop for OnDetach {
+            fn drop(&mut self) {
+                let font = AssetKey { kind: AssetKind::Font, id: 77 };
+                let _ = self.1.send(self.0.bytes(font).is_some());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        first.fonts = Some(kiu_gui2d::measure::use_font_source(previous, Arc::new(OnDetach(first.run.clone(), tx))));
         drop(first);
+        assert_eq!(rx.try_recv(), Ok(true));
         assert!(old_fonts.fetch(77).is_err());
         assert!(res.begin(&file, Some(1), 0, None).is_err());
         assert!(res.begin(&file, Some(1), 7, None).is_err());
