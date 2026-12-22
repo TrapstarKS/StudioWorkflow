@@ -303,9 +303,10 @@ fn compact_missing(missing: &mut Value) {
 }
 
 fn asset_cutoff(
-    now: Instant, deadline: Instant, asked: Option<Duration>, later_video: bool, previous: Option<&Value>,
+    now: Instant, deadline: Instant, asked: Option<Duration>, video_round: Option<u32>, previous: Option<&Value>,
 ) -> Instant {
     let reserve = Duration::from_millis(250);
+    let later_video = video_round.is_some_and(|round| round > 0);
     let stalled = later_video && previous.is_some_and(|shot| {
         shot["assets_pending"].as_u64().unwrap_or(0) > 0 || shot["ui_pending"].as_u64().unwrap_or(0) > 0
             || shot["fonts_pending"] == true
@@ -410,6 +411,7 @@ impl Session {
             vec![]
         };
         let wait = spec.wait_assets.filter(|_| round == 0);
+        let video_round = video_tick.map(|_| round);
         let video_time = if self.recording.is_some() { time } else { None };
         let frame = self.frames + 1;
         let mut cutoff = None;
@@ -432,7 +434,7 @@ impl Session {
             let init = start.elapsed().as_millis();
             let gpu = self.gpu.as_mut().unwrap();
             let until = *cutoff.get_or_insert_with(|| {
-                asset_cutoff(Instant::now(), self.deadline, wait, video_tick.is_some() && round > 0, self.shots.last())
+                asset_cutoff(Instant::now(), self.deadline, wait, video_round, self.shots.last())
             });
             gpu.begin();
             gpu.guis.collect(doc);
@@ -444,7 +446,7 @@ impl Session {
             } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
                 gpu.viewports(doc, spec.scale.unwrap_or(1.), false);
             }
-            let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, video_tick.is_some());
+            let missing = gpu.world(doc, &cam, size, time.unwrap_or(0.) as f32, until, video_round);
             let build = start.elapsed().as_millis();
             if Instant::now() >= self.deadline {
                 return Err("real_seconds expired building the scene".into());
@@ -887,28 +889,26 @@ impl Gpu {
         lacking.status(&self.meshes, &self.textures, &self.csg)
     }
 
-    /// A cached frame still waits for its missing assets. A denial only changes the report.
-    fn arrived(&mut self, until: Instant) -> bool {
-        if self.lacking.is_empty() {
+    /// Cache hits sample once. A denial only changes the report.
+    fn arrived(&mut self) -> bool {
+        let now = self.generations();
+        if self.lacking.is_empty() || self.settled == now {
             return false;
         }
         let here = self.status.here;
-        let (_, waited) = self.wake.clone().settle(until, || {
-            let now = self.generations();
-            if now != self.settled {
-                self.settled = now;
-                self.status = self.status(&self.lacking);
-            }
-            ((), self.status.coming != 0 && self.status.here == here)
-        });
-        self.waited += waited;
+        self.settled = now;
+        self.status = self.status(&self.lacking);
         self.status.here != here
+    }
+
+    fn cached(&self, key: SceneKey, view: kiu_render::ViewportCull) -> bool {
+        self.installed == Some(key) && self.lacking.view == Some(view)
     }
 
     fn assemble(&mut self, doc: &Doc, view: kiu_render::ViewportCull, until: Instant, video: bool) -> Value {
         let mut key = SceneKey::new(doc, self.made());
         self.items_reused = 0;
-        self.scene_reused = video && self.installed == Some(key) && self.lacking.view == Some(view) && !self.arrived(until);
+        self.scene_reused = video && self.cached(key, view) && !self.arrived();
         self.installed = None;
         if self.scene_reused {
             if self.world.update_items(&self.device, &self.queue, &self.items, &[], &[]) {
@@ -1134,8 +1134,11 @@ impl Gpu {
         self.waited += waited;
     }
 
-    fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant, video: bool) -> Value {
-        self.visible(doc, cam, size, until);
+    fn world(&mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: f32, until: Instant, video_round: Option<u32>) -> Value {
+        let video = video_round.is_some();
+        let view = kiu_render::ViewportCull::for_camera(cam, size);
+        let cached = video_round.is_some_and(|round| round > 0) && self.cached(SceneKey::new(doc, self.made()), view);
+        self.visible(doc, cam, size, if cached { Instant::now() } else { until });
         let faces = scene::sky_faces(&doc.dom);
         let update_sky = self.sky.as_ref() != Some(&faces);
         let mut sky_keys = Vec::new();
@@ -1150,7 +1153,7 @@ impl Gpu {
             sky_keys.sort_unstable();
             sky_keys.dedup();
         }
-        let mut missing = self.assemble(doc, kiu_render::ViewportCull::for_camera(cam, size), until, video);
+        let mut missing = self.assemble(doc, view, until, video);
         self.pose(doc, video);
         let d = &self.device;
         let q = &self.queue;
@@ -1597,17 +1600,20 @@ mod tests {
         let start = Instant::now();
         let after = |ms| start + Duration::from_millis(ms);
         let ample = after(60_000);
-        assert_eq!(asset_cutoff(start, ample, None, false, None), after(1800));
-        assert_eq!(asset_cutoff(start, ample, None, true, None), after(250));
+        assert_eq!(asset_cutoff(start, ample, None, None, None), after(1800));
+        assert_eq!(asset_cutoff(start, ample, None, Some(1), None), after(250));
         for previous in [json!({"ui_pending":2}), json!({"assets_pending":1}), json!({"fonts_pending":true})] {
-            assert_eq!(asset_cutoff(start, ample, None, true, Some(&previous)), after(32));
-            assert_eq!(asset_cutoff(start, ample, None, false, Some(&previous)), after(1800));
+            assert_eq!(asset_cutoff(start, ample, None, Some(1), Some(&previous)), after(32));
+            assert_eq!(asset_cutoff(start, ample, None, None, Some(&previous)), after(1800));
+            assert_eq!(asset_cutoff(start, ample, None, Some(0), Some(&previous)), after(1800));
+            assert_eq!(asset_cutoff(start, after(270), None, Some(8), Some(&previous)), after(20));
         }
         for ms in [500, 2000, 30_000] {
             let wait = Some(Duration::from_millis(ms));
-            assert_eq!(asset_cutoff(start, ample, wait, false, None), after(ms));
-            assert_eq!(asset_cutoff(start, after(400), wait, false, None), after(150));
-            assert_eq!(asset_cutoff(start, after(200), wait, false, None), start);
+            assert_eq!(asset_cutoff(start, ample, wait, None, None), after(ms));
+            assert_eq!(asset_cutoff(start, ample, wait, Some(0), None), after(ms));
+            assert_eq!(asset_cutoff(start, after(400), wait, None, None), after(150));
+            assert_eq!(asset_cutoff(start, after(200), wait, None, None), start);
         }
     }
 
