@@ -721,6 +721,11 @@ fn fitting<'a>(items: impl Iterator<Item = &'a scene::NeedItem>) -> usize {
     ).count()
 }
 
+fn session_gui(cache: &std::path::Path, textures: &Arc<kiu_texture::TextureStore>) -> kiu_gui2d::GuiRenderer {
+    let images = kiu_gui2d::ImageStore::new(cache.join("images"), Some(textures.clone()));
+    kiu_gui2d::GuiRenderer::with_images(images)
+}
+
 struct Gpu {
     generation: Arc<kiu_render::HeadlessGpu>,
     manifest: Option<scene::Manifest>,
@@ -780,14 +785,8 @@ impl Gpu {
         let meshes = stores.map(|s| s.meshes.clone())
             .or_else(|| shared.map(|s| s.mesh_store()))
             .unwrap_or_else(|| Arc::new(kiu_mesh::MeshStore::new(cache.join("meshes"))));
-        let images = kiu_gui2d::ImageStore::new(cache.join("images"), Some(textures.clone()));
-        let mut gui = kiu_gui2d::GuiRenderer::with_images(images);
-        let guis = {
-            static CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = CREATION.lock().unwrap_or_else(|e| e.into_inner());
-            kiu_gui2d::set_texture_store(textures.clone());
-            kiu_render::world_gui::WorldGuis::new(&device)
-        };
+        let mut gui = session_gui(cache, &textures);
+        let guis = kiu_render::world_gui::WorldGuis::with_images(&device, gui.images().clone());
         gui.set_device_insets(insets);
         let csg = stores.map(|s| s.csg.clone())
             .or_else(|| shared.map(|s| s.csg_store()))
@@ -1556,6 +1555,25 @@ mod tests {
         // A crop away from the icon names none.
         let corner = Shot::parse(&json!({"region":[400, 250, 100, 100]})).unwrap();
         assert!(named(&ctx, &mut hud, &doc, container, &corner).is_empty());
+    }
+
+    #[test]
+    fn opening_a_second_play_cannot_replace_the_first_hud_store() {
+        use kiu_engine::assets::{AssetBudget, AssetScope, AssetStores};
+        let cache = std::env::temp_dir();
+        let open = |account_id| {
+            let scope = AssetScope { workspace: [1; 32], account_id, place_id: 0, universe_id: 0 };
+            let budget = AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 };
+            let stores = AssetStores::new(scope, cache.clone(), budget);
+            let gui = session_gui(&cache, &stores.textures);
+            (stores, gui)
+        };
+        let (first, a) = open(1);
+        let (second, b) = open(2);
+        assert!(Arc::ptr_eq(a.images().textures().unwrap(), &first.textures));
+        assert!(Arc::ptr_eq(b.images().textures().unwrap(), &second.textures));
+        assert!(!Arc::ptr_eq(&first.textures, &second.textures));
+        assert!(!Arc::ptr_eq(a.images(), b.images()));
     }
 
     #[test]
