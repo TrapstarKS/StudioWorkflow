@@ -477,8 +477,22 @@ pub(super) fn hud_images(doc: &Doc, root: Ref) -> Vec<u64> {
     ids.into_iter().collect()
 }
 
-/// The asset images the HUD draws inside `region`, by id, with the object showing each.
+/// The asset images the HUD asks for inside `region`, by id, with the object showing each.
 pub(super) fn shown_images(doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rect) -> BTreeMap<u64, Ref> {
+    images_in(doc, absolute, region, None)
+}
+
+/// The same once the HUD is painted. An object painted with another image, as a button under the mouse can be, does
+/// not lack its own.
+pub(super) fn painted_images(
+    doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rect, painted: &HashMap<Ref, kiu_gui2d::ShownImage>,
+) -> BTreeMap<u64, Ref> {
+    images_in(doc, absolute, region, Some(painted))
+}
+
+fn images_in(
+    doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rect, painted: Option<&HashMap<Ref, kiu_gui2d::ShownImage>>,
+) -> BTreeMap<u64, Ref> {
     let mut shown = BTreeMap::new();
     for (&r, &bounds) in absolute {
         let part = bounds.intersect(region);
@@ -486,6 +500,13 @@ pub(super) fn shown_images(doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rec
             continue;
         }
         let Some(id) = image_id(doc, r) else { continue };
+        // Before the ids are told apart: another object can lack the same image.
+        if let Some(painted) = painted {
+            let Some(image) = painted.get(&r) else { continue };
+            if image.drawn.is_some_and(|drawn| drawn != kiu_gui2d::ImageOf::Asset(id)) {
+                continue;
+            }
+        }
         if flag(doc, r, "Visible") == Some(false)
             || matches!(doc.get_prop(r, "ImageTransparency"), Some(Variant::Float32(t)) if t >= 1.)
         {
@@ -705,8 +726,8 @@ fn substitute(text: &str) -> String {
     if name && !has_key(text) { text.into() } else { REDACTED.into() }
 }
 
-/// Rows for what the interface asks for and is not drawn with, and how many more were left out. An asset image that
-/// `fate` does not have here is told among the assets of the place instead.
+/// Rows for what the interface asks for and is not drawn with, and how many more were left out. An asset image of the
+/// HUD that `fate` does not have here is in `missing_visible` instead. One of a GUI of the world is only here.
 pub(super) fn missing_ui(
     doc: &Doc, undrawn: Vec<kiu_gui2d::Undrawn>, fate: impl Fn(u64) -> Fate,
 ) -> (Vec<Value>, usize) {
@@ -719,7 +740,8 @@ pub(super) fn missing_ui(
             UndrawnKind::Font => "font",
             UndrawnKind::Video => "video",
         };
-        if kind == "image" && image_id(doc, lost.owner).is_some_and(|id| fate(id) != Fate::Here) {
+        let in_world = doc.is_a(lost.screen, "SurfaceGui") || doc.is_a(lost.screen, "BillboardGui");
+        if kind == "image" && !in_world && image_id(doc, lost.owner).is_some_and(|id| fate(id) != Fate::Here) {
             continue;
         }
         if rows.len() >= MAX_ROWS {
@@ -780,6 +802,69 @@ mod tests {
         let many = vec![lost(UndrawnKind::Image, "picture.png", face, "not the address of an image"); MAX_ROWS + 3];
         let (rows, omitted) = missing_ui(&doc, many, |_| Fate::Here);
         assert_eq!((rows.len(), omitted), (MAX_ROWS, 3));
+    }
+
+    #[test]
+    fn an_image_a_gui_of_the_world_lacks_is_told_with_its_object() {
+        use kiu_core::InstanceBuilder;
+        use kiu_gui2d::{Undrawn, UndrawnKind};
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        // The three ask for the same image: `missing_visible` tells only of the one of the HUD.
+        let guis = [("ScreenGui", "Hud"), ("SurfaceGui", "Sign"), ("BillboardGui", "Tag")].map(|(class, name)| {
+            let gui = doc.insert_builder(InstanceBuilder::new(class).with_name(name), root);
+            let asset = Variant::Content(rbx_types::Content::from_uri("rbxassetid://15"));
+            let icon = InstanceBuilder::new("ImageLabel").with_name("Icon").with_property("ImageContent", asset);
+            (gui, doc.insert_builder(icon, gui))
+        });
+        for (fate, reason) in [(Fate::Lost("http_403".into()), "HTTP 403"), (Fate::Coming, "still loading")] {
+            let undrawn = guis.iter().map(|&(screen, owner)| Undrawn {
+                kind: UndrawnKind::Image, asked: "rbxassetid://15".into(), owner, screen, others: 0, reason: reason.into(),
+                drawn: None,
+            }).collect();
+            let (rows, omitted) = missing_ui(&doc, undrawn, |_| fate.clone());
+            assert_eq!(rows, [
+                json!({"kind":"image", "asked":"rbxassetid://15", "screen":"Sign", "where":"Sign.Icon", "reason":reason}),
+                json!({"kind":"image", "asked":"rbxassetid://15", "screen":"Tag", "where":"Tag.Icon", "reason":reason}),
+            ]);
+            assert_eq!(omitted, 0);
+        }
+    }
+
+    #[test]
+    fn a_button_painted_with_another_image_does_not_lack_its_own() {
+        use kiu_core::InstanceBuilder;
+        use kiu_gui2d::{ImageOf, ShownImage};
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
+        let [button, label] = [("ImageButton", "Buy"), ("ImageLabel", "Icon")].map(|(class, name)| {
+            let asset = Variant::Content(rbx_types::Content::from_uri("rbxassetid://7"));
+            doc.insert_builder(InstanceBuilder::new(class).with_name(name).with_property("ImageContent", asset), gui)
+        });
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 100.));
+        let image = |wanted: u64, drawn: Option<ImageOf>| ShownImage {
+            wanted: ImageOf::Asset(wanted), drawn, coming: Vec::new(),
+        };
+        // The images the picture answers for, with the object told of when the store does not have one.
+        let asked = |painted: &[(Ref, ShownImage)]| {
+            let absolute: HashMap<Ref, Rect> = painted.iter().map(|(r, _)| (*r, area)).collect();
+            let painted: HashMap<Ref, ShownImage> = painted.iter().cloned().collect();
+            painted_images(&doc, &absolute, area, &painted)
+        };
+        let hovered = (button, image(8, Some(ImageOf::Asset(8))));
+        assert!(asked(std::slice::from_ref(&hovered)).is_empty());
+        assert!(asked(&[(button, image(8, Some(ImageOf::Other)))]).is_empty());
+        // Another object that needs the image still counts, whichever comes first.
+        assert_eq!(asked(&[hovered, (label, image(7, None))]), BTreeMap::from([(7, label)]));
+        // With nothing painted, or its own image or what stands in for it, the button answers for its own.
+        let own = BTreeMap::from([(7, button)]);
+        assert_eq!(asked(&[(button, image(8, None))]), own);
+        assert_eq!(asked(&[(button, image(8, Some(ImageOf::Asset(7))))]), own);
+        // Before anything is painted, the image is still named to be asked for. One never painted lacks nothing.
+        let absolute = HashMap::from([(button, area)]);
+        assert_eq!(shown_images(&doc, &absolute, area), own);
+        assert!(painted_images(&doc, &absolute, area, &HashMap::new()).is_empty());
     }
 
     #[test]

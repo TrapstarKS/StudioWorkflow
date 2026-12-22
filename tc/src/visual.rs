@@ -1332,7 +1332,7 @@ impl Gpu {
         let (missing_visible, omitted, hud_assets) = if containers.is_empty() {
             (Vec::new(), 0, assets::Status::default())
         } else {
-            let shown = assets::shown_images(doc, &absolute, points(region, scale));
+            let shown = assets::painted_images(doc, &absolute, points(region, scale), self.gui.shown_images());
             assets::missing_visible(doc, &shown, &self.textures)
         };
         let d = self.generation.device();
