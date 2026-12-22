@@ -2,7 +2,7 @@
 use super::{Doc, Path, PathBuf, Value, api_diagnostics, engine, io, json, overlay, paths, play, simulated_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, Write};
 use std::time::{Duration, Instant};
 
 const MAX_INPUT: u64 = 8 << 20;
@@ -281,39 +281,44 @@ fn clean(result: &Value) -> bool {
 }
 
 impl Worker {
-    fn load(&mut self, path: &Path, temp: &Path) -> Result<bool, String> {
+    fn load(&mut self, path: &Path) -> Result<bool, String> {
         let error = "cannot read a stable place for --serve";
-        let input = fs::File::open(path).map_err(|_| error)?;
+        let mut input = fs::File::open(path).map_err(|_| error)?;
         let info = input.metadata().map_err(|_| error)?;
         if !info.is_file() || info.len() > MAX_PLACE {
             return Err(error.into());
         }
+        if let Some(place) = &self.place && place.path == path {
+            // Validate the content without allocating a second place-sized buffer.
+            let mut reader = (&mut input).take(info.len() + 1);
+            let mut hash = blake3::Hasher::new();
+            hash.update_reader(&mut reader).map_err(|_| error)?;
+            if reader.limit() != 1 {
+                return Err(error.into());
+            }
+            if hash.finalize() == place.digest {
+                return Ok(true);
+            }
+            input.rewind().map_err(|_| error)?;
+        }
+        self.place = None;
+        self.recent = None;
         let mut bytes = Vec::with_capacity(info.len() as usize);
         input.take(MAX_PLACE + 1).read_to_end(&mut bytes).map_err(|_| error)?;
         if bytes.len() as u64 != info.len() {
             return Err(error.into());
         }
         let digest = blake3::hash(&bytes);
-        if self.place.as_ref().is_some_and(|p| p.path == path && p.digest == digest) {
-            return Ok(true);
-        }
-        self.place = None;
-        self.recent = None;
-        // The parser gets exactly the bytes we hashed, even across a concurrent replacement.
-        let copy = temp.join(if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rbxlx")) {
-            "input.rbxlx"
-        } else {
-            "input.rbxl"
-        });
-        fs::write(&copy, bytes).map_err(|_| error)?;
-        let base = Doc::new(io::load_place(&copy).map_err(|_| error)?);
+        let mut dom = io::read_dom(&bytes).map_err(|_| error)?;
+        io::ensure_services(&mut dom);
+        let base = Doc::new(dom);
         self.place = Some(Place { path: path.to_owned(), digest, base, scripts: None });
         Ok(false)
     }
 
     fn job(&mut self, mut request: Value, temp: &Path) -> Result<Value, String> {
         let file = Path::new(request["file"].as_str().ok_or("file is required")?);
-        let hit = self.load(file, temp)?;
+        let hit = self.load(file)?;
         let place = self.place.as_mut().unwrap();
         let mut reuse = reusable(&request);
         let forced = request["force"] == true;
@@ -427,6 +432,33 @@ fn healthy(result: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_reuses_only_pristine_matching_content() {
+        let dir = super::super::scratch().unwrap();
+        let file = dir.join("input.rbxl");
+        io::save_place(&io::new_place(true), &file).unwrap();
+        let mut worker = Worker::default();
+        assert!(!worker.load(&file).unwrap());
+        let base = &worker.place.as_ref().unwrap().base;
+        let mut first = engine::scratch_copy(base);
+        let workspace = first.service("Workspace").unwrap();
+        first.set_name(workspace, "mutated");
+        assert_eq!(first.dom.get_by_ref(workspace).unwrap().name, "mutated");
+        assert!(worker.load(&file).unwrap());
+        let second = engine::scratch_copy(&worker.place.as_ref().unwrap().base);
+        let workspace = second.service("Workspace").unwrap();
+        assert_ne!(second.dom.get_by_ref(workspace).unwrap().name, "mutated");
+        worker.recent = Some(Recent { key: blake3::hash(b""), at: Instant::now(), report: json!({}) });
+        io::save_place(&io::new_place(false), &file).unwrap();
+        assert!(!worker.load(&file).unwrap());
+        assert!(worker.recent.is_none());
+        let mut changed = fs::read(&file).unwrap();
+        changed[0] = 0;
+        fs::write(&file, changed).unwrap();
+        assert!(worker.load(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn no_account_or_mutable_store_can_enter_a_worker() {
