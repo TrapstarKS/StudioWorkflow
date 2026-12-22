@@ -166,21 +166,23 @@ def held_back(workspace):
 
 
 def _start(workspace):
-    """(running, reason). One launcher across processes when the supervisor offers it."""
+    """("running", "starting" or "stopped", reason). One launcher across processes when the supervisor offers it."""
     from . import installation, supervisor
     elect = getattr(supervisor, "ensure_bridge", None)
     if elect is not None:
         answer = elect(workspace, timeout=START_SECONDS)
-        return answer.get("ok") is True, str(answer.get("reason") or answer.get("state") or "no answer")
+        state = "running" if answer.get("ok") is True else "starting" if answer.get("state") == "starting" else "stopped"
+        return state, str(answer.get("reason") or answer.get("state") or "no answer")
     # A supervisor that runs restarts its own bridge.
     if not installation._supervisor_running(workspace):
         installation._start_direct(workspace)
     deadline = time.monotonic() + START_SECONDS
     while time.monotonic() < deadline:
         if installation.bridge_health(workspace, 1) is not None:
-            return True, None
+            return "running", None
         time.sleep(0.1)
-    return False, f"no answer within {START_SECONDS:g} s"
+    alive = bridge_ports.bridge_locked(workspace) or installation._supervisor_running(workspace)
+    return "starting" if alive else "stopped", f"no answer within {START_SECONDS:g} s"
 
 
 def due(workspace):
@@ -203,13 +205,18 @@ def ensure(workspace):
                 watch.until = time.monotonic() + RUNNING_SECONDS
                 return None
             reason = held_back(workspace)
-            running = False
+            state = "stopped"
             if reason is None:
-                running, reason = _start(workspace)
+                state, reason = _start(workspace)
         except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
-            running, reason = False, type(error).__name__
+            state, reason = "stopped", type(error).__name__
         now = time.monotonic()
-        if running:
+        if state == "starting":
+            watch.started, watch.until = now, now + RUNNING_SECONDS
+            watch.answer = {"state": "starting", "note": "The sync bridge had stopped and is starting again. Nothing was "
+                                                         "resent. Call again in a few seconds."}
+            return watch.answer
+        if state == "running":
             watch.started, watch.until = now, now + RUNNING_SECONDS
             return {"state": "restarted", "note": "The sync bridge had stopped and was started again. Nothing was resent."}
         watch.until = now + FAILED_SECONDS

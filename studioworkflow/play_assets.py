@@ -317,6 +317,11 @@ def add_summary(result, *, capture=False):
             reasons |= sum((row[2] for row in totals), Counter())
         ready = access["authorized"] if access else "?"
         requested = ready + pending + refused if access else "?"
+    # Raw reports count unsuccessful attempts. The headline separates recoverable
+    # items from refusals, without changing the evidence used by retry_assets.
+    retryable = min(refused, sum(reasons[key] for key in RETRYABLE))
+    pending += retryable
+    refused -= retryable
     main = min(reasons, key=lambda key: (-reasons[key], key)) if reasons else (
         "unknown" if refused else "pending" if pending else "none")
     label = main.replace("_", " ").replace("http ", "HTTP ")

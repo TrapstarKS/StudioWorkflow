@@ -2777,7 +2777,8 @@ def tool_undo(game, a):
 
 def tool_delete_instance(game, a):
     # Asked for every time, also for an instance this session created: the server cannot tell whose it is.
-    require_confirm(a, "Deleting replicates to every collaborator (undo works only while this observer stays connected).")
+    require_confirm(a, "Deleting replicates to every collaborator. Undo works only while this observer stays connected. "
+                       "Without an observer it acts on the open Studio window, where only Ctrl+Z there undoes it.")
     return edit_instances(game, a, "delete", path=a.get("path"))
 
 
@@ -2789,7 +2790,8 @@ def tool_live_luau(game, a):
     if not read_only:
         require_confirm(a, "The code runs on the live Team Create DataModel and its changes replicate to every "
                            "collaborator (undo reverts them while this observer stays connected); read_only=true "
-                           "runs it on a scratch copy instead.")
+                           "runs it on a scratch copy instead. Without an observer it runs in the open Studio window, "
+                           "where undo does not reach and timeout is not used.")
     result = edit_instances(game, a, "run", code=code, read_only=read_only, timeout=a.get("timeout"))
     if read_only and isinstance(result, dict) and result.get("read_only") is not True:
         said = result.get("note")

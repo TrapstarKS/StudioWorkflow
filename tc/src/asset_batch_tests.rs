@@ -517,6 +517,27 @@ fn live_warmup_waits_for_service_limits_and_retries_the_missing_items() {
 }
 
 #[test]
+fn warmup_retries_the_place_check_without_resending_the_initial_batch() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), |items, call| {
+        if items[0]["placeId"].is_null() {
+            (200, Value::Array(items.iter().map(|item| error(item, 403)).collect()))
+        } else {
+            success(items, call)
+        }
+    });
+    broker.direct = true;
+    broker.rest = Rest::All;
+    broker.scope.assets.retain(|id, _| *id <= 2);
+    *held(&broker.source.context_errors) = vec![SLOW, UNSURE, LIMITED];
+    broker.warm(Duration::from_secs(10));
+    assert_eq!(broker.access(true).failed, 0);
+    assert_eq!(broker.access(true).contexts, [2, 2]);
+    assert_eq!(held(&broker.source.posts).len(), 2);
+    assert_eq!(broker.source.bodies.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn a_batch_level_forbidden_response_does_not_deny_any_id() {
     let root = Folder::new();
     let mut broker = root.open(7, Some(9), |items, call| {

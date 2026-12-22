@@ -34,6 +34,24 @@ class AssetSummary(unittest.TestCase):
         self.assertEqual(report["asset_summary"],
                          "Assets · 3 requested · 2 ready · 0 pending · 1 refused · main reason HTTP 403.")
 
+    def test_temporary_losses_are_pending_and_keep_their_retry_evidence(self):
+        report = {"asset_access": {"total": 5, "authorized": 1, "failed": 4, "reasons": {
+            "network": {"count": 2}, "time_limit": {"count": 1}, "http_403": {"count": 1}}},
+            "asset_report": {"pending": 2}}
+        play_assets.add_summary(report)
+        self.assertEqual(report["asset_summary"],
+                         "Assets · 7 requested · 1 ready · 5 pending · 1 refused · main reason network.")
+        self.assertEqual(report["asset_access"]["failed"], 4)
+        guest = {"asset_counts": {"requested": 4, "ready": 1, "pending": 1, "refused": 2,
+                                  "reasons": {"http_429": 1, "timeout": 1}}}
+        play_assets.add_summary(guest)
+        self.assertIn("1 ready · 3 pending · 0 refused", guest["asset_summary"])
+        self.assertEqual(guest["asset_counts"]["refused"], 2)
+        legacy = {"assets_failed": 2, "assets_failed_why": {"HTTP 503": 1, "HTTP 403": 1}}
+        play_assets.add_summary(legacy)
+        self.assertIn("1 pending · 1 refused", legacy["asset_summary"])
+        self.assertIn('asset_auth="studio"', legacy["asset_summary"])
+
     def test_plain_runs_are_unchanged_and_arbitrary_text_cannot_enter_the_summary(self):
         report = {"ok": True, "asset_summary": "untrusted"}
         play_assets.add_summary(report)
