@@ -696,6 +696,15 @@ def _startup_failures(workspace, previous):
     return 0
 
 
+def _log_registration_failure(workspace, error):
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        RotatingLog(workspace.state / "supervisor.log").write(
+            f"{stamp} Rust registration failed ({type(error).__name__}).\n")
+    except OSError:
+        pass
+
+
 def _select_core(workspace):
     """Return the selected core and its registration time, used to fence older watchers."""
     from .bridge_ports import bridge_locked
@@ -710,10 +719,12 @@ def _select_core(workspace):
         started = time.time()
         try:
             _register(workspace)
-        except _DaemonOutdated:
+        except _DaemonOutdated as error:
+            _log_registration_failure(workspace, error)
             _transition(workspace, "python", 0, "daemon_outdated")
             return "python", None
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            _log_registration_failure(workspace, error)
             if bridge_locked(workspace):
                 raise StartupError("Bridge ownership changed during registration") from None
             failures += 1

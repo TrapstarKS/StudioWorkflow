@@ -56,6 +56,17 @@ class Selection(Fixture):
             with self.assertRaisesRegex(ValueError, "core"):
                 config.validate_config(dict(self.ws.config, core=bad))
 
+    def test_error_type_only_and_an_unwritable_log_cannot_block_recovery(self):
+        with patch.object(supervisor, "_register", side_effect=ConnectionError("private detail")), \
+                patch.object(supervisor, "_run_python") as python:
+            supervisor.run(self.ws)
+            log = (self.ws.state / "supervisor.log").read_text(encoding="utf-8")
+            self.assertEqual(log.count("ConnectionError"), 3)
+            self.assertNotIn("private detail", log)
+            with patch.object(supervisor.RotatingLog, "write", side_effect=PermissionError()):
+                supervisor.run(self.workspace("no-log"))
+            self.assertEqual(python.call_count, 2)
+
     def test_three_failures_fall_back_once_and_report_why(self):
         with patch.object(supervisor, "_register", side_effect=OSError()) as register, \
                 patch.object(supervisor, "_run_python", return_value=True) as python:
