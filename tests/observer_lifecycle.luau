@@ -15,6 +15,7 @@ local plugin = fixture.plugin
 local _G = fixture.globals
 local os = { clock = function() return fixture.now end }
 local warn = function(message) table.insert(fixture.warnings, message) end
+local Enum = { HashAlgorithm = { Sha256 = "sha256" } }
 local __WORKFLOW_CONFIGURATION__ = fixture.configuration
 ]] .. observer)
 
@@ -35,6 +36,7 @@ local function newFixture()
         warnings = {},
         operations = {},
         operationChunks = {},
+        history = {},
         results = {},
         mirror = {},
         staging = {},
@@ -394,9 +396,25 @@ local function newFixture()
         if endpoint == "/snapshot/start" then
             fixture.complete = false
             fixture.staging = {}
+        elseif endpoint == "/snapshot/manifest" then
+            response.missing = {}
+
+            for _, entry in payload.entries do
+                assert(entry.source == nil and #entry.sha256 == 64)
+                local source = fixture.history[entry.sha256]
+
+                if source then
+                    local record = table.clone(entry)
+                    record.source = source
+                    fixture.staging[entry.path] = record
+                else
+                    table.insert(response.missing, entry.path)
+                end
+            end
         elseif endpoint == "/snapshot/batch" then
             for _, record in payload.scripts do
                 fixture.staging[record.path] = record
+                fixture.history[serde.hash("sha256", record.source)] = record.source
             end
         elseif endpoint == "/snapshot/finish" then
             fixture.mirror = fixture.staging
@@ -537,6 +555,16 @@ local function newFixture()
 
     local services = {
         HttpService = http,
+        EncodingService = {
+            ComputeStringHash = function(_, input, algorithm)
+                assert(algorithm == "sha256")
+
+                -- Roblox returns the 32 bytes, not their hex form.
+                return (string.gsub(serde.hash("sha256", input), "%x%x", function(pair)
+                    return string.char(tonumber(pair, 16))
+                end))
+            end,
+        },
         RunService = { IsEdit = function() return fixture.runEdit end },
         StudioTestService = fixture.studio,
         ScriptEditorService = editor,
@@ -1596,6 +1624,53 @@ test("a bridge that does not offer batches is asked for one operation at a time"
     for _, request in fixture.requests do
         assert(request.payload.operation_limit == nil)
     end
+end)
+
+local function sentSources(fixture, from)
+    local paths = {}
+
+    for index = from, #fixture.requests do
+        local request = fixture.requests[index]
+
+        if request.endpoint == "/snapshot/batch" then
+            for _, record in request.payload.scripts do
+                table.insert(paths, record.path)
+            end
+        end
+    end
+
+    table.sort(paths)
+    return table.concat(paths, " ")
+end
+
+test("a new snapshot sends only the sources the bridge never saw", function(fixture)
+    fixture:add("Second", "return 'second'")
+    fixture.responseHook = function(endpoint, payload, response)
+        if endpoint == "/snapshot/start" then
+            assert(table.find(payload.capabilities, "manifest"))
+            response.capabilities = { "manifest" }
+        end
+    end
+    fixture:start()
+    fixture:advance(1)
+    assert(sentSources(fixture, 1) == "ReplicatedStorage/Example.luau ReplicatedStorage/Second.luau")
+    local from = #fixture.requests + 1
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setSource(fixture.script, "return 'play'")
+    fixture:setMode(true)
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/manifest") == 2 and fixture:count("/snapshot/finish") == 2)
+    assert(sentSources(fixture, from) == "ReplicatedStorage/Example.luau")
+    assert(fixture.mirror["ReplicatedStorage/Example.luau"].source == "return 'play'")
+    assert(fixture.mirror["ReplicatedStorage/Second.luau"].source == "return 'second'")
+end)
+
+test("a bridge that does not offer the manifest receives every source", function(fixture)
+    fixture:start()
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/manifest") == 0)
+    assert(sentSources(fixture, 1) == "ReplicatedStorage/Example.luau")
 end)
 
 print("Observer lifecycle: " .. tostring(passed) .. " scenarios passed")

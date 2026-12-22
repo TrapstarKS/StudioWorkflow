@@ -1780,7 +1780,8 @@ class Workspace(LiveSync):
                     ))
                 return body
 
-            if mode != "Edit" and endpoint in ("/snapshot/start", "/snapshot/batch", "/snapshot/finish", "/changes", "/record/chunk"):
+            if mode != "Edit" and endpoint in ("/snapshot/start", "/snapshot/manifest", "/snapshot/batch", "/snapshot/finish",
+                                               "/changes", "/record/chunk"):
                 raise ValueError("Source inventory requires Edit mode")
             if endpoint == "/snapshot/start":
                 count = payload["count"]
@@ -1871,13 +1872,15 @@ class Workspace(LiveSync):
                 raise ValueError("Observer session ended. Start a fresh session")
             connection.execute("UPDATE sessions SET heartbeat=?, mode=? WHERE place=?",
                                (time.time(), payload.get("mode", "Edit"), place))
-            if current["expected"] < 0 and endpoint in ("/snapshot/batch", "/snapshot/finish", "/record/chunk", "/changes"):
+            if current["expected"] < 0 and endpoint in ("/snapshot/manifest", "/snapshot/batch", "/snapshot/finish",
+                                                        "/record/chunk", "/changes"):
                 raise ValueError("Observer must start a new complete snapshot")
-            snapshot_request = endpoint in ("/snapshot/batch", "/snapshot/finish") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch")
+            snapshot_request = endpoint in ("/snapshot/manifest", "/snapshot/batch", "/snapshot/finish") or (endpoint == "/record/chunk" and payload.get("endpoint") == "/snapshot/batch")
             if snapshot_request and current["snapshot_id"] != snapshot_id:
                 raise ValueError("Stale snapshot identity; batch not activated")
             if snapshot_request and current["complete"]:
-                return reply({"ok": True, "scripts": current["expected"], "complete": True})
+                answer = {"ok": True, "scripts": current["expected"], "complete": True}
+                return reply(dict(answer, missing=[]) if endpoint == "/snapshot/manifest" else answer)
             if endpoint == "/record/chunk":
                 position, total = payload["position"], payload["total"]
                 target = payload["endpoint"]
@@ -1909,6 +1912,10 @@ class Workspace(LiveSync):
                         self.apply_changes(connection, place, [raw])
                     connection.execute("DELETE FROM chunks WHERE place=? AND session=? AND transfer=?", transfer)
                 return reply({"ok": True, "received": received})
+            if endpoint == "/snapshot/manifest":
+                if "manifest" not in self.session_capabilities(current):
+                    raise ValueError("Manifest was not negotiated")
+                return reply({"ok": True, "missing": self._stage_manifest(connection, place, session_id, payload["entries"])})
             if endpoint == "/snapshot/batch":
                 for raw in payload["scripts"]:
                     record = self.normalize(raw)
@@ -1925,8 +1932,8 @@ class Workspace(LiveSync):
                     raise ValueError(f"Incomplete snapshot: {received} / {current['expected']}")
                 with closing(connection.execute("SELECT record FROM staging WHERE place=? AND session=?",
                                                 (place, session_id))) as rows:
-                    normalized = self.validate_records(connection, place, (json.loads(row["record"]) for row in rows),
-                                                       snapshot=True)
+                    normalized = self.validate_records(
+                        connection, place, (self._staged_record(connection, row["record"]) for row in rows), snapshot=True)
                 paths = {record["path"] for record in normalized}
                 removed = [row["path"] for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))
                            if row["path"] not in paths]
@@ -2063,6 +2070,35 @@ class Workspace(LiveSync):
                     connection.execute("DELETE FROM package_chunks WHERE id=?", (export["id"],))
                 return reply({"ok": True, "received": received})
             raise ValueError("Unknown endpoint")
+
+    def _stage_manifest(self, connection, place, session, entries):
+        """Stages scripts by the hash of their source and returns the paths whose source was never seen here."""
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise ValueError("Invalid snapshot manifest")
+        missing = []
+        for entry in entries:
+            source_hash = entry.get("sha256")
+            if "source" in entry or not isinstance(source_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", source_hash):
+                raise ValueError("Invalid snapshot manifest")
+            record = self.normalize(dict(entry, source=""))
+            del record["source"]
+            connection.execute("INSERT OR REPLACE INTO staging VALUES(?,?,?,?)",
+                               (place, session, record["path"], json.dumps(dict(record, source_sha256=source_hash))))
+            if not connection.execute("SELECT 1 FROM history WHERE hash=?", (source_hash,)).fetchone():
+                missing.append(entry["path"])
+        return missing
+
+    @staticmethod
+    def _staged_record(connection, text):
+        """A staged record with its source, which a manifest entry leaves in the history."""
+        record = json.loads(text)
+        source_hash = record.pop("source_sha256", None)
+        if source_hash is not None:
+            row = connection.execute("SELECT source FROM history WHERE hash=?", (source_hash,)).fetchone()
+            if not row:
+                raise ValueError("Incomplete snapshot: the source of " + record["path"] + " was not sent")
+            record["source"] = row["source"]
+        return record
 
     def _hand_out(self, connection, place, current, payload, durable):
         """The queued operations this heartbeat takes, in order and recorded as delivered, and the reasons

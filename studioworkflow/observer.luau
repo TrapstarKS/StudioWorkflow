@@ -17,6 +17,7 @@ local INVENTORY_SLICE_SECONDS = 0.005
 local INVENTORY_YIELD_LIMIT_SECONDS = 3
 local CAPABILITIES = { "operation_batch", "poll" }
 local OPERATION_BATCH = 16
+local MANIFEST_BYTES = 400000
 local POLL_SECONDS = 6
 -- Checked once a second, so with a poll open a heartbeat leaves every two seconds.
 local POLLED_HEARTBEAT_SECONDS = 1.5
@@ -189,6 +190,27 @@ local allowedRoots = {
 
 local function canEdit()
     return RunService:IsEdit() and StudioTestService.EditModeActive
+end
+
+local EncodingService
+
+-- The hash the bridge keeps for every source: SHA-256 of its UTF-8 bytes, in lowercase hex.
+local function sourceHash(source)
+    local bytes = EncodingService:ComputeStringHash(source, Enum.HashAlgorithm.Sha256)
+
+    return (string.gsub(bytes, ".", function(byte)
+        return string.format("%02x", string.byte(byte))
+    end))
+end
+
+-- The manifest is offered only when this Studio gives the published SHA-256 of "abc".
+local hashes, sample = pcall(function()
+    EncodingService = game:GetService("EncodingService")
+    return sourceHash("abc")
+end)
+
+if hashes and sample == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" then
+    table.insert(CAPABILITIES, 1, "manifest")
 end
 
 local lastEditing = canEdit()
@@ -912,6 +934,64 @@ local function sendBatches(endpoint, records, expectedEpoch, snapshotId)
     end
 end
 
+-- Sends the hash of every source and returns the records whose source the bridge does not have.
+local function sendManifest(records, expectedEpoch, snapshotId)
+    local recordsByPath = {}
+    local missing = {}
+    local entries = {}
+    local bytes = 0
+    local sliceStarted = os.clock()
+
+    local function send()
+        local response = post("/snapshot/manifest", { entries = entries, snapshot_id = snapshotId }, expectedEpoch, true)
+
+        if typeof(response.missing) ~= "table" then
+            error("Studio workflow: invalid manifest response")
+        end
+
+        for _, path in response.missing do
+            local record = recordsByPath[path]
+
+            if not record then
+                error("Studio workflow: invalid manifest response")
+            end
+
+            table.insert(missing, record)
+        end
+
+        entries = {}
+        bytes = 0
+        sliceStarted = os.clock()
+    end
+
+    for _, record in records do
+        local entry = {
+            path = record.path,
+            instance_path = record.instance_path,
+            sync_status = record.sync_status,
+            metadata = record.metadata,
+            sha256 = sourceHash(record.source),
+        }
+        recordsByPath[record.path] = record
+        table.insert(entries, entry)
+        bytes += #HttpService:JSONEncode(entry) + 1
+
+        if bytes > MANIFEST_BYTES then
+            send()
+        elseif os.clock() - sliceStarted >= INVENTORY_SLICE_SECONDS then
+            task.wait()
+            checkEpoch(expectedEpoch, true)
+            sliceStarted = os.clock()
+        end
+    end
+
+    if #entries > 0 then
+        send()
+    end
+
+    return missing
+end
+
 local function fullSnapshot(expectedEpoch)
     checkEpoch(expectedEpoch, true)
     local records = {}
@@ -953,6 +1033,10 @@ local function fullSnapshot(expectedEpoch)
             error(incompleteSnapshot, 0)
         end
     end
+    if accepted.manifest then
+        records = sendManifest(records, expectedEpoch, snapshotId)
+    end
+
     sendBatches("/snapshot/batch", records, expectedEpoch, snapshotId)
     post("/snapshot/finish", { snapshot_id = snapshotId }, expectedEpoch, true)
 
