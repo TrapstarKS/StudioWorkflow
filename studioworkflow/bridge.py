@@ -2671,8 +2671,6 @@ class Workspace(LiveSync):
             # Whoever queued it: without this link a refused write would look like one never sent.
             connection.execute("UPDATE deferred_edits SET operation_id=? WHERE place=? AND path=?",
                                (operation, place, path))
-        with self.lock:
-            self.wakeup_generation += 1
         return {"id": operation, "state": "queued"}
 
     def defer_apply(self, place, path):
