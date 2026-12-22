@@ -431,7 +431,7 @@ impl Session {
         let video_round = video_tick.map(|_| round);
         let video_time = if self.recording.is_some() { time } else { None };
         let frame = self.frames + 1;
-        let mut cutoff = None;
+        let until = asset_cutoff(start, self.deadline, wait, video_round, self.shots.last());
         let mut retried = false;
         if self.gpu.as_ref().is_some_and(|gpu| gpu.generation.is_lost()) {
             self.gpu = None;
@@ -450,9 +450,6 @@ impl Session {
             }
             let init = start.elapsed().as_millis();
             let gpu = self.gpu.as_mut().unwrap();
-            let until = *cutoff.get_or_insert_with(|| {
-                asset_cutoff(Instant::now(), self.deadline, wait, video_round, self.shots.last())
-            });
             gpu.begin();
             gpu.guis.collect(doc);
             if gpu.guis.count() > 0 {
