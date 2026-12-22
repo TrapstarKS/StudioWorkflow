@@ -868,11 +868,12 @@ class Workspace(LiveSync):
         connection.execute("UPDATE operations SET state='uncertain',result=? WHERE place=? AND state='delivered'",
                            (json.dumps({"error": reason, "delivery": "uncertain"}), place))
 
-    def _withdraw(self, connection, place, path, reason):
-        """Ends the work queued for one file. Nothing queued was ever handed to Studio."""
+    def _withdraw(self, connection, place, path, reason, unchanged=""):
+        """Ends the work queued for one file. Nothing queued was ever handed to Studio. Source shared from another
+        game stays when `unchanged` is the hash of the file it was queued over."""
         connection.execute("""UPDATE operations SET state='expired',completed_at=?,result=?
-            WHERE place=? AND path=? AND state='queued'""",
-                           (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place, path))
+            WHERE place=? AND path=? AND state='queued' AND local_base_hash IS NOT ?""",
+                           (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place, path, unchanged))
 
     def _outdated(self, connection, row, current):
         """Why work queued before this inventory may no longer go to Studio, or None. The script, the permission
@@ -2903,7 +2904,7 @@ class Workspace(LiveSync):
             blocked = self.package_delivery_block(place, json.loads(record["metadata"])) if record else None
             if blocked:
                 raise ValueError(blocked)
-            self._withdraw(connection, place, path, "Replaced before this edit was sent")
+            self._withdraw(connection, place, path, "Replaced before this edit was sent", digest(local))
             # A write Studio may have received moves the base once it is confirmed, so undoing it is an edit too.
             # The file that shared source found here is not: it only waits for the echo.
             unsettled = connection.execute("""SELECT 1 FROM operations JOIN sessions USING(place,session)

@@ -402,6 +402,25 @@ class QueueDuringPlay(BatchCase):
         self.assertEqual(self.ws.deferred("main"), [])
         self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), shared)
 
+    def test_an_apply_without_a_change_keeps_the_shared_source_in_the_queue(self):
+        for auto_sync in (False, True):
+            with self.subTest(auto_sync=auto_sync):
+                self.setUp()
+                self.ws.config.update(auto_sync=auto_sync)
+                self.open()
+                operation = self.ws.queue_apply("main", FIRST, source="return 'shared'\n")["id"]
+                self.play()
+                self.assertEqual(self.ws.defer_apply("main", FIRST)["state"], "no_local_change")
+                self.back_to_edit()
+                self.assertEqual(self.ws.deliver_deferred(), set())
+                job, = self.fetch(epoch=4)
+                self.assertEqual((job["id"], job["source"]), (operation, "return 'shared'\n"))
+                self.sources[FIRST] = job["source"]
+                self.post("/changes", scripts=[self.script(FIRST)], epoch=4)
+                self.ws.auto_sync()
+                self.assertEqual(self.fetch(epoch=4), [])
+                self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), job["source"])
+
     def packaged(self, path):
         """The same script and source, now under a package another place owns."""
         self.ws.config["package_owner"] = "hub"
