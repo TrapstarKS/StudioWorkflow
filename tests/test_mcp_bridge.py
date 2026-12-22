@@ -117,6 +117,13 @@ class WaitTests(BridgeCase):
         result = self.wait(timeout=0.2)
         self.assertEqual(result["state"], "pending")
 
+    def test_a_new_ready_editor_cannot_confirm_the_previous_inventory(self):
+        self.editor.return_value = edit_owner.View("ready", edit_owner.PLUGIN, ("new", 2, "snap", 1, "b" * 32))
+        self.answers = [{**reply(item("A.luau", "synced")), "inventory_id": "a" * 32}]
+        self.assertEqual(self.wait(timeout=0.2)["state"], "pending")
+        self.answers[0]["inventory_id"] = "b" * 32
+        self.assertEqual(self.wait(timeout=0.2)["state"], "in_sync")
+
     def test_play_answers_at_once(self):
         playing = reply(item("A.luau", "waiting"), state="play")
         # The place entered Play before its first complete inventory.

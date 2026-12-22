@@ -256,6 +256,9 @@ class Wait(LiveCase):
             "path": self.path, "state": "synced", "detail": "", "operation_id": None,
             "local_sha256": digest("return 2\n"), "studio_sha256": digest("return 2\n"), "confirmed": True}])
         self.assertEqual(answer["counts"], {"synced": 1, "waiting": 0, "blocked": 0})
+        with self.ws.connect() as connection:
+            current = connection.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
+        self.assertEqual(answer["inventory_id"], current)
 
     def test_an_echo_between_reads_does_not_confirm_an_undo(self):
         self.open()

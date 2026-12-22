@@ -241,6 +241,8 @@ class LiveSync:
         answer = {"ok": True, "place": place, "done": all(item["state"] in FINAL_FILE_STATES for item in files),
                   "timed_out": False, "elapsed_ms": 0, "state": readiness["state"], "reason": readiness["reason"],
                   "counts": counts, "files": files[:WAIT_PATHS]}
+        if counts["synced"]:
+            answer["inventory_id"] = session["inventory_id"]
         if len(files) > WAIT_PATHS:
             answer["files_omitted"] = len(files) - WAIT_PATHS
         return answer
