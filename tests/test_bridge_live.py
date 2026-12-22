@@ -358,6 +358,16 @@ class Wait(LiveCase):
             with self.subTest(body), self.assertRaises(ValueError):
                 self.ws.wait(body)
 
+    def test_flushing_one_place_does_not_read_another_places_pending_files(self):
+        self.open()
+        self.local("return 2\n")
+        self.ws.auto_sync()
+        with patch.object(self.ws, "work_file", wraps=self.ws.work_file) as work_file:
+            self.ws.wait({"place": "hub", "paths": [self.path], "timeout_seconds": 0})
+            self.assertEqual({call.args[0] for call in work_file.call_args_list}, {"hub"})
+        self.ws.auto_sync(now=time.time() + 2, only=set())
+        self.assertEqual([job["source"] for job in self.post("/heartbeat")["operations"]], ["return 2\n"])
+
     def test_two_places_waiting_at_once_each_get_their_own_answer(self):
         """Each place has its own plugin session; one delivery cannot settle the other."""
         self.open()
