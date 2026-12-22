@@ -1389,7 +1389,8 @@ impl<S: Source> Broker<S> {
     }
 
     fn attempt(&self, id: u64, kind: Option<Kind>, fetch: Fetch, trace: &mut Trace,
-               mut prepared: Option<batch::Row>) -> Checked<(Vec<u8>, bool)> {
+               mut prepared: Option<batch::Row>,
+               follow: &mut dyn FnMut(Kind, &[u8]) -> bool) -> Checked<(Kind, Vec<u8>, bool)> {
         let until = fetch.until;
         const EVICTED: &str = "asset_auth: previously granted entry no longer cached";
         let mut all_hits = true;
@@ -1480,13 +1481,14 @@ impl<S: Source> Broker<S> {
                 }
             }
             drop(live);
-            if delivered.wrapper().is_some() {
+            drop(_turn);
+            if delivered.wrapper().is_some() && follow(delivered, &data) {
                 trace.source = image_id(delivered, &data).filter(|&child| child != id).ok_or(INVALID)?;
                 expected = Some(Kind::Texture);
                 continue;
             }
             self.links(id, delivered, &data);
-            return Ok((data, all_hits));
+            return Ok((delivered, data, all_hits));
         }
     }
 
@@ -1507,14 +1509,15 @@ impl<S: Source> Broker<S> {
     }
 
     fn fetch(&self, id: u64, until: Instant) -> Checked<Vec<u8>> {
-        self.fetch_with(id, Fetch { until, wait: true }, None)
+        self.fetch_with(id, Fetch { until, wait: true }, None, &mut |_, _| true).map(|(_, bytes)| bytes)
     }
 
     fn expected(&self, id: u64) -> Option<Kind> {
         self.scope.assets.get(&id).copied().or_else(|| engine_pack(id).then_some(Kind::TexturePack))
     }
 
-    fn fetch_with(&self, id: u64, fetch: Fetch, prepared: Option<batch::Row>) -> Checked<Vec<u8>> {
+    fn fetch_with(&self, id: u64, fetch: Fetch, prepared: Option<batch::Row>,
+                  follow: &mut dyn FnMut(Kind, &[u8]) -> bool) -> Checked<(Kind, Vec<u8>)> {
         if let Some(error) = self.refusal(id) {
             return Err(error);
         }
@@ -1525,14 +1528,14 @@ impl<S: Source> Broker<S> {
         let _flight = Flight::new(&self.flying, id);
         let mut trace = Trace { source: id, kind, stage: "permission", bytes: 0, tier: self.tier(id) };
         let result = if self.scope.conflicts.contains(&id) { Err(INVALID) }
-            else { self.attempt(id, kind, fetch, &mut trace, prepared) };
+            else { self.attempt(id, kind, fetch, &mut trace, prepared, follow) };
         // A cache hit reserves nothing: it is counted in the tier the asset has now.
         let tier = if trace.bytes == 0 { self.tier(id) } else { trace.tier };
         let error = match result {
-            Ok((data, hit)) => {
-                let kind = trace.kind.or(kind);
-                self.record(id, Outcome { error: None, stage: trace.stage, kind, related: id, hit, tier, bytes: trace.bytes });
-                return Ok(data);
+            Ok((delivered, data, hit)) => {
+                self.record(id, Outcome { error: None, stage: trace.stage, kind: Some(delivered), related: id,
+                    hit, tier, bytes: trace.bytes });
+                return Ok((delivered, data));
             }
             Err(error) => error,
         };
@@ -1565,7 +1568,7 @@ impl<S: Source> Broker<S> {
     // A few assets at a time, in the order given.
     fn each(&self, ids: &[u64], until: Instant) {
         if S::BATCH {
-            self.fetch_batch(ids, Fetch { until, wait: true }, |_, _| true);
+            self.fetch_batch(ids, &[], Fetch { until, wait: true }, |_, _| true);
             return;
         }
         let next = AtomicUsize::new(0);

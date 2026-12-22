@@ -1,0 +1,144 @@
+//! Validate a wearable as data before handing its original bytes to the avatar loader.
+use super::{Kind, numeric_id};
+use kiu_core::{Variant, WeakDom};
+use xml::reader::{EventReader, XmlEvent};
+
+const MAX_ITEMS: usize = 2048;
+
+fn binary(bytes: &[u8]) -> Option<()> {
+    let word = |start| -> Option<usize> {
+        Some(u32::from_le_bytes(bytes.get(start..start + 4)?.try_into().ok()?) as usize)
+    };
+    if !bytes.starts_with(b"<roblox!\x89\xff\r\n\x1a\n\0\0")
+        || !(1..=256).contains(&word(16)?) || !(1..=MAX_ITEMS).contains(&word(20)?)
+    {
+        return None;
+    }
+    let mut offset = 32;
+    let mut budget = 16 * 1024 * 1024usize;
+    for _ in 0..4096 {
+        let header = bytes.get(offset..offset + 16)?;
+        let stored = word(offset + 4)?;
+        let expanded = word(offset + 8)?;
+        budget = budget.checked_sub(expanded)?;
+        let length = if stored == 0 { expanded } else { stored };
+        if length > bytes.len() - offset - 16 {
+            return None;
+        }
+        offset += 16 + length;
+        if &header[..4] == b"END\0" {
+            return (offset == bytes.len()).then_some(());
+        }
+    }
+    None
+}
+
+fn xml(bytes: &[u8]) -> Option<()> {
+    if !bytes.starts_with(b"<roblox") || bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
+        return None;
+    }
+    let (mut depth, mut items) = (0usize, 0usize);
+    for event in EventReader::new(bytes) {
+        match event.ok()? {
+            XmlEvent::StartElement { name, .. } => {
+                depth += 1;
+                items += usize::from(name.local_name == "Item");
+                if depth > 48 || items > MAX_ITEMS || name.namespace.is_some() {
+                    return None;
+                }
+            }
+            XmlEvent::EndElement { .. } => depth = depth.checked_sub(1)?,
+            XmlEvent::ProcessingInstruction { .. } => return None,
+            _ => {}
+        }
+    }
+    (depth == 0 && items != 0).then_some(())
+}
+
+fn model(bytes: &[u8]) -> Option<WeakDom> {
+    if bytes.starts_with(b"<roblox!") {
+        binary(bytes)?;
+    } else {
+        xml(bytes)?;
+    }
+    std::panic::catch_unwind(|| kiu_core::io::load_model_bytes(bytes)).ok()?.ok()
+}
+
+pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
+    let Some(dom) = model(bytes) else { return false };
+    let (mut accessory, mut geometry) = (false, false);
+    for item in dom.descendants() {
+        if item.referent() == dom.root_ref() {
+            continue;
+        }
+        match item.class.as_str() {
+            "Accessory" | "Hat" => accessory = true,
+            "Part" | "MeshPart" | "CharacterMesh" | "SpecialMesh" => geometry = true,
+            "Model" | "Folder" | "Attachment" | "Bone" | "FaceControls" | "WrapTarget" | "WrapLayer"
+            | "SurfaceAppearance" | "Decal" | "Texture" | "Weld" | "Motor6D" | "WeldConstraint"
+            | "StringValue" | "Vector3Value" | "CFrameValue" | "NumberValue" | "IntValue" | "BoolValue" => {}
+            _ => return false,
+        }
+    }
+    geometry && accessory == (kind == Kind::Accessory)
+}
+
+pub(super) fn image(bytes: &[u8], class: &str, property: &str) -> Option<u64> {
+    let dom = model(bytes)?;
+    let [child] = dom.root().children() else { return None };
+    let item = dom.get_by_ref(*child)?;
+    if item.class.as_str() != class || !item.children().is_empty() {
+        return None;
+    }
+    match item.properties.get(&kiu_core::ustr(property))? {
+        Variant::ContentId(id) => numeric_id(id.as_str()),
+        Variant::Content(content) => content.as_uri().and_then(numeric_id),
+        Variant::String(text) => numeric_id(text),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiu_core::InstanceBuilder;
+
+    fn encode(item: InstanceBuilder) -> Vec<u8> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let child = dom.insert(dom.root_ref(), item);
+        kiu_core::io::encode_binary(&dom, &[child]).unwrap()
+    }
+
+    #[test]
+    fn delivery_type_and_model_must_agree_before_loading_a_wearable() {
+        let item = InstanceBuilder::new;
+        let hat = encode(item("Accessory").with_child(item("MeshPart")));
+        let head = br#"<roblox version="4"><Item class="SpecialMesh" referent="RBX0"><Properties/></Item></roblox>"#;
+        for ty in [8, 41] {
+            let kind = Kind::delivered(ty).unwrap();
+            assert!(kind.accepts(&hat));
+            assert!(!kind.accepts(head));
+        }
+        for ty in [17, 27, 28, 29, 30, 31, 79] {
+            let kind = Kind::delivered(ty).unwrap();
+            assert!(kind.accepts(head));
+            assert!(!kind.accepts(&hat));
+        }
+        assert_eq!(Kind::delivered(18), Some(Kind::Decal));
+        assert!(Kind::delivered(10).is_none());
+        let script = encode(item("Accessory").with_child(item("Part")).with_child(item("Script")));
+        assert!(!Kind::Accessory.accepts(&script));
+        assert!(!Kind::Accessory.accepts(&hat[..hat.len() - 1]));
+        let mut oversized = hat;
+        oversized[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!Kind::Accessory.accepts(&oversized));
+    }
+
+    #[test]
+    fn binary_clothing_only_names_the_expected_image() {
+        let shirt = encode(InstanceBuilder::new("Shirt")
+            .with_property("ShirtTemplate", Variant::ContentId("rbxassetid://42".into())));
+        assert_eq!(super::super::image_id(Kind::Shirt, &shirt), Some(42));
+        assert!(!Kind::Pants.accepts(&shirt));
+    }
+}

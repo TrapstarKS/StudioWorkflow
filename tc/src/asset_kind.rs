@@ -1,6 +1,8 @@
 //! Delivery types select a bounded validator before any bytes reach disk or the engine.
 use super::{DECODES, MAX_BYTES, numeric_id};
 use serde_json::Value;
+#[path = "asset_avatar.rs"]
+mod avatar;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
@@ -9,9 +11,11 @@ pub(super) enum Kind {
     TShirt = 2,
     Sound = 3,
     Mesh = 4,
+    Accessory = 8,
     Shirt = 11,
     Pants = 12,
     Decal = 13,
+    Body = 17,
     Animation = 24,
     Union = 39,
     TexturePack = 63,
@@ -31,7 +35,7 @@ impl Kind {
             Self::TexturePack => "texture_pack",
             Self::FontFamily => "font_family",
             Self::FontFace => "font_face",
-            Self::TShirt | Self::Shirt | Self::Pants => "clothing",
+            Self::TShirt | Self::Shirt | Self::Pants | Self::Body | Self::Accessory => "clothing",
         }
     }
 
@@ -39,6 +43,12 @@ impl Kind {
         [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation, Self::Union,
             Self::TexturePack, Self::FontFamily, Self::FontFace, Self::TShirt, Self::Shirt, Self::Pants]
             .into_iter().find(|&kind| kind as u64 == type_id)
+            .or_else(|| match kiu_core::reflect::enum_item_name("AssetType", u32::try_from(type_id).ok()?)? {
+                "Face" => Some(Self::Decal),
+                "Head" | "DynamicHead" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg" => Some(Self::Body),
+                name if name == "Hat" || name.ends_with("Accessory") => Some(Self::Accessory),
+                _ => None,
+            })
     }
 
     pub(super) fn limit(self) -> usize {
@@ -83,6 +93,7 @@ impl Kind {
                 })
             }),
             Self::FontFace => font(bytes),
+            Self::Body | Self::Accessory => avatar::wearable(self, bytes),
             Self::Decal | Self::Shirt | Self::Pants | Self::TShirt => image_id(self, bytes).is_some(),
             Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit(),
             Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -151,7 +162,13 @@ fn font(bytes: &[u8]) -> bool {
 pub(super) fn image_id(kind: Kind, bytes: &[u8]) -> Option<u64> {
     use xml::reader::{EventReader, XmlEvent};
     let (class, property) = kind.wrapper()?;
-    if bytes.len() > 64 * 1024 || bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    if bytes.starts_with(b"<roblox!") {
+        return avatar::image(bytes, class, property);
+    }
+    if bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
         return None;
     }
     let mut path = Vec::<String>::new();

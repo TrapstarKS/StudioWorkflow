@@ -11,6 +11,7 @@ struct Server {
     singles: Mutex<Vec<u64>>,
     places: Mutex<Vec<Option<u64>>>,
     bodies: AtomicUsize,
+    files: BTreeMap<u64, (u64, Vec<u8>)>,
     first_body: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     account: u64,
     current: Arc<std::sync::atomic::AtomicU64>,
@@ -85,7 +86,11 @@ impl Source for Server {
         if self.require_place && place.is_none() {
             return Err(DENIED);
         }
-        Ok(ok(&json!({"assetId":id})).to_string())
+        let mut answer = ok(&json!({"assetId":id}));
+        if let Some((kind, _)) = self.files.get(&id) {
+            answer["assetTypeId"] = json!(kind);
+        }
+        Ok(answer.to_string())
     }
 
     fn content(&self, location: &Location, _: usize, _: Instant) -> Checked<Vec<u8>> {
@@ -95,7 +100,7 @@ impl Source for Server {
         if id == 1 && let Some(gate) = &self.first_body {
             held(gate).recv_timeout(Duration::from_secs(5)).map_err(|_| SLOW)?;
         }
-        Ok(sound(id))
+        Ok(self.files.get(&id).map_or_else(|| sound(id), |(_, bytes)| bytes.clone()))
     }
 }
 
@@ -114,7 +119,7 @@ impl Folder {
         let source = Server {
             reply, posts: Mutex::default(), singles: Mutex::default(), bodies: AtomicUsize::new(0),
             account, current: Arc::new(std::sync::atomic::AtomicU64::new(account)), places: Mutex::default(),
-            switch_during_post: false, place, first_body: None,
+            switch_during_post: false, place, first_body: None, files: BTreeMap::new(),
             context_errors: Mutex::default(), require_place: false,
         };
         let store = cache::Cache::new(&self.0.join("example.rbxl"), account, place).unwrap();
@@ -134,7 +139,8 @@ impl Drop for Folder {
 
 fn fetch(broker: &Broker<Server>, ids: &[u64], until: Instant) -> Vec<Checked<Vec<u8>>> {
     let results = Mutex::new(vec![None; ids.len()]);
-    broker.fetch_batch(ids, Fetch { until, wait: !broker.direct }, |positions, result| {
+    broker.fetch_batch(ids, &[], Fetch { until, wait: !broker.direct }, |positions, result| {
+        let result = result.map(|(_, bytes)| bytes);
         let mut rows = held(&results);
         for &index in positions {
             assert!(rows[index].replace(result.clone()).is_none());
@@ -150,6 +156,51 @@ fn soon() -> Instant {
 
 fn request(id: u64) -> AssetRequest {
     AssetRequest { key: AssetKey { id, kind: AssetKind::Sound }, priority: Priority::Visible }
+}
+
+#[test]
+fn an_avatar_file_arrives_before_its_separately_authorized_texture() {
+    fn shirts(items: &[Value], _: usize) -> (u16, Value) {
+        (200, Value::Array(items.iter().map(|item| {
+            let mut row = ok(item);
+            row["assetTypeId"] = json!(11);
+            row
+        }).collect()))
+    }
+    let xml = br#"<roblox version="4"><Item class="Shirt" referent="RBX0"><Properties><Content name="ShirtTemplate"><url>rbxassetid://2</url></Content></Properties></Item></roblox>"#;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let mut shirt = request(1);
+    shirt.key.kind = AssetKind::Other;
+    let mut texture = request(1);
+    texture.key.kind = AssetKind::Texture;
+    for denied in [false, true] {
+        let home = Folder::new();
+        let mut broker = home.open(7, None, shirts);
+        broker.direct = true;
+        broker.scope.assets.insert(1, Kind::Texture);
+        broker.source.files.insert(1, (11, xml.to_vec()));
+        broker.source.files.insert(2, (1, png.clone()));
+        broker.source.require_place = denied;
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        let mut seen = Vec::new();
+        source.fetch_batch_each(&[texture, shirt, shirt], soon(), &mut |index, result| {
+            seen.push(index);
+            match index {
+                0 if denied => assert_eq!(result, Err(AssetFailure::Permanent { status: 403 })),
+                0 => assert_eq!(&*result.unwrap(), png.as_slice()),
+                _ => assert_eq!(&*result.unwrap(), xml.as_slice()),
+            }
+            true
+        });
+        assert_eq!(seen, [1, 2, 0]);
+        assert_eq!(*held(&broker.source.posts), [vec![1]]);
+        assert_eq!(*held(&broker.source.singles), [2]);
+        assert_eq!(&*source.fetch(shirt, soon()).unwrap(), xml.as_slice());
+        assert_eq!(*held(&broker.source.singles), [2]);
+    }
 }
 
 #[test]

@@ -22,7 +22,7 @@ fn body(ids: &[u64], place: Option<u64>, expected: impl Fn(u64) -> Option<Kind>)
         // A texture property can name a wrapper such as a decal or shirt.
         if let Some(hint) = expected(*id).and_then(|kind| {
             Some(match kind {
-                Kind::Texture => return None,
+                Kind::Texture | Kind::Body | Kind::Accessory => return None,
                 Kind::TexturePack => "TexturePack",
                 Kind::Sound => "Audio",
                 Kind::Mesh => "Mesh",
@@ -244,8 +244,8 @@ impl<S: Source> Broker<S> {
 
     /// Each id owns all its original indices. Workers can start cached items while
     /// permissions are pending, then authorized items before a second place lookup.
-    pub(super) fn fetch_batch(&self, ids: &[u64], fetch: Fetch,
-                              receive: impl Fn(&[usize], Checked<Vec<u8>>) -> bool + Sync) {
+    pub(super) fn fetch_batch(&self, ids: &[u64], files: &[bool], fetch: Fetch,
+                              receive: impl Fn(&[usize], Checked<(Kind, Vec<u8>)>) -> bool + Sync) {
         let mut order = Vec::new();
         let mut positions = BTreeMap::<u64, Vec<usize>>::new();
         for (index, &id) in ids.iter().enumerate() {
@@ -274,8 +274,26 @@ impl<S: Source> Broker<S> {
             let work = || {
                 while !stopped.load(Ordering::Acquire) {
                     let Ok((id, answer)) = held(&queue).recv() else { break };
-                    let result = self.fetch_with(id, fetch, answer);
-                    if !receive(&positions[&id], result) {
+                    let indices = &positions[&id];
+                    let mut remaining = None;
+                    let result = self.fetch_with(id, fetch, answer, &mut |kind, wrapper| {
+                        // A shirt and its texture can have the same id. The texture's child
+                        // needs its own grant, and that grant cannot delay the clothing file.
+                        if files.is_empty() || !indices.iter().any(|&i| files[i]) {
+                            return true;
+                        }
+                        if indices.iter().all(|&i| files[i]) {
+                            return false;
+                        }
+                        let (whole, follow): (Vec<_>, Vec<_>) = indices.iter().copied().partition(|&i| files[i]);
+                        remaining = Some(follow);
+                        if !receive(&whole, Ok((kind, wrapper.to_vec()))) {
+                            stopped.store(true, Ordering::Release);
+                            return false;
+                        }
+                        true
+                    });
+                    if stopped.load(Ordering::Acquire) || !receive(remaining.as_deref().unwrap_or(indices), result) {
                         stopped.store(true, Ordering::Release);
                         return;
                     }

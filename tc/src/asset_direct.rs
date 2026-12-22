@@ -11,16 +11,18 @@ pub(super) fn source<S: Source + 'static>(broker: &Arc<Broker<S>>) -> Arc<dyn As
     Arc::new(Direct(Arc::downgrade(broker)))
 }
 
-fn matches_request(kind: AssetKind, data: &[u8]) -> bool {
+// Bodies are checked on receipt and on cache reads. File signatures alone cannot
+// distinguish an animation, a union and a wearable in binary model format.
+fn matches_request(kind: AssetKind, delivered: Kind) -> bool {
     match kind {
-        AssetKind::Texture | AssetKind::Image => Kind::Texture.accepts(data),
-        AssetKind::Pack => Kind::TexturePack.accepts(data),
-        AssetKind::Mesh => Kind::Mesh.accepts(data),
-        AssetKind::Csg => Kind::Union.accepts(data),
-        AssetKind::Font => Kind::FontFace.accepts(data) || Kind::FontFamily.accepts(data),
-        AssetKind::Sound => Kind::Sound.accepts(data),
-        AssetKind::Animation => Kind::Animation.accepts(data),
-        AssetKind::Other => true, // Already checked against the delivery type.
+        AssetKind::Texture | AssetKind::Image => delivered == Kind::Texture,
+        AssetKind::Pack => delivered == Kind::TexturePack,
+        AssetKind::Mesh => delivered == Kind::Mesh,
+        AssetKind::Csg => delivered == Kind::Union,
+        AssetKind::Font => matches!(delivered, Kind::FontFace | Kind::FontFamily),
+        AssetKind::Sound => delivered == Kind::Sound,
+        AssetKind::Animation => delivered == Kind::Animation,
+        AssetKind::Other => delivered.wrapper().is_some() || matches!(delivered, Kind::Body | Kind::Accessory),
     }
 }
 
@@ -88,11 +90,13 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
         }
 
         let mut ids = Vec::with_capacity(requests.len());
+        let mut files = Vec::with_capacity(requests.len());
         let mut visible = Vec::new();
         for request in requests {
             let id = request.key.id;
             broker.register(id);
             ids.push(id);
+            files.push(request.key.kind == AssetKind::Other);
             if request.priority == Priority::Visible {
                 visible.push(id);
             }
@@ -107,9 +111,10 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
         let producer = Arc::clone(&broker);
         let fetch = super::Fetch { until: deadline, wait: false };
         let started = std::thread::Builder::new().name("asset-results".into()).spawn(move || {
-            producer.fetch_batch(&ids, fetch, |indices, result| {
-                let bytes: AssetBytes = result.map(Arc::from).map_err(|error| producer.failure(error));
-                tx.send((indices.to_vec(), bytes)).is_ok()
+            producer.fetch_batch(&ids, &files, fetch, |indices, result| {
+                let answer = result.map(|(kind, data)| (kind, Arc::<[u8]>::from(data)))
+                    .map_err(|error| producer.failure(error));
+                tx.send((indices.to_vec(), answer)).is_ok()
             });
         });
         if started.is_err() {
@@ -119,7 +124,7 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
         let mut pending = vec![true; requests.len()];
         let missing = 'results: loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let (indices, bytes) = match rx.recv_timeout(remaining) {
+            let (indices, result) = match rx.recv_timeout(remaining) {
                 Ok(row) => row,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break broker.failure(TIMEOUT),
                 Err(_) => break broker.failure(NETWORK),
@@ -128,10 +133,10 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
                 if !broker.check_run() {
                     break 'results AssetFailure::Closed;
                 }
-                let answer = match &bytes {
-                    Ok(data) if !matches_request(requests[index].key.kind, data) =>
-                        Err(AssetFailure::Permanent { status: 422 }),
-                    _ => bytes.clone(),
+                let answer = match &result {
+                    Ok((kind, data)) if matches_request(requests[index].key.kind, *kind) => Ok(Arc::clone(data)),
+                    Ok(_) => Err(AssetFailure::Permanent { status: 422 }),
+                    Err(error) => Err(*error),
                 };
                 pending[index] = false;
                 if !emit(index, answer) {
