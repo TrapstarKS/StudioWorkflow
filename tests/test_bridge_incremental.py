@@ -308,6 +308,11 @@ class RecordChunkTest(WorkspaceCase):
                 "SELECT place,session,epoch,mode,complete,expected,snapshot_id FROM sessions ORDER BY place")]
         return files, rows
 
+    def generation(self):
+        """What wakes the plugin. It moves when there is something new to fetch."""
+        with self.workspace.connect() as connection:
+            return self.workspace.work_generation(connection, "main")
+
     def test_outbound_observer_vector_fits_exactly_and_one_more_byte_preserves_checkout(self):
         self.path = "A.luau"
         source = "".join(map(chr, (
@@ -325,17 +330,18 @@ class RecordChunkTest(WorkspaceCase):
         self.workspace.checkout("main", self.path)
         self.local(source + "!")
         before = self.inventory([self.path])
-        generation = self.workspace.wakeup_generation
+        generation = self.generation()
         with patch.object(bridge, "MAX_RECORD_BYTES", 168):
             with self.assertRaisesRegex(ValueError, "bridge limit.*[Rr]educe the local edit") as error:
                 self.workspace.queue_apply("main", self.path)
             self.assertNotIn("Studio", str(error.exception))
             self.assertEqual(self.inventory([self.path]), before)
-            self.assertEqual(self.workspace.wakeup_generation, generation)
+            self.assertEqual(self.generation(), generation)
             self.local(source)
             with patch.object(bridge.json, "dumps", wraps=json.dumps) as dumps:
                 result = self.workspace.queue_apply("main", self.path)
             self.assertEqual(result["state"], "queued")
+            self.assertGreater(self.generation(), generation)
             records = [call.args[0] for call in dumps.call_args_list
                        if isinstance(call.args[0], dict) and call.args[0].get("path") == self.path]
             self.assertEqual(records, [stored])

@@ -29,6 +29,8 @@ local operationResults = {}
 local attemptedOperations = {}
 local incompleteSnapshot = {}
 local pausedWork = {}
+local accepted = {}
+local OPERATION_BATCH = 16
 local writes = 0
 local fetched = 0
 local outcome = nil
@@ -125,7 +127,7 @@ for _, testCase in { "success", "missing", "wrong_chunk", "play", "concurrent", 
     operationResults = {}
     attemptedOperations = {}
 
-    local success = pcall(applyOperation, table.clone(fixture.operation), epoch)
+    local success = pcall(applyOperations, { table.clone(fixture.operation) }, epoch)
 
     if testCase == "success" then
         assert(success and writes == 1 and outcome == "applied")
