@@ -30,7 +30,7 @@ flowchart LR
 
 The default bridge uses only the Python standard library and calls no model and no cloud service. It syncs script sources and a little script metadata. Creating or deleting a file does not create or delete an instance, assets and terrain stay in Studio, and nothing is published unless you run a publish command with `--confirm`.
 
-For several games, the experimental [shared Rust service](docs/setup.md#shared-bridge) keeps a separate port and index for each workspace. It can return to Python automatically. Existing workspaces keep Python by default.
+For several games, the experimental [shared Rust service](docs/setup.md#shared-bridge) keeps a separate port and index for each workspace. After repeated failures, only the affected workspace switches back to Python once its writer stops. Python remains the default.
 
 ### Native tools
 

@@ -300,7 +300,7 @@ mod tests {
         let package = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
         let opts = Options {
             root: package.clone(), package, recovery: false, stop_on_eof: false,
-            python: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+            python: PathBuf::from(if cfg!(windows) { "py" } else { "python3" }),
         };
         let pool = Pool::new(&opts);
         let mut helper = Helper::spawn(&opts, b"for line in sys.stdin.buffer: pass").unwrap();

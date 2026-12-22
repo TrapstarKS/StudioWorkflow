@@ -970,7 +970,7 @@ def _valid_health(health):
     return True
 
 
-def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
+def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None, include_status=True):
     """Return (health, problem). Never forward a peer's headers, error text or exception.
 
     An explicit connect budget leaves timeout for the reply.
@@ -1016,7 +1016,8 @@ def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
             if bridge_ports.health_owner(workspace, port) != owner or connection.sock is not sock:
                 return None, "owner_changed"
             _remaining(deadline)
-            connection.request("GET", "/health", headers={"X-Studio-Workflow-Key": key})
+            path = "/health" if include_status else "/health?status=0"
+            connection.request("GET", path, headers={"X-Studio-Workflow-Key": key})
             with closing(connection.getresponse()) as response:
                 if type(response.status) is not int or not 100 <= response.status <= 599:
                     return None, "invalid_response"

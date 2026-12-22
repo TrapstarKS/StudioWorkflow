@@ -47,6 +47,7 @@ class Workspace(bridge.Workspace):
         self._dirty = set()
         self._active = False
         self._force_scan = False
+        self._rehash = False
         self._dirty_lock = threading.Lock()
         self._closed = threading.Event()
         self._recovery_wake = threading.Event()
@@ -100,14 +101,15 @@ class Workspace(bridge.Workspace):
                 item["reason"] += f". Last plugin transport error reported {bridge._span(age)} ago: {code}"
         return result
 
-    def schedule(self, pairs=(), full=False):
+    def schedule(self, pairs=(), full=False, rehash=False):
         with self._dirty_lock:
             self._dirty.update(pairs)
             self._active = True
-            if full:
+            if full or rehash:
                 self._force_scan = True
+            self._rehash |= rehash
             if len(self._dirty) > 2048:
-                self._force_scan = True
+                self._force_scan = self._rehash = True
                 self._dirty.clear()
         self.maintenance_wake.set()
 
@@ -215,7 +217,10 @@ class Workspace(bridge.Workspace):
             with self._dirty_lock:
                 dirty, self._dirty = self._dirty, set()
                 full, self._force_scan = self._force_scan, False
+                rehash, self._rehash = self._rehash, False
                 active, self._active = self._active, False
+            if rehash:
+                fingerprints.clear()
             now = time.monotonic()
             requested = dirty
             try:
@@ -266,7 +271,7 @@ class Workspace(bridge.Workspace):
                 backoff = 0.5
             except Exception:
                 # A full scan alone can miss a same-size replacement with its timestamp preserved.
-                self.schedule(requested, full=True)
+                self.schedule(requested, full=True, rehash=rehash)
                 self._closed.wait(backoff)
                 backoff = min(30, backoff * 2)
                 continue
@@ -373,7 +378,7 @@ def dispatch(ws, request):
     elif action == "status":
         return ws.status(request.get("place"), compact=request.get("compact", False))
     elif action == "scan":
-        ws.schedule(map(tuple, request["paths"]), request["full"])
+        ws.schedule(map(tuple, request["paths"]), request["full"], request.get("rehash", False))
     elif action == "probe":
         body = request["payload"]
         if body.get("paths") is None and hasattr(ws, "_wait_answer"):

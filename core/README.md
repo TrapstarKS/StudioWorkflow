@@ -21,8 +21,12 @@ To try the installed daemon on a disposable workspace, set `"core": "rust"` in
 `studio-workflow.json` and use the normal `run` command. Each workspace keeps its own listener.
 The supervisor defers switching to Rust while a write, lease or confirmation is outstanding.
 To revert, stop only that workspace and set `"core": "python"` before running again.
-After three failed registrations, early crashes or consecutive helper transport failures,
-the supervisor selects Python when safe and records `rust_fallback` in
+The daemon has up to 20 seconds to start before the four-second registration window.
+Three failed registrations or crashes in ten minutes, three helper transport failures
+without a successful reply, or repeated helper server errors spanning a minute trigger
+recovery. After three missed lightweight health checks the supervisor asks only the
+affected listener to drain. If the daemon is frozen, the supervisor keeps waiting for
+the locks. It selects Python when safe and records `rust_fallback` in
 `.studio-workflow/core-runtime.json`. A new release resets this budget.
 To retry sooner, run once in Python mode before opting in again.
 

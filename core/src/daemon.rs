@@ -85,6 +85,24 @@ pub fn stopping(state: &Path, installation: &str, started: Option<f64>) -> bool 
     false
 }
 
+pub fn recovering(state: &Path, installation: &str, started: Option<f64>) -> bool {
+    let Some(at) = started else { return false };
+    let path = state.join("core-recover.json");
+    let Ok(info) = path.symlink_metadata() else { return false };
+    if !info.is_file() || info.len() > 256 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&path) else { return false };
+    let Ok(request) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    if request["installation_id"] != installation || request["started"].as_f64() != Some(at) {
+        return false;
+    }
+    if heartbeat(state, started, Some("unresponsive")).is_ok() {
+        let _ = fs::remove_file(path);
+    }
+    true
+}
+
 struct Daemon {
     key: Vec<u8>,
     fingerprint: String,

@@ -74,7 +74,8 @@ fn confirm_registration(root: &Path, init: &Value) -> Result<()> {
     match fs::read(root.join(".studio-workflow/core-runtime.json")) {
         Ok(bytes) => {
             let owner: Value = serde_json::from_slice(&bytes)?;
-            if owner["core"] != "rust" || owner["installation_id"] != init["installation_id"]
+            if owner["core"] != "rust" || !owner["reason"].is_null()
+                || owner["installation_id"] != init["installation_id"]
                 || owner["started"] != init["started"] || (implicit && !init["started"].is_number()) {
                 return Err("Bridge owner changed".into());
             }
@@ -156,11 +157,14 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
                 let _ = receiver.wait_for(|stop| *stop).await;
             }
         }, if managed => Ok(()),
-        _ = async {
+        stop_reason = async {
             let mut previous = std::time::SystemTime::now();
             loop {
                 if daemon::stopping(&state, &installation, started) {
-                    break;
+                    break "stop_requested";
+                }
+                if daemon::recovering(&state, &installation, started) {
+                    break "unresponsive";
                 }
                 tokio::select! {
                     _ = events.stop.notified() => (),
@@ -171,7 +175,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
                 }
             }
         }, if managed => {
-            reason = "stop_requested";
+            reason = stop_reason;
             Ok(())
         },
     };

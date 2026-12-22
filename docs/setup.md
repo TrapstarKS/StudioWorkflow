@@ -183,7 +183,9 @@ The supervisor records its selection and reason in `.studio-workflow/core-runtim
 | --- | --- |
 | `edits_pending` | Python keeps serving the workspace. Check pending deliveries and leases before switching. |
 | `daemon_outdated` | Another package is still in use. Python serves this workspace without forcing other games to close. |
-| `rust_fallback` | Three startup failures, early exits or consecutive helper communication failures selected Python for this release. A new version can try Rust again at the next start. |
+| `rust_fallback` | Three failed starts or crashes in ten minutes, persistent helper failures or a listener that stopped answering health checks selected Python for this release. A new version can try Rust again at the next start. |
+
+The supervisor waits for the listener and any outstanding writer to release the workspace. If the service is frozen, leave the locks in place and check the supervisor log. A damaged selection record can be rebuilt under both locks when Python takes over.
 
 To stay on Python, set `"core": "python"` and use `run` after a coordinated stop. Wait for the current writer to release the index. A Rust update allows 50 seconds for shutdown by default. If the stop is unconfirmed, check [bridge recovery](#login-and-bridge-recovery) before starting anything else. If storage is full or locked, restore access first. After a lost reply or sleep, check the operation and the fresh Edit inventory before sending another change.
 

@@ -24,9 +24,27 @@ pub struct Stamp {
 struct Saves {
     paths: BTreeSet<(String, String)>,
     full: bool,
+    rehash: bool,
 }
 
 impl Saves {
+    fn overflow(&mut self) {
+        self.full = true;
+        self.rehash = true;
+    }
+
+    fn retry(&mut self, pending: Self) {
+        // A replacement can have the same timestamp and size as the old file.
+        self.full = true;
+        self.rehash |= pending.rehash;
+        if self.paths.len() + pending.paths.len() > 2048 {
+            self.overflow();
+            self.paths = pending.paths;
+        } else {
+            self.paths.extend(pending.paths);
+        }
+    }
+
     fn resume(&mut self, previous: SystemTime, now: SystemTime) -> bool {
         if now.duration_since(previous).is_ok_and(|gap| gap < Duration::from_secs(10)) {
             return false;
@@ -152,12 +170,12 @@ impl Events {
     fn record(&self, root: &Path, event: notify::Result<notify::Event>) {
         let mut batch = self.saves.lock().unwrap();
         match event {
-            Ok(event) if event.need_rescan() => batch.full = true,
-            Err(_) => batch.full = true,
+            Ok(event) if event.need_rescan() => batch.overflow(),
+            Err(_) => batch.overflow(),
             Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
             Ok(event) => {
                 for file in event.paths {
-                    if file.file_name().is_some_and(|name| name == "supervisor.stop") {
+                    if file.file_name().is_some_and(|name| name == "supervisor.stop" || name == "core-recover.json") {
                         self.stop.notify_one();
                         continue;
                     }
@@ -174,7 +192,7 @@ impl Events {
                     let tail = parts.collect::<std::path::PathBuf>();
                     if tail.extension().is_some_and(|e| e == "luau") {
                         if batch.paths.len() >= 1024 {
-                            batch.full = true;
+                            batch.overflow();
                             break;
                         }
                         if let Some(relative) = tail.to_str() {
@@ -220,9 +238,11 @@ impl Events {
                 if !pending.full && pending.paths.is_empty() {
                     continue;
                 }
-                let request = json!({"action":"scan","full":pending.full,"paths":pending.paths});
+                let request = json!({
+                    "action":"scan","full":pending.full,"paths":&pending.paths,"rehash":pending.rehash
+                });
                 if client.call(request).await.0 != 200 {
-                    events.saves.lock().unwrap().full = true;
+                    events.saves.lock().unwrap().retry(pending);
                     events.scan.notify_one();
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -274,6 +294,37 @@ fn safety_scan(root: &Path, previous: Option<Fingerprints>) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_scan_keeps_old_and_concurrent_paths_once_per_place() {
+        let mut saves = Saves::default();
+        let first = ("first".to_owned(), "example.luau".to_owned());
+        let next = ("second".to_owned(), "example.luau".to_owned());
+        saves.paths.insert(first.clone());
+        let pending = std::mem::take(&mut saves);
+        saves.paths.insert(next.clone());
+        saves.retry(pending);
+        let pending = std::mem::take(&mut saves);
+        saves.paths.insert(first.clone());
+        saves.retry(pending);
+        assert!(saves.full);
+        assert_eq!(saves.paths, BTreeSet::from([first, next]));
+    }
+
+    #[test]
+    fn overflowing_retries_invalidate_fingerprints_until_the_scan_is_accepted() {
+        let mut saves = Saves::default();
+        for batch in 0..4 {
+            let pending = std::mem::take(&mut saves);
+            for file in 0..1024 {
+                saves.paths.insert(("main".into(), format!("s{batch}_{file}.luau")));
+            }
+            saves.retry(pending);
+            assert!(saves.paths.len() <= 2048);
+            assert_eq!(saves.rehash, batch >= 2);
+            assert!(saves.full);
+        }
+    }
 
     #[test]
     fn a_sleep_or_clock_reset_requests_a_full_scan_without_losing_locked_paths() {
