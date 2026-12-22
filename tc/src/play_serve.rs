@@ -281,7 +281,7 @@ pub(super) struct Resources {
 
 pub(super) struct Active {
     run: Arc<AssetRun>,
-    _fonts: FontSourceGuard,
+    fonts: Option<FontSourceGuard>,
 }
 
 impl Active {
@@ -292,6 +292,7 @@ impl Active {
 
 impl Drop for Active {
     fn drop(&mut self) {
+        drop(self.fonts.take());
         self.run.close();
     }
 }
@@ -357,7 +358,7 @@ impl Resources {
         });
         let run = Arc::new(pool.begin(scope, source).map_err(|_| "cannot start asset preparation")?);
         let fonts = kiu_gui2d::measure::use_font_source(run.generation(), Arc::new(Fonts(Arc::downgrade(&run))));
-        Ok(Active { run, _fonts: fonts })
+        Ok(Active { run, fonts: Some(fonts) })
     }
 }
 
@@ -695,6 +696,7 @@ mod tests {
         let res = &mut worker.resources;
         let permit = || Some(Arc::new(Source(true)) as Arc<dyn AssetSource>);
         let first = res.begin(&file, Some(1), 7, permit()).unwrap();
+        assert!(first.fonts.is_some());
         assert!(res.begin(&file, Some(1), 7, permit()).is_err());
         let pool = res.pool.as_ref().unwrap().1.clone();
         assert_eq!(pool.budget().disk_bytes, 0);
@@ -712,6 +714,8 @@ mod tests {
         assert!(res.begin(&file, Some(1), 8, permit()).is_err());
         assert!(res.begin(&file, Some(2), 7, permit()).is_err());
         let second = res.begin(&file, Some(1), 7, Some(Arc::new(Source(false)))).unwrap();
+        assert!(second.fonts.is_some());
+        assert!(old_fonts.fetch(77).is_err());
         assert!(Arc::ptr_eq(&pool, &res.pool.as_ref().unwrap().1));
         assert_ne!(previous, second.run.generation());
         assert!(matches!(Fonts(Arc::downgrade(&second.run)).fetch(77), Err(FontError::Refused(_))));
