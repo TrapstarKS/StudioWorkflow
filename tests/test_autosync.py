@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import patch
 
 import test_workflow as fixtures
 from studioworkflow.bridge import Workspace, read_text
@@ -106,6 +107,22 @@ class AutoSyncTest(unittest.TestCase):
         self.tick()
         self.tick(2)
         self.assertEqual(len(self.jobs()), 2)
+
+    def test_locked_file_does_not_clear_a_rejected_delivery(self):
+        self.snapshot()
+        self.local('return 2\n')
+        self.tick()
+        self.tick(2)
+        job = self.post('/heartbeat')['operations'][0]
+        self.post('/operation/result', id=job['id'], outcome='rejected')
+        with patch('studioworkflow.bridge.read_text', side_effect=PermissionError('locked')):
+            self.tick()
+        self.assertEqual(self.sync_state()['operation_id'], job['id'])
+        self.restart()
+        self.tick()
+        self.tick(2)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.sync_state()['state'], 'blocked')
 
     def test_never_delivered_reconnection_requeues_against_fresh_base(self):
         self.snapshot()

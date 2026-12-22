@@ -94,7 +94,12 @@ def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
         now = time.monotonic()
         confirmed = any(item.get("confirmed") is True for item in answer["files"])
         # The editor can hand over between that answer and this line.
-        trusted = not confirmed or edit_owner.read(workspace, place).ready
+        trusted = True
+        if confirmed:
+            editor = edit_owner.read(workspace, place)
+            trusted = editor.ready
+            if "inventory_id" in answer:
+                trusted = trusted and bool(editor.identity) and editor.identity[-1] == answer["inventory_id"]
         final = answer["done"] and trusted
         if final and now - started < grace:
             final = not any(item["state"] == "waiting_for_editor" for item in answer["files"])

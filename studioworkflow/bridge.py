@@ -3317,7 +3317,9 @@ class Workspace(LiveSync):
                     try:
                         local = read_text(self.work_file(place, path))
                     except (OSError, UnicodeError, ValueError) as error:
-                        connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)", (place,path,None,now,"blocked",str(error),None))
+                        # A locked file must not clear a previous rejection.
+                        connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)",
+                                           (place, path, None, now, "blocked", str(error), operation["id"] if operation else None))
                         continue
                     observed_hash = digest(local) if local is not None else None
                     changed_at = previous["changed_at"] if previous and previous["observed_hash"] == observed_hash else now

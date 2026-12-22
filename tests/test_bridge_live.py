@@ -256,6 +256,35 @@ class Wait(LiveCase):
             "path": self.path, "state": "synced", "detail": "", "operation_id": None,
             "local_sha256": digest("return 2\n"), "studio_sha256": digest("return 2\n"), "confirmed": True}])
         self.assertEqual(answer["counts"], {"synced": 1, "waiting": 0, "blocked": 0})
+        with self.ws.connect() as connection:
+            current = connection.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
+        self.assertEqual(answer["inventory_id"], current)
+
+    def test_an_echo_between_reads_does_not_confirm_an_undo(self):
+        self.open()
+        self.local("return 2\n")
+        self.ws.queue_apply("main", self.path)
+        job, = self.post("/heartbeat")["operations"]
+        self.local(job["baseline"])
+        original = self.ws._file_sync
+        echoed = []
+
+        def echo(sql):
+            if sql.startswith("SELECT id,state FROM operations"):
+                self.confirm(job)
+                echoed.append(job["id"])
+
+        def interleave(connection, *args):
+            connection.set_trace_callback(echo)
+            try:
+                return original(connection, *args)
+            finally:
+                connection.set_trace_callback(None)
+
+        with patch.object(self.ws, "_file_sync", interleave):
+            self.assertEqual(self.state(flush=False), "pending")
+        self.assertEqual(echoed, [job["id"]])
+        self.assertEqual(self.state(flush=False), "waiting")
 
     def test_without_flush_the_debounce_still_holds(self):
         self.open()
