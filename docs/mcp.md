@@ -26,7 +26,7 @@ Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md`, w
 | Setting | Value |
 | --- | --- |
 | Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS |
-| Argument list | `["-m","studioworkflow.mcp"]` |
+| Argument list | `["-m","studioworkflow.mcp"]`, or `["-m","studioworkflow.mcp","--tools","short"]` for [the short list](#the-short-list) |
 | Environment | `STUDIOWORKFLOW_ROOT` set to the absolute game folder or projects catalog |
 
 Pass paths as single values, including any spaces or Unicode. Include any approved binary overrides or local manifest settings in the server environment. Restart the client, inspect the tool list and call `status` with the intended `place`.
@@ -47,6 +47,14 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Team Create observer | `connect`, `disconnect`, `undo` |
 | Headless Play and Edit captures | `play_test`, see [isolated replication](play-test.md#isolated-replication) and [viewport PNGs](play-test.md#viewport-captures) |
 | Asset preparation | [`seed_assets`](recording.md#prepare-assets-without-play) checks supported references and prepares authorized content from a saved document without running scripts. Check the loaded versions for [script selection](recording.md#overlay-selected-scripts) and [MP4 recording](recording.md#record-at-60-fps) in `play_test`. |
+
+### The short list
+
+The tables above name 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. The Claude Code plugin does this.
+
+- Most take an `action`, and each action is one of the 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
+- `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 43 names as before, so an installed skill, a permission rule or a script that uses them keeps working. After you switch, a client's permission rules need the new names.
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 

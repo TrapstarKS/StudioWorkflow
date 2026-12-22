@@ -28,6 +28,19 @@ description: Edit, hotfix, test or optimize Roblox game scripts in a StudioWorkf
 
 Inspect the loaded schema before using an option. An older connector can miss a field that this page names.
 
+A server started with `--tools short`, as the Claude Code plugin does, shows 13 tools with an `action` instead. This skill and the server's answers use the longer names. `help(topic=NAME)` translates any of them and shows its fields.
+
+| Short tool | Actions |
+|---|---|
+| `read` | `read` is `read_script`, `search`, `changes`, `diff` is `place_diff`, `history`, `syntax` is `check_syntax` |
+| `edit` | `change`, `apply`, `checkpoint`, the four actions of `hold`, `pause` and `unpause` for `pause_sync` |
+| `sync` | `wait` is `wait_synced`, `verify` is `verify_sync`, `connect`, `disconnect` |
+| `instances` | `tree` is `explorer`, `find`, `get`, `set`, `create`, `delete`, `undo`, `redo`, `undo_history` |
+| `luau`, `play` | `live` is `live_luau`, `cloud` is `cloud_luau`. `run` is `play_test`, `assets` is `seed_assets` |
+| `studio` | Its own actions, `tools` is `studio_tools`, `call` is `studio_call` |
+| `place_file`, `admin` | `rbxl_query`. `setup` and `update` |
+| `cloud` | `datastore.get`, `experience.publish` and the like: the tool, a dot, its action |
+
 ## Edit, check, save
 
 1. Read the script and what depends on it. For work that spans several files, or that needs tests before delivery, take `hold(action="checkout", place=ALIAS, path=PATH)` first and release it with `apply`.

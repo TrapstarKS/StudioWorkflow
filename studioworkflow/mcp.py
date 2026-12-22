@@ -28,7 +28,8 @@ from pathlib import Path
 
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
-from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_transport, studio_lifecycle
+from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
+from . import studio_lifecycle
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -5320,18 +5321,20 @@ def handle(game, message):
     if method == "initialize":
         return {"protocolVersion": message.get("params", {}).get("protocolVersion", PROTOCOL_VERSION),
                 "capabilities": {"tools": {}}, "serverInfo": {"name": "studioworkflow", "version": "2.0.0"},
-                "instructions": INSTRUCTIONS}
+                "instructions": mcp_tools.INSTRUCTIONS if mcp_tools.short_list() else INSTRUCTIONS}
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": describe(catalog=isinstance(game, Catalog))}
+        return {"tools": mcp_tools.describe(TOOLS) if mcp_tools.short_list() else
+                describe(catalog=isinstance(game, Catalog))}
     if method == "tools/call":
         params = message.get("params", {})
-        name = params.get("name")
-        if name not in TOOLS:
+        name, arguments = params.get("name"), params.get("arguments", {})
+        if name not in TOOLS and name not in mcp_tools.SHORT:
             raise LookupError(f"Unknown tool {name}")
         try:
-            value = call_tool(game, name, params.get("arguments", {}))
+            name, arguments = mcp_tools.resolve(name, arguments)
+            value = mcp_tools.help_text(TOOLS, arguments) if name == "help" else call_tool(game, name, arguments)
             if isinstance(value, studio_session.Capture):
                 if value.image:
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
@@ -5355,7 +5358,7 @@ def handle(game, message):
                 text += f"{'' if text.endswith('.') else '.'} Next: {call}"
             details = getattr(error, "details", None)
             detail = mcp_health.issue(error, name, code=details.get("code") if isinstance(details, dict) else None,
-                                      retry_safe=mcp_transport.retry_safe(name, params.get("arguments", {})))
+                                      retry_safe=mcp_transport.retry_safe(name, arguments))
             if call:
                 detail["action"] = call
             elif isinstance(details, dict) and details.get("action"):
@@ -5654,7 +5657,8 @@ def answer_requests(game, inbox, send):
         message = inbox.get()
         if message is None:
             break
-        if message.get("method") != "tools/call":
+        message = mcp_tools.canonical(message)
+        if message.get("method") != "tools/call" or mcp_tools.is_help(message):
             respond(game, message, send)
             continue
         if isinstance(game, Unconfigured) and game.resolved is None:
@@ -5706,6 +5710,8 @@ def serve(root: Path | None):
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     root = Path(arguments[arguments.index("--root") + 1]) if "--root" in arguments else None
+    if "--tools" in arguments:
+        os.environ[mcp_tools.LIST] = arguments[arguments.index("--tools") + 1]
     sys.stdin.reconfigure(encoding="utf-8")
     if "--worker" in arguments:
         serve(root)

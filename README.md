@@ -172,6 +172,7 @@ The Claude Code plugin adds an MCP server. [Independent calls run together](docs
 | Offline, built from `tools/` | `check_syntax`, `rbxl_query` |
 | Roblox Studio's own MCP | `studio_tools`, `studio_call` |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
+| [Short list](docs/mcp.md#the-short-list), what the Claude Code plugin shows | 13 tools with actions in place of the 43 names in this table: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin`, `help` |
 | Instances, with the place in the observer, in Studio or closed | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau`. [Every read says who answered and how old it is](docs/mcp.md#instances-in-any-state) |
 | Team Create and headless Play | `connect`, `disconnect`, `undo`, `play_test`, `seed_assets` |
 
