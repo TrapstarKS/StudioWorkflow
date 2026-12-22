@@ -614,11 +614,18 @@ mod observer {
     }
 
     #[test]
+    fn a_studio_that_opens_during_the_handshake_cancels_the_join() {
+        let (end, cancelled) = enter("studio-handshake", &[JoinStage::Handshake], |_| true);
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert!(cancelled, "a handshake in progress must be cancelled");
+    }
+
+    #[test]
     fn a_studio_that_comes_after_the_observer_got_in_is_left_to_the_server() {
         let mut looks = 0;
         let (end, _) = enter("studio-later", &[JoinStage::Matchmaking], |server| {
             looks += 1;
-            server.send(LiveEvent::Stage(JoinStage::Handshake)).unwrap();
+            server.send(LiveEvent::Stage(JoinStage::Receiving)).unwrap();
             server.send(LiveEvent::Disconnected("joined from another device".into())).unwrap();
             false
         });
