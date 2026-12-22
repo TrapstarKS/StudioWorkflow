@@ -265,10 +265,17 @@ class ProtocolIntegrationTest(unittest.TestCase):
                     duplicate = self.post("/heartbeat", **fields)
                     self.assertTrue(duplicate["retry"])
                     self.assertNotIn("operations", duplicate)
-                for fresh in (self.post("/heartbeat", **peer, **request),
-                              self.post("/heartbeat", protocol=3, request_id="different")):
-                    self.assertTrue(fresh["complete"])
-                    self.assertEqual(fresh["operations"], [])
+                different = {"protocol": 3, "request_id": "different"}
+                fresh = [self.post("/heartbeat", **peer, **request)]
+                # Until it is committed, the edit still waits for this session: only an old one gets an empty answer.
+                waiting = self.post("/heartbeat", **different)
+                self.assertTrue(waiting["retry"])
+                self.assertNotIn("operations", waiting)
+                with patch("studioworkflow.bridge.BUSY_RETRY_SECONDS", 0):
+                    fresh.append(self.post("/heartbeat", **different))
+                for answer in fresh:
+                    self.assertTrue(answer["complete"])
+                    self.assertEqual(answer["operations"], [])
             finally:
                 release.set()
                 original.join(5)
