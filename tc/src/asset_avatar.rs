@@ -4,6 +4,7 @@ use kiu_core::{Variant, WeakDom};
 use xml::reader::{EventReader, ParserConfig, XmlEvent};
 
 const MAX_ITEMS: usize = 2048;
+const MAX_POSES: usize = 64 * 1024;
 
 fn word(bytes: &[u8], start: usize) -> Option<usize> {
     Some(u32::from_le_bytes(bytes.get(start..start.checked_add(4)?)?.try_into().ok()?) as usize)
@@ -141,7 +142,7 @@ pub(super) fn reader(bytes: &[u8]) -> Option<EventReader<&[u8]>> {
     Some(ParserConfig::new().allow_multiple_root_elements(false).create_reader(bytes))
 }
 
-fn xml(bytes: &[u8]) -> Option<()> {
+fn xml(bytes: &[u8], limit: usize) -> Option<()> {
     if !bytes.starts_with(b"<roblox") {
         return None;
     }
@@ -151,7 +152,7 @@ fn xml(bytes: &[u8]) -> Option<()> {
             XmlEvent::StartElement { name, .. } => {
                 depth += 1;
                 items += usize::from(name.local_name == "Item");
-                if depth > 48 || items > MAX_ITEMS || name.namespace.is_some() {
+                if depth > 48 || items > limit || name.namespace.is_some() {
                     return None;
                 }
             }
@@ -167,7 +168,7 @@ fn model(bytes: &[u8]) -> Option<WeakDom> {
     if bytes.starts_with(b"<roblox!") {
         binary(bytes)?;
     } else {
-        xml(bytes)?;
+        xml(bytes, MAX_ITEMS)?;
     }
     std::panic::catch_unwind(|| kiu_core::io::load_model_bytes(bytes)).ok()?.ok()
 }
@@ -182,6 +183,8 @@ pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
         match item.class.as_str() {
             "Accessory" | "Hat" => accessory = true,
             "Part" | "MeshPart" | "CharacterMesh" | "SpecialMesh" => geometry = true,
+            // The catalogue's thumbnail view, saved inside many classic hats and hairs.
+            "Camera" if kind == Kind::Accessory => {}
             "Sparkles" | "Fire" | "Smoke" | "ParticleEmitter" | "PointLight" | "SpotLight"
             | "SurfaceLight" | "Beam" | "Trail" if kind == Kind::Accessory => {}
             "Model" | "Folder" | "Attachment" | "Bone" | "FaceControls" | "WrapTarget" | "WrapLayer"
@@ -193,6 +196,11 @@ pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
         }
     }
     geometry && accessory == (kind == Kind::Accessory)
+}
+
+/// Clips published before the binary format are still delivered as XML.
+pub(super) fn legacy_clip(bytes: &[u8]) -> bool {
+    xml(bytes, MAX_POSES).is_some()
 }
 
 pub(super) fn animation_pack(bytes: &[u8]) -> bool {
@@ -378,8 +386,8 @@ mod tests {
         for declaration in ["<!DOCTYPE roblox>", "<!ENTITY x 'value'>", "<![IGNORE["] {
             assert!(reader(declaration.as_bytes()).is_none());
         }
-        assert!(xml(b"<roblox><![CDATA[unfinished</roblox>").is_none());
-        assert!(xml(b"<roblox><Item/></roblox><roblox/>").is_none());
+        assert!(xml(b"<roblox><![CDATA[unfinished</roblox>", MAX_ITEMS).is_none());
+        assert!(xml(b"<roblox><Item/></roblox><roblox/>", MAX_ITEMS).is_none());
     }
 
     #[test]
@@ -397,13 +405,41 @@ mod tests {
     }
 
     #[test]
+    fn a_thumbnail_camera_does_not_refuse_a_classic_accessory() {
+        let item = InstanceBuilder::new;
+        let hair = |child| encode(item("Accessory").with_child(item("Camera").with_child(child))
+            .with_child(item("Part").with_child(item("SpecialMesh")).with_child(item("Attachment"))));
+        for ty in [8, 41] {
+            assert!(Kind::delivered(ty).unwrap().accepts(&hair(item("Vector3Value"))));
+            assert!(!Kind::delivered(ty).unwrap().accepts(&hair(item("LocalScript"))));
+        }
+        assert!(!Kind::Body.accepts(&encode(item("Part").with_child(item("Camera")))));
+    }
+
+    #[test]
+    fn a_clip_is_accepted_in_either_file_format() {
+        let clip = |poses: usize| format!(r#"<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4" assettype="animation">
+            <External>null</External><Item class="KeyframeSequence" referent="RBX0"><Properties/>
+            <Item class="Keyframe" referent="RBX1">{}</Item></Item></roblox>"#, r#"<Item class="Pose"/>"#.repeat(poses));
+        assert!(Kind::Animation.accepts(clip(3).as_bytes()));
+        assert!(Kind::Animation.accepts(clip(MAX_ITEMS).as_bytes()));
+        assert!(!Kind::Animation.accepts(clip(MAX_POSES).as_bytes()));
+        assert!(!Kind::Animation.accepts(clip(3).replace("<External>", "<!DOCTYPE x><External>").as_bytes()));
+        assert!(!Kind::Animation.accepts(b"<html><body>try again later</body></html>"));
+        assert!(Kind::Animation.accepts(&encode(InstanceBuilder::new("KeyframeSequence"))));
+    }
+
+    #[test]
     fn avatar_animation_packs_require_animation_data_and_exclude_code() {
         let item = InstanceBuilder::new;
         let pack = |class| encode(item("Folder").with_child(item("StringValue")
             .with_child(item("Animation").with_child(item(class)))));
         let valid = pack("NumberValue");
         assert_eq!(Kind::AnimationPack.label(), "animation");
-        for ty in 48..=56 {
+        // 61 is an emote and 78 the face's mood.
+        for ty in (48..=56).chain([61, 78]) {
             assert_eq!(Kind::delivered(ty), Some(Kind::AnimationPack));
             assert!(Kind::delivered(ty).unwrap().accepts(&valid));
         }

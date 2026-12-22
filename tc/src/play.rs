@@ -1616,6 +1616,11 @@ fn asset_state(id: u64) -> Option<&'static str> {
     reason(id).map(reason_word)
 }
 
+// Without an account nothing answers for the assets.
+fn has_account() -> bool {
+    ASSET_HOOKS.get().is_some()
+}
+
 fn prefer_assets(ids: &[u64]) {
     if let Some((_, prioritize)) = ASSET_HOOKS.get()
         && !ids.is_empty()

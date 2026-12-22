@@ -241,7 +241,7 @@ impl Frames {
                 lacking,
                 status,
                 maps,
-                map_status: assets::material_status(textures, &samples),
+                map_status: assets::material_status(textures, &samples, super::super::has_account()),
                 unmade,
                 assets,
                 meshes: meshes_drawn,

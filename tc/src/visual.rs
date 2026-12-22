@@ -324,17 +324,23 @@ fn reuse_frame_assets(missing: &mut Value, shots: &[Value]) {
     }
 }
 
+const RESERVE: Duration = Duration::from_millis(250);
+
+/// Opening the GPU and dressing the avatar come before the images of a picture. Neither uses up their wait.
+fn postponed(until: Instant, spent: Duration, deadline: Instant) -> Instant {
+    (until + spent).min(deadline.checked_sub(RESERVE).unwrap_or(deadline)).max(until)
+}
+
 fn asset_cutoff(
     now: Instant, deadline: Instant, asked: Option<Duration>, video_round: Option<u32>, previous: Option<&Value>,
 ) -> Instant {
-    let reserve = Duration::from_millis(250);
     let later_video = video_round.is_some_and(|round| round > 0);
     let stalled = later_video && previous.is_some_and(|shot| {
         shot["assets_pending"].as_u64().unwrap_or(0) > 0 || shot["ui_pending"].as_u64().unwrap_or(0) > 0
             || shot["fonts_pending"] == true
     });
     let ms = if stalled { 32 } else if later_video { 250 } else { 1800 };
-    now + asked.unwrap_or(Duration::from_millis(ms)).min(deadline.saturating_duration_since(now).saturating_sub(reserve))
+    now + asked.unwrap_or(Duration::from_millis(ms)).min(deadline.saturating_duration_since(now).saturating_sub(RESERVE))
 }
 
 #[derive(Clone, Copy)]
@@ -530,8 +536,10 @@ impl Session {
             let insets = self.insets;
             let cache = self.cache.clone();
             let access = driver::ModelAccess::default();
+            let deadline = self.deadline;
+            let fixed = wait.is_some() || video_round.is_some();
             let reader = access.clone();
-            let initialized = self.driver.run(self.deadline, allowed, retried, || generation.discard(), move |slot, _| {
+            let initialized = self.driver.run(self.deadline, allowed, retried, || generation.discard(), move |slot, limit| {
                 if slot.as_ref().is_none_or(|gpu| !Arc::ptr_eq(&gpu.generation, &worker)) {
                     let stores = assets.as_ref().map(|run| run.stores().as_ref());
                     let mut gpu = Gpu::in_cache(insets, shared.as_deref(), stores, &cache, worker)
@@ -541,16 +549,18 @@ impl Session {
                 }
                 let gpu = slot.as_mut().unwrap();
                 gpu.begin();
-                let init = start.elapsed().as_millis();
+                let init = start.elapsed();
                 let waited = if let (Some((cam, load)), Some(shared)) = (warm, shared) {
                     let _reading = reader.enter()?;
-                    gpu.wait_for_avatar(&shared, &cam, size, &load, until)
+                    // The driver gives up on this job at `limit`.
+                    gpu.wait_for_avatar(&shared, &cam, size, &load, postponed(until, init, limit))
                 } else {
                     Duration::ZERO
                 };
-                Ok((init, waited))
+                let spent = if fixed { init } else { init + waited };
+                Ok((init.as_millis(), waited, postponed(until, spent, deadline)))
             });
-            let (init, waited) = match initialized {
+            let (init, waited, until) = match initialized {
                 Ok(times) => times,
                 Err(error) if access.close_while_reading() => {
                     self.model_blocked = true;
@@ -1222,12 +1232,12 @@ impl Gpu {
             ((pending, outside_view, blocked), pending > 0 && !blocked, retry)
         });
         self.waited += waited;
-        let pending = if blocked { 0 } else { pending };
-        self.awaiting = pending;
+        self.awaiting = if blocked { 0 } else { pending };
         self.scene_reused = unchanged;
         self.items_reused = if unchanged { scene.items().len() } else { 0 };
         self.previous = Some(key);
         let mut absent = manifest.missing();
+        let plain = assets::plain_materials(&mut absent, super::has_account());
         if blocked {
             // Report the failure for this frame only. A later frame may retry.
             for item in &mut absent {
@@ -1246,10 +1256,11 @@ impl Gpu {
         }).count();
         let mut missing = json!({
             "meshes": meshes, "textures": absent.len() - meshes,
-            "loading": fitting(absent.iter()), "pending": pending,
+            "loading": fitting(absent.iter()), "pending": self.awaiting,
             "outside_view": outside_view,
         });
         assets::missing_scene(doc, &absent, &mut missing, video);
+        assets::note_plain(plain.iter().filter_map(|item| item.need.asset()).map(|(_, id)| id), &mut missing);
         missing
     }
 
@@ -1933,6 +1944,19 @@ mod tests {
         missing.as_object_mut().unwrap().remove("avatar");
         missing["assets"]["avatar"] = json!({"http_403":[1]});
         assert!(!compare::world_ready(&missing));
+    }
+
+    #[test]
+    fn opening_the_gpu_and_the_avatar_do_not_use_up_the_wait_for_assets() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let opened = |deadline| postponed(asset_cutoff(start, deadline, None, None, None), Duration::from_millis(2600), deadline);
+        assert_eq!(opened(after(60_000)), after(4400));
+        assert_eq!(opened(after(3000)), after(2750));
+        assert_eq!(opened(after(200)), start);
+        assert_eq!(postponed(after(1800), Duration::ZERO, after(60_000)), after(1800));
+        // The driver's own limit is nearer than a slow opening asks for.
+        assert_eq!(postponed(after(1800), Duration::from_secs(9), after(5800)), after(5550));
     }
 
     #[test]

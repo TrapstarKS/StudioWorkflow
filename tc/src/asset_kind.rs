@@ -41,15 +41,13 @@ impl Kind {
     }
 
     pub(super) fn delivered(type_id: u64) -> Option<Self> {
-        if (48..=56).contains(&type_id) {
-            return Some(Self::AnimationPack);
-        }
         [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation, Self::Union,
             Self::TexturePack, Self::FontFamily, Self::FontFace, Self::TShirt, Self::Shirt, Self::Pants]
             .into_iter().find(|&kind| kind as u64 == type_id)
             .or_else(|| match kiu_core::reflect::enum_item_name("AssetType", u32::try_from(type_id).ok()?)? {
                 "Face" => Some(Self::Decal),
                 "Head" | "DynamicHead" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg" => Some(Self::Body),
+                name if name.ends_with("Animation") => Some(Self::AnimationPack),
                 name if name == "Hat" || name.ends_with("Accessory") => Some(Self::Accessory),
                 _ => None,
             })
@@ -104,7 +102,7 @@ impl Kind {
             Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))
                 .with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
                 .is_some_and(|(w,h)| (1..=4096).contains(&w) && (1..=4096).contains(&h)),
-            Self::Animation => bytes.starts_with(b"<roblox!\x89\xff\r\n\x1a\n"),
+            Self::Animation => bytes.starts_with(b"<roblox!\x89\xff\r\n\x1a\n") || avatar::legacy_clip(bytes),
             Self::Sound => bytes.starts_with(b"OggS") || bytes.starts_with(b"ID3")
                 || bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE"
                 || bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0,
