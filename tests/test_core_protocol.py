@@ -202,6 +202,32 @@ class PythonContracts(URLContracts, unittest.TestCase):
 class RustServer:
     package = PROJECT
 
+    def resend(self, send, busy):
+        """The core refuses, without running it, a request that meets a file scan. The plugin sends it again."""
+        deadline = time.monotonic() + 5
+        while busy(answer := send()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return answer
+
+    def post(self, route, **fields):
+        if fields.get("protocol", 2) >= 3 and "request_id" not in fields:
+            self.request_sequence += 1
+            fields["request_id"] = "request-" + str(self.request_sequence)
+
+        def send():
+            try:
+                return URLContracts.post(self, route, **fields)
+            except HTTPError as error:
+                if error.code != 503 or "Bridge busy" not in "".join(error.__notes__):
+                    raise
+                error.close()
+                return error
+
+        answer = self.resend(send, lambda reply: isinstance(reply, HTTPError) or reply.get("retry") is True)
+        if isinstance(answer, HTTPError):
+            raise answer
+        return answer
+
     def start_bridge(self):
         self.server = subprocess.Popen(
             [CORE, "bridge", "--root", str(self.root), "--python", sys.executable,
@@ -265,7 +291,6 @@ class WatcherContracts(RustServer, unittest.TestCase):
     auto_sync = True
     setUp = URLContracts.setUp
     snapshot = URLContracts.snapshot
-    post = URLContracts.post
     record = URLContracts.record
     request = URLContracts.request
 
@@ -464,7 +489,6 @@ class LockedSaveContracts(RustServer, unittest.TestCase):
     auto_sync = True
     request = URLContracts.request
     snapshot = URLContracts.snapshot
-    post = URLContracts.post
     record = URLContracts.record
 
     def test_disk_full_during_archive_retries_the_save_once_space_returns(self):
@@ -527,7 +551,6 @@ class HelperContracts(RustServer, unittest.TestCase):
     auto_sync = False
     request = URLContracts.request
     snapshot = URLContracts.snapshot
-    post = URLContracts.post
     record = URLContracts.record
 
     def setUp(self):
@@ -575,7 +598,7 @@ class HelperContracts(RustServer, unittest.TestCase):
             try:
                 self.marker("finishing")
                 fields = dict(place=2, protocol=3, capabilities=[], request_id="during-finish")
-                self.assertEqual(self.post("/heartbeat", **fields),
+                self.assertEqual(URLContracts.post(self, "/heartbeat", **fields),
                                  {"ok": True, "retry": True, "retry_after_seconds": 0.2})
                 self.assertFalse(finish.done())
                 self.marker("busy-observer-2")
@@ -609,13 +632,18 @@ class HelperContracts(RustServer, unittest.TestCase):
         (self.workspace.state / "crash").touch()
         payload = {"place_id": 1, "session": "observer-1", "mode": "Edit", "epoch": 1,
                    "protocol_version": 3, "request_id": "once", "operation_limit": 2}
-        self.assertEqual(self.request("/heartbeat", payload)[0], 503)
+
+        def heartbeat(**fields):
+            return self.resend(lambda: self.request("/heartbeat", dict(payload, **fields)),
+                               lambda reply: reply[1].get("retry") is True)
+
+        self.assertEqual(heartbeat()[0], 503)
         self.assertEqual(self.request("/health?status=0")[0], 200)
         with self.workspace.connect() as db:
             self.assertEqual(db.execute("SELECT state FROM operations WHERE id=?", (job["id"],)).fetchone()[0],
                              "delivered")
-        self.assertEqual(self.request("/heartbeat", dict(payload, request_id="second"))[1]["operations"], [])
-        self.assertEqual(self.request("/heartbeat", payload)[1]["operations"][0]["id"], job["id"])
+        self.assertEqual(heartbeat(request_id="second")[1]["operations"], [])
+        self.assertEqual(heartbeat()[1]["operations"][0]["id"], job["id"])
 
     def marker(self, name):
         path = self.workspace.state / name
