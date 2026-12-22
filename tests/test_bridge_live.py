@@ -325,9 +325,9 @@ class SaveTiming(LiveCase):
         self.identity = "main", self.path
 
     def marked(self, changed, now):
-        with patch.object(self.ws, "mark_saved") as mark:
-            self.clock.tick(changed, now)
-        return bool(mark.call_args and mark.call_args.args[0])
+        self.ws.ready_saves.clear()
+        self.clock.tick(changed, now)
+        return self.ws.ready_saves == {self.identity: digest("return 2\n")}
 
     def waiting(self):
         self.open()
@@ -374,6 +374,15 @@ class SaveTiming(LiveCase):
         self.clock.tick(set(), 100.3)
         self.ws.auto_sync(only=set())
         self.assertEqual([job["source"] for job in self.post("/heartbeat")["operations"]], ["return 2\n"])
+
+    def test_half_of_the_next_save_is_not_taken_for_the_finished_one(self):
+        self.waiting()
+        self.clock.tick(set(), 0)
+        self.clock.tick({self.identity}, 100)
+        self.local("return")  # the next save, cut in the middle
+        self.assertTrue(self.marked(set(), 100.3))
+        self.ws.auto_sync(only=set())
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
 
 
 @unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")

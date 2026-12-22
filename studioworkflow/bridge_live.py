@@ -327,10 +327,12 @@ class SaveClock:
         self.saves = {identity: save for identity, save in self.saves.items()
                       if save[1] is not None or now - save[0] < debounce}
         if ready:
+            # The text seen by the last scan. The file may already hold half of the next save.
             with self.workspace.connect() as connection:
-                waiting = {tuple(row) for row in connection.execute(
-                    "SELECT place,path FROM autosync WHERE state='waiting'")}
-            self.workspace.mark_saved(waiting.intersection(ready))
+                for place, path, seen in connection.execute(
+                        "SELECT place,path,observed_hash FROM autosync WHERE state='waiting'"):
+                    if (place, path) in ready and seen:
+                        self.workspace.ready_saves[place, path] = seen
 
     def due(self):
         """When the next save is ready, on the monotonic clock."""
