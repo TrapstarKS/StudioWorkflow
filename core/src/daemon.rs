@@ -34,6 +34,19 @@ pub fn acquire(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+pub async fn listener_lock(path: &Path) -> io::Result<File> {
+    // A concurrent liveness probe briefly acquires the very lock it checks.
+    let end = Instant::now() + Duration::from_millis(250);
+    loop {
+        match acquire(path) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn publish(path: &Path, data: &str) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::create_new(&tmp)?;
@@ -284,6 +297,21 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_probe_can_finish_during_listener_startup() {
+        let path = std::env::temp_dir().join(format!("sw-probe-{}.lock", std::process::id()));
+        let probe = File::create_new(&path).unwrap();
+        probe.try_lock().unwrap();
+        let (owner, ()) = tokio::join!(listener_lock(&path), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(probe);
+        });
+        let owner = owner.unwrap();
+        assert!(acquire(&path).is_err());
+        drop(owner);
+        fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn failed_accept_backs_off_then_allows_the_next_client() {
