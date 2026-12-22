@@ -1,7 +1,7 @@
 //! Validate a wearable as data before handing its original bytes to the avatar loader.
 use super::{Kind, numeric_id};
 use kiu_core::{Variant, WeakDom};
-use xml::reader::{EventReader, XmlEvent};
+use xml::reader::{EventReader, ParserConfig, XmlEvent};
 
 const MAX_ITEMS: usize = 2048;
 
@@ -33,12 +33,22 @@ fn binary(bytes: &[u8]) -> Option<()> {
     None
 }
 
+pub(super) fn reader(bytes: &[u8]) -> Option<EventReader<&[u8]>> {
+    // CDATA is property text. Reject declarations before parsing any entities.
+    if bytes.contains(&0) || bytes.split(|&b| b == b'<').skip(1)
+        .any(|tag| tag.starts_with(b"!") && !tag.starts_with(b"![CDATA["))
+    {
+        return None;
+    }
+    Some(ParserConfig::new().allow_multiple_root_elements(false).create_reader(bytes))
+}
+
 fn xml(bytes: &[u8]) -> Option<()> {
-    if !bytes.starts_with(b"<roblox") || bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
+    if !bytes.starts_with(b"<roblox") {
         return None;
     }
     let (mut depth, mut items) = (0usize, 0usize);
-    for event in EventReader::new(bytes) {
+    for event in reader(bytes)? {
         match event.ok()? {
             XmlEvent::StartElement { name, .. } => {
                 depth += 1;
@@ -74,6 +84,8 @@ pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
         match item.class.as_str() {
             "Accessory" | "Hat" => accessory = true,
             "Part" | "MeshPart" | "CharacterMesh" | "SpecialMesh" => geometry = true,
+            "Sparkles" | "Fire" | "Smoke" | "ParticleEmitter" | "PointLight" | "SpotLight"
+            | "SurfaceLight" | "Beam" | "Trail" if kind == Kind::Accessory => {}
             "Model" | "Folder" | "Attachment" | "Bone" | "FaceControls" | "WrapTarget" | "WrapLayer"
             | "SurfaceAppearance" | "Decal" | "Texture" | "Weld" | "Motor6D" | "WeldConstraint"
             | "Configuration" | "ObjectValue" | "TouchTransmitter" | "Color3Value"
@@ -174,6 +186,37 @@ mod tests {
         let rig = encode(item("MeshPart").with_child(item("HumanoidRigDescription")
             .with_child(item("DigitsRigDescription"))));
         assert!(Kind::Body.accepts(&rig));
+    }
+
+    #[test]
+    fn cdata_is_text_in_accessories_and_image_urls() {
+        let accessory = br#"<roblox version="4"><Item class="Accessory" referent="RBX0">
+            <Properties><string name="Name"><![CDATA[Hat & co]]></string></Properties>
+            <Item class="Part" referent="RBX1"><Properties/></Item></Item></roblox>"#;
+        assert!(Kind::Accessory.accepts(accessory));
+        let decal = br#"<roblox version="4"><Item class="Decal"><Properties>
+            <Content name="Texture"><url><![CDATA[rbxassetid://42]]></url></Content>
+            </Properties></Item></roblox>"#;
+        assert_eq!(super::super::image_id(Kind::Decal, decal), Some(42));
+        for declaration in ["<!DOCTYPE roblox>", "<!ENTITY x 'value'>", "<![IGNORE["] {
+            assert!(reader(declaration.as_bytes()).is_none());
+        }
+        assert!(xml(b"<roblox><![CDATA[unfinished</roblox>").is_none());
+        assert!(xml(b"<roblox><Item/></roblox><roblox/>").is_none());
+    }
+
+    #[test]
+    fn classic_hat_effects_are_limited_to_accessories() {
+        let item = InstanceBuilder::new;
+        for effect in ["Sparkles", "Fire", "Smoke", "ParticleEmitter", "PointLight",
+                       "SpotLight", "SurfaceLight", "Beam", "Trail"] {
+            let handle = || item("Part").with_child(item(effect));
+            assert!(Kind::Accessory.accepts(&encode(item("Hat").with_child(handle()))));
+            assert!(!Kind::Body.accepts(&encode(handle())));
+        }
+        let unsafe_hat = item("Hat").with_child(item("Part")
+            .with_child(item("Sparkles").with_child(item("Script"))));
+        assert!(!Kind::Accessory.accepts(&encode(unsafe_hat)));
     }
 
     #[test]

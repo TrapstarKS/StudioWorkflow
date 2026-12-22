@@ -166,7 +166,7 @@ fn font(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn image_id(kind: Kind, bytes: &[u8]) -> Option<u64> {
-    use xml::reader::{EventReader, XmlEvent};
+    use xml::reader::XmlEvent;
     let (class, property) = kind.wrapper()?;
     if bytes.len() > 64 * 1024 {
         return None;
@@ -174,14 +174,11 @@ pub(super) fn image_id(kind: Kind, bytes: &[u8]) -> Option<u64> {
     if bytes.starts_with(b"<roblox!") {
         return avatar::image(bytes, class, property);
     }
-    if bytes.contains(&0) || bytes.windows(2).any(|s| s == b"<!") {
-        return None;
-    }
     let mut path = Vec::<String>::new();
     let mut item = false;
     let mut texture = false;
     let mut result = None;
-    for event in EventReader::new(bytes) {
+    for event in avatar::reader(bytes)? {
         match event.ok()? {
             XmlEvent::StartElement { name, attributes, .. } => {
                 if path.len() >= 8 || name.namespace.is_some() {
@@ -205,7 +202,7 @@ pub(super) fn image_id(kind: Kind, bytes: &[u8]) -> Option<u64> {
                 }
                 path.push(name.local_name);
             }
-            XmlEvent::Characters(value) if texture => {
+            XmlEvent::Characters(value) | XmlEvent::CData(value) if texture => {
                 if result.is_some() || path.len() != 5 {
                     return None;
                 }
