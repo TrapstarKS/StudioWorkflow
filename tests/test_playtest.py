@@ -755,7 +755,7 @@ class RealPlayTest(_NativePlay):
         self.assertEqual((failure["level"], failure["script"], failure["line"]), ("error", "ServerScriptService.Main", 12))
         self.assertIn("a warning", problems)
         self.assertTrue(any("using local DataStores" in message for message in problems), problems)
-        self.assertEqual(result["datastores"]["mode"], "local")
+        self.assertEqual(result["datastores"], {"mode": "memory"})
         self.assertEqual(result["http"], "off")
         texts = [line["text"] for line in result["output"]]
         self.assertIn("server started", texts)
@@ -915,7 +915,7 @@ class RealScriptedPlayTest(_NativePlay):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["steps"][1]["value"], 1)
         self.assertIn("rolled", [line["text"] for line in result["output"]])
-        self.assertEqual((result["datastores"]["mode"], result["http"]), ("local", "off"))
+        self.assertEqual((result["datastores"], result["http"]), ({"mode": "memory"}, "off"))
         self.assertEqual(result["player"]["name"], "Player1")
 
     def test_scripted_saves_stay_local_in_the_profile(self):

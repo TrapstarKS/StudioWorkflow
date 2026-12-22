@@ -282,7 +282,11 @@ def workload(slot, result):
                                  "players", "device", "local_scripts", "profile_note", "layout",
                                  "failed_step", "steps_skipped", "http_refused", "http_off", "errors", "errors_more"})
     require(all(isinstance(result.get(k), dict) for k in ("datastores", "player", "problems", "engine_gaps")))
-    require(result.get("http") == "off" and result["datastores"].get("mode") == "local")
+    require(result.get("http") == "off")
+    if slot.startswith("base-"):
+        require(result["datastores"].get("mode") == "local")
+    else:
+        require(result["datastores"] == {"mode": "memory"})
     player = result["player"]
     require(player.get("from") == "default" and type(player.get("user_id")) is int and player["user_id"] == -1)
     problems = result["problems"]

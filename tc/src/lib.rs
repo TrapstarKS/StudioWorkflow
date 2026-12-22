@@ -111,6 +111,21 @@ fn open_profile(dir: &Path, reset: bool, temp: &Path) -> Result<Profile, String>
     }
 }
 
+fn store_report(datastores: &Path, persist: bool) -> Value {
+    if persist {
+        json!({ "mode": "local", "folder": datastores })
+    } else {
+        json!({ "mode": "memory" })
+    }
+}
+
+#[test]
+fn only_a_profile_writer_reports_a_save_folder() {
+    let path = Path::new("datastores");
+    assert_eq!(store_report(path, false), json!({"mode":"memory"}));
+    assert_eq!(store_report(path, true), json!({"mode":"local", "folder":"datastores"}));
+}
+
 // --- seed ---
 
 // must match kiu_engine datastore.rs `Stores::path`: <dir>/v2/<hex of "store/scope" in 100-char
@@ -484,7 +499,7 @@ fn play(
         }
         if request["report"] == "full" {
             result["file"] = json!(file);
-            result["datastores"] = json!({ "mode": "local", "folder": datastores });
+            result["datastores"] = store_report(&datastores, persist);
             result["http"] = json!(if allow_http { "public internet only" } else { "off" });
             result["seeded"] = json!(seeded);
             if let Some(profile) = &profile_json {
@@ -562,7 +577,7 @@ fn play(
         "played_seconds": (played * 100.0).round() / 100.0,
         "real_seconds": (real * 10.0).round() / 10.0,
         "player": { "name": player.name, "user_id": player.user_id, "from": player.source },
-        "datastores": { "mode": "local", "folder": datastores },
+        "datastores": store_report(&datastores, persist),
         "http": if allow_http { "public internet only" } else { "off" },
         "assets_failed": log.assets,
         "seeded": seeded,
