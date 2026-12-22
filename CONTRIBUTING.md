@@ -116,6 +116,10 @@ this checkout (relative paths start at the checkout root), or keep each crate's 
 Only matching Cargo artifacts under `<target>/edit` reach Python through absolute, child-only
 binary overrides. A missing or unexpected artifact stops the cycle. No installed tool is substituted.
 
+To build `tc/` with a local engine checkout, keep a Cargo configuration outside this repository with
+`[patch]` paths and its own absolute `resolver.lockfile-path` (Cargo 1.97 or newer), and pass it as
+`--engine-config FILE`. The committed manifest and lock stay untouched. A release never uses it.
+
 Compare stage and total times across a cold run, a repeat and a one-line change on the same host.
 Cold means the profile's `deps` folder was absent. Cargo reports each binary as fresh or compiled.
 The 600-second warning measures the command only and never cuts short a stage. **Every result is
@@ -163,7 +167,7 @@ Run this sequence on **native Windows x64 and then native macOS arm64**, using o
 2. Use [isolated setup](docs/setup.md#isolated-setup) with an empty workspace and temporary plugins directory on each OS. Repeat CLI `init` separately from the wheel with its own temporary paths. Test spaces and Unicode, both owned project skills and preservation of existing instructions. Generate the Claude marketplace with `claude-plugin --output TEMP_DIR` without `--install`. Skip login startup, account access and cloud credentials. Never install test plugins into real Studio or client configurations.
 3. [Qualify the archive](docs/prebuilt.md#qualify-a-local-archive) with independently approved pins. Check clean install, reuse, upgrade, corrupted bytes, permissions, repair and discovery by the installed CLI and MCP. Verify the exact four executable hashes and target. Smoke-test queries, syntax, disposable Play, timeouts, cancellation and cleanup. Use only mock transport for observer and session lifecycle tests. Record any unverified native behavior separately.
 4. Check the [API fixtures](docs/api-diagnostics.md), [performance references](docs/performance.md) and [process measurements](docs/measure-play.md) separately. Compare identical workloads. Separate build differences from profiling overhead. When explicitly authorized, validate [visual comparisons](docs/visual-comparison.md) in a separate GPU pass with disposable fixtures, including late asset failures. Record observations per platform.
-5. Keep public CI jobs sequential and read-only. Coordinate any native validation outside that workflow. Record the wheel, archive and executable SHA-256 values after signing where applicable. Include notices. Exclude workspace files, generated plugins, private source, keys, mirrors, logs and captures. Hold publication on material failures or missing required platform evidence.
+5. Keep public CI read-only. Coordinate any native validation outside that workflow. Record the wheel, archive and executable SHA-256 values after signing where applicable. Include notices. Exclude workspace files, generated plugins, private source, keys, mirrors, logs and captures. Hold publication on material failures or missing required platform evidence.
 
 ## Bugs and security
 

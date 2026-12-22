@@ -89,6 +89,48 @@ class EditCycleTest(unittest.TestCase):
             self.assertEqual(python.kwargs["env"][key], core["executable"])
         self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol"])
 
+    def test_a_local_engine_applies_to_tc_only_and_never_touches_the_committed_lock(self):
+        config = self.root.parent / "engine.toml"
+
+        def names_lock(path):
+            config.write_text(f'[resolver]\nlockfile-path = "{path.as_posix()}"\n', encoding="utf-8")
+
+        names_lock(self.root.parent / "engine" / "Cargo.lock")
+        reports = [self.artifact(name) for name in edit.SCOPES["all"]]
+        crates = {name: edit.binaries.CRATES[name] for name in edit.SCOPES["all"]}
+
+        def cargo(command, **options):
+            crate = Path(command[command.index("--manifest-path") + 1]).parent.name
+            self.process.stdout = [json.dumps(r) for r in reports if crates[r["target"]["name"]] == crate]
+            return mock.DEFAULT
+
+        self.popen.side_effect = cargo
+        self.assertEqual(edit.main(["all", "--engine-config", str(config)]), 0)
+        for call in self.popen.call_args_list:
+            command = call.args[0]
+            local = str(self.root / "tc" / "Cargo.toml") in command
+            self.assertEqual("--config" in command, local)
+            self.assertEqual("--locked" in command, not local)
+            if local:
+                self.assertEqual(command[command.index("--config") + 1], str(config))
+        self.assertEqual(self.popen.call_count, 3)
+
+        self.popen.reset_mock()
+        self.root.mkdir(exist_ok=True)
+        inside = self.root / "engine.toml"
+        inside.write_bytes(config.read_bytes())
+        for path in (inside, self.root / "missing.toml"):
+            with self.subTest(path=path.name), self.assertRaises(SystemExit):
+                edit.main(["tc", "--engine-config", str(path)])
+        for lock in (Path("engine/Cargo.lock"), self.root / "tc" / "Cargo.lock"):
+            names_lock(lock)
+            with self.subTest(lock=lock.name), self.assertRaises(SystemExit):
+                edit.main(["tc", "--engine-config", str(config)])
+        config.write_text("[resolver]\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            edit.main(["tc", "--engine-config", str(config)])
+        self.popen.assert_not_called()
+
     def test_query_rechecks_cargo_even_with_a_warm_cache(self):
         query = self.artifact("rbx_query")
         self.process.stdout = [json.dumps(query)]

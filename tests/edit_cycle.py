@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from time import monotonic
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -70,7 +71,7 @@ def artifacts(lines, manifest, folder, names):
     return selected
 
 
-def build(crate, names, env, rust_tests):
+def build(crate, names, env, rust_tests, config=None):
     manifest = ROOT / crate / "Cargo.toml"
     target = (binaries.configured_target(ROOT) or ROOT / crate / "target").resolve()
     folder = target / "edit"
@@ -80,7 +81,9 @@ def build(crate, names, env, rust_tests):
     cargo = binaries.on_path(binaries.file_name("cargo"))
     if not cargo:
         raise RuntimeError("Cargo is required on an absolute PATH entry")
-    options = ["--profile", "edit", "--locked", "-j", JOBS, "--manifest-path", str(manifest),
+    # A local engine resolves to paths, which the committed lock cannot describe. The configuration names its own lock.
+    resolution = ["--config", str(config)] if config else ["--locked"]
+    options = ["--profile", "edit", *resolution, "-j", JOBS, "--manifest-path", str(manifest),
                "--target-dir", str(target)]
     for name in names:
         options.extend(["--bin", name])
@@ -104,7 +107,7 @@ def variables(name):
     return (binaries.OVERRIDES[name], *(("SW_CORE_TEST_BINARY",) if name == "sw_core" else ()))
 
 
-def cycle(scope, rust_tests):
+def cycle(scope, rust_tests, config=None):
     env = dict(os.environ, CARGO_BUILD_JOBS=JOBS, RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1",
                SW_TEST_GPU="0")
     for name in binaries.OVERRIDES:
@@ -114,7 +117,7 @@ def cycle(scope, rust_tests):
     for crate in ("tools", "core", "tc"):
         names = [name for name in SCOPES[scope] if binaries.CRATES[name] == crate]
         if names:
-            overrides.update(build(crate, names, env, rust_tests))
+            overrides.update(build(crate, names, env, rust_tests, config if crate == "tc" else None))
     suites = ["test_protocol_integration", *(SUITES[name] for name in SCOPES[scope])]
     env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
     with stage("Python " + " ".join(suites)):
@@ -125,13 +128,25 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scope", choices=SCOPES)
     parser.add_argument("--rust-tests", action="store_true", help="also test the selected Rust binaries")
+    parser.add_argument("--engine-config", type=Path, help="Cargo configuration outside the checkout that builds tc/ "
+                        "with a local engine and sets resolver.lockfile-path")
     args = parser.parse_args(argv)
     if args.scope == "python" and args.rust_tests:
         parser.error("--rust-tests requires a native scope")
+    if args.engine_config:
+        try:
+            config = args.engine_config.resolve(strict=True)
+            lock = tomllib.loads(config.read_text(encoding="utf-8")).get("resolver", {}).get("lockfile-path")
+        except (OSError, ValueError) as error:
+            parser.error(f"--engine-config: {error}")
+        if (config.is_relative_to(ROOT) or not lock or not Path(lock).is_absolute()
+                or Path(lock).resolve().is_relative_to(ROOT)):
+            parser.error("--engine-config and its absolute resolver.lockfile-path must be outside this checkout")
+        args.engine_config = config
     start = monotonic()
     status = "incomplete"
     try:
-        cycle(args.scope, args.rust_tests)
+        cycle(args.scope, args.rust_tests, args.engine_config)
         status = "completed"
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
