@@ -687,7 +687,8 @@ impl Studio {
     fn read(&self, url: &str, budget: Duration) -> Checked<Option<Value>> {
         let (code, text) = self.session.get_with_timeout(url, budget).map_err(|_| UNSURE)?;
         match code {
-            200 if text.len() <= 64 * 1024 => Ok(serde_json::from_str(&text).ok()),
+            200 if text.len() <= 64 * 1024 => serde_json::from_str(&text).map(Some).map_err(|_| UNSURE),
+            200 => Err(UNSURE),
             429 => Err(LIMITED),
             408 | 500..=599 => Err(UNSURE),
             _ => Ok(None),
@@ -1253,8 +1254,8 @@ impl<S: Source> Broker<S> {
         self.freed.notify_all();
     }
 
-    // Whether the place of the request may be named. Asked of Roblox once, and a few times more
-    // only while no answer came: a refusal is final, and without an answer the place is not used.
+    // Only a confirmed place may be named. A Play has per-request deadlines, while
+    // the offline seed limits how many unanswered checks it makes in total.
     fn vouched(&self, fetch: Fetch) -> Checked<Option<u64>> {
         let Some(place) = self.place else { return Ok(None) };
         let mut vouched = if self.direct {
@@ -1265,7 +1266,7 @@ impl<S: Source> Broker<S> {
         let tries = match *vouched {
             Vouched::Confirmed => return Ok(Some(place)),
             Vouched::Refused => return Ok(None),
-            Vouched::Unknown(tries) if tries < 3 => tries,
+            Vouched::Unknown(tries) if self.direct || tries < 3 => tries,
             _ => return Err(DENIED),
         };
         // Prefetch shares the lock with visible requests. Never wait out a cooldown here.
@@ -1281,8 +1282,9 @@ impl<S: Source> Broker<S> {
             }
             Err(error @ (LIMITED | cache::BUSY | TIMEOUT)) => Err(if fetch.wait { DENIED } else { error }),
             Err(_) => {
-                *vouched = Vouched::Unknown(tries + 1);
-                Err(if !fetch.wait && tries + 1 < 3 { NETWORK } else { DENIED })
+                let unanswered = tries.saturating_add(1);
+                *vouched = Vouched::Unknown(unanswered);
+                Err(if self.direct || (!fetch.wait && unanswered < 3) { NETWORK } else { DENIED })
             }
         }
     }

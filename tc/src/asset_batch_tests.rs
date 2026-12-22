@@ -514,10 +514,10 @@ fn unanswered_place_checks_are_temporary_for_batch_and_individual_requests() {
         broker.direct = true;
         broker.source.require_place = true;
         broker.grants.individual.store(individual, Ordering::Relaxed);
-        *held(&broker.source.context_errors) = vec![SLOW, UNSURE];
+        *held(&broker.source.context_errors) = vec![SLOW, UNSURE, NETWORK, UNSURE];
         let broker = Arc::new(broker);
         let source = direct::source(&broker);
-        for _ in 0..2 {
+        for _ in 0..4 {
             assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Temporary { status: 503, retry_after: None }));
             assert!(held(&broker.denied).is_empty());
             assert_eq!(broker.access(true).contexts, [0, 0]);
@@ -525,6 +525,22 @@ fn unanswered_place_checks_are_temporary_for_batch_and_individual_requests() {
         assert_eq!(&**source.fetch(request(1), soon()).as_ref().unwrap(), sound(1).as_slice());
         assert_eq!(broker.access(true).contexts, [1, 1]);
     }
+}
+
+#[test]
+fn unanswered_place_checks_saturate_in_play_but_stop_in_a_seed() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), success);
+    let attempt = Fetch { until: soon(), wait: false };
+    *held(&broker.source.context_errors) = vec![UNSURE; 4];
+    for expected in [NETWORK, NETWORK, DENIED, DENIED] {
+        assert_eq!(broker.vouched(attempt), Err(expected));
+    }
+    assert_eq!(held(&broker.source.context_errors).len(), 1);
+    broker.direct = true;
+    *held(&broker.vouched) = Vouched::Unknown(u8::MAX);
+    assert_eq!(broker.vouched(attempt), Err(NETWORK));
+    assert_eq!(broker.vouched(attempt), Ok(Some(9)));
 }
 
 #[test]
