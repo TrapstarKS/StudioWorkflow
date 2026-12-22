@@ -142,6 +142,25 @@ class Selection(Fixture):
                           VALUES('job','main','session','Example.luau','instance','old','new',?,?)""",
                        (state, time.time()))
 
+    def test_return_to_python_removes_only_owned_metrics(self):
+        supervisor._transition(self.ws, "rust", 0)
+        with self.ws.connect() as db:
+            db.executescript((PROJECT / "core/src/metrics.sql").read_text(encoding="utf-8"))
+            db.executescript("""
+                CREATE TRIGGER core_operations_INSERT AFTER INSERT ON operations
+                BEGIN UPDATE core_counts SET revision=revision+1; END;
+                CREATE TRIGGER core_sessions_invalidation AFTER UPDATE ON sessions
+                BEGIN UPDATE core_counts SET revision=revision+1; END;
+                CREATE TRIGGER core_unrelated AFTER INSERT ON operations BEGIN SELECT 1; END;
+            """)
+        self.pending("uncertain")
+        supervisor._transition(self.ws, "python", 3, "rust_fallback")
+        with self.ws.connect() as db:
+            names = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE name GLOB 'core_*'")}
+            self.assertEqual(names, {"core_unrelated"})
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_versions'").fetchone())
+            self.assertEqual(db.execute("SELECT state FROM operations").fetchone()[0], "uncertain")
+
     def test_possible_write_keeps_python_serving_in_both_directions(self):
         with patch.object(supervisor, "_register") as register, patch.object(supervisor, "_run_python") as python:
             for state in ("queued", "delivered", "uncertain", "applied"):

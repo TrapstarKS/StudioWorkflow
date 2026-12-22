@@ -656,6 +656,19 @@ def _record_core(workspace, core, failures, reason=None, *, started=None):
     atomic_write(_safe_file(_runtime_path(workspace)), json.dumps(record))
 
 
+def _remove_core_metrics(db):
+    # Only objects owned by metrics.sql and database::install. Keep inventory_versions intact.
+    for table in ("script", "operations", "package_exports", "outbound_control", "sessions",
+                  "autosync", "file_bases", "file_identities", "leases", "deferred_edits"):
+        for action in ("insert", "update", "delete"):
+            db.execute(f"DROP TRIGGER IF EXISTS core_{table}_{action}")
+    db.execute("DROP TRIGGER IF EXISTS core_sessions_invalidation")
+    for index in ("core_issues", "core_pending", "core_exports"):
+        db.execute(f"DROP INDEX IF EXISTS {index}")
+    db.execute("DROP TABLE IF EXISTS core_flags")
+    db.execute("DROP TABLE IF EXISTS core_counts")
+
+
 def _transition(workspace, core, failures, reason=None):
     """Change owner only under the transport lock and an exclusive writer reservation."""
     with _election(workspace.state / "bridge.lock", time.monotonic() + 0.25), \
@@ -672,6 +685,9 @@ def _transition(workspace, core, failures, reason=None):
                 if core == "rust" and _pending(db):
                     _record_core(workspace, previous["core"], failures, "edits_pending")
                     return previous["core"]
+                if core == "python":
+                    _remove_core_metrics(db)
+                    db.commit()
                 _record_core(workspace, core, failures, reason)
         else:
             _record_core(workspace, core, failures, reason)
