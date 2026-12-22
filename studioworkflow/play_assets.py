@@ -152,9 +152,31 @@ def _sample(row, *, visible=False):
             or not isinstance(frames, list) or len(frames) > 2048
             or any(not positive_id(i) or i > 2048 for i in frames)):
         raise ValueError("Invalid asset sample details")
-    if where and (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", where)
-                  or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", where)):
+    if where and _private_path(where):
         row["where"] = "(redacted)"
+
+
+def _private_path(path):
+    return (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", path)
+            or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", path))
+
+
+def _ui_row(row):
+    """Check a row of what the interface asks for and is not drawn with, and hide text a report should not repeat."""
+    if (not isinstance(row, dict) or row.keys() - {"kind", "asked", "screen", "where", "reason", "drawn", "others"}
+            or row.get("kind") not in ("image", "font", "video")
+            or type(row.get("others", 0)) is not int or not 0 <= row.get("others", 0) <= 2**32 - 1):
+        raise ValueError("Invalid missing_ui row")
+    for key in ("asked", "screen", "where", "reason", "drawn"):
+        text = row.get(key, "" if key == "drawn" else None)
+        if not isinstance(text, str) or len(text) > 256 or not text.isprintable():
+            raise ValueError("Invalid missing_ui row details")
+        if key in ("screen", "where"):
+            private = _private_path(text)
+        else:
+            private = re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?:", text)
+        if text and private:
+            row[key] = "(redacted)"
 
 
 def validate_report(result, budget):
@@ -430,14 +452,14 @@ def capture_details(report, visual, request):
                 or type(frame.get("missing_visible_omitted", 0)) is not int
                 or not 0 <= frame.get("missing_visible_omitted", 0) <= 2**32 - 1
                 or not isinstance(rows, list) or len(rows) > MAX_ASSETS
-                or type(frame.get("fonts_replaced", 0)) is not int
-                or not 0 <= frame.get("fonts_replaced", 0) <= 2**32 - 1
-                or not isinstance(frame.get("thumbnails_missing", []), list)
-                or len(frame.get("thumbnails_missing", [])) > 32):
+                or not isinstance(frame.get("missing_ui", []), list)
+                or len(frame.get("missing_ui", [])) > 32
+                or type(frame.get("missing_ui_omitted", 0)) is not int
+                or not 0 <= frame.get("missing_ui_omitted", 0) <= 2**32 - 1):
             raise ValueError("Invalid capture asset diagnostics")
-        # Users' pictures, not the place's assets: told, and no reason to fail the run.
-        for row in frame.get("thumbnails_missing", []):
-            _sample(row, visible=True)
+        # Not the place's assets: told, and no reason to fail the run.
+        for row in frame.get("missing_ui", []):
+            _ui_row(row)
         if "viewport_frames_not_rendered" in frame:
             viewports = max(viewports or 0, count)
         for row in rows:

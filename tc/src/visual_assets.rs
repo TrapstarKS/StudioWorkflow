@@ -388,13 +388,21 @@ fn shown_part(doc: &Doc, absolute: &HashMap<Ref, Rect>, r: Ref, mut rect: Rect) 
     let mut at = doc.parent_of(r);
     // A cyclic or absurdly deep tree ends the walk instead of the capture.
     for _ in 0..256 {
-        if at.is_none() || !doc.is_a(at, "GuiBase2d") {
+        if at.is_none() {
+            return Some(rect);
+        }
+        // A Folder takes no part in the layout, and what holds it still clips.
+        if doc.is_a(at, "Folder") {
+            at = doc.parent_of(at);
+            continue;
+        }
+        if !doc.is_a(at, "GuiBase2d") {
             return Some(rect);
         }
         if flag(doc, at, "Visible") == Some(false) || flag(doc, at, "Enabled") == Some(false) {
             return None;
         }
-        if (flag(doc, at, "ClipsDescendants") == Some(true) || doc.is_a(at, "ScrollingFrame"))
+        if (flag(doc, at, "ClipsDescendants") == Some(true) || doc.is_a(at, "ScrollingFrame") || doc.is_a(at, "CanvasGroup"))
             && let Some(bounds) = absolute.get(&at)
         {
             rect = rect.intersect(*bounds);
@@ -496,10 +504,13 @@ pub(super) fn held(
     })
 }
 
-// The host refuses a report whose `where` holds anything it cannot print.
+// The host refuses a report that holds anything it cannot print.
+fn plain(text: &str) -> String {
+    text.chars().map(|c| if c.is_alphanumeric() || c.is_ascii_graphic() { c } else { ' ' }).take(MAX_WHERE).collect()
+}
+
 fn place(doc: &Doc, r: Ref) -> String {
-    let plain = |c: char| if c.is_alphanumeric() || c.is_ascii_graphic() { c } else { ' ' };
-    let name: String = doc.full_name(r).chars().map(plain).take(MAX_WHERE).collect();
+    let name = plain(&doc.full_name(r));
     if name.trim().is_empty() { "PlayerGui".into() } else { name }
 }
 
@@ -527,42 +538,48 @@ pub(super) fn missing_visible(
     (rows, omitted, status)
 }
 
-/// The user or asset whose thumbnail a `rbxthumb://` content names.
-fn thumb_id(content: &str) -> Option<u64> {
-    let lower = content.trim().to_ascii_lowercase();
-    let id = lower.strip_prefix("rbxthumb://")?.split('&').find_map(|pair| pair.strip_prefix("id="))?;
-    id.parse().ok().filter(|id| (1..=i64::MAX as u64).contains(id))
+/// What an object asks for, as a report may repeat it: an address of the web can hold a key.
+fn asked(text: &str) -> String {
+    let lower = text.trim().to_ascii_lowercase();
+    let own = ["rbxassetid://", "rbxasset://", "rbxthumb://"].iter().any(|scheme| lower.starts_with(scheme));
+    if own || !lower.contains("://") { plain(text.trim()) } else { "a web address".into() }
 }
 
-/// Rows for the thumbnails the HUD shows inside `region` that could not be loaded. `state` tells
-/// where the GUI stands with a content. Apart from the asset rows: these ids are no assets of the
-/// place, and a player's picture that Roblox would not give does not fail a run.
-pub(super) fn lost_thumbs(
-    doc: &Doc, absolute: &HashMap<Ref, Rect>, region: Rect,
-    state: impl Fn(&str) -> Option<kiu_gui2d::ImageState>,
-) -> Vec<Value> {
-    use kiu_gui2d::ImageState::{Failed, StandIn};
-    let mut lost = BTreeMap::new();
-    for (&r, &bounds) in absolute {
-        let part = bounds.intersect(region);
-        if !part.is_positive()
-            || !(doc.is_a(r, "ImageLabel") || doc.is_a(r, "ImageButton"))
-            || flag(doc, r, "Visible") == Some(false)
-            || matches!(doc.get_prop(r, "ImageTransparency"), Some(Variant::Float32(t)) if t >= 1.)
-        {
+/// Rows for what the interface asks for and is not drawn with, and how many more were left out. An asset image that
+/// `fate` does not have here is told among the assets of the place instead.
+pub(super) fn missing_ui(
+    doc: &Doc, undrawn: Vec<kiu_gui2d::Undrawn>, fate: impl Fn(u64) -> Fate,
+) -> (Vec<Value>, usize) {
+    use kiu_gui2d::UndrawnKind;
+    let mut rows = Vec::new();
+    let mut omitted = 0;
+    for lost in undrawn {
+        let kind = match lost.kind {
+            UndrawnKind::Image => "image",
+            UndrawnKind::Font => "font",
+            UndrawnKind::Video => "video",
+        };
+        if kind == "image" && image_id(doc, lost.owner).is_some_and(|id| fate(id) != Fate::Here) {
             continue;
         }
-        let Some(content) = scene::content_of(&doc.dom, r, &["ImageContent", "Image"]) else { continue };
-        let Some(id) = thumb_id(&content) else { continue };
-        if !lost.contains_key(&id)
-            && matches!(state(&content), Some(Failed(_) | StandIn(_)))
-            && shown_part(doc, absolute, r, part).is_some()
-        {
-            lost.insert(id, r);
+        if rows.len() >= MAX_ROWS {
+            omitted += 1;
+            continue;
         }
+        let reason = if lost.reason.contains("://") { "other".into() } else { plain(&lost.reason) };
+        let mut row = json!({
+            "kind": kind, "asked": asked(&lost.asked), "screen": place(doc, lost.screen),
+            "where": place(doc, lost.owner), "reason": reason,
+        });
+        if let Some(drawn) = &lost.drawn {
+            row["drawn"] = json!(plain(drawn));
+        }
+        if lost.others > 0 {
+            row["others"] = json!(lost.others);
+        }
+        rows.push(row);
     }
-    lost.into_iter().take(MAX_ROWS)
-        .map(|(id, r)| json!({ "id": id, "where": place(doc, r), "reason": "other" })).collect()
+    (rows, omitted)
 }
 
 #[cfg(test)]
@@ -570,38 +587,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lost_thumbnail_is_told_only_where_the_picture_shows_it() {
+    fn what_the_interface_lacks_is_told_with_its_screen_and_no_private_address() {
         use kiu_core::InstanceBuilder;
-        use kiu_gui2d::ImageState;
+        use kiu_gui2d::{Undrawn, UndrawnKind};
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let root = doc.root();
         let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
-        let mut absolute = HashMap::new();
-        let mut add = |doc: &mut Doc, name: &str, uri: String, x: f32| {
-            let image = Variant::Content(rbx_types::Content::from_uri(uri));
-            let label = InstanceBuilder::new("ImageLabel").with_name(name).with_property("ImageContent", image);
-            let r = doc.insert_builder(label, gui);
-            absolute.insert(r, Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(8., 8.)));
-            r
+        let face = doc.insert_builder(InstanceBuilder::new("ImageLabel").with_name("Face"), gui);
+        let asset = Variant::Content(rbx_types::Content::from_uri("rbxassetid://15"));
+        let icon = InstanceBuilder::new("ImageLabel").with_name("Icon").with_property("ImageContent", asset);
+        let icon = doc.insert_builder(icon, gui);
+        let lost = |kind, asked: &str, owner, reason: &str| Undrawn {
+            kind, asked: asked.into(), owner, screen: gui, others: 0, reason: reason.into(), drawn: None,
         };
-        let thumb = |id: u64| format!("rbxthumb://type=AvatarHeadShot&id={id}&w=150&h=150");
-        add(&mut doc, "Lost", thumb(11), 0.);
-        add(&mut doc, "Here", thumb(12), 10.);
-        add(&mut doc, "Away", thumb(13), 200.);
-        let clear = add(&mut doc, "Clear", thumb(14), 20.);
-        doc.set_prop(clear, "ImageTransparency", Some(Variant::Float32(1.)));
-        add(&mut doc, "Asset", "rbxassetid://15".into(), 30.);
-        let state = |content: &str| Some(match thumb_id(content) {
-            Some(12) => ImageState::Ready,
-            _ => ImageState::Failed("gone".into()),
-        });
-        let region = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 20.));
-        let rows = lost_thumbs(&doc, &absolute, region, state);
-        assert_eq!(rows, [json!({"id":11, "where":"Hud.Lost", "reason":"other"})]);
-        assert!(lost_thumbs(&doc, &absolute, region, |_| Some(ImageState::Loading)).is_empty());
-        assert_eq!(thumb_id("RBXTHUMB://id=7&type=Asset"), Some(7));
-        assert_eq!(thumb_id("rbxthumb://type=Asset&id=0"), None);
-        assert_eq!(thumb_id("rbxassetid://7"), None);
+        // Which of two ids an address means is for the engine to say: the row repeats the address.
+        let thumb = "rbxthumb://type=AvatarHeadShot&id=11&id=12";
+        let undrawn = vec![
+            Undrawn { others: 2, ..lost(UndrawnKind::Image, thumb, face, "HTTP 429") },
+            Undrawn { drawn: Some("SourceSansPro-Regular".into()), ..lost(UndrawnKind::Font, "rbxassetid://9 700", face, "http 403") },
+            lost(UndrawnKind::Video, "https://example.invalid/clip?key=secret", face, "failed at https://example.invalid/?key=secret"),
+            lost(UndrawnKind::Image, "rbxassetid://15", icon, "HTTP 403"),
+        ];
+        let (rows, omitted) = missing_ui(&doc, undrawn.clone(), |_| Fate::Lost("http_403".into()));
+        assert_eq!(rows, [
+            json!({"kind":"image", "asked":thumb, "screen":"Hud", "where":"Hud.Face", "reason":"HTTP 429", "others":2}),
+            json!({"kind":"font", "asked":"rbxassetid://9 700", "screen":"Hud", "where":"Hud.Face", "reason":"http 403",
+                "drawn":"SourceSansPro-Regular"}),
+            json!({"kind":"video", "asked":"a web address", "screen":"Hud", "where":"Hud.Face", "reason":"other"}),
+        ]);
+        assert_eq!(omitted, 0);
+        // The store has the asset and the picture still went without it: nothing else would tell.
+        assert_eq!(missing_ui(&doc, undrawn, |_| Fate::Here).0.len(), 4);
+        let many = vec![lost(UndrawnKind::Image, "picture.png", face, "not the address of an image"); MAX_ROWS + 3];
+        let (rows, omitted) = missing_ui(&doc, many, |_| Fate::Here);
+        assert_eq!((rows.len(), omitted), (MAX_ROWS, 3));
+    }
+
+    #[test]
+    fn a_panel_clips_an_image_through_a_folder() {
+        use kiu_core::InstanceBuilder;
+        for (class, clips) in [("Frame", true), ("CanvasGroup", false)] {
+            let mut doc = Doc::new(kiu_core::io::new_place(true));
+            let root = doc.root();
+            let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
+            let panel = doc.insert_builder(InstanceBuilder::new(class).with_name("Panel"), gui);
+            doc.set_prop(panel, "ClipsDescendants", Some(Variant::Bool(clips)));
+            let folder = doc.insert_builder(InstanceBuilder::new("Folder").with_name("Folder"), panel);
+            let image = Variant::Content(rbx_types::Content::from_uri("rbxassetid://11"));
+            let icon = InstanceBuilder::new("ImageLabel").with_name("Icon").with_property("ImageContent", image);
+            let icon = doc.insert_builder(icon, folder);
+            let at = |x: f32, w: f32| Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(w, 40.));
+            let mut absolute = HashMap::from([(panel, at(0., 100.)), (icon, at(10., 40.))]);
+            assert_eq!(shown_images(&doc, &absolute, at(0., 200.)), BTreeMap::from([(11, icon)]), "{class}");
+            absolute.insert(icon, at(120., 40.));
+            assert!(shown_images(&doc, &absolute, at(0., 200.)).is_empty(), "{class}");
+        }
     }
 
     #[test]

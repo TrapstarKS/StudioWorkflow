@@ -3539,12 +3539,13 @@ def play_preview(report):
             brief["capture_count"] = len(shots) + (omitted if type(omitted) is int else 0)
             paths = [shot.get("path") for shot in (shots[0], shots[-1]) if isinstance(shot, dict)]
             brief["first_and_last"] = [path for path in paths if isinstance(path, str) and len(path) <= 400]
-            for shot in shots:
-                if isinstance(shot, dict) and shot.get("missing_visible"):
-                    samples = shot["missing_visible"][:3]
-                    if len(compact_json(samples)) <= PREVIEW_VALUE:
-                        brief["missing_visible"] = samples
-                    break
+            for key in ("missing_visible", "missing_ui"):
+                for shot in shots:
+                    if isinstance(shot, dict) and shot.get(key):
+                        samples = shot[key][:3]
+                        if len(compact_json(samples)) <= PREVIEW_VALUE:
+                            brief[key] = samples
+                        break
         if brief:
             preview["visual"] = brief
     return preview

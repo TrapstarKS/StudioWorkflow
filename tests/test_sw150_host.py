@@ -466,9 +466,11 @@ class Assets(unittest.TestCase):
     def test_capture_diagnostics_are_typed_and_legacy_frames_stay_unknown(self):
         for item in ({"waited_ms": True}, {"wait_timed_out": 1}, {"viewport_frames_not_rendered": -1},
                      {"viewport_frames": True}, {"viewport_frames": 2**32},
-                     {"fonts_replaced": True}, {"fonts_replaced": -1}, {"thumbnails_missing": 1},
-                     {"thumbnails_missing": [{"id": 0, "where": "Hud", "reason": "other"}]},
-                     {"thumbnails_missing": [{"id": 1, "where": "Hud", "reason": "other"}] * 33},
+                     {"missing_ui": 1}, {"missing_ui": [self.ui_row()] * 33}, {"missing_ui_omitted": True},
+                     {"missing_ui": [self.ui_row(kind="mesh")]}, {"missing_ui": [self.ui_row(others=-1)]},
+                     {"missing_ui": [self.ui_row(others=True)]}, {"missing_ui": [self.ui_row(reason=None)]},
+                     {"missing_ui": [self.ui_row(asked="a\nb")]}, {"missing_ui": [self.ui_row(where="x" * 257)]},
+                     {"missing_ui": [self.ui_row(url="x")]}, {"missing_ui": [{"kind": "image"}]},
                      {"missing_visible": [{"id": 1, "where": "Hud", "reason": "arbitrary"}]},
                      {"missing_visible": [{"id": 1, "where": "Hud", "reason": "pending", "source": "private"}]}):
             with self.subTest(item=item), self.assertRaises(ValueError):
@@ -477,15 +479,31 @@ class Assets(unittest.TestCase):
         play_assets.capture_details({}, old, {})
         self.assertEqual(old, {"captures": [{"frame": 1}]})
 
-    def test_a_lost_thumbnail_or_font_is_told_and_fails_nothing(self):
-        shot = {"thumbnails_missing": [{"id": 7, "where": "Hud.Face", "reason": "other"},
-                                       {"id": 8, "where": "Hud.token", "reason": "other"}], "fonts_replaced": 2}
+    @staticmethod
+    def ui_row(**changes):
+        return {"kind": "image", "asked": "rbxthumb://type=AvatarHeadShot&id=7&w=150&h=150", "screen": "PlayerGui.Hud",
+                "where": "PlayerGui.Hud.Face", "reason": "HTTP 429", **changes}
+
+    def test_what_the_interface_lacks_is_told_and_fails_nothing(self):
+        font = self.ui_row(kind="font", asked="rbxassetid://9 700 italic", drawn="SourceSansPro-Bold", others=3)
+        private = self.ui_row(asked="https://example.invalid/a?key=1", where="Hud.token", reason="cookie refused")
+        shot = {"missing_ui": [self.ui_row(), font, private], "missing_ui_omitted": 2}
         report, visual = {}, {"captures": [shot]}
         play_assets.capture_details(report, visual, {})
-        self.assertEqual([row["where"] for row in shot["thumbnails_missing"]], ["Hud.Face", "(redacted)"])
-        self.assertEqual(shot["fonts_replaced"], 2)
+        self.assertEqual(shot["missing_ui"][:2], [self.ui_row(), dict(font)])
+        self.assertEqual(shot["missing_ui"][2], self.ui_row(asked="(redacted)", where="(redacted)", reason="(redacted)"))
         self.assertNotIn("render_incomplete", visual)
         self.assertEqual(report, {})
+
+    def test_a_long_capture_keeps_the_first_rows_of_what_the_interface_lacks(self):
+        rows = [self.ui_row(where=f"PlayerGui.Hud.Face{n}") for n in range(5)]
+        shots = [{"frame": n, "missing_ui": rows, "missing_ui_omitted": 1} if n == 1 else {"frame": n} for n in range(1, 10)]
+        short = playtest._short_visual({"captures": shots}, "captures")
+        self.assertEqual(short["captures"][0]["missing_ui"], rows[:3])
+        self.assertEqual(short["captures"][0]["missing_ui_omitted"], 3)
+        self.assertEqual(short["missing"]["missing_ui"], {"frames": 1, "samples": []})
+        self.assertNotIn("missing_ui", short["captures"][1])
+        self.assertEqual(mcp.play_preview({"ok": True, "visual": short})["visual"]["missing_ui"], rows[:3])
 
     def test_paged_asset_summary_keeps_budget_and_omits_large_samples(self):
         report = response()
