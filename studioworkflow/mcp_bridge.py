@@ -138,7 +138,8 @@ def held_back(workspace):
     try:
         with (state / "supervisor.heartbeat").open("rb") as stream:
             record = json.loads(stream.read(4097))
-        if record.get("state") == "stopped" and record.get("reason") == "stop_requested":
+        # "shutdown" is Ctrl+C or a signal. A bridge that died leaves its last heartbeat instead.
+        if record.get("state") == "stopped" and record.get("reason") in ("stop_requested", "shutdown"):
             return "it was stopped on purpose"
     except FileNotFoundError:
         pass

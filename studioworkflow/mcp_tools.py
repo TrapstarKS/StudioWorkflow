@@ -148,7 +148,8 @@ def fields(tools, name):
                 continue
             one = compact(schema)
             if merged.setdefault(field, one) != one:
-                merged[field] = {"type": one["type"]} if one.get("type") and one["type"] == merged[field].get("type") else {}
+                alike = one.get("type") and one["type"] == merged[field].get("type")
+                merged[field] = {"type": one["type"]} if alike else {}
     if actions:
         merged = {"action": {"type": "string", "enum": list(actions)}, **merged}
     return merged

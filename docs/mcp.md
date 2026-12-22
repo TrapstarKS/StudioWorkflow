@@ -50,7 +50,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 
 ### The short list
 
-The tables above name 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. The Claude Code plugin does this.
+The table above names 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. The Claude Code plugin does this.
 
 - Most take an `action`, and each action is one of the 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.

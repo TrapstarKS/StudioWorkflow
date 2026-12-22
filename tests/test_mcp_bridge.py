@@ -237,10 +237,13 @@ class RestartTests(BridgeCase):
             return contextlib.closing(SimpleNamespace(
                 close=(state / name).unlink, wrote=(state / name).write_text(text, encoding="utf-8")))
 
-        stopped = json.dumps({"state": "stopped", "reason": "stop_requested", "at": time.time()})
+        def stopped(reason):
+            return json.dumps({"state": "stopped", "reason": reason, "at": time.time()})
+
         for name, text, reason in (("supervisor.stop", "{}", "stopped or updated"),
-                                   ("supervisor.heartbeat", stopped, "on purpose")):
-            with self.subTest(name=name), marker(name, text):
+                                   ("supervisor.heartbeat", stopped("stop_requested"), "on purpose"),
+                                   ("supervisor.heartbeat", stopped("shutdown"), "on purpose")):
+            with self.subTest(name=name, text=text), marker(name, text):
                 mcp_bridge.WATCHES.clear()
                 self.assertIn(reason, mcp_bridge.ensure(self.game)["reason"])
         self.launch.assert_not_called()

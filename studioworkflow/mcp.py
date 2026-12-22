@@ -3274,8 +3274,8 @@ UNSPLIT_RECORDING_NOTE = (" Rendering a video is not real time and can take minu
                           "counts every PNG out of video.requested_png_files.")
 FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
 PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
-                  "last_step", "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed", "asset_auth",
-                  "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
+                  "last_step", "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
+                  "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
                   "asset_failures_truncated", "asset_access",
                   "asset_scope", "asset_failures_reset", "asset_report", "error")
