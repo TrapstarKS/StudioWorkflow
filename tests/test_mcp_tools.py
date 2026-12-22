@@ -13,7 +13,7 @@ from unittest import mock
 from studioworkflow import mcp, mcp_lanes, mcp_tools, mcp_transport
 
 
-def request(name, **arguments):
+def request(name, /, **arguments):
     return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
 
 
