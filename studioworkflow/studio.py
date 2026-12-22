@@ -2116,6 +2116,15 @@ def _has_other_place(pid, place_id):
     return studio_registry.place_of(pid, identity[1]) not in (None, int(place_id))
 
 
+def _exited(pid):
+    """Whether a process is verifiably gone. One that has just closed can still be in a process list."""
+    from .bridge_recovery import _identity
+    try:
+        return _identity(pid) is None
+    except OSError:
+        return False
+
+
 def _still_running(client):
     """False only when the Studio process recorded for the plugin session verifiably exited."""
     from .mcp import process_identity
@@ -2254,9 +2263,12 @@ class _Selection:
         if client and os.name == "nt" or self.access.identity.get("pid") is not None:
             return  # _locate and check_window compared that process with this window
         running = windows_processes(FocusGuard.STUDIO) if os.name == "nt" else _mac_commands(names_only=True)
-        if not all(_has_other_place(pid, self.access.place_id) for pid in set(running) - {self.window.pid}):
-            raise _StudioUnsafe("More than one Studio is open and nothing proves which one has this place. "
-                                "Wait for the plugin to connect, or save and close the other Studio by hand.")
+        unknown = [pid for pid in sorted(set(running) - {self.window.pid})
+                   if not _has_other_place(pid, self.access.place_id) and not _exited(pid)]
+        if unknown:
+            raise _StudioUnsafe("More than one Studio is open and nothing proves which one has this place "
+                                f"(PID {', '.join(map(str, unknown))}). Wait for the plugin to connect, or save "
+                                "and close the other Studio by hand.")
 
     def verify(self, workspace, place):
         self.access.check_window(self.window)
