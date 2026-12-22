@@ -59,15 +59,15 @@ fn publish(path: &Path, data: &str) -> io::Result<()> {
     result
 }
 
-pub fn heartbeat(state: &Path, reason: Option<&str>) -> io::Result<()> {
+pub fn heartbeat(state: &Path, started: Option<f64>, reason: Option<&str>) -> io::Result<()> {
     let record = json!({
-        "at":crate::database::now(),"pid":std::process::id(),"core":"rust",
+        "at":crate::database::now(),"pid":std::process::id(),"core":"rust","started":started,
         "state":if reason.is_none() {"running"} else {"stopped"}, "reason":reason
     });
     publish(&state.join("supervisor.heartbeat"), &record.to_string())
 }
 
-pub fn stopping(state: &Path, installation: &str) -> bool {
+pub fn stopping(state: &Path, installation: &str, started: Option<f64>) -> bool {
     let stop = state.join("supervisor.stop");
     if !stop.exists() || stop.is_symlink() {
         return false;
@@ -77,12 +77,30 @@ pub fn stopping(state: &Path, installation: &str) -> bool {
         && fs::read_to_string(&stop).is_ok_and(|s| s == installation)
     {
         // A crash while draining the queues must not undo an accepted stop.
-        if heartbeat(state, Some("stop_requested")).is_ok() {
+        if heartbeat(state, started, Some("stop_requested")).is_ok() {
             let _ = fs::remove_file(stop);
         }
         return true;
     }
     false
+}
+
+pub fn recovering(state: &Path, installation: &str, started: Option<f64>) -> bool {
+    let Some(at) = started else { return false };
+    let path = state.join("core-recover.json");
+    let Ok(info) = path.symlink_metadata() else { return false };
+    if !info.is_file() || info.len() > 256 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&path) else { return false };
+    let Ok(request) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    if request["installation_id"] != installation || request["started"].as_f64() != Some(at) {
+        return false;
+    }
+    if heartbeat(state, started, Some("unresponsive")).is_ok() {
+        let _ = fs::remove_file(path);
+    }
+    true
 }
 
 struct Daemon {
@@ -252,6 +270,7 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     let mut eof = crate::monitor_eof(daemon.opts.stop_on_eof);
     let mut retired = daemon.shutdown.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = retired.changed() => {

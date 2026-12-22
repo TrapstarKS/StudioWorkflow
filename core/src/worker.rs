@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 pub type Reply = (u16, Value);
@@ -31,6 +31,24 @@ fn busy(request: &Value) -> Reply {
 struct Message {
     request: Value,
     response: oneshot::Sender<Reply>,
+}
+
+#[derive(Default)]
+struct HelperFailures {
+    transport: u8,
+    first_error: Option<Instant>,
+}
+
+impl HelperFailures {
+    fn reply(&mut self, status: u16, now: Instant) -> bool {
+        if status >= 500 {
+            let first = self.first_error.get_or_insert(now);
+            now.saturating_duration_since(*first) >= Duration::from_secs(60)
+        } else {
+            *self = Self::default();
+            false
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -141,7 +159,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<()>) {
+    pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<&'static str>) {
         let (tx, mut rx) = mpsc::channel::<Message>(64);
         let quit = tx.downgrade();
         let (logs, mut batches) = mpsc::channel::<Message>(32);
@@ -154,6 +172,8 @@ impl Worker {
             // Count before enqueue. A dequeued job is busy even before the pipe write starts.
             let pending = AtomicUsize::new(0);
             let stopping = AtomicBool::new(false);
+            let mut failures = HelperFailures::default();
+            let mut failed = false;
             let (fallback, mut compat) = mpsc::channel::<Message>(32);
             let (pool, root, config) = (self.pool.clone(), self.root.clone(), self.init.clone());
             std::thread::scope(|scope| {
@@ -165,17 +185,30 @@ impl Worker {
                             continue;
                         }
                         job.request["binding"] = config.clone();
-                        let reply = pool.call(&root, &job.request).unwrap_or_else(|err| {
-                            if err.kind() == io::ErrorKind::TimedOut {
-                                error(504, "Workspace deadline exceeded. Delivery unconfirmed. Inspect status.")
-                            } else {
-                                error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
+                        let reply = match pool.call(&root, &job.request) {
+                            Ok(reply) => {
+                                failed = failures.reply(reply.0, Instant::now());
+                                reply
                             }
-                        });
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => busy(&job.request),
+                            Err(err) => {
+                                failures.transport += 1;
+                                failed = failures.transport >= 3;
+                                if err.kind() == io::ErrorKind::TimedOut {
+                                    error(504, "Workspace deadline exceeded. Delivery unconfirmed. Inspect status.")
+                                } else {
+                                    error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
+                                }
+                            }
+                        };
                         pending.fetch_sub(1, Ordering::Release);
-                        if reply.0 == 410 {
+                        if reply.0 == 410 || failed {
                             stopping.store(true, Ordering::Release);
-                            let _ = job.response.send(error(503, "Bridge package changed. Reconnecting."));
+                            let _ = job.response.send(if reply.0 == 410 {
+                                error(503, "Bridge package changed. Reconnecting.")
+                            } else {
+                                reply
+                            });
                             // A full inbox already wakes the reader, and a closed one exits.
                             if let Some(inbox) = quit.upgrade() {
                                 let (response, _) = oneshot::channel();
@@ -237,7 +270,7 @@ impl Worker {
                 drop(logs);
             });
             drop(self);
-            let _ = stopped.send(());
+            let _ = stopped.send(if failed { "helper_failed" } else { "supervisor_error" });
         });
         (client, thread, done)
     }
@@ -255,6 +288,20 @@ fn forward(channel: &mpsc::Sender<Message>, job: Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_internal_errors_count_only_until_the_helper_recovers() {
+        let mut failures = HelperFailures::default();
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        assert!(!failures.reply(500, start));
+        assert!(!failures.reply(500, later(59)));
+        assert!(!failures.reply(200, later(60)));
+        assert!(!failures.reply(500, later(61)));
+        assert!(failures.reply(500, later(121)));
+        assert!(!failures.reply(409, later(122)));
+        assert!(!failures.reply(500, later(123)));
+    }
 
     #[tokio::test]
     async fn neither_full_queue_accepts_a_request_that_it_asks_the_observer_to_retry() {

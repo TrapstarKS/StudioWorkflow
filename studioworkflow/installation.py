@@ -970,7 +970,7 @@ def _valid_health(health):
     return True
 
 
-def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
+def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None, include_status=True):
     """Return (health, problem). Never forward a peer's headers, error text or exception.
 
     An explicit connect budget leaves timeout for the reply.
@@ -1016,7 +1016,8 @@ def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
             if bridge_ports.health_owner(workspace, port) != owner or connection.sock is not sock:
                 return None, "owner_changed"
             _remaining(deadline)
-            connection.request("GET", "/health", headers={"X-Studio-Workflow-Key": key})
+            path = "/health" if include_status else "/health?status=0"
+            connection.request("GET", path, headers={"X-Studio-Workflow-Key": key})
             with closing(connection.getresponse()) as response:
                 if type(response.status) is not int or not 100 <= response.status <= 599:
                     return None, "invalid_response"
@@ -1096,7 +1097,7 @@ def _restart_error(phase, error):
 
 def restart_bridge(workspace, timeout=20):
     from . import code_fingerprint
-    from .supervisor import request_stop
+    from .supervisor import core_status, helper_busy, request_stop
 
     phase = "Startup validation"
     requested = stopped = False
@@ -1113,8 +1114,12 @@ def restart_bridge(workspace, timeout=20):
             request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="update")
             requested = True
             phase = "Waiting for bridge shutdown"
-            deadline = time.monotonic() + timeout
-            while _supervisor_running(workspace) or bridge_health(workspace, 1) is not None:
+            # Rust may finish a 15 s call and then drain the helper for another 30 s.
+            rust = core_status(workspace)["core"] == "rust"
+            drain = max(timeout, 50) if rust else timeout
+            deadline = time.monotonic() + drain
+            while (_supervisor_running(workspace) or bridge_health(workspace, 1) is not None
+                   or (rust and helper_busy(workspace))):
                 if time.monotonic() >= deadline:
                     raise TimeoutError
                 time.sleep(0.5)

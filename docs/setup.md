@@ -149,6 +149,7 @@ Each Open Cloud tool needs its own scopes, listed in [agent tools](mcp.md#open-c
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `port` | A free local port | Loopback only. Windows automatic selection avoids the dynamic range. `init --port 8647` requests a specific port. |
+| `core` | `"python"` | Use `"rust"` to try the [shared bridge](#shared-bridge) with `run`. |
 | `auto_reconnect` | `true` | Allow [recovery after verified manual closure](studio.md#after-a-manual-close) where supported. Set to `false` to disable automatic rejoining. Apply configuration changes at a safe bridge restart. Managed close uses a separate opt-in. |
 | `play_test.max_project_plays` | `5` | Integer 1–16. [MCP active jobs](mcp.md#independent-plays) per workspace, including preparation and `seed_assets`. The server limit stays at 16. |
 | `play_test.play_wait_seconds` | `45` | Integer 0–600. Default wait per MCP Play or asset preparation call. A shorter wait returns a handle sooner. It leaves the simulation budget unchanged. |
@@ -171,6 +172,22 @@ Each installation gets a plugin with its own name. Different games use separate 
 Setup looks at the other StudioWorkflow plugins in the plugins folder, the older plugin format included. It refuses a Place ID or an explicitly chosen port that another installation already uses, even when that bridge is stopped. Automatic port selection avoids them. To clear a conflict, uninstall the other installation through its own game folder.
 
 For new Windows workspaces the allocator uses the system IPv4 TCP dynamic range when available (fallback 49152–65535). It prefers ports 20000–40000 outside that range and probes loopback availability. Existing configurations retain their port across upgrades. A probe cannot reserve the port after setup.
+
+### Shared bridge
+
+Use an initialized disposable workspace for the experimental service. Set `"core": "rust"` while the bridge is stopped, then use the normal `run` command. The `sw_core` daemon shares a Python helper across workspaces. Each workspace retains its own supervisor, port, key, files and SQLite index. Keep the workspace on Python while it has pending edits or leases.
+
+The supervisor records its selection and reason in `.studio-workflow/core-runtime.json`. Leave that file and the database intact.
+
+| Reason | What happens |
+| --- | --- |
+| `edits_pending` | Python keeps serving the workspace. Check pending deliveries and leases before switching. |
+| `daemon_outdated` | Another package is still in use. Python serves this workspace without forcing other games to close. |
+| `rust_fallback` | Three failed starts or crashes in ten minutes, persistent helper failures or a listener that stopped answering health checks selected Python for this release. A new version can try Rust again at the next start. |
+
+The supervisor waits for the listener and any outstanding writer to release the workspace. If the service is frozen, leave the locks in place and check the supervisor log. A damaged selection record can be rebuilt under both locks when Python takes over.
+
+To stay on Python, set `"core": "python"` and use `run` after a coordinated stop. Wait for the current writer to release the index. A Rust update allows 50 seconds for shutdown by default. If the stop is unconfirmed, check [bridge recovery](#login-and-bridge-recovery) before starting anything else. If storage is full or locked, restore access first. After a lost reply or sleep, check the operation and the fresh Edit inventory before sending another change.
 
 ## Several games
 
