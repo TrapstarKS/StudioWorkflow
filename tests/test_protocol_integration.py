@@ -193,6 +193,29 @@ class ProtocolIntegrationTest(unittest.TestCase):
         self.assertEqual(self.post("/heartbeat", protocol=3)["operations"], [])
         self.assertEqual(self.workspace.operation(operation["id"]), delivered)
 
+    def test_busy_heartbeat_retries_while_an_edit_waits_for_it(self):
+        self.snapshot(protocol=3, source="before")
+        atomic_write(self.workspace.work_file("main", self.path), "after")
+        operation = self.workspace.queue_apply("main", self.path)
+        with self.workspace.lock:
+            self.assertTrue(self.post("/heartbeat", protocol=3, request_id="woken")["retry"])
+        jobs = self.post("/heartbeat", protocol=3, request_id="woken")["operations"]
+        self.assertEqual([job["id"] for job in jobs], [operation["id"]])
+
+    def test_busy_heartbeat_with_paused_or_long_waiting_work_is_only_a_sign_of_life(self):
+        self.snapshot(protocol=3, source="before")
+        atomic_write(self.workspace.work_file("main", self.path), "after")
+        self.workspace.queue_apply("main", self.path)
+        self.workspace.set_outbound_paused(True, "test")
+        with self.workspace.lock:
+            paused = self.post("/heartbeat", protocol=3, request_id="paused")
+        self.assertEqual((paused["operations"], paused["outbound_paused"]), ([], True))
+        self.workspace.set_outbound_paused(False)
+        with self.workspace.connect() as connection:
+            connection.execute("UPDATE operations SET created=created-10")
+        with self.workspace.lock:
+            self.assertEqual(self.post("/heartbeat", protocol=3, request_id="old")["operations"], [])
+
     def before_receipt_commit(self, request_id, callback):
         connect = self.workspace.connect
 
