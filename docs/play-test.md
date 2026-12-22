@@ -181,10 +181,11 @@ An incomplete frame can fail a capture even when the PNG exists. Inspect `missin
 `missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`.
 
 - A row has `kind` (`image`, `font` or `video`), the content `asked` for, the `screen`, the object in `where` and the `reason`. `drawn` names what takes its place, when something does. `others` counts the other objects asking for the same.
+- `asked` keeps only public content addresses: asset ids, the documented `rbxthumb://` fields and `rbxasset://` files. `(other text omitted)` marks an address with more in it. `a web address` and `(redacted)` stand for text a report does not repeat, names in `screen` and `where` included. The object itself has the original.
 - Images here are `rbxthumb://` pictures and addresses that name no image. Text in a replaced font can have other widths. Videos are not played.
-- Rows cover what shows inside the crop, plus the BillboardGui and SurfaceGui objects the camera sees, even outside the crop. A `HoverImage` or `PressedImage` that fails is not listed, because the button keeps its `Image`.
+- Rows cover what shows inside the crop. BillboardGui and SurfaceGui objects are listed only in a picture that is not cropped. A `HoverImage` or `PressedImage` that fails is not listed, because the button keeps its `Image`.
 - Something still loading is listed with that reason. A later capture can have it.
-- There are at most 32 rows, the largest objects first. `missing_ui_omitted` counts the rest. In a video only the first frame has the list.
+- There are at most 32 rows, those of the screen first and then those of the world, each with the largest objects first. `missing_ui_omitted` counts the rest. In a video only the first frame has the list.
 
 For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the test host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. Keep images and logs private.
 

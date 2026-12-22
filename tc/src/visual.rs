@@ -606,10 +606,11 @@ impl Session {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
                 };
-                // It lays the HUD out once more: not for each frame of a video.
+                // Asked right after the painting it tells of. A video has it for its first frame.
                 if video_round.is_none_or(|round| round == 0) {
                     let region = points(composed.region, shot.scale.unwrap_or(1.));
-                    composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, region);
+                    let whole = composed.region == [0, 0, size[0], size[1]];
+                    composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, region, whole);
                 }
                 gpu.read_pixels(read, &mut pixels, limit)?;
                 gpu.frames.append_ids(&mut missing);
@@ -1416,14 +1417,21 @@ impl Gpu {
         Ok((composed, Readback { buffers, id, row, size: [w, h] }))
     }
 
-    /// What the interface asks for and this picture is not drawn with: inside `region` of the screen, and on the GUIs
-    /// of the world.
+    /// What the interface asks for and this picture is not drawn with, on the screen and on the GUIs of the world.
+    /// `region`: the part of the screen it is cut to, `whole` when that is all of it.
     fn missing_ui(
-        &self, doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4], region: Rect,
+        &self, doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4], region: Rect, whole: bool,
     ) -> (Vec<Value>, usize) {
-        let insets = kiu_gui2d::GuiInsets { top: kiu_gui2d::TOPBAR_INSET, device };
-        let mut undrawn = self.gui.undrawn(doc, containers, [area.width(), area.height()], insets, Some(region));
-        undrawn.extend(self.scene.undrawn_guis(doc));
+        let mut undrawn = if containers.is_empty() {
+            Vec::new()
+        } else {
+            let insets = kiu_gui2d::GuiInsets { top: kiu_gui2d::TOPBAR_INSET, device };
+            self.gui.undrawn(doc, containers, [area.width(), area.height()], insets, Some(region))
+        };
+        // The world cannot be asked by the crop: a row less is better than a wrong one.
+        if whole {
+            undrawn.extend(self.scene.undrawn_guis(doc));
+        }
         assets::missing_ui(doc, undrawn, |id| assets::texture_fate(&self.textures, id))
     }
 

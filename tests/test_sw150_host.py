@@ -491,9 +491,69 @@ class Assets(unittest.TestCase):
         report, visual = {}, {"captures": [shot]}
         play_assets.capture_details(report, visual, {})
         self.assertEqual(shot["missing_ui"][:2], [self.ui_row(), dict(font)])
-        self.assertEqual(shot["missing_ui"][2], self.ui_row(asked="(redacted)", where="(redacted)", reason="(redacted)"))
+        self.assertEqual(shot["missing_ui"][2], self.ui_row(asked="(redacted)", where="Hud.(redacted)", reason="unknown"))
         self.assertNotIn("render_incomplete", visual)
         self.assertEqual(report, {})
+
+    def told(self, **changes):
+        shot = {"missing_ui": [self.ui_row(**changes)]}
+        play_assets.capture_details({}, {"captures": [shot]}, {})
+        return shot["missing_ui"][0]
+
+    def test_the_interface_rows_keep_only_text_known_to_be_public(self):
+        long = "a1" * 16
+        public = {
+            "asked": ["15", "rbxassetid://15", "rbxassetid://15 (other text omitted)", "rbxassetid://9 700 italic",
+                      "rbxthumb://type=AvatarHeadShot&id=11&id=12", "rbxthumb://id=7&w=150&h=150&filters=circular",
+                      "rbxthumb://type=Avatar&id=7 (other text omitted)", "rbxasset://textures/ui/face.PNG",
+                      "rbxasset://fonts/families/Arial.json 400", "a web address", "a web address 400 italic",
+                      "(redacted) 400", "an EditableImage"],
+            "reason": sorted(play_assets.UI_REASONS) + ["HTTP 429", "cached: HTTP 403", "timeout", "outside", "unknown"],
+            "drawn": ["its public thumbnail", "a plain bar", "SourceSansPro-Bold", "rbxassetid://9", "(redacted)"],
+            "where": ["PlayerGui.Hud.Row (2), new!", "PlayerGui.Loja épica.(redacted).Face", "PlayerGui"],
+        }
+        for key, texts in public.items():
+            for text in texts:
+                with self.subTest(key=key, text=text):
+                    self.assertEqual(self.told(**{key: text})[key], text)
+        private = {
+            "asked": ["//cdn.example.invalid/clip?signature=MARK", "https://example.invalid/clip?sig=MARK",
+                      "cdn.example.invalid/face.png?key=MARK", "picture MARK", "rbxassetid://MARK",
+                      "rbxassetid://15?signature=MARK", "rbxthumb://type=Avatar&id=7&signature=MARK",
+                      "rbxthumb://type=MARK&id=7", "rbxthumb://type=Avatar&id=7MARK", "rbxasset://MARK",
+                      "rbxasset://textures/ui/face.png?sig=MARK", f"rbxasset://textures/{long}.png",
+                      "//example.invalid/family.json?sig=MARK 400", "see rbxassetid://15 MARK"],
+            "drawn": ["//example.invalid/?sig=MARK", "Arial.ttf?sig=MARK", long, ""],
+        }
+        for key, texts in private.items():
+            for text in texts:
+                with self.subTest(key=key, text=text):
+                    self.assertEqual(self.told(**{key: text})[key], "(redacted)")
+        for text in ("MARK", "failed at //example.invalid/?sig=MARK", 'there is no font family "MARK"', "HTTP 403 MARK"):
+            with self.subTest(reason=text):
+                self.assertEqual(self.told(reason=text)["reason"], "unknown")
+
+    def test_the_interface_rows_leave_out_names_that_can_hold_an_address_or_a_key(self):
+        for name in ("clip?signature=MARK", "//cdn/clip?MARK", "https:MARK", "a1" * 16, "api_key", "MARK@host"):
+            for key in ("screen", "where"):
+                with self.subTest(key=key, name=name):
+                    self.assertEqual(self.told(**{key: f"PlayerGui.{name}.Face"})[key], "PlayerGui.(redacted).Face")
+        row = self.ui_row(where="=." * 128)
+        for _ in range(2):  # A report checked again stays inside the limit.
+            play_assets.capture_details({}, {"captures": [{"missing_ui": [row]}]}, {})
+            self.assertEqual(len(row["where"]), 256)
+
+    def test_no_marked_text_of_the_interface_reaches_the_short_report_or_the_client(self):
+        mark = "//example.invalid/clip?signature=MARK"
+        row = self.ui_row(kind="video", asked=mark, screen=mark, where=mark, reason=mark, drawn=mark)
+        shots = [{"frame": n, **({"missing_ui": [dict(row)]} if n == 1 else {})} for n in range(1, 10)]
+        visual = {"captures": shots}
+        play_assets.capture_details({}, visual, {})
+        short = playtest._short_visual(visual, "captures")
+        preview = mcp.play_preview({"ok": True, "visual": short})
+        self.assertIn("missing_ui", preview["visual"])
+        for report in (visual, short, preview):
+            self.assertNotIn("MARK", json.dumps(report))
 
     def test_a_long_capture_keeps_the_first_rows_of_what_the_interface_lacks(self):
         rows = [self.ui_row(where=f"PlayerGui.Hud.Face{n}") for n in range(5)]

@@ -34,6 +34,23 @@ RETRYABLE = {"time_limit", "byte_limit", "timeout", "pending", "network", "cache
              "http_408", "http_429", "http_500", "http_502", "http_503", "http_504"}
 FAILURE_REASON = re.compile(r"(?:cached: )?(?:HTTP [45][0-9]{2}|request failed|forbidden|timeout|empty|unknown)"
                             r"|(?:cached_)?(?:http_[45][0-9]{2}|request_failed|forbidden|timeout|unknown|other)")
+# What a missing_ui row may repeat: public content addresses and fixed words, as tc writes them. Nothing else passes.
+UI_REASONS = {"no such font family", "still loading", "no connection", "blocked by Roblox", "in review",
+              "no such thumbnail", "not a thumbnail type", "not a file of this Studio", "not the address of an image",
+              "not an image", "not a font", "no fonts of Studio were found", "made by a script", "videos are not played"}
+_THUMB = (r"(?:type=(?:Asset|Avatar|AvatarBust|AvatarHeadShot|BadgeIcon|BundleThumbnail|FontFamily|GameIcon|GamePass"
+          r"|GameThumbnail|GroupIcon|Look|Outfit)|id=[0-9]{1,20}|[wh]=[0-9]{1,5}|filters=circular)")
+UI_ASKED = re.compile(
+    rf"(?:[0-9]{{1,20}}|rbxassetid://[0-9]{{1,20}}|rbxthumb://{_THUMB}(?:&{_THUMB}){{0,7}}"
+    r"|rbxasset://(?:[A-Za-z0-9_@ -][A-Za-z0-9_@. -]*/)*[A-Za-z0-9_@ -][A-Za-z0-9_@. -]*"
+    r"\.(?i:json|ttf|otf|png|jpe?g|bmp|tga|dds|gif)"
+    r"|a web address|an EditableImage|\(redacted\))(?: \(other text omitted\))?(?: [0-9]{1,4}(?: italic)?)?")
+UI_DRAWN = re.compile(r"its public thumbnail|a plain bar|rbxassetid://[0-9]{1,20}(?: \(other text omitted\))?"
+                      r"|[A-Za-z0-9_-]{1,64}|\(redacted\)")
+UI_NAME = re.compile(r"(?:[^\x00-\x7f]|[A-Za-z0-9 _+~#?!(),'\[\]-])*")
+# A run this long with a digit in it can be a key.
+UI_KEY = re.compile(r"(?=[A-Za-z_+-]*[0-9])[A-Za-z0-9_+-]{32,}")
+UI_SECRET = re.compile(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token")
 
 
 def positive_id(value):
@@ -152,17 +169,17 @@ def _sample(row, *, visible=False):
             or not isinstance(frames, list) or len(frames) > 2048
             or any(not positive_id(i) or i > 2048 for i in frames)):
         raise ValueError("Invalid asset sample details")
-    if where and _private_path(where):
+    if where and (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", where)
+                  or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", where)):
         row["where"] = "(redacted)"
 
 
-def _private_path(path):
-    return (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", path)
-            or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", path))
+def _public_name(name):
+    return UI_NAME.fullmatch(name) and not UI_KEY.search(name) and not UI_SECRET.search(name)
 
 
 def _ui_row(row):
-    """Check a row of what the interface asks for and is not drawn with, and hide text a report should not repeat."""
+    """Check a row of what the interface asks for and is not drawn with, and keep only text known to be public."""
     if (not isinstance(row, dict) or row.keys() - {"kind", "asked", "screen", "where", "reason", "drawn", "others"}
             or row.get("kind") not in ("image", "font", "video")
             or type(row.get("others", 0)) is not int or not 0 <= row.get("others", 0) <= 2**32 - 1):
@@ -171,11 +188,14 @@ def _ui_row(row):
         text = row.get(key, "" if key == "drawn" else None)
         if not isinstance(text, str) or len(text) > 256 or not text.isprintable():
             raise ValueError("Invalid missing_ui row details")
+        if key not in row:
+            continue
         if key in ("screen", "where"):
-            private = _private_path(text)
-        else:
-            private = re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?:", text)
-        if text and private:
+            row[key] = ".".join(name if _public_name(name) else "(redacted)" for name in text.split("."))[:256]
+        elif key == "reason":
+            if text not in UI_REASONS and text not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(text):
+                row[key] = "unknown"
+        elif not (UI_ASKED if key == "asked" else UI_DRAWN).fullmatch(text) or UI_KEY.search(text):
             row[key] = "(redacted)"
 
 
