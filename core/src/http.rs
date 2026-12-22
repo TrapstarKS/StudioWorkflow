@@ -1,6 +1,6 @@
 use crate::database::{alias, now};
 use crate::events::Events;
-use crate::worker::{error, Client, Reply};
+use crate::worker::{error, retry, Client, Reply};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, Method, Request, StatusCode};
@@ -23,6 +23,7 @@ pub struct App {
     pub client: Client,
     pub events: Arc<Events>,
     pub slots: Semaphore,
+    pub waits: Semaphore,
 }
 
 pub async fn handle(
@@ -30,11 +31,15 @@ pub async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request<Body>,
 ) -> Response {
-    let (status, body) = match app.slots.try_acquire() {
-        Ok(_permit) => dispatch(&app, peer, req).await,
-        Err(_) => error(503, "Bridge busy"),
-    };
+    let (status, body) = dispatch(&app, peer, req).await;
     (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body)).into_response()
+}
+
+fn capacity<'a>(path: &str, requests: &'a Semaphore, waits: &'a Semaphore) -> &'a Semaphore {
+    match path {
+        "/poll" | "/wait" => waits,
+        _ => requests,
+    }
 }
 
 async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
@@ -48,6 +53,14 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         return error(401, "Authentication required");
     }
     let path = head.uri.path();
+    let limit = capacity(path, &app.slots, &app.waits);
+    let Ok(_permit) = limit.try_acquire() else {
+        return if head.method == Method::POST && !matches!(path, "/console" | "/wait" | "/wake") {
+            retry()
+        } else {
+            error(503, "Bridge busy")
+        };
+    };
     if head.method == Method::GET {
         let query = head.uri.query().unwrap_or_default();
         let field = |key: &str| query.split('&').filter_map(|p| p.split_once('='))
@@ -85,10 +98,11 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
     }
     let length = head.headers.get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let open = matches!(path, "/console" | "/wait" | "/wake" | "/poll");
     if !(1..=MAX_BODY).contains(&length) {
-        return error(if path == "/console" { 400 } else { 413 }, "Batch must be between 1 and 768 KiB");
+        return error(if open { 400 } else { 413 }, "Batch must be between 1 and 768 KiB");
     }
-    let validation = if matches!(path, "/console" | "/wait" | "/wake" | "/poll") { 400 } else { 409 };
+    let validation = if open { 400 } else { 409 };
     let Ok(Ok(bytes)) = timeout(Duration::from_secs(8), to_bytes(body, MAX_BODY)).await else {
         return error(validation, "Incomplete request");
     };
@@ -130,6 +144,8 @@ fn duration(body: &Value, field: &str, max: f64) -> Option<Duration> {
 struct WatchDisconnect<'a> {
     app: &'a App,
     place: &'a str,
+    session: &'a str,
+    epoch: i64,
     armed: bool,
 }
 
@@ -137,7 +153,8 @@ impl Drop for WatchDisconnect<'_> {
     fn drop(&mut self) {
         if self.armed {
             let client = self.app.client.clone();
-            let request = json!({"action":"disconnect_hint","place":self.place});
+            let request = json!({"action":"disconnect_hint","place":self.place,
+                                 "session":self.session,"epoch":self.epoch});
             tokio::spawn(async move { client.call(request).await });
         }
     }
@@ -154,10 +171,23 @@ async fn poll(app: &App, p: Value) -> Reply {
         return error(400, "Invalid poll");
     }
     let mut rx = app.events.subscribe(place).expect("configured place");
-    let mut guard = WatchDisconnect { app, place, armed: true };
+    let mut guard = WatchDisconnect { app, place, session, epoch, armed: true };
     let deadline = Instant::now() + limit;
     let response = loop {
         let s = rx.borrow_and_update().clone();
+        let (code, probe) = app.client.call(json!({"action":"poll_probe","payload":p})).await;
+        if code != 200 || (!probe.is_null() && probe["fallback"] != true) {
+            break (code, probe);
+        }
+        if probe.is_null() {
+            if Instant::now() >= deadline {
+                break (200, json!({"ok":true,"work":false,"generation":generation,"epoch":epoch}));
+            }
+            if let Ok(Err(_)) = timeout_at(deadline, rx.changed()).await {
+                break error(503, "Bridge stopped");
+            }
+            continue;
+        }
         if s.epoch != epoch || s.session != session || s.deadline <= now() {
             break (200, json!({"ok":true,"work":true,"generation":s.generation,"stale":true}));
         }
@@ -177,10 +207,14 @@ async fn poll(app: &App, p: Value) -> Reply {
 }
 
 async fn wait(app: &App, mut payload: Value) -> Reply {
+    if payload.get("timeout_seconds").is_none() {
+        payload["timeout_seconds"] = json!(20);
+    }
     let (Some(name), Some(limit)) = (payload["place"].as_str(), duration(&payload, "timeout_seconds", 25.0))
         else { return error(400, "Invalid wait") };
     let Some(mut rx) = app.events.subscribe(name) else { return error(400, "Unknown place") };
-    if payload.get("flush").is_some_and(|v| !v.is_boolean()) || payload.get("paths").is_some_and(|v| {
+    let paths = payload.get("paths").filter(|v| !v.is_null());
+    if payload.get("flush").is_some_and(|v| !v.is_boolean()) || paths.is_some_and(|v| {
         !v.as_array().is_some_and(|paths| (1..=200).contains(&paths.len()) && paths.iter().all(Value::is_string))
     }) {
         return error(400, "Invalid paths or flush flag");
@@ -198,6 +232,11 @@ async fn wait(app: &App, mut payload: Value) -> Reply {
             return (200, body);
         }
         payload["flush"] = Value::Bool(false);
+        if payload["paths"].is_null() && body.get("files_omitted").is_none() {
+            if let Some(files) = body["files"].as_array().filter(|v| !v.is_empty() && v.len() <= 200) {
+                payload["paths"] = Value::Array(files.iter().map(|file| file["path"].clone()).collect());
+            }
+        }
         let expires = rx.borrow().deadline - now();
         let until = if expires > 0.0 && expires < 25.0 {
             deadline.min(Instant::now() + Duration::from_secs_f64(expires))
@@ -205,5 +244,24 @@ async fn wait(app: &App, mut payload: Value) -> Reply {
         if let Ok(Err(_)) = timeout_at(until, rx.changed()).await {
             return error(503, "Bridge stopped");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_long_polls_leave_capacity_for_heartbeats() {
+        let requests = Semaphore::new(1);
+        let waits = Semaphore::new(96);
+        let held: Vec<_> = (0..96).map(|i| {
+            let path = if i % 2 == 0 { "/poll" } else { "/wait" };
+            capacity(path, &requests, &waits).try_acquire().unwrap()
+        }).collect();
+        assert!(capacity("/poll", &requests, &waits).try_acquire().is_err());
+        let _heartbeat = capacity("/heartbeat", &requests, &waits).try_acquire().unwrap();
+        drop(held);
+        assert!(capacity("/wait", &requests, &waits).try_acquire().is_ok());
     }
 }
