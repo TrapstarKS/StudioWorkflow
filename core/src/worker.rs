@@ -37,6 +37,7 @@ struct Message {
 pub struct Client {
     inbox: mpsc::Sender<Message>,
     logs: mpsc::WeakSender<Message>,
+    activity: Option<(Pool, PathBuf)>,
 }
 
 impl Client {
@@ -46,7 +47,15 @@ impl Client {
     }
 
     pub async fn call(&self, request: Value) -> Reply {
-        self.call_with_timeout(request, Duration::from_secs(10)).await
+        let timeout = if request["action"] == "/snapshot/finish" { 60 } else { 10 };
+        let heartbeat = (request["action"] == "/heartbeat").then(|| request["payload"].clone());
+        let reply = self.call_with_timeout(request, Duration::from_secs(timeout)).await;
+        if reply.1["retry"] == true {
+            if let (Some((pool, root)), Some(payload)) = (&self.activity, heartbeat) {
+                pool.note_busy(root, &payload);
+            }
+        }
+        reply
     }
 
     async fn call_with_timeout(&self, request: Value, limit: Duration) -> Reply {
@@ -130,7 +139,9 @@ impl Worker {
     pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<()>) {
         let (tx, mut rx) = mpsc::channel::<Message>(64);
         let (logs, mut batches) = mpsc::channel::<Message>(32);
-        let client = Client { inbox: tx, logs: logs.downgrade() };
+        let client = Client {
+            inbox: tx, logs: logs.downgrade(), activity: Some((self.pool.clone(), self.root.clone())),
+        };
         let (stopped, done) = oneshot::channel();
         let mut console = self.console.take().unwrap();
         let thread = std::thread::spawn(move || {
@@ -229,7 +240,7 @@ mod tests {
     #[tokio::test]
     async fn neither_full_queue_accepts_a_request_that_it_asks_the_observer_to_retry() {
         let (tx, mut rx) = mpsc::channel(1);
-        let client = Client { inbox: tx.clone(), logs: tx.downgrade() };
+        let client = Client { inbox: tx.clone(), logs: tx.downgrade(), activity: None };
         let (response, _first) = oneshot::channel();
         assert!(tx.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
         for version in [2, 3] {
@@ -248,7 +259,7 @@ mod tests {
     async fn client_deadline_cancels_queued_work_without_authorizing_replay() {
         let (tx, mut rx) = mpsc::channel(1);
         let request = json!({"action":"/heartbeat","payload":{"protocol_version":3}});
-        let client = Client { logs: tx.downgrade(), inbox: tx };
+        let client = Client { logs: tx.downgrade(), inbox: tx, activity: None };
         let (status, body) = client.call_with_timeout(request, Duration::from_millis(1)).await;
         assert_eq!(status, 504);
         assert!(body.get("retry").is_none());
@@ -259,7 +270,7 @@ mod tests {
     async fn console_has_an_independent_queue_and_does_not_keep_the_writer_alive() {
         let (inbox, mut requests) = mpsc::channel(1);
         let (logs, mut batches) = mpsc::channel(1);
-        let client = Client { inbox, logs: logs.downgrade() };
+        let client = Client { inbox, logs: logs.downgrade(), activity: None };
         let (response, _rx) = oneshot::channel();
         assert!(client.inbox.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
         let request = json!({"action":"/console","payload":{"lines":[]}});

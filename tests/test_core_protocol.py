@@ -256,8 +256,16 @@ studio.StudioMCP = _FakeStudio
 studio.studio_mcp_command = lambda: ['mock']
 
 _original = bridge.Workspace.try_receive
+_note = bridge.Workspace.note_busy_request
+
+def _note_busy(self, action, payload):
+    _note(self, action, payload)
+    (self.state / 'busy').write_text(payload['session'])
 
 def _receive(self, action, payload, *args):
+    if action == '/snapshot/finish' and (self.state / 'delay').exists():
+        import time
+        time.sleep(float((self.state / 'delay').read_text()))
     if action == '/snapshot/finish' and (self.state / 'hold-finish').exists():
         import time
         (self.state / 'finishing').touch()
@@ -279,6 +287,7 @@ def _closed(self, place, session, epoch):
     (self.state / 'closed').write_text(f'{{place}} {{session}} {{epoch}}')
 
 bridge.Workspace.try_receive = _receive
+bridge.Workspace.note_busy_request = _note_busy
 bridge.Workspace.poll_probe = _probe
 bridge.Workspace.poll_closed = _closed
 """, encoding="utf-8")
@@ -309,6 +318,7 @@ class HelperContracts(RustServer, unittest.TestCase):
                 self.assertEqual(self.post("/heartbeat", **fields),
                                  {"ok": True, "retry": True, "retry_after_seconds": 0.2})
                 self.assertFalse(finish.done())
+                self.assertEqual(self.marker("busy").read_text(), "observer-2")
                 with self.workspace.connect() as db:
                     self.assertIsNone(db.execute(
                         "SELECT 1 FROM request_results WHERE request_id='during-finish'").fetchone())
@@ -316,6 +326,21 @@ class HelperContracts(RustServer, unittest.TestCase):
                 hold.unlink(missing_ok=True)
             finish.result(timeout=5)
         self.assertEqual(self.post("/heartbeat", **fields)["operations"], [])
+
+    def test_snapshot_finish_outlives_both_old_deadlines(self):
+        for epoch, seconds in enumerate((12, 20), 1):
+            with self.subTest(seconds=seconds):
+                self.post("/snapshot/start", epoch=epoch, protocol=3, count=0, snapshot_id="slow")
+                (self.workspace.state / "delay").write_text(str(seconds))
+                payload = dict(place_id=1, session="observer-1", protocol_version=3, mode="Edit",
+                               epoch=epoch, request_id="finish", snapshot_id="slow")
+                conn = HTTPConnection("127.0.0.1", self.port, timeout=35)
+                try:
+                    status, answer = self.request("/snapshot/finish", payload, conn=conn)
+                finally:
+                    conn.close()
+                self.assertEqual(status, 200)
+                self.assertEqual(answer["scripts"], 0)
 
     def test_lost_helper_reply_does_not_reissue_operation(self):
         self.snapshot(protocol=3)

@@ -438,6 +438,12 @@ def handle(packet):
         return studio.request(request)
     if action == "idle":
         return {"idle": all(ws.idle() for ws in list(workspaces.values()))}
+    if action == "busy":
+        # The activity table has its own lock. No receipt, transaction or source delivery.
+        ws = workspaces.get(root)
+        if ws is not None:
+            ws.note_busy_request("/heartbeat", request["payload"])
+        return {"ok": True}
     with locks.setdefault(root, threading.Lock()):
         if action == "close":
             ws = workspaces.pop(root, None)
