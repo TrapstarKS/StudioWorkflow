@@ -838,18 +838,20 @@ class Job:
 
     def run(self, command, text, timeout, environment):
         key = None
-        if len(command) == 1 and "replication" not in self.request:
+        studio = list(command[1:]) == ["--asset-auth", "studio"]
+        if (len(command) == 1 or studio) and "replication" not in self.request:
             deadline = time.monotonic() + timeout
             request = json.loads(text)
             pooled = play_pool.run(self, command, request, text, deadline, environment)
             if pooled:
                 return pooled
-            if pooled is False:
+            if pooled is False or studio:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
                     raise subprocess.TimeoutExpired("play_test", 0)
-            text = _private_guest(request, text)
-            key = play_pool._key(self.workspace, command[0], request, environment)
+            if not studio:
+                text = _private_guest(request, text)
+                key = play_pool._key(self.workspace, command[0], request, environment)
         with play_pool.guest_support(key, environment) as env:
             completed = play_process.run(command, input=text, timeout=timeout, env=env,
                                          creationflags=NO_WINDOW, job=self)
