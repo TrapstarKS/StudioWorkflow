@@ -41,6 +41,7 @@ Use the venv interpreter for `python` below. Reuse trusted build caches. Monitor
 | `studioworkflow/observer.luau` | The Studio plugin: observes scripts and writes them with editor-aware compare-and-swap. Setup injects the configuration into a local XML plugin |
 | `studioworkflow/mcp.py`, `studio_session.py` | The stdio MCP server and the Studio proxy's session, Play state and DataModel checks |
 | `studioworkflow/mcp_transport.py`, `mcp_health.py`, `mcp_jobs.py`, `studio_lifecycle.py` | Worker recovery, diagnostics, process-local job handles and per-place operation locks |
+| `studioworkflow/mcp_lanes.py` | Which tool calls run side by side. A new tool that only reads goes in its lists. Any other tool keeps the order of its project |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |

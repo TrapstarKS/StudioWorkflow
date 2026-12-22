@@ -143,6 +143,20 @@ The stdio proxy can replace a failed local worker and retry selected reads once,
 
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 
+### Calls that run together
+
+Send independent calls at once. Replies carry the request ID and can arrive in any order.
+
+| Calls | Order |
+| --- | --- |
+| Local reads (`status`, `read`, `search`, `changes`, `history`, `console` and others) | Wait only for `setup` or `update` |
+| Edits to one place | One at a time, in the order sent. Other places and games do not wait |
+| `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection |
+| `studio` open, save and close, `live_luau` that writes, `checkpoint` | Also after a `wait_synced` already running for that place |
+| `setup`, `update` | Alone: `setup` in the whole server, `update` in its project |
+
+A read sent beside a write may answer first. To read the result of a write, wait for its reply. Cancelling a call that is still in line removes it and nothing is sent. A `studio_call` compares two window lists before acting: memory and other readings may differ, but another ID, place, process, name or Play state still refuses it with `Studio session changed`.
+
 ## Login and connection diagnostics
 
 Inspect `status.startup` for `configured`, `path`, `python_path`, `version`, `current` and any `warning`. Compare with the running bridge and MCP interpreter. A login launcher can be stale even while the bridge is healthy. See [recovery](setup.md#login-and-bridge-recovery). For a session opened by the owner, follow [shared Studio precautions](studio.md#work-alongside-the-owner).

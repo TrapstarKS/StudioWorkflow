@@ -205,9 +205,10 @@ def pool_counts(root):
 
 
 def _lifecycle_summary(game, place):
-    from . import studio_lifecycle
+    from . import edit_owner, studio_lifecycle
     try:
-        record = studio_lifecycle.status(game, place)
+        with edit_owner.PROBE:
+            record = studio_lifecycle.status(game, place)
     except studio_lifecycle.InvalidState:
         record = {"code": "lifecycle_invalid", "pending": True}
     except OSError:

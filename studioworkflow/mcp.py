@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import importlib
 import json
 import os
 import queue
@@ -26,7 +27,7 @@ from pathlib import Path
 
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
-from . import change, mcp_health, mcp_jobs, mcp_reads, mcp_transport, studio_lifecycle
+from . import change, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_transport, studio_lifecycle
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -40,6 +41,10 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # fail fast; a busy one still completes the handshake.
 BRIDGE_CONNECT_SECONDS = 0.3
 BRIDGE_REPLY_SECONDS = 2
+# Guards short swaps of state that calls share: a Game's Studio fields, the catalog's games and the console cursors.
+# Never held during a request, a subprocess or a wait.
+STATE_LOCK = threading.RLock()
+BRIDGE_STARTS = {}  # workspace root -> lock, so that two calls never start two bridges
 
 
 class ToolError(Exception):
@@ -134,24 +139,27 @@ class Game:
         return warnings
 
     def ensure_bridge(self):
-        if self.bridge_alive():
-            return False
-        from .bridge_ports import bind_failure
-        launched = time.time()
-        with (self.state / "mcp-bridge.log").open("ab") as log:
-            spawn([sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"], log)
-        deadline = time.monotonic() + 20
-        delays = backoff(0.5)
-        while time.monotonic() < deadline:
+        with STATE_LOCK:
+            gate = BRIDGE_STARTS.setdefault(str(self.root), threading.Lock())
+        with gate:
             if self.bridge_alive():
-                return True
-            if failure := bind_failure(self, since=launched):
-                error = ToolError(f"{failure['error']} {failure['action']}")
-                error.details = failure
-                raise error
-            pause(delays, deadline)
-        raise ToolError(f"The StudioWorkflow bridge did not start within 20 s; see {self.state / 'mcp-bridge.log'}, "
-                        "fix what it reports, then call status")
+                return False
+            from .bridge_ports import bind_failure
+            launched = time.time()
+            with (self.state / "mcp-bridge.log").open("ab") as log:
+                spawn([sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"], log)
+            deadline = time.monotonic() + 20
+            delays = backoff(0.5)
+            while time.monotonic() < deadline:
+                if self.bridge_alive():
+                    return True
+                if failure := bind_failure(self, since=launched):
+                    error = ToolError(f"{failure['error']} {failure['action']}")
+                    error.details = failure
+                    raise error
+                pause(delays, deadline)
+            raise ToolError(f"The StudioWorkflow bridge did not start within 20 s; see {self.state / 'mcp-bridge.log'}, "
+                            "fix what it reports, then call status")
 
     def observer_status(self, place, *, write_target=None):
         path = self.state / f"tc-{place}.json"
@@ -238,10 +246,11 @@ class Game:
                             "then connect again") from error
 
     def cloud(self):
-        if self._cloud is None:
-            from .opencloud import OpenCloud
-            self._cloud = OpenCloud(SimpleWorkspace(self))
-        return self._cloud
+        from .opencloud import OpenCloud
+        with STATE_LOCK:
+            if self._cloud is None:
+                self._cloud = OpenCloud(SimpleWorkspace(self))
+            return self._cloud
 
     # --- Studio's own MCP server ---
 
@@ -273,7 +282,8 @@ class Game:
         if proxy is None:
             proxy = self.studio()
         require_studio(proxy, self)
-        if self._studio_tools is None or refresh:
+        tools = self._studio_tools
+        if tools is None or refresh:
             self._studio_tools = None
             listing = proxy.request("tools/list", {})
             tools = listing["tools"]
@@ -283,12 +293,13 @@ class Game:
             if len({tool["name"] for tool in tools}) != len(tools):
                 raise ToolError("StudioMCP returned duplicate tool names. Check the Studio session.")
             self._studio_tools = tools
-        return self._studio_tools
+        return tools
 
     def close(self):
-        proxy = self._studio
-        self._studio = self._studio_tools = self._studio_listing = None
-        self._session_summary = {}
+        with STATE_LOCK:
+            proxy = self._studio
+            self._studio = self._studio_tools = self._studio_listing = None
+            self._session_summary = {}
         if proxy is not None:
             with contextlib.suppress(Exception):
                 proxy.close()
@@ -410,11 +421,15 @@ class Catalog:
 
     def game(self, project):
         root = Path(self._entry(self.projects.read(), project)["root"]).resolve()
-        if project in self._games and self._games[project].root != root:
-            self._games.pop(project).close()
-        if project not in self._games:
-            self._games[project] = Game(root)
-        return self._games[project]
+        moved = None
+        with STATE_LOCK:
+            game = self._games.get(project)
+            if game is None or game.root != root:
+                moved, game = game, Game(root)
+                self._games[project] = game
+        if moved is not None:
+            moved.close()
+        return game
 
     def targets(self):
         pairs = []
@@ -496,7 +511,7 @@ class Catalog:
         return game
 
     def close(self):
-        for game in self._games.values():
+        for game in list(self._games.values()):
             game.close()
 
 
@@ -1372,10 +1387,19 @@ def ensure_observer_start(game, place, current):
         raise ToolError("Observer status is missing while another session holds a lease. Verify the observer before reconnecting.")
 
 
+@contextlib.contextmanager
+def studio_operation(game, place, action):
+    """studio_lifecycle.operation, entered while no other call of this server probes its lock."""
+    with contextlib.ExitStack() as stack:
+        with edit_owner.PROBE:
+            operation = stack.enter_context(studio_lifecycle.operation(game, place, action))
+        yield operation
+
+
 def tool_connect(game, a):
     if flag(a, "take_over"):
         raise ToolError("take_over is not supported. Keep the existing Studio and Play sessions running.")
-    with studio_lifecycle.operation(game, game.place(a.get("place")), "connect") as operation:
+    with studio_operation(game, game.place(a.get("place")), "connect") as operation:
         result = connect_locked(game, a)
         operation.finish({"state": "connected" if result.get("connected")
                           else "joining" if not result.get("rebuilding") else "rebuilding"})
@@ -1443,7 +1467,9 @@ def connect_locked(game, a):
         if outdated:
             result["observer_outdated"] = outdated
         return result
-    if not owner.vacant or studio_lifecycle.status(game, place).get("unconfirmed_receipt"):
+    with edit_owner.PROBE:
+        lifecycle = studio_lifecycle.status(game, place)
+    if not owner.vacant or lifecycle.get("unconfirmed_receipt"):
         raise ToolError(edit_owner.WAIT)
     began = time.monotonic()
     rebuild = {}
@@ -1591,7 +1617,7 @@ def tool_studio(game, a):
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
     if action in ("open", "save", "close"):
-        with studio_lifecycle.operation(game, place, action):
+        with studio_operation(game, place, action):
             return studio_locked(game, a)
     return studio_locked(game, a)
 
@@ -1863,6 +1889,11 @@ def tool_search(game, a):
     return game.cli(*arguments, "--", a["query"])
 
 
+def owned_by_change(game, place, path):
+    with edit_owner.PROBE:
+        return change.locked(game, place, path)
+
+
 def tool_change(game, a):
     return change.run(game, a, wait=wait_for_change, save=tool_studio, proof=saved_proof, cancelled=CALLS.gave_up)
 
@@ -1923,7 +1954,7 @@ def with_next(result):
 def tool_apply(game, a):
     place = game.place(a.get("place"))
     path = relative_path(a.get("path"))
-    if change.locked(game, place, path):
+    if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
     arguments = ["apply", "--place", place, "--path", path, "--wait", float(a.get("wait", 30))]
     if a.get("force"):
@@ -1945,7 +1976,7 @@ def tool_hold(game, a):
         raise ToolError("action must be checkout, release, rebase or resume")
     path = relative_path(a.get("path"))
     place = game.place(a.get("place"))
-    if change.locked(game, place, path):
+    if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
     arguments = [action, "--place", place, "--path", path]
     if a.get("keep"):
@@ -1997,7 +2028,7 @@ def tool_wait_synced(game, a, *, owns_files=False):
             return nothing_listed(game, place, reply, listed is not None)
     if not owns_files:
         for path in paths:
-            if change.locked(game, place, path):
+            if owned_by_change(game, place, path):
                 raise ToolError(f"Another change owns {path}. Wait for it to finish before checking sync.")
     syntax = None
     if a.get("check_syntax"):
@@ -2420,7 +2451,8 @@ CONSOLE_CURSORS = {}
 def tool_console(game, a):
     place = game.place(a.get("place"))
     key = (str(getattr(game, "root", "")), place)
-    since = a["since"] if a.get("since") is not None else CONSOLE_CURSORS.get(key)
+    began = CONSOLE_CURSORS.get(key)
+    since = a["since"] if a.get("since") is not None else began
     arguments = ["console", "--place", place, "--limit", int(a.get("limit", 100))]
     if since:
         arguments += ["--since", int(since)]
@@ -2432,7 +2464,11 @@ def tool_console(game, a):
             arguments.append(f"--{name}={a[name]}")
     result = game.cli(*arguments)
     if isinstance(result, dict) and result.get("next") is not None:
-        CONSOLE_CURSORS[key] = result["next"]
+        with STATE_LOCK:
+            # A slower call that read an older page must not move the cursor back. An index that started over does.
+            now = CONSOLE_CURSORS.get(key)
+            if now is None or now == began or result["next"] > now:
+                CONSOLE_CURSORS[key] = result["next"]
     return result
 
 
@@ -4145,7 +4181,7 @@ def tool_studio_call(game, a):
                     # Lock only the verified target once the Studio ID has been resolved.
                     aliases = []
                 for place in aliases:
-                    stack.enter_context(studio_lifecycle.operation(game, place, tool))
+                    stack.enter_context(studio_operation(game, place, tool))
             return dispatch_studio(game, a)
     except ValueError as error:
         raise ToolError(str(error)) from error
@@ -4255,7 +4291,7 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
             raise ToolError("Cannot isolate the local Studio file from a configured place.")
     else:
         place = studio_alias(game, studio_place_id(row["placeId"]))
-    with studio_lifecycle.operation(game, place, name) as operation:
+    with studio_operation(game, place, name) as operation:
         if operation.data["operation"] != name or operation.data["phase"] != "starting":
             raise ToolError("A Studio transition is already in progress. Inspect status mode=health.")
         owner = None if local else edit_owner.studio_route(game, place)
@@ -5254,9 +5290,9 @@ class Call:
 
 
 class Calls:
-    """Tracks notifications/cancelled for each request, by the thread answering it. Requests are answered one at
-    a time. A play_test call that waits for its report hands the turn back and finishes on its own thread, so
-    several can wait at once. A long tool only learns it was cancelled through the reader thread."""
+    """Tracks notifications/cancelled for each request, by the thread answering it. Tool calls run side by side in
+    the order mcp_lanes gives them. A play_test call that waits for its report hands its turn back, so nothing waits
+    behind it. A long tool only learns it was cancelled through the reader thread."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -5274,8 +5310,8 @@ class Calls:
             self.waiting -= 1
 
     def begin(self, request_id, turn=None):
-        """False when the request was cancelled while queued. turn is an Event set once the request loop may
-        answer the next request."""
+        """False when the request was cancelled while queued. turn (an Event or an mcp_lanes.Ticket) is set once
+        the calls behind this one may start."""
         with self.lock:
             if self.abandoned.consume(request_id):
                 return False
@@ -5387,8 +5423,14 @@ def respond(game, message, send, turn=None):
         except OverflowError:
             send(mcp_transport.cancel_limit(message["id"]))
             return
+        reply = None
         try:
-            reply = answer(game, message)
+            if isinstance(turn, mcp_lanes.Ticket):
+                CALLS.on_give_up(turn.wake)
+                if turn.turn(CALLS.gave_up):
+                    reply = answer(game, message)
+            else:
+                reply = answer(game, message)
         finally:
             wanted = CALLS.end()
         if wanted:
@@ -5398,32 +5440,75 @@ def respond(game, message, send, turn=None):
             turn.set()
 
 
+# Modules that tools import on first use. Two threads importing a cycle from both ends can see half of a module.
+TOOL_MODULES = ("bridge", "studio", "installation", "projects", "bridge_ports", "opencloud", "packages", "rbxl",
+                "__main__", "playtest", "play_pool", "play_video", "play_inputs", "saved_content", "performance")
+LOADED_MODULES = set()
+LOAD_LOCK = threading.Lock()
+
+
+def load_tool_modules():
+    with LOAD_LOCK:
+        if not LOADED_MODULES:
+            for name in TOOL_MODULES:
+                with contextlib.suppress(Exception):  # the tool that needs it reports why
+                    importlib.import_module(f"{__package__}.{name}")
+            LOADED_MODULES.update(TOOL_MODULES)
+
+
+def lane_places(target, place, *, studio=False):
+    """(project, aliases) that a call can change. Without a place, that is every place of the project."""
+    if isinstance(target, Catalog):
+        project, alias = target._select(place, studio=studio)
+        if alias:
+            return project, [alias]
+        entry = target._entry(target.projects.read(), project)
+        return project, sorted(read_config(Path(entry["root"]))["places"])
+    return "", [place] if place else sorted(target.config["places"])
+
+
+def call_plan(target, message):
+    try:
+        if isinstance(target, Unconfigured) and target.resolved is not None:
+            target = target.resolved
+        params = message["params"]
+        return mcp_lanes.plan(params["name"], params.get("arguments", {}), functools.partial(lane_places, target))
+    except Exception:  # the call itself says what is wrong with it
+        return mcp_lanes.Plan(after=mcp_lanes.UNRESOLVED, holds=mcp_lanes.UNRESOLVED)
+
+
 def answer_requests(game, inbox, send):
-    """One request at a time, in order. A play_test call has its own thread: it starts or selects its run in
-    its turn like any other tool, then gives the turn back while it waits, so a wait delays nobody else."""
-    def play_call(message, turn):
-        # The client may be gone by the time a wait ends.
+    """Tool calls run side by side, each on its own thread, in the order call_plan gives them. Replies carry the
+    request id and are written as they finish. Protocol requests are answered here at once. Outside a workspace
+    every call is refused or is the setup that the next one needs, so those stay in line."""
+    lanes = mcp_lanes.Lanes()
+
+    def run(message, ticket):
+        load_tool_modules()
+        # The client may be gone by the time a call ends.
         with contextlib.suppress(OSError, ValueError):
-            respond(game, message, send, turn)
+            respond(game, message, send, ticket)
 
     while True:
         message = inbox.get()
         if message is None:
             break
-        params = message.get("params")
-        studio_wait = (message.get("method") == "tools/call" and isinstance(params, dict)
-                       and params.get("name") == "studio" and isinstance(params.get("arguments"), dict)
-                       and params["arguments"].get("action") == "wait")
-        if not waits_for_play(message) and not studio_wait:
+        if message.get("method") != "tools/call":
             respond(game, message, send)
             continue
-        turn = threading.Event()
-        try:
-            threading.Thread(target=play_call, args=(message, turn), name="play_test call", daemon=True).start()
-        except RuntimeError:  # no thread to spare
+        if isinstance(game, Unconfigured) and game.resolved is None:
+            load_tool_modules()
             respond(game, message, send)
-        else:
-            turn.wait()
+            continue
+        ticket = lanes.admit(call_plan(game, message))
+        try:
+            threading.Thread(target=run, args=(message, ticket), name="tool call", daemon=True).start()
+        except RuntimeError:  # no thread to spare
+            run(message, ticket)
+        if ticket.free and waits_for_play(message):
+            # A launch or a poll keeps its place in line until it answers or starts to wait for its report.
+            ticket.done.wait()
+    lanes.drain()
 
 
 def serve(root: Path | None):
@@ -5444,6 +5529,7 @@ def serve(root: Path | None):
             channel.flush()
 
     threading.Thread(target=read_messages, args=(sys.stdin, inbox), name="stdin", daemon=True).start()
+    threading.Thread(target=load_tool_modules, name="tool modules", daemon=True).start()
     try:
         answer_requests(game, inbox, send)
     finally:
