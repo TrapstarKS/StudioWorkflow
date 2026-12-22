@@ -271,6 +271,7 @@ impl Cache {
             return Err(UNSAFE);
         }
         let dir = state.join(FOLDER);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

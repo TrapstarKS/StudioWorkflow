@@ -92,7 +92,7 @@ impl Network {
                     self.defer(delay);
                     continue;
                 }
-            } else if LOCAL.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < WORKERS).then_some(n + 1)).is_ok() {
+            } else if LOCAL.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < WORKERS).then_some(n + 1)).is_ok() {
                 return Ok(Permit { slot: None });
             }
             index = index.wrapping_add(1);

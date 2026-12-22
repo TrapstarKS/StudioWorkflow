@@ -515,7 +515,7 @@ fn play(
         return Ok(result);
     }
     let identity = session.as_ref().and_then(|run| run.appearance(&player.name, player.user_id));
-    let shared = play::shared(load()?, session.map(|s| s.run), false);
+    let shared = play::shared(load()?, session.map(|s| &**s.run), false);
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.clone();
@@ -632,6 +632,7 @@ fn play(
 
 fn scratch() -> Result<PathBuf, String> {
     use std::hash::{BuildHasher, RandomState};
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

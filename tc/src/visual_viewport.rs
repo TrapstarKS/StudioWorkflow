@@ -660,6 +660,7 @@ mod tests {
 
     impl ViewportDir {
         fn new() -> Self {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
