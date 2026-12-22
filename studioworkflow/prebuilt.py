@@ -387,7 +387,8 @@ def install(release, archive=None):
     if archive is None and not published:
         raise ValueError(f"Local manifest requires a local ZIP argument or {ZIP_ENV}")
     folder.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+    # A file still held by an antivirus must not replace the error below with one about removing the staging copy.
+    with tempfile.TemporaryDirectory(dir=folder.parent, ignore_cleanup_errors=True) as tmp:
         staging = Path(tmp) / "bin"
         staging.mkdir()
         with tempfile.TemporaryFile(dir=tmp) as data:

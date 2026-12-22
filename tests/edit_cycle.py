@@ -71,6 +71,20 @@ def artifacts(lines, manifest, folder, names):
     return selected
 
 
+@contextmanager
+def committed(lock):
+    """A Cargo that ignores resolver.lockfile-path would write the local engine's paths into the committed lock."""
+    before = lock.read_bytes() if lock.is_file() else None
+    try:
+        yield
+    finally:
+        if (lock.read_bytes() if lock.is_file() else None) != before:
+            if before is not None:
+                lock.write_bytes(before)
+            raise RuntimeError(f"Cargo changed {lock}, so its committed content was put back. "
+                               "Use Cargo 1.97 or newer with --engine-config")
+
+
 def build(crate, names, env, rust_tests, config=None):
     manifest = ROOT / crate / "Cargo.toml"
     target = (binaries.configured_target(ROOT) or ROOT / crate / "target").resolve()
@@ -118,7 +132,8 @@ def cycle(scope, rust_tests, config=None):
     for crate in ("tools", "core", "tc"):
         names = [name for name in SCOPES[scope] if binaries.CRATES[name] == crate]
         if names:
-            overrides.update(build(crate, names, env, rust_tests, config if crate == "tc" else None))
+            with committed(ROOT / crate / "Cargo.lock"):
+                overrides.update(build(crate, names, env, rust_tests, config if crate == "tc" else None))
     suites = ["test_protocol_integration", *(SUITES[name] for name in SCOPES[scope])]
     env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
     with stage("Python " + " ".join(suites)):

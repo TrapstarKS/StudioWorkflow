@@ -237,6 +237,26 @@ class PrebuiltTest(unittest.TestCase):
         for name in previous.names:
             self.assertEqual(sha((prebuilt.directory(previous) / name).read_bytes()), previous.files[name])
 
+    def test_a_tool_that_stays_open_still_reports_that_nothing_was_installed(self):
+        previous = self.publish("1.6.1")
+        prebuilt.main([])
+        handles = []
+        self.addCleanup(lambda: [handle.close() for handle in handles])
+
+        def blocked(path, target):
+            if not handles:
+                handles.append((path / "play_test.exe").open("rb"))
+            raise PermissionError(13, "Access is denied")
+
+        with mock.patch.object(prebuilt, "__version__", "9.0.0"), \
+                mock.patch.object(Path, "rename", autospec=True, side_effect=blocked), \
+                mock.patch.object(prebuilt.time, "sleep"):
+            release = self.bundle(core=True)
+            with self.assertRaisesRegex(ValueError, "Nothing was installed or replaced"):
+                prebuilt.install(release, self.archive)
+            self.assertFalse(prebuilt.directory(release).exists())
+        self.assertEqual(prebuilt.installed("play_test.exe"), prebuilt.directory(previous) / "play_test.exe")
+
     def test_download_without_read1_uses_bounded_reads(self):
         release = self.publish_fixture()
         response = self.download.return_value
