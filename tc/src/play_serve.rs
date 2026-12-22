@@ -1,8 +1,9 @@
-//! Serial guest protocol. Authentication, public HTTP and player saves never enter a worker.
-use super::{Doc, Path, PathBuf, Value, api_diagnostics, engine, io, json, overlay, paths, play, simulated_id};
+//! Separate serial protocols for guest and Studio workers. Neither can use player saves or game HTTP.
+use super::{Doc, Path, PathBuf, Value, api_diagnostics, asset_auth, engine, io, json, overlay, paths, play, simulated_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, Read, Seek, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const MAX_INPUT: u64 = 8 << 20;
@@ -39,7 +40,7 @@ pub(super) fn validate(request: &Value, resident: bool) -> Result<(), String> {
         || request.get("reset_profile").is_some_and(|v| v != false)
         || check && request.get("reset_failed_assets").is_some_and(|v| v != false)
     {
-        return Err("check and --serve require guest Play without HTTP, assets options, profiles, seeds, perf or replication".into());
+        return Err("check and guest --serve require guest Play without HTTP, assets options, profiles, seeds, perf or replication".into());
     }
     if check {
         if fields.contains_key("capture_dir") || request["steps"].as_array()
@@ -253,10 +254,45 @@ struct Recent {
     report: Value,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct Owner {
+    workspace: PathBuf,
+    file: PathBuf,
+    place: Option<u64>,
+    principal: u64,
+}
+
+impl Owner {
+    fn matches(&self, account: Option<u64>) -> bool {
+        self.principal != 0 && account == Some(self.principal)
+    }
+}
+
+fn studio_envelope(mut envelope: Value) -> Result<(PathBuf, Value), String> {
+    let bad = "invalid Studio worker request";
+    if envelope.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err(bad.into());
+    }
+    let root = PathBuf::from(envelope["workspace"].as_str().ok_or(bad)?);
+    let mut request = envelope["play"].take();
+    let fields = request.as_object_mut().ok_or(bad)?;
+    if fields.remove("force").is_some_and(|v| !v.is_boolean())
+        || ["profile_dir", "seed", "perf"].iter().any(|field| fields.contains_key(*field))
+        || request["mode"] == "check"
+        || request.get("reset_profile").is_some_and(|v| v != false)
+        || !asset_auth::requested(&request)?
+        || !root.is_absolute() || !root.is_dir()
+    {
+        return Err(bad.into());
+    }
+    Ok((root.canonicalize().map_err(|_| bad)?, request))
+}
+
 #[derive(Default)]
 struct Worker {
     place: Option<Place>,
     recent: Option<Recent>,
+    owner: Option<Owner>,
 }
 
 fn reusable(request: &Value) -> bool {
@@ -281,6 +317,18 @@ fn clean(result: &Value) -> bool {
 }
 
 impl Worker {
+    fn bind(&mut self, workspace: PathBuf, file: PathBuf, place: Option<u64>, account: Option<u64>) -> bool {
+        let Some(principal) = account.filter(|&id| id != 0) else { return false };
+        let owner = Owner { workspace, file, place, principal };
+        match &self.owner {
+            Some(current) => current == &owner,
+            None => {
+                self.owner = Some(owner);
+                true
+            }
+        }
+    }
+
     fn load(&mut self, path: &Path) -> Result<bool, String> {
         let error = "cannot read a stable place for --serve";
         let mut input = fs::File::open(path).map_err(|_| error)?;
@@ -369,6 +417,81 @@ impl Worker {
     }
 }
 
+fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    let n = input.take(MAX_INPUT + 1).read_until(b'\n', &mut line).map_err(|_| "invalid input")?;
+    if n == 0 {
+        Ok(None)
+    } else if n as u64 > MAX_INPUT || line.last() != Some(&b'\n') {
+        Err("invalid or oversized Play line".into())
+    } else {
+        Ok(Some(line))
+    }
+}
+
+pub(super) fn serve_studio() -> Result<Value, String> {
+    let (tx, rx) = mpsc::sync_channel(0);
+    std::thread::Builder::new().name("play-input".into()).spawn(move || {
+        let mut input = std::io::stdin().lock();
+        while let Ok(Some(line)) = read_line(&mut input) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    }).map_err(|_| "cannot start Play worker")?;
+    let mut output = std::io::stdout();
+    let mut worker = Worker::default();
+    writeln!(output, "{{\"serve\":1,\"asset_auth\":\"studio\"}}")
+        .and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
+    for seq in 1..=MAX_JOBS {
+        let idle = Instant::now();
+        let line = loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(line) => break line,
+                Err(RecvTimeoutError::Disconnected) => return Ok(Value::Null),
+                Err(RecvTimeoutError::Timeout) => {
+                    if idle.elapsed() >= Duration::from_secs(60)
+                        || worker.owner.as_ref().is_some_and(|owner| !owner.matches(kiu_mesh::studio_user_id()))
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
+            }
+        };
+        let mut cleanup_failed = false;
+        let response = (|| -> Result<Option<Value>, String> {
+            let envelope = serde_json::from_slice(&line).map_err(|_| "invalid Play request")?;
+            let (workspace, request) = studio_envelope(envelope)?;
+            let file = Path::new(request["file"].as_str().ok_or("file is required")?);
+            asset_auth::local_file(file)?;
+            if !file.is_absolute() {
+                return Err("invalid place path".into());
+            }
+            let file = file.canonicalize().map_err(|_| "cannot read saved place")?;
+            if !worker.bind(workspace, file, request["asset_place_id"].as_u64(), kiu_mesh::studio_user_id()) {
+                return Ok(None);
+            }
+            let temp = super::scratch()?;
+            let result = worker.job(request, &temp);
+            cleanup_failed = fs::remove_dir_all(temp).is_err();
+            result.map(Some)
+        })();
+        let Some(result) = response.unwrap_or_else(|error| Some(json!({"error":error}))) else {
+            let frame = json!({"seq":seq, "retire":true, "retry_fresh":true});
+            writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
+            break;
+        };
+        let retire = cleanup_failed || seq == MAX_JOBS || !healthy(&result) || result["asset_auth"] != "studio";
+        let mut frame = json!({"seq":seq, "retire":retire});
+        frame["result"] = result;
+        writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
+        if retire {
+            break;
+        }
+    }
+    Ok(Value::Null)
+}
+
 pub(super) fn serve() -> Result<Value, String> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout();
@@ -376,14 +499,7 @@ pub(super) fn serve() -> Result<Value, String> {
     let mut offline = None;
     writeln!(output, "{{\"serve\":1}}").and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
     for seq in 1..=MAX_JOBS {
-        let mut line = Vec::new();
-        let n = input.by_ref().take(MAX_INPUT + 1).read_until(b'\n', &mut line).map_err(|_| "invalid input")?;
-        if n == 0 {
-            break;
-        }
-        if n as u64 > MAX_INPUT || line.last() != Some(&b'\n') {
-            return Err("invalid or oversized Play line".into());
-        }
+        let Some(line) = read_line(&mut input)? else { break };
         let mut cleanup_failed = false;
         let response = (|| -> Result<Value, String> {
             let request: Value = serde_json::from_slice(&line).map_err(|_| "invalid Play request")?;
@@ -461,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn no_account_or_mutable_store_can_enter_a_worker() {
+    fn no_account_or_mutable_store_can_enter_a_guest_worker() {
         for field in ["asset_auth", "asset_account", "profile_dir", "seed", "perf", "replication_v1"] {
             let mut request = json!({"file":"input.rbxl"});
             request[field] = Value::Null;
@@ -472,6 +588,42 @@ mod tests {
         assert!(validate(&json!({"mode":"check","steps":[{"capture":true}]}), false).is_err());
         assert!(validate(&json!({"mode":"check","user":-2,"force":true}), true).is_ok());
         assert!(validate(&json!({"mode":"check","force":1}), true).is_err());
+        assert!(validate(&json!({"asset_auth":"studio"}), true).is_err());
+    }
+
+    #[test]
+    fn studio_worker_cannot_downgrade_channel_or_open_persistent_state() {
+        let mut payload = json!({"workspace":std::env::temp_dir(), "play":{"asset_auth":"studio"}});
+        assert!(studio_envelope(payload.clone()).is_ok());
+        for key in ["profile_dir", "seed", "perf", "replication_v1", "asset_account", "allow_http", "reset_profile"] {
+            let mut bad = payload.clone();
+            bad["play"][key] = json!(true);
+            assert!(studio_envelope(bad).is_err(), "{key}");
+        }
+        payload["play"]["mode"] = json!("check");
+        assert!(studio_envelope(payload.clone()).is_err());
+        payload["play"] = json!({"file":"input.rbxl"});
+        assert!(studio_envelope(payload).is_err());
+    }
+
+    #[test]
+    fn changing_account_workspace_place_or_signing_out_refuses_reuse() {
+        let mut worker = Worker::default();
+        let mut bind = |root: &str, file: &str, id, account| worker.bind(root.into(), file.into(), id, account);
+        assert!(!bind("one", "a", Some(1), None));
+        assert!(!bind("one", "a", Some(1), Some(0)));
+        assert!(bind("one", "a", Some(1), Some(7)));
+        assert!(bind("one", "a", Some(1), Some(7)));
+        assert!(!bind("one", "a", Some(1), Some(8)));
+        assert!(!bind("one", "a", Some(1), None));
+        assert!(!bind("two", "a", Some(1), Some(7)));
+        assert!(!bind("one", "b", Some(1), Some(7)));
+        assert!(!bind("one", "a", Some(2), Some(7)));
+        assert!(!bind("one", "a", None, Some(7)));
+        let owner = worker.owner.unwrap();
+        assert!(owner.matches(Some(7)));
+        assert!(!owner.matches(None));
+        assert!(!owner.matches(Some(8)));
     }
 
     #[test]
