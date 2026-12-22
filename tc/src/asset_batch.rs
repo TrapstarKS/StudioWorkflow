@@ -1,0 +1,279 @@
+//! One permission per id. Only the validated content name survives a transfer.
+use super::{Broker, Checked, DENIED, Fetch, INVALID, Kind, LIMITED, Location, NETWORK, SLOW,
+    MAX_ASSETS, Source, TIMEOUT, Vouched, WORKERS, budget, held, location, status};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub(super) const WIDTH: usize = 128;
+pub(super) type Answer = Checked<(Location, Kind)>;
+type Answers = BTreeMap<u64, Answer>;
+
+pub(super) enum Row {
+    Result(Answer),
+    InPlace(u64),
+}
+
+fn body(ids: &[u64], place: Option<u64>, expected: impl Fn(u64) -> Option<Kind>) -> Checked<Vec<u8>> {
+    let requests: Vec<_> = ids.iter().enumerate().map(|(index, id)| {
+        let mut item = json!({"assetId":id,"requestId":index.to_string()});
+        // A texture property can name a wrapper such as a decal or shirt.
+        if let Some(hint) = expected(*id).and_then(|kind| {
+            Some(match kind {
+                Kind::Texture => return None,
+                Kind::TexturePack => "TexturePack",
+                Kind::Sound => "Audio",
+                Kind::Mesh => "Mesh",
+                Kind::Union => "SolidModel",
+                Kind::Animation => "Animation",
+                Kind::FontFamily => "FontFamily",
+                Kind::FontFace => "FontFile",
+                Kind::Shirt => "Shirt",
+                Kind::Pants => "Pants",
+                Kind::TShirt => "TShirt",
+                Kind::Decal => "Decal",
+            })
+        }) {
+            item["assetType"] = json!(hint);
+        }
+        if let Some(place) = place {
+            item["placeId"] = json!(place);
+        }
+        item
+    }).collect();
+    serde_json::to_vec(&requests).map_err(|_| INVALID)
+}
+
+#[test]
+fn texture_properties_do_not_force_a_wrapped_asset_to_be_an_image() {
+    let bytes = body(&[1, 2], Some(9), |id| Some(if id == 1 { Kind::Texture } else { Kind::Mesh })).unwrap();
+    let items: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    assert!(items[0].get("assetType").is_none());
+    assert_eq!(items[1]["assetType"], "Mesh");
+    assert!(items.iter().all(|item| item["placeId"] == 9));
+}
+
+fn replies(text: &str, ids: &[u64], expected: impl Fn(u64) -> Option<Kind>) -> Option<Answers> {
+    if text.len() > 1024 * 1024 {
+        return None;
+    }
+    let rows = serde_json::from_str::<Vec<Value>>(text).ok()?;
+    let mut indexed = vec![None; ids.len()];
+    let mut ambiguous = vec![false; ids.len()];
+    for row in &rows {
+        let Some(key) = row["requestId"].as_str() else { continue };
+        let Ok(index) = key.parse::<usize>() else { continue };
+        if index >= ids.len() || key != index.to_string() {
+            continue;
+        }
+        if indexed[index].replace(row).is_some() {
+            ambiguous[index] = true;
+        }
+    }
+    let mut answers = Answers::new();
+    for (index, &id) in ids.iter().enumerate() {
+        let Some(row) = indexed[index] else { continue };
+        if ambiguous[index] || row.get("assetId").is_some_and(|value| value.as_u64() != Some(id)) {
+            continue;
+        }
+        if row.get("errors").is_none() && row.get("location").is_none() && row.get("locations").is_none() {
+            continue;
+        }
+        // A refusal, unsafe location or type mismatch is an answer. Never reinterpret it as a miss.
+        answers.insert(id, location(&row.to_string(), expected(id)));
+    }
+    (!answers.is_empty()).then_some(answers)
+}
+
+impl<S: Source> Broker<S> {
+    fn post_once(&self, ids: &[u64], place: Option<u64>, fetch: Fetch) -> Checked<Option<Answers>> {
+        let until = fetch.until;
+        let request = body(ids, place, |id| self.expected(id))?;
+        let _turn = self.store.network.acquire(until, fetch.wait)?;
+        if let Some(error) = self.fatal() {
+            return Err(error);
+        }
+        self.source.check(false)?;
+        let timeout = budget(until)?;
+        self.grants.calls.fetch_add(1, Ordering::Relaxed);
+        let (code, text) = self.source.post(&request, place, timeout)?;
+        self.source.check(false)?;
+        budget(until)?;
+        match code {
+            200 => {
+                self.store.network.success();
+                Ok(replies(&text, ids, |id| self.expected(id)))
+            }
+            403 => Err(NETWORK),
+            429 => {
+                self.store.network.throttle(self.pace, until)?;
+                Err(LIMITED)
+            }
+            400 | 404 | 405 | 413 | 415 | 422 | 501 => Ok(None),
+            _ => Err(status(code).err().unwrap_or(INVALID)),
+        }
+    }
+
+    // Missing or ambiguous positions go to the individual route. On overload only the affected
+    // positions go back into the batch, with the original deadline and no permit held while idle.
+    fn query(&self, ids: &[u64], place: Option<u64>, fetch: Fetch) -> Answers {
+        let until = fetch.until;
+        let attempts = fetch.attempts();
+        let mut pending = ids.to_vec();
+        let mut answers = Answers::new();
+        if !fetch.wait {
+            let mut deferred = held(&self.grants.deferred);
+            let now = Instant::now();
+            pending.retain(|id| {
+                if deferred.get(id).is_some_and(|due| *due > now) {
+                    answers.insert(*id, Err(LIMITED));
+                    return false;
+                }
+                deferred.remove(id);
+                true
+            });
+        }
+        for attempt in 0..attempts {
+            if pending.is_empty() || self.grants.individual.load(Ordering::Relaxed) {
+                break;
+            }
+            let response = self.post_once(&pending, place, fetch);
+            let service_limited = matches!(response, Err(LIMITED));
+            let mut batch = match response {
+                Ok(Some(batch)) => batch,
+                Ok(None) => {
+                    self.grants.individual.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(error) => pending.iter().map(|&id| (id, Err(error))).collect(),
+            };
+            let mut limited = Vec::new();
+            pending.retain(|id| {
+                let Some(answer) = batch.remove(id) else { return false };
+                if matches!(answer, Err(LIMITED)) {
+                    limited.push(*id);
+                }
+                if matches!(answer, Err(LIMITED | NETWORK | SLOW)) && attempt + 1 < attempts {
+                    return true;
+                }
+                answers.insert(*id, answer);
+                false
+            });
+            if service_limited {
+                if self.store.network.cooldown() >= until.saturating_duration_since(Instant::now()) {
+                    answers.extend(pending.iter().map(|&id| (id, Err(LIMITED))));
+                    break;
+                }
+                continue;
+            }
+            // A rate-limited row in a successful reply must not block its siblings' bodies.
+            if !limited.is_empty() {
+                self.store.network.limited.fetch_add(limited.len(), Ordering::Relaxed);
+                if !fetch.wait {
+                    let mut deferred = held(&self.grants.deferred);
+                    let due = Instant::now() + self.pace;
+                    for &id in &limited {
+                        if deferred.len() < MAX_ASSETS {
+                            deferred.insert(id, due);
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let base = if limited.is_empty() { self.pace.min(Duration::from_millis(100)) } else { self.pace };
+                let delay = base * (1u32 << attempt);
+                if delay >= until.saturating_duration_since(Instant::now()) {
+                    answers.extend(pending.iter().map(|&id| (id, Err(TIMEOUT))));
+                    break;
+                }
+                std::thread::sleep(delay);
+            }
+        }
+        answers
+    }
+
+    pub(super) fn permissions(&self, ids: &[u64], fetch: Fetch) -> BTreeMap<u64, Row> {
+        let mut answers: BTreeMap<_, _> = self.query(ids, None, fetch).into_iter()
+            .map(|(id, answer)| (id, Row::Result(answer))).collect();
+        let refused: Vec<_> = ids.iter().copied().filter(|id| {
+            answers.get(id).is_some_and(|answer| matches!(*answer, Row::Result(Err(DENIED))))
+        }).collect();
+        if refused.is_empty() {
+            return answers;
+        }
+        let Some(place) = self.vouched(fetch) else {
+            if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
+                for id in refused {
+                    self.deny(id);
+                }
+            }
+            return answers;
+        };
+        self.contexts[0].fetch_add(refused.len(), Ordering::Relaxed);
+        let mut context = self.query(&refused, Some(place), fetch);
+        for id in refused {
+            let Some(answer) = context.remove(&id) else {
+                // The worker that downloads this id owns the individual fallback too.
+                answers.insert(id, Row::InPlace(place));
+                continue;
+            };
+            match answer {
+                Ok(_) => { self.contexts[1].fetch_add(1, Ordering::Relaxed); }
+                Err(DENIED) => self.deny(id),
+                Err(_) => {}
+            }
+            answers.insert(id, Row::Result(answer));
+        }
+        answers
+    }
+
+    /// The receiver gets all original indices of an id together. A seed can discard the bytes
+    /// immediately, while an in-memory consumer can share a single allocation across duplicates.
+    pub(super) fn fetch_batch(&self, ids: &[u64], fetch: Fetch,
+                              receive: impl Fn(&[usize], Checked<Vec<u8>>) + Sync) {
+        let mut order = Vec::new();
+        let mut positions = BTreeMap::<u64, Vec<usize>>::new();
+        for (index, &id) in ids.iter().enumerate() {
+            let indices = positions.entry(id).or_default();
+            if indices.is_empty() {
+                order.push(id);
+            }
+            indices.push(index);
+        }
+        for chunk in order.chunks(WIDTH) {
+            if let Some(error) = self.fatal() {
+                for id in chunk {
+                    receive(&positions[id], Err(error));
+                }
+                continue;
+            }
+            if self.direct && Instant::now() >= fetch.until {
+                for id in chunk {
+                    receive(&positions[id], Err(TIMEOUT));
+                }
+                continue;
+            }
+            let missing: Vec<_> = chunk.iter().copied().filter(|&id| {
+                self.refusal(id).is_none() && !self.scope.conflicts.contains(&id)
+                    && !held(&self.denied).contains(&id)
+                    && !held(&self.grants.ready).get(&id).is_some_and(|grant| grant.valid(self.expected(id)))
+            }).collect();
+            let prepared = Mutex::new(self.permissions(&missing, fetch));
+            let next = AtomicUsize::new(0);
+            let work = || {
+                while let Some(&id) = chunk.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let answer = held(&prepared).remove(&id);
+                    receive(&positions[&id], self.fetch_with(id, fetch, answer));
+                }
+            };
+            std::thread::scope(|threads| {
+                for _ in 1..WORKERS.min(chunk.len()) {
+                    let _ = std::thread::Builder::new().spawn_scoped(threads, &work);
+                }
+                work();
+            });
+        }
+    }
+}
