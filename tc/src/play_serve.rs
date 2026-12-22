@@ -277,6 +277,7 @@ impl Owner {
 pub(super) struct Resources {
     owner: Option<Owner>,
     pool: Option<(AssetScope, Arc<AssetStores>)>,
+    start: Option<Box<dyn FnOnce() -> Result<(), String>>>,
 }
 
 pub(super) struct Active {
@@ -327,6 +328,17 @@ impl FontSource for Fonts {
 }
 
 impl Resources {
+    pub(super) fn authorize_start(&mut self) -> Result<(), String> {
+        if let Some(owner) = &self.owner {
+            if !owner.matches(kiu_mesh::studio_user_id()) {
+                return Err("asset_auth: Studio account changed or signed out".into());
+            }
+            let start = self.start.take().ok_or("missing Play authorization")?;
+            start()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn begin(
         &mut self, file: &Path, place: Option<u64>, account: u64, source: Option<Arc<dyn AssetSource>>,
     ) -> Result<Active, String> {
@@ -371,7 +383,9 @@ fn studio_envelope(mut envelope: Value) -> Result<(PathBuf, Value), String> {
     let mut request = envelope["play"].take();
     let fields = request.as_object_mut().ok_or(bad)?;
     if fields.remove("force").is_some_and(|v| !v.is_boolean())
-        || ["profile_dir", "seed", "perf"].iter().any(|field| fields.contains_key(*field))
+        || ["profile", "profile_dir", "seed", "perf", "asset_account", "seed_from_real"].iter().any(|field| fields.contains_key(*field))
+        || play::replication::wanted(&request)
+        || request.get("allow_http").is_some_and(|v| v != false)
         || request["mode"] == "check"
         || request.get("reset_profile").is_some_and(|v| v != false)
         || !asset_auth::requested(&request)?
@@ -526,6 +540,16 @@ fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn await_start(seq: usize, input: &mpsc::Receiver<Vec<u8>>, mut output: impl Write) -> Result<(), String> {
+    let frame = json!({"seq":seq, "prepared":true});
+    writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
+    let line = input.recv_timeout(Duration::from_secs(10)).map_err(|_| "missing Play authorization")?;
+    if serde_json::from_slice::<Value>(&line).ok() != Some(json!({"start":seq})) {
+        return Err("invalid Play authorization".into());
+    }
+    Ok(())
+}
+
 pub(super) fn serve_studio() -> Result<Value, String> {
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new().name("play-input".into()).spawn(move || {
@@ -536,9 +560,10 @@ pub(super) fn serve_studio() -> Result<Value, String> {
             }
         }
     }).map_err(|_| "cannot start Play worker")?;
+    let rx = std::rc::Rc::new(rx);
     let mut output = std::io::stdout();
     let mut worker = Worker::default();
-    writeln!(output, "{{\"serve\":1,\"asset_auth\":\"studio\"}}")
+    writeln!(output, "{{\"serve\":2,\"asset_auth\":\"studio\"}}")
         .and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
     for seq in 1..=MAX_JOBS {
         let idle = Instant::now();
@@ -569,8 +594,14 @@ pub(super) fn serve_studio() -> Result<Value, String> {
                 return Ok(None);
             }
             let temp = super::scratch()?;
+            let input = rx.clone();
+            worker.resources.start = Some(Box::new(move || await_start(seq, &input, std::io::stdout())));
             let result = worker.job(request, &temp);
             cleanup_failed = fs::remove_dir_all(temp).is_err();
+            // A preflight failure is safe to repeat only while start has not been requested.
+            if worker.resources.start.take().is_some() && result.is_err() {
+                return Ok(None);
+            }
             result.map(Some)
         })();
         let Some(result) = response.unwrap_or_else(|error| Some(json!({"error":error}))) else {
@@ -745,10 +776,21 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_worker_needs_the_current_jobs_start_before_running_scripts() {
+        for (input, expected) in [(r#"{"start":2}"#, true), (r#"{"start":1}"#, false), ("{}", false)] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(input.as_bytes().to_vec()).unwrap();
+            let mut output = Vec::new();
+            assert_eq!(await_start(2, &rx, &mut output).is_ok(), expected);
+            assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), json!({"seq":2, "prepared":true}));
+        }
+    }
+
+    #[test]
     fn studio_worker_cannot_downgrade_channel_or_open_persistent_state() {
         let mut payload = json!({"workspace":std::env::temp_dir(), "play":{"asset_auth":"studio"}});
         assert!(studio_envelope(payload.clone()).is_ok());
-        for key in ["profile_dir", "seed", "perf", "replication_v1", "asset_account", "allow_http", "reset_profile"] {
+        for key in ["profile", "profile_dir", "seed", "perf", "replication_v1", "replication", "asset_account", "allow_http", "reset_profile"] {
             let mut bad = payload.clone();
             bad["play"][key] = json!(true);
             assert!(studio_envelope(bad).is_err(), "{key}");

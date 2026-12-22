@@ -402,6 +402,7 @@ fn play(
         Some(resources.begin(&file, request["asset_place_id"].as_u64(), account, source)?)
     };
     let stores = active.as_ref().map(play_serve::Active::stores);
+    resources.authorize_start()?;
     let assets_failed = || live.as_ref().is_some_and(asset_auth::Live::failed);
     let profile = match request["profile_dir"].as_str() {
         Some(dir) => Some(open_profile(Path::new(dir), request["reset_profile"].as_bool() == Some(true), temp)?),

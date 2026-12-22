@@ -143,15 +143,16 @@ class PoolContracts(unittest.TestCase):
             self.assertNotIn("SW_PLAY_GUEST_SUPPORT", env)
         with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
                 mock.patch.object(play_pool._Worker, "exchange") as exchange:
-            exchange.side_effect = [
-                {"seq": n, "retire": False, "result": {"ok": True, "asset_auth": "studio", "run": n}}
-                for n in (1, 2)
-            ] + [{"seq": 3, "retire": True, "retry_fresh": True}]
+            exchange.side_effect = [frame for n in (1, 2) for frame in (
+                {"seq": n, "prepared": True},
+                {"seq": n, "retire": False, "result": {"ok": True, "asset_auth": "studio", "run": n}},
+            )] + [{"seq": 3, "retire": True, "retry_fresh": True}]
             self.assertEqual(self.studio()[1]["run"], 1)
             worker, = play_pool._workers
             self.assertEqual(self.studio()[1]["run"], 2)
             self.assertEqual(worker.count, 2)
-            self.assertEqual(json.loads(exchange.call_args.args[1])["workspace"], key.workspace[0])
+            self.assertEqual(json.loads(exchange.call_args_list[-2].args[1])["workspace"], key.workspace[0])
+            self.assertEqual(json.loads(exchange.call_args.args[1]), {"start": 2})
             self.assertIs(self.studio(), False)
             self.assertFalse(play_pool._workers)
             worker.close.assert_called_once()
@@ -185,10 +186,24 @@ class PoolContracts(unittest.TestCase):
                 self.studio(capture_dir=str(folder))
             self.assertFalse(play_pool._workers)
 
+    def test_after_start_neither_crash_nor_retry_frame_repeats_the_game(self):
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            for failure in (play_process.MissingReport("worker died", 1), subprocess.TimeoutExpired("play_test", 1),
+                            {"seq": 1, "retire": True, "retry_fresh": True}):
+                exchange.side_effect = [{"seq": 1, "prepared": True}, failure]
+                with self.assertRaises((play_process.MissingReport, subprocess.TimeoutExpired)):
+                    self.studio()
+                self.assertEqual(json.loads(exchange.call_args.args[1]), {"start": 1})
+                self.assertFalse(play_pool._workers)
+
     def test_studio_discards_oversized_process(self):
         with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
                 mock.patch.object(play_pool._Worker, "exchange") as exchange:
-            exchange.return_value = {"seq": 1, "retire": False, "result": {"ok": True, "asset_auth": "studio"}}
+            exchange.side_effect = [
+                {"seq": 1, "prepared": True},
+                {"seq": 1, "retire": False, "result": {"ok": True, "asset_auth": "studio"}},
+            ]
             play_pool._large.return_value = True
             self.assertEqual(self.studio()[0], 0)
             self.assertFalse(play_pool._workers)
