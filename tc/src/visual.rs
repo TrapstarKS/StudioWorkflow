@@ -1147,7 +1147,7 @@ impl Gpu {
         let mut unchanged = video && self.previous == Some(key);
         let scene = &mut self.scene;
         frame.step = Some(self.playback.advance(doc, time, effects, |r, call, age| scene.call_effect(r, call, age)));
-        let (pending, waited) = self.wake.settle_with_retry(until, || {
+        let ((pending, outside_view), waited) = self.wake.settle_with_retry(until, || {
             let source = scene::Drawn { stores, fits: scene.fits(), world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
             let changed = scene.update(doc, &changes, &frame, stores, &mut gpu);
@@ -1157,8 +1157,10 @@ impl Gpu {
             // Arrivals repaint this same frame. Never reapply edits or advance the effects twice.
             changes = scene::Changes::default();
             frame.step = Some(0.);
-            let pending = scene.waiting_visible().max(progress.coming);
-            (pending, pending > 0, retry)
+            let visible = scene.waiting_visible();
+            let pending = visible.max(progress.coming);
+            let outside_view = scene.waiting().saturating_sub(visible);
+            ((pending, outside_view), pending > 0, retry)
         });
         self.waited += waited;
         self.awaiting = pending;
@@ -1177,6 +1179,7 @@ impl Gpu {
         let mut missing = json!({
             "meshes": meshes, "textures": absent.len() - meshes,
             "loading": fitting(absent.iter()), "pending": pending,
+            "outside_view": outside_view,
         });
         assets::missing_scene(doc, &absent, &mut missing, video);
         missing
@@ -1792,6 +1795,15 @@ mod tests {
         assert!(rebuild(2, 1, 2, false));
         assert!(rebuild(3, 1, 1, true));
         assert!(!rebuild(4, 1, 2, true));
+    }
+
+    #[test]
+    fn pending_items_outside_the_view_do_not_delay_a_complete_picture() {
+        let mut info = json!({"ui_pending":0, "fonts_pending":false, "sky_missing":false, "assets_pending":0,
+            "missing":{"textures":0, "meshes":0, "pending":0, "loading":0, "outside_view":12}});
+        assert!(complete(&info));
+        info["missing"]["pending"] = json!(1);
+        assert!(!complete(&info));
     }
 
     #[test]
