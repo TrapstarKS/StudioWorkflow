@@ -605,6 +605,15 @@ mod observer {
     }
 
     #[test]
+    fn a_join_the_engine_gave_up_at_the_last_look_ends_as_studio_open() {
+        let (end, _) = enter("studio-last-look", &[JoinStage::Connecting], |server| {
+            server.send(LiveEvent::Error(format!("session failed ({})", kiu_net::live::OCCUPIED))).unwrap();
+            false
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)), "a refusal is not a lost session to retry");
+    }
+
+    #[test]
     fn a_studio_that_comes_after_the_observer_got_in_is_left_to_the_server() {
         let mut looks = 0;
         let (end, _) = enter("studio-later", &[JoinStage::Matchmaking], |server| {

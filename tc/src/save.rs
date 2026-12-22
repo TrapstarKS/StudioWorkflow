@@ -76,7 +76,7 @@ impl Ticket {
 
     fn health(&self, observer: &Observer, status: &Status) -> bool {
         let Some(alias) = status.value["alias"].as_str() else { return false };
-        observer.bridge.health().is_some_and(|h| {
+        observer.bridge.health().read().is_some_and(|h| {
             healthy(&h, alias, observer.sent.len())
                 && same_owner(&h["status"][alias], self.place_id, &self.session, self.epoch)
         })
