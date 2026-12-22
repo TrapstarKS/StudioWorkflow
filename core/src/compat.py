@@ -181,6 +181,7 @@ class Workspace(bridge.Workspace):
 
     def scan(self):
         fingerprints = {}
+        saves = bridge.SaveClock(self) if hasattr(bridge, "SaveClock") else None
         safety = report = next_active = 0
         backoff = 0.5
         while not self._closed.is_set():
@@ -194,6 +195,7 @@ class Workspace(bridge.Workspace):
                 with self.connect() as db:
                     live = db.execute("SELECT 1 FROM sessions WHERE heartbeat>? LIMIT 1",
                                       (time.time() - self.config["heartbeat_timeout_seconds"],)).fetchone()
+                changed = dirty
                 if full or now >= safety:
                     changed = set()
                     try:
@@ -208,7 +210,10 @@ class Workspace(bridge.Workspace):
                     self.archive_saves(dirty, fingerprints)
                     for place, _ in dirty:
                         self._issues.pop(place, None)
-                if dirty is None or active or now >= next_active:
+                settled = saves and saves.due() <= now
+                if saves:
+                    saves.tick(changed, now)
+                if dirty is None or active or settled or now >= next_active:
                     if hasattr(self, "deliver_deferred"):
                         self.deliver_deferred()
                     due = self.auto_sync(only=dirty)
@@ -223,7 +228,8 @@ class Workspace(bridge.Workspace):
                 self._closed.wait(backoff)
                 backoff = min(30, backoff * 2)
                 continue
-            self.maintenance_wake.wait(max(0.01, min(next_active, report, safety) - time.monotonic()))
+            deadline = min(next_active, report, safety, saves.due() if saves else float("inf"))
+            self.maintenance_wake.wait(max(0.01, deadline - time.monotonic()))
 
     def probe(self, payload):
         place = payload["place"]
@@ -338,6 +344,8 @@ def dispatch(ws, request):
             ws._signal_recovery(request["place"])
     elif action == "wake":
         ws.schedule()
+        if hasattr(ws, "wake"):
+            return ws.wake({"place": request["place"]})
     else:
         payload = request["payload"]
         version = payload.get("protocol_version", 1)

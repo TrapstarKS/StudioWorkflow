@@ -128,7 +128,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
     };
     client.stop().await;
     let _ = thread.join();
-    if managed {
+    if managed && result.is_ok() {
         daemon::heartbeat(&state, false);
     }
     drop(lock);
