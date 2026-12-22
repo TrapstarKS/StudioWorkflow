@@ -2890,14 +2890,12 @@ def saved_place(game, key, *, captures=None, hold=None):
         api_key = packages.read_key(SimpleWorkspace(game))
     except (ValueError, RuntimeError, OSError, KeyError) as error:
         raise ToolError(f"Could not read the saved versions of the place: {error}") from error
+    asked = time.monotonic()
     version, place_id = status["latest_version"], game.config["places"][key]["place_id"]
     origin = {"from": "saved", "version": version, "saved_seconds_ago": status.get("saved_seconds_ago")}
     if not status.get("safe_to_close", True):
         origin["caution"] = (f"script edits sent {status.get('last_script_edit_seconds_ago')} s ago are newer than this "
                              "saved version (Studio autosaves a Team Create place every few minutes)")
-    if not captures:
-        (game.state / "play").mkdir(parents=True, exist_ok=True)
-        mcp_route.record_saved(game.state / "play", key, version, status.get("saved_seconds_ago"))
     folder = captures.saved if captures else game.state / "play"
     if captures:
         if type(version) is not int or version < 1:
@@ -2906,6 +2904,14 @@ def saved_place(game, key, *, captures=None, hold=None):
     else:
         folder.mkdir(parents=True, exist_ok=True)
     stem = f"{key}-saved-v{version}"
+
+    def here(file):
+        """With PLAY_LOCK. Until this version is here, the age on record is of an older one."""
+        hold_saved(file, hold)
+        ago = origin["saved_seconds_ago"]
+        if type(ago) in (int, float):
+            mcp_route.record_saved(folder, key, version, ago + time.monotonic() - asked)
+
     caches = (folder, game.state / "play") if captures else (folder,)
     for cache in caches:
         for suffix in (".rbxl", ".rbxlx"):
@@ -2918,7 +2924,7 @@ def saved_place(game, key, *, captures=None, hold=None):
                 continue
             with PLAY_LOCK:
                 if kept.is_file():
-                    hold_saved(kept, hold)
+                    here(kept)
                     drop_older_saved(folder, key, version)
                     return kept, origin, None
     target = folder / f"{stem}.rbxl"
@@ -2953,7 +2959,7 @@ def saved_place(game, key, *, captures=None, hold=None):
             for kept in (target, target.with_suffix(".rbxlx")):
                 with PLAY_LOCK:
                     if kept.is_file():
-                        hold_saved(kept, hold)
+                        here(kept)
                         job.request["file"] = str(kept)
                         return
             job.raise_if_cancelled()
@@ -2969,7 +2975,7 @@ def saved_place(game, key, *, captures=None, hold=None):
                         os.rename(part, final)
                         with contextlib.suppress(OSError):
                             SAVED_OURS[str(final)] = final.stat().st_mtime_ns
-                    hold_saved(final, hold)
+                    here(final)
             finally:
                 part.unlink(missing_ok=True)
             job.request["file"] = str(final)
