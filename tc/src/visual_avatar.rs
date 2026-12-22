@@ -152,6 +152,8 @@ mod tests {
     }
 
     fn run(account_id: u64) -> Arc<AssetRun> {
+        // The engine looks for an installed Studio once per process, and an avatar is the first to ask.
+        super::super::seal_test_engine();
         let scope = AssetScope { account_id, workspace: [0; 32], place_id: 0, universe_id: 0 };
         let budget = AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 };
         let pool = AssetStores::new(scope, std::env::temp_dir(), budget);

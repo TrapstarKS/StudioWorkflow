@@ -376,7 +376,7 @@ fn each_client_has_its_part_of_a_frame_and_one_whole_message_always_fits() {
     let sources = || {
         let mut sources = narrow();
         sources.bridge = sources.bridge.replace("MAX_PENDING_BYTES = 16384", "MAX_PENDING_BYTES = 4096");
-        assert!(sources.bridge.contains("local MAX_PENDING_BYTES = 4096\n"));
+        assert!(sources.bridge.lines().any(|line| line == "local MAX_PENDING_BYTES = 4096"));
         sources
     };
     for (name, frames, times, bytes) in [("whole", 3, 1, 4096), ("halves", 3, 2, 2048)] {
