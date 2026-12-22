@@ -68,6 +68,9 @@ MAX_OPERATION_CHUNKS = 1000
 MAX_PACKAGE_CHUNKS = 64
 PACKAGE_CHUNK_CHARACTERS = 600_000
 PACKAGE_EXPORT_TIMEOUT_SECONDS = 120
+# Refusals that prove Studio wrote nothing and that a later attempt can clear.
+RETRYABLE_REJECTIONS = ("play_mode", "snapshot_incomplete", "session_changed", "transfer_interrupted",
+                        "transport_interrupted", "outbound_paused")
 
 
 class WorkspaceUnavailable(ValueError):
@@ -531,6 +534,7 @@ class Workspace:
         self.handoffs = {}
         self.compact_cursor = 0
         self.active_requests = set()
+        self.studio_clients = {}
         self.wakeup_generation = 0
         self.operation_hashes = {}
         self.require_cache = {}
@@ -618,6 +622,11 @@ class Workspace:
                     changed_at REAL NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
                     operation_id TEXT, PRIMARY KEY(place,path)
                 );
+                CREATE TABLE IF NOT EXISTS deferred_edits (
+                    place TEXT NOT NULL, path TEXT NOT NULL, base_hash TEXT NOT NULL, source_hash TEXT NOT NULL,
+                    created REAL NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+                    operation_id TEXT, PRIMARY KEY(place,path)
+                );
                 CREATE TABLE IF NOT EXISTS outbound_control (
                     scope TEXT PRIMARY KEY, paused INTEGER NOT NULL,
                     reason TEXT NOT NULL, updated REAL NOT NULL
@@ -660,7 +669,8 @@ class Workspace:
                              "inventory_id": "TEXT NOT NULL DEFAULT ''",
                              "snapshot_id": "TEXT NOT NULL DEFAULT ''", "plugin_transport_error": "TEXT",
                              "plugin_error_reported": "REAL", "script_guids": "INTEGER NOT NULL DEFAULT 0",
-                             "unloaded": "INTEGER NOT NULL DEFAULT 0", "plugin_version": "TEXT"},
+                             "unloaded": "INTEGER NOT NULL DEFAULT 0", "plugin_version": "TEXT",
+                             "client_pid": "INTEGER", "client_started": "REAL", "client_name": "TEXT"},
                 "operations": {"delivered_at": "REAL", "activity_at": "REAL", "completed_at": "REAL",
                                "observed": "INTEGER NOT NULL DEFAULT 0", "epoch": "INTEGER NOT NULL DEFAULT 0",
                                "local_base_hash": "TEXT", "source_hash": "TEXT"},
@@ -1503,7 +1513,70 @@ class Workspace:
                 del entry["count"]
         return result
 
-    def try_receive(self, endpoint, payload):
+    def resolve_client(self, endpoint, payload, port, server_port):
+        """The Studio process behind this open loopback request: (pid, creation time, exe name) or None.
+
+        Looked up on every snapshot start and once per plugin session otherwise. The request body never
+        supplies a PID."""
+        session = payload.get("session")
+        if (endpoint not in ("/snapshot/start", "/heartbeat") or payload.get("protocol_version") != 3
+                or not isinstance(session, str) or session.startswith("tc")):
+            return None
+        try:
+            known = self.studio_clients.get(self.place_name(payload.get("place_id")))
+        except ValueError:
+            return None
+        if endpoint == "/heartbeat" and known and known["session"] == session:
+            return None
+        from .bridge_ports import studio_client
+        return studio_client(port, server_port)
+
+    def _track_studio(self, endpoint, payload, client):
+        """Keep the shared registry current. It only informs other workspaces, so a failure changes nothing here."""
+        session = payload["session"]
+        if payload.get("protocol_version") != 3 or session.startswith("tc"):
+            return
+        from . import studio_registry
+        place = self.place_name(payload["place_id"])
+        place_id = int(self.config["places"][place]["place_id"])
+        known = self.studio_clients.get(place)
+        now = time.monotonic()
+        try:
+            if endpoint == "/disconnect":
+                if known and known["session"] == session:
+                    del self.studio_clients[place]
+                    if known["client"]:
+                        studio_registry.withdraw(*known["client"][:2])
+                return
+            if endpoint not in ("/snapshot/start", "/heartbeat"):
+                return
+            if known is None or known["session"] != session or client and client != known["client"]:
+                known = self.studio_clients[place] = {
+                    "session": session, "client": client, "refresh": now + studio_registry.REFRESH_SECONDS}
+                if client:
+                    studio_registry.announce(*client[:2], place_id)
+            elif known["client"] and now >= known["refresh"]:
+                known["refresh"] = now + studio_registry.REFRESH_SECONDS
+                try:
+                    studio_registry.refresh(*known["client"][:2])
+                except FileNotFoundError:
+                    studio_registry.announce(*known["client"][:2], place_id)
+        except (OSError, ValueError, ImportError):
+            pass
+
+    @staticmethod
+    def _studio_gone(row):
+        """True only when the Studio process recorded for this session has verifiably exited."""
+        if row["session"].startswith("tc") or not row["client_pid"] or not row["client_started"]:
+            return False
+        from .bridge_recovery import _identity
+        try:
+            identity = _identity(row["client_pid"])
+        except (OSError, RuntimeError, ValueError, ImportError):
+            return False
+        return identity is None or bool(identity[1]) and identity[1] != row["client_started"]
+
+    def try_receive(self, endpoint, payload, client=None):
         """Return None when the HTTP client must retry the same request."""
         key = self._request_key(payload) if payload["protocol_version"] == 3 else None
         if key is not None:
@@ -1515,7 +1588,7 @@ class Workspace:
             if not self.lock.acquire(timeout=0.05):
                 return self.busy_heartbeat_response(endpoint, payload)
             try:
-                return self.receive(endpoint, payload)
+                return self.receive(endpoint, payload, client)
             except IndexBusy:
                 return None
             finally:
@@ -1526,7 +1599,8 @@ class Workspace:
                 with self.busy_activity_lock:
                     self.active_requests.remove(key)
 
-    def receive(self, endpoint: str, payload: dict) -> dict:
+    def receive(self, endpoint: str, payload: dict, client=None) -> dict:
+        """`client` is what resolve_client() proved about the caller, never something the caller sent."""
         with self.lock:
             try:
                 cached = self.cached_response(endpoint, payload)
@@ -1544,9 +1618,9 @@ class Workspace:
                 raise IndexBusy("The local index is busy (database is locked); retry the request") from error
             try:
                 try:
-                    result = self.receive_transaction(endpoint, payload, durable=False)
+                    result = self.receive_transaction(endpoint, payload, durable=False, client=client)
                 except DeliveryNeedsSync:
-                    result = self.receive_transaction(endpoint, payload)
+                    result = self.receive_transaction(endpoint, payload, client=client)
                 if (endpoint in ("/snapshot/start", "/snapshot/finish", "/disconnect")
                         and not result.get("retry") and "complete" not in result and not result.get("ignored")):
                     place = self.place_name(payload["place_id"])
@@ -1557,6 +1631,8 @@ class Workspace:
                             if pending and (endpoint == "/disconnect" or pending["owner"] != owner):
                                 self.handoffs.pop(place)
                     self._signal_recovery(place)
+                if not result.get("retry") and not result.get("ignored"):
+                    self._track_studio(endpoint, payload, client)
                 return result
             except (OSError, sqlite3.Error):
                 if endpoint in ("/changes", "/record/chunk", "/snapshot/finish"):
@@ -1603,7 +1679,7 @@ class Workspace:
         for path in deleted:
             self.remove_record(connection, place, path)
 
-    def receive_transaction(self, endpoint: str, payload: dict, *, durable=True) -> dict:
+    def receive_transaction(self, endpoint: str, payload: dict, *, durable=True, client=None) -> dict:
         """durable=False is fine for observations, since a power loss also ends the observer and its next
         snapshot rebuilds the inventory. Handing out an operation or package export raises DeliveryNeedsSync
         instead, so the delivery record survives a power loss and retries can recover the same receipt.
@@ -1632,6 +1708,9 @@ class Workspace:
                     connection.execute("UPDATE sessions SET heartbeat=? WHERE place=? AND session=? AND epoch=?", (
                         now, place, session_id, epoch,
                     ))
+                    if client:
+                        connection.execute("""UPDATE sessions SET client_pid=?,client_started=?,client_name=?
+                            WHERE place=? AND session=? AND epoch=?""", (*client, place, session_id, epoch))
                     code = payload.get("plugin_transport_error")
                     if (protocol_version == 3 and not session_id.startswith("tc")
                             and isinstance(code, str) and code in _PLUGIN_ERRORS):
@@ -1683,6 +1762,8 @@ class Workspace:
                                 and self._wait_for_handoff(place, current, request_identity)):
                             return {"ok": True, "retry": True, "retry_after_seconds": RECOVERY_MIN_INTERVAL}
                         raise ValueError("Another observer session is already active or its exit is unverified")
+                    if active and self._studio_gone(current):
+                        active = False  # a crashed Studio never said goodbye
                     if active and not (re.fullmatch(r"tc[0-9a-f]{2,24}-s[0-9]{1,20}", session_id)
                                        and protocol_version == 3 and not current["session"].startswith("tc")
                                        and closed_after(self.state, place, current["heartbeat"])):
@@ -1707,6 +1788,9 @@ class Workspace:
                 if current and current["session"] == session_id and current["plugin_transport_error"] in _PLUGIN_ERRORS:
                     connection.execute("UPDATE sessions SET plugin_transport_error=?,plugin_error_reported=? WHERE place=?",
                                        (current["plugin_transport_error"], current["plugin_error_reported"], place))
+                if current and current["session"] == session_id and current["client_pid"] and not client:
+                    connection.execute("UPDATE sessions SET client_pid=?,client_started=?,client_name=? WHERE place=?",
+                                       (current["client_pid"], current["client_started"], current["client_name"], place))
                 answer = {"ok": True, "place": place}
                 if (protocol_version == 3 and not session_id.startswith("tc")
                         and _release_version(payload.get("plugin_version"))):
@@ -2098,7 +2182,22 @@ class Workspace:
                 if diagnostic["direction"] == "diverged":
                     issue["hint"] += " (if it conflicts, compare both versions, then rebase --keep local or --keep studio)"
             issue.update({key: value for key, value in diagnostic.items() if key != "detail"})
+        for row in self._deferred(connection, place):
+            if row["state"] == "conflict" and len(issues) < limit:
+                issues.setdefault(row["path"], {
+                    "path": row["path"], "state": "blocked", "detail": row["detail"],
+                    "hint": f"rebase --place {place} --path {row['path']}"})
         return list(issues.values())
+
+    @staticmethod
+    def _deferred(connection, place):
+        try:
+            return connection.execute("SELECT * FROM deferred_edits WHERE place=? ORDER BY created,path",
+                                      (place,)).fetchall()
+        except sqlite3.OperationalError as error:
+            if index_busy(error):
+                raise
+            return []  # a read-only client can meet an index that no bridge has migrated yet
 
     def _status(self, connection, place: str | None = None, *, compact: bool = False) -> dict:
         result = {}
@@ -2110,6 +2209,9 @@ class Workspace:
             pause = self.outbound_pause(connection, name)
             sync_pending = connection.execute(
                 "SELECT count(*) FROM autosync WHERE place=? AND state NOT IN ('synced','blocked')", (name,)).fetchone()[0]
+            deferred = self._deferred(connection, name)
+            waiting = {"waiting_edits": len(deferred),
+                       "waiting_edit_paths": [row["path"] for row in deferred[:3]]} if deferred else {}
 
             if compact:
                 item = {"state": state}
@@ -2131,6 +2233,7 @@ class Workspace:
                     item["sync_issue_count"] = blocked_count
                     item["sync_issue_paths"] = [row["path"] for row in connection.execute(
                         "SELECT path FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT 3", (name,))]
+                item.update(waiting)
                 result[name] = item
                 continue
 
@@ -2154,8 +2257,11 @@ class Workspace:
                 "restart_required": restart_required,
                 "protocol_version": session["protocol_version"] if session else None,
                 "sync_issues": self._sync_issues(connection, name),
-                "sync_pending": sync_pending,
+                "sync_pending": sync_pending, **waiting,
             }
+            if (session and "client_pid" in session.keys() and session["client_pid"]
+                    and not session["session"].startswith("tc")):
+                result[name]["studio_process"] = {"pid": session["client_pid"], "started": session["client_started"]}
             reconnect = self.reconnect_status.get(name)
             if reconnect is not None:
                 result[name]["auto_reconnect"] = {key: value for key, value in reconnect.copy().items()
@@ -2365,7 +2471,7 @@ class Workspace:
             if remote is None and local is None:
                 # Gone from both sides, so drop the tracking rather than report a block forever.
                 # The last base stays in history (export-version).
-                for table in ("file_bases", "file_identities", "autosync", "leases"):
+                for table in ("file_bases", "file_identities", "autosync", "leases", "deferred_edits"):
                     connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
                 return {"action": "forgotten", "modified": False,
                         "discarded_sha256": digest(base["source"]) if base else None}
@@ -2380,7 +2486,8 @@ class Workspace:
                     atomic_write(self.work_file(place, path), content, 0o644)
                 self.set_file_base(connection, place, path, remote["source"], session["session"],
                                    json.loads(remote["metadata"]).get("instance_id"))
-                connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
+                for table in ("autosync", "deferred_edits"):
+                    connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
                 result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)), "held": keep == "local",
                           "discarded_sha256": digest(remote["source"] if keep == "local" else local)}
                 if keep == "local":
@@ -2400,7 +2507,8 @@ class Workspace:
             connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place,path,time.time()))
             atomic_write(self.work_file(place, path), content, 0o644)
             self.set_file_base(connection, place, path, remote["source"], session["session"], json.loads(remote["metadata"]).get("instance_id"))
-            connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
+            for table in ("autosync", "deferred_edits"):
+                connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
             return {"action": resolution["action"], "file": str(self.work_file(place, path)), "applied_to_studio": False, "held": True}
 
     def queue_apply(self, place, path, automatic=False, expected_hash=None, *, source=None, force=False,
@@ -2489,7 +2597,8 @@ class Workspace:
                     atomic_write(self.work_file(place, path), content, 0o644)
                 if force:
                     self.set_file_base(connection, place, path, record["source"], session["session"], metadata["instance_id"])
-                connection.execute("DELETE FROM leases WHERE place=? AND path=?", (place, path))
+                for table in ("leases", "deferred_edits"):
+                    connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
                 return {"state": "unchanged", "confirmed_sha256": record["hash"]}
             if not ignore_requires and self.config.get("sync_hold_dependents", True):
                 # Read in this transaction, so the answer and the queued operation see one index state.
@@ -2534,9 +2643,133 @@ class Workspace:
                                 digest(local) if source is not None else None, content_hash))
             connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,?)",
                                (place, path, content_hash, time.time(), "queued", "Awaiting Studio confirmation", operation))
+            # The same edit stays stored until the place shows it. Anything else stored for the file is obsolete.
+            connection.execute("""DELETE FROM deferred_edits WHERE place=? AND path=?
+                AND (state='conflict' OR source_hash<>?)""", (place, path, content_hash))
         with self.lock:
             self.wakeup_generation += 1
         return {"id": operation, "state": "queued"}
+
+    def defer_apply(self, place, path):
+        """Store the local edit with its base while no editor is ready; deliver_deferred() sends it.
+
+        Studio receives nothing here, so there is nothing to force. A newer edit of the file replaces this one."""
+        path = safe_relative(path)
+        with self.lock, self.connect() as connection:
+            self._begin(connection)
+            if self.outbound_pause(connection, place)["paused"]:
+                raise ValueError("Outbound delivery is paused")
+            reason = self._readiness(connection, place)[1]["reason"]
+            base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
+            if not base:
+                raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
+            local = read_text(self.work_file(place, path))
+            if local is None:
+                raise ValueError("Local file deleted; no implicit Studio deletion")
+            record = connection.execute("SELECT metadata FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            blocked = self.package_delivery_block(place, json.loads(record["metadata"])) if record else None
+            if blocked:
+                raise ValueError(blocked)
+            if local == base["source"]:
+                connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=?", (place, path))
+                return {"state": "no_local_change", "deferred": False, "place": place, "path": path, "reason": reason}
+            for content in (base["source"], local):
+                self.archive(connection, content)
+            base_hash, source_hash = digest(base["source"]), digest(local)
+            connection.execute("""INSERT OR REPLACE INTO deferred_edits(place,path,base_hash,source_hash,created,state)
+                VALUES(?,?,?,?,?,'waiting')""", (place, path, base_hash, source_hash, time.time()))
+            self.event(connection, place, path, "deferred", {"hash": source_hash, "baseline_hash": base_hash})
+        return {"state": "waiting_for_editor", "deferred": True, "place": place, "path": path,
+                "base_sha256": base_hash, "requested_sha256": source_hash, "reason": reason,
+                "note": "Stored, not sent. The bridge sends it when this place has a ready editor."}
+
+    def deferred(self, place):
+        with self.connect() as connection:
+            return [dict(row) for row in self._deferred(connection, place)]
+
+    def drop_deferred(self, place, path):
+        path = safe_relative(path)
+        with self.lock, self.connect() as connection:
+            self._begin(connection)
+            return bool(connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=?",
+                                           (place, path)).rowcount)
+
+    def deliver_deferred(self):
+        """Send the edits stored for each place that has a ready editor again. Returns those places."""
+        from . import edit_owner
+        sent = set()
+        with self.connect() as connection:
+            ready = [row["place"] for row in connection.execute(
+                "SELECT DISTINCT place FROM deferred_edits WHERE state='waiting'").fetchall()
+                if row["place"] in self.config["places"]]
+            owners = {place: edit_owner.read(self, place, db=connection) for place in ready}
+            ready = [place for place in ready if owners[place].ready and not owners[place].read_only
+                     and not self.outbound_pause(connection, place)["paused"]]
+            edits = [row for place in ready for row in self._deferred(connection, place) if row["state"] == "waiting"]
+        for edit in edits:
+            place, path = edit["place"], edit["path"]
+            settled = detail = operation = None
+            try:
+                settled, detail, operation = self._deliver_edit(edit)
+            except WorkspaceUnavailable:
+                continue
+            except ApplyConflict as error:
+                if error.details.get("code") in ("operation_pending", "required_module_pending",
+                                                 "required_module_blocked", "local_source_changed"):
+                    continue
+                detail = str(error)
+            except (OSError, UnicodeError):
+                continue
+            except ValueError as error:
+                with self.connect() as connection:
+                    if self.outbound_pause(connection, place)["paused"]:
+                        continue
+                detail = str(error)
+            if operation:
+                sent.add(place)
+            if not (settled or detail or operation):
+                continue
+            with self.lock, self.connect() as connection:
+                self._begin(connection)
+                # An apply that replaced this edit meanwhile keeps its own row.
+                key = place, path, edit["source_hash"], edit["created"]
+                if settled:
+                    connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=? AND source_hash=? AND created=?", key)
+                else:
+                    connection.execute("""UPDATE deferred_edits SET state=?,detail=?,operation_id=?
+                        WHERE place=? AND path=? AND source_hash=? AND created=?""",
+                        ("conflict" if detail else "waiting", detail or "", operation, *key))
+        return sent
+
+    def _deliver_edit(self, edit):
+        """(settled, conflict detail, operation id) for one stored edit. All None means wait."""
+        place, path = edit["place"], edit["path"]
+        with self.connect() as connection:
+            script = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+            base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
+            operation = connection.execute("SELECT state,result,observed FROM operations WHERE id=?",
+                                           (edit["operation_id"],)).fetchone() if edit["operation_id"] else None
+        if script and script["hash"] == edit["source_hash"]:
+            return True, None, None
+        if operation:
+            state, result = operation["state"], json.loads(operation["result"])
+            if state == "superseded" or state == "applied" and operation["observed"]:
+                return True, None, None
+            if state in ("queued", "delivered", "uncertain", "applied"):
+                return None, None, None
+            retry = (result.get("delivery") in ("not_delivered", "epoch_fenced") if state == "expired"
+                     else result.get("write_attempted") is False and result.get("code") in RETRYABLE_REJECTIONS)
+            if not retry:
+                return None, result.get("error") or "Studio rejected this edit; rebase and apply it again", None
+        local = read_text(self.work_file(place, path))
+        if local is None or digest(local) != edit["source_hash"]:
+            if self.config.get("auto_sync", False):
+                return True, None, None  # auto-sync tracks the newer file
+            return None, "The local file changed after this edit was stored; apply it again", None
+        if not base or digest(base["source"]) != edit["base_hash"]:
+            return None, "The recorded base changed after this edit was stored; rebase and apply it again", None
+        result = self.queue_apply(place, path, expected_hash=edit["source_hash"])
+        return result["state"] == "unchanged" or None, None, result.get("id")
 
     def resume(self, place, path):
         path = safe_relative(path)
@@ -2804,8 +3037,7 @@ class Workspace:
                         (file_identity["session"] != session["session"] or file_identity["instance_id"] != metadata.get("instance_id", "")))
                     if operation and operation["state"] == "rejected":
                         details = json.loads(operation["result"])
-                        retryable = (details.get("write_attempted") is False and details.get("code") in
-                                     ("play_mode", "snapshot_incomplete", "session_changed", "transfer_interrupted", "transport_interrupted", "outbound_paused"))
+                        retryable = details.get("write_attempted") is False and details.get("code") in RETRYABLE_REJECTIONS
                         if retryable and session and session["complete"] and session["last_snapshot"] >= (operation["completed_at"] or now) and row["remote"] == operation["baseline"] and metadata.get("instance_id") == operation["instance_id"]:
                             operation = None
                     if operation and operation["state"] == "uncertain":
@@ -3327,7 +3559,9 @@ def make_server(workspace: Workspace, wake=None):
                 version = payload.get("protocol_version", 1)
                 endpoint = urlparse(self.path).path
                 if type(version) is int and version >= 2:
-                    result = workspace.try_receive(endpoint, payload)
+                    client = workspace.resolve_client(endpoint, payload, self.client_address[1],
+                                                      self.server.server_port)
+                    result = workspace.try_receive(endpoint, payload, client)
                     if result is None:
                         result = {"ok": True, "retry": True, "retry_after_seconds": 0.2}
                 else:
@@ -3430,6 +3664,7 @@ def serve(workspace: Workspace):
             settling = None
             try:
                 changed = workspace.archive_local_changes(fingerprints)
+                workspace.deliver_deferred()
                 # Hashing every script each second takes about a CPU core on large games. Changed and
                 # unfinished files are scanned every tick, everything every 30 s while Studio is connected.
                 if live and time.monotonic() - last_full_scan >= FULL_SCAN_SECONDS:

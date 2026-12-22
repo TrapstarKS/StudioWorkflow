@@ -183,12 +183,24 @@ class SaveTest(unittest.TestCase):
 
     def test_only_an_unambiguous_start_page_can_be_skipped(self):
         self.assertEqual(self.run_save([HOME], {})[0]["state"], "not_open")
-        for extra in (dict(HOME, id="mine"), dict(HOME, name="Local"), dict(HOME, state="Loading"),
-                      dict(HOME, placeId=0), dict(HOME, file="local.rbxl"), dict(HOME, isPlaying=True),
-                      dict(MINE, id="untrimmed "), dict(MINE, id="also", placeId="005"),
-                      {"id": "unknown"}, {"id": "other", "placeId": True}):
+        for extra in (dict(HOME, id="mine"), dict(MINE, id="untrimmed "), dict(MINE, id="also"),
+                      dict(MINE, id="also", placeId="005"), dict(MINE, id="also", file="local.rbxl")):
             with self.subTest(extra=extra):
                 result, calls = self.run_save([MINE, extra], {"status": "Saved"})
+                self.assertEqual(result["state"], "needs_user_action")
+                self.assertEqual(calls, [("list_roblox_studios", {})])
+
+    def test_an_unreadable_session_of_another_game_blocks_only_while_this_place_is_not_found(self):
+        for extra in (dict(HOME, name="Local"), dict(HOME, state="Loading"), dict(HOME, placeId=0),
+                      dict(HOME, file="local.rbxl"), dict(HOME, isPlaying=True), {"id": "unknown"},
+                      {"id": "other", "placeId": True}, {"id": "other", "placeId": 9, "file": "local.rbxl"}):
+            for rows in ([MINE, extra], [extra, MINE]):
+                with self.subTest(rows=rows):
+                    result, calls = self.run_save(rows, {"status": "Saved", "version": 3})
+                    self.assertEqual(result["state"], "saved")
+                    self.assertEqual(calls[-1], ("save_place", {"studio_id": "mine"}))
+            with self.subTest(alone=extra):
+                result, calls = self.run_save([{"id": "third", "placeId": 9}, extra], {"status": "Saved"})
                 self.assertEqual(result["state"], "needs_user_action")
                 self.assertEqual(calls, [("list_roblox_studios", {})])
 

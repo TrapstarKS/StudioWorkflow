@@ -988,25 +988,46 @@ def _complete_listing(reply):
             and reply.get("success", True) is True)
 
 
-def _studio_rows(mcp):
+def _check_row(row, repeated):
+    key = row.get("id")
+    if not isinstance(key, str) or not key or key.strip() != key or not key.isprintable() or repeated:
+        raise _StudioBlocked("Cannot identify one Studio session for this place")
+    if "placeId" in row and row.get("state") == "Place is not open":
+        raise _StudioBlocked(_CHANGED)
+    try:
+        studio_session.check_identity(row, row, _cloud_id)
+    except ValueError as error:
+        raise _StudioBlocked(str(error)) from error
+
+
+def _studio_rows(mcp, place_id=None):
+    """With place_id, a session that cannot be read is left out once this place is identified without it:
+    another game loading, a start page or a local file. Every session that names this place must be sound."""
     reply = mcp.call_tool("list_roblox_studios", {})
     rows = reply.get("studios") if _complete_listing(reply) else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) and row for row in rows):
         raise _StudioBlocked("Invalid StudioMCP session list", "failed")
-    seen = set()
+    keys = [row.get("id") for row in rows]
+    known, unread = [], None
     for row in rows:
-        key = row.get("id")
-        if (not isinstance(key, str) or not key or key.strip() != key or not key.isprintable()
-                or key in seen):
-            raise _StudioBlocked("Cannot identify one Studio session for this place")
-        if "placeId" in row and row.get("state") == "Place is not open":
-            raise _StudioBlocked(_CHANGED)
-        seen.add(key)
         try:
-            studio_session.check_identity(row, row, _cloud_id)
-        except ValueError as error:
-            raise _StudioBlocked(str(error)) from error
-    return rows
+            # A repeated ID can belong to this place, whatever else the row says.
+            _check_row(row, keys.count(row.get("id")) > 1)
+            if place_id is not None and "placeId" not in row and not studio_session.start_page(row):
+                raise _StudioBlocked(_FIRST_SAVE)
+        except _StudioBlocked as error:
+            if place_id is None or keys.count(row.get("id")) > 1 or str(row.get("placeId")).lstrip("0") == place_id:
+                raise
+            unread = unread or error
+        else:
+            known.append(row)
+    if unread and not any(_names_place(row, place_id) for row in known):
+        raise unread
+    return known
+
+
+def _names_place(row, place_id):
+    return not studio_session.start_page(row) and "placeId" in row and _cloud_id(row["placeId"]) == place_id
 
 
 class _StudioAccess:
@@ -1029,9 +1050,7 @@ class _StudioAccess:
                 raise _StudioBlocked("StudioMCP cannot target this window explicitly. Check Studio.")
 
     def select(self):
-        rows = _studio_rows(self.mcp)
-        matches = [row for row in rows if not studio_session.start_page(row)
-                   and _cloud_id(row.get("placeId")) == self.place_id]
+        matches = [row for row in _studio_rows(self.mcp, self.place_id) if _names_place(row, self.place_id)]
         if not matches and self.studio_id is None:
             raise _StudioBlocked("The configured place is not open.", "not_open")
         if len(matches) != 1:
@@ -1667,6 +1686,11 @@ def _launch_ages(_interval):
     return ages
 
 
+def launch_places(command):
+    """Place IDs in a launch command line. They go stale once Studio loads a place and opens another."""
+    return {int(value) for value in re.findall(r"\bplaceId[:\s]+([1-9][0-9]{0,18})\b", command[:32768], re.I)}
+
+
 def studio_pids(place_id, title=None):
     """Read-only launch hints. A command line alone never authorizes a save or quit."""
     place_argument = re.compile(rf"\bplaceId[:\s]+{place_id}\b", re.I)
@@ -1857,6 +1881,9 @@ def _windows_windows(pids, *, strict, dialog_owner=None):
                 if dialog_owner is not None:
                     windows[pid.value].append((hwnd, "Studio dialog"))
                     return True
+                if strict == "titles":  # a window that is still opening, kept as an unknown title
+                    windows[pid.value].append((hwnd, ""))
+                    return True
                 return not strict
             buffer = api.ctypes.create_unicode_buffer(length + 2)
             if api.user32.GetWindowTextW(hwnd, buffer, length + 2) != length:
@@ -2033,17 +2060,28 @@ def _mac_action(action, target=None):
     return value
 
 
-def _studio_windows(title=None):
+def _studio_windows(title=None, place_id=None):
     if os.name == "nt":
         commands = windows_processes(FocusGuard.STUDIO)
-        if not all(commands.values()):
-            raise _StudioUnsafe("An inaccessible Studio process may own this place. Check permissions.")
         windows = _windows_windows(commands, strict="titles")
+        found = title is not None and any(name == title for items in windows.values() for _, name in items)
         result = {}
         for pid, items in windows.items():
-            if not items:
+            target = any(name == title for _, name in items)
+            loading = not items or any(not name for _, name in items)
+            if found and not target:
+                # Another game loading or running elevated cannot be this place.
+                if not loading:
+                    result[pid] = items[0]
+                continue
+            if not commands[pid]:
+                raise _StudioUnsafe("An inaccessible Studio process may own this place. Check permissions.")
+            if loading and not target:
+                launched = launch_places(commands[pid])
+                if place_id is not None and launched and int(place_id) not in launched:
+                    continue
                 raise _StudioUnsafe("Cannot identify a loading Studio. Check the open windows.")
-            if any(name == title for _, name in items):
+            if target:
                 strict = _windows_windows([pid], strict=True)[pid]
                 if len(items) != 1 or strict != items:
                     raise _StudioUnsafe("Cannot identify a single Studio window. Check dialogs and loading places.")
@@ -2068,11 +2106,29 @@ def _studio_windows(title=None):
     return windows
 
 
-def _locate(title):
-    windows = _studio_windows(title)
+def _has_other_place(pid, place_id):
+    """True when the bridge of another place heard from this Studio process seconds ago."""
+    from . import studio_registry
+    from .mcp import process_identity
+    identity = process_identity(pid)
+    if not identity or not identity[1]:
+        return False
+    return studio_registry.place_of(pid, identity[1]) not in (None, int(place_id))
+
+
+def _locate(title, client=None, place_id=None):
+    """`client` is the (pid, creation time) recorded for the plugin session. It only settles equal titles."""
+    windows = _studio_windows(title, place_id)
     if not windows:
         return None
     matches = [(pid, token) for pid, (token, name) in windows.items() if title and name == title]
+    if (not matches and place_id is not None and os.name == "nt"
+            and all(_has_other_place(pid, place_id) for pid in windows)):
+        return None
+    if len(matches) > 1 and client and os.name == "nt":
+        own = [match for match in matches if match[0] == client[0]]
+        if own and abs(_started(client[0]) / 1e7 - 11644473600 - client[1]) < 0.001:
+            matches = own
     if len(matches) != 1:
         raise _StudioUnsafe("Expected one matching Studio window. Check the place name, other sessions and dialogs.")
     pid, token = matches[0]
@@ -2121,6 +2177,7 @@ class _Session:
     heartbeat: float
     operations: tuple
     pending: bool
+    client: tuple | None = None  # (pid, creation time) of the Studio that owns the plugin session
 
 
 def _session(workspace, place):
@@ -2128,7 +2185,7 @@ def _session(workspace, place):
         raise _StudioUnsafe(_INSPECTION_NOTE)
     with workspace.connect() as connection:
         row = connection.execute("""
-            SELECT session,epoch,snapshot_id,mode,complete,heartbeat,protocol_version,
+            SELECT s.*,
                 (SELECT max(rowid) FROM operations WHERE place=s.place) AS last_operation,
                 (SELECT max(completed_at) FROM operations WHERE place=s.place AND state='applied') AS last_edit,
                 EXISTS(SELECT 1 FROM operations WHERE place=s.place AND
@@ -2139,8 +2196,11 @@ def _session(workspace, place):
         return None
     edit = (row["mode"] == "Edit" and row["protocol_version"] >= workspace.config.get("minimum_observer_protocol", 1)
             and not row["session"].startswith("tc"))
+    # A read-only command can meet an index from a bridge that does not record the process yet.
+    client = ((row["client_pid"], row["client_started"])
+              if "client_pid" in row.keys() and row["client_pid"] and row["client_started"] else None)
     return _Session(row["session"], row["epoch"], row["snapshot_id"], edit, bool(row["complete"]),
-                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"]))
+                    row["heartbeat"], (row["last_operation"], row["last_edit"]), bool(row["pending"]), client)
 
 
 def _require_absence(workspace, place, original):
@@ -2177,7 +2237,7 @@ class _Selection:
 
     def verify(self, workspace, place):
         self.access.check_window(self.window)
-        if _locate(self.window.title) != self.window:
+        if _locate(self.window.title, self.session.client, self.access.place_id) != self.window:
             raise _StudioUnsafe("The original Studio process or window changed. Check the place before retrying.")
         state = _require_session(workspace, place, self.session)
         birth = self.window.started
@@ -2241,7 +2301,7 @@ def _wait_for_exit(workspace, place, selection, wait, report):
         time.sleep(min(CLOSE_POLL_SECONDS, max(0, deadline - time.monotonic())))
 
     cutoff = time.time()
-    windows = _studio_windows(target.title)
+    windows = _studio_windows(target.title, selection.access.place_id)
     if target.pid in windows or any(name == target.title for _, name in windows.values()) or alive(target.pid):
         raise _StudioUnsafe("Studio reopened or the process identifier was reused. Check the active session.")
     final = _require_session(workspace, place, selection.session, exiting=True)
@@ -2285,12 +2345,12 @@ def close_place(workspace, place, wait=45, *, progress=None):
             cached = _cached_title(workspace, place_id)
             title = place_window_title(workspace, place_id)
             try:
-                target = _locate(title)
+                target = _locate(title, original and original.client, place_id)
             except _StudioUnsafe:
                 if not cached and title:
                     raise
                 title = _refresh_title(workspace, place_id)
-                target = _locate(title)
+                target = _locate(title, original and original.client, place_id)
             if target is None:
                 _require_absence(workspace, place, original)
                 return {"place": place, "state": "not_open"}

@@ -535,6 +535,21 @@ mod observer {
     }
 
     #[test]
+    fn only_a_join_the_bridge_verified_skips_the_studio_guard() {
+        let health = json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true}
+        }}});
+        assert!(crate::studios_elsewhere(&health, "main"));
+        assert!(!crate::studios_elsewhere(&health, "other"));
+        assert!(!crate::studios_elsewhere(&Value::Null, "main"));
+        for (field, value) in [("state", json!("connected")), ("studio_elsewhere", json!(false)), ("studio_elsewhere", Value::Null)] {
+            let mut changed = health.clone();
+            changed["status"]["main"]["auto_reconnect"][field] = value;
+            assert!(!crate::studios_elsewhere(&changed, "main"));
+        }
+    }
+
+    #[test]
     fn handover_keeps_the_terminal_identity_and_releases_only_the_registered_session() {
         let bridge = MockBridge::start();
         let mut observer = observer(bridge.port);
