@@ -347,7 +347,18 @@ def dispatch(ws, request):
     elif action == "scan":
         ws.schedule(map(tuple, request["paths"]), request["full"])
     elif action == "probe":
-        return getattr(ws, "wait_probe", ws.probe)(request["payload"])
+        body = request["payload"]
+        if body.get("paths") is None and hasattr(ws, "_wait_answer"):
+            # The response is capped at 200 files. Keep the entire initial selection off the wire.
+            place, _, _ = ws._wait_request(body)
+            paths = request.get("wait_paths")
+            if paths is None:
+                paths = [change["path"] for change in ws.changes(place)["changes"]]
+                if paths and body.get("flush", True):
+                    ws._flush_saves(place, paths)
+                return dict(ws._wait_answer(place, paths), _wait_paths=paths)
+            return ws._wait_answer(place, paths)
+        return getattr(ws, "wait_probe", ws.probe)(body)
     elif action == "poll_probe":
         if hasattr(ws, "poll_probe"):
             return ws.poll_probe(request["payload"])

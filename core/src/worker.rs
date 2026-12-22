@@ -80,7 +80,7 @@ pub struct Worker {
     root: PathBuf,
     db: Connection,
     console: Option<Connection>,
-    tracks_studio: bool,
+    live_sync: bool,
     pub init: Value,
     dependencies: bool,
 }
@@ -115,22 +115,27 @@ impl Worker {
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operations') WHERE name='depends_on')",
             [], |row| row.get(0),
         )?;
-        let tracks_studio = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='client_pid')",
+        let live_sync = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions')
+                           WHERE name IN ('capabilities','client_pid'))",
             [], |row| row.get(0),
         )?;
         let console = database::console_connection(&opts.root.join(".studio-workflow/index.sqlite3"))?;
-        Ok(Self { pool, root: opts.root.clone(), db, init, dependencies, tracks_studio, console: Some(console) })
+        Ok(Self { pool, root: opts.root.clone(), db, init, dependencies, live_sync, console: Some(console) })
     }
 
     pub fn start_maintenance(&self) -> Result<()> {
         let active: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE heartbeat>?)
-             OR EXISTS(SELECT 1 FROM operations WHERE state IN ('queued','delivered','uncertain'))
+             OR EXISTS(SELECT 1 FROM operations WHERE state IN ('queued','delivered','uncertain')
+                       OR (state='applied' AND observed=0))
              OR EXISTS(SELECT 1 FROM autosync WHERE state='waiting')",
             [database::now() - self.init["timeout"].as_f64().unwrap_or(20.0)], |r| r.get(0),
         )?;
-        if active && self.pool.call(&self.root, &json!({"action":"start","binding":self.init}))?.0 != 200 {
+        let deferred = self.live_sync && self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deferred_edits)", [], |row| row.get::<_, bool>(0),
+        )?;
+        if (active || deferred) && self.pool.call(&self.root, &json!({"action":"start","binding":self.init}))?.0 != 200 {
             return Err("Cannot initialize workspace maintenance".into());
         }
         Ok(())
@@ -183,10 +188,9 @@ impl Worker {
                     if job.request["action"] == "stop" { break; }
                     if job.response.is_closed() { continue; }
                     let heartbeat = job.request["action"] == "/heartbeat";
-                    let plugin = heartbeat && self.tracks_studio
-                        && !job.request["payload"]["session"].as_str().is_some_and(|s| s.starts_with("tc"));
-                    let result = if plugin {
-                        // Keep the socket-to-Studio binding and its registry fresh.
+                    let result = if self.live_sync || self.dependencies {
+                        // The installed Workspace owns the whole inventory and receipt transaction,
+                        // including dependency order and observers that skip capability negotiation.
                         Ok(None)
                     } else {
                         database::handle(&mut self.db, &self.init, self.dependencies, &job.request)

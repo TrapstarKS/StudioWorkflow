@@ -115,7 +115,7 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         "/wake" => {
             let Some(name) = payload["place"].as_str().filter(|s| app.init["places"].get(*s).is_some())
                 else { return error(400, "Unknown place") };
-            app.events.refresh();
+            app.events.wake(name);
             app.client.call(json!({"action":"wake","place":name})).await
         }
         "/console" | "/snapshot/start" | "/snapshot/batch" | "/snapshot/finish" |
@@ -221,20 +221,24 @@ async fn wait(app: &App, mut payload: Value) -> Reply {
     }
     let start = Instant::now();
     let deadline = start + limit;
+    let mut request = json!({"action":"probe","payload":payload});
     loop {
         rx.borrow_and_update();
-        let (code, mut body) = app.client.call(json!({"action":"probe","payload":payload})).await;
+        let (code, mut body) = app.client.call(request.clone()).await;
         if code != 200 { return (code, body); }
+        if let Some(paths) = body.as_object_mut().and_then(|o| o.remove("_wait_paths")) {
+            request["wait_paths"] = paths;
+        }
         let done = body["done"] == true;
         if done || Instant::now() >= deadline {
             body["elapsed_ms"] = json!(start.elapsed().as_millis());
             body["timed_out"] = Value::Bool(!done);
             return (200, body);
         }
-        payload["flush"] = Value::Bool(false);
-        if payload["paths"].is_null() && body.get("files_omitted").is_none() {
+        request["payload"]["flush"] = Value::Bool(false);
+        if request.get("wait_paths").is_none() && request["payload"]["paths"].is_null() {
             if let Some(files) = body["files"].as_array().filter(|v| !v.is_empty() && v.len() <= 200) {
-                payload["paths"] = Value::Array(files.iter().map(|file| file["path"].clone()).collect());
+                request["payload"]["paths"] = Value::Array(files.iter().map(|file| file["path"].clone()).collect());
             }
         }
         let expires = rx.borrow().deadline - now();
