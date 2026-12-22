@@ -520,7 +520,7 @@ mod observer {
     fn only_an_active_plugin_for_this_alias_prevents_a_new_join() {
         let mut health = json!({"ok":true, "status":{"main":{
             "place":"main", "place_id":20, "state":"ready", "heartbeat_age_seconds":0.1,
-            "plugin_version":"1.6.1", "protocol_version":3
+            "plugin_version":"1.7.0", "protocol_version":3
         }}});
         assert!(!crate::active_plugin(&health, "other", 20));
         assert!(!crate::active_plugin(&health, "main", 21));
@@ -531,7 +531,7 @@ mod observer {
         health["status"]["main"]["state"] = json!("offline");
         assert!(!crate::active_plugin(&health, "main", 20));
         health["status"]["main"]["state"] = json!("ready");
-        health["status"]["main"]["observer_version"] = json!("1.6.1");
+        health["status"]["main"]["observer_version"] = json!("1.7.0");
         assert!(!crate::active_plugin(&health, "main", 20));
     }
 
