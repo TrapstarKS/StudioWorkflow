@@ -9,6 +9,10 @@ else echo "usage: ./setup.sh GAME_FOLDER --place alias=PLACE_ID [--agent codex|c
 mkdir -p "$root"; root=$(cd "$root" && pwd)
 cd "$(dirname "$0")"
 [ -x .venv/bin/python ] || python3 -m venv .venv
+# Verify this version's tools before pip replaces a working one, so a failed download leaves that one usable.
+if [ "${STUDIOWORKFLOW_SKIP_BINARIES:-}" != "1" ]; then
+    .venv/bin/python -I -c "import sys; sys.path.insert(0, sys.argv[1]); from studioworkflow.prebuilt import main; main([])" "$PWD"
+fi
 .venv/bin/python -m pip install --quiet --upgrade .
 if [ "${STUDIOWORKFLOW_SKIP_BINARIES:-}" != "1" ]; then
     .venv/bin/python -I -m studioworkflow.prebuilt

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -17,6 +18,18 @@ if not SCRIPT.exists() and (SCRIPT.parents[1] / "PKG-INFO").is_file():
 SPEC = importlib.util.spec_from_file_location("edit_cycle", SCRIPT)
 edit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(edit)
+
+
+class SuiteListTest(unittest.TestCase):
+    def test_a_suite_that_skips_without_a_public_binary_runs_where_it_is_built(self):
+        # unittest exits with 0 after a skip, so a suite missing from these lists would never run and never say so.
+        skips = re.compile(r"[sS]kip(?:Unless|Test)\(.*(?:uild sw_core|uild tools/|(?:rbx_query|luau_check) is not built)")
+        tests = SCRIPT.parent
+        needed = {path.stem for path in tests.glob("test_*.py") if skips.search(path.read_text(encoding="utf-8"))}
+        self.assertIn("test_core_supervisor", needed)
+        workflow = (tests.parent / ".github/workflows/test.yml").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'"(test_\w+)\.py"', workflow)), needed)
+        self.assertEqual({suite for name in ("luau_check", "rbx_query", "sw_core") for suite in edit.SUITES[name]}, needed)
 
 
 class EditCycleTest(unittest.TestCase):
@@ -60,12 +73,13 @@ class EditCycleTest(unittest.TestCase):
         rust, python = self.run_child.call_args_list
         for call in (self.popen.call_args, rust, python):
             env = call.kwargs["env"]
-            for key in ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "RUST_TEST_THREADS"):
+            self.assertEqual(env["CARGO_BUILD_JOBS"], "6")
+            for key in ("RAYON_NUM_THREADS", "RUST_TEST_THREADS"):
                 self.assertEqual(env[key], "1")
             self.assertEqual(env["SW_TEST_GPU"], "0")
         for call in (self.popen.call_args, rust):
             args = call.args[0]
-            self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "1"])
+            self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "6"])
             self.assertEqual(args[args.index("--target-dir") + 1], str(self.root / "shared target"))
             self.assertNotIn("--release", args)
             self.assertNotIn("STUDIOWORKFLOW_TC", call.kwargs["env"])
@@ -75,6 +89,97 @@ class EditCycleTest(unittest.TestCase):
         self.assertEqual(os.environ["STUDIOWORKFLOW_TC"], "old")
         self.assertIn("play_test fresh", self.output.getvalue())
         self.assertIn("studioworkflow-tc compiled", self.output.getvalue())
+
+    def test_core_runs_its_protocol_suite_on_the_binary_just_built(self):
+        core = self.artifact("sw_core", False)
+        self.process.stdout = [json.dumps(core)]
+        with mock.patch.dict(os.environ, {"SW_CORE_TEST_BINARY": "old", "STUDIOWORKFLOW_CORE": "old"}):
+            self.assertEqual(edit.main(["core"]), 0)
+        cargo, python = self.popen.call_args, self.run_child.call_args
+        self.assertIn(str(self.root / "core" / "Cargo.toml"), cargo.args[0])
+        for key in ("SW_CORE_TEST_BINARY", "STUDIOWORKFLOW_CORE"):
+            self.assertNotIn(key, cargo.kwargs["env"])
+            self.assertEqual(python.kwargs["env"][key], core["executable"])
+        self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol",
+                                              "test_core_supervisor"])
+
+    def test_rust_tests_include_the_library_of_a_crate_that_has_one(self):
+        source = self.root / "tc" / "src"
+        source.mkdir(parents=True)
+        for expected in (False, True):
+            if expected:
+                (source / "lib.rs").touch()
+            self.run_child.reset_mock()
+            self.process.stdout = [json.dumps(self.artifact(name)) for name in edit.SCOPES["tc"]]
+            with self.subTest(library=expected):
+                self.assertEqual(edit.main(["tc", "--rust-tests"]), 0)
+                rust = self.run_child.call_args_list[0].args[0]
+                self.assertEqual("--lib" in rust, expected)
+                self.assertEqual(rust.count("--bin"), 2)
+                self.assertNotIn("--lib", self.popen.call_args.args[0])
+
+    def test_a_local_engine_applies_to_tc_only_and_never_touches_the_committed_lock(self):
+        config = self.root.parent / "engine.toml"
+
+        def names_lock(path):
+            config.write_text(f'[resolver]\nlockfile-path = "{path.as_posix()}"\n', encoding="utf-8")
+
+        names_lock(self.root.parent / "engine" / "Cargo.lock")
+        reports = [self.artifact(name) for name in edit.SCOPES["all"]]
+        crates = {name: edit.binaries.CRATES[name] for name in edit.SCOPES["all"]}
+
+        def cargo(command, **options):
+            crate = Path(command[command.index("--manifest-path") + 1]).parent.name
+            self.process.stdout = [json.dumps(r) for r in reports if crates[r["target"]["name"]] == crate]
+            return mock.DEFAULT
+
+        self.popen.side_effect = cargo
+        self.assertEqual(edit.main(["all", "--engine-config", str(config)]), 0)
+        for call in self.popen.call_args_list:
+            command = call.args[0]
+            local = str(self.root / "tc" / "Cargo.toml") in command
+            self.assertEqual("--config" in command, local)
+            self.assertEqual("--locked" in command, not local)
+            if local:
+                self.assertEqual(command[command.index("--config") + 1], str(config))
+        self.assertEqual(self.popen.call_count, 3)
+
+        self.popen.reset_mock()
+        self.root.mkdir(exist_ok=True)
+        inside = self.root / "engine.toml"
+        inside.write_bytes(config.read_bytes())
+        for path in (inside, self.root / "missing.toml"):
+            with self.subTest(path=path.name), self.assertRaises(SystemExit):
+                edit.main(["tc", "--engine-config", str(path)])
+        for lock in (Path("engine/Cargo.lock"), self.root / "tc" / "Cargo.lock"):
+            names_lock(lock)
+            with self.subTest(lock=lock.name), self.assertRaises(SystemExit):
+                edit.main(["tc", "--engine-config", str(config)])
+        config.write_text("[resolver]\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            edit.main(["tc", "--engine-config", str(config)])
+        self.popen.assert_not_called()
+
+    def test_a_committed_lock_that_cargo_changes_is_restored_and_stops_the_cycle(self):
+        config = self.root.parent / "engine.toml"
+        lock = self.root.parent / "engine" / "Cargo.lock"
+        config.write_text(f'[resolver]\nlockfile-path = "{lock.as_posix()}"\n', encoding="utf-8")
+        committed = self.root / "tc" / "Cargo.lock"
+        committed.parent.mkdir(parents=True, exist_ok=True)
+        committed.write_bytes(b"committed\r\n")
+        reports = [json.dumps(self.artifact(name)) for name in edit.SCOPES["tc"]]
+        for failed in (0, 101):
+            def cargo(command, **options):
+                self.process.stdout = reports
+                committed.write_bytes(b"local paths\n")
+                return mock.DEFAULT
+
+            self.popen.side_effect = cargo
+            self.process.wait.return_value = failed
+            with self.subTest(cargo=failed):
+                self.assertEqual(edit.main(["tc", "--engine-config", str(config)]), 1)
+                self.assertEqual(committed.read_bytes(), b"committed\r\n")
+                self.run_child.assert_not_called()
 
     def test_query_rechecks_cargo_even_with_a_warm_cache(self):
         query = self.artifact("rbx_query")

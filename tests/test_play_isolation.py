@@ -139,6 +139,9 @@ class PlayIsolationTest(unittest.TestCase):
         self.assertEqual(result["player"]["name"], "Tester")
         self.assertEqual(result["asset_access"]["authorized"], 2)
         self.assertIn("pending", result["asset_note"])
+        self.assertEqual(result["asset_summary"],
+                         "Assets · 5 requested · 2 ready · 3 pending · 0 refused · main reason pending.")
+        self.assertEqual(json.loads(Path(result["log"]).read_text("utf-8"))["asset_summary"], result["asset_summary"])
         self.assertEqual(json.loads(Path(result["log"]).read_text("utf-8"))["asset_note"], result["asset_note"])
 
     def test_old_binary_cannot_open_a_profile_with_studio_access(self):

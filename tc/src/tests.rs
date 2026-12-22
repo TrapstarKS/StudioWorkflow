@@ -430,7 +430,8 @@ mod observer {
     use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
     use kiu_net::client::Client;
     use kiu_net::drafts::DraftStore;
-    use kiu_net::live::{LiveEdit, LiveEvent, LiveSession, Mode};
+    use kiu_net::guard::StudioLook;
+    use kiu_net::live::{JoinStage, LiveEdit, LiveEvent, LiveSession, Mode};
     use kiu_net::replicator::{PropValue as P, RepOp};
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -519,7 +520,7 @@ mod observer {
     fn only_an_active_plugin_for_this_alias_prevents_a_new_join() {
         let mut health = json!({"ok":true, "status":{"main":{
             "place":"main", "place_id":20, "state":"ready", "heartbeat_age_seconds":0.1,
-            "plugin_version":"1.6.1", "protocol_version":3
+            "plugin_version":"1.7.0", "protocol_version":3
         }}});
         assert!(!crate::active_plugin(&health, "other", 20));
         assert!(!crate::active_plugin(&health, "main", 21));
@@ -530,8 +531,332 @@ mod observer {
         health["status"]["main"]["state"] = json!("offline");
         assert!(!crate::active_plugin(&health, "main", 20));
         health["status"]["main"]["state"] = json!("ready");
-        health["status"]["main"]["observer_version"] = json!("1.6.1");
+        health["status"]["main"]["observer_version"] = json!("1.7.0");
         assert!(!crate::active_plugin(&health, "main", 20));
+    }
+
+    #[test]
+    fn the_bridge_report_belongs_to_one_join_only() {
+        let health = json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
+        }}});
+        assert!(crate::studios_elsewhere(&health, "main", 43, 100.5));
+        assert!(!crate::studios_elsewhere(&health, "main", 44, 100.5));
+        assert!(!crate::studios_elsewhere(&health, "other", 43, 100.5));
+        assert!(!crate::studios_elsewhere(&Value::Null, "main", 43, 100.5));
+        for (field, value) in [("state", json!("connected")), ("studio_elsewhere", json!(false)),
+                               ("studio_elsewhere", Value::Null), ("observer_pid", Value::Null),
+                               ("studios_checked_at", Value::Null), ("studios_checked_at", json!("now"))] {
+            let mut changed = health.clone();
+            changed["status"]["main"]["auto_reconnect"][field] = value;
+            assert!(!crate::studios_elsewhere(&changed, "main", 43, 100.5));
+        }
+    }
+
+    #[test]
+    fn an_old_look_at_the_open_studios_does_not_skip_the_guard() {
+        let health = json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
+        }}});
+        assert!(crate::studios_elsewhere(&health, "main", 43, 100.0));
+        for now in [102.0, 160.0, 99.0] {
+            assert!(!crate::studios_elsewhere(&health, "main", 43, now));
+        }
+    }
+
+    fn other_place_report() -> Value {
+        json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true,
+                              "observer_pid":std::process::id(), "studios_checked_at":crate::now()}
+        }}})
+    }
+
+    #[test]
+    fn another_place_in_the_same_universe_vetoes_the_first_rejoin() {
+        let health = other_place_report();
+        let mut open = kiu_net::guard::OpenInStudio::default();
+        open.places.insert(21);
+        open.universes.insert(10);
+        assert_eq!(crate::place_in_studio(&health, "main", 10, 20, || open.clone()), StudioLook::Open);
+        assert_eq!(crate::place_in_studio(&health, "main", 11, 20, || open), StudioLook::Free);
+    }
+
+    #[test]
+    fn a_studio_opened_after_the_bridge_reply_vetoes_the_ticket() {
+        let health = other_place_report();
+        let mut open = kiu_net::guard::OpenInStudio::default();
+        assert_eq!(crate::place_in_studio(&health, "main", 10, 20, || open.clone()), StudioLook::Free);
+        open.places.insert(20);
+        assert_eq!(crate::place_in_studio(&health, "main", 10, 20, || open), StudioLook::Open);
+    }
+
+    #[test]
+    fn a_different_place_report_cannot_clear_a_blocked_join_or_change_its_reason() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-verdict-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let health = other_place_report();
+        for (answer, code, state, reason) in [
+            (StudioLook::Unknown, 5, "exited", "studio_unidentified"),
+            (StudioLook::Open, 4, "studio-open", "studio_open"),
+        ] {
+            let mut status = crate::Status::new(&root, "test", 20, false);
+            let verdict = crate::studio_verdict(&health, "main", 20, || answer);
+            assert_eq!(verdict, answer);
+            assert_eq!(status.finish_if_studio_blocks(verdict), Some(code));
+            assert_eq!(status.value["state"], state);
+            assert_eq!(status.value["exit_reason"], reason);
+            assert_eq!(status.value["exit_code"], code);
+        }
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let free = crate::studio_verdict(&health, "main", 20, || StudioLook::Free);
+        assert_eq!(status.finish_if_studio_blocks(free), None);
+    }
+
+    /// Answers each look in turn, starting with `spent` of the wait already used.
+    fn settle(tag: &str, spent: Duration, looks: &[StudioLook]) -> (StudioLook, usize, Duration, Value) {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let answers = looks.to_vec();
+        let checks = crate::StudioChecks::new(root.join("stop"), move || answers[count.fetch_add(1, Ordering::Relaxed)]);
+        let start = Instant::now();
+        if !spent.is_zero() {
+            let mut doubt = checks.doubt.lock().unwrap();
+            doubt.spent = spent;
+            doubt.begin(start);
+        }
+        let found = crate::settle(&checks, &mut status);
+        (found, asked.load(Ordering::Relaxed), spent + start.elapsed(), status.value.clone())
+    }
+
+    #[test]
+    fn a_studio_that_gets_identified_lets_the_join_go_on() {
+        let (found, asked, doubt, status) = settle("doubt-clears", Duration::ZERO, &[StudioLook::Unknown, StudioLook::Free]);
+        assert_eq!((found, asked), (StudioLook::Free, 2));
+        assert!(doubt >= crate::STUDIO_LOOK && doubt < crate::STUDIO_DOUBT);
+        assert_eq!(status["state"], "joining");
+        assert!(status["last_error"].is_null(), "the reason to wait is over");
+        assert_eq!(settle("doubt-opens", Duration::ZERO, &[StudioLook::Unknown, StudioLook::Open]).0, StudioLook::Open);
+    }
+
+    #[test]
+    fn the_wait_for_an_unidentified_studio_ends_without_freeing_the_place() {
+        let spent = crate::STUDIO_DOUBT - Duration::from_millis(500);
+        let (found, asked, doubt, status) = settle("doubt-ends", spent, &[StudioLook::Unknown; 3]);
+        assert_eq!((found, asked), (StudioLook::Unknown, 1));
+        assert!(doubt >= crate::STUDIO_DOUBT);
+        assert_eq!(status["last_error"], "studio_unidentified");
+        let (found, asked, _, _) = settle("doubt-spent", crate::STUDIO_DOUBT, &[StudioLook::Free]);
+        assert_eq!((found, asked), (StudioLook::Unknown, 0));
+    }
+
+    #[test]
+    fn a_stalled_final_check_cannot_outlive_the_first_doubt_or_use_a_late_answer() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-slow-look-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut calls = 0;
+        let checks = crate::StudioChecks::new(root.join("stop"), move || {
+            calls += 1;
+            if calls == 1 {
+                return StudioLook::Free;
+            }
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            StudioLook::Free
+        });
+        assert_eq!(checks.look(), StudioLook::Free);
+        assert!(checks.doubt.lock().unwrap().until().is_none());
+        let last = checks.clone();
+        let until = Instant::now() + Duration::from_millis(150);
+        checks.doubt.lock().unwrap().begin(until - crate::STUDIO_DOUBT);
+        assert_eq!(last.look(), StudioLook::Unknown);
+        assert!(Instant::now() >= until);
+        assert!(until.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        assert_eq!(checks.look(), StudioLook::Unknown);
+        assert_eq!(checks.doubt.lock().unwrap().until(), Some(until));
+    }
+
+    #[test]
+    fn a_final_lookup_timeout_before_the_callback_spends_the_same_budget() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-no-look-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Open);
+        checks.guarded = false;
+        assert_eq!(checks.look(), StudioLook::Free);
+        let timeout = || crate::ended(kiu_net::live::STUDIO_LOOKUP_TIMEOUT);
+        assert!(matches!(timeout(), crate::Ended::StudioUnknown));
+        checks.finish_attempt(&Err(timeout()));
+        let deadline = checks.doubt.lock().unwrap().until().unwrap();
+        checks.finish_attempt(&Err(timeout()));
+        assert_eq!(checks.doubt.lock().unwrap().until(), Some(deadline));
+        assert_eq!(checks.look(), StudioLook::Open);
+        let refusal = crate::Refusal::default();
+        refusal.gives_up(StudioLook::Open);
+        assert!(matches!(refusal.explain(timeout()), crate::Ended::StudioOpen));
+    }
+
+    #[test]
+    fn a_clear_studio_stops_spending_time_during_a_long_join() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-slow-join-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut first = true;
+        let checks = crate::StudioChecks::new(root.join("stop"), move || {
+            if std::mem::take(&mut first) { StudioLook::Unknown } else { StudioLook::Free }
+        });
+        assert_eq!(checks.look(), StudioLook::Unknown);
+        let previous_limit = checks.doubt.lock().unwrap().until().unwrap();
+        assert_eq!(checks.look(), StudioLook::Free);
+        assert!(!checks.doubt.lock().unwrap().expired(previous_limit + Duration::from_secs(45)));
+        let mut looks = 0;
+        let (end, _) = enter_with_doubt("slow-resolved", &[JoinStage::Connecting], &checks.doubt, |server| {
+            looks += 1;
+            if looks == 1 {
+                server.send(LiveEvent::Stage(JoinStage::Handshake)).unwrap();
+            }
+            looks == 2
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn a_resolved_doubt_does_not_shorten_a_network_retry() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-network-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Free);
+        checks.doubt.lock().unwrap().begin(Instant::now() - Duration::from_secs(3));
+        assert_eq!(checks.look(), StudioLook::Free);
+        checks.finish_attempt(&Err(crate::Ended::Lost("session_lost")));
+        let next = Instant::now() + Duration::from_secs(60);
+        assert_eq!(checks.limit(next), next);
+        assert!(checks.doubt.lock().unwrap().spent >= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn two_periods_of_doubt_share_twenty_seconds_across_attempts() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-sum-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Free);
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let now = Instant::now();
+        {
+            let mut doubt = checks.doubt.lock().unwrap();
+            doubt.begin(now - Duration::from_secs(80));
+            doubt.clear(now - Duration::from_secs(68));
+            assert!(!doubt.expired(now - Duration::from_secs(9)));
+            doubt.begin(now - Duration::from_secs(8));
+            assert_eq!(doubt.until(), Some(now));
+        }
+        checks.finish_attempt(&Err(crate::Ended::StudioUnknown));
+        assert_eq!(crate::settle(&checks, &mut status), StudioLook::Unknown);
+    }
+
+    #[test]
+    fn a_stop_during_a_lookup_disallows_even_a_free_answer() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-stop-look-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let stop = root.join("stop");
+        let checks = crate::StudioChecks::new(stop.clone(), move || {
+            std::fs::write(&stop, b"stop").unwrap();
+            StudioLook::Free
+        });
+        assert_eq!(checks.look(), StudioLook::Unknown);
+        assert!(checks.stop.exists());
+        assert_eq!(checks.look(), StudioLook::Unknown);
+    }
+
+    #[test]
+    fn a_join_given_up_for_doubt_is_told_from_a_studio_that_has_the_place() {
+        let explained = |looks: &[StudioLook], end: crate::Ended| {
+            let refusal = crate::Refusal::default();
+            for look in looks {
+                assert_eq!(refusal.gives_up(*look), *look != StudioLook::Free);
+            }
+            refusal.explain(end)
+        };
+        assert!(matches!(explained(&[StudioLook::Free, StudioLook::Unknown], crate::Ended::StudioOpen), crate::Ended::StudioUnknown));
+        assert!(matches!(explained(&[StudioLook::Unknown, StudioLook::Open], crate::Ended::StudioOpen), crate::Ended::StudioOpen));
+        // A refusal without an inconclusive check keeps its original reason.
+        assert!(matches!(explained(&[StudioLook::Free], crate::Ended::StudioOpen), crate::Ended::StudioOpen));
+        assert!(matches!(explained(&[StudioLook::Unknown], crate::Ended::Lost("session_lost")), crate::Ended::Lost("session_lost")));
+    }
+
+    /// Plays the part of Roblox while the observer tries to get in. `studio_open` answers each look.
+    fn enter(tag: &str, stages: &[JoinStage], studio_open: impl FnMut(&SyncSender<LiveEvent>) -> bool) -> (Option<crate::Ended>, bool) {
+        enter_with_doubt(tag, stages, &Mutex::default(), studio_open)
+    }
+
+    fn enter_with_doubt(tag: &str, stages: &[JoinStage], doubt: &Mutex<crate::Doubt>,
+                        mut studio_open: impl FnMut(&SyncSender<LiveEvent>) -> bool) -> (Option<crate::Ended>, bool) {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let (session, server, _edits) = LiveSession::mock(Mode::Edit, 9);
+        let client = Client::with_session(session, 10, 20, "Test".into(), DraftStore::new(root.join("drafts")));
+        for stage in stages {
+            server.send(LiveEvent::Stage(*stage)).unwrap();
+        }
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let end = crate::enter(client, &mut status, &root.join("stop"), doubt, &mut || studio_open(&server)).err();
+        (end, server.send(LiveEvent::Ready).is_err())
+    }
+
+    #[test]
+    fn a_studio_that_opens_while_the_server_is_awaited_cancels_the_join() {
+        let mut looks = 0;
+        let (end, cancelled) = enter("studio-opens", &[JoinStage::SignIn, JoinStage::Matchmaking], |_| {
+            looks += 1;
+            looks == 3
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert!(cancelled, "the client that was getting in must be gone");
+        assert_eq!(looks, 3);
+    }
+
+    #[test]
+    fn the_studios_are_looked_at_once_more_right_before_the_connection() {
+        let mut looks = 0;
+        let started = Instant::now();
+        let (end, _) = enter("studio-connecting", &[JoinStage::Matchmaking], |server| {
+            looks += 1;
+            if looks == 1 {
+                server.send(LiveEvent::Stage(JoinStage::Connecting)).unwrap();
+            }
+            looks == 2
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert!(started.elapsed() < crate::STUDIO_LOOK, "a new stage does not wait for the next second");
+    }
+
+    #[test]
+    fn a_join_the_engine_gave_up_at_the_last_look_ends_as_studio_open() {
+        let (end, _) = enter("studio-last-look", &[JoinStage::Connecting], |server| {
+            server.send(LiveEvent::Error(format!("session failed ({})", kiu_net::live::OCCUPIED))).unwrap();
+            false
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)), "a refusal is not a lost session to retry");
+    }
+
+    #[test]
+    fn a_studio_that_opens_during_the_handshake_cancels_the_join() {
+        let (end, cancelled) = enter("studio-handshake", &[JoinStage::Handshake], |_| true);
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert!(cancelled, "a handshake in progress must be cancelled");
+    }
+
+    #[test]
+    fn a_studio_that_comes_after_the_observer_got_in_is_left_to_the_server() {
+        let mut looks = 0;
+        let (end, _) = enter("studio-later", &[JoinStage::Matchmaking], |server| {
+            looks += 1;
+            server.send(LiveEvent::Stage(JoinStage::Receiving)).unwrap();
+            server.send(LiveEvent::Disconnected("joined from another device".into())).unwrap();
+            false
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioTookOver | crate::Ended::Lost(_))));
+        assert_eq!(looks, 1);
     }
 
     #[test]
@@ -3382,7 +3707,7 @@ long.Parent = layout
     }
 
     fn line(kind: LogKind, source: &str, text: &str) -> LogLine {
-        LogLine { seq: 0, time: 0.0, kind, source: source.into(), text: text.into() }
+        LogLine { seq: 0, time: 0.0, kind, source: source.into(), text: text.into(), location: None }
     }
 
     #[test]

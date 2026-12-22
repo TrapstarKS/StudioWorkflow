@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.6.1 host and native Play for these options. See [release scope](release-1.6.1.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.7.0 host and native Play for these options. See [release scope](release-1.7.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -14,7 +14,7 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 
 ## Check a local file
 
-Use a trusted disposable file and the matching 1.6.1 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+Use a trusted disposable file and the matching 1.7.0 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
 
 ```json
 {"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
@@ -66,6 +66,10 @@ The public alias `asset_account: "studio"` (CLI `--asset-account studio`) has th
 
 Use a regular local `.rbxl` or `.rbxlx` file without links, network paths or `..`. By default, the native tool looks for IDs in supported mesh, texture, image, sound and animation properties in the saved document. Selecting [specific paths](#select-assets-for-one-screen) can also identify literal references in saved scripts. A candidate still needs authorization. Local overlays cannot grant access.
 
+With `asset_auth: "studio"` the scope also covers content found by reflection anywhere in the saved place and IDs that scripts set while the Play runs, under the same limits and the same Roblox permission checks. `asset_rest: "skip"` still leaves out everything that was not selected.
+
+A Play with `asset_auth: "studio"` can reuse a process of the same workspace, verified account and place. The game state is new on each call. The process ends when the account changes or signs out, when it uses too much memory or after 60 idle seconds. Persistent profiles, HTTP, `seed_assets`, performance and replication runs always get a process of their own.
+
 With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,384 distinct IDs (default 16,384). Start with a small representative fixture. The process deadline, per-item limits, unsupported formats, conflicting types, redirects or a changed Studio session can cut coverage short. Check [partial coverage](recording.md#investigate-missing-content) even if simulation starts. See [`seed_assets`](recording.md#prepare-assets-without-play) to prepare content without executing scripts.
 
 Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. An ordinary file stays isolated by absolute path, even when its name resembles a downloaded save. A cache hit never grants access. Each new run must authorize saved references again. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
@@ -76,7 +80,8 @@ Within one authorized run the broker can share a successful grant for matching c
 | --- | --- |
 | `asset_auth: "studio"` and `asset_access.scope: "saved_static"` | The requested preparation ran. Inspect `authorized`, `cache_hits`, `downloaded` and `bytes`. A hit still requires authorization for this run. Zero recognized IDs proves no asset coverage. |
 | `asset_report.broker` | Compare `grant_requests`, `grant_hits` and `http_429`. A grant hit within this run and a byte cache hit measure different things. |
-| `asset_scope` | Compare `asked` with `static`. `batch` prepares the seed selection and `on_demand` covers requests during Play. `outside` counts IDs outside the saved scope. Read `time_limit` and `byte_limit` separately from `network`. `complete` covers only the IDs asked for. |
+| `asset_summary` | One line at the top of a report with a capture or an asset problem, such as `Assets · 10 requested · 7 ready · 1 pending · 2 refused · main reason HTTP 403`. A `?` means that this binary does not report the total. |
+| `asset_scope` | `limited: true` means that the Play reached `asset_limit` and took `asset_paths` and UI first. `seed_assets` refuses such a scope instead. `runtime`, when present, counts IDs set by scripts, inside the same limit. Compare `asked` with `static`. `batch` prepares the seed selection and `on_demand` covers requests during Play. `outside` counts IDs outside the saved scope. Read `time_limit` and `byte_limit` separately from `network`. `complete` covers only the IDs asked for. |
 | `player` | Inspect the simulated identity separately. With a fresh guest expect `Player1` and ID `-1`. |
 | HTTP 401, 403, 404 or 429 during preparation | Check [individual failures and session verification](recording.md#investigate-missing-content) separately. A single 401 cannot establish that a session expired. Report the specific failure without exposing private details. |
 | `assets_failed`, `asset_note` or incomplete capture counters | Check loading, format support and timing. Missing content alone cannot prove denial. A successful simulation does not establish visual fidelity or live permissions. |
@@ -126,7 +131,7 @@ For CLI `seed-assets` and `play-test` use `--asset-auth studio` and pass `--asse
 
 Selected saved scripts can contribute literal candidates. Discovery never grants access. Neither a literal, group ownership, a request header nor a cache hit establishes that the place and account can use an asset. If the tool cannot verify access, keep the denial. Never supply arbitrary identity data or replay a signed URL.
 
-Compare `asset_report.budget_bytes`, `used_bytes`, `cache_hits`, `by_tier` and the bounded `failed` sample with `asset_access` and `asset_scope`. An eligible text reference identified as a texture or decal during a request can use the UI reserve even before a capture sees it. Treat `asset_report.by_tier.visible` as a priority category. It cannot establish visibility on screen or expand authorization.
+Compare `asset_report.budget_bytes`, `used_bytes`, `cache_hits`, `by_tier` and the bounded `failed` sample with `asset_access` and `asset_scope`. `failed` holds up to 20 entries with `id`, `where`, `reason`, `kind` and `tier`, and `related_id` when the image inside another asset failed. An entry that was left out has only `id`, `where` and `reason`. `where` can be `saved place`, `MaterialService` or `runtime` when no instance has a name to give. `kind` can also be `union`, `texture_pack`, `font_family` or `font_face`. The full list stays in the private record of the run on this computer. No report or MCP page carries it. An eligible text reference identified as a texture or decal during a request can use the UI reserve even before a capture sees it. Treat `asset_report.by_tier.visible` as a priority category. It cannot establish visibility on screen or expand authorization.
 
 For a matching ID in `asset_access.reasons.byte_limit.samples`, `stage: "budget"` means the run exhausted its download budget. `stage: "scope"` means the remaining bytes were protected for selected paths and UI assets. Distinguish both from `outside`, `not_selected` and HTTP failures. Leave the stage unknown if the sample is missing. Captures, private retry records and older binaries need not include it.
 
@@ -169,9 +174,18 @@ For a Part or Model already in the file, this call frames it in Edit.
 - `{"click":[320,180]}` uses viewport coordinates. `{"click_3d":"Workspace.Map.Switch","expect":"workspace:GetAttribute('Enabled')"}` projects the center through the actual player camera, checks the first ray hit, sends pointer input and checks the hit again at input delivery. A hollow model may need a specific Part. Offscreen, blocked or UI-consumed clicks fail. Use `expect` on the action or a separate condition before taking a screenshot. A hit alone cannot prove the handler ran.
 - Ordinary PNG capture is limited to 100 frames. Only [explicit video](recording.md#record-at-60-fps) has a larger, [separately bounded budget](recording.md#cost-and-limits). Video needs Play mode and one device. Use a separate run for `capture.compare`.
 - `visual.frames` counts rendered world frames, also reported after each Play step. `failed_step` is one-based. Large [short replies](recording.md#keep-other-sessions-independent) can omit frame details. Read the JSON at `log` for the selected binary and all `visual.captures` with PNG paths, dimensions, phase times in milliseconds and missing or pending assets. Request `report: "full"` at launch to include details in the response. Images and reports stay under `.studio-workflow/captures/run-*`. Keep the reference run while comparing. Remove only disposable runs you own when done.
-- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, audio and exact particle history remain outside this check.
+- Kiu renders the scene and game ScreenGuis. Roblox CoreGui, audio and exact particle history remain outside this check. A burst that a script emitted shortly before the picture appears at its age, dated to about a tenth of a second.
 
-An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
+An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. The wait covers only what the camera sees: `missing.outside_view` counts what still loads elsewhere and does not fail the picture. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
+
+`missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`, except those of a `BillboardGui` or `SurfaceGui`, which are listed here.
+
+- A row has `kind` (`image`, `font` or `video`), the content `asked` for, the `screen`, the object in `where` and the `reason`. `drawn` names what takes its place, when something does. `others` counts the other objects asking for the same.
+- `asked` keeps only public content addresses: asset ids, the documented `rbxthumb://` fields and `rbxasset://` files. `(other text omitted)` marks an address with more in it. `a web address` and `(redacted)` stand for text a report does not repeat, names in `screen` and `where` included. The object itself has the original.
+- Images here are `rbxthumb://` pictures and addresses that name no image. Text in a replaced font can have other widths. Videos are not played.
+- Rows cover what shows inside the crop, on the screen and on each BillboardGui and SurfaceGui. An object behind another one still counts. A `HoverImage` or `PressedImage` that fails is not listed, because the button keeps its `Image`.
+- A row tells how the picture was painted. Something still loading is listed with that reason, even when it arrives right after. A later capture can have it.
+- There are at most 32 rows, those of the screen first and then those of the world, each with the largest objects first. `missing_ui_omitted` counts the rest. In a video only the first frame has the list.
 
 For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the test host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. Keep images and logs private.
 

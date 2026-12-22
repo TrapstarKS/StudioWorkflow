@@ -4,7 +4,7 @@ from functools import lru_cache
 import hashlib
 from pathlib import Path
 
-__version__ = "1.6.1"
+__version__ = "1.7.0"
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 

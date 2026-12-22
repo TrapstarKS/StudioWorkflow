@@ -292,7 +292,8 @@ def _inspect_version(file, scripts, rows, targets, results):
             if cache and path in prefixes:
                 return prefixes[path]
             query = dict(file=str(file), action="get", path=path, **options)
-            remaining = deadline - time.monotonic()
+            # Before the clock moves, the subtraction can round to just above the limit.
+            remaining = min(rbxl.REQUEST_SECONDS, deadline - time.monotonic())
             if remaining <= 0:
                 raise TimeoutError
             if budget <= 0:

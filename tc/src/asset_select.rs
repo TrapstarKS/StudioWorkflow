@@ -3,7 +3,8 @@
 //! written in the text. No Luau runs. Naming an id grants nothing: it only becomes one the Studio
 //! account may be asked about.
 use super::{Kind, numeric_id};
-use kiu_core::{Doc, Ref, Variant};
+use kiu_core::{Doc, Ref, Variant, VariantType, reflect};
+use rbx_reflection::{PropertyKind, PropertySerialization};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -45,7 +46,7 @@ pub(super) struct Chosen {
     pub(super) followed: usize,
 }
 
-/// The assets a request may ask the Studio account for. Nothing else is ever asked for.
+/// Immutable references shared by all devices of a Play or by a seed.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct Scope {
     /// Named by a property that tells their kind.
@@ -59,6 +60,7 @@ pub(super) struct Scope {
     /// The first instance that names each id.
     pub(super) named: BTreeMap<u64, String>,
     pub(super) chosen: Chosen,
+    pub(super) limited: bool,
 }
 
 impl Scope {
@@ -149,33 +151,137 @@ fn source(doc: &Doc, r: Ref) -> Option<&str> {
 
 // Where an id is named, for a report a person reads: bounded, and in plain characters.
 fn place(doc: &Doc, r: Ref) -> String {
-    doc.full_name(r).chars().take(MAX_WHERE)
+    let name = doc.full_name(r);
+    let lower = name.to_ascii_lowercase();
+    if ["//", "roblosecurity", "bearer ", "cookie", "api_key", "api-key", "apikey", "token"]
+        .iter().any(|part| lower.contains(*part))
+    {
+        return "redacted".into();
+    }
+    name.chars().take(MAX_WHERE)
         .map(|c| if c.is_alphanumeric() || c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
+}
+
+// Bytes, names and arbitrary numeric properties never create a content reference.
+fn content_ids(class: &str, name: &str, value: &Variant) -> Option<[(u64, Kind); 2]> {
+    let single = |id, kind| [(id, kind), (0, kind)];
+    // Consume metadata even during a whole-place text scan.
+    if matches!((class, name), ("PackageLink", "PackageId") | ("VideoFrame", "Video" | "VideoContent"))
+        || name == "LinkedSource" && reflect::is_a(class, "BaseScript")
+    {
+        return Some(single(0, Kind::Texture));
+    }
+    match value {
+        Variant::Enum(material) if name == "Material" && reflect::is_a(class, "BasePart") => {
+            return Some(single(kiu_render::material::texture_pack(material.to_u32())?, Kind::TexturePack));
+        }
+        Variant::String(_) | Variant::ContentId(_) | Variant::Content(_) | Variant::Int64(_) | Variant::Font(_) => {}
+        _ => return None,
+    }
+    let info = reflect::prop(class, name)?;
+    if let Variant::Font(font) = value {
+        return (info.ty() == VariantType::Font).then(|| [
+            (numeric_id(&font.family).unwrap_or(0), Kind::FontFamily),
+            (font.cached_face_id.as_deref().and_then(numeric_id).unwrap_or(0), Kind::FontFace),
+        ]);
+    }
+    let id = match value {
+        Variant::Int64(id) if *id > 0 => {
+            let PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } =
+                &info.descriptor.kind else { return None };
+            if !matches!(migration.perform(value), Ok(Variant::Content(_))) {
+                return None;
+            }
+            *id as u64
+        }
+        _ if !matches!(info.ty(), VariantType::Content | VariantType::ContentId) => return None,
+        Variant::ContentId(id) => numeric_id(id.as_str()).unwrap_or(0),
+        Variant::Content(content) => content.as_uri().and_then(numeric_id).unwrap_or(0),
+        Variant::String(text) => numeric_id(text).unwrap_or(0),
+        _ => return None,
+    };
+    // Hints cover legacy deliveries without a type. They never decide eligibility.
+    let hint = match info.canonical {
+        "AssetId" | "Content" if reflect::is_a(class, "PartOperation") => Kind::Union,
+        key if key.contains("TexturePack") => Kind::TexturePack,
+        key if key.contains("Mesh") => Kind::Mesh,
+        key if key.contains("Sound") || key.contains("Audio") || class == "AudioPlayer" => Kind::Sound,
+        key if key.contains("Animation") => Kind::Animation,
+        _ => Kind::Texture,
+    };
+    Some(single(id, hint))
+}
+
+pub(super) fn locate(doc: &Doc, mut wanted: BTreeSet<u64>) -> BTreeMap<u64, String> {
+    let mut found = BTreeMap::new();
+    for r in doc.walk_descendants(doc.root()) {
+        if wanted.is_empty() {
+            break;
+        }
+        let Some(instance) = doc.get(r) else { continue };
+        for (name, value) in instance.properties.iter() {
+            if let Some(ids) = content_ids(instance.class.as_str(), name.as_str(), value) {
+                for (id, _) in ids {
+                    if wanted.remove(&id) {
+                        found.insert(id, place(doc, r));
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 struct Scan<'a> {
     doc: &'a Doc,
     limit: usize,
     scope: Scope,
+    live: bool,
+    ranked: BTreeSet<(Tier, u64)>,
 }
 
 impl Scan<'_> {
-    fn note(&mut self, id: u64, r: Ref, tier: Option<Tier>) -> Result<(), String> {
+    fn note(&mut self, id: u64, r: Ref, tier: Option<Tier>) -> Result<bool, String> {
         if !self.scope.names(id) {
             if self.scope.len() >= self.limit {
-                return Err(format!("asset_auth: saved place exceeds asset_limit of {} distinct static assets", self.limit));
+                if !self.live {
+                    return Err(format!("asset_auth: saved place exceeds asset_limit of {} distinct static assets", self.limit));
+                }
+                // Rank only on overflow. A later HUD or selected path displaces a lazy reference.
+                if !self.scope.limited {
+                    self.ranked.extend(self.scope.ids().map(|key| (self.scope.tier(key), key)));
+                    self.scope.limited = true;
+                }
+                let Some(&(last, key)) = self.ranked.last() else { return Ok(false) };
+                if tier.unwrap_or(Tier::Lazy) >= last {
+                    return Ok(false);
+                }
+                self.ranked.pop_last();
+                self.scope.assets.remove(&key);
+                self.scope.named.remove(&key);
+                self.scope.tiers.remove(&key);
+                self.scope.loose.remove(&key);
+                self.scope.conflicts.remove(&key);
             }
             self.scope.named.insert(id, place(self.doc, r));
+        }
+        if self.scope.limited {
+            self.ranked.remove(&(self.scope.tier(id), id));
         }
         if let Some(tier) = tier {
             let known = self.scope.tiers.entry(id).or_insert(tier);
             *known = (*known).min(tier);
         }
-        Ok(())
+        if self.scope.limited {
+            self.ranked.insert((self.scope.tier(id), id));
+        }
+        Ok(true)
     }
 
     fn typed(&mut self, id: u64, kind: Kind, r: Ref, tier: Option<Tier>) -> Result<(), String> {
-        self.note(id, r, tier)?;
+        if !self.note(id, r, tier)? {
+            return Ok(());
+        }
         self.scope.loose.remove(&id);
         match self.scope.assets.get(&id) {
             Some(&known) if known != kind => {
@@ -190,8 +296,7 @@ impl Scan<'_> {
     }
 
     fn loose(&mut self, id: u64, r: Ref, tier: Option<Tier>) -> Result<(), String> {
-        self.note(id, r, tier)?;
-        if !self.scope.assets.contains_key(&id) {
+        if self.note(id, r, tier)? && !self.scope.assets.contains_key(&id) {
             self.scope.loose.insert(id);
         }
         Ok(())
@@ -200,6 +305,14 @@ impl Scan<'_> {
 
 /// Every id the request may ask for, in the order of the place, with the tier of each.
 pub(super) fn scan(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
+    collect(doc, wanted, false)
+}
+
+pub(super) fn live(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
+    collect(doc, wanted, true)
+}
+
+fn collect(doc: &Doc, wanted: &Wanted, live: bool) -> Result<Scope, String> {
     let mut chosen = HashSet::new();
     for parts in wanted.paths {
         let reached = reach(doc, parts);
@@ -228,7 +341,7 @@ pub(super) fn scan(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
         }
     }
     let gui: HashSet<Ref> = doc.service("StarterGui").map(|top| doc.walk_descendants(top).collect()).unwrap_or_default();
-    let mut scan = Scan { doc, limit: wanted.limit, scope: Scope::default() };
+    let mut scan = Scan { doc, limit: wanted.limit, scope: Scope::default(), live, ranked: BTreeSet::new() };
     scan.scope.chosen.instances = chosen.len();
     scan.scope.chosen.followed = followed.len();
     for r in doc.walk_descendants(doc.root()) {
@@ -243,15 +356,11 @@ pub(super) fn scan(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
         }
         for (name, value) in instance.properties.iter() {
             let name = name.as_str();
-            if let Some(kind) = Kind::property(class, name) {
-                let text = match value {
-                    Variant::ContentId(id) => id.as_str(),
-                    Variant::Content(content) => content.as_uri().unwrap_or_default(),
-                    Variant::String(text) => text,
-                    _ => continue,
-                };
-                if let Some(id) = numeric_id(text) {
-                    scan.typed(id, kind, r, tier)?;
+            if let Some(ids) = content_ids(class, name, value) {
+                for (id, kind) in ids {
+                    if id != 0 {
+                        scan.typed(id, kind, r, tier)?;
+                    }
                 }
                 continue;
             }
@@ -654,6 +763,75 @@ mod tests {
         assert!(!reached.contains(&folder));
         assert!(requires(&doc, script, &"-".repeat(MAX_SOURCE + 1)).is_empty());
         assert!(requires(&doc, script, "require(script.Parent.Parent.Parent.Parent.A)").is_empty());
+    }
+
+    #[test]
+    fn live_overflow_keeps_paths_then_visible_and_seed_still_fails_closed() {
+        let mut doc = empty();
+        let top = doc.root();
+        with(&mut doc, top, "Sound", "Sound", "SoundId", "rbxassetid://1");
+        with(&mut doc, top, "ImageLabel", "Hud", "Image", "rbxassetid://2");
+        with(&mut doc, top, "MeshPart", "Focus", "MeshId", "rbxassetid://3");
+        let paths = [vec!["Focus".into()]];
+        let mut wanted = Wanted { paths: &paths, whole: false, follow: false, limit: 2 };
+        assert!(scan(&doc, &wanted).is_err());
+        let scope = live(&doc, &wanted).unwrap();
+        assert!(scope.limited);
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [2, 3]);
+        wanted.limit = 1;
+        assert_eq!(live(&doc, &wanted).unwrap().ids().collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn metadata_and_video_never_spend_the_scene_budget_even_under_chosen_paths() {
+        let mut doc = empty();
+        let top = doc.root();
+        let folder = add(&mut doc, top, "Folder", "Chosen");
+        for (class, key, id) in [("PackageLink", "PackageId", 1), ("Script", "LinkedSource", 2),
+                                 ("VideoFrame", "Video", 3), ("ImageLabel", "Image", 4)] {
+            with(&mut doc, folder, class, class, key, &format!("rbxassetid://{id}"));
+        }
+        let scope = scan(&doc, &Wanted {
+            paths: &[vec!["Chosen".into()]], whole: true, follow: false, limit: 1,
+        }).unwrap();
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [4]);
+        assert_eq!(scope.assets[&4], Kind::Texture);
+    }
+
+    #[test]
+    fn reflected_content_covers_legacy_ids_faces_and_materials() {
+        let mut doc = empty();
+        let top = doc.root();
+        for (class, property, id) in [
+            ("UnionOperation", "AssetId", 1), ("Shirt", "ShirtTemplate", 2),
+            ("Pants", "PantsTemplate", 3), ("ShirtGraphic", "Graphic", 4),
+            ("FileMesh", "MeshId", 5), ("FileMesh", "TextureId", 6),
+            ("ImageButton", "HoverImage", 7), ("ScrollingFrame", "TopImage", 8),
+        ] {
+            with(&mut doc, top, class, class, property, &format!("rbxassetid://{id}"));
+        }
+        doc.insert_builder(InstanceBuilder::new("CharacterMesh")
+            .with_property("MeshId", Variant::Int64(9))
+            .with_property("BaseTextureId", Variant::Int64(10))
+            .with_property("OverlayTextureId", Variant::Int64(11)), top);
+        let mut font = rbx_types::Font::regular("rbxassetid://12");
+        font.cached_face_id = Some("rbxassetid://13".into());
+        doc.insert_builder(InstanceBuilder::new("TextLabel").with_property("FontFace", Variant::Font(font)), top);
+        doc.insert_builder(InstanceBuilder::new("IntValue").with_property("Value", Variant::Int64(14)), top);
+        let (material, pack) = kiu_render::material::TEXTURE_PACKS[0];
+        doc.insert_builder(InstanceBuilder::new("Part").with_name("Floor")
+            .with_property("Material", Variant::Enum(rbx_types::Enum::from_u32(material))), top);
+        let scope = found(&doc, &[], false, false).unwrap();
+        assert_eq!(scope.assets[&1], Kind::Union);
+        for id in [2, 3, 4, 6, 7, 8, 10, 11] {
+            assert_eq!(scope.assets[&id], Kind::Texture);
+        }
+        assert_eq!((scope.assets[&5], scope.assets[&9]), (Kind::Mesh, Kind::Mesh));
+        assert_eq!((scope.assets[&12], scope.assets[&13]), (Kind::FontFamily, Kind::FontFace));
+        assert_eq!((scope.assets[&pack], scope.named[&pack].as_str()), (Kind::TexturePack, "Floor"));
+        assert!(!scope.names(14));
+        with(&mut doc, top, "ImageLabel", "Bad", "Image", "rbxassetid://15?extra");
+        assert!(!found(&doc, &[], true, false).unwrap().names(15));
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub(in super::super) struct Network {
     dir: Option<Arc<Directory>>,
     next: AtomicUsize,
     pause: Mutex<Instant>,
+    consecutive: AtomicUsize,
     pub(in super::super) limited: AtomicUsize,
 }
 
@@ -51,11 +52,20 @@ impl Network {
     pub(super) fn new(dir: Option<Arc<Directory>>) -> Self {
         Self {
             dir, next: AtomicUsize::new(std::process::id() as usize / 4),
-            pause: Mutex::new(Instant::now()), limited: AtomicUsize::new(0),
+            pause: Mutex::new(Instant::now()), limited: AtomicUsize::new(0), consecutive: AtomicUsize::new(0),
         }
     }
 
+    #[cfg(test)]
     pub(in super::super) fn turn(&self, until: Instant) -> Checked<Permit> {
+        self.acquire(until, true)
+    }
+
+    pub(in super::super) fn cooldown(&self) -> Duration {
+        held(&self.pause).saturating_duration_since(Instant::now())
+    }
+
+    pub(in super::super) fn acquire(&self, until: Instant, wait: bool) -> Checked<Permit> {
         let mut index = self.next.fetch_add(1, Ordering::Relaxed);
         let mut polls = 0u64;
         loop {
@@ -65,7 +75,7 @@ impl Network {
             }
             let delay = held(&self.pause).saturating_duration_since(now);
             if !delay.is_zero() {
-                if delay >= until - now {
+                if !wait || delay >= until - now {
                     return Err(LIMITED);
                 }
                 std::thread::sleep(delay);
@@ -82,11 +92,17 @@ impl Network {
                     self.defer(delay);
                     continue;
                 }
-            } else if LOCAL.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < WORKERS).then_some(n + 1)).is_ok() {
+            } else if LOCAL.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < WORKERS).then_some(n + 1)).is_ok() {
                 return Ok(Permit { slot: None });
             }
             index = index.wrapping_add(1);
             polls += 1;
+            if !wait {
+                if polls >= WORKERS as u64 {
+                    return Err(BUSY);
+                }
+                continue;
+            }
             if polls % 2 == 0 {
                 let backoff = Duration::from_millis((polls * 2).min(45) + slot as u64);
                 std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));
@@ -99,10 +115,35 @@ impl Network {
         *next = (*next).max(Instant::now() + delay);
     }
 
-    pub(in super::super) fn throttle(&self, delay: Duration, until: Instant) -> Checked<()> {
+    pub(in super::super) fn success(&self) {
+        self.consecutive.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn streak(&self) -> usize {
+        self.consecutive.load(Ordering::Relaxed)
+    }
+
+    fn backoff(&self, pace: Duration) -> Duration {
+        let streak = self.consecutive.fetch_add(1, Ordering::Relaxed).min(4);
+        (pace * (1u32 << streak)).min(MAX_PAUSE)
+    }
+
+    pub(in super::super) fn throttle(&self, pace: Duration, until: Instant) -> Checked<()> {
         self.limited.fetch_add(1, Ordering::Relaxed);
-        let delay = delay.min(MAX_PAUSE);
-        self.defer(delay);
+        let delay = {
+            let mut pause = held(&self.pause);
+            let now = Instant::now();
+            let pace = pace.min(MAX_PAUSE);
+            if *pause > now {
+                // Several in-flight requests may observe the same service limit.
+                *pause = (*pause).max(now + pace);
+                return Ok(());
+            }
+            let delay = self.backoff(pace);
+            *pause = now + delay;
+            delay
+        };
         let Some(dir) = &self.dir else { return Ok(()) };
         let _guard = lock(dir, &dir.path.join("http.lock"), until, Duration::from_millis(500))?.ok_or(BUSY)?;
         if pending(dir)? >= delay {
@@ -118,5 +159,35 @@ impl Network {
         drop(file);
         dir.replace(&tmp, &dir.path.join("http.pause")).map_err(|_| IO)
     }
+}
+
+#[test]
+fn concurrent_rate_limits_extend_one_pause_and_advance_only_one_step() {
+    let network = Network::new(None);
+    let pace = Duration::from_secs(5);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| network.throttle(pace, Instant::now() + MAX_PAUSE).unwrap());
+        }
+    });
+    assert_eq!(network.limited.load(Ordering::Relaxed), 8);
+    assert_eq!(network.streak(), 1);
+    assert!(network.cooldown() <= pace);
+    let next = Instant::now();
+    *held(&network.pause) = next;
+    network.throttle(pace, next + MAX_PAUSE).unwrap();
+    assert_eq!(network.streak(), 2);
+    assert!(*held(&network.pause) >= next + pace * 2);
+}
+
+#[test]
+fn consecutive_service_limits_back_off_across_calls_until_success() {
+    let network = Network::new(None);
+    let pace = Duration::from_secs(1);
+    for factor in [1, 2, 4, 8, 16, 16] {
+        assert_eq!(network.backoff(pace), pace * factor);
+    }
+    network.success();
+    assert_eq!(network.backoff(pace), pace);
 }
 

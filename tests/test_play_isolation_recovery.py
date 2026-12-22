@@ -216,6 +216,14 @@ class SavedContent(Case):
             row.update(self.changes)
         return row
 
+    def test_a_clock_that_has_not_moved_never_asks_for_more_than_the_limit(self):
+        limit = rbxl.REQUEST_SECONDS
+        now = next(t for t in (904 + n / 1000 for n in range(limit * 1000)) if t + limit - t > limit)
+        (self.files / "A.luau").write_bytes(self.source.encode())
+        with mock.patch.object(saved_content, "time", mock.Mock(wraps=saved_content.time, monotonic=lambda: now)):
+            code, reply = self.command("studio-saved", "--place", "demo", "--path", "Workspace/A.luau")
+        self.assertEqual((code, [s["contained"] for s in reply["scripts"]]), (0, [True]))
+
     def test_verify_only_selected_local_files_and_one_immutable_version(self):
         (self.files / "A.luau").write_bytes(self.source.encode())
         (self.files / "B.luau").write_bytes(b"changed")

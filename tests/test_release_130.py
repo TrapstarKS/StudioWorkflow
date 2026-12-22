@@ -24,7 +24,9 @@ from studioworkflow import (__main__ as cli, __version__, code_identity, mcp, pa
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_DATA = ("observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md")
+SKILL_PAGES = ("assets", "edit", "instances", "performance", "play", "recovery", "save", "studio")
+PACKAGE_DATA = ("observer.luau", "package_apply.luau", "studio_instances.luau", "skill/SKILL.md", "claude/setup.md",
+                *(f"skill/pages/{name}.md" for name in SKILL_PAGES))
 PACKAGE_SOURCES = (
     "studioworkflow/__init__.py", "studioworkflow/__main__.py",
     "studioworkflow/bridge.py", "studioworkflow/bridge_recovery.py",
@@ -39,7 +41,7 @@ SDIST_GUIDES = (
     "docs/studio.md", "docs/mcp.md", "docs/play-test.md", "docs/api-diagnostics.md",
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
     "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
-    "docs/release-1.6.0.md", "docs/release-1.6.1.md",
+    "docs/release-1.6.0.md", "docs/release-1.6.1.md", "docs/release-1.7.0.md",
 )
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
@@ -79,11 +81,32 @@ class ReleaseContractTest(unittest.TestCase):
         self.assertIn("studioworkflow*", config["tool"]["setuptools"]["packages"]["find"]["include"])
         data = config["tool"]["setuptools"]["package-data"]["studioworkflow"]
         self.assertCountEqual(data, PACKAGE_DATA)
+        # A resource that is not declared works in the checkout and is missing from the wheel.
+        resources = {path for path in source_paths("studioworkflow/**/*")
+                     if not path.endswith(".py") and "/__pycache__/" not in path}
+        self.assertEqual(resources, {f"studioworkflow/{name}" for name in PACKAGE_DATA})
         for resource in ("skill/SKILL.md", "claude/setup.md"):
             self.assertIn("asset_auth", (ROOT / "studioworkflow" / resource).read_text(encoding="utf-8"))
 
+    def test_the_skill_has_a_short_core_and_every_page_is_linked_and_shipped(self):
+        folder = ROOT / "studioworkflow/skill"
+        core = (folder / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(core.encode("utf-8")), 8192)
+        self.assertCountEqual([page.stem for page in (folder / "pages").iterdir()], SKILL_PAGES)
+        links = r"\]\(([\w/]+\.md)?(?:#([\w-]+))?\)"
+        self.assertCountEqual({name for name, _ in re.findall(links, core) if name},
+                              [f"pages/{name}.md" for name in SKILL_PAGES])
+        for page in (folder / "pages").iterdir():
+            text = page.read_text(encoding="utf-8")
+            for name, anchor in re.findall(links, text):
+                with self.subTest(page=page.name, link=name, anchor=anchor):
+                    target = (page.parent / name).read_text(encoding="utf-8") if name else text
+                    headings = {re.sub(r"[^\w -]", "", heading).strip().lower().replace(" ", "-")
+                                for heading in re.findall(r"(?m)^#+ (.+)$", target)}
+                    self.assertTrue(not anchor or anchor in headings)
+
     def test_native_packages_and_plugin_match_the_release_without_a_protocol_bump(self):
-        for crate in ("tc", "tools"):
+        for crate in ("tc", "tools", *(("core",) if (ROOT / "core").is_dir() else ())):
             with self.subTest(crate=crate):
                 with (ROOT / crate / "Cargo.toml").open("rb") as stream:
                     package = tomllib.load(stream)["package"]
@@ -98,7 +121,15 @@ class ReleaseContractTest(unittest.TestCase):
         plugin = (ROOT / "studioworkflow/observer.luau").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'(?m)^local pluginVersion = "([^"]+)"$', plugin), [__version__])
         self.assertIn("plugin_version = pluginVersion", plugin)
-        self.assertEqual(re.findall(r"protocol_version\s*=\s*(\d+)", plugin), ["3", "3"])
+        self.assertEqual(len(re.findall(r"\bprotocol_version\b", plugin)), 3)
+        post = re.findall(r"(?ms)^local function post\(.*?^end$", plugin)
+        self.assertEqual(len(post), 1)
+        self.assertRegex(post[0], r"(?m)^\s*payload\.protocol_version\s*=\s*3\s*$")
+        for endpoint in ("/poll", "/disconnect"):
+            with self.subTest(endpoint=endpoint):
+                payloads = re.findall(r'httpRequest\("' + re.escape(endpoint) + r'",\s*\{([^{}]*)\}', plugin)
+                self.assertEqual(len(payloads), 1)
+                self.assertRegex(payloads[0], r"(?m)^\s*protocol_version\s*=\s*3,\s*$")
 
     def test_play_guide_examples_match_both_hosts(self):
         guide = (ROOT / "docs/play-test.md").read_text(encoding="utf-8")
@@ -176,6 +207,7 @@ class ReleaseContractTest(unittest.TestCase):
             members = archive.getmembers()
             sources = set(SDIST_SOURCES) | package_sources() | source_paths(
                 "tests/test*.py", "tc/src/*.rs", "tc/src/replication/*.rs", "tools/src/bin/*.rs",
+                "core/Cargo.*", "core/src/**/*",
                 "tests/fixtures/api_parity/*.luau", "tests/fixtures/replication/*.luau",
             )
             for source in sorted(sources):
@@ -554,7 +586,7 @@ class ReleaseContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Cannot reuse " + re.escape(name)):
                         prebuilt.selected(old.target)
 
-    def test_161_rejects_160_archive_and_each_binary_in_both_channels(self):
+    def test_current_version_rejects_160_archive_and_each_binary_in_both_channels(self):
         old = prebuilt.WINDOWS_160
         target = old.target
         files = {name: hashlib.sha256(b"fixture:" + name.encode()).hexdigest() for name in old.names}
@@ -572,11 +604,11 @@ class ReleaseContractTest(unittest.TestCase):
                 path.write_bytes(data)
                 return {prebuilt.MANIFEST_ENV: str(path), prebuilt.PIN_ENV: hashlib.sha256(data).hexdigest()}
 
-            valid = prebuilt.Manifest("1.6.1", target, archive, files)
+            valid = prebuilt.Manifest(__version__, target, archive, files)
             with mock.patch.dict(os.environ, approve_local(valid)):
                 self.assertEqual(prebuilt.selected(target), valid)
             for digest, members, message in cases:
-                candidate = prebuilt.Manifest("1.6.1", target, digest, members)
+                candidate = prebuilt.Manifest(__version__, target, digest, members)
                 with (self.subTest(channel="local", case=message),
                       mock.patch.dict(os.environ, approve_local(candidate)),
                       self.assertRaisesRegex(ValueError, message)):

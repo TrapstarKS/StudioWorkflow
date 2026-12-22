@@ -1,8 +1,8 @@
-//! Fixed-size workspace cache. Every lookup requires a grant from this run.
+//! Fixed-size workspace cache. Every lookup requires a current grant.
 #[path = "asset_broker.rs"]
 mod broker;
 pub(super) use broker::Permit;
-use super::{Checked, INVALID, Kind, MAX_BYTES, TIMEOUT, held};
+use super::{Checked, INVALID, Kind, LARGE_BYTES, MAX_BYTES, TIMEOUT, held};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{ErrorKind, Read, Write};
@@ -20,10 +20,10 @@ const LOCKS: usize = 256;
 pub(super) const BUSY: &str = "asset_auth: busy private cache slot";
 // (largest payload, slots), for the 16384 assets one place may name. Slot counts are multiples of
 // LOCKS, so every probe of a key shares its lock. A file is as large as its payload, so the bound
-// (about 6.6 GiB if every slot were full) is far above what a place uses.
-const TIERS: [(usize, usize); 5] = [
+// (about 10.6 GiB if every slot were full) is far above what a place uses.
+const TIERS: [(usize, usize); 6] = [
     (16 * 1024, 8192), (64 * 1024, 8192), (256 * 1024, 8192),
-    (1024 * 1024, 2048), (MAX_BYTES, 512),
+    (1024 * 1024, 2048), (MAX_BYTES, 512), (LARGE_BYTES, 256),
 ];
 // v1 keyed entries by file path and CDN host, and is left untouched.
 const FOLDER: &str = "private-play-assets-v2";
@@ -211,6 +211,7 @@ pub(super) struct Cache {
     dir: Option<Arc<Directory>>,
     pub(super) network: broker::Network,
     wrote: AtomicBool,
+    closed: AtomicBool,
     scope: blake3::Hasher,
     seed: bool,
     policy: Policy,
@@ -259,6 +260,7 @@ impl Cache {
             Self {
                 network: broker::Network::new(dir.clone()),
                 dir, scope, seed: false, policy: Policy::Use, wrote: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
                 known: Mutex::new(BTreeMap::new()), limit: DISK_BYTES,
             }
         };
@@ -269,6 +271,7 @@ impl Cache {
             return Err(UNSAFE);
         }
         let dir = state.join(FOLDER);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -284,6 +287,10 @@ impl Cache {
         Ok(made(Some(Directory::pin(dir)?)))
     }
 
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
     pub(super) fn with(mut self, policy: Policy) -> Self {
         if policy == Policy::Off {
             self.dir = None;
@@ -295,6 +302,15 @@ impl Cache {
     /// Whether what is downloaded stays for a later request.
     pub(super) fn keeps(&self) -> bool {
         self.dir.is_some()
+    }
+
+    pub(super) fn permission_scope(&self) -> Option<blake3::Hash> {
+        if self.seed || self.policy != Policy::Use {
+            return None;
+        }
+        let mut scope = self.scope.clone();
+        scope.update(self.dir.as_ref()?.path.as_os_str().as_encoded_bytes());
+        Some(scope.finalize())
     }
 
     pub(super) fn label(&self) -> &'static str {
@@ -367,7 +383,7 @@ impl Cache {
     fn key(&self, id: u64, kind: Kind, content: &str) -> blake3::Hash {
         let mut key = self.scope.clone();
         key.update(&id.to_le_bytes());
-        key.update(&kind.target().2.to_le_bytes());
+        key.update(&(kind as u64).to_le_bytes());
         key.update(content.as_bytes());
         key.finalize()
     }
@@ -440,8 +456,15 @@ impl Cache {
         if Instant::now() >= deadline {
             return Err(TIMEOUT);
         }
-        if !kind.valid_download(&bytes) {
+        let valid = kind.validate_before(&bytes, Some(deadline));
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
+        if !valid {
             return Err(INVALID);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(super::CHANNEL);
         }
         if guard.is_some() && let Some(dir) = &self.dir {
             let tier = TIERS.iter().position(|&(limit, _)| bytes.len() <= limit).ok_or(INVALID)?;
@@ -753,8 +776,10 @@ mod tests {
 
     #[test]
     fn every_slot_count_keeps_the_probes_of_a_key_under_one_lock() {
+        assert_eq!(TIERS[5], (16 * 1024 * 1024, LOCKS));
+        assert!(TIERS[..5].iter().all(|&(limit, _)| limit <= MAX_BYTES));
         for (limit, count) in TIERS {
-            assert!(count % LOCKS == 0 && count <= usize::from(u16::MAX) + 1 && limit <= MAX_BYTES);
+            assert!(count % LOCKS == 0 && count <= usize::from(u16::MAX) + 1 && limit <= LARGE_BYTES);
         }
         assert!(TIERS.iter().map(|tier| tier.1).sum::<usize>() >= 16384);
     }

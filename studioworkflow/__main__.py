@@ -846,6 +846,8 @@ def workspace_command(args, resources, read_only, waiting):
             raise ValueError("Operation timeout must be a finite nonnegative number")
         from . import edit_owner
         owner = edit_owner.read(workspace, args.place)
+        if not owner.ready and not args.force and owner.state != "unverified":
+            return workspace.defer_apply(args.place, args.path)
         if not owner.ready or owner.read_only:
             raise ValueError(edit_owner.WAIT)
         result = workspace.queue_apply(args.place, args.path, force=args.force)
