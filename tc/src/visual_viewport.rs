@@ -1058,7 +1058,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_red_cube_is_drawn_into_the_frame_s_texture() {
-        let Some((device, queue)) = kiu_render::headless_device() else { return };
+        let (device, queue) = kiu_render::headless_device().expect("a GPU adapter");
         let root_dir = ViewportDir::new();
         let cache = &root_dir.0;
         let meshes = kiu_mesh::MeshStore::new(cache.join("meshes"));
