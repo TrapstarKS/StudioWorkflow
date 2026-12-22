@@ -228,7 +228,31 @@ from pathlib import Path
 __path__ = [{str(PROJECT / 'studioworkflow')!r}]
 __file__ = str(Path(__path__[0]) / '__init__.py')
 exec(Path(__file__).read_bytes())
-from . import bridge
+from . import bridge, studio
+
+class _FakeStudio:
+    def __init__(self, command, timeout):
+        self.process = self
+        self.closed = self.failure = False
+
+    def __enter__(self):
+        return self
+
+    def poll(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+    def request(self, method, params):
+        if method == 'tools/list':
+            return dict(tools=[])
+        if params['name'] == 'disconnect':
+            raise OSError()
+        return dict(structuredContent=params['arguments'], content=[])
+
+studio.StudioMCP = _FakeStudio
+studio.studio_mcp_command = lambda: ['mock']
 
 _original = bridge.Workspace.try_receive
 

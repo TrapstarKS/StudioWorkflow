@@ -106,11 +106,12 @@ impl Worker {
 
     pub fn start_maintenance(&self) -> Result<()> {
         let active: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE heartbeat>0)
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE heartbeat>?)
              OR EXISTS(SELECT 1 FROM operations WHERE state IN ('queued','delivered','uncertain'))
-             OR EXISTS(SELECT 1 FROM autosync WHERE state='waiting')", [], |r| r.get(0),
+             OR EXISTS(SELECT 1 FROM autosync WHERE state='waiting')",
+            [database::now() - self.init["timeout"].as_f64().unwrap_or(20.0)], |r| r.get(0),
         )?;
-        if active && self.pool.call(&self.root, &json!({"action":"start"}))?.0 != 200 {
+        if active && self.pool.call(&self.root, &json!({"action":"start","binding":self.init}))?.0 != 200 {
             return Err("Cannot initialize workspace maintenance".into());
         }
         Ok(())
@@ -122,14 +123,17 @@ impl Worker {
         let mut console = self.console.take().unwrap();
         let thread = std::thread::spawn(move || {
             let occupied = AtomicBool::new(false);
+            let stopping = AtomicBool::new(false);
             let (fallback, mut compat) = mpsc::channel::<Message>(32);
             let (logs, mut batches) = mpsc::channel::<Message>(32);
             let (pool, root, config) = (self.pool.clone(), self.root.clone(), self.init.clone());
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    while let Some(job) = compat.blocking_recv() {
+                    while let Some(mut job) = compat.blocking_recv() {
+                        if stopping.load(Ordering::Acquire) { break; }
                         if job.response.is_closed() { continue; }
                         occupied.store(true, Ordering::Release);
+                        job.request["binding"] = config.clone();
                         let reply = pool.call(&root, &job.request).unwrap_or_else(|_| {
                             error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
                         });
@@ -139,6 +143,7 @@ impl Worker {
                 });
                 scope.spawn(|| {
                     while let Some(job) = batches.blocking_recv() {
+                        if stopping.load(Ordering::Acquire) { break; }
                         let reply = database::console(&mut console, &config, &job.request["payload"])
                             .unwrap_or_else(|_| error(500, "Console transaction failed"));
                         let _ = job.response.send(reply);
@@ -155,7 +160,7 @@ impl Worker {
                     let plugin = heartbeat && self.tracks_studio
                         && !job.request["payload"]["session"].as_str().is_some_and(|s| s.starts_with("tc"));
                     let available = !occupied.load(Ordering::Acquire) && fallback.capacity() == 32;
-                    let result = if plugin && available {
+                    let result = if plugin {
                         // Keep the socket-to-Studio binding and its registry fresh.
                         Ok(None)
                     } else {
@@ -180,9 +185,11 @@ impl Worker {
                     };
                     let _ = job.response.send(reply);
                 }
+                stopping.store(true, Ordering::Release);
                 drop(fallback);
                 drop(logs);
             });
+            drop(self);
             let _ = stopped.send(());
         });
         (Client(tx), thread, done)

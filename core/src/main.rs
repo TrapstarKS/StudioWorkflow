@@ -8,6 +8,7 @@ mod worker;
 
 use std::error::Error;
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -55,6 +56,18 @@ impl Options {
             stop_on_eof,
         })
     }
+}
+
+fn monitor_eof(enabled: bool) -> tokio::sync::oneshot::Receiver<()> {
+    let (end, eof) = tokio::sync::oneshot::channel();
+    if enabled {
+        std::thread::spawn(move || {
+            let mut buffer = [0; 512];
+            while let Ok(1..) = io::stdin().read(&mut buffer) {}
+            let _ = end.send(());
+        });
+    }
+    eof
 }
 
 fn main() -> Result<()> {

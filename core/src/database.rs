@@ -30,6 +30,13 @@ pub fn install(db: &mut Connection, init: &Value) -> Result<()> {
                          [table], |r| r.get::<_, bool>(0))? {
             continue;
         }
+        if table == "sessions" {
+            tx.execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS core_sessions_invalidation AFTER UPDATE OF expected ON sessions
+                 WHEN OLD.expected>=0 AND NEW.expected<0
+                 BEGIN UPDATE core_counts SET revision=revision+1,generation=generation+1 WHERE place=NEW.place; END;"
+            )?;
+        }
         let wake = matches!(table, "operations" | "package_exports" | "outbound_control" | "sessions");
         for action in ["INSERT", "UPDATE", "DELETE"] {
             let row = if action == "DELETE" { "OLD" } else { "NEW" };

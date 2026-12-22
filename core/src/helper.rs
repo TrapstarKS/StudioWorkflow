@@ -9,7 +9,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-type Replies = Arc<Mutex<HashMap<u64, mpsc::Sender<Reply>>>>;
+#[derive(Default)]
+struct Pending {
+    closed: bool,
+    replies: HashMap<u64, mpsc::Sender<Reply>>,
+}
+
+type Replies = Arc<Mutex<Pending>>;
 
 struct Helper {
     child: Child,
@@ -72,12 +78,14 @@ impl Helper {
                 let Ok(mut response) = serde_json::from_str::<Value>(&line) else { break };
                 let (Some(id), Some(status @ 200..=599)) =
                     (response["id"].as_u64(), response["status"].as_u64()) else { break };
-                if let Some(tx) = replies.lock().unwrap().remove(&id) {
+                if let Some(tx) = replies.lock().unwrap().replies.remove(&id) {
                     let _ = tx.send((status as u16, response["body"].take()));
                 }
                 line.clear();
             }
-            replies.lock().unwrap().clear();
+            let mut state = replies.lock().unwrap();
+            state.closed = true;
+            state.replies.clear();
         });
         Ok(Self {
             child, requests: Some(tx), pending, roots: HashSet::new(), last: Instant::now(), next: 0,
@@ -90,11 +98,16 @@ impl Helper {
         let (tx, rx) = mpsc::channel();
         let mut packet = serde_json::to_vec(&json!({"root":root,"id":self.next,"request":request}))?;
         packet.push(b'\n');
-        self.pending.lock().unwrap().insert(self.next, tx);
+        let mut state = self.pending.lock().unwrap();
+        if state.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        state.replies.insert(self.next, tx);
         if self.requests.as_ref().unwrap().try_send(packet).is_err() {
-            self.pending.lock().unwrap().remove(&self.next);
+            state.replies.remove(&self.next);
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        drop(state);
         if !root.as_os_str().is_empty() {
             if request["action"] == "close" {
                 self.roots.remove(root);
@@ -121,7 +134,7 @@ impl Pool {
         let (rx, generation) = {
             let mut state = self.process.lock().unwrap();
             if let Some(helper) = state.as_mut() {
-                if helper.child.try_wait()?.is_some() {
+                if helper.child.try_wait()?.is_some() || helper.pending.lock().unwrap().closed {
                     state.take();
                 }
             }
@@ -166,7 +179,7 @@ impl Pool {
             state.take();
             return;
         }
-        if h.last.elapsed() < Duration::from_secs(60) || !h.pending.lock().unwrap().is_empty() {
+        if h.last.elapsed() < Duration::from_secs(60) || !h.pending.lock().unwrap().replies.is_empty() {
             return;
         }
         let Ok(rx) = h.enqueue(Path::new(""), &json!({"action":"idle"})) else { return };

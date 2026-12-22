@@ -71,6 +71,15 @@ class Selection(Fixture):
             supervisor.run(self.ws)
             self.assertEqual(supervisor.core_status(self.ws)["failures"], 0)
 
+    def test_occupied_helper_prevents_takeover_after_daemon_exit(self):
+        with (self.ws.state / "core-helper.lock").open("a+b") as owner:
+            bridge.lock_file(owner, blocking=False)
+            with self.assertRaises(BlockingIOError):
+                supervisor._transition(self.ws, "rust", 0)
+        self.assertEqual(supervisor.core_status(self.ws)["core"], "python")
+        supervisor._transition(self.ws, "rust", 0)
+        self.assertEqual(supervisor.core_status(self.ws)["core"], "rust")
+
     def test_rapid_crashes_count_even_if_registration_succeeded(self):
         with patch.object(supervisor, "_register") as register, patch.object(supervisor, "_run_python") as python:
             for _ in range(3):
@@ -199,8 +208,8 @@ class Daemon(Fixture):
 
         def start(folder):
             child = subprocess.Popen([CORE, "daemon", "--root", str(folder), "--python", sys.executable,
-                                      "--package", str(self.package), "--no-recovery"],
-                                     cwd=PROJECT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+                                      "--package", str(self.package), "--no-recovery", "--stop-on-eof"],
+                                     cwd=PROJECT, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
             self.children.append(child)
             return child
 
@@ -215,9 +224,13 @@ class Daemon(Fixture):
                     self.stop(ws)
         finally:
             for child in self.children:
-                if child.poll() is None:
-                    child.terminate()
-                child.wait(timeout=8)
+                child.stdin.close()
+                try:
+                    self.assertEqual(child.wait(timeout=8), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
 
     def stop(self, ws):
         supervisor.request_stop(ws.state / "supervisor.stop", ws.config["installation_id"])
@@ -252,6 +265,7 @@ class Daemon(Fixture):
         self.assertEqual(self.http(second)[1]["core"], "rust")
         collision = self.workspace("collision")
         collision.config["port"] = self.ws.config["port"]
+        (collision.root / "studio-workflow.json").write_text(json.dumps(collision.config), encoding="utf-8")
         with self.assertRaises(supervisor.StartupError):
             supervisor._register(collision)
         self.assertFalse(bridge_ports.bridge_locked(collision))
@@ -260,6 +274,44 @@ class Daemon(Fixture):
         self.assertEqual(self.http(second)[0], 200)
         self.assertEqual(first, self.register(self.ws))
         self.assertEqual(self.start.call_count, 1)
+
+    def test_lazy_helper_rejects_a_changed_place_binding(self):
+        self.register(self.ws)
+        path = self.ws.root / "studio-workflow.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["places"]["main"]["place_id"] = 2
+        path.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(self.http(self.ws, "/health?status=0")[0], 200)
+        self.assertEqual(self.http(self.ws)[0], 409)
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
+
+    def test_shared_studio_requires_a_target_and_fences_stale_clients(self):
+        self.enterContext(patch("studioworkflow.studio.studio_mcp_command", return_value=None))
+        other = self.workspace("other")
+        self.register(self.ws)
+        self.register(other)
+        with supervisor.studio_proxy(self.ws) as first, supervisor.studio_proxy(other) as second:
+            self.assertEqual(first._generation, second._generation)
+            self.assertEqual(first.call_tool("read", {"studio_id": "one"}), {"studio_id": "one"})
+            self.assertEqual(second.call_tool("read", {"studio_id": "two"}), {"studio_id": "two"})
+            with supervisor.studio_proxy(self.ws) as bad:
+                with self.assertRaises(RuntimeError):
+                    bad.call_tool("read", {})
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                first.call_tool("disconnect", {"studio_id": "one"})
+            with supervisor.studio_proxy(self.ws) as replacement:
+                self.assertNotEqual(second._generation, replacement._generation)
+                with self.assertRaisesRegex(RuntimeError, "session changed"):
+                    second.request("tools/list", {})
+                self.assertEqual(replacement.request("tools/list", {}), {"tools": []})
+
+    def test_delayed_registration_cannot_steal_a_python_workspace(self):
+        supervisor._transition(self.ws, "python", 3, "rust_fallback")
+        with self.assertRaises(supervisor.StartupError):
+            supervisor._register(self.ws)
+        self.assertFalse(bridge_ports.bridge_locked(self.ws))
+        self.assertEqual(supervisor.core_status(self.ws)["core"], "python")
 
     def test_helper_exit_keeps_both_listeners_and_new_requests_can_start_a_helper(self):
         other = self.workspace("other")

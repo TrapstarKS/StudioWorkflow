@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time::{timeout, Instant};
 
 type Signature = Hmac<Sha256>;
@@ -22,6 +22,7 @@ const MAX_CONTROL: usize = 8 * 1024 * 1024;
 pub struct Registration {
     pub init: Value,
     pub ready: oneshot::Sender<()>,
+    pub shutdown: watch::Receiver<bool>,
 }
 
 pub fn acquire(path: &Path) -> io::Result<File> {
@@ -74,6 +75,7 @@ struct Daemon {
     pool: Pool,
     workspaces: Arc<AtomicUsize>,
     slots: Arc<Semaphore>,
+    shutdown: watch::Sender<bool>,
 }
 
 struct Reservation(Arc<AtomicUsize>);
@@ -96,7 +98,9 @@ impl Daemon {
         options.root = root;
         options.stop_on_eof = false;
         let (ready, waiting) = oneshot::channel();
-        let registration = Registration { init: data["init"].take(), ready };
+        let registration = Registration {
+            init: data["init"].take(), ready, shutdown: self.shutdown.subscribe(),
+        };
         let pool = self.pool.clone();
         self.workspaces.fetch_add(1, Ordering::Relaxed);
         let reservation = Reservation(self.workspaces.clone());
@@ -137,7 +141,7 @@ impl Daemon {
         mac
     }
 
-    async fn authenticate(&self, stream: &mut TcpStream) -> io::Result<Value> {
+    async fn authenticate(&self, stream: &mut TcpStream) -> io::Result<(Value, Signature)> {
         let mut client = [0; 32];
         let mut server = [0; 32];
         stream.read_exact(&mut client).await?;
@@ -156,16 +160,19 @@ impl Daemon {
         let mut mac = self.sign(b"client", &client, &server);
         mac.update(&body);
         mac.verify_slice(&signature).map_err(|_| io::ErrorKind::PermissionDenied)?;
-        Ok(serde_json::from_slice(&body)?)
+        Ok((serde_json::from_slice(&body)?, self.sign(b"reply", &client, &server)))
     }
 
     async fn connection(&self, mut stream: TcpStream) {
         let _ = stream.set_nodelay(true);
-        let Ok(Ok(request)) = timeout(Duration::from_secs(5), self.authenticate(&mut stream)).await else {
+        let Ok(Ok((request, mut mac))) = timeout(Duration::from_secs(5), self.authenticate(&mut stream)).await else {
             return;
         };
         let response = self.dispatch(request).await.to_string();
+        mac.update(response.as_bytes());
+        let proof = mac.finalize().into_bytes();
         let _ = timeout(Duration::from_secs(5), async {
+            stream.write_all(&proof).await?;
             stream.write_u32(response.len() as u32).await?;
             stream.write_all(response.as_bytes()).await
         }).await;
@@ -183,11 +190,22 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     publish(&port, &socket.local_addr()?.port().to_string())?;
     let daemon = Arc::new(Daemon {
         key, opts, pool, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
+        shutdown: watch::channel(false).0,
     });
     let mut last = Instant::now();
+    let mut eof = crate::monitor_eof(daemon.opts.stop_on_eof);
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
+            _ = &mut eof, if daemon.opts.stop_on_eof => {
+                daemon.shutdown.send_replace(true);
+                let _ = timeout(Duration::from_secs(7), async {
+                    while daemon.workspaces.load(Ordering::Relaxed) != 0 || daemon.slots.available_permits() != 32 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }).await;
+                break;
+            }
             next = socket.accept() => {
                 let (stream, peer) = next?;
                 if !peer.ip().is_loopback() { continue; }

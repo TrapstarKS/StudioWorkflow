@@ -12,6 +12,7 @@ from pathlib import Path
 _, _, package, recover = sys.argv
 sys.path.insert(0, package)
 from studioworkflow import bridge, code_identity
+from studioworkflow.config import read_config
 
 pipe = os.fdopen(os.dup(1), "wb")
 with open(os.devnull, "wb") as sink:
@@ -31,7 +32,16 @@ def send(body):
 
 class Workspace(bridge.Workspace):
     def __init__(self, folder):
-        super().__init__(folder)
+        path = folder / ".studio-workflow" / "core-helper.lock"
+        if bridge.is_link(path):
+            raise OSError("Unsafe helper lock")
+        self._owner = path.open("a+b")
+        try:
+            bridge.lock_file(self._owner, blocking=False)
+            super().__init__(folder)
+        except BaseException:
+            self._owner.close()
+            raise
         self.pool_connections()
         self._issues = {}
         self._dirty = set()
@@ -128,6 +138,7 @@ class Workspace(bridge.Workspace):
         for thread in self._threads:
             thread.join()
         self.close()
+        self._owner.close()
 
     def _signal_recovery(self, place):
         super()._signal_recovery(place)
@@ -186,6 +197,9 @@ class Workspace(bridge.Workspace):
         backoff = 0.5
         while not self._closed.is_set():
             self.maintenance_wake.clear()
+            with self.recovery_lock:
+                if self.recovery_events:
+                    self._recovery_wake.set()
             with self._dirty_lock:
                 dirty, self._dirty = self._dirty, set()
                 full, self._force_scan = self._force_scan, False
@@ -313,6 +327,7 @@ def dispatch(ws, request):
     action = request["action"]
     if action == "init":
         return {"code": code_identity(), "port": ws.config["port"],
+                "installation_id": ws.config["installation_id"],
                 "minimum_observer_protocol": ws.config["minimum_observer_protocol"],
                 "timeout": ws.config["heartbeat_timeout_seconds"],
                 "places": {name: v["place_id"] for name, v in ws.config["places"].items()}}
@@ -431,7 +446,21 @@ def handle(packet):
             return {"ok": True}
         ws = workspaces.get(root)
         if ws is None:
-            ws = workspaces[root] = Workspace(Path(root))
+            binding = request.get("binding")
+            if binding:
+                config = read_config(Path(root))
+                if (binding["installation_id"] != config["installation_id"]
+                        or binding["port"] != config["port"]
+                        or binding["timeout"] != config["heartbeat_timeout_seconds"]
+                        or binding["places"] != {k: v["place_id"] for k, v in config["places"].items()}
+                        or binding["minimum_observer_protocol"] != config["minimum_observer_protocol"]
+                        or binding["code"]["fingerprint"] != code_identity()["fingerprint"]):
+                    raise ValueError("Workspace or installation changed. Restart the bridge.")
+            ws = Workspace(Path(root))
+            if binding and ws.config != config:
+                ws.stop()
+                raise ValueError("Workspace changed while opening. Restart the bridge.")
+            workspaces[root] = ws
         return dispatch(ws, request)
 
 
@@ -446,9 +475,11 @@ def respond(packet):
 
 
 try:
-    with ThreadPoolExecutor(max_workers=8) as workers:
+    with ThreadPoolExecutor(max_workers=8) as workers, ThreadPoolExecutor(max_workers=1) as broker:
         for raw in sys.stdin.buffer:
-            workers.submit(respond, json.loads(raw))
+            packet = json.loads(raw)
+            executor = broker if packet["request"]["action"] == "studio" else workers
+            executor.submit(respond, packet)
 finally:
     studio.close()
     for workspace in workspaces.values():

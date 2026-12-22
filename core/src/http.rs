@@ -87,10 +87,11 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
     }
     let length = head.headers.get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let open = matches!(path, "/console" | "/wait" | "/wake" | "/poll");
     if !(1..=MAX_BODY).contains(&length) {
-        return error(if path == "/console" { 400 } else { 413 }, "Batch must be between 1 and 768 KiB");
+        return error(if open { 400 } else { 413 }, "Batch must be between 1 and 768 KiB");
     }
-    let validation = if matches!(path, "/console" | "/wait" | "/wake" | "/poll") { 400 } else { 409 };
+    let validation = if open { 400 } else { 409 };
     let Ok(Ok(bytes)) = timeout(Duration::from_secs(8), to_bytes(body, MAX_BODY)).await else {
         return error(validation, "Incomplete request");
     };
@@ -195,10 +196,14 @@ async fn poll(app: &App, p: Value) -> Reply {
 }
 
 async fn wait(app: &App, mut payload: Value) -> Reply {
+    if payload.get("timeout_seconds").is_none() {
+        payload["timeout_seconds"] = json!(20);
+    }
     let (Some(name), Some(limit)) = (payload["place"].as_str(), duration(&payload, "timeout_seconds", 25.0))
         else { return error(400, "Invalid wait") };
     let Some(mut rx) = app.events.subscribe(name) else { return error(400, "Unknown place") };
-    if payload.get("flush").is_some_and(|v| !v.is_boolean()) || payload.get("paths").is_some_and(|v| {
+    let paths = payload.get("paths").filter(|v| !v.is_null());
+    if payload.get("flush").is_some_and(|v| !v.is_boolean()) || paths.is_some_and(|v| {
         !v.as_array().is_some_and(|paths| (1..=200).contains(&paths.len()) && paths.iter().all(Value::is_string))
     }) {
         return error(400, "Invalid paths or flush flag");
@@ -216,6 +221,11 @@ async fn wait(app: &App, mut payload: Value) -> Reply {
             return (200, body);
         }
         payload["flush"] = Value::Bool(false);
+        if payload["paths"].is_null() && body.get("files_omitted").is_none() {
+            if let Some(files) = body["files"].as_array().filter(|v| !v.is_empty() && v.len() <= 200) {
+                payload["paths"] = Value::Array(files.iter().map(|file| file["path"].clone()).collect());
+            }
+        }
         let expires = rx.borrow().deadline - now();
         let until = if expires > 0.0 && expires < 25.0 {
             deadline.min(Instant::now() + Duration::from_secs_f64(expires))

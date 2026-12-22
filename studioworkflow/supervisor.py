@@ -513,10 +513,14 @@ def _control(request, deadline):
         signature = hmac.digest(key, b"client" + challenge + payload, "sha256")
         stream.settimeout(_remaining(deadline))
         stream.sendall(signature + len(payload).to_bytes(4, "big") + payload)
+        proof = _read_exact(stream, 32, deadline)
         length = int.from_bytes(_read_exact(stream, 4, deadline), "big")
         if length > 64 * 1024 * 1024:
             raise ValueError("Daemon response too large")
-        result = json.loads(_read_exact(stream, length, deadline))
+        body = _read_exact(stream, length, deadline)
+        if not hmac.compare_digest(proof, hmac.digest(key, b"reply" + challenge + body, "sha256")):
+            raise ConnectionError("Unexpected daemon response")
+        result = json.loads(body)
         if not isinstance(result, dict) or type(result.get("ok")) is not bool:
             raise ValueError("Invalid daemon response")
         return result
@@ -633,6 +637,8 @@ def _transition(workspace, core, failures, reason=None):
     """Change owner only under the transport lock and an exclusive writer reservation."""
     with _safe_file(workspace.state / "bridge.lock").open("a+b") as lock:
         lock_file(lock, blocking=False)
+        with _safe_file(workspace.state / "core-helper.lock").open("a+b") as helper:
+            lock_file(helper, blocking=False)
         previous = core_status(workspace)
         if previous["reason"] == "runtime_unverified":
             raise StartupError("Cannot confirm the previous bridge owner")
@@ -787,7 +793,10 @@ class _SharedStudio:
         if reply.get("reason") == "studio_rejected":
             raise StudioMCPError("StudioMCP rejected this request")
         self.close()
-        self.failure = "StudioMCP session changed or unavailable. Check the target and refresh studio_tools."
+        if reply.get("reason") == "studio_unconfirmed":
+            self.failure = "StudioMCP disconnected. Response unconfirmed. Check Studio before retrying."
+        else:
+            self.failure = "StudioMCP session changed or unavailable. Check the target and refresh studio_tools."
         raise RuntimeError(self.failure)
 
     def __enter__(self):
