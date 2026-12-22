@@ -71,6 +71,7 @@ pub fn stopping(state: &Path, installation: &str) -> bool {
 
 struct Daemon {
     key: Vec<u8>,
+    fingerprint: String,
     opts: Options,
     pool: Pool,
     workspaces: Arc<AtomicUsize>,
@@ -88,6 +89,11 @@ impl Drop for Reservation {
 
 impl Daemon {
     async fn register(&self, mut data: Value) -> Value {
+        if data["init"]["code"]["fingerprint"] != self.fingerprint.as_str()
+            || data["package"].as_str().map(Path::new) != Some(self.opts.package.as_path())
+        {
+            return json!({"ok":false,"reason":"daemon_outdated"});
+        }
         let mut options = self.opts.clone();
         let root = PathBuf::from(data["root"].as_str().unwrap_or(""));
         if !root.is_absolute() || !data["init"]["installation_id"].as_str().is_some_and(|s| s.len() == 16)
@@ -119,6 +125,9 @@ impl Daemon {
     }
 
     async fn dispatch(&self, data: Value) -> Value {
+        if *self.shutdown.borrow() {
+            return json!({"ok":false,"reason":"daemon_outdated"});
+        }
         match data["action"].as_str() {
             Some("register") => self.register(data).await,
             Some("studio") => {
@@ -128,7 +137,24 @@ impl Daemon {
                     _ => json!({"ok":false,"reason":"studio_unconfirmed"}),
                 }
             }
-            Some("ping") => json!({"ok":true,"pid":std::process::id()}),
+            Some("ping") => json!({
+                "ok":true, "pid":std::process::id(), "package":self.opts.package,
+                "fingerprint":self.fingerprint, "listeners":self.workspaces.load(Ordering::Acquire)
+            }),
+            Some("retire") => {
+                // Hold the watch write lock across the check. New commands must see shutdown.
+                let retired = self.shutdown.send_if_modified(|stop| {
+                    if !*stop && data["pid"] == std::process::id()
+                        && self.slots.available_permits() == 31
+                        && self.workspaces.load(Ordering::Acquire) == 0
+                    {
+                        *stop = true;
+                        return true;
+                    }
+                    false
+                });
+                json!({"ok":retired})
+            }
             _ => json!({"ok":false,"reason":"unknown_command"}),
         }
     }
@@ -186,17 +212,26 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
         return Err("Invalid control credential".into());
     }
     let port = opts.root.join("daemon.port");
+    let (status, identity) = pool.call(Path::new(""), &json!({"action":"identity"}))?;
+    let fingerprint = identity["fingerprint"].as_str().filter(|s| status == 200 && !s.is_empty())
+        .ok_or("Cannot identify daemon package")?.to_owned();
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     publish(&port, &socket.local_addr()?.port().to_string())?;
     let daemon = Arc::new(Daemon {
-        key, opts, pool, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
+        key, opts, pool, fingerprint, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
         shutdown: watch::channel(false).0,
     });
     let mut last = Instant::now();
     let mut eof = crate::monitor_eof(daemon.opts.stop_on_eof);
+    let mut retired = daemon.shutdown.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
+            _ = retired.changed() => {
+                // Let the authenticated retire acknowledgement leave before closing the socket.
+                let _ = timeout(Duration::from_secs(5), daemon.slots.acquire_many(32)).await;
+                break;
+            }
             _ = &mut eof, if daemon.opts.stop_on_eof => {
                 daemon.shutdown.send_replace(true);
                 let _ = timeout(Duration::from_secs(7), async {

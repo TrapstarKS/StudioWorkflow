@@ -39,6 +39,14 @@ class Fixture(unittest.TestCase):
 
 
 class Selection(Fixture):
+    def test_unknown_daemon_stays_up_and_only_the_new_workspace_uses_python(self):
+        with patch.object(supervisor, "_control", return_value={"ok": True, "pid": 42}) as control, \
+                patch.object(supervisor, "_run_python") as python:
+            supervisor.run(self.ws)
+            python.assert_called_once()
+            self.assertEqual(control.call_count, 1)
+            self.assertEqual(supervisor.core_status(self.ws)["reason"], "daemon_outdated")
+
     def test_default_keeps_existing_launcher(self):
         del self.ws.config["core"]
         with patch.object(supervisor, "_run_python", return_value=True) as run:
@@ -240,6 +248,7 @@ class Daemon(Fixture):
         self.package = self.temp / "instrumented"
         self.package.mkdir()
         instrument_package(self.package)
+        self.enterContext(patch.object(supervisor, "_package_root", return_value=self.package))
         self.children = []
 
         def start(folder):
@@ -310,6 +319,25 @@ class Daemon(Fixture):
         self.assertEqual(self.http(second)[0], 200)
         self.assertEqual(first, self.register(self.ws))
         self.assertEqual(self.start.call_count, 1)
+
+    def test_update_retires_only_an_idle_daemon_and_checks_again_at_registration(self):
+        self.register(self.ws)
+        other = self.workspace("later")
+        with patch("studioworkflow.code_identity", return_value={"fingerprint": "different"}):
+            with self.assertRaises(supervisor._DaemonOutdated):
+                supervisor._register(other)
+            with patch.object(supervisor, "_ensure_daemon"), self.assertRaises(supervisor._DaemonOutdated):
+                supervisor._register(other)
+        self.assertFalse(bridge_ports.bridge_locked(other))
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.stop(self.ws)
+        self.package = self.temp / "updated"
+        self.package.mkdir()
+        instrument_package(self.package)
+        supervisor._package_root.return_value = self.package
+        self.register(other)
+        self.assertEqual(self.children[0].wait(timeout=8), 0)
+        self.assertEqual(self.start.call_count, 2)
 
     def test_lazy_helper_rejects_a_changed_place_binding(self):
         self.register(self.ws)

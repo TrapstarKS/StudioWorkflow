@@ -526,10 +526,29 @@ def _control(request, deadline):
         return result
 
 
-def _daemon_alive(deadline):
+class _DaemonOutdated(StartupError):
+    pass
+
+
+def _package_root():
+    return Path(__file__).resolve().parents[1]
+
+
+def _daemon_alive(deadline, *, replace=False):
+    from . import code_identity
     try:
-        return _control({"action": "ping"}, min(deadline, time.monotonic() + 0.3))["ok"]
+        info = _control({"action": "ping"}, min(deadline, time.monotonic() + 0.3))
     except (OSError, ValueError):
+        return False
+    if not info["ok"]:
+        return False
+    if (info.get("fingerprint") == code_identity()["fingerprint"]
+            and info.get("package") == str(_package_root())):
+        return True
+    if (not replace or info.get("listeners") != 0
+            or not _control({"action": "retire", "pid": info.get("pid")}, deadline)["ok"]):
+        raise _DaemonOutdated("Another installation is using the daemon")
+    with _election(_private_dir() / "daemon.lock", deadline):
         return False
 
 
@@ -541,7 +560,7 @@ def _spawn_daemon(folder):
     if (origin not in ("cargo", "prebuilt", "override") or not executable
             or not Path(executable).is_absolute()):
         raise StartupError("Verified sw_core not installed")
-    package = Path(__file__).resolve().parents[1]
+    package = _package_root()
     command = [str(executable), "daemon", "--root", str(folder), "--python", sys.executable,
                "--package", str(package)]
     options = dict(cwd=package, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -562,7 +581,7 @@ def _spawn_daemon(folder):
 def _ensure_daemon(deadline):
     folder = _private_dir()
     with _election(folder / "startup.lock", deadline):
-        if _daemon_alive(deadline):
+        if _daemon_alive(deadline, replace=True):
             return
         path = _safe_file(folder / "control.key")
         if not path.exists():
@@ -583,7 +602,10 @@ def _register(workspace):
                     "code": code_identity(), "timeout": config["heartbeat_timeout_seconds"],
                     "minimum_observer_protocol": config["minimum_observer_protocol"],
                     "places": {name: item["place_id"] for name, item in config["places"].items()}}
-    response = _control({"action": "register", "root": str(workspace.root), "init": registration}, deadline)
+    response = _control({"action": "register", "root": str(workspace.root),
+                         "package": str(_package_root()), "init": registration}, deadline)
+    if response.get("reason") == "daemon_outdated":
+        raise _DaemonOutdated("Daemon changed during registration")
     if not response["ok"]:
         raise StartupError("Daemon registration failed")
 
@@ -602,7 +624,8 @@ def core_status(workspace):
         if (not isinstance(record, dict) or record.get("installation_id") != workspace.config["installation_id"]
                 or record.get("core") not in ("rust", "python")
                 or type(record.get("failures")) is not int or not 0 <= record["failures"] <= 3
-                or record.get("reason") not in (None, "rust_start_failed", "rust_fallback", "edits_pending")):
+                or record.get("reason") not in (None, "rust_start_failed", "rust_fallback",
+                                                "edits_pending", "daemon_outdated")):
             raise ValueError
         return dict(default, core=record["core"], failures=record["failures"], reason=record.get("reason"))
     except FileNotFoundError:
@@ -685,6 +708,9 @@ def _select_core(workspace):
         started = time.time()
         try:
             _register(workspace)
+        except _DaemonOutdated:
+            _transition(workspace, "python", 0, "daemon_outdated")
+            return "python"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             if bridge_locked(workspace):
                 raise StartupError("Bridge ownership changed during registration") from None
@@ -823,7 +849,7 @@ class _SharedStudio:
 def studio_proxy(workspace, timeout=120):
     """Return an unopened StudioMCP client. A shared client never switches broker mid-session."""
     if workspace.config.get("core") == "rust" and core_status(workspace)["reason"] not in (
-            "rust_fallback", "edits_pending"):
+            "rust_fallback", "edits_pending", "daemon_outdated"):
         return _SharedStudio(timeout)
     from .studio import StudioMCP, studio_mcp_command
     command = studio_mcp_command()

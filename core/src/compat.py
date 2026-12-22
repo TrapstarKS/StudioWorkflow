@@ -434,6 +434,8 @@ studio = StudioBroker()
 def handle(packet):
     root, request = packet["root"], packet["request"]
     action = request["action"]
+    if action == "identity":
+        return code_identity()
     if action == "studio":
         return studio.request(request)
     if action == "idle":
