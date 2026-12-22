@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 
 from . import bridge
@@ -12,6 +13,9 @@ from . import bridge
 
 PLUGIN = "studio-plugin"
 OBSERVER = "team-create-observer"
+# An OS lock is probed by taking it for an instant. Two threads of one process probing together would each read the
+# other's probe as an owner, so every probe holds this.
+PROBE = threading.RLock()
 WAIT = ("Keep Play running. Wait for a complete Edit snapshot and check status. "
         "Local files and history remain available. Do not disconnect or repeat writes.")
 
@@ -47,8 +51,13 @@ def generation(row):
     return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) else None
 
 
-def _session(ws, place, db):
+def _session(ws, place, db, retry=False):
     if db is not None:
+        if retry:
+            # A fresh inventory can reconcile an uncertain delivery. Only the session must be retired.
+            return db.execute("""SELECT s.*,
+                EXISTS(SELECT 1 FROM retired_sessions r WHERE r.place=s.place AND r.session=s.session) AS retired
+                FROM sessions s WHERE s.place=?""", (place,)).fetchone()
         return db.execute("SELECT * FROM sessions WHERE place=?", (place,)).fetchone()
     path = ws.state / "index.sqlite3"
     if bridge.is_link(ws.state) or bridge.is_link(path):
@@ -59,17 +68,56 @@ def _session(ws, place, db):
         return None
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as index:
         index.row_factory = sqlite3.Row
-        return _session(ws, place, index)
+        return _session(ws, place, index, retry)
 
 
-def read(ws, place, *, db=None, observer=None):
+def _retry_after_doubt(ws, place, observer, row):
+    from .bridge_recovery import UNIDENTIFIED, _terminal
+    from .mcp import valid_process_record
+
+    item = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+    if not item or item[2] != observer or not valid_process_record(observer):
+        return False
+    _terminal(observer, (UNIDENTIFIED,))
+    if (observer.get("mode") not in ("edit", "read-only")
+            or not (ws.state / f"tc-{place}.observer.lock").is_file()
+            or (ws.state / f"tc-{place}.stop").exists() or (ws.state / "supervisor.stop").exists()
+            or not bridge._observer_pid_absent(observer["pid"])):
+        return False
+    never_joined = observer["session"].endswith("-s0") and observer["epoch"] == 0
+    if row is None:
+        return never_joined
+    if (not isinstance(row["session"], str) or not 1 <= len(row["session"]) <= 100
+            or type(row["epoch"]) is not int or row["epoch"] < 0
+            or not row["retired"] or row["protocol_version"] != 3 or row["mode"] != "Edit"
+            or row["heartbeat"] != 0 or row["complete"]):
+        return False
+    if not never_joined:
+        return (row["session"], row["epoch"]) == (observer["session"], observer["epoch"])
+    # An attempt that never joined replaced the status file but left the prior generation in the index.
+    return (row["last_snapshot"] <= observer["started"]
+            and (row["session"].startswith("tc") or bridge.closed_after(ws.state, place, row["last_snapshot"])
+                 or bridge.Workspace._studio_gone(row)))
+
+
+def read(ws, place, *, db=None, observer=None, for_connect=False):
     """One indexed row and the matching lifetime lock. Never cache across a handoff."""
     from .observer_save import _held, _TERMINAL
     if not isinstance(getattr(ws, "state", None), Path):
         return View("unverified")
     try:
-        row = _session(ws, place, db)
-        held = _held(ws.state / f"tc-{place}.observer.lock")
+        retry = for_connect and observer is not None and observer.get("exit_code") == 5
+        row = _session(ws, place, db, retry)
+        with PROBE:
+            held = _held(ws.state / f"tc-{place}.observer.lock")
+        if retry and not held and (row is None or not row["heartbeat"]):
+            if not _retry_after_doubt(ws, place, observer, row):
+                return View("unverified")
+            if row is not None:
+                source = OBSERVER if row["session"].startswith("tc") else PLUGIN
+                identity = (row["session"], row["epoch"], row["snapshot_id"], row["last_snapshot"],
+                            generation(row), row["client_pid"], row["client_started"])
+                return View("stopped", source, identity)
         if row is None:
             if held or observer and observer.get("state") in ("handed-over-to-studio", "studio-open", "unknown"):
                 return View("recovering")

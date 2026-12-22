@@ -32,6 +32,8 @@ class ConsoleTest(unittest.TestCase):
         self.send([{"at": 4, "level": "error", "text": "boom"}], source="client")
         after = self.workspace.console("main", since=first["next"])
         self.assertEqual([(line["text"], line["source"]) for line in after["lines"]], [("boom", "client")])
+        # A cursor from an index that was recreated is ahead of every line of the new one.
+        self.assertEqual(self.workspace.console("main", since=first["next"] + 500), self.workspace.console("main"))
         errors = self.workspace.console("main", levels=["error"], source="server")
         self.assertEqual([line["text"] for line in errors["lines"]], ["ContentId failed"])
         self.assertEqual([line["text"] for line in self.workspace.console("main", contains="BOO")["lines"]], ["boom"])

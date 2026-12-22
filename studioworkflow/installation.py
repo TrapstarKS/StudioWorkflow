@@ -263,12 +263,19 @@ def _owned_plugin(record, root, identity):
     return plugin
 
 
+def _skill_files():
+    """{path inside the skill folder: text}. SKILL.md is what an agent always reads; it names the pages."""
+    folder = PACKAGE_ROOT / "skill"
+    return {path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8")
+            for path in (folder / "SKILL.md", *sorted((folder / "pages").glob("*.md")))}
+
+
 def _agent_files(root, agent):
     if agent is None:
         return {}
     if agent not in {"codex", "claude", "both"}:
         raise ValueError("Agent must be codex, claude or both")
-    skill = (PACKAGE_ROOT / "skill/SKILL.md").read_text(encoding="utf-8")
+    skill = _skill_files()
     changes = {}
     for name, document in (("codex", "AGENTS.md"), ("claude", "CLAUDE.md")):
         if agent not in {name, "both"}:
@@ -277,9 +284,10 @@ def _agent_files(root, agent):
         marker = directory / ".studioworkflow-owned"
         if directory.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
             raise ValueError(f"An unrelated skill already exists at {directory}")
-        if directory.is_symlink() or not directory.resolve().is_relative_to(root):
+        if any(folder.is_symlink() or not folder.resolve().is_relative_to(root)
+               for folder in (directory, directory / "pages")):
             raise ValueError("Agent skill directory escapes the workspace")
-        changes[directory / "SKILL.md"] = skill
+        changes.update({directory / name: text for name, text in skill.items()})
         changes[marker] = SKILL_MARKER
         path = root / document
         if path.is_symlink():
@@ -310,8 +318,9 @@ def claude_plugin(output=None, *, install=False, config_dirs=()):
     from . import __version__
     output = Path(output or user_home() / ".studio-workflow" / "claude-marketplace").expanduser().resolve()
     plugin = output / "plugins" / "studioworkflow"
-    contents = {"skills/studioworkflow/SKILL.md": (PACKAGE_ROOT / "skill/SKILL.md").read_text(encoding="utf-8"),
+    contents = {**{f"skills/studioworkflow/{name}": text for name, text in _skill_files().items()},
                 "commands/setup.md": (PACKAGE_ROOT / "claude/setup.md").read_text(encoding="utf-8")}
+    # Saved deny rules and hooks name the longer tools, so the short list stays the user's choice.
     server = {"mcpServers": {"studioworkflow": {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]}}}
     # Claude Code caches plugins by version, so the version includes a digest of the contents.
     digest = hashlib.sha256(json.dumps([contents, server], sort_keys=True).encode("utf-8")).hexdigest()[:10]
@@ -961,7 +970,7 @@ def _valid_health(health):
     return True
 
 
-def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
+def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None, include_status=True):
     """Return (health, problem). Never forward a peer's headers, error text or exception.
 
     An explicit connect budget leaves timeout for the reply.
@@ -1007,7 +1016,8 @@ def probe_bridge(workspace, timeout, *, on_verified=None, connect_timeout=None):
             if bridge_ports.health_owner(workspace, port) != owner or connection.sock is not sock:
                 return None, "owner_changed"
             _remaining(deadline)
-            connection.request("GET", "/health", headers={"X-Studio-Workflow-Key": key})
+            path = "/health" if include_status else "/health?status=0"
+            connection.request("GET", path, headers={"X-Studio-Workflow-Key": key})
             with closing(connection.getresponse()) as response:
                 if type(response.status) is not int or not 100 <= response.status <= 599:
                     return None, "invalid_response"
@@ -1087,7 +1097,7 @@ def _restart_error(phase, error):
 
 def restart_bridge(workspace, timeout=20):
     from . import code_fingerprint
-    from .supervisor import request_stop
+    from .supervisor import core_status, helper_busy, request_stop
 
     phase = "Startup validation"
     requested = stopped = False
@@ -1104,8 +1114,12 @@ def restart_bridge(workspace, timeout=20):
             request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="update")
             requested = True
             phase = "Waiting for bridge shutdown"
-            deadline = time.monotonic() + timeout
-            while _supervisor_running(workspace) or bridge_health(workspace, 1) is not None:
+            # Rust may finish a 15 s call and then drain the helper for another 30 s.
+            rust = core_status(workspace)["core"] == "rust"
+            drain = max(timeout, 50) if rust else timeout
+            deadline = time.monotonic() + drain
+            while (_supervisor_running(workspace) or bridge_health(workspace, 1) is not None
+                   or (rust and helper_busy(workspace))):
                 if time.monotonic() >= deadline:
                     raise TimeoutError
                 time.sleep(0.5)

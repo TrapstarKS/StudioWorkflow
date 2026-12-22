@@ -36,6 +36,7 @@ class Checkout(unittest.TestCase):
         (self.repository / "tc" / "src").mkdir(parents=True)
         self.local = self.repository / "tc" / "target"
         self.tools = self.repository / "tools" / "target"
+        self.core = self.repository / "core" / "target"
         self.shared = self.base / "shared-target"
         self.enterContext(mock.patch.dict(os.environ, {"PATH": "", "CARGO_TARGET_DIR": str(self.shared)}, clear=True))
         self.enterContext(mock.patch.object(mcp, "REPOSITORY", self.repository))
@@ -161,6 +162,18 @@ class BinaryLookupTest(Checkout):
                 mcp.observer_binary()
             which.assert_not_called()
 
+    def test_the_optional_core_is_found_or_reported_missing_without_an_error(self):
+        self.assertEqual(binaries.core_binary(self.repository), (None, "missing"))
+        path = build(self.core, "sw_core")
+        self.assertEqual(binaries.core_binary(self.repository), (path, "cargo"))
+        packaged = self.base / "package" / binaries.file_name("sw_core")
+        self.installed.return_value = packaged
+        self.assertEqual(binaries.core_binary(self.repository), (packaged, "prebuilt"))
+        self.installed.assert_called_with(binaries.file_name("sw_core"), fresh=True)
+        self.installed.side_effect = RuntimeError("Cannot verify sw_core")
+        with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
+            binaries.core_binary(self.repository)
+
     def test_the_newest_build_wins_whichever_folder_holds_it(self):
         old = build(self.local, "play_test", age=500)
         new = build(self.shared, "play_test", age=20)
@@ -170,11 +183,11 @@ class BinaryLookupTest(Checkout):
         self.assertEqual(binaries.built("rbx_query", self.repository), None)
 
     def test_cargo_builds_into_the_configured_folder_or_the_target_of_the_crate(self):
-        self.assertEqual(binaries.target_folders(self.repository), [self.local, self.tools, self.shared])
+        self.assertEqual(binaries.target_folders(self.repository), [self.local, self.tools, self.core, self.shared])
         self.assertEqual(binaries.build_folder(self.repository), self.shared / "release")
         self.assertEqual(binaries.build_folder(self.repository, "tools"), self.shared / "release")
         with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": ""}):
-            self.assertEqual(binaries.target_folders(self.repository), [self.local, self.tools])
+            self.assertEqual(binaries.target_folders(self.repository), [self.local, self.tools, self.core])
             self.assertEqual(binaries.build_folder(self.repository), self.local / "release")
             self.assertEqual(binaries.build_folder(self.repository, "tools"), self.tools / "release")
 

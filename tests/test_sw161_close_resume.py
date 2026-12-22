@@ -11,7 +11,7 @@ import test_sw160_bridge as fixtures
 from studioworkflow import bridge, bridge_recovery as recovery, mcp, studio_lifecycle
 
 
-class Resume(fixtures.PluginCase):
+class ResumeCase(fixtures.PluginCase):
     def setUp(self):
         super().setUp()
         self.now = 1_800_000_000
@@ -94,6 +94,8 @@ class Resume(fixtures.PluginCase):
         self.spawn.assert_not_called()
         self.assertNotIn("main", self.recovery.watches)
 
+
+class Resume(ResumeCase):
     def test_manual_open_and_immediate_exit_connect_only_on_new_complete_snapshot(self):
         self.arm()
         self.unload()

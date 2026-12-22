@@ -151,6 +151,47 @@ class CloseSafetyTest(IsolatedTest):
                 self.assert_blocked()
                 self.assertEqual(self.save.call_count, 0 if saved else 1)
 
+    def test_a_title_alone_never_picks_between_two_open_studios(self):
+        self.rows = [{key: value for key, value in IDLE.items() if key != "pid"}]
+        self.patch("_mac_commands", return_value={42: "studio", 43: "studio"})
+        elsewhere = self.patch("_has_other_place", return_value=False)
+        self.patch("_exited", return_value=False)
+        for status in (SAFE, UNSAFE):
+            with self.subTest(status=status):
+                self.status.return_value = status
+                note = self.assert_blocked()["note"]
+                self.assertIn("nothing proves", note)
+                self.assertIn("(PID 43)", note)
+        self.save.assert_not_called()
+        self.assertEqual({call.args for call in elsewhere.call_args_list}, {(43, "5")})
+        # The other Studio's own bridge says it has another place, so only this one is left.
+        elsewhere.return_value = True
+        self.status.return_value = SAFE
+        self.windows.side_effect = [{42: (11, TITLE)}, {42: (11, TITLE)}, {43: (12, OTHER)}]
+        self.assertEqual(self.close()["state"], "closed")
+
+    def test_a_studio_that_has_just_closed_does_not_block_this_one(self):
+        self.rows = [{key: value for key, value in IDLE.items() if key != "pid"}]
+        self.patch("_mac_commands", return_value={42: "studio", 43: "studio"})
+        self.patch("_has_other_place", return_value=False)
+        gone = self.patch("_exited", return_value=True)
+        self.windows.side_effect = [{42: (11, TITLE)}, {42: (11, TITLE)}, {}]
+        self.assertEqual(self.close()["state"], "closed")
+        self.assertEqual({call.args for call in gone.call_args_list}, {(43,)})
+
+    def test_only_a_verified_exit_counts_as_closed(self):
+        for identity, gone in ((None, True), (("RobloxStudio", 12.5), False), (("RobloxStudio", None), False),
+                               (OSError(), False)):
+            with self.subTest(identity=identity), mock.patch(
+                    "studioworkflow.bridge_recovery._identity", side_effect=[identity]):
+                self.assertIs(studio._exited(43), gone)
+
+    def test_one_open_studio_without_a_pid_still_closes(self):
+        self.rows = [{key: value for key, value in IDLE.items() if key != "pid"}]
+        self.patch("_mac_commands", return_value={42: "studio"})
+        self.windows.side_effect = [{42: (11, TITLE)}, {42: (11, TITLE)}, {}]
+        self.assertEqual(self.close()["state"], "closed")
+
     def test_reassigned_studio_id_after_save_never_closes_either_window(self):
         self.status.side_effect = [UNSAFE, SAFE]
 
@@ -299,6 +340,7 @@ class NativeBoundaryTest(IsolatedTest):
                "protocol_version": 2, "snapshot_id": "snapshot", "pending": 0, "last_operation": 1, "last_edit": 98}
         query = self.workspace.connect.return_value.__enter__.return_value.execute
         query.return_value.fetchone.return_value = row
+        query.return_value.fetchall.return_value = []
         self.assertEqual(studio._session(self.workspace, "main"), SESSION)
         for update in ({"session": "tc123-s1"}, {"complete": 0}, {"mode": "Server"}, {"pending": 1}):
             query.return_value.fetchone.return_value = row | update

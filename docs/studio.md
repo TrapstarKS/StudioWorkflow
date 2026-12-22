@@ -14,13 +14,25 @@ A `live` process can still have blocked sync. Preserve other users' work, MCP cl
 | Starts Play here or ownership becomes unclear | Leave Play running. Withhold new writes and saves for this place. Use authorized reads, mark stale observations and keep proposed changes outside the synced tree. For independent tests use a trusted disposable file and a [narrow local overlay](recording.md#overlay-selected-scripts). |
 | Closes a window manually | Reuse any valid observer. Otherwise inspect [recovery](#after-a-manual-close). A missing heartbeat, window or plugin alone cannot prove exit. |
 
+Two games can be open at once, each in its own window with its own workspace. A place is matched by Place ID, never by which window is in front, so a call for one game never reads or edits the other. With two windows open, `studio action=close` and the save through the menu refuse when nothing proves which window has the place: the process of the plugin session, the process that StudioMCP reports, or the other windows naming other places. Wait for the plugin to connect, or close the other window by hand. When one of the two closes, only its place looks for the observer again. `auto_reconnect.state` is `waiting_other_studio` while the bridge cannot tell yet.
+
 Do not open or close Studio, start a second connection, enable takeover, force a disconnect or switch accounts to resolve a transition. Reconcile [uncertain writes](workflow.md#investigate-an-uncertain-write) by ID. Never replay them.
 
 For Studio controls, match a responsive window to the configured place and selected Studio ID. Stop on conflicting IDs, unknown mode or unavailable targets. A display name alone cannot authorize save or close.
 
 ### After a manual close
 
-**1.6.1 on Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
+The observer checks for a Studio conflict before joining and again before sending the ticket, including on the first automatic rejoin. A bridge report of another place cannot override a match for the place or its universe. Exit code 4 (`studio_open`) can also mean an old log still suggests a conflict. Leave Studio running and use the saved copy for reads until the conflict clears.
+
+If the observer cannot tell which place an open Studio is editing, it waits before joining.
+
+The observer allows 20 seconds of uncertainty across all attempts to join. A clear answer stops the clock while login or a network retry continues. If another check is inconclusive, the observer uses the remaining time. It reports `last_error` set to `studio_unidentified` while waiting. If identification times out, the observer exits with code 5 and ignores late answers. Local files and `play_test` with `source="saved"` keep working.
+
+Call `connect` again after that Studio opens a place or closes. A new attempt requires a verified exit and a free observer lock. A confirmed `studio-close` for the previous plugin session still counts when its process ID is unavailable. Preserve pending operation IDs for comparison with the new Edit inventory. Never resend an uncertain delivery.
+
+On Windows, when the plugin was tied to a specific process, the bridge allows 90 seconds to identify an unreadable process, an unknown window or the original Studio back on its start page. The first inconclusive check starts the clock. At the deadline, `auto_reconnect.state` becomes `unverified` with reason `studio_identification_timeout`. An observer that the bridge started and that leaves with exit code 5 ends the attempt with the same reason. The workspace index preserves the deadline and the decision across bridge restarts. That session cannot trigger another automatic attempt. Preserve pending edits and wait for a new verified session. A known window still on the place continues to block the join for as long as it stays open.
+
+**Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
 
 With workspace `auto_reconnect` enabled (the default), automatic recovery requires evidence from the same bridge run.
 
@@ -92,7 +104,7 @@ Once validation and delivery finish, verify which session owns Edit and inspect 
 
 #### Save through Team Create
 
-**1.6.1.** The observer can exchange edits while Studio is closed and request a saved version on the same Team Create connection. Live behavior remains unverified. It does not publish or require an Open Cloud write. Omit `--notes` and MCP `notes` on this route.
+**1.6.1 or later.** The observer can exchange edits while Studio is closed and request a saved version on the same Team Create connection. Live behavior remains unverified. It does not publish or require an Open Cloud write. Omit `--notes` and MCP `notes` on this route.
 
 - Verify the configured place, updated host and observer, a single active writable Edit owner, the same session and epoch, and fresh complete inventory. Require the intended edits to be observed with no pending writes, conflicts, sync blocks or outstanding save. An observer capability flag such as `save_version: true` only describes the binary. The public `save` action predates this capability.
 - With an old or read-only observer, unsupported host, ambiguous ownership or stale sync, inspect status and the diagnostic. Preserve the session. Do not update, restart or switch routes automatically.

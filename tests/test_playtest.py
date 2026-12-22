@@ -134,16 +134,34 @@ def disposable_studio(root):
     return str(directory)
 
 
-def synthetic_sky(studio_dir):
+def black_png(size):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
-    def black_png(size):
-        header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
-        rows = bytes((1 + 3 * size) * size)  # Filter byte and RGB pixels per row.
-        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    rows = bytes((1 + 3 * size) * size)  # Filter byte and RGB pixels per row.
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
+
+def default_content(studio_dir):
+    """The two files a character and a text ask of Studio by default: the face and the font."""
+    content = Path(studio_dir) / "content"
+    (content / "textures").mkdir()
+    (content / "textures" / "face.png").write_bytes(black_png(1))
+    for font in (Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "arial.ttf",
+                 Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                 Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")):
+        if font.is_file():
+            (content / "fonts" / "default.ttf").write_bytes(font.read_bytes())
+            (content / "fonts" / "families").mkdir()
+            (content / "fonts" / "families" / "LegacyArial.json").write_text(json.dumps({
+                "name": "Default", "faces": [{"name": "Regular", "weight": 400, "style": "normal",
+                                              "assetId": "rbxasset://fonts/default.ttf"}]}), encoding="utf-8")
+            return
+
+
+def synthetic_sky(studio_dir):
     # The renderer resolves these exact names but decodes images by their contents.
     content = Path(studio_dir) / "content"
     faces = content / "textures" / "sky"
@@ -630,8 +648,9 @@ class BackgroundPlayToolTest(unittest.TestCase):
         self.assertIn("10 s ago are newer than this saved version", first["place_source"]["caution"])
         self.assertEqual(third["played"], str(self.folder / "lobby-saved-v42.rbxlx"), "an XML place keeps its own suffix")
         self.assertNotIn("caution", third["place_source"])
-        self.assertEqual([path.name for path in self.folder.iterdir()], ["lobby-saved-v42.rbxlx"],
-                         "the older version does not pile up")
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()),
+                         ["lobby-saved-v42.rbxlx", "lobby-saved.json"], "the older version does not pile up")
+        self.assertEqual(json.loads((self.folder / "lobby-saved.json").read_text(encoding="utf-8"))["version"], 42)
 
     def test_local_scripts_sends_the_folder_of_the_place_files(self):
         status = {"place": "lobby", "latest_version": 41, "saved_seconds_ago": 90,
@@ -755,7 +774,7 @@ class RealPlayTest(_NativePlay):
         self.assertEqual((failure["level"], failure["script"], failure["line"]), ("error", "ServerScriptService.Main", 12))
         self.assertIn("a warning", problems)
         self.assertTrue(any("using local DataStores" in message for message in problems), problems)
-        self.assertEqual(result["datastores"]["mode"], "local")
+        self.assertEqual(result["datastores"], {"mode": "memory"})
         self.assertEqual(result["http"], "off")
         texts = [line["text"] for line in result["output"]]
         self.assertIn("server started", texts)
@@ -881,6 +900,7 @@ class RealScriptedPlayTest(_NativePlay):
         super().setUp()
         self.place = self.root / "game.rbxlx"
         self.place.write_text(SCRIPTED_PLACE, encoding="utf-8")
+        default_content(self.environment["KIUSTUDIO_STUDIO_DIR"])  # A missing file is reported as a failed asset.
 
     def play(self, **fields):
         return playtest.play_test({"file": str(self.place), **fields, "_binary": self.binary})
@@ -915,7 +935,7 @@ class RealScriptedPlayTest(_NativePlay):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["steps"][1]["value"], 1)
         self.assertIn("rolled", [line["text"] for line in result["output"]])
-        self.assertEqual((result["datastores"]["mode"], result["http"]), ("local", "off"))
+        self.assertEqual((result["datastores"], result["http"]), ({"mode": "memory"}, "off"))
         self.assertEqual(result["player"]["name"], "Player1")
 
     def test_scripted_saves_stay_local_in_the_profile(self):

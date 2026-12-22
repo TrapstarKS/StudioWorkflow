@@ -18,7 +18,8 @@ LIMITS = {"RAYON_NUM_THREADS": "1", "CARGO_BUILD_JOBS": "1"}
 
 
 def reply(slot):
-    result = {"ok": True, "player": {"from": "default", "user_id": -1}, "datastores": {"mode": "local"},
+    stores = {"mode": "local" if slot.startswith("base-") else "memory"}
+    result = {"ok": True, "player": {"from": "default", "user_id": -1}, "datastores": stores,
               "http": "off", "seeded": [], "assets_failed": 0, "problems": {"errors": 0, "warnings": 0},
               "engine_gaps": {"total": 0, "items": []}, "output": ["synthetic output"]}
     if slot.endswith("-plain"):
@@ -109,6 +110,11 @@ class MeasurementTest(unittest.TestCase):
             with self.assertRaises(measure.Invalid):
                 measure.verified(path, measure.digest(b"fake"))
         self.spawn.assert_not_called()
+
+    def test_candidate_does_not_report_saved_files_without_a_profile(self):
+        for stores in ({"mode": "local"}, {"mode": "memory", "folder": "unexpected"}):
+            with self.assertRaises(measure.Invalid):
+                measure.workload("candidate-plain", {**reply("candidate-plain"), "datastores": stores})
 
     def test_protocol_refuses_incomplete_work_or_changed_mode(self):
         for slot in sorted(measure.SLOTS):
@@ -366,6 +372,7 @@ class MeasurementTest(unittest.TestCase):
         first, last = self.record("base-plain"), self.record("candidate-plain")
         first["work"] = measure.workload(first["slot"], raw)
         row["member"] = "B"
+        raw["datastores"] = reply(last["slot"])["datastores"]
         last["work"] = measure.workload(last["slot"], raw)
         self.assertNotIn(b"Synthetic", measure.encoded(first))
         with self.assertRaisesRegex(measure.Invalid, "workload mismatch"):

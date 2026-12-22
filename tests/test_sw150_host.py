@@ -144,6 +144,95 @@ class Assets(unittest.TestCase):
         resolve.assert_not_called()
         self.run.assert_not_called()
 
+    def test_pending_assets_share_the_limit_and_stay_out_of_completed_tier_counts(self):
+        result = response()
+        result["asset_scope"] = dict(static=3, asked=1, outside=0, time_limit=0, byte_limit=0, mode="on_demand")
+        result["asset_report"]["pending"] = 2
+        result["player"] = {"from": "default", "user_id": -1}
+        playtest._asset_report(dict(AUTH, **OPTIONS), result)
+        self.assertEqual(result["asset_summary"],
+                         "Assets · 3 requested · 1 ready · 2 pending · 0 refused · main reason pending.")
+        for count in (-1, 3, True):
+            result["asset_report"]["pending"] = count
+            with self.assertRaises((ValueError, RuntimeError)):
+                playtest._asset_access(result, request=OPTIONS)
+
+    def test_runtime_references_share_the_limit_and_cannot_enter_a_seed(self):
+        report = response()
+        report["asset_scope"] = dict(static=0, runtime=1, asked=1, outside=0,
+                                     time_limit=0, byte_limit=0, mode="on_demand")
+        options = dict(OPTIONS, asset_rest="lazy", asset_limit=1)
+        self.assertEqual(playtest._asset_access(report, request=options)["authorized"], 1)
+        for count in (True, -1, 0, 2):
+            report["asset_scope"]["runtime"] = count
+            with self.assertRaises(RuntimeError):
+                playtest._asset_access(report, request=options)
+        report["asset_scope"]["runtime"] = 1
+        with self.assertRaises(RuntimeError):
+            playtest._asset_access(report, request=OPTIONS)
+        report["asset_scope"]["mode"] = "batch"
+        with self.assertRaises(RuntimeError):
+            playtest._asset_access(report, request=options, seed=True)
+
+    def test_limited_scope_requires_the_live_static_limit_and_warns(self):
+        report = response()
+        report["asset_scope"] = dict(static=1, limited=True, asked=1, outside=0,
+                                     time_limit=0, byte_limit=0, mode="on_demand")
+        playtest._asset_access(report, request=dict(OPTIONS, asset_limit=1))
+        self.assertIn("asset_limit", report["asset_note"])
+        with self.assertRaises(RuntimeError):
+            playtest._asset_access(report, request=dict(OPTIONS, asset_limit=2))
+
+    def test_complete_failure_details_are_checked_redacted_and_kept_out_of_previews(self):
+        result = response()
+        report = result["asset_report"]
+        result["asset_access"].update(total=3, failed=2, reasons={"http_403": {"count": 2}})
+        report["by_tier"]["lazy"].update(asked=2, failed=2)
+        report["failed"] = [{"id": 5, "where": "Map.Arch", "reason": "http_403", "kind": "union"}]
+        report["failed_truncated"] = True
+        detail = {"id": 6, "related_id": 7, "where": "token", "reason": "http_403", "kind": "clothing", "tier": "lazy"}
+        report["additional_failures"] = [detail]
+        play_assets.validate_report(result, 2**31)
+        self.assertEqual(detail["where"], "(redacted)")
+        self.assertNotIn("additional_failures", play_assets.short_report(result["asset_report"]))
+        self.assertEqual(result["asset_report"]["additional_failures"], [detail])
+        for bad in ({"id": 5}, {"url": "private"}, {"related_id": False}, {"reason": "invalid"}, {"where": ""}):
+            result["asset_report"]["additional_failures"] = [dict(detail, **bad)]
+            with self.assertRaises(ValueError):
+                play_assets.validate_report(result, 2**31)
+
+    def test_failure_details_are_local_even_for_short_mcp_previews_and_report_pages(self):
+        area = playtest.CaptureArea(self.root / ".studio-workflow" / "captures")
+        detail = {"id": 49, "reason": "outside", "where": "Workspace.PrivateInstance"}
+        report = response()
+        report["asset_report"]["additional_failures"] = [detail]
+        report.update(asset_failures=[{"id": 49, "reason": "outside"}], asset_failures_truncated=False)
+        play_assets.validate_report(report, 2**31)
+        play_assets.collect(report, None, captures=area)
+        self.assertNotIn("additional_failures", report["asset_report"])
+        for view in (report, play_assets.short_report(report["asset_report"]), mcp.play_preview(report)):
+            self.assertNotIn("PrivateInstance", json.dumps(view))
+        job = SimpleNamespace(cancelled=False, error=None, result=report, report_json=None,
+                              root=self.root, isolated=False)
+        report["padding"] = "x" * mcp.MAX_OUTPUT
+        with mock.patch.dict(mcp.PLAYS, {"local": job}), mock.patch.object(mcp, "once_per_session"):
+            preview = mcp.take_play_answer("local", job, True, None)
+            self.assertTrue(preview["truncated"])
+            self.assertNotIn("PrivateInstance", json.dumps(preview))
+            offset = preview["next_offset"]
+            while offset is not None:
+                page = mcp.take_play_answer("local", job, True, offset)
+                self.assertNotIn("PrivateInstance", page["report_json"])
+                offset = page["next_offset"]
+        run = report["asset_failure_run"]
+        log = self.root / ".studio-workflow" / "asset-failures" / (run + ".json")
+        self.assertEqual(json.loads(log.read_bytes())["asset_details"], [detail])
+        with self.assertRaisesRegex(ValueError, "no recoverable"):
+            play_assets.selection(self.root, dict(AUTH, from_run=run))
+        log.write_bytes(log.read_bytes().replace(b"PrivateInstance", b"Different"))
+        with self.assertRaisesRegex(ValueError, "intact"):
+            play_assets.selection(self.root, dict(AUTH, from_run=run))
+
     def test_budget_and_report_must_match(self):
         for bad in ({"budget_bytes": 1}, {"used_bytes": False}, {"used_bytes": 2**31 + 1},
                     {"cache_hits": 0}, {"failed": [{"id": 1, "reason": "private"}]},
@@ -377,6 +466,11 @@ class Assets(unittest.TestCase):
     def test_capture_diagnostics_are_typed_and_legacy_frames_stay_unknown(self):
         for item in ({"waited_ms": True}, {"wait_timed_out": 1}, {"viewport_frames_not_rendered": -1},
                      {"viewport_frames": True}, {"viewport_frames": 2**32},
+                     {"missing_ui": 1}, {"missing_ui": [self.ui_row()] * 33}, {"missing_ui_omitted": True},
+                     {"missing_ui": [self.ui_row(kind="mesh")]}, {"missing_ui": [self.ui_row(others=-1)]},
+                     {"missing_ui": [self.ui_row(others=True)]}, {"missing_ui": [self.ui_row(reason=None)]},
+                     {"missing_ui": [self.ui_row(asked="a\nb")]}, {"missing_ui": [self.ui_row(where="x" * 257)]},
+                     {"missing_ui": [self.ui_row(url="x")]}, {"missing_ui": [{"kind": "image"}]},
                      {"missing_visible": [{"id": 1, "where": "Hud", "reason": "arbitrary"}]},
                      {"missing_visible": [{"id": 1, "where": "Hud", "reason": "pending", "source": "private"}]}):
             with self.subTest(item=item), self.assertRaises(ValueError):
@@ -384,6 +478,101 @@ class Assets(unittest.TestCase):
         old = {"captures": [{"frame": 1}]}
         play_assets.capture_details({}, old, {})
         self.assertEqual(old, {"captures": [{"frame": 1}]})
+
+    @staticmethod
+    def ui_row(**changes):
+        return {"kind": "image", "asked": "rbxthumb://type=AvatarHeadShot&id=7&w=150&h=150", "screen": "PlayerGui.Hud",
+                "where": "PlayerGui.Hud.Face", "reason": "HTTP 429", **changes}
+
+    def test_what_the_interface_lacks_is_told_and_fails_nothing(self):
+        font = self.ui_row(kind="font", asked="rbxassetid://9 700 italic", drawn="SourceSansPro-Bold", others=3)
+        private = self.ui_row(asked="https://example.invalid/a?key=1", where="Hud.token", reason="cookie refused")
+        shot = {"missing_ui": [self.ui_row(), font, private], "missing_ui_omitted": 2}
+        report, visual = {}, {"captures": [shot]}
+        play_assets.capture_details(report, visual, {})
+        self.assertEqual(shot["missing_ui"][:2], [self.ui_row(), dict(font)])
+        self.assertEqual(shot["missing_ui"][2], self.ui_row(asked="(redacted)", where="(redacted)", reason="unknown"))
+        self.assertNotIn("render_incomplete", visual)
+        self.assertEqual(report, {})
+
+    def told(self, **changes):
+        shot = {"missing_ui": [self.ui_row(**changes)]}
+        play_assets.capture_details({}, {"captures": [shot]}, {})
+        return shot["missing_ui"][0]
+
+    def test_the_interface_rows_keep_only_text_known_to_be_public(self):
+        long = "a1" * 16
+        public = {
+            "asked": ["15", "rbxassetid://15", "rbxassetid://15 (other text omitted)", "rbxassetid://9 700 italic",
+                      "rbxthumb://type=AvatarHeadShot&id=11&id=12", "rbxthumb://id=7&w=150&h=150&filters=circular",
+                      "rbxthumb://type=Avatar&id=7 (other text omitted)", "rbxasset://textures/ui/face.PNG",
+                      "rbxasset://fonts/families/Arial.json 400", "a web address", "a web address 400 italic",
+                      "(redacted) 400", "an EditableImage"],
+            "reason": sorted(play_assets.UI_REASONS) + ["HTTP 429", "cached: HTTP 403", "timeout", "outside", "unknown"],
+            "drawn": ["its public thumbnail", "a plain bar", "SourceSansPro-Bold", "rbxassetid://9", "(redacted)"],
+            "where": ["PlayerGui.Hud.Row (2), new!", "PlayerGui.Loja épica.(redacted).Face", "PlayerGui",
+                      "PlayerGui.Hud.v1.2 Panel.icon.png", "PlayerGui.Api.Key"],
+        }
+        for key, texts in public.items():
+            for text in texts:
+                with self.subTest(key=key, text=text):
+                    self.assertEqual(self.told(**{key: text})[key], text)
+        private = {
+            "asked": ["//cdn.example.invalid/clip?signature=MARK", "https://example.invalid/clip?sig=MARK",
+                      "cdn.example.invalid/face.png?key=MARK", "picture MARK", "rbxassetid://MARK",
+                      "rbxassetid://15?signature=MARK", "rbxthumb://type=Avatar&id=7&signature=MARK",
+                      "rbxthumb://type=MARK&id=7", "rbxthumb://type=Avatar&id=7MARK", "rbxasset://MARK",
+                      "rbxasset://textures/ui/face.png?sig=MARK", f"rbxasset://textures/{long}.png",
+                      "//example.invalid/family.json?sig=MARK 400", "see rbxassetid://15 MARK"],
+            "drawn": ["//example.invalid/?sig=MARK", "Arial.ttf?sig=MARK", long, ""],
+        }
+        for key, texts in private.items():
+            for text in texts:
+                with self.subTest(key=key, text=text):
+                    self.assertEqual(self.told(**{key: text})[key], "(redacted)")
+        for text in ("MARK", "failed at //example.invalid/?sig=MARK", 'there is no font family "MARK"', "HTTP 403 MARK"):
+            with self.subTest(reason=text):
+                self.assertEqual(self.told(reason=text)["reason"], "unknown")
+
+    PRIVATE_NAMES = ("clip?signature=v1.MARK", "?signature=v1.MARK", "clip.mp4?MARK", "clip.mp4?v1.MARK", "Bearer MARK",
+                     "Bearer v1.MARK", "bearer.MARK", "signature v1.MARK", "a.b=c.MARK", "clip?signature=MARK",
+                     "https://example.invalid/clip.MARK", "//cdn/clip?MARK", "https:MARK", "MARK@host", "MARK api_key",
+                     "MARK." + "a1" * 16)
+
+    def test_a_path_with_a_sign_of_an_address_or_a_key_is_hidden_whole(self):
+        for name in self.PRIVATE_NAMES:
+            for key in ("screen", "where"):
+                with self.subTest(key=key, name=name):
+                    row = self.told(**{key: f"PlayerGui.{name}.Face"})
+                    self.assertEqual(row, self.ui_row(**{key: "(redacted)"}))
+
+    def test_no_marked_text_of_the_interface_reaches_the_short_report_or_the_client(self):
+        mark = "//example.invalid/clip?signature=MARK"
+        rows = [self.ui_row(kind="video", asked=mark, screen=mark, where=mark, reason=mark, drawn=mark)]
+        rows += [self.ui_row(screen=f"PlayerGui.{name}", where=f"PlayerGui.{name}.Face")
+                 for name in self.PRIVATE_NAMES]
+        for row in rows:
+            with self.subTest(row=row):
+                shots = [{"frame": n, **({"missing_ui": [dict(row)]} if n == 1 else {})} for n in range(1, 10)]
+                visual = {"captures": shots}
+                play_assets.capture_details({}, visual, {})
+                short = playtest._short_visual(visual, "captures")
+                preview = mcp.play_preview({"ok": True, "visual": short})
+                self.assertEqual(preview["visual"]["missing_ui"], shots[0]["missing_ui"])
+                told = shots[0]["missing_ui"][0]
+                self.assertEqual((told["screen"], told["where"]), ("(redacted)", "(redacted)"))
+                for report in (visual, short, preview):
+                    self.assertNotIn("MARK", json.dumps(report))
+
+    def test_a_long_capture_keeps_the_first_rows_of_what_the_interface_lacks(self):
+        rows = [self.ui_row(where=f"PlayerGui.Hud.Face{n}") for n in range(5)]
+        shots = [{"frame": n, "missing_ui": rows, "missing_ui_omitted": 1} if n == 1 else {"frame": n} for n in range(1, 10)]
+        short = playtest._short_visual({"captures": shots}, "captures")
+        self.assertEqual(short["captures"][0]["missing_ui"], rows[:3])
+        self.assertEqual(short["captures"][0]["missing_ui_omitted"], 3)
+        self.assertEqual(short["missing"]["missing_ui"], {"frames": 1, "samples": []})
+        self.assertNotIn("missing_ui", short["captures"][1])
+        self.assertEqual(mcp.play_preview({"ok": True, "visual": short})["visual"]["missing_ui"], rows[:3])
 
     def test_paged_asset_summary_keeps_budget_and_omits_large_samples(self):
         report = response()
@@ -482,7 +671,10 @@ class OfflineReads(unittest.TestCase):
             with self.subTest(tool=tool):
                 expected = {"ok": True, "read_only": True} if body["op"] == "run" else {"ok": True}
                 self.response.read.return_value = json.dumps(expected).encode()
-                self.assertEqual(mcp.call_tool(self.game, tool, arguments), expected)
+                answer = mcp.call_tool(self.game, tool, arguments)
+                self.assertEqual(answer.pop("source"), "observer")
+                self.assertEqual(answer.pop("age_seconds", 0), 0)
+                self.assertEqual(answer, expected)
                 request = self.send.call_args.args[0]
                 self.assertEqual(request.full_url, "http://127.0.0.1:43210/")
                 self.assertEqual(request.get_method(), "POST")

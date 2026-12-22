@@ -3,7 +3,7 @@ local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local StudioTestService = game:GetService("StudioTestService")
 
-local pluginVersion = "1.6.1"
+local pluginVersion = "1.7.0"
 local configuration = __WORKFLOW_CONFIGURATION__
 
 local placeName = configuration.places[tostring(game.PlaceId)]
@@ -15,6 +15,12 @@ local INVENTORY_SLICE_SECONDS = 0.005
 -- After this long an inventory stops yielding and finishes at once: at a very low frame rate the slices
 -- would otherwise delay the next heartbeat toward the bridge's stale-observer timeout.
 local INVENTORY_YIELD_LIMIT_SECONDS = 3
+local CAPABILITIES = { "operation_batch", "poll" }
+local OPERATION_BATCH = 16
+local MANIFEST_BYTES = 400000
+local POLL_SECONDS = 6
+-- Checked once a second, so with a poll open a heartbeat leaves every two seconds.
+local POLLED_HEARTBEAT_SECONDS = 1.5
 
 local function consoleLevel(messageType)
     if messageType == Enum.MessageType.MessageError then
@@ -156,6 +162,11 @@ local guidEnabled = true
 local wakeSignal = Instance.new("BindableEvent")
 local wakePending = false
 local wakeWaiting = false
+local accepted = {}
+local pollThread
+local polling = false
+local pollGeneration = 0
+local pollSignals = 0
 
 local function signalWake()
     wakePending = true
@@ -180,6 +191,27 @@ local allowedRoots = {
 
 local function canEdit()
     return RunService:IsEdit() and StudioTestService.EditModeActive
+end
+
+local EncodingService
+
+-- The hash the bridge keeps for every source: SHA-256 of its UTF-8 bytes, in lowercase hex.
+local function sourceHash(source)
+    local bytes = EncodingService:ComputeStringHash(source, Enum.HashAlgorithm.Sha256)
+
+    return (string.gsub(bytes, ".", function(byte)
+        return string.format("%02x", string.byte(byte))
+    end))
+end
+
+-- The manifest is offered only when this Studio gives the published SHA-256 of "abc".
+local hashes, sample = pcall(function()
+    EncodingService = game:GetService("EncodingService")
+    return sourceHash("abc")
+end)
+
+if hashes and sample == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" then
+    table.insert(CAPABILITIES, 1, "manifest")
 end
 
 local lastEditing = canEdit()
@@ -237,6 +269,19 @@ local function transportCode(message)
     return "transport_failed"
 end
 
+local function httpRequest(endpoint, payload, requestTimeout)
+    return {
+        Url = configuration.endpoint .. endpoint,
+        Method = "POST",
+        Timeout = requestTimeout,
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["X-Studio-Workflow-Key"] = configuration.key,
+        },
+        Body = HttpService:JSONEncode(payload),
+    }
+end
+
 local function post(endpoint, payload, expectedEpoch, requireEdit)
     checkEpoch(expectedEpoch, requireEdit)
     payload.place_id = game.PlaceId
@@ -251,15 +296,7 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
 
     local requestTimeout = if endpoint == "/snapshot/finish" then 55 else 8
     local requestDeadline = if endpoint == "/snapshot/finish" then 120 else 55
-    local request = {
-        Url = configuration.endpoint .. endpoint,
-        Method = "POST",
-        Headers = {
-            ["Content-Type"] = "application/json",
-            ["X-Studio-Workflow-Key"] = configuration.key,
-        },
-        Body = HttpService:JSONEncode(payload),
-    }
+    local request = httpRequest(endpoint, payload, requestTimeout)
     local deadline = os.clock() + requestDeadline
     local decoded
     local lastTransportError
@@ -343,7 +380,7 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
         pendingTransportError = nil
     end
 
-    if endpoint == "/operation/result" and decoded.terminal == true and decoded.ok == true then
+    if (endpoint == "/operation/result" or endpoint == "/operation/results") and decoded.terminal == true and decoded.ok == true then
         if decoded.snapshot_required == true or decoded.complete == false then
             initialized = false
         end
@@ -373,6 +410,97 @@ local function post(endpoint, payload, expectedEpoch, requireEdit)
     end
 
     return decoded
+end
+
+local function pollOnce(expectedEpoch)
+    local response = HttpService:RequestAsync(httpRequest("/poll", {
+        place_id = game.PlaceId,
+        session = session,
+        protocol_version = 3,
+        request_id = HttpService:GenerateGUID(false),
+        epoch = expectedEpoch,
+        mode = "Edit",
+        generation = pollGeneration,
+        wait_seconds = POLL_SECONDS,
+    }, POLL_SECONDS + 2))
+
+    if not response.Success then
+        return nil
+    end
+
+    local answer = HttpService:JSONDecode(response.Body)
+
+    if typeof(answer) ~= "table" or answer.ok ~= true or typeof(answer.generation) ~= "number" then
+        return nil
+    end
+
+    return answer
+end
+
+-- The bridge holds each request until there is work. A poll never carries work: it only brings the next
+-- heartbeat forward, so losing one costs no more than the one-second heartbeat that takes over.
+local function pollForWork()
+    local pollFailures = 0
+
+    while running and accepted.poll do
+        local expectedEpoch = epoch
+
+        if not initialized or serverPaused or not canEdit() then
+            polling = false
+            task.wait(0.5)
+            continue
+        end
+
+        local reached, answer = pcall(pollOnce, expectedEpoch)
+
+        if not running then
+            break
+        end
+
+        if not reached then
+            polling = false
+            pollFailures += 1
+            task.wait(math.min(2 ^ pollFailures, 30))
+        elseif not answer then
+            -- Refused. The next snapshot negotiates again.
+            accepted.poll = nil
+        elseif answer.stale then
+            polling = false
+            pollSignals += 1
+            lastHeartbeat = 0
+            signalWake()
+            task.wait(0.5)
+        else
+            polling = true
+            pollFailures = 0
+            pollGeneration = answer.generation
+
+            if answer.work and expectedEpoch == epoch then
+                pollSignals += 1
+                lastHeartbeat = 0
+                signalWake()
+
+                -- Zero until a heartbeat comes back with nothing left to do.
+                while running and lastHeartbeat == 0 and expectedEpoch == epoch do
+                    task.wait(0.1)
+                end
+            end
+        end
+    end
+
+    polling = false
+end
+
+local function accept(capabilities)
+    table.clear(accepted)
+
+    if typeof(capabilities) ~= "table" then
+        return
+    end
+
+    for _, capability in capabilities do
+        accepted[capability] = true
+    end
 end
 
 local function supported(instance)
@@ -809,6 +937,77 @@ local function sendBatches(endpoint, records, expectedEpoch, snapshotId)
     end
 end
 
+-- Sends the hash of every source and returns the records whose source the bridge does not have.
+local function sendManifest(records, expectedEpoch, snapshotId)
+    local recordsByPath = {}
+    local missing = {}
+    local entries = {}
+    local bytes = 0
+    local manifestStarted = os.clock()
+    local sliceStarted = manifestStarted
+
+    local function send()
+        local response = post("/snapshot/manifest", { entries = entries, snapshot_id = snapshotId }, expectedEpoch, true)
+
+        if typeof(response.missing) ~= "table" then
+            error("Studio workflow: invalid manifest response")
+        end
+
+        for _, path in response.missing do
+            local record = recordsByPath[path]
+
+            if not record then
+                error("Studio workflow: invalid manifest response")
+            end
+
+            table.insert(missing, record)
+        end
+
+        entries = {}
+        bytes = 0
+        manifestStarted = os.clock()
+        sliceStarted = manifestStarted
+    end
+
+    for _, record in records do
+        local entry = {
+            path = record.path,
+            instance_path = record.instance_path,
+            sync_status = record.sync_status,
+            metadata = record.metadata,
+            sha256 = sourceHash(record.source),
+        }
+        local length = #HttpService:JSONEncode(entry) + 1
+
+        if length > MANIFEST_BYTES then
+            -- Names and metadata alone fill a request, so this script goes whole, as without a manifest.
+            table.insert(missing, record)
+        else
+            if bytes + length > MANIFEST_BYTES then
+                send()
+            end
+
+            recordsByPath[record.path] = record
+            table.insert(entries, entry)
+            bytes += length
+        end
+
+        local now = os.clock()
+
+        if now - sliceStarted >= INVENTORY_SLICE_SECONDS and now - manifestStarted < INVENTORY_YIELD_LIMIT_SECONDS then
+            task.wait()
+            checkEpoch(expectedEpoch, true)
+            sliceStarted = os.clock()
+        end
+    end
+
+    if #entries > 0 then
+        send()
+    end
+
+    return missing
+end
+
 local function fullSnapshot(expectedEpoch)
     checkEpoch(expectedEpoch, true)
     local records = {}
@@ -839,7 +1038,10 @@ local function fullSnapshot(expectedEpoch)
         count = #records,
         snapshot_id = snapshotId,
         script_guids = true,
+        capabilities = CAPABILITIES,
     }, expectedEpoch, true)
+
+    accept(response.capabilities)
 
     if guidEnabled and response.script_guids ~= true then
         guidEnabled = false
@@ -847,6 +1049,10 @@ local function fullSnapshot(expectedEpoch)
             error(incompleteSnapshot, 0)
         end
     end
+    if accepted.manifest then
+        records = sendManifest(records, expectedEpoch, snapshotId)
+    end
+
     sendBatches("/snapshot/batch", records, expectedEpoch, snapshotId)
     post("/snapshot/finish", { snapshot_id = snapshotId }, expectedEpoch, true)
 
@@ -872,6 +1078,10 @@ local function fullSnapshot(expectedEpoch)
 
     initialized = true
     lastInventory = os.clock()
+
+    if accepted.poll and (not pollThread or coroutine.status(pollThread) == "dead") then
+        pollThread = task.spawn(pollForWork)
+    end
 end
 
 local function flush(expectedEpoch)
@@ -984,6 +1194,30 @@ local function inventory(expectedEpoch)
 end
 
 local function sendPendingResults(expectedEpoch)
+    while accepted.operation_batch and next(pendingResults) do
+        local results = {}
+
+        for _, result in pendingResults do
+            table.insert(results, result)
+
+            if #results == OPERATION_BATCH then
+                break
+            end
+        end
+
+        local success, message = pcall(post, "/operation/results", { results = results }, expectedEpoch, true)
+
+        if not success then
+            -- An older bridge may have taken over. One at a time works with both, until the next snapshot.
+            accepted.operation_batch = nil
+            error(message, 0)
+        end
+
+        for _, result in results do
+            pendingResults[result.id] = nil
+        end
+    end
+
     for operationId, result in pendingResults do
         post("/operation/result", result, expectedEpoch, true)
         pendingResults[operationId] = nil
@@ -1017,7 +1251,6 @@ local function performOperation(operation, expectedEpoch, attempt)
 
     if operationResults[operation.id] then
         pendingResults[operation.id] = operationResults[operation.id]
-        sendPendingResults(expectedEpoch)
         return
     end
 
@@ -1087,8 +1320,28 @@ local function performOperation(operation, expectedEpoch, attempt)
     local result = { id = operation.id, outcome = outcome, details = { message = reason } }
     operationResults[operation.id] = result
     pendingResults[operation.id] = result
-    flush(expectedEpoch)
-    sendPendingResults(expectedEpoch)
+end
+
+local function refuseOperation(operation, code, message)
+    local result = {
+        id = operation.id,
+        outcome = "rejected",
+        details = { message = message, code = code, write_attempted = false },
+    }
+    operationResults[operation.id] = result
+    pendingResults[operation.id] = result
+end
+
+local function interruptionCode(expectedEpoch, message)
+    if not canEdit() then
+        return "play_mode"
+    elseif expectedEpoch ~= epoch then
+        return "session_changed"
+    elseif message == incompleteSnapshot then
+        return "snapshot_incomplete"
+    end
+
+    return "transfer_interrupted"
 end
 
 local function applyOperation(operation, expectedEpoch)
@@ -1112,23 +1365,7 @@ local function applyOperation(operation, expectedEpoch)
     end
 
     if running and not attempt.writeAttempted and not operationResults[operation.id] then
-        local code = "transfer_interrupted"
-
-        if not canEdit() then
-            code = "play_mode"
-        elseif expectedEpoch ~= epoch then
-            code = "session_changed"
-        elseif message == incompleteSnapshot then
-            code = "snapshot_incomplete"
-        end
-
-        local result = {
-            id = operation.id,
-            outcome = "rejected",
-            details = { message = "Operation interrupted before a source write", code = code, write_attempted = false },
-        }
-        operationResults[operation.id] = result
-        pendingResults[operation.id] = result
+        refuseOperation(operation, interruptionCode(expectedEpoch, message), "Operation interrupted before a source write")
     end
 
     if operationResults[operation.id] then
@@ -1136,6 +1373,49 @@ local function applyOperation(operation, expectedEpoch)
     end
 
     error(message, 0)
+end
+
+local function dependencyFailed(operation)
+    for _, operationId in operation.after or {} do
+        local earlier = operationResults[operationId]
+
+        if not earlier or earlier.outcome ~= "applied" then
+            return true
+        end
+    end
+
+    return false
+end
+
+-- Applies what one heartbeat brought, in order, and reports it together.
+local function applyOperations(operations, expectedEpoch)
+    for position, operation in operations do
+        if typeof(operation) == "table" and typeof(operation.id) == "string"
+            and not operationResults[operation.id] and dependencyFailed(operation) then
+            refuseOperation(operation, "dependency_failed", "A required module was not applied")
+            continue
+        end
+
+        local success, message = pcall(applyOperation, operation, expectedEpoch)
+
+        if not success then
+            -- The bridge counts every operation it handed out as possibly written until it hears otherwise.
+            for later = position + 1, #operations do
+                local waiting = operations[later]
+
+                if running and typeof(waiting) == "table" and typeof(waiting.id) == "string"
+                    and not operationResults[waiting.id] and not attemptedOperations[waiting.id] then
+                    refuseOperation(waiting, interruptionCode(expectedEpoch, message), "Operation interrupted before a source write")
+                end
+            end
+
+            error(message, 0)
+        end
+    end
+
+    -- The new sources go first, so each result finds its write already observed.
+    flush(expectedEpoch)
+    sendPendingResults(expectedEpoch)
 end
 
 local function exportPackage(request, expectedEpoch)
@@ -1297,6 +1577,13 @@ local function stop()
     invalidate()
     stopConsole()
 
+    if pollThread then
+        -- The engine may refuse to cancel a thread inside a request; it then ends with that request.
+        pcall(task.cancel, pollThread)
+        pollThread = nil
+        polling = false
+    end
+
     for _, connection in connections do
         connection:Disconnect()
     end
@@ -1322,24 +1609,15 @@ if plugin then
         stop()
         task.spawn(function()
             pcall(function()
-                HttpService:RequestAsync({
-                    Url = configuration.endpoint .. "/disconnect",
-                    Method = "POST",
-                    Timeout = 1,
-                    Headers = {
-                        ["Content-Type"] = "application/json",
-                        ["X-Studio-Workflow-Key"] = configuration.key,
-                    },
-                    Body = HttpService:JSONEncode({
-                        place_id = game.PlaceId,
-                        session = session,
-                        protocol_version = 3,
-                        request_id = HttpService:GenerateGUID(false),
-                        epoch = finalEpoch,
-                        unloaded = true,
-                        mode = if canEdit() then "Edit" else "Play",
-                    }),
-                })
+                HttpService:RequestAsync(httpRequest("/disconnect", {
+                    place_id = game.PlaceId,
+                    session = session,
+                    protocol_version = 3,
+                    request_id = HttpService:GenerateGUID(false),
+                    epoch = finalEpoch,
+                    unloaded = true,
+                    mode = if canEdit() then "Edit" else "Play",
+                }, 1))
             end)
         end)
     end))
@@ -1353,7 +1631,8 @@ local controller = {
     transportStatus = function()
         return {
             transport = "http",
-            heartbeatInterval = 1,
+            heartbeatInterval = if polling then 2 else 1,
+            polling = polling,
             retryFailures = failures,
             pendingTransportError = if pendingTransportError then pendingTransportError.code else nil,
         }
@@ -1402,8 +1681,13 @@ task.spawn(function()
                 flush(expectedEpoch)
             end
 
-            if os.clock() - lastHeartbeat >= 1 then
-                local response = post("/heartbeat", { operation_chunks = true, package_exports = true }, expectedEpoch, true)
+            if os.clock() - lastHeartbeat >= (if polling then POLLED_HEARTBEAT_SECONDS else 1) then
+                local signals = pollSignals
+                local response = post("/heartbeat", {
+                    operation_chunks = true,
+                    package_exports = true,
+                    operation_limit = if accepted.operation_batch then OPERATION_BATCH else nil,
+                }, expectedEpoch, true)
                 local syncWarning = table.concat(response.sync_issues or {}, "\n")
 
                 if syncWarning ~= lastSyncWarning then
@@ -1416,11 +1700,9 @@ task.spawn(function()
 
                 local handled = 0
 
-                if not outboundPaused then
-                    for _, operation in response.operations or {} do
-                        applyOperation(operation, expectedEpoch)
-                        handled += 1
-                    end
+                if not outboundPaused and response.operations and #response.operations > 0 then
+                    applyOperations(response.operations, expectedEpoch)
+                    handled += #response.operations
                 end
 
                 for _, request in response.package_exports or {} do
@@ -1428,9 +1710,9 @@ task.spawn(function()
                     handled += 1
                 end
 
-                if handled > 0 then
-                    -- The bridge hands out one job per heartbeat: while a queue drains, ask for the next one at
-                    -- once instead of a full interval later. An idle bridge still sees one heartbeat per second.
+                if handled > 0 or pollSignals ~= signals then
+                    -- While a queue drains, ask for the rest at once instead of a full interval later. A poll
+                    -- answered during this heartbeat may announce work the heartbeat did not bring.
                     lastHeartbeat = 0
                     signalWake()
                 else

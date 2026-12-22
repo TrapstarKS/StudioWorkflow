@@ -6,7 +6,7 @@ import unittest
 import os
 from unittest import mock
 
-from studioworkflow import mcp, syntax
+from studioworkflow import mcp, mcp_route, syntax
 
 
 class SyntaxCheckTest(unittest.TestCase):
@@ -42,11 +42,21 @@ class SyntaxCheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             syntax.check_syntax(self.root, "main", ["../../../secret.luau"])
 
-    def test_real_checker_when_built(self):
+    def require_checker(self):
         try:
             syntax.checker_binary()
         except RuntimeError:
             self.skipTest("luau_check is not built")
+
+    def test_the_studio_script_compiles_with_a_request_in_front(self):
+        self.require_checker()
+        code = mcp_route.studio_code("tree", {"path": 'Workspace.["a\nb"]'}, 7)
+        (self.files / "Request.luau").write_text(code, encoding="utf-8")
+        result = syntax.check_syntax(self.root, "main", ["Request.luau"])
+        self.assertEqual((result["checked"], result["errors"]), (1, []))
+
+    def test_real_checker_when_built(self):
+        self.require_checker()
         result = syntax.check_syntax(self.root, "main")
         self.assertEqual(result["checked"], 2)
         self.assertEqual([e["path"] for e in result["errors"]], ["Server/Bad.luau"])

@@ -111,6 +111,31 @@ impl fmt::Display for Failure {
 
 pub type Reply = Result<Value, Failure>;
 
+/// Reads the bridge's `/health` from any thread.
+#[derive(Clone)]
+pub struct Health {
+    agent: ureq::Agent,
+    endpoint: String,
+    key: String,
+}
+
+impl Health {
+    pub fn read(&self) -> Option<Value> {
+        let mut response = self.agent.get(format!("{}/health", self.endpoint))
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_millis(500)))
+            .build()
+            .header("X-Studio-Workflow-Key", &self.key)
+            .call().ok()?;
+        if response.status().as_u16() != 200 {
+            return None;
+        }
+        let text = response.body_mut().with_config().limit(1024 * 1024).read_to_string().ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
 pub struct Bridge {
     agent: ureq::Agent,
     endpoint: String,
@@ -186,19 +211,8 @@ impl Bridge {
         self.place_id
     }
 
-    pub fn health(&self) -> Option<Value> {
-        let mut response = self.agent.get(format!("{}/health", self.endpoint))
-            .config()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_millis(500)))
-            .build()
-            .header("X-Studio-Workflow-Key", &self.key)
-            .call().ok()?;
-        if response.status().as_u16() != 200 {
-            return None;
-        }
-        let text = response.body_mut().with_config().limit(1024 * 1024).read_to_string().ok()?;
-        serde_json::from_str(&text).ok()
+    pub fn health(&self) -> Health {
+        Health { agent: self.agent.clone(), endpoint: self.endpoint.clone(), key: self.key.clone() }
     }
 
     pub fn epoch(&self) -> u64 {

@@ -205,9 +205,10 @@ def pool_counts(root):
 
 
 def _lifecycle_summary(game, place):
-    from . import studio_lifecycle
+    from . import edit_owner, studio_lifecycle
     try:
-        record = studio_lifecycle.status(game, place)
+        with edit_owner.PROBE:
+            record = studio_lifecycle.status(game, place)
     except studio_lifecycle.InvalidState:
         record = {"code": "lifecycle_invalid", "pending": True}
     except OSError:
@@ -275,8 +276,9 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
             receipt_advice = receipt_advice or row["next"]
         row.update(edit_owner.read(game, place, observer=observer).public(
             bridge_ready=info.get("state") == "ready", port=observer_save.observer_port(observer, game.config.get("port"))))
-        if "auto_reconnect" in info:
-            row["auto_reconnect"] = info["auto_reconnect"]
+        for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
+            if info.get(field):
+                row[field] = info[field]
         result["places"][place] = row
         if not record_problem and (lifecycle.get("active") or lifecycle.get("pending")):
             result.setdefault("next", "Wait for the Studio operation. Do not repeat it.")

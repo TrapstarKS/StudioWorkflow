@@ -76,6 +76,8 @@ def validate_config(config):
                 "sync_debounce_seconds": 1.5, "minimum_observer_protocol": 3}
     for name, default in defaults.items():
         config.setdefault(name, default)
+    if config.get("core", "python") not in ("python", "rust"):
+        raise ValueError("core must be python or rust")
     if type(config["auto_sync"]) is not bool:
         raise ValueError("auto_sync must be true or false")
     for name, low, high in (("heartbeat_timeout_seconds", 5, 300), ("sync_debounce_seconds", 0, 60)):

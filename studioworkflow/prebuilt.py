@@ -23,6 +23,8 @@ import zlib
 from . import __version__
 
 TOOLS = ("studioworkflow-tc", "play_test", "rbx_query", "luau_check")
+# A package may leave these out: the Python bridge does their work. A manifest that lists one makes it required.
+OPTIONAL = ("sw_core",)
 LIMIT = 128 * 1024 * 1024
 DOWNLOAD_SECONDS = 300
 MEMBER_LIMIT = 256 * 1024 * 1024
@@ -30,6 +32,10 @@ TOTAL_LIMIT = 512 * 1024 * 1024
 MANIFEST_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST"
 PIN_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256"
 ZIP_ENV = "STUDIOWORKFLOW_PREBUILT_ZIP"
+
+
+def tool_names(target, tools=TOOLS):
+    return tuple(name + ".exe" for name in tools) if target == "windows-x64" else tuple(tools)
 
 
 @dataclass(frozen=True)
@@ -41,7 +47,8 @@ class Manifest:
 
     @property
     def names(self):
-        return tuple(name + ".exe" for name in TOOLS) if self.target == "windows-x64" else TOOLS
+        files = self.files if isinstance(self.files, dict) else {}
+        return tool_names(self.target) + tuple(n for n in tool_names(self.target, OPTIONAL) if n in files)
 
     @property
     def asset(self):
@@ -97,9 +104,17 @@ WINDOWS_161 = Manifest("1.6.1", "windows-x64",
                            "rbx_query.exe": "4ccf3b7a9faa7e906699c08d8f43000d599968caceb02186474f7821253a38ad",
                            "studioworkflow-tc.exe": "821838d606971cbed6f653894827d80956db53e8e420edbe48ca504dd486e63f",
                        })
-_PREVIOUS_WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160)
-_REQUIRED_WINDOWS = ("1.6.0", "1.6.1")
-RELEASES = {(release.version, release.target): release for release in _PREVIOUS_WINDOWS}
+WINDOWS_170 = Manifest("1.7.0", "windows-x64",
+                       "4105cda5052b15c331bff557e4ac44a0c3e7be04e3a4ece2bfa61b59bb1dff51", {
+                           "luau_check.exe": "ada71e13d5193867205717ce2dc18ddc5a18b9fc21dcc8dc7e281221b4a25259",
+                           "play_test.exe": "398ab18c4d4d21de7a96664fe921713b3cfb2d19799b32d9662c0bfe8008eb13",
+                           "rbx_query.exe": "0c36411ead86a042f01c996f8e08b66f39f9b8c97b504eab2093953db4c1bab8",
+                           "studioworkflow-tc.exe": "efd8cc38fce2d258c82232c4b378de636942bda22d360405826ba62e60f20b2d",
+                       })
+# A new version adds its reviewed manifest here after the final build. Until then its Windows setup stops.
+_WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
+            WINDOWS_170)
+RELEASES = {(release.version, release.target): release for release in _WINDOWS}
 
 
 def host_target():
@@ -137,23 +152,28 @@ def _read_json(path, pin=None):
 
 def _check_files(files, names):
     if not isinstance(files, dict) or set(files) != set(names) or not all(map(_digest, files.values())):
-        raise ValueError("Expected SHA-256 checksums for exactly the four native tools")
+        raise ValueError("Expected SHA-256 checksums for exactly the four native tools, plus sw_core where it ships")
 
 
-_check_files(WINDOWS_160.files, WINDOWS_160.names)
-if WINDOWS_161 is not None:
-    _check_files(WINDOWS_161.files, WINDOWS_161.names)
-    RELEASES["1.6.1", "windows-x64"] = WINDOWS_161
+def _requires_pins(version):
+    """Windows releases from 1.6.0 on. A development version that is not three numbers only warns."""
+    numbers = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+    return numbers is not None and tuple(map(int, numbers.groups())) >= (1, 6, 0)
+
+
+for _release in _WINDOWS:
+    if _requires_pins(_release.version):
+        _check_files(_release.files, _release.names)
 
 
 def _check_release(release, target, *, published):
     if release.version != __version__ or release.target != target or not _digest(release.sha256):
         raise ValueError(f"Expected version {__version__}, target {target} and a ZIP SHA-256")
-    # Legacy archive-only registrations derive all four hashes on verified extraction.
+    # Legacy archive-only registrations derive their hashes on verified extraction.
     if not published or release.files is not None:
         _check_files(release.files, release.names)
-    if target == "windows-x64" and release.version in _REQUIRED_WINDOWS:
-        for old in _PREVIOUS_WINDOWS:
+    if target == "windows-x64" and _requires_pins(release.version):
+        for old in _WINDOWS:
             if old.version == release.version:
                 continue
             if release.sha256 == old.sha256:
@@ -344,6 +364,21 @@ def _extract(bundle, release, staging):
     return hashes
 
 
+def _publish(staging, folder):
+    """Rename the verified tools into place. On Windows an antivirus can hold new executables for a few seconds."""
+    for delay in (0.1, 0.3, 1, 3):
+        try:
+            staging.rename(folder)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    try:
+        staging.rename(folder)
+    except PermissionError as error:
+        raise ValueError(f"Cannot create {folder}: the new files are in use or blocked ({error.strerror}). "
+                         "Nothing was installed or replaced. Check the antivirus and retry.") from error
+
+
 def install(release, archive=None):
     if sys.prefix == sys.base_prefix:
         raise ValueError("Run with the Python interpreter in the setup virtual environment.")
@@ -360,7 +395,8 @@ def install(release, archive=None):
     if archive is None and not published:
         raise ValueError(f"Local manifest requires a local ZIP argument or {ZIP_ENV}")
     folder.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+    # A file still held by an antivirus must not replace the error below with one about removing the staging copy.
+    with tempfile.TemporaryDirectory(dir=folder.parent, ignore_cleanup_errors=True) as tmp:
         staging = Path(tmp) / "bin"
         staging.mkdir()
         with tempfile.TemporaryFile(dir=tmp) as data:
@@ -377,7 +413,7 @@ def install(release, archive=None):
             with zipfile.ZipFile(data) as bundle:
                 hashes = _extract(bundle, release, staging)
         if not _present(folder):
-            staging.rename(folder)
+            _publish(staging, folder)
         else:
             _verify(folder, replace(release, files=hashes), release.names)
     return folder
@@ -403,7 +439,7 @@ def main(argv=None):
         release = selected(target)
         if not release:
             reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."
-            if archive or (target == "windows-x64" and __version__ in _REQUIRED_WINDOWS):
+            if archive or (target == "windows-x64" and _requires_pins(__version__)):
                 raise ValueError(reason + " See docs/prebuilt.md for local verification.")
             print(reason + " Skipping native tools. Plugin setup and explicit local builds remain available.",
                   file=sys.stderr)
