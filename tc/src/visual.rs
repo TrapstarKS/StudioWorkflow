@@ -832,68 +832,6 @@ fn tell(last: &mut Vec<u64>, ids: Vec<u64>, sink: impl FnOnce(&[u64])) {
     }
 }
 
-#[cfg(test)]
-/// How the skins look their bones up for a frame. A still looks every one up again. A clip does so
-/// only when the tree changed since the frame before: with the same tree, the document's version
-/// alone tells `update_skins` to read the bones' frames again.
-fn bones_read(video: bool, posed: Option<(u64, u64)>, tree: (u64, u64)) -> kiu_core::tree_log::TreeRead<'static> {
-    if video && posed == Some(tree) {
-        kiu_core::tree_log::TreeRead::Unchanged
-    } else {
-        kiu_core::tree_log::TreeRead::Lapsed
-    }
-}
-
-#[cfg(test)]
-/// A skinned mesh is posed when first bound, and a later scene binding it again gets the same
-/// vertices: every frame asks for the pose anew. `posed` is the document and tree version of the
-/// last one. Returns whether a pose changed.
-fn pose_skins(world: &mut SceneRenderer, queue: &wgpu::Queue, doc: &Doc, posed: &mut Option<(u64, u64)>, video: bool) -> bool {
-    let tree = (doc.serial, doc.tree_version);
-    let read = bones_read(video, *posed, tree);
-    *posed = Some(tree);
-    world.update_skins(&doc.dom, queue, read, doc.version, |_| true)
-}
-
-#[cfg(test)]
-fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> Option<Vec<usize>> {
-    if old.len() != new.len() || old.is_empty() {
-        return None;
-    }
-    let mut changed = Vec::new();
-    for (index, (a, b)) in old.iter().zip(new).enumerate() {
-        if a != b {
-            changed.push(index);
-            if changed.len() > old.len() / 4 {
-                return None;
-            }
-        }
-    }
-    Some(changed)
-}
-
-#[cfg(test)]
-const MAX_BUILDS: usize = 4;
-
-#[cfg(test)]
-#[derive(Default)]
-struct BuildPass {
-    initial: Option<usize>,
-    arrived: bool,
-}
-
-#[cfg(test)]
-impl BuildPass {
-    fn sample(&mut self, here: usize) {
-        self.arrived = here > *self.initial.get_or_insert(here);
-    }
-
-    fn rebuild(&self, builds: usize, fitted: bool) -> bool {
-        // Only the first pass can miss an arrival between the build and the first sample.
-        builds < MAX_BUILDS && (fitted || self.arrived || builds == 1 && self.initial.unwrap_or(0) > 0)
-    }
-}
-
 fn fitting<'a>(items: impl Iterator<Item = &'a scene::NeedItem>) -> usize {
     items.filter(|item| item.pixels > 0.0
         && matches!(item.need, scene::Need::Fit(_))
@@ -1466,6 +1404,101 @@ fn crop(doc: &Doc, area: Rect, spec: &Shot, absolute: &HashMap<Ref, Rect>, size:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_visible_manifest_retries_even_if_no_generation_changes() {
+        use scene::{Extra, Need, NeedItem, NeedState, Role, Sources};
+        use std::cell::Cell;
+
+        struct Late(Cell<bool>);
+        impl Sources for Late {
+            fn generation(&self) -> Option<u64> { Some(0) }
+            fn state(&self, item: &NeedItem) -> NeedState {
+                if item.need == Need::Mesh(17) && !self.0.get() {
+                    NeedState::Retrying("busy".into())
+                } else {
+                    NeedState::Ready
+                }
+            }
+            fn ask(&self, item: &NeedItem, _: Option<&[u8]>) -> NeedState { self.state(item) }
+            fn extent(&self, _: u64) -> Option<(Vec3, Vec3)> { None }
+            fn pack(&self, _: u64) -> Option<kiu_texture::TexturePack> { None }
+            fn fit(&self, _: &kiu_core::WeakDom, _: Ref) -> NeedState { NeedState::Ready }
+        }
+
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let mut manifest = scene::Manifest::open(&doc);
+        manifest.set(Role::Clothing, [Extra {
+            need: Need::Mesh(17), owner: doc.service("Workspace").unwrap(), pixels: 50.,
+            content: None, state: NeedState::Unasked,
+        }]);
+        manifest.look(&doc.dom, &Camera::default(), [320, 240]);
+        let late = Late(Cell::new(false));
+        let wake = ready::Wake::default();
+        let mut calls = 0;
+        let (done, _) = wake.settle_with_retry(Instant::now() + Duration::from_secs(5), || {
+            let (progress, retry) = request_scene(&mut manifest, &doc, &late);
+            calls += 1;
+            if !late.0.replace(true) {
+                assert!(!progress.settled());
+                assert!(retry.is_some());
+            }
+            (progress.settled(), !progress.settled(), retry)
+        });
+        assert!(done);
+        assert_eq!(calls, 2);
+    }
+
+    // Reference policies for the original skin, upload and retry regression cases.
+    fn bones_read(video: bool, posed: Option<(u64, u64)>, tree: (u64, u64)) -> kiu_core::tree_log::TreeRead<'static> {
+        if video && posed == Some(tree) {
+            kiu_core::tree_log::TreeRead::Unchanged
+        } else {
+            kiu_core::tree_log::TreeRead::Lapsed
+        }
+    }
+
+    fn pose_skins(world: &mut SceneRenderer, queue: &wgpu::Queue, doc: &Doc, posed: &mut Option<(u64, u64)>, video: bool) -> bool {
+        let tree = (doc.serial, doc.tree_version);
+        let read = bones_read(video, *posed, tree);
+        *posed = Some(tree);
+        world.update_skins(&doc.dom, queue, read, doc.version, |_| true)
+    }
+
+    fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> Option<Vec<usize>> {
+        if old.len() != new.len() || old.is_empty() {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for (index, (a, b)) in old.iter().zip(new).enumerate() {
+            if a != b {
+                changed.push(index);
+                if changed.len() > old.len() / 4 {
+                    return None;
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    const MAX_BUILDS: usize = 4;
+
+    #[derive(Default)]
+    struct BuildPass {
+        initial: Option<usize>,
+        arrived: bool,
+    }
+
+    impl BuildPass {
+        fn sample(&mut self, here: usize) {
+            self.arrived = here > *self.initial.get_or_insert(here);
+        }
+
+        fn rebuild(&self, builds: usize, fitted: bool) -> bool {
+            // Only the first pass can miss an arrival between the build and the first sample.
+            builds < MAX_BUILDS && (fitted || self.arrived || builds == 1 && self.initial.unwrap_or(0) > 0)
+        }
+    }
 
     #[test]
     fn wait_budget_is_strict_and_does_not_change_the_clock() {

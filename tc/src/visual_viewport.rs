@@ -155,7 +155,6 @@ impl Frames {
             let mut lacking = Lacking::in_view(view);
             let build = {
                 let mut assets = Tracked {
-                    effects: None,
                     inner: scene::StoreAssets {
                         meshes,
                         fits,
