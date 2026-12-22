@@ -1573,6 +1573,26 @@ type AssetHooks = (fn(u64) -> Option<&'static str>, fn(&[u64]));
 
 // Set once by the host of an authorized Play. Neither call waits or fetches.
 static ASSET_HOOKS: std::sync::OnceLock<AssetHooks> = std::sync::OnceLock::new();
+type AssetObserver = fn(&Doc, &[u64]);
+static ASSET_OBSERVER: std::sync::OnceLock<AssetObserver> = std::sync::OnceLock::new();
+
+#[allow(dead_code)]
+pub(crate) fn register_asset_observer(observer: AssetObserver) {
+    let _ = ASSET_OBSERVER.set(observer);
+}
+
+fn observe_assets(doc: &Doc, ids: &[u64]) {
+    if let Some(observe) = ASSET_OBSERVER.get() {
+        observe(doc, ids);
+    }
+}
+
+// The live document and its script-created instances disappear on stop.
+pub(crate) fn observe_runtime(shared: &Shared) {
+    if let Some(observe) = ASSET_OBSERVER.get() {
+        observe(shared.model.read().active(), &[]);
+    }
+}
 
 /// `reason` names why an asset is missing in the words of the run's report ("pending" while it is
 /// being fetched, None once delivered or when nothing asked for it). `prioritize` receives the ids
@@ -3121,6 +3141,9 @@ fn play_once(
     let audited = layout.is_some() || steps.iter().any(|step| step.get("layout").is_some());
     run.running();
     let real = run.started.elapsed().as_secs_f64();
+    if !matches!(run.stop, Some(Stop::Engine(_) | Stop::Budget)) {
+        observe_runtime(&shared);
+    }
     if let Err(error) = run.engine.stop() {
         run.stop = Some(Stop::Engine(error));
     }

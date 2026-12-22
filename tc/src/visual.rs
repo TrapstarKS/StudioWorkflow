@@ -1002,7 +1002,12 @@ impl Gpu {
         self.ctx.set_pixels_per_point(scale);
         let (mut output, absolute) = laid_out(&self.ctx, &mut self.gui, doc, area, containers, time);
         self.apply_textures(&mut output);
-        tell(&mut self.preferred, crop_images(doc, area, size, spec, &absolute), super::prefer_assets);
+        tell(&mut self.preferred, crop_images(doc, area, size, spec, &absolute), |ids| {
+            super::prefer_assets(ids);
+            if !ids.is_empty() {
+                super::observe_assets(doc, ids);
+            }
+        });
         self.pass(doc, area, containers, None, time);
         self.viewports(doc, scale, true);
     }

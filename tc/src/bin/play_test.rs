@@ -376,6 +376,7 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
         let live = asset_auth::prepare(&doc, &file, request)?;
         // Before any capture: it asks why an image is missing, and says which ones it shows.
         play::register_asset_callbacks(asset_auth::capture_reason, asset_auth::prioritize_visible);
+        play::register_asset_observer(asset_auth::observe);
         initial.replace(Some(doc));
         Some(live)
     } else {
@@ -514,6 +515,9 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
     }
     let played = shared.stats.lock().time;
     let real = started.elapsed().as_secs_f64();
+    if live.is_some() && Instant::now() < deadline && !log.interrupted() {
+        play::observe_runtime(&shared);
+    }
     let stopped = engine.stop().is_ok();
     let mut snapshot = kiu_engine::gaps::snapshot(&shared);
 
