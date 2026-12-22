@@ -89,6 +89,21 @@ class EditCycleTest(unittest.TestCase):
             self.assertEqual(python.kwargs["env"][key], core["executable"])
         self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol"])
 
+    def test_rust_tests_include_the_library_of_a_crate_that_has_one(self):
+        source = self.root / "tc" / "src"
+        source.mkdir(parents=True)
+        for expected in (False, True):
+            if expected:
+                (source / "lib.rs").touch()
+            self.run_child.reset_mock()
+            self.process.stdout = [json.dumps(self.artifact(name)) for name in edit.SCOPES["tc"]]
+            with self.subTest(library=expected):
+                self.assertEqual(edit.main(["tc", "--rust-tests"]), 0)
+                rust = self.run_child.call_args_list[0].args[0]
+                self.assertEqual("--lib" in rust, expected)
+                self.assertEqual(rust.count("--bin"), 2)
+                self.assertNotIn("--lib", self.popen.call_args.args[0])
+
     def test_a_local_engine_applies_to_tc_only_and_never_touches_the_committed_lock(self):
         config = self.root.parent / "engine.toml"
 

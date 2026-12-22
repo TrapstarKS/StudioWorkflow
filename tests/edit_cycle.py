@@ -97,8 +97,9 @@ def build(crate, names, env, rust_tests, config=None):
         for name, (_, fresh) in selected.items():
             print(name, "fresh" if fresh else "compiled", flush=True)
     if rust_tests:
+        library = ["--lib"] if (manifest.parent / "src" / "lib.rs").is_file() else []
         with stage(f"{crate} Rust tests"):
-            subprocess.run([cargo, "test", *options, "--", "--test-threads=1"], cwd=ROOT, env=env, check=True)
+            subprocess.run([cargo, "test", *options, *library, "--", "--test-threads=1"], cwd=ROOT, env=env, check=True)
     return {variable: str(path) for name, (path, _) in selected.items() for variable in variables(name)}
 
 
