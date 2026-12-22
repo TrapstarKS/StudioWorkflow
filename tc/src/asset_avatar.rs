@@ -76,6 +76,8 @@ pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
             "Part" | "MeshPart" | "CharacterMesh" | "SpecialMesh" => geometry = true,
             "Model" | "Folder" | "Attachment" | "Bone" | "FaceControls" | "WrapTarget" | "WrapLayer"
             | "SurfaceAppearance" | "Decal" | "Texture" | "Weld" | "Motor6D" | "WeldConstraint"
+            | "Configuration" | "ObjectValue" | "TouchTransmitter" | "Color3Value"
+            | "HumanoidRigDescription" | "DigitsRigDescription"
             | "StringValue" | "Vector3Value" | "CFrameValue" | "NumberValue" | "IntValue" | "BoolValue" => {}
             _ => return false,
         }
@@ -132,6 +134,22 @@ mod tests {
         let mut oversized = hat;
         oversized[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(!Kind::Accessory.accepts(&oversized));
+    }
+
+    #[test]
+    fn accessory_metadata_is_allowed_but_nested_code_is_rejected() {
+        let item = InstanceBuilder::new;
+        let accessory = |child| encode(item("Accessory")
+            .with_child(item("Part").with_child(item("TouchTransmitter")))
+            .with_child(item("Configuration").with_name("ThumbnailConfiguration")
+                .with_child(item("Color3Value")).with_child(item("ObjectValue")).with_child(child)));
+        assert!(Kind::Accessory.accepts(&accessory(item("NumberValue"))));
+        for class in ["Script", "LocalScript", "ModuleScript"] {
+            assert!(!Kind::Accessory.accepts(&accessory(item(class))));
+        }
+        let rig = encode(item("MeshPart").with_child(item("HumanoidRigDescription")
+            .with_child(item("DigitsRigDescription"))));
+        assert!(Kind::Body.accepts(&rig));
     }
 
     #[test]
