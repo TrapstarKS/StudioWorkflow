@@ -385,7 +385,15 @@ class WriteRouteTests(RouteCase):
         self.assertEqual(self.game.window.sent, [])
         answer = self.call("live_luau", code="return 42", confirm=True)
         self.assertEqual((answer["source"], answer["result"]), ("studio", 42))
-        self.assertEqual([sent["code"] for sent in self.game.window.sent], ["return 42"])
+        code, = [sent["code"] for sent in self.game.window.sent]
+        self.assertRegex(code, r"^if game\.PlaceId ~= 7 then return [^\n]* end return 42$")
+
+    def test_code_never_runs_in_a_window_that_opened_another_place(self):
+        self.game.window.answer = lambda code: code.split('"')[1]  # what the guard returns there
+        with self.assertRaisesRegex(mcp.ToolError, "another place open now.*Nothing was changed"):
+            self.call("live_luau", code="workspace:ClearAllChildren()", confirm=True)
+        self.assertEqual(len(self.game.window.sent), 1)
+        self.assertFalse(self.recorded())
 
     def test_a_delete_needs_confirmation_wherever_it_goes(self):
         with self.assertRaisesRegex(mcp.ToolError, "confirm"):

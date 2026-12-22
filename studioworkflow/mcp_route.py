@@ -97,6 +97,13 @@ def studio_code(operation, fields, place_id):
     return f"local REQUEST = {text}\n{SCRIPT.read_text(encoding='utf-8')}"
 
 
+def guarded_code(code, place_id):
+    """(code that runs only in a window of this place, what it returns from another one). It adds no line, so error
+    numbers stay right."""
+    other = f"{MARK}other place {os.urandom(8).hex()}"
+    return f'if game.PlaceId ~= {place_id} then return "{other}" end {code}', other
+
+
 def studio_answer(reply):
     """The script's own answer. Studio may hand the returned text back as it is, quoted, or inside other fields."""
     texts = [reply] if isinstance(reply, str) else [v for v in reply.values() if isinstance(v, str)] if isinstance(
@@ -437,8 +444,12 @@ def write(host, game, place, operation, fields):
         raise host.ToolError(f"No editor has this place open. {NOT_SENT} An instance edit is not kept for later, "
                              "unlike a script file. connect joins without Studio, and studio action=open opens it. "
                              "Ask before either.") from absent
+    other = None
     try:
-        code = (fields["code"] if operation == "run" else studio_code(operation, fields, game.place_id(place)))
+        if operation == "run":
+            code, other = guarded_code(fields["code"], game.place_id(place))
+        else:
+            code = studio_code(operation, fields, game.place_id(place))
     except ValueError as error:
         raise host.ToolError(f"{error}. {NOT_SENT}") from error
     turn = studio_turn(game)
@@ -448,6 +459,8 @@ def write(host, game, place, operation, fields):
     try:
         reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True)
         left = True
+        if other and other in json.dumps(reply, default=str):
+            raise Answered("this window has another place open now")
         result = reply if operation == "run" else studio_answer(reply)
     except Answered as error:
         raise host.ToolError(f"Studio: {error}. Nothing was changed.") from error
