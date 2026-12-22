@@ -263,12 +263,19 @@ def _owned_plugin(record, root, identity):
     return plugin
 
 
+def _skill_files():
+    """{path inside the skill folder: text}. SKILL.md is what an agent always reads; it names the pages."""
+    folder = PACKAGE_ROOT / "skill"
+    return {path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8")
+            for path in (folder / "SKILL.md", *sorted((folder / "pages").glob("*.md")))}
+
+
 def _agent_files(root, agent):
     if agent is None:
         return {}
     if agent not in {"codex", "claude", "both"}:
         raise ValueError("Agent must be codex, claude or both")
-    skill = (PACKAGE_ROOT / "skill/SKILL.md").read_text(encoding="utf-8")
+    skill = _skill_files()
     changes = {}
     for name, document in (("codex", "AGENTS.md"), ("claude", "CLAUDE.md")):
         if agent not in {name, "both"}:
@@ -277,9 +284,10 @@ def _agent_files(root, agent):
         marker = directory / ".studioworkflow-owned"
         if directory.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
             raise ValueError(f"An unrelated skill already exists at {directory}")
-        if directory.is_symlink() or not directory.resolve().is_relative_to(root):
+        if any(folder.is_symlink() or not folder.resolve().is_relative_to(root)
+               for folder in (directory, directory / "pages")):
             raise ValueError("Agent skill directory escapes the workspace")
-        changes[directory / "SKILL.md"] = skill
+        changes.update({directory / name: text for name, text in skill.items()})
         changes[marker] = SKILL_MARKER
         path = root / document
         if path.is_symlink():
@@ -310,7 +318,7 @@ def claude_plugin(output=None, *, install=False, config_dirs=()):
     from . import __version__
     output = Path(output or user_home() / ".studio-workflow" / "claude-marketplace").expanduser().resolve()
     plugin = output / "plugins" / "studioworkflow"
-    contents = {"skills/studioworkflow/SKILL.md": (PACKAGE_ROOT / "skill/SKILL.md").read_text(encoding="utf-8"),
+    contents = {**{f"skills/studioworkflow/{name}": text for name, text in _skill_files().items()},
                 "commands/setup.md": (PACKAGE_ROOT / "claude/setup.md").read_text(encoding="utf-8")}
     server = {"mcpServers": {"studioworkflow": {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]}}}
     # Claude Code caches plugins by version, so the version includes a digest of the contents.

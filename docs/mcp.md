@@ -21,7 +21,7 @@ Opened in a [projects catalog](setup.md#several-games) folder, the server reache
 
 ## Other MCP clients
 
-Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md` after `init --agent codex` or `--agent both`. Claude Code gets a local copy under `.claude` with `--agent claude` or `--agent both`. The skill supplies instructions. To enable tools, configure the MCP client once with the following stdio settings.
+Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md`, with its `pages/` beside it, after `init --agent codex` or `--agent both`. Claude Code gets a local copy under `.claude` with `--agent claude` or `--agent both`. The skill supplies instructions. To enable tools, configure the MCP client once with the following stdio settings.
 
 | Setting | Value |
 | --- | --- |

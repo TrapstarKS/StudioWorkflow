@@ -39,6 +39,7 @@ class ClaudePluginTests(unittest.TestCase):
             server = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["studioworkflow"]
             self.assertEqual(server, {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]})
             self.assertIn("name: studioworkflow", (plugin / "skills/studioworkflow/SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("delivery_unknown", (plugin / "skills/studioworkflow/pages/instances.md").read_text(encoding="utf-8"))
             self.assertIn("studioworkflow@studioworkflow-local", result["next"][1])
 
     def test_server_finds_the_workspace_from_a_subfolder(self):

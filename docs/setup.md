@@ -19,7 +19,7 @@ sh setup.sh "$HOME/Roblox/My Game" --place lobby=123456 --place arena=987654 --a
 Keep the checkout and the game folder in stable local folders. The game folder holds private source, configuration and history. Use one per game, keep it out of cloud-synced folders and do not share a live one between computers.
 
 - `--place alias=PLACE_ID` maps a place. Use the Place ID, not the Universe ID. To find it, open the place in Studio and run `print(game.PlaceId)` in the command bar. `0` means the place was never saved to Roblox, and such a place cannot be mapped.
-- `--agent codex|claude|both` copies `skills/studioworkflow/SKILL.md` under `.agents/` for Codex or `.claude/` for Claude Code. It maintains a marked block in `AGENTS.md` or `CLAUDE.md` and preserves unrelated instructions. The [Claude plugin and MCP registration](mcp.md) are separate. MCP `setup` itself passes `--agent none`.
+- `--agent codex|claude|both` copies `skills/studioworkflow/SKILL.md` and its `pages/` under `.agents/` for Codex or `.claude/` for Claude Code. It maintains a marked block in `AGENTS.md` or `CLAUDE.md` and preserves unrelated instructions. The [Claude plugin and MCP registration](mcp.md) are separate. MCP `setup` itself passes `--agent none`.
 - `--startup` starts the supervisor and installs login startup. Without it, run the bridge in a terminal with `studioworkflow --root GAME_FOLDER run`.
 - With no `--place`, a new setup in a terminal asks for the aliases and IDs. An agent or a script must pass `--place` for a new game folder.
 

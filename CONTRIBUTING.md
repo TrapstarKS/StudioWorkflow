@@ -57,7 +57,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
-| `studioworkflow/skill/SKILL.md`, `claude/setup.md` | What an agent reads in a game folder. They ship inside the package |
+| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 8 KB and names the pages. A new page also goes in `pyproject.toml`. They ship inside the package |
 | `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io |
 | `tc/` | Rust crate with the Team Create observer and `play_test`. Needs the private engine |
 | `tests/` | `unittest` suites, plus two Luau fixtures for the plugin |

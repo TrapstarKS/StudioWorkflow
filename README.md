@@ -161,7 +161,7 @@ Run commands in the game folder or pass `--root GAME_FOLDER`. Output is JSON. `s
 
 ## With an agent
 
-The skill ([SKILL.md](studioworkflow/skill/SKILL.md)) tells an agent how to work in a game folder: where the files are, when to hold a file, how to confirm a save, what needs your approval. `--agent` at setup copies it into the game folder for Claude Code and Codex.
+The skill ([SKILL.md](studioworkflow/skill/SKILL.md)) tells an agent how to work in a game folder: where the files are, when to hold a file, how to confirm a save, what needs your approval. It is a short page that names [longer ones](studioworkflow/skill/pages), read only when the task needs them. `--agent` at setup copies it into the game folder for Claude Code and Codex.
 
 The Claude Code plugin adds an MCP server. [Independent calls run together](docs/mcp.md#calls-that-run-together), and edits to one place keep their order. Use ordinary files for bridge edits. During a Studio playtest, check available targets through StudioWorkflow.
 
