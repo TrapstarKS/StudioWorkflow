@@ -221,8 +221,7 @@ pub(super) fn image(bytes: &[u8], class: &str, property: &str) -> Option<u64> {
     let current = match class {
         "Shirt" => "ShirtTemplateContent",
         "Pants" => "PantsTemplateContent",
-        "ShirtGraphic" => "GraphicContent",
-        "Decal" => "TextureContent",
+        "Decal" | "ShirtGraphic" => "TextureContent",
         _ => return None,
     };
     match item.properties.get(&kiu_core::ustr(current))
