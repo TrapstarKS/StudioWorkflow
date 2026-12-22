@@ -3,6 +3,7 @@ use super::video;
 use egui::{Pos2, Rect, Vec2};
 use glam::Vec3;
 use kiu_core::{Doc, Ref, Variant};
+use kiu_engine::assets::{AssetKey, AssetKind, AssetRun, AssetStatus, Priority};
 use kiu_render::{Camera, SceneRenderer, scene, wgpu};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -400,7 +401,7 @@ pub struct Session {
     cache: PathBuf,
     driver: driver::Driver<Option<Box<Gpu>>>,
     pub(super) model_blocked: bool,
-    pub(super) stores: Option<Arc<kiu_engine::assets::AssetStores>>,
+    pub(super) assets: Option<Arc<AssetRun>>,
     pub(super) prefetch_hud: bool,
     hud_revision: Option<[u64; 4]>,
     early_images: Vec<u64>,
@@ -423,7 +424,7 @@ impl Session {
             cache: kiu_mesh::fetch::cache_root(),
             driver: driver::Driver::default(),
             model_blocked: false,
-            stores: None,
+            assets: None,
             prefetch_hud: false,
             hud_revision: None,
             early_images: Vec::new(),
@@ -525,15 +526,17 @@ impl Session {
             let allowed = if warm.is_some() { until } else { start };
             let worker = generation.clone();
             let shared = shared.cloned();
-            let stores = self.stores.clone();
+            let assets = self.assets.clone();
             let insets = self.insets;
             let cache = self.cache.clone();
             let access = driver::ModelAccess::default();
             let reader = access.clone();
             let initialized = self.driver.run(self.deadline, allowed, retried, || generation.discard(), move |slot, _| {
                 if slot.as_ref().is_none_or(|gpu| !Arc::ptr_eq(&gpu.generation, &worker)) {
-                    let gpu = Gpu::in_cache(insets, shared.as_deref(), stores.as_deref(), &cache, worker)
+                    let stores = assets.as_ref().map(|run| run.stores().as_ref());
+                    let mut gpu = Gpu::in_cache(insets, shared.as_deref(), stores, &cache, worker)
                         .map_err(|error| error.to_string())?;
+                    gpu.assets = assets.as_ref().map(Arc::downgrade).unwrap_or_default();
                     *slot = Some(Box::new(gpu));
                 }
                 let gpu = slot.as_mut().unwrap();
@@ -863,6 +866,37 @@ fn request_scene(
     (progress, manifest.ask_again_in())
 }
 
+// A failed visible request may still be promoted from a background attempt.
+// Ask at display priority before concluding that its next try misses this frame.
+fn retries_too_late<'a>(
+    items: impl Iterator<Item = &'a scene::NeedItem>, mut waiting: usize, until: Instant,
+    mut request: impl FnMut(AssetKey) -> AssetStatus,
+) -> bool {
+    let mut blocked = false;
+    for item in items {
+        match item.state {
+            scene::NeedState::Ready | scene::NeedState::Failed(_) => continue,
+            scene::NeedState::Retrying(_) => {}
+            _ => return false,
+        }
+        let (kind, id) = match item.need {
+            scene::Need::Mesh(id) => (AssetKind::Mesh, id),
+            scene::Need::Texture(id) => (AssetKind::Texture, id),
+            scene::Need::Union(id) => (AssetKind::Csg, id),
+            _ => return false,
+        };
+        if id == 0 || id & kiu_texture::LOCAL_BIT != 0
+            || !matches!(request(AssetKey { kind, id }), AssetStatus::Temporary { retry_at, .. } if retry_at >= until)
+        {
+            return false;
+        }
+        blocked = true;
+        waiting = waiting.saturating_sub(item.users as usize);
+    }
+    // The scene can also have work that no retry above accounts for.
+    blocked && waiting == 0
+}
+
 fn session_gui(cache: &std::path::Path, textures: &Arc<kiu_texture::TextureStore>) -> kiu_gui2d::GuiRenderer {
     let images = kiu_gui2d::ImageStore::new(cache.join("images"), Some(textures.clone()));
     kiu_gui2d::GuiRenderer::with_images(images)
@@ -882,6 +916,7 @@ struct DrawStats {
 }
 
 struct Gpu {
+    assets: std::sync::Weak<AssetRun>,
     manifest: Option<scene::Manifest>,
     prioritized: Vec<u64>,
     world: SceneRenderer,
@@ -953,6 +988,7 @@ impl Gpu {
         let mut scene = scene::SceneCache::new(scene::Pace::Exact);
         scene.set_world_guis(guis);
         Ok(Self {
+            assets: Default::default(),
             manifest: None,
             prioritized: Vec::new(),
             world,
@@ -1147,7 +1183,7 @@ impl Gpu {
         let mut unchanged = video && self.previous == Some(key);
         let scene = &mut self.scene;
         frame.step = Some(self.playback.advance(doc, time, effects, |r, call, age| scene.call_effect(r, call, age)));
-        let ((pending, outside_view), waited) = self.wake.settle_with_retry(until, || {
+        let ((pending, outside_view, blocked), waited) = self.wake.settle_with_retry(until, || {
             let source = scene::Drawn { stores, fits: scene.fits(), world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
             let changed = scene.update(doc, &changes, &frame, stores, &mut gpu);
@@ -1160,14 +1196,27 @@ impl Gpu {
             let visible = scene.waiting_visible();
             let pending = visible.max(progress.coming);
             let outside_view = scene.waiting().saturating_sub(visible);
-            ((pending, outside_view), pending > 0, retry)
+            let blocked = retry.is_some() && !scene.fonts_pending() && Instant::now() < until
+                && self.assets.upgrade().is_some_and(|run| {
+                    retries_too_late(manifest.visible(), visible, until, |key| run.request(key, Priority::Visible))
+                });
+            ((pending, outside_view, blocked), pending > 0 && !blocked, retry)
         });
         self.waited += waited;
+        let pending = if blocked { 0 } else { pending };
         self.awaiting = pending;
         self.scene_reused = unchanged;
         self.items_reused = if unchanged { scene.items().len() } else { 0 };
         self.previous = Some(key);
-        let absent = manifest.missing();
+        let mut absent = manifest.missing();
+        if blocked {
+            // Report the failure for this frame only. A later frame may retry.
+            for item in &mut absent {
+                if let scene::NeedState::Retrying(reason) = &item.state {
+                    item.state = scene::NeedState::Failed(reason.clone());
+                }
+            }
+        }
         self.sky_missing = scene.sky_pending() || absent.iter().any(|item| item.role == scene::Role::Sky)
             || missing_sky(&scene::sky_faces(&doc.dom), kiu_texture::content_key);
         self.world_fonts_pending = scene.fonts_pending() || absent.iter().any(|item| {
@@ -1455,6 +1504,32 @@ mod tests {
         assert!(!missing_sky(&faces, |path| (path == faces[0]).then_some(2)));
         faces[1] = "rbxasset://sky/also-absent.png".into();
         assert!(missing_sky(&faces, |path| (path == faces[0]).then_some(2)));
+    }
+
+    #[test]
+    fn only_stop_when_every_visible_retry_misses_the_frame() {
+        use scene::{Need, NeedItem, NeedState, Role};
+        let until = Instant::now() + Duration::from_secs(5);
+        let doc = Doc::new(kiu_core::io::new_place(false));
+        let mut item = NeedItem {
+            need: Need::Mesh(17), role: Role::Part, content: None, owner: doc.root(),
+            users: 1, pixels: 20., from: Vec::new(), state: NeedState::Retrying("busy".into()),
+        };
+        let late = |key: AssetKey| {
+            assert_eq!(key, AssetKey { kind: AssetKind::Mesh, id: 17 });
+            AssetStatus::Temporary { status: 429, retry_at: until }
+        };
+        assert!(retries_too_late([&item].into_iter(), 1, until, late));
+        assert!(!retries_too_late([&item].into_iter(), 2, until, late));
+        assert!(!retries_too_late([&item].into_iter(), 1, until + Duration::from_secs(1), late));
+        assert!(!retries_too_late([&item].into_iter(), 1, until, |_| AssetStatus::Pending));
+        let blocked = item.clone();
+        item.need = Need::Texture(18);
+        item.state = NeedState::Requested;
+        assert!(!retries_too_late([&blocked, &item].into_iter(), 1, until, late));
+        item.state = NeedState::Ready;
+        assert!(retries_too_late([&item, &blocked].into_iter(), 1, until, late));
+        assert!(!retries_too_late([&item].into_iter(), 0, until, late));
     }
 
     #[test]

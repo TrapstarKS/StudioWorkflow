@@ -24,7 +24,7 @@ use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
 use kiu_engine::Emulation;
 use kiu_engine::PlayIdentity;
-use kiu_engine::assets::{AssetRun, AssetStores};
+use kiu_engine::assets::AssetRun;
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -3060,7 +3060,7 @@ pub(crate) fn shared(doc: Doc, run: Option<&AssetRun>, drawing: bool) -> Arc<Sha
 }
 
 struct Media<'a> {
-    run: Option<&'a AssetRun>,
+    run: Option<&'a Arc<AssetRun>>,
     identity: Option<PlayIdentity>,
     persist: bool,
     seed: Option<kiu_engine::datastore_admin::StoreCopy>,
@@ -3104,7 +3104,7 @@ fn play_once(
     media: &Media<'_>,
 ) -> Result<Played, String> {
     let startup = Instant::now();
-    let shared = shared(doc, media.run, plan.output.is_some());
+    let shared = shared(doc, media.run.map(Arc::as_ref), plan.output.is_some());
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.to_path_buf();
@@ -3138,6 +3138,7 @@ fn play_once(
     let mut visual = plan.session(device, startup);
     if let Some(session) = &mut visual {
         session.avatar = media.identity.as_ref().and_then(|id| id.avatar.clone()).map(avatar::Camera::new);
+        session.assets = media.run.cloned();
         session.incomplete_assets = assets_failed();
         session.collect_effects(&shared, 0.);
         session.warm_hud(&shared);
@@ -3589,9 +3590,8 @@ pub(crate) fn scripted_with(
     }
     let plan = Plan::parse(request, stage.players.len())?;
     let started = Instant::now();
-    let stores = active.as_ref().map(|session| session.run.stores());
     if plan.edit {
-        let mut report = plan.inspect(load()?, started, assets_failed, stores)?;
+        let mut report = plan.inspect(load()?, started, assets_failed, active.map(|session| session.run))?;
         if request.get("asset_auth").is_none() {
             visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
         }
@@ -3707,12 +3707,12 @@ impl Plan {
     }
 
     fn inspect(
-        &self, doc: Doc, started: Instant, assets_failed: &dyn Fn() -> bool, stores: Option<&Arc<AssetStores>>,
+        &self, doc: Doc, started: Instant, assets_failed: &dyn Fn() -> bool, assets: Option<&Arc<AssetRun>>,
     ) -> Result<Value, String> {
         let doc = Arc::new(doc);
         let load_ms = started.elapsed().as_millis();
         let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
-        session.stores = stores.cloned();
+        session.assets = assets.cloned();
         session.incomplete_assets = assets_failed();
         let mut failed = None;
         let mut reason = "Edit captures complete".to_string();
