@@ -533,6 +533,17 @@ class StoredEdits(fixtures.PluginCase):
         self.assertEqual(self.store("return 1\n")["state"], "no_local_change")
         self.assertEqual(self.ws.deferred("main"), [])
 
+    def test_an_old_uncertain_write_does_not_turn_an_unchanged_file_into_an_edit(self):
+        self.store()
+        self.reopen()
+        self.ws.deliver_deferred()
+        self.post("/heartbeat")
+        self.post("/disconnect")
+        self.reopen(session="plugin-c")
+        self.post("/disconnect")
+        self.assertEqual([row["state"] for row in self.operations()], ["uncertain"])
+        self.assertEqual(self.store("return 1\n")["state"], "no_local_change")
+
     def test_a_file_changed_after_the_command_is_not_sent_in_its_name(self):
         self.store()
         self.local("return 'unfinished'\n")

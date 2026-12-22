@@ -2903,7 +2903,8 @@ class Workspace(LiveSync):
                 raise ValueError(blocked)
             self._withdraw(connection, place, path, "Replaced before this edit was sent")
             # A write Studio may have received moves the base once it is confirmed, so undoing it is an edit too.
-            unsettled = connection.execute("""SELECT 1 FROM operations WHERE place=? AND path=? AND source_hash<>?
+            unsettled = connection.execute("""SELECT 1 FROM operations JOIN sessions USING(place,session)
+                WHERE place=? AND path=? AND source_hash<>?
                 AND (state IN ('delivered','uncertain') OR (state='applied' AND observed=0))""",
                                            (place, path, digest(local))).fetchone()
             if local == base["source"] and not unsettled:
