@@ -65,6 +65,22 @@ impl Wake {
         changed.notify_all();
     }
 
+    /// Only a face change can replace a stand-in on the already drawn world panels.
+    pub(super) fn world_fonts(
+        &self, until: Instant, epoch: impl Fn() -> u64, mut draw: impl FnMut() -> bool,
+    ) -> (bool, Duration) {
+        let mut painted = None;
+        self.settle(until, || {
+            let current = epoch();
+            if painted == Some(current) {
+                return (true, true);
+            }
+            painted = Some(current);
+            let pending = draw();
+            (pending, pending)
+        })
+    }
+
     /// Read the epoch before looking in the stores. A concurrent completion cannot slip
     /// between the last read and sleeping, and no store lock is taken under this lock.
     pub(super) fn settle<T>(&self, until: Instant, mut probe: impl FnMut() -> (T, bool)) -> (T, Duration) {
@@ -97,6 +113,27 @@ mod tests {
         status.record("mesh", 17, state);
         let pending = status.coming > 0;
         (status, pending)
+    }
+
+    #[test]
+    fn world_font_arriving_during_draw_repaints_before_the_photo() {
+        let wake = Wake::default();
+        let generation = std::cell::Cell::new(1);
+        let mut draws = 0;
+        let (pending, _) = wake.world_fonts(Instant::now() + Duration::from_secs(1), || generation.get(), || {
+            draws += 1;
+            if draws == 1 {
+                generation.set(2);
+                wake.signal();
+                true
+            } else {
+                false
+            }
+        });
+        assert!(!pending);
+        assert_eq!(draws, 2);
+        let (pending, _) = wake.world_fonts(Instant::now(), || 3, || true);
+        assert!(pending);
     }
 
     #[test]

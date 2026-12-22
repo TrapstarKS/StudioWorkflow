@@ -560,6 +560,7 @@ impl Session {
             missing["saved_assets"] = json!(true);
         }
         let Composed { region, loading, held, fonts_pending, missing_visible, omitted, hud_assets } = composed;
+        let fonts_pending = fonts_pending || gpu.world_fonts_pending;
         gpu.frames.append_ids(&mut missing);
         hud_assets.append_ids(&mut missing);
         outfit.report(&mut missing);
@@ -887,6 +888,7 @@ struct Gpu {
     awaiting: usize,
     waited: Duration,
     world_frames: usize,
+    world_fonts_pending: bool,
 }
 impl Gpu {
     fn in_cache(
@@ -951,6 +953,7 @@ impl Gpu {
             awaiting: 0,
             waited: Duration::ZERO,
             world_frames: 0,
+            world_fonts_pending: false,
         })
     }
 
@@ -1318,7 +1321,12 @@ impl Gpu {
         if self.installed.is_none() {
             self.refs = Vec::new();
         }
-        self.guis.frame(d, q, &mut self.world, doc, cam, size, &self.params);
+        let (pending, waited) = self.wake.world_fonts(until, kiu_gui2d::measure::face_generation, || {
+            self.guis.frame(d, q, &mut self.world, doc, cam, size, &self.params);
+            self.guis.fonts_pending()
+        });
+        self.world_fonts_pending = pending;
+        self.waited += waited;
         if let Some(manifest) = &mut self.manifest {
             let source = scene::Drawn {
                 stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
