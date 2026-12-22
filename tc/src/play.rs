@@ -1544,7 +1544,6 @@ impl Kick {
 }
 
 /// Parses the engine's `Player:Kick` warning; only newer engines name the player.
-#[cfg(test)]
 pub fn kick_of(text: &str) -> Option<(Option<String>, String)> {
     kick_parts(text).map(|(name, message)| (name.map(str::to_string), message.to_string()))
 }
@@ -3514,7 +3513,6 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
 }
 
 /// `scripted_with` for a host that knows beforehand whether its assets are complete.
-#[cfg(test)]
 pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, incomplete_assets: bool) -> Result<Value, String> {
     scripted_with(request, load, stage, &|| incomplete_assets, None)
 }
