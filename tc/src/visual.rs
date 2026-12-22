@@ -302,6 +302,23 @@ fn compact_missing(missing: &mut Value) {
     }
 }
 
+fn reuse_frame_assets(missing: &mut Value, shots: &[Value]) {
+    let Some(previous) = shots.last() else { return };
+    let Some(groups) = missing["assets"].as_object() else { return };
+    let Some(first) = previous["missing"]["assets_from_frame"].as_u64().or_else(|| previous["frame"].as_u64()) else {
+        return;
+    };
+    // An optional capture may have consumed a frame number without recording a shot.
+    let Ok(at) = shots.binary_search_by_key(&first, |shot| shot["frame"].as_u64().unwrap_or(0)) else { return };
+    if missing["assets"] == shots[at]["missing"]["assets"] {
+        if groups.keys().all(|k| k == "hud") {
+            missing["hud_only"] = json!(true);
+        }
+        missing.as_object_mut().unwrap().remove("assets");
+        missing["assets_from_frame"] = json!(first);
+    }
+}
+
 fn asset_cutoff(
     now: Instant, deadline: Instant, asked: Option<Duration>, video_round: Option<u32>, previous: Option<&Value>,
 ) -> Instant {
@@ -480,19 +497,7 @@ impl Session {
         assets::normalize(&mut missing);
         if self.recording.is_some() {
             compact_missing(&mut missing);
-            if let Some(previous) = self.shots.last()
-                && missing["assets"].is_object()
-                && let Some(first) = previous["missing"]["assets_from_frame"].as_u64().or_else(|| previous["frame"].as_u64())
-                && let Ok(at) = self.shots.binary_search_by_key(&first, |shot| shot["frame"].as_u64().unwrap_or(0))
-                && let Some(source) = self.shots.get(at)
-                && missing["assets"] == source["missing"]["assets"]
-            {
-                if missing["assets"].as_object().is_some_and(|kinds| kinds.keys().all(|k| k == "hud")) {
-                    missing["hud_only"] = json!(true);
-                }
-                missing.as_object_mut().unwrap().remove("assets");
-                missing["assets_from_frame"] = json!(first);
-            }
+            reuse_frame_assets(&mut missing, &self.shots);
         }
         let read = start.elapsed().as_millis();
         let [x, y, width, height] = region;
@@ -1872,6 +1877,28 @@ mod tests {
         assert_eq!(positions.len(), 60);
         assert!(positions.windows(2).all(|p| p[0] != p[1]));
         assert_eq!(tick, 90);
+    }
+
+    #[test]
+    fn video_asset_references_survive_gaps_and_never_point_to_another_reference() {
+        let source = json!({"meshes":0, "textures":0, "pending":0, "loading":0, "assets":{"hud":{"http_403":[11]}}});
+        let mut shots = vec![json!({"frame":1}), json!({"frame":3, "missing":source})];
+        for frame in [5, 6] {
+            let mut missing = source.clone();
+            reuse_frame_assets(&mut missing, &shots);
+            assert_eq!(missing["assets_from_frame"], 3);
+            assert!(missing.get("assets").is_none());
+            assert!(compare::world_ready(&missing));
+            shots.push(json!({"frame":frame, "missing":missing}));
+        }
+        let mut changed = source.clone();
+        changed["assets"]["mesh"] = json!({"pending":[8]});
+        reuse_frame_assets(&mut changed, &shots);
+        assert_eq!(changed["assets"]["mesh"]["pending"], json!([8]));
+        assert!(changed.get("assets_from_frame").is_none());
+        let mut missing = source.clone();
+        reuse_frame_assets(&mut missing, &shots[2..]);
+        assert_eq!(missing, source);
     }
 
     #[test]

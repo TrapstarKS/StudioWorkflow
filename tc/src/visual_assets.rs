@@ -675,6 +675,22 @@ mod tests {
     }
 
     #[test]
+    fn one_picture_budget_is_shared_across_all_reasons_and_kinds() {
+        let mut missing = json!({"assets":{
+            "mesh":{"pending":(1..=MAX_TRACKED).collect::<Vec<_>>()},
+            "texture":{"pending":[1,2,2],"http_403":[3,4]},
+            "hud":{"outside":[5]}
+        }});
+        normalize(&mut missing);
+        let total: usize = missing["assets"].as_object().unwrap().values()
+            .flat_map(|reasons| reasons.as_object().unwrap().values())
+            .map(|ids| ids.as_array().unwrap().len()).sum();
+        assert_eq!(total, MAX_TRACKED);
+        assert_eq!(missing["assets_omitted"], 5);
+        assert_eq!(missing["tracking_limit"], true);
+    }
+
+    #[test]
     fn denied_image_and_pending_image_outside_crop_do_not_hold_the_picture() {
         use super::super::{Shot, asset_cutoff, hud_wait};
         use kiu_engine::assets::*;
