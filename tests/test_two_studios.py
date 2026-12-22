@@ -544,6 +544,46 @@ class StoredEdits(fixtures.PluginCase):
         self.assertEqual([row["state"] for row in self.operations()], ["uncertain"])
         self.assertEqual(self.store("return 1\n")["state"], "no_local_change")
 
+    def lose_the_echo(self):
+        """Studio takes a write and closes before the bridge sees it."""
+        self.reopen()
+        self.local("return 2\n")
+        operation = self.ws.queue_apply("main", self.path)["id"]
+        self.post("/heartbeat")
+        self.post("/disconnect")
+        self.assertEqual(self.ws.operation(operation)["state"], "uncertain")
+        return operation
+
+    def test_an_undo_made_with_studio_closed_survives_the_write_it_undoes(self):
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                self.setUp()
+                operation = self.lose_the_echo()
+                self.local("return 1\n")
+                if stored:
+                    self.assertEqual(self.ws.defer_apply("main", self.path)["state"], "waiting_for_editor")
+                self.reopen("return 2\n", session="plugin-c")
+                self.assertEqual(bridge.read_text(self.ws.work_file("main", self.path)), "return 1\n")
+                self.assertEqual(self.ws.operation(operation)["state"], "superseded")
+                if stored:
+                    self.assertEqual(self.ws.deliver_deferred(), {"main"})
+                else:
+                    self.ws.queue_apply("main", self.path)
+                job, = self.post("/heartbeat")["operations"]
+                self.assertEqual((job["baseline"], job["source"]), ("return 2\n", "return 1\n"))
+
+    def test_an_edit_over_shared_source_still_conflicts_after_a_reconnect(self):
+        self.reopen()
+        self.ws.queue_apply("main", self.path, source="return 'shared'\n")
+        self.post("/heartbeat")
+        self.post("/disconnect")
+        self.local("return 'mine'\n")
+        self.reopen("return 'shared'\n", session="plugin-c")
+        self.assertEqual(bridge.read_text(self.ws.work_file("main", self.path)), "return 'mine'\n")
+        with self.assertRaises(ValueError):
+            self.ws.queue_apply("main", self.path)
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
+
     def test_a_file_changed_after_the_command_is_not_sent_in_its_name(self):
         self.store()
         self.local("return 'unfinished'\n")

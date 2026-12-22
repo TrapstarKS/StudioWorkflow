@@ -350,6 +350,17 @@ def read_text(path: Path) -> str | None:
         return None
 
 
+UNREADABLE = object()  # equal to no source
+
+
+def read_local(path: Path):
+    """read_text for an inventory, where a file with invalid UTF-8 is an edit to keep and not a failure."""
+    try:
+        return read_text(path)
+    except UnicodeDecodeError:
+        return UNREADABLE
+
+
 def read_mirror(path: Path) -> str | None:
     """None when missing or torn into invalid UTF-8; either way it counts as different."""
     try:
@@ -1307,15 +1318,26 @@ class Workspace(LiveSync):
         session = connection.execute("SELECT session,epoch,protocol_version FROM sessions WHERE place=?", (place,)).fetchone()
         if not session or record["metadata"].get("ambiguous") or not record["metadata"].get("instance_id"):
             return
-        if snapshot and session["protocol_version"] >= 2 and not record["metadata"].get("script_guid"):
-            obsolete = connection.execute("""SELECT id FROM operations WHERE place=? AND path=? AND session<>?
-                AND (state='uncertain' OR (state='applied' AND observed=0))""",
-                (place, record["path"], session["session"])).fetchall()
-            if obsolete and read_text(self.work_file(place, record["path"])) == record["source"]:
-                for operation in obsolete:
-                    connection.execute("""UPDATE operations SET state=CASE WHEN state='applied' THEN state ELSE 'superseded' END,
-                        observed=1,completed_at=COALESCE(completed_at,?),result=? WHERE id=?""",
-                        (time.time(), json.dumps({"reconciled_by": "new_session_matching_local_and_studio"}), operation["id"]))
+        if snapshot and session["protocol_version"] >= 2:
+            missed = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND (session<>? OR epoch<>?)
+                AND (state='uncertain' OR (state='applied' AND observed=0)) ORDER BY rowid""",
+                (place, record["path"], session["session"], session["epoch"])).fetchall()
+            local = read_local(self.work_file(place, record["path"])) if missed else None
+            for operation in missed:
+                # Studio took this write. The file held it too, so what the file holds now is a later edit, even
+                # when that is the text from before. Shared source never was in the file.
+                taken = (operation["source"] == record["source"]
+                         and operation["local_base_hash"] in (None, operation["source_hash"]))
+                if taken and local != record["source"]:
+                    self.advance_operation_base(connection, operation)
+                # The same source does not tell who a duplicate name is after a reconnect.
+                if (record["metadata"].get("script_guid") or operation["session"] == session["session"]
+                        or not (taken or local == record["source"])):
+                    continue
+                reconciled = "new_session_matching_" + ("local_and_studio" if local == record["source"] else "studio")
+                connection.execute("""UPDATE operations SET state=CASE WHEN state='applied' THEN state ELSE 'superseded' END,
+                    observed=1,completed_at=COALESCE(completed_at,?),result=? WHERE id=?""",
+                    (time.time(), json.dumps({"reconciled_by": reconciled}), operation["id"]))
         operations = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND session=?
             AND instance_id=? AND (state IN ('delivered','uncertain','expired') OR (state='applied' AND observed=0)) ORDER BY created""",
             (place, record["path"], session["session"], record["metadata"].get("instance_id", ""))).fetchall()
@@ -1411,7 +1433,7 @@ class Workspace(LiveSync):
         identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?",
                                       (place, record["path"])).fetchone()
         if local is UNREAD:
-            local = read_text(work_file)
+            local = read_local(work_file)
         held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, record["path"])).fetchone()
         replaced_identity = bool(identity and session and identity["session"] == session["session"]
                                  and identity["instance_id"] != record["metadata"].get("instance_id", "")
@@ -1420,7 +1442,7 @@ class Workspace(LiveSync):
             # Even identical sources cannot establish a pending edit's owner after reconnect.
             replaced_identity = (not identity or not session or identity["session"] != session["session"]
                                  or identity["instance_id"] != record["metadata"]["instance_id"])
-        if local is not None and local != record["source"]:
+        if isinstance(local, str) and local != record["source"]:
             self.archive(connection, local)
         if not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
             if local != record["source"]:
@@ -1463,7 +1485,7 @@ class Workspace(LiveSync):
                 writes.append(pool.submit(atomic_write, *arguments, **options))
 
             reads = [read for record in records for read in (
-                (read_text, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
+                (read_local, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
             contents = read_ahead(pool, reads)
             for record in records:
                 local, mirrored = next(contents), next(contents)
@@ -1478,10 +1500,10 @@ class Workspace(LiveSync):
             return
         self.archive(connection, old["source"])
         work_file = self.work_file(place, path)
-        local = read_text(work_file)
+        local = read_local(work_file)
         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
         held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
-        if local is not None:
+        if isinstance(local, str):
             self.archive(connection, local)
         if not held and base and local == base["source"]:
             work_file.unlink(missing_ok=True)

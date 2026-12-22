@@ -155,6 +155,20 @@ class UnreadableFile(BatchCase):
         self.assertEqual(self.scan(), {FIRST})
         self.assertEqual([job["path"] for job in self.fetch()], [FIRST])
 
+    def test_an_invalid_file_does_not_stop_the_inventory(self):
+        self.prepare()
+        damaged = self.ws.work_file("main", FIRST)
+        damaged.write_bytes(b"return '\xff'\n")
+        self.sources.update({FIRST: "return 'studio'\n", SECOND: "return 'studio'\n"})
+        self.open()
+        self.assertEqual(self.info()["state"], "ready")
+        self.assertEqual(damaged.read_bytes(), b"return '\xff'\n")
+        self.assertEqual(bridge.read_text(self.ws.work_file("main", SECOND)), "return 'studio'\n")
+        del self.sources[FIRST]
+        self.open()
+        self.assertEqual(self.info()["state"], "ready")
+        self.assertEqual(damaged.read_bytes(), b"return '\xff'\n")
+
     def test_a_locked_file_is_read_again_until_it_opens(self):
         self.prepare()
         self.save(FIRST, "return 'locked'\n")
