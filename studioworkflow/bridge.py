@@ -868,27 +868,44 @@ class Workspace(LiveSync):
         connection.execute("UPDATE operations SET state='uncertain',result=? WHERE place=? AND state='delivered'",
                            (json.dumps({"error": reason, "delivery": "uncertain"}), place))
 
-    @staticmethod
-    def _requeue(connection, place, current):
-        """Moves the work queued before this snapshot to its epoch, when the script is still the one it was
-        written for. Nothing here was ever handed to Studio."""
-        now = time.time()
+    def _withdraw(self, connection, place, path, reason):
+        """Ends the work queued for one file. Nothing queued was ever handed to Studio."""
+        connection.execute("""UPDATE operations SET state='expired',completed_at=?,result=?
+            WHERE place=? AND path=? AND state='queued'""",
+                           (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place, path))
+
+    def _outdated(self, connection, row, current):
+        """Why work queued before this inventory may no longer go to Studio, or None. The script and the local
+        file are proven again, because a Play session leaves time for any of them to change."""
+        record = connection.execute("""SELECT s.source,s.metadata,l.created AS held FROM scripts s
+            LEFT JOIN leases l ON l.place=s.place AND l.path=s.path WHERE s.place=? AND s.path=?""",
+                                    (row["place"], row["path"])).fetchone()
+        metadata = json.loads(record["metadata"]) if record else {}
+        if (not record or row["session"] != current["session"] or metadata.get("ambiguous")
+                or metadata.get("instance_id") != row["instance_id"] or record["source"] != row["baseline"]
+                or (record["held"] and record["held"] > row["created"])
+                # A duplicate-name identity is verified again after every epoch.
+                or ("~g" in row["path"] and row["epoch"] != current["epoch"])):
+            return "The script changed before this edit was sent"
+        try:
+            local = read_text(self.work_file(row["place"], row["path"]))
+        except (OSError, UnicodeError, ValueError):
+            local = None
+        # Shared source is queued before the local file holds it.
+        if local is None or digest(local) not in (row["source_hash"], row["local_base_hash"]):
+            return "The local file changed before this edit was sent"
+        return None
+
+    def _requeue(self, connection, place, current):
+        """Moves the work queued before this snapshot to its epoch, or ends it."""
         for row in connection.execute("SELECT * FROM operations WHERE place=? AND state='queued' ORDER BY created,rowid",
                                       (place,)).fetchall():
-            record = connection.execute("""SELECT s.source,s.metadata,l.created AS held FROM scripts s
-                LEFT JOIN leases l ON l.place=s.place AND l.path=s.path WHERE s.place=? AND s.path=?""",
-                                        (place, row["path"])).fetchone()
-            metadata = json.loads(record["metadata"]) if record else {}
-            if (record and row["session"] == current["session"] and not metadata.get("ambiguous")
-                    and metadata.get("instance_id") == row["instance_id"] and record["source"] == row["baseline"]
-                    and not (record["held"] and record["held"] > row["created"])
-                    # A duplicate-name identity is verified again after every epoch.
-                    and ("~g" not in row["path"] or row["epoch"] == current["epoch"])):
-                connection.execute("UPDATE operations SET epoch=?,created=? WHERE id=?", (current["epoch"], now, row["id"]))
+            reason = self._outdated(connection, row, current)
+            if reason:
+                self._withdraw(connection, place, row["path"], reason)
             else:
-                connection.execute("UPDATE operations SET state='expired',completed_at=?,result=? WHERE id=?", (
-                    now, json.dumps({"error": "The script changed before this edit was sent", "delivery": "not_delivered"}),
-                    row["id"]))
+                connection.execute("UPDATE operations SET epoch=?,created=? WHERE id=?",
+                                   (current["epoch"], time.time(), row["id"]))
 
     @staticmethod
     def _retired(connection, place, session):
@@ -1266,6 +1283,10 @@ class Workspace(LiveSync):
         if not external_unchanged and same_identity and base and base["source"] in (operation["baseline"], operation["source"]):
             self.set_file_base(connection, operation["place"], operation["path"], operation["source"],
                                operation["session"], operation["instance_id"])
+            # A newer edit stored meanwhile was written on top of this one, not against another's change.
+            connection.execute("""UPDATE deferred_edits SET base_hash=? WHERE place=? AND path=? AND base_hash=?
+                AND source_hash<>? AND state='waiting'""", (digest(operation["source"]), operation["place"],
+                               operation["path"], digest(operation["baseline"]), operation["source_hash"]))
         if local == operation["source"] or (external_unchanged and observed):
             connection.execute("DELETE FROM leases WHERE place=? AND path=? AND created<=?",
                                (operation["place"], operation["path"], operation["created"]))
@@ -2671,6 +2692,7 @@ class Workspace(LiveSync):
                     atomic_write(self.work_file(place, path), content, 0o644)
                 self.set_file_base(connection, place, path, remote["source"], session["session"],
                                    json.loads(remote["metadata"]).get("instance_id"))
+                self._withdraw(connection, place, path, "Rebased before this edit was sent")
                 for table in ("autosync", "deferred_edits"):
                     connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
                 result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)), "held": keep == "local",
@@ -2692,6 +2714,7 @@ class Workspace(LiveSync):
             connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place,path,time.time()))
             atomic_write(self.work_file(place, path), content, 0o644)
             self.set_file_base(connection, place, path, remote["source"], session["session"], json.loads(remote["metadata"]).get("instance_id"))
+            self._withdraw(connection, place, path, "Rebased before this edit was sent")
             for table in ("autosync", "deferred_edits"):
                 connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
             return {"action": resolution["action"], "file": str(self.work_file(place, path)), "applied_to_studio": False, "held": True}
@@ -2865,7 +2888,11 @@ class Workspace(LiveSync):
             blocked = self.package_delivery_block(place, json.loads(record["metadata"])) if record else None
             if blocked:
                 raise ValueError(blocked)
-            if local == base["source"]:
+            # A write Studio may have received moves the base once it is confirmed, so undoing it is an edit too.
+            unsettled = connection.execute("""SELECT 1 FROM operations WHERE place=? AND path=? AND source_hash<>?
+                AND (state IN ('delivered','uncertain') OR (state='applied' AND observed=0))""",
+                                           (place, path, digest(local))).fetchone()
+            if local == base["source"] and not unsettled:
                 connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=?", (place, path))
                 return {"state": "no_local_change", "deferred": False, "place": place, "path": path, "reason": reason}
             for content in (base["source"], local):
@@ -2886,6 +2913,7 @@ class Workspace(LiveSync):
         path = safe_relative(path)
         with self.lock, self.connect() as connection:
             self._begin(connection)
+            self._withdraw(connection, place, path, "Dropped before this edit was sent")
             return bool(connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=?",
                                            (place, path)).rowcount)
 

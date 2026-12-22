@@ -527,6 +527,14 @@ class StoredEdits(fixtures.PluginCase):
         self.assertEqual(self.intercept(lambda: self.ws.drop_deferred("main", self.path)), set())
         self.assertEqual(self.operations(), [])
 
+    def test_a_dropped_edit_that_was_already_queued_does_not_leave(self):
+        self.store()
+        self.reopen()
+        self.assertEqual(self.ws.deliver_deferred(), {"main"})
+        self.assertTrue(self.ws.drop_deferred("main", self.path))
+        self.assertEqual(self.post("/heartbeat")["operations"], [])
+        self.assertEqual([row["state"] for row in self.operations()], ["expired"])
+
     def test_a_rebase_while_it_was_being_sent_does_not_lend_it_the_new_base(self):
         self.store()
         self.reopen()

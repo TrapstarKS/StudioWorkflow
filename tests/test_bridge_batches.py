@@ -232,6 +232,63 @@ class QueueDuringPlay(BatchCase):
         self.assertEqual(self.row(changed)["result"]["delivery"], "not_delivered")
         self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), f"return 'new {FIRST}'\n")
 
+    def test_an_edit_undone_or_deleted_during_play_never_reaches_the_game(self):
+        self.open()
+        undone, deleted, kept = self.edit(FIRST), self.edit(SECOND), self.edit(THIRD)
+        self.play()
+        self.save(FIRST, "return 1\n")
+        self.ws.work_file("main", SECOND).unlink()
+        self.back_to_edit()
+        self.assertEqual([job["id"] for job in self.fetch(epoch=4)], [kept])
+        for _ in range(2):
+            self.ws.auto_sync()
+            self.assertEqual(self.fetch(epoch=4), [])
+        self.assertEqual(self.states(undone, deleted), ["expired", "expired"])
+        for operation in (undone, deleted):
+            self.assertEqual(self.row(operation)["result"]["delivery"], "not_delivered")
+            self.assertIn("local file", self.row(operation)["result"]["error"])
+
+    def test_an_edit_replaced_during_play_arrives_only_in_its_last_version(self):
+        self.open()
+        operation = self.edit(FIRST, "return 'first'\n")
+        self.play()
+        self.save(FIRST, "return 'second'\n")
+        self.back_to_edit()
+        self.assertEqual(self.fetch(epoch=4), [])
+        self.assertEqual(self.states(operation), ["expired"])
+        self.ws.auto_sync()
+        self.ws.auto_sync()
+        job, = self.fetch(epoch=4)
+        self.assertEqual((job["baseline"], job["source"]), ("return 1\n", "return 'second'\n"))
+
+    def apply_over_a_delivered_write(self, source):
+        """Studio takes one edit right before Play, and another apply of the same file comes during it."""
+        self.ws.config.update(auto_sync=False)
+        self.open()
+        self.edit(FIRST, "return 'first'\n")
+        job, = self.fetch()
+        self.play()
+        self.save(FIRST, source)
+        self.assertEqual(self.ws.defer_apply("main", FIRST)["state"], "waiting_for_editor")
+        self.sources[FIRST] = job["source"]
+        self.back_to_edit()
+        self.assertEqual(self.ws.deliver_deferred(), {"main"})
+        job, = self.fetch(epoch=4)
+        self.assertEqual((job["baseline"], job["source"]), ("return 'first'\n", source))
+
+    def test_undoing_a_write_studio_already_took_is_sent_after_play(self):
+        self.apply_over_a_delivered_write("return 1\n")
+
+    def test_replacing_a_write_studio_already_took_is_not_a_conflict(self):
+        self.apply_over_a_delivered_write("return 'second'\n")
+
+    def test_keeping_the_studio_version_ends_the_queued_edit(self):
+        self.open()
+        operation = self.edit(FIRST)
+        self.ws.rebase("main", FIRST, keep="studio")
+        self.assertEqual(self.fetch(), [])
+        self.assertEqual(self.states(operation), ["expired"])
+
     def test_another_instance_with_the_same_path_is_not_the_target(self):
         self.open()
         operation = self.edit(FIRST)
