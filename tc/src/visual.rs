@@ -326,6 +326,7 @@ pub struct Session {
     dir: PathBuf,
     deadline: Instant,
     gpu: Option<Box<Gpu>>,
+    pub(super) stores: Option<Arc<kiu_engine::assets::AssetStores>>,
     pub(super) prefetch_hud: bool,
     hud_revision: Option<[u64; 4]>,
     early_images: Vec<u64>,
@@ -344,6 +345,7 @@ impl Session {
             dir,
             deadline,
             gpu: None,
+            stores: None,
             prefetch_hud: false,
             hud_revision: None,
             early_images: Vec::new(),
@@ -418,7 +420,7 @@ impl Session {
         let (init, build, mut missing, composed) = loop {
             if self.gpu.is_none() {
                 let cache = kiu_mesh::fetch::cache_root();
-                match Gpu::in_cache(self.insets, play.map(|(shared, _)| shared), &cache, self.deadline) {
+                match Gpu::in_cache(self.insets, play.map(|(shared, _)| shared), self.stores.as_deref(), &cache, self.deadline) {
                     Ok(gpu) => self.gpu = Some(Box::new(gpu)),
                     Err(kiu_render::GpuError::Lost) if !retried && Instant::now() < self.deadline => {
                         retried = true;
@@ -743,17 +745,18 @@ struct Gpu {
 }
 impl Gpu {
     fn in_cache(
-        insets: [f32; 4], shared: Option<&kiu_engine::Shared>, cache: &std::path::Path, deadline: Instant,
+        insets: [f32; 4], shared: Option<&kiu_engine::Shared>, stores: Option<&kiu_engine::assets::AssetStores>,
+        cache: &std::path::Path, deadline: Instant,
     ) -> Result<Self, kiu_render::GpuError> {
         let generation = kiu_render::headless_gpu(deadline)?;
         let device = generation.device().clone();
         let queue = generation.queue().clone();
         let world = generation.new_renderer()?;
-        let textures = shared
-            .map(|s| s.texture_store())
+        let textures = stores.map(|s| s.textures.clone())
+            .or_else(|| shared.map(|s| s.texture_store()))
             .unwrap_or_else(|| Arc::new(kiu_texture::TextureStore::new(cache.join("textures"))));
-        let meshes = shared
-            .and_then(|s| s.meshes.lock().clone())
+        let meshes = stores.map(|s| s.meshes.clone())
+            .or_else(|| shared.map(|s| s.mesh_store()))
             .unwrap_or_else(|| Arc::new(kiu_mesh::MeshStore::new(cache.join("meshes"))));
         let images = kiu_gui2d::ImageStore::new(cache.join("images"), Some(textures.clone()));
         let mut gui = kiu_gui2d::GuiRenderer::with_images(images);
@@ -764,8 +767,8 @@ impl Gpu {
             kiu_render::world_gui::WorldGuis::new(&device)
         };
         gui.set_device_insets(insets);
-        let csg = shared
-            .and_then(|s| s.csg.lock().clone())
+        let csg = stores.map(|s| s.csg.clone())
+            .or_else(|| shared.map(|s| s.csg_store()))
             .unwrap_or_else(|| Arc::new(kiu_csg::CsgStore::new(cache.join("csg"))));
         let ctx = egui::Context::default();
         let wake = ready::Wake::default();

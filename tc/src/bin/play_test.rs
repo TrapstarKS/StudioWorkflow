@@ -40,8 +40,8 @@ mod play;
 mod play_serve;
 use play::api_diagnostics;
 
-use kiu_core::{Doc, Model, Variant, io};
-use kiu_engine::{Engine, PlayOptions, RunTarget, Shared};
+use kiu_core::{Doc, Variant, io};
+use kiu_engine::{Engine, PlayOptions, RunTarget};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -317,7 +317,9 @@ fn close_assets(live: &asset_auth::Live, result: &mut Value) {
     }
 }
 
-fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, String> {
+fn play(
+    request: &Value, temp: &Path, cached: Option<&Doc>, resources: &mut play_serve::Resources,
+) -> Result<Value, String> {
     if !kiu_engine::online::local_stores_forced() {
         return Err("local DataStores are not forced; refusing to play".into());
     }
@@ -366,12 +368,19 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
     if cached.is_none() && request["capture_dir"].is_string() {
         kiu_render::prewarm_headless();
     }
-    let read_doc = || if let Some(doc) = cached {
-        Ok(engine::scratch_copy(doc))
-    } else {
+    let read_file = || {
         io::load_place(&file).map(Doc::new).map_err(|e| {
             if authorized { "cannot read saved place".to_string() } else { format!("cannot read {}: {e:#}", file.display()) }
         })
+    };
+    let base = if cached.is_none() && request["device"].as_array().is_some_and(|list| list.len() > 1) {
+        Some(read_file()?)
+    } else {
+        None
+    };
+    let read_doc = || match cached.or(base.as_ref()) {
+        Some(doc) => Ok(engine::scratch_copy(doc)),
+        None => read_file(),
     };
     let initial = std::cell::RefCell::new(None);
     let live = if authorized {
@@ -388,6 +397,16 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
     };
     // Only a run without an account keeps refusals: the Studio account is asked again every time.
     let forgotten = reset.then(|| if authorized { 0 } else { asset_auth::forget_denials(&kiu_mesh::fetch::cache_root()) });
+    let active = if request["mode"] == "check" {
+        None
+    } else {
+        let (account, source) = match &live {
+            Some(live) => (live.principal(), Some(live.source())),
+            None => (0, None),
+        };
+        Some(resources.begin(&file, request["asset_place_id"].as_u64(), account, source)?)
+    };
+    let stores = active.as_ref().map(play_serve::Active::stores);
     let assets_failed = || live.as_ref().is_some_and(asset_auth::Live::failed);
     let profile = match request["profile_dir"].as_str() {
         Some(dir) => Some(open_profile(Path::new(dir), request["reset_profile"].as_bool() == Some(true), temp)?),
@@ -452,7 +471,8 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
             players,
             allow_http,
         };
-        let mut result = play::scripted_with(request, &load, &stage, &assets_failed)?;
+        let mut result = play::scripted_with(request, &load, &stage, &assets_failed, stores)?;
+        drop(active);
         if let Some(live) = &live {
             close_assets(live, &mut result);
         }
@@ -482,7 +502,7 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
         }
         return Ok(result);
     }
-    let shared = Shared::new(Model::new(load()?, None));
+    let shared = play::shared(load()?, stores, false);
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.clone();
@@ -580,6 +600,7 @@ fn play(request: &Value, temp: &Path, cached: Option<&Doc>) -> Result<Value, Str
         result["stopped"] = json!("engine did not confirm stop");
     }
     play::asset_failures([&log], &mut result);
+    drop(active);
     if let Some(live) = &live {
         close_assets(live, &mut result);
     }
@@ -626,6 +647,9 @@ fn execute(temp: &Path) -> Result<Value, String> {
     }
     if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--serve")]) {
         return play_serve::serve();
+    }
+    if std::env::args_os().skip(1).eq(["--asset-auth", "studio", "--serve"].map(std::ffi::OsString::from)) {
+        return play_serve::serve_studio();
     }
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).map_err(|_| "invalid Play input")?;
@@ -679,21 +703,10 @@ fn execute(temp: &Path) -> Result<Value, String> {
     }
     if play::replication::wanted(&request) || request["mode"] == "check" {
         unsafe { play::replication::go_offline() };
-    } else if request.get("asset_auth").is_some() {
-        // The engine asks this process for the authorized assets: that address is never proxied.
-        let mut direct = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
-        if !direct.is_empty() {
-            direct.push(',');
-        }
-        direct.push_str("127.0.0.1");
-        unsafe {
-            std::env::set_var("NO_PROXY", &direct);
-            std::env::set_var("no_proxy", &direct);
-        }
-    } else {
+    } else if request.get("asset_auth").is_none() {
         unsafe { play_serve::guest_support()? };
     }
-    let report = play_serve::run(&request, temp, None)?;
+    let report = play_serve::run(&request, temp, None, &mut play_serve::Resources::default())?;
     Ok(play_serve::display(&request, report))
 }
 
@@ -709,7 +722,7 @@ fn main() {
         Ok(value) => (0, value),
         Err(error) => (1, json!({ "error": error })),
     };
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--serve")) && code == 0 {
+    if code == 0 && std::env::args_os().skip(1).any(|arg| arg == "--serve") {
         std::process::exit(0);
     }
     let mut stdout = std::io::stdout();

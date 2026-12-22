@@ -816,7 +816,7 @@ mod tests {
         use super::super::{Gpu, Session, Shot};
         let root = ViewportDir::new();
         let mut session = Session::new(root.0.clone(), [256, 256], [0.; 4], Instant::now() + Duration::from_secs(60));
-        session.gpu = Some(Box::new(Gpu::in_cache([0.; 4], None, &root.0, session.deadline).unwrap()));
+        session.gpu = Some(Box::new(Gpu::in_cache([0.; 4], None, None, &root.0, session.deadline).unwrap()));
         let shot = Shot { from: Some([12., 10., 12.]), at: Some([12., 10., 0.]), ..Default::default() };
         for (index, layer) in ["SurfaceGui", "BillboardGui"].into_iter().enumerate() {
             let (doc, _, _, _) = world_cube(layer);
@@ -832,7 +832,7 @@ mod tests {
             assert!(r > g + 40 && r > b + 40, "{layer}: no red cube at centre");
         }
         let first = session.gpu.take().unwrap().generation.generation();
-        let next = Gpu::in_cache([0.; 4], None, &root.0, session.deadline).unwrap();
+        let next = Gpu::in_cache([0.; 4], None, None, &root.0, session.deadline).unwrap();
         assert_eq!(next.generation.generation(), first);
         assert!(next.target.is_none() && next.readback.is_none());
     }

@@ -22,6 +22,7 @@ use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
 use kiu_engine::Emulation;
 use kiu_engine::PlayIdentity;
+use kiu_engine::assets::AssetStores;
 use kiu_engine::{Engine, PlayOptions, RunTarget, Shared, TouchPhase, UiInput};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -3013,11 +3014,25 @@ fn reconcile_comparisons(
     }
 }
 
+pub(crate) fn shared(doc: Doc, stores: Option<&Arc<AssetStores>>, drawing: bool) -> Arc<Shared> {
+    let model = Model::new(doc, None);
+    let Some(stores) = stores else { return Shared::new(model) };
+    Shared::with_stores(model, kiu_engine::Stores {
+        meshes: Some(stores.meshes.clone()),
+        textures: Some(stores.textures.clone()),
+        csg: Some(stores.csg.clone()),
+        anims: Some(stores.anims.clone()),
+        audio: Some(kiu_audio::AudioEngine::with_store(kiu_audio::OutputMode::Silent, stores.audio.clone())),
+        no_drawing: !drawing,
+    })
+}
+
 fn play_once(
     plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage, assets_failed: &dyn Fn() -> bool,
+    stores: Option<&Arc<AssetStores>>,
 ) -> Result<Played, String> {
     let startup = Instant::now();
-    let shared = Shared::new(Model::new(doc, None));
+    let shared = shared(doc, stores, plan.output.is_some());
     {
         let mut settings = shared.settings.lock();
         settings.data_dir = data_dir.to_path_buf();
@@ -3033,7 +3048,7 @@ fn play_once(
     } else if plan.output.is_some() {
         shared.set_viewport_size([1280., 720.]);
     }
-    if plan.output.is_some() {
+    if stores.is_none() && plan.output.is_some() {
         *shared.meshes.lock() = Some(Arc::new(kiu_mesh::MeshStore::new(kiu_mesh::MeshStore::default_cache_dir())));
         *shared.csg.lock() = Some(Arc::new(kiu_csg::CsgStore::new(kiu_csg::CsgStore::default_cache_dir())));
     }
@@ -3501,19 +3516,22 @@ fn not_covered(plan: &Plan, runs: &[Played], stage: &Stage) -> Vec<String> {
 /// `scripted_with` for a host that knows beforehand whether its assets are complete.
 #[cfg(test)]
 pub fn scripted(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, incomplete_assets: bool) -> Result<Value, String> {
-    scripted_with(request, load, stage, &|| incomplete_assets)
+    scripted_with(request, load, stage, &|| incomplete_assets, None)
 }
 
 /// `load` must return a fresh copy of the place on each call. `assets_failed` tells whether an
 /// asset the host answers for itself has failed so far: it is asked as the run goes.
-pub fn scripted_with(request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool) -> Result<Value, String> {
+pub(crate) fn scripted_with(
+    request: &Value, load: &dyn Fn() -> Result<Doc, String>, stage: &Stage, assets_failed: &dyn Fn() -> bool,
+    stores: Option<&Arc<AssetStores>>,
+) -> Result<Value, String> {
     if stage.players.is_empty() || stage.players.len() > MAX_PLAYERS {
         return Err(format!("a run has 1 to {MAX_PLAYERS} players"));
     }
     let plan = Plan::parse(request, stage.players.len())?;
     let started = Instant::now();
     if plan.edit {
-        let mut report = plan.inspect(&load()?, started, assets_failed)?;
+        let mut report = plan.inspect(&load()?, started, assets_failed, stores)?;
         if request.get("asset_auth").is_none() {
             visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
         }
@@ -3537,7 +3555,7 @@ pub fn scripted_with(request: &Value, load: &dyn Fn() -> Result<Doc, String>, st
         }
         let doc = load()?;
         load_ms = started.elapsed().as_millis();
-        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed)?);
+        runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, stores)?);
     }
     let mut report = if let [only] = runs.as_mut_slice() {
         run_json(&plan, only, stage)
@@ -3631,9 +3649,12 @@ impl Plan {
         Some(session)
     }
 
-    fn inspect(&self, doc: &Doc, started: Instant, assets_failed: &dyn Fn() -> bool) -> Result<Value, String> {
+    fn inspect(
+        &self, doc: &Doc, started: Instant, assets_failed: &dyn Fn() -> bool, stores: Option<&Arc<AssetStores>>,
+    ) -> Result<Value, String> {
         let load_ms = started.elapsed().as_millis();
         let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
+        session.stores = stores.cloned();
         session.incomplete_assets = assets_failed();
         let mut failed = None;
         let mut reason = "Edit captures complete".to_string();
@@ -4376,7 +4397,7 @@ mod perf_tests {
             players: vec![Player { name: "Player1".into(), user_id: -1 }],
         };
         seal_test_engine();
-        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false);
+        let result = play_once(&plan, None, Doc::new(kiu_core::io::new_place(true)), &stage.data_dir, &stage, &|| false, None);
         let _ = std::fs::remove_dir_all(&stage.temp);
         assert!(!kiu_engine::profiler::scripts_on());
         let mut played = result.unwrap();
