@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub(crate) struct Session<'a> {
     pub account: u64,
-    pub run: &'a AssetRun,
+    pub run: &'a std::sync::Arc<AssetRun>,
 }
 
 impl Session<'_> {
@@ -151,12 +151,12 @@ mod tests {
         }
     }
 
-    fn run(account_id: u64) -> AssetRun {
+    fn run(account_id: u64) -> Arc<AssetRun> {
         let scope = AssetScope { account_id, workspace: [0; 32], place_id: 0, universe_id: 0 };
         let budget = AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 };
         let pool = AssetStores::new(scope, std::env::temp_dir(), budget);
         let source = (account_id != 0).then(|| Arc::new(Catalog) as Arc<dyn AssetSource>);
-        pool.begin(scope, source).unwrap()
+        Arc::new(pool.begin(scope, source).unwrap())
     }
 
     fn local(name: &str, files: &Files) -> Result<(Avatar, Vec<kiu_avatar::Missing>), String> {
