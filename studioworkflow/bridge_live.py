@@ -310,8 +310,16 @@ class SaveClock:
         self.workspace = workspace
         self.primed = False
         self.saves = {}
+        self.unread = {}
+        self.retry = math.inf
 
-    def tick(self, changed, now):
+    def tick(self, changed, now, unread=frozenset()):
+        """`unread` are the changed files that did not open, usually for the instant an editor holds them. That is
+        not a save yet, only a reason to look again soon."""
+        changed = changed - unread
+        self.unread = {identity: self.unread.get(identity, now) for identity in unread}
+        recent = any(now - since < SHIPPED_DEBOUNCE_SECONDS for since in self.unread.values())
+        self.retry = now + SAVE_SETTLE_SECONDS if recent else math.inf
         first, self.primed = not self.primed, True  # the first scan reports every file as changed
         debounce = self.workspace.config.get("sync_debounce_seconds", SHIPPED_DEBOUNCE_SECONDS)
         if first or not SAVE_SETTLE_SECONDS < debounce <= SHIPPED_DEBOUNCE_SECONDS:
@@ -335,8 +343,8 @@ class SaveClock:
                         self.workspace.ready_saves[place, path] = seen
 
     def due(self):
-        """When the next save is ready, on the monotonic clock."""
-        return min((due for _, due in self.saves.values() if due is not None), default=math.inf)
+        """When the next save is ready or an unread file is worth another try, on the monotonic clock."""
+        return min(self.retry, min((due for _, due in self.saves.values() if due is not None), default=math.inf))
 
 
 class FolderWatch:

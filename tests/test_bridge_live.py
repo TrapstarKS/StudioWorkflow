@@ -361,6 +361,24 @@ class SaveTiming(LiveCase):
         self.marked({self.identity}, 100.1)
         self.assertAlmostEqual(self.clock.due(), 100.4)
 
+    def test_a_file_that_was_locked_for_an_instant_is_a_lone_save(self):
+        self.waiting()
+        self.clock.tick(set(), 0)
+        self.clock.tick({self.identity}, 100, {self.identity})
+        self.assertAlmostEqual(self.clock.due(), 100.3)
+        self.assertFalse(self.marked({self.identity}, 100.4))
+        self.assertAlmostEqual(self.clock.due(), 100.7)
+        self.assertTrue(self.marked(set(), 100.8))
+        self.assertEqual(self.clock.due(), float("inf"))
+
+    def test_a_file_that_stays_locked_is_not_tried_in_a_hurry_forever(self):
+        self.clock.tick(set(), 0)
+        for now in (100, 100.3, 101.4):
+            self.clock.tick({self.identity}, now, {self.identity})
+            self.assertAlmostEqual(self.clock.due(), now + 0.3)
+        self.clock.tick({self.identity}, 101.6, {self.identity})
+        self.assertEqual(self.clock.due(), float("inf"))
+
     def test_a_longer_debounce_is_a_request_to_wait(self):
         self.ws.config["sync_debounce_seconds"] = 2
         self.clock.tick(set(), 0)
