@@ -558,7 +558,10 @@ class OfflineReads(unittest.TestCase):
             with self.subTest(tool=tool):
                 expected = {"ok": True, "read_only": True} if body["op"] == "run" else {"ok": True}
                 self.response.read.return_value = json.dumps(expected).encode()
-                self.assertEqual(mcp.call_tool(self.game, tool, arguments), expected)
+                answer = mcp.call_tool(self.game, tool, arguments)
+                self.assertEqual(answer.pop("source", "observer"), "observer")
+                self.assertEqual(answer.pop("age_seconds", 0), 0)
+                self.assertEqual(answer, expected)
                 request = self.send.call_args.args[0]
                 self.assertEqual(request.full_url, "http://127.0.0.1:43210/")
                 self.assertEqual(request.get_method(), "POST")

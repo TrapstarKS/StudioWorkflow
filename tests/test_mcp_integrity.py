@@ -776,13 +776,15 @@ class LiveWriteTests(unittest.TestCase):
                 mcp.LIVE_EDITS.clear()
                 answer = delivery(status)
                 self.game.live.return_value = dict(answer)
-                expected = answer if status == "not_needed" else {**answer, "note": mcp.DELIVERY_NOTES[status]}
+                expected = {**answer, "source": "observer"}
+                if status != "not_needed":
+                    expected["note"] = mcp.DELIVERY_NOTES[status]
                 self.assertEqual(self.set(), expected)
                 self.assertEqual(self.key in mcp.LIVE_EDITS, recorded)
         # An observer older than these fields says nothing about delivery, so the edit counts as made.
         mcp.LIVE_EDITS.clear()
         self.game.live.return_value = {"ok": True, "path": "Workspace.Part"}
-        self.assertEqual(self.set(), {"ok": True, "path": "Workspace.Part"})
+        self.assertEqual(self.set(), {"ok": True, "path": "Workspace.Part", "source": "observer"})
         self.assertIn(self.key, mcp.LIVE_EDITS)
 
     def test_a_call_that_got_no_reply_may_have_edited_the_place(self):
@@ -790,7 +792,12 @@ class LiveWriteTests(unittest.TestCase):
         silent.__cause__ = TimeoutError("timed out")
         refused = mcp.ToolError("Instance not found")
         refused.__cause__ = urllib.error.HTTPError("http://127.0.0.1/", 400, "Bad Request", {}, None)
-        for error, recorded in ((silent, True), (refused, False), (mcp.NotLive("state: stopped"), False)):
+        cut = mcp.ToolError("The observer's answer was cut")
+        cut.__cause__ = ValueError("Expecting value")
+        unheard = mcp.ToolError("observer API unreachable")
+        unheard.__cause__ = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+        for error, recorded in ((silent, True), (cut, True), (refused, False), (unheard, False),
+                                (mcp.NotLive("state: stopped"), False)):
             with self.subTest(error=error):
                 mcp.LIVE_EDITS.clear()
                 self.game.live.side_effect = error
@@ -798,16 +805,21 @@ class LiveWriteTests(unittest.TestCase):
                     self.set()
                 self.assertIs(raised.exception, error)
                 self.assertEqual(self.key in mcp.LIVE_EDITS, recorded)
+                self.assertEqual(getattr(error, "details", {}).get("code"), "delivery_unknown" if recorded else None)
+                self.game.live.assert_called_once()
+                self.game.live.reset_mock()
 
     def test_a_scratch_run_counts_as_one_only_when_the_observer_says_so(self):
         scratch = {"ok": True, "read_only": True, "result": 1}
         self.game.live.return_value = dict(scratch)
-        self.assertEqual(mcp.tool_live_luau(self.game, {"code": "return 1", "read_only": True}), scratch)
+        self.assertEqual(mcp.tool_live_luau(self.game, {"code": "return 1", "read_only": True}),
+                         {**scratch, "source": "observer"})
         self.game.live.assert_called_once_with("lobby", "run", code="return 1", read_only=True, timeout=None)
         self.assertNotIn(self.key, mcp.LIVE_EDITS)
         self.game.live.return_value = {"ok": True, "result": 1}
         result = mcp.tool_live_luau(self.game, {"code": "return 1", "read_only": True})
-        self.assertEqual(result, {"scratch_confirmed": False, "note": mcp.SCRATCH_NOTE, "ok": True, "result": 1})
+        self.assertEqual(result, {"scratch_confirmed": False, "note": mcp.SCRATCH_NOTE, "ok": True, "result": 1,
+                                  "source": "observer"})
         self.assertEqual(list(result)[:2], ["scratch_confirmed", "note"])
         self.assertIn(self.key, mcp.LIVE_EDITS)
         self.game.live.return_value = delivery("unconfirmed")

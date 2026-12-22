@@ -14,6 +14,8 @@ A `live` process can still have blocked sync. Preserve other users' work, MCP cl
 | Starts Play here or ownership becomes unclear | Leave Play running. Withhold new writes and saves for this place. Use authorized reads, mark stale observations and keep proposed changes outside the synced tree. For independent tests use a trusted disposable file and a [narrow local overlay](recording.md#overlay-selected-scripts). |
 | Closes a window manually | Reuse any valid observer. Otherwise inspect [recovery](#after-a-manual-close). A missing heartbeat, window or plugin alone cannot prove exit. |
 
+Two games can be open at once, each in its own window with its own workspace. A place is matched by Place ID, never by which window is in front, so a call for one game never reads or edits the other. With two windows open, `studio action=close` and the save through the menu refuse when nothing proves which window has the place: the process of the plugin session, the process that StudioMCP reports, or the other windows naming other places. Wait for the plugin to connect, or close the other window by hand. When one of the two closes, only its place looks for the observer again. `auto_reconnect.state` is `waiting_other_studio` while the bridge cannot tell yet.
+
 Do not open or close Studio, start a second connection, enable takeover, force a disconnect or switch accounts to resolve a transition. Reconcile [uncertain writes](workflow.md#investigate-an-uncertain-write) by ID. Never replay them.
 
 For Studio controls, match a responsive window to the configured place and selected Studio ID. Stop on conflicting IDs, unknown mode or unavailable targets. A display name alone cannot authorize save or close.

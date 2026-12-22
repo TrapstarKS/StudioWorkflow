@@ -9,6 +9,8 @@ import subprocess
 import sys
 import threading
 
+from .mcp_tools import canonical
+
 
 MAX_LINE = 8 * 1024 * 1024
 MAX_PENDING = 128
@@ -61,7 +63,7 @@ def retry_safe(name, args):
 def replayable(request):
     if request.get("method") in ("initialize", "ping", "tools/list"):
         return True
-    params = request.get("params")
+    params = canonical(request).get("params")
     return (request.get("method") == "tools/call" and isinstance(params, dict)
             and retry_safe(params.get("name"), params.get("arguments", {})))
 

@@ -24,7 +24,9 @@ from studioworkflow import (__main__ as cli, __version__, code_identity, mcp, pa
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_DATA = ("observer.luau", "package_apply.luau", "skill/SKILL.md", "claude/setup.md")
+SKILL_PAGES = ("assets", "edit", "instances", "performance", "play", "recovery", "save", "studio")
+PACKAGE_DATA = ("observer.luau", "package_apply.luau", "studio_instances.luau", "skill/SKILL.md", "claude/setup.md",
+                *(f"skill/pages/{name}.md" for name in SKILL_PAGES))
 PACKAGE_SOURCES = (
     "studioworkflow/__init__.py", "studioworkflow/__main__.py",
     "studioworkflow/bridge.py", "studioworkflow/bridge_recovery.py",
@@ -81,6 +83,23 @@ class ReleaseContractTest(unittest.TestCase):
         self.assertCountEqual(data, PACKAGE_DATA)
         for resource in ("skill/SKILL.md", "claude/setup.md"):
             self.assertIn("asset_auth", (ROOT / "studioworkflow" / resource).read_text(encoding="utf-8"))
+
+    def test_the_skill_has_a_short_core_and_every_page_is_linked_and_shipped(self):
+        folder = ROOT / "studioworkflow/skill"
+        core = (folder / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(core.encode("utf-8")), 8192)
+        self.assertCountEqual([page.stem for page in (folder / "pages").iterdir()], SKILL_PAGES)
+        links = r"\]\(([\w/]+\.md)?(?:#([\w-]+))?\)"
+        self.assertCountEqual({name for name, _ in re.findall(links, core) if name},
+                              [f"pages/{name}.md" for name in SKILL_PAGES])
+        for page in (folder / "pages").iterdir():
+            text = page.read_text(encoding="utf-8")
+            for name, anchor in re.findall(links, text):
+                with self.subTest(page=page.name, link=name, anchor=anchor):
+                    target = (page.parent / name).read_text(encoding="utf-8") if name else text
+                    headings = {re.sub(r"[^\w -]", "", heading).strip().lower().replace(" ", "-")
+                                for heading in re.findall(r"(?m)^#+ (.+)$", target)}
+                    self.assertTrue(not anchor or anchor in headings)
 
     def test_native_packages_and_plugin_match_the_release_without_a_protocol_bump(self):
         for crate in ("tc", "tools", *(("core",) if (ROOT / "core").is_dir() else ())):
