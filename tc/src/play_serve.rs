@@ -334,6 +334,20 @@ impl FontSource for Fonts {
 }
 
 impl Resources {
+    fn studio_frame(&mut self, seq: usize, response: Result<Value, String>, cleanup_failed: bool) -> Value {
+        // Only an unused start callback proves that the host could not have started the game.
+        let preparing = self.start.take().is_some();
+        let result = match response {
+            Err(_) if preparing => return json!({"seq":seq, "retire":true, "retry_fresh":true}),
+            Err(error) => json!({"error":error}),
+            Ok(result) => result,
+        };
+        let retire = cleanup_failed || seq == MAX_JOBS || !healthy(&result) || result["asset_auth"] != "studio";
+        let mut frame = json!({"seq":seq, "retire":retire});
+        frame["result"] = result;
+        frame
+    }
+
     pub(super) fn authorize_start(&mut self) -> Result<(), String> {
         if let Some(owner) = &self.owner {
             if !owner.matches(kiu_mesh::studio_user_id()) {
@@ -587,7 +601,7 @@ pub(super) fn serve_studio() -> Result<Value, String> {
             }
         };
         let mut cleanup_failed = false;
-        let response = (|| -> Result<Option<Value>, String> {
+        let response = (|| -> Result<Value, String> {
             let envelope = serde_json::from_slice(&line).map_err(|_| "invalid Play request")?;
             let (workspace, request) = studio_envelope(envelope)?;
             let file = Path::new(request["file"].as_str().ok_or("file is required")?);
@@ -595,31 +609,20 @@ pub(super) fn serve_studio() -> Result<Value, String> {
             if !file.is_absolute() {
                 return Err("invalid place path".into());
             }
-            let file = file.canonicalize().map_err(|_| "cannot read saved place")?;
-            if !worker.bind(workspace, file, request["asset_place_id"].as_u64(), kiu_mesh::studio_user_id()) {
-                return Ok(None);
-            }
-            let temp = super::scratch()?;
             let input = rx.clone();
             worker.resources.start = Some(Box::new(move || await_start(seq, &input, std::io::stdout())));
+            let file = file.canonicalize().map_err(|_| "cannot read saved place")?;
+            if !worker.bind(workspace, file, request["asset_place_id"].as_u64(), kiu_mesh::studio_user_id()) {
+                return Err("cannot reuse this Play worker".into());
+            }
+            let temp = super::scratch()?;
             let result = worker.job(request, &temp);
             cleanup_failed = fs::remove_dir_all(temp).is_err();
-            // A preflight failure is safe to repeat only while start has not been requested.
-            if worker.resources.start.take().is_some() && result.is_err() {
-                return Ok(None);
-            }
-            result.map(Some)
+            result
         })();
-        let Some(result) = response.unwrap_or_else(|error| Some(json!({"error":error}))) else {
-            let frame = json!({"seq":seq, "retire":true, "retry_fresh":true});
-            writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
-            break;
-        };
-        let retire = cleanup_failed || seq == MAX_JOBS || !healthy(&result) || result["asset_auth"] != "studio";
-        let mut frame = json!({"seq":seq, "retire":retire});
-        frame["result"] = result;
+        let frame = worker.resources.studio_frame(seq, response, cleanup_failed);
         writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
-        if retire {
+        if frame["retire"] == true {
             break;
         }
     }
@@ -782,6 +785,25 @@ mod tests {
         assert!(validate(&json!({"mode":"check","user":-2,"force":true}), true).is_ok());
         assert!(validate(&json!({"mode":"check","force":1}), true).is_err());
         assert!(validate(&json!({"asset_auth":"studio"}), true).is_err());
+    }
+
+    #[test]
+    fn only_preparation_errors_get_an_isolated_retry() {
+        let mut res = Resources::default();
+        let invalid = res.studio_frame(1, Err("invalid request".into()), false);
+        assert_eq!(invalid["result"]["error"], "invalid request");
+        assert!(invalid.get("retry_fresh").is_none());
+
+        res.start = Some(Box::new(|| panic!("scripts cannot start during preparation")));
+        let retry = res.studio_frame(2, Err("cannot prepare scratch".into()), false);
+        assert_eq!(retry, json!({"seq":2, "retire":true, "retry_fresh":true}));
+        assert!(res.start.is_none());
+
+        res.start = Some(Box::new(|| Ok(())));
+        let start = res.start.take().unwrap();
+        start().unwrap();
+        let failed = res.studio_frame(3, Err("game stopped".into()), false);
+        assert_eq!(failed, json!({"seq":3, "retire":true, "result":{"error":"game stopped"}}));
     }
 
     #[test]
