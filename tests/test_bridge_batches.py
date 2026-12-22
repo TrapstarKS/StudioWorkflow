@@ -371,6 +371,37 @@ class QueueDuringPlay(BatchCase):
     def test_replacing_a_write_studio_already_took_is_not_a_conflict(self):
         self.apply_over_a_delivered_write("return 'second'\n")
 
+    def share_before_play(self):
+        """Studio takes source from the other game right before Play, and the echo comes only after it."""
+        self.ws.config.update(auto_sync=False)
+        self.open()
+        self.ws.queue_apply("main", FIRST, source="return 'shared'\n")
+        job, = self.fetch()
+        self.play()
+        return job["source"]
+
+    def test_an_edit_stored_over_unseen_shared_source_becomes_a_conflict(self):
+        shared = self.share_before_play()
+        self.save(FIRST, "return 'mine'\n")  # written over the old text
+        self.assertEqual(self.ws.defer_apply("main", FIRST)["state"], "waiting_for_editor")
+        self.sources[FIRST] = shared
+        self.back_to_edit()
+        for _ in range(2):
+            self.assertEqual(self.ws.deliver_deferred(), set())
+        self.assertEqual(self.fetch(epoch=4), [])
+        self.assertEqual(self.ws.deferred("main")[0]["state"], "conflict")
+        self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), "return 'mine'\n")
+
+    def test_an_unchanged_file_is_not_an_edit_while_shared_source_waits_for_its_echo(self):
+        shared = self.share_before_play()
+        self.assertEqual(self.ws.defer_apply("main", FIRST)["state"], "no_local_change")
+        self.sources[FIRST] = shared
+        self.back_to_edit()
+        self.assertEqual(self.ws.deliver_deferred(), set())
+        self.assertEqual(self.fetch(epoch=4), [])
+        self.assertEqual(self.ws.deferred("main"), [])
+        self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), shared)
+
     def packaged(self, path):
         """The same script and source, now under a package another place owns."""
         self.ws.config["package_owner"] = "hub"

@@ -1292,10 +1292,12 @@ class Workspace(LiveSync):
         if not external_unchanged and same_identity and base and base["source"] in (operation["baseline"], operation["source"]):
             self.set_file_base(connection, operation["place"], operation["path"], operation["source"],
                                operation["session"], operation["instance_id"])
-            # A newer edit stored meanwhile was written on top of this one, not against another's change.
-            connection.execute("""UPDATE deferred_edits SET base_hash=? WHERE place=? AND path=? AND base_hash=?
-                AND source_hash<>? AND state='waiting'""", (digest(operation["source"]), operation["place"],
-                               operation["path"], digest(operation["baseline"]), operation["source_hash"]))
+            # A newer edit stored meanwhile was written on top of this one, not against another's change. Shared
+            # source never was in the file, so an edit stored over it stays a conflict.
+            if operation["local_base_hash"] in (None, operation["source_hash"]):
+                connection.execute("""UPDATE deferred_edits SET base_hash=? WHERE place=? AND path=? AND base_hash=?
+                    AND source_hash<>? AND state='waiting'""", (digest(operation["source"]), operation["place"],
+                                   operation["path"], digest(operation["baseline"]), operation["source_hash"]))
         if local == operation["source"] or (external_unchanged and observed):
             connection.execute("DELETE FROM leases WHERE place=? AND path=? AND created<=?",
                                (operation["place"], operation["path"], operation["created"]))
@@ -2903,10 +2905,11 @@ class Workspace(LiveSync):
                 raise ValueError(blocked)
             self._withdraw(connection, place, path, "Replaced before this edit was sent")
             # A write Studio may have received moves the base once it is confirmed, so undoing it is an edit too.
+            # The file that shared source found here is not: it only waits for the echo.
             unsettled = connection.execute("""SELECT 1 FROM operations JOIN sessions USING(place,session)
-                WHERE place=? AND path=? AND source_hash<>?
+                WHERE place=? AND path=? AND source_hash<>? AND (local_base_hash IS NULL OR local_base_hash<>?)
                 AND (state IN ('delivered','uncertain') OR (state='applied' AND observed=0))""",
-                                           (place, path, digest(local))).fetchone()
+                                           (place, path, digest(local), digest(local))).fetchone()
             if local == base["source"] and not unsettled:
                 connection.execute("DELETE FROM deferred_edits WHERE place=? AND path=?", (place, path))
                 return {"state": "no_local_change", "deferred": False, "place": place, "path": path, "reason": reason}
