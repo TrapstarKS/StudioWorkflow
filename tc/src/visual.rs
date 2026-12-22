@@ -608,9 +608,8 @@ impl Session {
                 };
                 // Asked right after the painting it tells of. A video has it for its first frame.
                 if video_round.is_none_or(|round| round == 0) {
-                    let region = points(composed.region, shot.scale.unwrap_or(1.));
-                    let whole = composed.region == [0, 0, size[0], size[1]];
-                    composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, region, whole);
+                    let scale = shot.scale.unwrap_or(1.);
+                    composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, composed.region, scale);
                 }
                 gpu.read_pixels(read, &mut pixels, limit)?;
                 gpu.frames.append_ids(&mut missing);
@@ -1418,20 +1417,18 @@ impl Gpu {
     }
 
     /// What the interface asks for and this picture is not drawn with, on the screen and on the GUIs of the world.
-    /// `region`: the part of the screen it is cut to, `whole` when that is all of it.
+    /// `region`: the pixels the picture is cut to.
     fn missing_ui(
-        &self, doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4], region: Rect, whole: bool,
+        &self, doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4], region: [u32; 4], scale: f32,
     ) -> (Vec<Value>, usize) {
         let mut undrawn = if containers.is_empty() {
             Vec::new()
         } else {
             let insets = kiu_gui2d::GuiInsets { top: kiu_gui2d::TOPBAR_INSET, device };
-            self.gui.undrawn(doc, containers, [area.width(), area.height()], insets, Some(region))
+            self.gui.undrawn(doc, containers, [area.width(), area.height()], insets, Some(points(region, scale)))
         };
-        // The world cannot be asked by the crop: a row less is better than a wrong one.
-        if whole {
-            undrawn.extend(self.scene.undrawn_guis(doc));
-        }
+        // The screen is asked in its points, and the world in the pixels of the picture.
+        undrawn.extend(self.scene.undrawn_guis(doc, Some(points(region, 1.))));
         assets::missing_ui(doc, undrawn, |id| assets::texture_fate(&self.textures, id))
     }
 
