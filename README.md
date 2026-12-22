@@ -149,7 +149,7 @@ studioworkflow apply --place lobby --path ReplicatedStorage/Inventory.luau
 
 `apply` checks the base and normally waits for a reply. If a recognized local module is pending or blocked, even a forced apply can be refused. [Resolve the dependency first](docs/workflow.md#deliver-linked-edits). For `applied` check observation, identity and `confirmed_sha256` against the intended source. Never resend an uncertain write.
 
-In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-save). For `in_sync` check the file's `sha256` and the age of the current Edit inventory. `nothing_pending` alone leaves individual files unchecked. [Verify delivery, the save request and saved contents separately](docs/workflow.md#what-the-evidence-proves).
+In MCP pass every expected path to [`wait_synced`](docs/mcp.md#waiting-for-a-save). A save made with no editor open waits on disk as `waiting_for_editor` and goes by itself when one opens the place. For `in_sync` check the file's `sha256` and the age of the current Edit inventory. `nothing_pending` alone leaves individual files unchecked. [Verify delivery, the save request and saved contents separately](docs/workflow.md#what-the-evidence-proves).
 
 **Save once in the current Edit session.** Check the route below and any pending request first. After validation and delivery, use `studioworkflow studio-save --place lobby` or MCP `studio(action="save", place="lobby")` if authorized. Skip this call if a final `change` already requested the save. Honor standing save permission within its scope. Publishing always requires its own approval.
 
@@ -172,7 +172,8 @@ The Claude Code plugin adds an MCP server. [Independent calls run together](docs
 | Offline, built from `tools/` | `check_syntax`, `rbxl_query` |
 | Roblox Studio's own MCP | `studio_tools`, `studio_call` |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
-| Team Create and headless Play | `connect`, `disconnect`, `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `undo`, `live_luau`, `play_test`, `seed_assets` |
+| Instances, with the place in the observer, in Studio or closed | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau`. [Every read says who answered and how old it is](docs/mcp.md#instances-in-any-state) |
+| Team Create and headless Play | `connect`, `disconnect`, `undo`, `play_test`, `seed_assets` |
 
 Authorize the exact target and action before changing live state. Use literal `confirm: true` only when required and authorized. See [agent tools](docs/mcp.md).
 

@@ -2004,6 +2004,8 @@ def tool_apply(game, a):
         require_confirm(a, "force overwrites a script that changed in the place since your edit began.")
         arguments.append("--force")
     result = with_next(game.cli(*arguments))
+    if isinstance(result, dict) and result.get("state") == "waiting_for_editor":
+        result.setdefault("note", EDITOR_NOTE.format(next="It is sent by itself once an editor opens the place."))
     if isinstance(result, dict) and result.get("state") == "applied" and not (
             result.get("observed") and result.get("source_matches_requested")):
         result["confirmed"] = False
@@ -3270,8 +3272,8 @@ UNSPLIT_RECORDING_NOTE = (" Rendering a video is not real time and can take minu
                           "video: video.requested_frames is the video's alone, and video.png_files (when present) "
                           "counts every PNG out of video.requested_png_files.")
 FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
-PREVIEW_FIELDS = ("summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out", "last_step",
-                  "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed", "asset_auth",
+PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
+                  "last_step", "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed", "asset_auth",
                   "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
                   "asset_failures_truncated", "asset_access",

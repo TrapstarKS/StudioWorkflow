@@ -153,7 +153,7 @@ Each Open Cloud tool needs its own scopes, listed in [agent tools](mcp.md#open-c
 | `play_test.max_project_plays` | `5` | Integer 1–16. [MCP active jobs](mcp.md#independent-plays) per workspace, including preparation and `seed_assets`. The server limit stays at 16. |
 | `play_test.play_wait_seconds` | `45` | Integer 0–600. Default wait per MCP Play or asset preparation call. A shorter wait returns a handle sooner. It leaves the simulation budget unchanged. |
 | `auto_sync` | `true` | `init --no-auto-sync` sends only on `apply`. |
-| `sync_debounce_seconds` | `1.5` | `init --debounce 2` waits longer for saves to settle. |
+| `sync_debounce_seconds` | `1.5` | How long a file saved again and again has to stay quiet before it is sent. A single save goes after 0.3 seconds. A value above 1.5, such as `init --debounce 2`, applies to every save. |
 | `heartbeat_timeout_seconds` | `20` | A plugin silent for this long blocks writes. 5 to 300 seconds. |
 | `places` | From setup | Alias to Place ID, separate for each game folder. |
 | `minimum_observer_protocol` | `3` | Blocks writes from older plugins. Setup restores the supported version. |
@@ -262,6 +262,8 @@ Coordinate with active sessions first. From the checkout, use `git pull --ff-onl
 
 Substitute the configured folder. Skip the prebuilt command for an intentional plugin-only install. Resolve any integrity error before proceeding. Repeat `update` per workspace. It refreshes the owned Studio plugin and skill copies and normally restarts a running bridge. A stopped bridge can stay stopped. Check `plugin_updated`, `skills_updated` and the bridge result. Reopen Studio when safe if the plugin changed. Use `doctor` to investigate mismatched copies.
 
+An `update` that changes the Studio plugin reaches a game only when its Studio is opened again. Until then the older plugin keeps syncing as before, without the faster delivery of saves.
+
 Refresh the Claude Code plugin separately with `studioworkflow claude-plugin --install` if installed. Refresh any [workspace-specific Play binary](mcp.md#workspace-specific-play-binary) and restart MCP. For builds from source and platform qualification, see [contributing](../CONTRIBUTING.md#release-checks).
 
 ### Login and bridge recovery
@@ -269,6 +271,8 @@ Refresh the Claude Code plugin separately with `studioworkflow claude-plugin --i
 The setup scripts use the installed Python package in isolated mode after pip finishes. For Windows login, the installer resolves the user's Startup known folder independently of process `APPDATA`. New launchers select the package directory without appending the caller's `PYTHONPATH`. Check `status.startup` after switching environments. Its version comes from the recognized module's file without running it. Missing or unrecognized launchers can have null fields. Verify the running bridge separately.
 
 When the recorded path is in a legacy Startup folder, migration requires a matching workspace and installation, the old file hash and recognizable generated launchers. A modified, redirected or unrecognized file can block migration. Preserve both copies and check ownership before retrying. Never delete an unknown file to clear a warning.
+
+The MCP server starts a bridge that stopped, once per workspace however many calls notice it. `status`, `wait_synced`, `apply`, `hold`, `change`, `changes`, `verify_sync` and `checkpoint` wait up to 5 seconds for it and carry `bridge_start`. The other tools go on meanwhile. Nothing is resent. It stays stopped, and `bridge_start.reason` says why, when someone stopped it on purpose, when an update is under way, when another program has its port, when the configuration changed or when an edit was sent and its result is unknown. `connect` starts it after you check. A folder where no bridge ever ran is left alone.
 
 For a coordinated update, inspect JSON even after a successful process exit. The plugin and skills may already have changed when the launcher fails. Check `ok: false`, `error`, `bridge.restarted`, `bridge.current` and `bridge.status`.
 
