@@ -890,7 +890,7 @@ mod tests {
             let changes = scene::Changes::drain(doc);
             gpu.begin();
             let until = Instant::now() + Duration::from_secs(2);
-            gpu.world(doc, &camera, size, Some(0.), until, true, changes);
+            gpu.world(doc, &camera, size, Some(0.), until, true, changes, &Default::default());
             let view = gpu.world.render(generation.device(), generation.queue(), size, &camera, &gpu.params);
             let (_, read) = gpu.compose(doc, view, area, size, &[], &Shot::default(), until, Some(0.)).unwrap();
             let mut pixels = Vec::new();

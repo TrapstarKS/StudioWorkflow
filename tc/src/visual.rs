@@ -19,6 +19,8 @@ mod assets;
 mod compare;
 #[path = "visual_driver.rs"]
 mod driver;
+#[path = "visual_effects.rs"]
+mod effects;
 #[path = "play_progress.rs"]
 mod progress;
 #[path = "visual_ready.rs"]
@@ -398,6 +400,7 @@ pub struct Session {
     pub(super) prefetch_hud: bool,
     hud_revision: Option<[u64; 4]>,
     early_images: Vec<u64>,
+    effects: Arc<effects::History>,
 }
 impl Session {
     pub fn new(dir: PathBuf, size: [u32; 2], insets: [f32; 4], deadline: Instant) -> Self {
@@ -420,7 +423,12 @@ impl Session {
             prefetch_hud: false,
             hud_revision: None,
             early_images: Vec::new(),
+            effects: Arc::default(),
         }
+    }
+
+    pub(super) fn collect_effects(&mut self, shared: &kiu_engine::Shared, time: f64) {
+        Arc::make_mut(&mut self.effects).collect(time, shared.drain_effects());
     }
 
     pub(super) fn warm_hud(&mut self, shared: &kiu_engine::Shared) {
@@ -547,13 +555,15 @@ impl Session {
                 }
                 Err(error) => return Err(error),
             };
-            if let (Some(avatar), Source::Play(_, engine, _)) = (actor.take(), source)
+            if let (Some(avatar), Source::Play(shared, engine, at)) = (actor.take(), source)
                 && in_view
             {
                 // No reader may hold the model when step(0) applies the new appearance.
                 outfit = avatar.frame(waited, || engine.step(0))?;
+                Arc::make_mut(&mut self.effects).collect(at, shared.drain_effects());
             }
             let picture = input.clone();
+            let effects = self.effects.clone();
             let shot = spec.clone();
             let mut pixels = std::mem::take(&mut self.pixels);
             let reader = access.clone();
@@ -568,7 +578,7 @@ impl Session {
                     } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
                         gpu.viewports(doc, shot.scale.unwrap_or(1.), false);
                     }
-                    let missing = gpu.world(doc, &cam, size, time, until, video_tick.is_some(), changes);
+                    let missing = gpu.world(doc, &cam, size, time, until, video_tick.is_some(), changes, &effects);
                     (cam, containers, missing)
                 });
                 drop(reading);
@@ -877,7 +887,7 @@ struct Gpu {
     bounds: HashMap<u64, (Vec3, Vec3)>,
     scene: scene::SceneCache,
     sky_missing: bool,
-    last_time: f32,
+    playback: effects::Playback,
     params: kiu_render::SceneParams,
     gui: kiu_gui2d::GuiRenderer,
     ctx: egui::Context,
@@ -949,7 +959,7 @@ impl Gpu {
             bounds: HashMap::new(),
             scene,
             sky_missing: false,
-            last_time: 0.,
+            playback: effects::Playback::default(),
             params: Default::default(),
             gui,
             ctx,
@@ -1114,7 +1124,7 @@ impl Gpu {
 
     fn world(
         &mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: Option<f64>, until: Instant,
-        video: bool, mut changes: scene::Changes,
+        video: bool, mut changes: scene::Changes, effects: &effects::History,
     ) -> Value {
         self.visible(doc, cam, size);
         let now = time.unwrap_or_default() as f32;
@@ -1123,9 +1133,8 @@ impl Gpu {
         let marks = scene::Marks::default();
         let mut frame = scene::Frame {
             generation: doc.serial, playing: time.is_some(), camera: cam, size, params: &self.params,
-            marks: &marks, step: Some((now - self.last_time).clamp(0., 0.1)),
+            marks: &marks, step: Some(0.),
         };
-        self.last_time = now;
         let stores = scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg };
         let mut gpu = scene::Gpu {
             renderer: &mut self.world, device: self.generation.device(), queue: self.generation.queue(),
@@ -1134,6 +1143,7 @@ impl Gpu {
         let key = SceneKey::new(doc, [self.csg.generation(), kiu_render::layered::generation()]);
         let mut unchanged = video && self.previous == Some(key);
         let scene = &mut self.scene;
+        frame.step = Some(self.playback.advance(doc, time, effects, |r, call, age| scene.call_effect(r, call, age)));
         let (pending, waited) = self.wake.settle_with_retry(until, || {
             let source = scene::Drawn { stores, fits: &self.fits, world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
