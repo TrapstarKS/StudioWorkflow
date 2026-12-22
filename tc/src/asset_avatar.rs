@@ -92,7 +92,15 @@ pub(super) fn image(bytes: &[u8], class: &str, property: &str) -> Option<u64> {
     if item.class.as_str() != class || !item.children().is_empty() {
         return None;
     }
-    match item.properties.get(&kiu_core::ustr(property))? {
+    let current = match class {
+        "Shirt" => "ShirtTemplateContent",
+        "Pants" => "PantsTemplateContent",
+        "ShirtGraphic" => "GraphicContent",
+        "Decal" => "TextureContent",
+        _ => return None,
+    };
+    match item.properties.get(&kiu_core::ustr(current))
+        .or_else(|| item.properties.get(&kiu_core::ustr(property)))? {
         Variant::ContentId(id) => numeric_id(id.as_str()),
         Variant::Content(content) => content.as_uri().and_then(numeric_id),
         Variant::String(text) => numeric_id(text),
@@ -158,5 +166,12 @@ mod tests {
             .with_property("ShirtTemplate", Variant::ContentId("rbxassetid://42".into())));
         assert_eq!(super::super::image_id(Kind::Shirt, &shirt), Some(42));
         assert!(!Kind::Pants.accepts(&shirt));
+        for kind in [Kind::Pants, Kind::Decal, Kind::TShirt] {
+            let (class, property) = kind.wrapper().unwrap();
+            let bytes = encode(InstanceBuilder::new(class)
+                .with_property(property, Variant::ContentId("rbxassetid://43".into())));
+            assert_eq!(super::super::image_id(kind, &bytes), Some(43));
+            assert!(!Kind::Shirt.accepts(&bytes));
+        }
     }
 }
