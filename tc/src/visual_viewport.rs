@@ -946,12 +946,15 @@ mod tests {
         doc.set_prop(part, "MeshId", Some(Variant::ContentId("rbxassetid://117".into())));
         doc.set_prop(part, "CFrame", Some(cframe(0., 10., 0.)));
         let mut camera = Camera { position: Vec3::new(0., 10., 9.), ..Default::default() };
-        for visible in [true, false, true] {
+        for visible in [false, true, false] {
             camera.look_at(Vec3::new(0., 10., if visible { 0. } else { 20. }));
             let changes = scene::Changes::drain(&mut doc);
             gpu.begin();
-            gpu.world(&doc, &camera, [96, 128], Some(0.), Instant::now(), true, changes, &Default::default());
+            // Allow local sky textures to settle while the mesh is behind the camera.
+            let until = Instant::now() + if visible { Duration::ZERO } else { Duration::from_secs(20) };
+            gpu.world(&doc, &camera, [96, 128], Some(0.), until, true, changes, &Default::default());
             assert!(gpu.scene.waiting() > 0);
+            assert_eq!(gpu.scene.waiting_visible() > 0, visible);
             assert_eq!(gpu.awaiting > 0, visible);
         }
         drop(release);
@@ -1003,6 +1006,16 @@ mod tests {
         let rebuilt = draw(&mut fresh(), &mut doc);
         assert_eq!(rebuilt.len(), 96 * 128 * 4);
         assert!(moved == rebuilt, "incremental and fresh RGBA frames differ");
+
+        let mut gpu = fresh();
+        let mut snapshot = gpu.scene.snapshot(&mut doc);
+        doc.set_prop(part, "CFrame", Some(cframe(0., 10., 0.)));
+        assert!(draw(&mut gpu, &mut snapshot) == moved, "a later move leaked into the picture");
+        let mut snapshot = gpu.scene.snapshot(&mut doc);
+        doc.set_prop(part, "Color", color(1., 0.));
+        assert!(draw(&mut gpu, &mut snapshot) == recolored, "the next picture missed a move");
+        let mut snapshot = gpu.scene.snapshot(&mut doc);
+        assert!(draw(&mut gpu, &mut snapshot) == before, "the next picture missed a color edit");
     }
 
     #[test]
