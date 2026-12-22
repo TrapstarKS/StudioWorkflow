@@ -121,7 +121,15 @@ class ReleaseContractTest(unittest.TestCase):
         plugin = (ROOT / "studioworkflow/observer.luau").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'(?m)^local pluginVersion = "([^"]+)"$', plugin), [__version__])
         self.assertIn("plugin_version = pluginVersion", plugin)
-        self.assertEqual(re.findall(r"protocol_version\s*=\s*(\d+)", plugin), ["3", "3"])
+        self.assertEqual(len(re.findall(r"\bprotocol_version\b", plugin)), 3)
+        post = re.findall(r"(?ms)^local function post\(.*?^end$", plugin)
+        self.assertEqual(len(post), 1)
+        self.assertRegex(post[0], r"(?m)^\s*payload\.protocol_version\s*=\s*3\s*$")
+        for endpoint in ("/poll", "/disconnect"):
+            with self.subTest(endpoint=endpoint):
+                payloads = re.findall(r'httpRequest\("' + re.escape(endpoint) + r'",\s*\{([^{}]*)\}', plugin)
+                self.assertEqual(len(payloads), 1)
+                self.assertRegex(payloads[0], r"(?m)^\s*protocol_version\s*=\s*3,\s*$")
 
     def test_play_guide_examples_match_both_hosts(self):
         guide = (ROOT / "docs/play-test.md").read_text(encoding="utf-8")
