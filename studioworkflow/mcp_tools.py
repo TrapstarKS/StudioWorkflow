@@ -76,6 +76,15 @@ SHORT = {
              "wait_synced, or a guide such as pages/save. Without topic: the index.", None, {}),
 }
 
+# Writes to the live game whose older tool has no confirmation. It keeps working as it did under its own name.
+CONFIRMED = {"cloud": {"game_passes.create", "game_passes.update", "developer_products.create",
+                       "developer_products.update", "badges.update"}}
+
+
+def confirms(name, action):
+    return action in CONFIRMED.get(name, ())
+
+
 INSTRUCTIONS = (
     "In a Roblox game folder call status first. Outside one, admin action=setup with the place_id. place is an alias of "
     "studio-workflow.json, or project/alias in a catalog. Edit .luau files under studio/<place>/Files with normal file "
@@ -100,7 +109,7 @@ def resolve(name, arguments):
     if not actions:
         return name, arguments
     if "action" not in arguments:
-        if name == "studio" or name == "read" and "path" not in arguments:
+        if name == "studio" and not short_list() or name == "read" and "path" not in arguments:
             return name, arguments  # the older tool of the same name
         if default is None:
             raise ValueError(f"{name} needs action: {', '.join(actions)}")
@@ -110,7 +119,13 @@ def resolve(name, arguments):
             return name, arguments  # it says what it accepts
         raise ValueError(f"{name} has no action {action!r}. Choose one of: {', '.join(actions)}")
     tool, fixed = actions[action]
-    return tool, {**{key: value for key, value in arguments.items() if key != "action"}, **fixed}
+    dropped = {"action"}
+    if confirms(name, action):
+        if arguments.get("confirm") is not True:
+            raise ValueError(f"{name} {action} changes the live game. Nothing was sent. Repeat the call with confirm: true "
+                             "only after the user explicitly asked for it.")
+        dropped.add("confirm")
+    return tool, {**{key: value for key, value in arguments.items() if key not in dropped}, **fixed}
 
 
 def canonical(message):
@@ -191,7 +206,8 @@ def help_text(tools, arguments):
         chosen = {action: actions[action]} if action else actions
         if len({tool for tool, _ in chosen.values()}) <= 1:
             tool = next(iter(chosen.values()))[0] if chosen else name
-            return {"tool": name, "actions": list(chosen), "text": tools[tool][1], "fields": tools[tool][2]}
+            needs = {"needs_confirm": True} if confirms(name, action) else {}
+            return {"tool": name, "actions": list(chosen), **needs, "text": tools[tool][1], "fields": tools[tool][2]}
         return {"tool": name, "default": default, "next": f"help topic={name}.<action> has the full text",
                 "actions": {one: {"older_name": tool, "fields": [f for f in tools[tool][2] if f not in fixed]}
                             for one, (tool, fixed) in chosen.items()}}
