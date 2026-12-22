@@ -34,6 +34,19 @@ pub fn acquire(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+pub async fn listener_lock(path: &Path) -> io::Result<File> {
+    // A concurrent liveness probe briefly acquires the very lock it checks.
+    let end = Instant::now() + Duration::from_millis(250);
+    loop {
+        match acquire(path) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < end => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn publish(path: &Path, data: &str) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::create_new(&tmp)?;
@@ -46,12 +59,12 @@ fn publish(path: &Path, data: &str) -> io::Result<()> {
     result
 }
 
-pub fn heartbeat(state: &Path, running: bool) {
+pub fn heartbeat(state: &Path, reason: Option<&str>) -> io::Result<()> {
     let record = json!({
         "at":crate::database::now(),"pid":std::process::id(),"core":"rust",
-        "state":if running {"running"} else {"stopped"}
+        "state":if reason.is_none() {"running"} else {"stopped"}, "reason":reason
     });
-    let _ = publish(&state.join("supervisor.heartbeat"), &record.to_string());
+    publish(&state.join("supervisor.heartbeat"), &record.to_string())
 }
 
 pub fn stopping(state: &Path, installation: &str) -> bool {
@@ -63,7 +76,10 @@ pub fn stopping(state: &Path, installation: &str) -> bool {
     if fs::metadata(&stop).is_ok_and(|m| m.len() == installation.len() as u64)
         && fs::read_to_string(&stop).is_ok_and(|s| s == installation)
     {
-        let _ = fs::remove_file(stop);
+        // A crash while draining the queues must not undo an accepted stop.
+        if heartbeat(state, Some("stop_requested")).is_ok() {
+            let _ = fs::remove_file(stop);
+        }
         return true;
     }
     false
@@ -71,6 +87,7 @@ pub fn stopping(state: &Path, installation: &str) -> bool {
 
 struct Daemon {
     key: Vec<u8>,
+    fingerprint: String,
     opts: Options,
     pool: Pool,
     workspaces: Arc<AtomicUsize>,
@@ -88,6 +105,11 @@ impl Drop for Reservation {
 
 impl Daemon {
     async fn register(&self, mut data: Value) -> Value {
+        if data["init"]["code"]["fingerprint"] != self.fingerprint.as_str()
+            || data["package"].as_str().map(Path::new) != Some(self.opts.package.as_path())
+        {
+            return json!({"ok":false,"reason":"daemon_outdated"});
+        }
         let mut options = self.opts.clone();
         let root = PathBuf::from(data["root"].as_str().unwrap_or(""));
         if !root.is_absolute() || !data["init"]["installation_id"].as_str().is_some_and(|s| s.len() == 16)
@@ -119,6 +141,9 @@ impl Daemon {
     }
 
     async fn dispatch(&self, data: Value) -> Value {
+        if *self.shutdown.borrow() {
+            return json!({"ok":false,"reason":"daemon_outdated"});
+        }
         match data["action"].as_str() {
             Some("register") => self.register(data).await,
             Some("studio") => {
@@ -128,7 +153,24 @@ impl Daemon {
                     _ => json!({"ok":false,"reason":"studio_unconfirmed"}),
                 }
             }
-            Some("ping") => json!({"ok":true,"pid":std::process::id()}),
+            Some("ping") => json!({
+                "ok":true, "pid":std::process::id(), "package":self.opts.package,
+                "fingerprint":self.fingerprint, "listeners":self.workspaces.load(Ordering::Acquire)
+            }),
+            Some("retire") => {
+                // Hold the watch write lock across the check. New commands must see shutdown.
+                let retired = self.shutdown.send_if_modified(|stop| {
+                    if !*stop && data["pid"] == std::process::id()
+                        && self.slots.available_permits() == 31
+                        && self.workspaces.load(Ordering::Acquire) == 0
+                    {
+                        *stop = true;
+                        return true;
+                    }
+                    false
+                });
+                json!({"ok":retired})
+            }
             _ => json!({"ok":false,"reason":"unknown_command"}),
         }
     }
@@ -179,6 +221,17 @@ impl Daemon {
     }
 }
 
+async fn accepted<T>(next: io::Result<T>) -> Option<T> {
+    match next {
+        Ok(client) => Some(client),
+        Err(_) => {
+            // Back off on exhausted handles without taking down registered listeners.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            None
+        }
+    }
+}
+
 pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     let _lock = acquire(&opts.root.join("daemon.lock"))?;
     let key = fs::read(opts.root.join("control.key"))?;
@@ -186,17 +239,26 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
         return Err("Invalid control credential".into());
     }
     let port = opts.root.join("daemon.port");
+    let (status, identity) = pool.call(Path::new(""), &json!({"action":"identity"}))?;
+    let fingerprint = identity["fingerprint"].as_str().filter(|s| status == 200 && !s.is_empty())
+        .ok_or("Cannot identify daemon package")?.to_owned();
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     publish(&port, &socket.local_addr()?.port().to_string())?;
     let daemon = Arc::new(Daemon {
-        key, opts, pool, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
+        key, opts, pool, fingerprint, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
         shutdown: watch::channel(false).0,
     });
     let mut last = Instant::now();
     let mut eof = crate::monitor_eof(daemon.opts.stop_on_eof);
+    let mut retired = daemon.shutdown.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
+            _ = retired.changed() => {
+                // Let the authenticated retire acknowledgement leave before closing the socket.
+                let _ = timeout(Duration::from_secs(5), daemon.slots.acquire_many(32)).await;
+                break;
+            }
             _ = &mut eof, if daemon.opts.stop_on_eof => {
                 daemon.shutdown.send_replace(true);
                 let _ = timeout(Duration::from_secs(7), async {
@@ -207,7 +269,7 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
                 break;
             }
             next = socket.accept() => {
-                let (stream, peer) = next?;
+                let Some((stream, peer)) = accepted(next).await else { continue };
                 if !peer.ip().is_loopback() { continue; }
                 let Ok(permit) = daemon.slots.clone().try_acquire_owned() else { continue };
                 let daemon = daemon.clone();
@@ -230,4 +292,37 @@ pub async fn run(opts: Options, pool: Pool) -> Result<()> {
     }
     let _ = fs::remove_file(port);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_probe_can_finish_during_listener_startup() {
+        let path = std::env::temp_dir().join(format!("sw-probe-{}.lock", std::process::id()));
+        let probe = File::create_new(&path).unwrap();
+        probe.try_lock().unwrap();
+        let (owner, ()) = tokio::join!(listener_lock(&path), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(probe);
+        });
+        let owner = owner.unwrap();
+        assert!(acquire(&path).is_err());
+        drop(owner);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_accept_backs_off_then_allows_the_next_client() {
+        let started = Instant::now();
+        let mut clients = Vec::new();
+        for next in [Err(io::Error::other("accept failed")), Ok(7)] {
+            if let Some(client) = accepted(next).await {
+                clients.push(client);
+            }
+        }
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(clients, vec![7]);
+    }
 }

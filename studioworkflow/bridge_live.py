@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -36,6 +37,7 @@ class LiveSync:
         self.work = threading.Condition()
         self.activity = 0  # rises with every commit of this process
         self.work_marks = {}
+        self.first_generation = 1 + secrets.randbelow(1_000_000)
         self.generations = {}
         self.ready_saves = {}
 
@@ -66,8 +68,8 @@ class LiveSync:
         return json.loads(session["capabilities"])
 
     def work_generation(self, connection, place):
-        """A number that changes when the plugin has something to fetch. It lives in this process only, so
-        after a restart the first poll of every plugin answers at once."""
+        """A number that changes when the plugin has something to fetch. It lives in this process only and
+        starts anywhere, so after a restart the first poll of every plugin answers at once."""
         session = connection.execute("SELECT expected<0 AS stale FROM sessions WHERE place=?", (place,)).fetchone()
         # Rows are never deleted from these tables, so a higher rowid is a newer request.
         queued = connection.execute("SELECT max(rowid) FROM operations WHERE place=? AND state='queued'",
@@ -79,9 +81,9 @@ class LiveSync:
         with self.work:
             old = self.work_marks.get(place, (0, 0, False, False))
             if queued > old[0] or export > old[1] or paused != old[2] or stale and not old[3]:
-                self.generations[place] = self.generations.get(place, 1) + 1
+                self.generations[place] = self.generations.get(place, self.first_generation) + 1
             self.work_marks[place] = max(queued, old[0]), max(export, old[1]), paused, stale
-            return self.generations.get(place, 1)
+            return self.generations.get(place, self.first_generation)
 
     def _poll_request(self, payload):
         generation, epoch = payload.get("generation"), payload.get("epoch")
@@ -310,8 +312,16 @@ class SaveClock:
         self.workspace = workspace
         self.primed = False
         self.saves = {}
+        self.unread = {}
+        self.retry = math.inf
 
-    def tick(self, changed, now):
+    def tick(self, changed, now, unread=frozenset()):
+        """`unread` are the changed files that did not open, usually for the instant an editor holds them. That is
+        not a save yet, only a reason to look again soon."""
+        changed = changed - unread
+        self.unread = {identity: self.unread.get(identity, now) for identity in unread}
+        recent = any(now - since < SHIPPED_DEBOUNCE_SECONDS for since in self.unread.values())
+        self.retry = now + SAVE_SETTLE_SECONDS if recent else math.inf
         first, self.primed = not self.primed, True  # the first scan reports every file as changed
         debounce = self.workspace.config.get("sync_debounce_seconds", SHIPPED_DEBOUNCE_SECONDS)
         if first or not SAVE_SETTLE_SECONDS < debounce <= SHIPPED_DEBOUNCE_SECONDS:
@@ -335,8 +345,8 @@ class SaveClock:
                         self.workspace.ready_saves[place, path] = seen
 
     def due(self):
-        """When the next save is ready, on the monotonic clock."""
-        return min((due for _, due in self.saves.values() if due is not None), default=math.inf)
+        """When the next save is ready or an unread file is worth another try, on the monotonic clock."""
+        return min(self.retry, min((due for _, due in self.saves.values() if due is not None), default=math.inf))
 
 
 class FolderWatch:

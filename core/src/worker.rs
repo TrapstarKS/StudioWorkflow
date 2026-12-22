@@ -37,6 +37,7 @@ struct Message {
 pub struct Client {
     inbox: mpsc::Sender<Message>,
     logs: mpsc::WeakSender<Message>,
+    activity: Option<(Pool, PathBuf)>,
 }
 
 impl Client {
@@ -46,7 +47,15 @@ impl Client {
     }
 
     pub async fn call(&self, request: Value) -> Reply {
-        self.call_with_timeout(request, Duration::from_secs(10)).await
+        let timeout = if request["action"] == "/snapshot/finish" { 60 } else { 10 };
+        let heartbeat = (request["action"] == "/heartbeat").then(|| request["payload"].clone());
+        let reply = self.call_with_timeout(request, Duration::from_secs(timeout)).await;
+        if reply.1["retry"] == true {
+            if let (Some((pool, root)), Some(payload)) = (&self.activity, heartbeat) {
+                pool.note_busy(root, &payload);
+            }
+        }
+        reply
     }
 
     async fn call_with_timeout(&self, request: Value, limit: Duration) -> Reply {
@@ -71,7 +80,7 @@ pub struct Worker {
     root: PathBuf,
     db: Connection,
     console: Option<Connection>,
-    tracks_studio: bool,
+    live_sync: bool,
     pub init: Value,
     dependencies: bool,
 }
@@ -106,22 +115,27 @@ impl Worker {
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operations') WHERE name='depends_on')",
             [], |row| row.get(0),
         )?;
-        let tracks_studio = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='client_pid')",
+        let live_sync = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions')
+                           WHERE name IN ('capabilities','client_pid'))",
             [], |row| row.get(0),
         )?;
         let console = database::console_connection(&opts.root.join(".studio-workflow/index.sqlite3"))?;
-        Ok(Self { pool, root: opts.root.clone(), db, init, dependencies, tracks_studio, console: Some(console) })
+        Ok(Self { pool, root: opts.root.clone(), db, init, dependencies, live_sync, console: Some(console) })
     }
 
     pub fn start_maintenance(&self) -> Result<()> {
         let active: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE heartbeat>?)
-             OR EXISTS(SELECT 1 FROM operations WHERE state IN ('queued','delivered','uncertain'))
+             OR EXISTS(SELECT 1 FROM operations WHERE state IN ('queued','delivered','uncertain')
+                       OR (state='applied' AND observed=0))
              OR EXISTS(SELECT 1 FROM autosync WHERE state='waiting')",
             [database::now() - self.init["timeout"].as_f64().unwrap_or(20.0)], |r| r.get(0),
         )?;
-        if active && self.pool.call(&self.root, &json!({"action":"start","binding":self.init}))?.0 != 200 {
+        let deferred = self.live_sync && self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deferred_edits)", [], |row| row.get::<_, bool>(0),
+        )?;
+        if (active || deferred) && self.pool.call(&self.root, &json!({"action":"start","binding":self.init}))?.0 != 200 {
             return Err("Cannot initialize workspace maintenance".into());
         }
         Ok(())
@@ -130,7 +144,9 @@ impl Worker {
     pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<()>) {
         let (tx, mut rx) = mpsc::channel::<Message>(64);
         let (logs, mut batches) = mpsc::channel::<Message>(32);
-        let client = Client { inbox: tx, logs: logs.downgrade() };
+        let client = Client {
+            inbox: tx, logs: logs.downgrade(), activity: Some((self.pool.clone(), self.root.clone())),
+        };
         let (stopped, done) = oneshot::channel();
         let mut console = self.console.take().unwrap();
         let thread = std::thread::spawn(move || {
@@ -172,10 +188,9 @@ impl Worker {
                     if job.request["action"] == "stop" { break; }
                     if job.response.is_closed() { continue; }
                     let heartbeat = job.request["action"] == "/heartbeat";
-                    let plugin = heartbeat && self.tracks_studio
-                        && !job.request["payload"]["session"].as_str().is_some_and(|s| s.starts_with("tc"));
-                    let result = if plugin {
-                        // Keep the socket-to-Studio binding and its registry fresh.
+                    let result = if self.live_sync || self.dependencies {
+                        // The installed Workspace owns the whole inventory and receipt transaction,
+                        // including dependency order and observers that skip capability negotiation.
                         Ok(None)
                     } else {
                         database::handle(&mut self.db, &self.init, self.dependencies, &job.request)
@@ -229,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn neither_full_queue_accepts_a_request_that_it_asks_the_observer_to_retry() {
         let (tx, mut rx) = mpsc::channel(1);
-        let client = Client { inbox: tx.clone(), logs: tx.downgrade() };
+        let client = Client { inbox: tx.clone(), logs: tx.downgrade(), activity: None };
         let (response, _first) = oneshot::channel();
         assert!(tx.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
         for version in [2, 3] {
@@ -248,7 +263,7 @@ mod tests {
     async fn client_deadline_cancels_queued_work_without_authorizing_replay() {
         let (tx, mut rx) = mpsc::channel(1);
         let request = json!({"action":"/heartbeat","payload":{"protocol_version":3}});
-        let client = Client { logs: tx.downgrade(), inbox: tx };
+        let client = Client { logs: tx.downgrade(), inbox: tx, activity: None };
         let (status, body) = client.call_with_timeout(request, Duration::from_millis(1)).await;
         assert_eq!(status, 504);
         assert!(body.get("retry").is_none());
@@ -259,7 +274,7 @@ mod tests {
     async fn console_has_an_independent_queue_and_does_not_keep_the_writer_alive() {
         let (inbox, mut requests) = mpsc::channel(1);
         let (logs, mut batches) = mpsc::channel(1);
-        let client = Client { inbox, logs: logs.downgrade() };
+        let client = Client { inbox, logs: logs.downgrade(), activity: None };
         let (response, _rx) = oneshot::channel();
         assert!(client.inbox.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
         let request = json!({"action":"/console","payload":{"lines":[]}});

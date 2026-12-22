@@ -3481,6 +3481,11 @@ class Workspace(LiveSync):
             time.sleep(0)
         return {(place, name) for place, name, _, _ in changed}
 
+    def unread_files(self, changed, fingerprints):
+        """The files archive_local_changes returned without reading them."""
+        return {(place, name) for place, name in changed
+                if str(self.root / "studio" / place / "Files" / name) not in fingerprints}
+
     def write_sync_status(self):
         report = self.status()
         for entry in report.values():
@@ -4037,7 +4042,7 @@ def serve(workspace: Workspace):
             settling = None
             try:
                 changed = workspace.archive_local_changes(fingerprints)
-                saves.tick(changed, time.monotonic())
+                saves.tick(changed, time.monotonic(), workspace.unread_files(changed, fingerprints))
                 workspace.deliver_deferred()
                 # Hashing every script each second takes about a CPU core on large games. Changed and
                 # unfinished files are scanned every tick, everything every 30 s while Studio is connected.

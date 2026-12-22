@@ -155,6 +155,8 @@ class Workspace(bridge.Workspace):
         checkpoint = time.monotonic() + 300
         while not self._closed.is_set():
             self._recovery_wake.clear()
+            if self._closed.is_set():
+                break
             try:
                 schedule.tick()
                 if time.monotonic() >= checkpoint:
@@ -197,6 +199,8 @@ class Workspace(bridge.Workspace):
         backoff = 0.5
         while not self._closed.is_set():
             self.maintenance_wake.clear()
+            if self._closed.is_set():
+                break
             with self.recovery_lock:
                 if self.recovery_events:
                     self._recovery_wake.set()
@@ -347,7 +351,18 @@ def dispatch(ws, request):
     elif action == "scan":
         ws.schedule(map(tuple, request["paths"]), request["full"])
     elif action == "probe":
-        return getattr(ws, "wait_probe", ws.probe)(request["payload"])
+        body = request["payload"]
+        if body.get("paths") is None and hasattr(ws, "_wait_answer"):
+            # The response is capped at 200 files. Keep the entire initial selection off the wire.
+            place, _, _ = ws._wait_request(body)
+            paths = request.get("wait_paths")
+            if paths is None:
+                paths = [change["path"] for change in ws.changes(place)["changes"]]
+                if paths and body.get("flush", True):
+                    ws._flush_saves(place, paths)
+                return dict(ws._wait_answer(place, paths), _wait_paths=paths)
+            return ws._wait_answer(place, paths)
+        return getattr(ws, "wait_probe", ws.probe)(body)
     elif action == "poll_probe":
         if hasattr(ws, "poll_probe"):
             return ws.poll_probe(request["payload"])
@@ -434,10 +449,18 @@ studio = StudioBroker()
 def handle(packet):
     root, request = packet["root"], packet["request"]
     action = request["action"]
+    if action == "identity":
+        return code_identity()
     if action == "studio":
         return studio.request(request)
     if action == "idle":
         return {"idle": all(ws.idle() for ws in list(workspaces.values()))}
+    if action == "busy":
+        # The activity table has its own lock. No receipt, transaction or source delivery.
+        ws = workspaces.get(root)
+        if ws is not None:
+            ws.note_busy_request("/heartbeat", request["payload"])
+        return {"ok": True}
     with locks.setdefault(root, threading.Lock()):
         if action == "close":
             ws = workspaces.pop(root, None)
