@@ -777,6 +777,7 @@ struct Gpu {
     meshes: Arc<kiu_mesh::MeshStore>,
     textures: Arc<kiu_texture::TextureStore>,
     csg: Arc<kiu_csg::CsgStore>,
+    fits: kiu_render::layered::FitStore,
     bounds: HashMap<u64, (Vec3, Vec3)>,
     sky: Option<[String; 8]>,
     sky_missing: bool,
@@ -843,6 +844,7 @@ impl Gpu {
             meshes,
             csg,
             textures,
+            fits: Default::default(),
             bounds: HashMap::new(),
             sky: None,
             sky_missing: false,
@@ -888,6 +890,7 @@ impl Gpu {
             effects: None,
             inner: scene::StoreAssets {
                 meshes: &self.meshes,
+                fits: &self.fits,
                 textures: &self.textures,
                 csg: Some(&self.csg),
                 mesh_bounds: &mut self.bounds,
@@ -982,11 +985,12 @@ impl Gpu {
             let (_, waited) = self.wake.clone().settle(until, || {
                 let now = self.generations();
                 if sampled != Some(now) {
-                    if fits > 0 && sampled.is_none_or(|last| last[3] != now[3])
+                    if fits > 0 && sampled.is_none_or(|last| last[0] != now[0] || last[3] != now[3])
                         && let Some(manifest) = &mut self.manifest
                     {
                         let source = scene::Drawn {
                             stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+                            fits: &self.fits,
                             world: &self.world,
                         };
                         manifest.request(&doc.dom, &source);
@@ -1118,6 +1122,7 @@ impl Gpu {
             queue: &self.queue,
             main: &mut self.world,
             meshes: &self.meshes,
+            fits: &self.fits,
             textures: &self.textures,
             csg: &self.csg,
             bounds: &mut self.bounds,
@@ -1150,6 +1155,7 @@ impl Gpu {
         manifest.look(&doc.dom, cam, size);
         let source = scene::Drawn {
             stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+            fits: &self.fits,
             world: &self.world,
         };
         let ids = manifest.visible().filter_map(|item| item.need.asset().map(|(_, id)| id))
@@ -1160,14 +1166,8 @@ impl Gpu {
                 super::observe_assets(doc, ids);
             }
         });
-        let mut fits = None;
         let (_, waited) = self.wake.settle(until, || {
-            let now = kiu_render::layered::generation();
-            let progress = if fits.replace(now) == Some(now) {
-                manifest.refresh(&source)
-            } else {
-                manifest.request(&doc.dom, &source)
-            };
+            let progress = manifest.request(&doc.dom, &source);
             ((), !progress.settled())
         });
         self.waited += waited;
@@ -1223,6 +1223,7 @@ impl Gpu {
             effects: Some((&self.wake, until, &mut self.waited)),
             inner: scene::StoreAssets {
                 meshes: &self.meshes,
+                fits: &self.fits,
                 textures: &self.textures,
                 csg: Some(&self.csg),
                 mesh_bounds: &mut self.bounds,
@@ -1245,9 +1246,10 @@ impl Gpu {
         if let Some(manifest) = &mut self.manifest {
             let source = scene::Drawn {
                 stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
+                fits: &self.fits,
                 world: &self.world,
             };
-            let progress = manifest.refresh(&source);
+            let progress = manifest.request(&doc.dom, &source);
             if progress.coming + progress.failed > 0 {
                 self.awaiting = self.awaiting.max(progress.coming);
                 assets::missing_scene(doc, &manifest.missing(), &mut missing, video);

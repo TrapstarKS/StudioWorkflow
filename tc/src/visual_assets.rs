@@ -20,6 +20,7 @@ pub(super) struct Lacking {
     outside: bool,
     meshes: BTreeSet<u64>,
     textures: BTreeSet<u64>,
+    pub(super) fitting: std::collections::HashSet<Ref>,
     pub(super) overflow: bool,
     unions: BTreeSet<u64>,
 }
@@ -300,6 +301,14 @@ impl Tracked<'_, '_> {
 }
 
 impl Assets for Tracked<'_, '_> {
+    fn fit(&mut self, dom: &WeakDom, model: Ref) -> kiu_render::layered::Lookup {
+        let fit = self.inner.fit(dom, model);
+        if matches!(fit, kiu_render::layered::Lookup::Pending) {
+            self.lacking.fitting.insert(model);
+        }
+        fit
+    }
+
     fn mesh(&mut self, id: u64) -> Option<MeshInfo> {
         let found = self.inner.mesh(id);
         if found.is_none() {
@@ -544,6 +553,7 @@ mod tests {
             role: scene::Role::Terrain(1),
             content: Some("omit content".into()),
             owner, users: 1, pixels: 10.,
+            from: vec![scene::DrawnFrom::Store],
             state: scene::NeedState::Failed("HTTP 403: omit details".into()),
         };
         let fit = scene::NeedItem {

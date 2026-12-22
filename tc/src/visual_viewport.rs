@@ -21,10 +21,17 @@ pub(super) struct Host<'a> {
     pub(super) queue: &'a wgpu::Queue,
     pub(super) main: &'a mut SceneRenderer,
     pub(super) meshes: &'a kiu_mesh::MeshStore,
+    pub(super) fits: &'a kiu_render::layered::FitStore,
     pub(super) textures: &'a kiu_texture::TextureStore,
     pub(super) csg: &'a kiu_csg::CsgStore,
     pub(super) bounds: &'a mut HashMap<u64, (Vec3, Vec3)>,
     pub(super) painter: &'a mut egui_wgpu::Renderer,
+}
+
+fn fits_changed(
+    previous: Option<[u64; 2]>, now: [u64; 2], lacking: &Lacking, mut pending: impl FnMut(Ref) -> bool,
+) -> bool {
+    previous.is_some_and(|at| at != now && lacking.fitting.iter().any(|&model| !pending(model)))
 }
 
 struct Slot {
@@ -36,7 +43,7 @@ struct Slot {
     status: Status,
     maps: usize,
     map_status: Status,
-    unmade: Option<u64>,
+    unmade: Option<[u64; 2]>,
     /// The main renderer's uploads and material maps the picture sampled.
     assets: (u64, u64),
     meshes: Vec<u64>,
@@ -90,7 +97,7 @@ impl Frames {
     pub(super) fn update(
         &mut self, doc: &Doc, listed: &[(Ref, [u32; 2])], host: Host<'_>, shown: &mut HashMap<Ref, egui::TextureId>,
     ) -> bool {
-        let Host { device, queue, main, meshes, textures, csg, bounds, painter } = host;
+        let Host { device, queue, main, meshes, fits, textures, csg, bounds, painter } = host;
         self.drawn = 0;
         self.not_rendered = 0;
         self.coming = 0;
@@ -98,7 +105,7 @@ impl Frames {
         let arrivals = settled != self.settled;
         let textures_changed = settled[1] != self.settled[1];
         self.settled = settled;
-        let made = kiu_render::layered::generation();
+        let made = [settled[0], kiu_render::layered::generation()];
         let materials = scene::uses_2022_materials(&doc.dom);
         let mut changed = false;
         let mut variants = None;
@@ -121,8 +128,10 @@ impl Frames {
             if let Some(slot) = self.slots.get_mut(&frame)
                 && slot.key == key
                 && !(textures_changed && slot.maps > 0)
-                && slot.unmade.is_none_or(|at| at == made)
                 && slot.assets == main.asset_state()
+                && !fits_changed(slot.unmade, made, &slot.lacking, |model| {
+                    matches!(fits.fitted(&doc.dom, model, meshes), kiu_render::layered::Lookup::Pending)
+                })
             {
                 let status = (arrivals && !slot.lacking.is_empty()).then(|| slot.lacking.status(meshes, textures, csg));
                 if status.as_ref().is_none_or(|status| status.here == slot.status.here) {
@@ -130,6 +139,7 @@ impl Frames {
                         slot.status = status;
                     }
                     slot.capture = self.capture;
+                    slot.unmade = slot.unmade.map(|_| made);
                     self.drawn += 1;
                     self.coming += slot.status.coming + slot.maps + usize::from(slot.unmade.is_some());
                     continue;
@@ -148,6 +158,7 @@ impl Frames {
                     effects: None,
                     inner: scene::StoreAssets {
                         meshes,
+                        fits,
                         textures,
                         csg: Some(csg),
                         mesh_bounds: &mut *bounds,
@@ -710,6 +721,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_can_start_a_fit_but_only_a_finished_fit_invalidates_the_preview() {
+        let mut lacking = Lacking::default();
+        let model = Ref::new();
+        lacking.fitting.insert(model);
+        let before = Some([1, 2]);
+        assert!(!fits_changed(before, [1, 2], &lacking, |_| unreachable!()));
+        let mut started = false;
+        assert!(!fits_changed(before, [2, 2], &lacking, |who| {
+            started = who == model;
+            true
+        }));
+        assert!(started);
+        assert!(!fits_changed(before, [1, 3], &lacking, |_| true));
+        assert!(fits_changed(before, [1, 3], &lacking, |_| false));
+        assert!(!fits_changed(None, [2, 3], &lacking, |_| unreachable!()));
+    }
+
+    #[test]
     fn only_the_preview_camera_decides_whether_a_fit_can_delay_the_frame() {
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let root = doc.root();
@@ -874,6 +903,7 @@ mod tests {
         let meshes = kiu_mesh::MeshStore::new(cache.join("meshes"));
         let textures = kiu_texture::TextureStore::new(cache.join("textures"));
         let csg = kiu_csg::CsgStore::new(cache.join("csg"));
+        let fits = kiu_render::layered::FitStore::default();
         let mut main = SceneRenderer::new(&device);
         let mut painter = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
         let mut bounds = HashMap::new();
@@ -893,6 +923,7 @@ mod tests {
                 queue: &queue,
                 main: &mut main,
                 meshes: &meshes,
+                fits: &fits,
                 textures: &textures,
                 csg: &csg,
                 bounds: &mut bounds,
