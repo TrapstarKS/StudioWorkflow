@@ -16,19 +16,22 @@ if __name__ == "__main__":
 from studioworkflow import binaries
 
 
+JOBS = "6"  # compiler jobs only, Rust tests stay serial
 SCOPES = {
     "python": (),
     "syntax": ("luau_check",),
     "query": ("rbx_query",),
     "tools": ("luau_check", "rbx_query"),
+    "core": ("sw_core",),
     "play": ("play_test",),
     "observer": ("studioworkflow-tc",),
     "tc": ("play_test", "studioworkflow-tc"),
-    "all": ("luau_check", "rbx_query", "play_test", "studioworkflow-tc"),
+    "all": ("luau_check", "rbx_query", "sw_core", "play_test", "studioworkflow-tc"),
 }
 SUITES = {
     "luau_check": "test_syntax",
     "rbx_query": "test_rbxl",
+    "sw_core": "test_core_protocol",
     "play_test": "test_playtest",
     "studioworkflow-tc": "test_transport_recovery",
 }
@@ -77,7 +80,7 @@ def build(crate, names, env, rust_tests):
     cargo = binaries.on_path(binaries.file_name("cargo"))
     if not cargo:
         raise RuntimeError("Cargo is required on an absolute PATH entry")
-    options = ["--profile", "edit", "--locked", "-j", "1", "--manifest-path", str(manifest),
+    options = ["--profile", "edit", "--locked", "-j", JOBS, "--manifest-path", str(manifest),
                "--target-dir", str(target)]
     for name in names:
         options.extend(["--bin", name])
@@ -93,16 +96,22 @@ def build(crate, names, env, rust_tests):
     if rust_tests:
         with stage(f"{crate} Rust tests"):
             subprocess.run([cargo, "test", *options, "--", "--test-threads=1"], cwd=ROOT, env=env, check=True)
-    return {binaries.OVERRIDES[name]: str(path) for name, (path, _) in selected.items()}
+    return {variable: str(path) for name, (path, _) in selected.items() for variable in variables(name)}
+
+
+def variables(name):
+    """test_core_protocol looks for old debug builds too unless its own variable names the binary."""
+    return (binaries.OVERRIDES[name], *(("SW_CORE_TEST_BINARY",) if name == "sw_core" else ()))
 
 
 def cycle(scope, rust_tests):
-    env = dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1",
+    env = dict(os.environ, CARGO_BUILD_JOBS=JOBS, RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1",
                SW_TEST_GPU="0")
-    for key in binaries.OVERRIDES.values():
-        env.pop(key, None)
+    for name in binaries.OVERRIDES:
+        for key in variables(name):
+            env.pop(key, None)
     overrides = {}
-    for crate in ("tools", "tc"):
+    for crate in ("tools", "core", "tc"):
         names = [name for name in SCOPES[scope] if binaries.CRATES[name] == crate]
         if names:
             overrides.update(build(crate, names, env, rust_tests))

@@ -60,12 +60,13 @@ class EditCycleTest(unittest.TestCase):
         rust, python = self.run_child.call_args_list
         for call in (self.popen.call_args, rust, python):
             env = call.kwargs["env"]
-            for key in ("CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "RUST_TEST_THREADS"):
+            self.assertEqual(env["CARGO_BUILD_JOBS"], "6")
+            for key in ("RAYON_NUM_THREADS", "RUST_TEST_THREADS"):
                 self.assertEqual(env[key], "1")
             self.assertEqual(env["SW_TEST_GPU"], "0")
         for call in (self.popen.call_args, rust):
             args = call.args[0]
-            self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "1"])
+            self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "6"])
             self.assertEqual(args[args.index("--target-dir") + 1], str(self.root / "shared target"))
             self.assertNotIn("--release", args)
             self.assertNotIn("STUDIOWORKFLOW_TC", call.kwargs["env"])
@@ -75,6 +76,18 @@ class EditCycleTest(unittest.TestCase):
         self.assertEqual(os.environ["STUDIOWORKFLOW_TC"], "old")
         self.assertIn("play_test fresh", self.output.getvalue())
         self.assertIn("studioworkflow-tc compiled", self.output.getvalue())
+
+    def test_core_runs_its_protocol_suite_on_the_binary_just_built(self):
+        core = self.artifact("sw_core", False)
+        self.process.stdout = [json.dumps(core)]
+        with mock.patch.dict(os.environ, {"SW_CORE_TEST_BINARY": "old", "STUDIOWORKFLOW_CORE": "old"}):
+            self.assertEqual(edit.main(["core"]), 0)
+        cargo, python = self.popen.call_args, self.run_child.call_args
+        self.assertIn(str(self.root / "core" / "Cargo.toml"), cargo.args[0])
+        for key in ("SW_CORE_TEST_BINARY", "STUDIOWORKFLOW_CORE"):
+            self.assertNotIn(key, cargo.kwargs["env"])
+            self.assertEqual(python.kwargs["env"][key], core["executable"])
+        self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol"])
 
     def test_query_rechecks_cargo_even_with_a_warm_cache(self):
         query = self.artifact("rbx_query")
