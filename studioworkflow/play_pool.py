@@ -27,6 +27,7 @@ RETRY_SECONDS = 15
 _lock = threading.Lock()
 _workers = []
 _support = {}
+_unsupported_studio = {}
 _closed = False
 
 
@@ -273,8 +274,21 @@ class _Worker:
             self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30)
         else:
             self.close_tree = lambda: play_process._kill_group(self.process)
-        reply = self.exchange(job, None, min(deadline, time.monotonic() + 2))
-        return type(reply.get("serve")) is int and reply == expected
+        handshake = time.monotonic() + 2
+        try:
+            reply = self.exchange(job, None, min(deadline, handshake))
+        except subprocess.TimeoutExpired:
+            if not studio or deadline < handshake:
+                raise
+            reply = {}
+        if type(reply.get("serve")) is int and reply == expected:
+            return True
+        if studio:
+            with _lock:
+                if len(_unsupported_studio) >= 8:
+                    del _unsupported_studio[next(iter(_unsupported_studio))]
+                _unsupported_studio[self.key.binary] = None
+        return False
 
 
 def _expire(worker, stamp):
@@ -288,7 +302,7 @@ def _expire(worker, stamp):
 def _take(key):
     discard = []
     with _lock:
-        if _closed:
+        if _closed or key.studio and key.binary in _unsupported_studio:
             return None
         now = time.monotonic()
         for worker in list(_workers):

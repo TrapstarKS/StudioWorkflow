@@ -91,6 +91,7 @@ class PoolContracts(unittest.TestCase):
         self.request = {"file": str(self.place), "mode": "check"}
         self.env = {"TMPDIR": "scratch"}
         self.enterContext(mock.patch.object(play_pool, "_workers", []))
+        self.enterContext(mock.patch.object(play_pool, "_unsupported_studio", {}))
         self.enterContext(mock.patch.object(play_pool, "_support", {}))
         self.enterContext(mock.patch.object(play_pool, "_large", return_value=False))
         self.enterContext(mock.patch.object(play_pool._Worker, "close"))
@@ -113,6 +114,22 @@ class PoolContracts(unittest.TestCase):
         worker.process = mock.Mock()
         worker.process.poll.return_value = None
         return True
+
+    def test_silent_studio_binary_is_skipped_until_replaced(self):
+        with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
+                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
+                mock.patch.object(subprocess, "Popen") as launch, \
+                mock.patch.object(play_pool._Worker, "exchange", side_effect=subprocess.TimeoutExpired("play_test", 2)):
+            self.assertIs(self.studio(), False)
+            self.assertIsNone(self.studio())
+            launch.assert_called_once()
+            guest = play_pool._take(self.key())
+            self.assertIsNotNone(guest)
+            play_pool._release(guest, False)
+            self.binary.write_bytes(b"updated")
+            self.assertIs(self.studio(), False)
+            self.assertEqual(launch.call_count, 2)
 
     def test_studio_reuse_requires_same_workspace_place_and_channel(self):
         key = self.key(mode="play", asset_auth="studio")
