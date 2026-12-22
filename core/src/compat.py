@@ -170,6 +170,7 @@ class Workspace(bridge.Workspace):
             self._recovery_wake.wait(max(0.05, schedule.timeout(time.monotonic() + bridge.RECOVERY_INTERVAL)))
 
     def archive_saves(self, dirty, fingerprints):
+        unread = set()
         for place, relative in dirty:
             try:
                 path = self.work_file(place, relative)
@@ -179,7 +180,10 @@ class Workspace(bridge.Workspace):
                 source = bridge.read_text(path)
                 if source is None:
                     continue
-            except (OSError, UnicodeError, ValueError):
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                continue
+            except OSError:
+                unread.add((place, relative))
                 continue
             with self.lock, self.connect() as db:
                 base = db.execute("SELECT source FROM file_bases WHERE place=? AND path=?",
@@ -191,10 +195,12 @@ class Workspace(bridge.Workspace):
                     if fingerprint != old:
                         self.event(db, place, relative, "local_saved", {"hash": bridge.digest(source)})
             fingerprints[str(path)] = fingerprint
+        return unread
 
     def scan(self):
         fingerprints = {}
-        saves = bridge.SaveClock(self) if hasattr(bridge, "SaveClock") else None
+        saves = bridge.SaveClock(self)
+        retry_at = float("inf")
         safety = report = next_active = 0
         backoff = 0.5
         while not self._closed.is_set():
@@ -213,7 +219,12 @@ class Workspace(bridge.Workspace):
                 with self.connect() as db:
                     live = db.execute("SELECT 1 FROM sessions WHERE heartbeat>? LIMIT 1",
                                       (time.time() - self.config["heartbeat_timeout_seconds"],)).fetchone()
+                # A locked file can be released without another filesystem event.
+                if retry_at <= now:
+                    dirty.update(saves.unread)
+                    retry_at = float("inf")
                 changed = dirty
+                unread = set()
                 if full or now >= safety:
                     changed = set()
                     try:
@@ -221,17 +232,26 @@ class Workspace(bridge.Workspace):
                     except (OSError, ValueError):
                         # auto_sync records individual unreadable files as blocked.
                         pass
+                    unread = self.unread_files(changed, fingerprints)
+                    # A stat failure can hide even an explicitly reported path from the full scan.
+                    unread.update(self.archive_saves(dirty - changed, fingerprints))
+                    changed.update(dirty)
                     safety = time.monotonic() + 30
                     dirty = None if live else dirty.union(changed)
                     self._issues.clear()
                 elif dirty:
-                    self.archive_saves(dirty, fingerprints)
+                    unread = self.archive_saves(dirty, fingerprints)
                     for place, _ in dirty:
                         self._issues.pop(place, None)
-                settled = saves and saves.due() <= now
-                if saves:
-                    saves.tick(changed, now)
-                if dirty is None or active or settled or now >= next_active:
+                settled = saves.due() <= now
+                unread.update(saves.unread.keys() - changed)
+                saves.tick(changed, now, unread)
+                # Unrelated wakes must not keep postponing an outstanding retry.
+                if unread:
+                    retry_at = min(retry_at, saves.retry, now + (1 if live else bridge.IDLE_TICK_SECONDS))
+                else:
+                    retry_at = float("inf")
+                if dirty is None or dirty or active or settled or now >= next_active:
                     if hasattr(self, "deliver_deferred"):
                         self.deliver_deferred()
                     due = self.auto_sync(only=dirty)
@@ -246,7 +266,7 @@ class Workspace(bridge.Workspace):
                 self._closed.wait(backoff)
                 backoff = min(30, backoff * 2)
                 continue
-            deadline = min(next_active, report, safety, saves.due() if saves else float("inf"))
+            deadline = min(next_active, report, safety, retry_at, saves.due())
             self.maintenance_wake.wait(max(0.01, deadline - time.monotonic()))
 
     def probe(self, payload):
