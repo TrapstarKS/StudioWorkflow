@@ -356,6 +356,74 @@ class TwoStudios(resume.ResumeCase):
         self.tick(61)
         self.spawn.assert_called_once()
 
+    def assert_identification_stopped(self):
+        self.assertEqual((self.reconnect()["state"], self.reconnect()["reason"]),
+                         ("unverified", "studio_identification_timeout"))
+        self.assertNotIn("next_check_monotonic", self.reconnect())
+        self.assertNotIn("main", self.recovery.bound)
+        self.assertEqual(self.recovery.dropped["main"], "plugin-a")
+        self.spawn.assert_not_called()
+
+    def test_an_unknown_window_and_an_unreadable_pid_share_one_deadline(self):
+        self.game()
+        self.other(place=None)
+        self.launched[18] = {1}
+        self.post("/disconnect")
+        self.quit()
+        self.tick(1)
+        self.assertEqual(self.reconnect()["reason"], "unidentified_studio")
+        self.images[18] = STUDIO, None
+        self.tick(recovery.IDENTIFY_SECONDS)
+        self.assertEqual(self.reconnect()["reason"], "unreadable_studio")
+        self.assertEqual(self.reconnect()["next_check_monotonic"], 101 + recovery.IDENTIFY_SECONDS)
+        self.tick(1 + recovery.IDENTIFY_SECONDS)
+        self.assert_identification_stopped()
+        self.quit(18)
+        self.tick(200)
+        self.assert_identification_stopped()
+        self.open("plugin-b", 19, 201)
+        self.assertEqual(self.recovery.bound["main"].session, "plugin-b")
+
+    def test_the_original_studio_on_its_start_page_does_not_wait_forever(self):
+        self.game()
+        self.post("/disconnect", unloaded=True)
+        self.titles[17] = ["Roblox Studio"]
+        self.tick(1)
+        self.assertEqual(self.reconnect()["reason"], "studio_running")
+        self.tick(1 + recovery.IDENTIFY_SECONDS)
+        self.assert_identification_stopped()
+        self.quit()
+        self.tick(200)
+        self.spawn.assert_not_called()
+
+    def test_unreadable_process_list_does_not_restart_the_clock(self):
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        self.studios.side_effect = OSError
+        self.tick(1)
+        self.assertEqual(self.reconnect()["reason"], "unreadable_studio")
+        self.tick(30)
+        self.studios.side_effect = None
+        self.tick(1 + recovery.IDENTIFY_SECONDS)
+        self.assert_identification_stopped()
+
+    def test_a_new_heartbeat_clears_a_pending_identification_deadline(self):
+        self.game()
+        original = self.images[17]
+        self.images[17] = STUDIO, None
+        self.tick(4)
+        self.assertEqual(self.reconnect()["reason"], "unreadable_studio")
+        self.images[17] = original
+        self.at(5)
+        self.post("/heartbeat")
+        self.tick(5)
+        self.assertEqual(self.reconnect()["state"], "monitoring")
+        self.assertIsNone(self.recovery.bound["main"].identify_by)
+        self.quit()
+        self.tick(5 + recovery.IDENTIFY_SECONDS)
+        self.spawn.assert_called_once()
+
     def test_the_same_place_in_the_other_studio_blocks_the_rejoin(self):
         self.game()
         self.other(place=1)
