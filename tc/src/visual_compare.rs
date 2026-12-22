@@ -844,6 +844,20 @@ mod tests {
     }
 
     #[test]
+    fn settled_hud_denials_alone_do_not_disqualify_an_image_comparison() {
+        let mut case = Example::new();
+        let failed = json!({"hud":{"http_403":[7]}});
+        case.info["missing"]["assets"] = failed.clone();
+        case.info["missing_visible"] = json!([{"id":7, "where":"Hud.Icon", "reason":"http_403"}]);
+        case.report["visual"]["captures"][0]["missing"]["assets"] = failed;
+        case.save();
+        assert_eq!(case.result(&PIXELS)["status"], "pass");
+        assert!(!super::super::complete(&case.info));
+        case.info["missing"]["assets"]["mesh"] = json!({"pending":[8]});
+        assert_eq!(case.result(&PIXELS)["reason"], "candidate_assets");
+    }
+
+    #[test]
     fn missing_view_or_assets_cannot_pass_on_either_side() {
         let mut case = Example::new();
         let original = case.report.clone();
