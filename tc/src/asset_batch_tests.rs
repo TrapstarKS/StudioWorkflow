@@ -301,6 +301,24 @@ fn direct_delivery_returns_temporary_errors_to_the_scheduler_without_sleeping() 
 }
 
 #[test]
+fn only_successful_grants_reset_the_service_limit_streak() {
+    let root = Folder::new();
+    let broker = root.open(7, Some(9), success);
+    let network = &broker.store.network;
+    let attempt = Fetch { until: soon(), wait: false };
+    network.throttle(Duration::ZERO, soon()).unwrap();
+    assert_eq!(broker.vouched(attempt), Ok(Some(9)));
+    broker.reverify(attempt).unwrap();
+    broker.retry(attempt, |_| Ok(())).unwrap();
+    assert_eq!(network.streak(), 1);
+    broker.ask(1, Some(Kind::Sound), None, attempt).unwrap();
+    assert_eq!(network.streak(), 0);
+    network.throttle(Duration::ZERO, soon()).unwrap();
+    assert_eq!(fetch(&broker, &[1], soon()), [Ok(sound(1))]);
+    assert_eq!(network.streak(), 0);
+}
+
+#[test]
 fn a_service_wide_rate_limit_defers_other_ids_without_prolonging_the_pause() {
     let home = Folder::new();
     let mut broker = home.open(7, None, |_, _| (429, Value::Null));

@@ -119,6 +119,11 @@ impl Network {
         self.consecutive.store(0, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(in super::super) fn streak(&self) -> usize {
+        self.consecutive.load(Ordering::Relaxed)
+    }
+
     fn backoff(&self, pace: Duration) -> Duration {
         let streak = self.consecutive.fetch_add(1, Ordering::Relaxed).min(4);
         (pace * (1u32 << streak)).min(MAX_PAUSE)

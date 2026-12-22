@@ -1155,10 +1155,6 @@ impl<S: Source> Broker<S> {
             budget(until)?;
             match call(&turn) {
                 Err(LIMITED) => self.store.network.throttle(self.pace, until)?,
-                Ok(result) => {
-                    self.store.network.success();
-                    return Ok(result);
-                }
                 Err(error) if error != UNSURE && reason(error).is_none() => {
                     held(&self.fatal).get_or_insert(error);
                     held(&self.grants.ready).clear();
@@ -1296,7 +1292,9 @@ impl<S: Source> Broker<S> {
             let remaining = budget(fetch.until)?;
             self.grants.calls.fetch_add(1, Ordering::Relaxed);
             let text = self.source.grant(source, remaining, place, turn)?;
-            location(&text, kind)
+            let result = location(&text, kind)?;
+            self.store.network.success();
+            Ok(result)
         })
     }
 
