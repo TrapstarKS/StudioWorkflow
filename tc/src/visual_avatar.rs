@@ -44,7 +44,7 @@ fn in_view(doc: &Doc, actor: Ref, root: Ref, view: ViewportCull) -> bool {
     view.visible([p.x, p.y, p.z, radius])
 }
 
-pub(super) fn visible(doc: &Doc, view: ViewportCull) -> bool {
+pub(super) fn visible(doc: &Doc, view: ViewportCull, dresses: impl FnOnce(Ref) -> bool) -> bool {
     if doc.service("StarterPlayer").is_some_and(|sp| {
         doc.find_child(sp, "StarterCharacter").is_some()
             || matches!(doc.get_prop(sp, "LoadCharacterAppearance"), Some(Variant::Bool(false)))
@@ -52,7 +52,7 @@ pub(super) fn visible(doc: &Doc, view: ViewportCull) -> bool {
         return false;
     }
     let Some(actor) = character(doc) else { return false };
-    doc.find_child(actor, "HumanoidRootPart").is_some_and(|root| in_view(doc, actor, root, view))
+    dresses(actor) && doc.find_child(actor, "HumanoidRootPart").is_some_and(|root| in_view(doc, actor, root, view))
 }
 
 pub(super) struct Camera {
@@ -201,11 +201,27 @@ mod tests {
         let mut doc = sample();
         let starter = doc.service("StarterPlayer").unwrap();
         doc.set_prop(starter, "LoadCharacterAppearance", Some(Variant::Bool(false)));
-        assert!(!visible(&doc, view()));
+        assert!(!visible(&doc, view(), |_| true));
         doc.set_prop(starter, "LoadCharacterAppearance", Some(Variant::Bool(true)));
-        assert!(visible(&doc, view()));
+        assert!(visible(&doc, view(), |_| true));
         doc.insert_builder(InstanceBuilder::new("Model").with_name("StarterCharacter"), starter);
-        assert!(!visible(&doc, view()));
+        assert!(!visible(&doc, view(), |_| true));
+    }
+
+    #[test]
+    fn swapping_the_character_by_script_stops_waiting_for_the_old_outfit() {
+        let mut doc = sample();
+        let original = character(&doc).unwrap();
+        let player = doc.find_child_of_class(doc.service("Players").unwrap(), "Player").unwrap();
+        let wears = |actor| actor == original;
+        assert!(visible(&doc, view(), wears));
+        let replacement = doc.create("Model", doc.service("Workspace").unwrap());
+        let root = doc.insert_builder(InstanceBuilder::new("Part").with_name("HumanoidRootPart"), replacement);
+        let pose = rbx_types::CFrame::new(rbx_types::Vector3::new(0., 3., 0.), rbx_types::Matrix3::identity());
+        doc.set_prop(root, "CFrame", Some(Variant::CFrame(pose)));
+        doc.set_prop(player, "Character", Some(Variant::Ref(replacement)));
+        assert!(!visible(&doc, view(), wears));
+        assert!(visible(&doc, view(), |actor| actor == replacement));
     }
 
     #[test]

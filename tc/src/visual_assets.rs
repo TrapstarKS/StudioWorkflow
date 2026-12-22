@@ -218,7 +218,7 @@ pub(super) fn missing_scene(
             sites.push(json!({"kind":kind, "id":id, "where":place(doc, item.owner)}));
         }
     }
-    status.append_ids(missing);
+    status.report(missing);
     if !sites.is_empty() {
         missing["visible"] = Value::Array(sites);
     }
@@ -287,17 +287,6 @@ pub(super) fn texture_fate(store: &kiu_texture::TextureStore, key: u64) -> Fate 
 pub(super) struct Tracked<'a, 'b> {
     pub(super) inner: scene::StoreAssets<'a>,
     pub(super) lacking: &'b mut Lacking,
-    pub(super) effects: Option<(&'b super::ready::Wake, std::time::Instant, &'b mut std::time::Duration)>,
-}
-
-impl Tracked<'_, '_> {
-    // Effects advance the simulation once. Resolve their texture before handing it to that step.
-    fn wait_effect(&mut self, content: &str) {
-        let Some((wake, until, waited)) = &mut self.effects else { return };
-        let Some((key, _)) = self.inner.textures.request_content(content) else { return };
-        let (_, elapsed) = wake.settle(*until, || ((), texture_fate(self.inner.textures, key) == Fate::Coming));
-        **waited += elapsed;
-    }
 }
 
 impl Assets for Tracked<'_, '_> {
@@ -331,7 +320,6 @@ impl Assets for Tracked<'_, '_> {
     }
 
     fn texture(&mut self, content: &str) -> Option<u64> {
-        self.wait_effect(content);
         let found = self.inner.texture(content);
         if found.is_none() {
             self.lacking.texture(content);
@@ -372,7 +360,6 @@ impl Assets for Tracked<'_, '_> {
     }
 
     fn texture_image(&mut self, content: &str) -> Option<std::sync::Arc<image::RgbaImage>> {
-        self.wait_effect(content);
         let found = self.inner.texture_image(content);
         if found.is_none() {
             self.lacking.texture(content);
@@ -570,6 +557,8 @@ mod tests {
         assert_eq!(super::super::fitting([&hidden, &done, &failed, &fit].into_iter()), 1);
         missing_scene(&doc, &[terrain, fit], &mut missing, false);
         assert_eq!(missing["assets"]["pack"]["HTTP 403"], json!([7]));
+        assert_eq!(missing["lost"], 1);
+        assert_eq!(missing["reasons"]["HTTP 403"], 1);
         assert_eq!(missing["fitting"].as_array().unwrap().len(), 1);
         assert!(!missing.to_string().contains("omit"));
     }

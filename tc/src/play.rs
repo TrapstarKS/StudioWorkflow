@@ -2173,6 +2173,7 @@ impl<'a> Run<'a> {
                 }
                 self.frames += u64::from(done);
                 if let Some(visual) = &mut self.visual {
+                    visual.collect_effects(&self.shared, self.frames as f64 * FRAME);
                     visual.warm_hud(&self.shared);
                 }
                 if done != frames {
@@ -3105,6 +3106,7 @@ fn play_once(
     if let Some(session) = &mut visual {
         session.avatar = media.identity.as_ref().and_then(|id| id.avatar.clone()).map(avatar::Camera::new);
         session.incomplete_assets = assets_failed();
+        session.collect_effects(&shared, 0.);
         session.warm_hud(&shared);
     }
     let mut run = Run {

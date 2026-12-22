@@ -66,6 +66,7 @@ impl Wake {
     }
 
     /// Only a face change can replace a stand-in on the already drawn world panels.
+    #[cfg(test)]
     pub(super) fn world_fonts(
         &self, until: Instant, epoch: impl Fn() -> u64, mut draw: impl FnMut() -> bool,
     ) -> (bool, Duration) {
@@ -98,6 +99,7 @@ impl Wake {
         let mut waited = Duration::ZERO;
         loop {
             let before = *epoch.lock().unwrap_or_else(|e| e.into_inner());
+            let began = Instant::now();
             let (snapshot, pending, retry) = probe();
             if !pending {
                 return (snapshot, waited);
@@ -107,12 +109,19 @@ impl Wake {
             if now >= until {
                 return (snapshot, waited);
             }
-            let delay = retry.map_or(until - now, |interval| interval.min(until - now));
+            // Scene construction consumes part of the retry interval too.
+            let delay = retry_delay(retry, now - began, until - now);
             let _result = changed.wait_timeout_while(latest, delay, |n| *n == before)
                 .unwrap_or_else(|e| e.into_inner());
             waited += now.elapsed();
         }
     }
+}
+
+fn retry_delay(interval: Option<Duration>, elapsed: Duration, left: Duration) -> Duration {
+    interval.map_or(left, |interval| {
+        interval.saturating_sub(elapsed).max(Duration::from_millis(50)).min(left)
+    })
 }
 
 #[cfg(test)]
@@ -127,6 +136,15 @@ mod tests {
         status.record("mesh", 17, state);
         let pending = status.coming > 0;
         (status, pending)
+    }
+
+    #[test]
+    fn expensive_probes_leave_room_for_other_work_without_extending_the_budget() {
+        let ms = Duration::from_millis;
+        assert_eq!(retry_delay(Some(ms(500)), ms(120), ms(800)), ms(380));
+        assert_eq!(retry_delay(Some(ms(500)), ms(530), ms(800)), ms(50));
+        assert_eq!(retry_delay(Some(ms(500)), ms(530), ms(20)), ms(20));
+        assert_eq!(retry_delay(None, ms(900), ms(800)), ms(800));
     }
 
     #[test]
