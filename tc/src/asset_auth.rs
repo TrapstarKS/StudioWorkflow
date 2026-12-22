@@ -9,6 +9,8 @@ mod kind;
 mod batch;
 #[path = "asset_permissions.rs"]
 mod permissions;
+#[path = "asset_direct.rs"]
+mod direct;
 #[cfg(test)]
 #[path = "asset_batch_tests.rs"]
 mod batch_tests;
@@ -19,11 +21,14 @@ use kiu_net::account::Session;
 use select::{Scope, Tier};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_ASSETS: usize = 16384;
@@ -95,6 +100,7 @@ impl Gate {
     }
 
     // An urgent caller takes the next free turn before any other that waits.
+    #[cfg(test)]
     fn enter(&self, urgent: bool) -> Turn<'_> {
         self.acquire(urgent, None).expect("unbounded turn")
     }
@@ -626,6 +632,9 @@ trait Source: Send + Sync {
 
     /// Whether the Studio account is still the one that started. `verify` asks Roblox.
     fn check(&self, verify: bool) -> Checked<()>;
+    fn current(&self) -> Checked<()> {
+        self.check(false)
+    }
     /// The experience of `place`, when Roblox says this account edits it: only then does Studio
     /// ask for assets in the place's name. None is a refusal. An error got no answer.
     fn context(&self, _place: u64, _budget: Duration) -> Checked<Option<u64>> {
@@ -680,6 +689,12 @@ impl Studio {
 
 impl Source for Studio {
     const BATCH: bool = true;
+
+    fn current(&self) -> Checked<()> {
+        // A batch boundary must not reuse the brief worker-local sign-in check.
+        *held(&self.seen) = None;
+        self.check(false)
+    }
 
     fn post(&self, body: &[u8], timeout: Duration) -> Checked<(u16, String)> {
         self.session.post_csrf_with_timeout("https://assetdelivery.roblox.com/v1/assets/batch",
@@ -742,10 +757,14 @@ impl Source for Studio {
     }
 }
 
-fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant) -> Checked<(Studio, cache::Cache)> {
+fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant,
+          pinned: Option<u64>, live: bool) -> Checked<(Studio, cache::Cache)> {
     let principal = kiu_mesh::studio_user_id().filter(|id| *id != 0).ok_or("asset_auth: no active Studio account")?;
+    if pinned.is_some_and(|account| account != principal) {
+        return Err(CHANGED);
+    }
     let store = cache::Cache::new(file, principal, place)?.with(policy);
-    let _turn = store.network.turn(until)?;
+    let _turn = store.network.acquire(until, !live)?;
     let session = Session::from_studio().map_err(|error| {
         let message = error.to_string();
         if message.contains("429") { LIMITED }
@@ -761,20 +780,22 @@ fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant
         return Err(CHANGED);
     }
     // The session owns its transport. The CDN client never receives credentials.
-    kiu_mesh::use_account_cache(0);
     let cdn: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
         .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into();
     Ok((Studio { session: Arc::new(session), principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) }, store))
 }
 
-fn connect(file: &Path, options: &Options) -> Result<(Studio, cache::Cache), String> {
+fn connect(file: &Path, options: &Options, pinned: Option<u64>, live: bool) -> Result<(Studio, cache::Cache), String> {
     let (file, place, policy) = (file.to_owned(), options.place, options.cache);
-    let until = Instant::now() + Duration::from_secs(30);
+    let timeout = if live { options.timeout.min(REQUEST) } else { Duration::from_secs(30) };
+    let until = Instant::now() + timeout;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(studio(&file, place, policy, until));
+        let _ = tx.send(studio(&file, place, policy, until, pinned, live));
     }).map_err(|_| "asset_auth: cannot start asset preparation")?;
-    Ok(rx.recv_timeout(Duration::from_secs(30)).map_err(|_| TIMEOUT)??)
+    let verified = rx.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| TIMEOUT)??;
+    kiu_mesh::use_account_cache(0);
+    Ok(verified)
 }
 
 #[derive(Default)]
@@ -881,6 +902,7 @@ fn engine_pack(id: u64) -> bool {
 
 struct Broker<S> {
     source: S,
+    direct: bool,
     store: cache::Cache,
     scope: Scope,
     limit: usize,
@@ -920,6 +942,7 @@ impl<S: Source> Broker<S> {
     fn new(source: S, store: cache::Cache, scope: Scope, deadline: Option<Instant>) -> Self {
         Self {
             source, store, scope, deadline,
+            direct: false,
             limit: MAX_ASSETS,
             runtime: Mutex::default(),
             names: Mutex::default(),
@@ -968,7 +991,15 @@ impl<S: Source> Broker<S> {
         *held(&self.fatal)
     }
 
-    // Only the in-process resolver may introduce an id. Seeds and local HTTP clients cannot.
+    fn close(&self, error: &'static str) {
+        held(&self.fatal).get_or_insert(error);
+        self.store.close();
+        held(&self.grants.ready).clear();
+        let _bytes = held(&self.bytes);
+        self.freed.notify_all();
+    }
+
+    // Only the in-process source may introduce an id.
     fn register(&self, id: u64) {
         if self.deadline.is_some() || self.rest == Rest::Skip || !(1..=i64::MAX as u64).contains(&id)
             || self.scope.names(id)
@@ -1061,11 +1092,11 @@ impl<S: Source> Broker<S> {
 
     // Release the HTTP permit before waiting. A cache hit never needs one.
     fn retry<T>(&self, until: Instant, call: impl Fn(&Arc<cache::Permit>) -> Checked<T>) -> Checked<T> {
-        for attempt in 0..ATTEMPTS {
+        for attempt in 0..self.attempts() {
             if let Some(error) = self.fatal() {
                 return Err(error);
             }
-            let turn = Arc::new(self.store.network.turn(until)?);
+            let turn = Arc::new(self.store.network.acquire(until, !self.direct)?);
             if let Some(error) = self.fatal() {
                 return Err(error);
             }
@@ -1090,6 +1121,9 @@ impl<S: Source> Broker<S> {
     fn reserve(&self, id: u64, limit: usize, until: Instant) -> Checked<(Tier, usize)> {
         let mut bytes = held(&self.bytes);
         loop {
+            if let Some(error) = self.fatal() {
+                return Err(error);
+            }
             // Read after each wait: a capture may have shown the image meanwhile.
             let tier = self.tier(id);
             let kept = if tier == Tier::Lazy { self.keep.saturating_sub(bytes.first) } else { 0 };
@@ -1162,6 +1196,10 @@ impl<S: Source> Broker<S> {
 
     // A single 401 or 403 cannot distinguish a denied asset from a revoked session.
     fn reverify(&self, until: Instant) -> Checked<()> {
+        if self.direct && until.saturating_duration_since(Instant::now()) < REQUEST {
+            // The final verification remains mandatory, even when the asset deadline has passed.
+            return self.source.current();
+        }
         let mut verified = held(&self.verified);
         if verified.is_some_and(|at| at.elapsed() < REVERIFY) {
             return Ok(());
@@ -1359,6 +1397,7 @@ impl<S: Source> Broker<S> {
     }
 
     /// One asset of the scope with a valid grant.
+    #[cfg(test)]
     fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
         self.fetch(id, self.deadline.unwrap_or_else(|| Instant::now() + WINDOW))
     }
@@ -1482,6 +1521,10 @@ impl<S: Source> Broker<S> {
         if let Some(error) = self.fatal() {
             return Err(error);
         }
+        if self.direct {
+            self.source.check(true)?;
+            return self.source.current();
+        }
         // The deadline bounds the assets, not this last question.
         let until = Instant::now() + WINDOW;
         let mut wait = self.pace / 2;
@@ -1590,60 +1633,29 @@ impl<S: Source> Broker<S> {
     }
 }
 
-// The engine side of a Play: ids in, bytes out. No address, signature or session crosses it.
-trait Deliver: Send + Sync {
-    fn register(&self, id: u64);
-    fn observe(&self, doc: &Doc, ids: &[u64]);
-    fn refusal(&self, id: u64) -> Option<&'static str>;
-    fn deliver(&self, id: u64) -> Checked<Vec<u8>>;
-    // Whether a request for it passes ahead of the lazy ones that wait.
-    fn urgent(&self, id: u64) -> bool;
-    fn state(&self, id: u64) -> Option<&'static str>;
-    fn prefer(&self, ids: &[u64]);
+// Only the synchronous capture callbacks consult the active run. Delivery uses a run-bound Weak.
+struct Resident {
+    principal: Option<u64>,
+    active: Option<Weak<Broker<Studio>>>,
 }
 
-impl<S: Source> Deliver for Broker<S> {
-    fn register(&self, id: u64) {
-        Broker::register(self, id);
-    }
+static RESIDENT: Mutex<Resident> = Mutex::new(Resident { principal: None, active: None });
 
-    fn observe(&self, doc: &Doc, ids: &[u64]) {
-        Broker::observe(self, doc, ids);
-    }
-
-    fn refusal(&self, id: u64) -> Option<&'static str> {
-        Broker::refusal(self, id)
-    }
-
-    fn deliver(&self, id: u64) -> Checked<Vec<u8>> {
-        Broker::deliver(self, id)
-    }
-
-    fn urgent(&self, id: u64) -> bool {
-        self.tier(id) != Tier::Lazy
-    }
-
-    fn state(&self, id: u64) -> Option<&'static str> {
-        Broker::state(self, id)
-    }
-
-    // An id the request may not ask for stays where it was: showing it grants nothing.
-    fn prefer(&self, ids: &[u64]) {
-        self.show(ids);
-    }
+fn current() -> Option<Arc<Broker<Studio>>> {
+    RESIDENT.try_lock().ok()?.active.as_ref()?.upgrade()
 }
 
 /// Associate runtime references with the current instance names without starting downloads.
 pub(crate) fn observe(doc: &Doc, ids: &[u64]) {
     if let Some(channel) = current() {
-        channel.assets.observe(doc, ids);
+        channel.observe(doc, ids);
     }
 }
 
 /// Why an image a capture shows is missing, as this run's report names it, or "pending" while it
 /// is being fetched. None when it was delivered, or when nothing has asked for it. It only reads.
 pub(crate) fn capture_reason(id: u64) -> Option<&'static str> {
-    current()?.assets.state(id)
+    current()?.state(id)
 }
 
 /// Images a capture shows. Asked for from now on, they pass ahead of the lazy assets and may
@@ -1651,47 +1663,10 @@ pub(crate) fn capture_reason(id: u64) -> Option<&'static str> {
 /// fetched here and no id enters the scope. Told before the capture draws, none is refused first.
 pub(crate) fn prioritize_visible(ids: &[u64]) {
     if let Some(channel) = current() {
-        channel.assets.prefer(ids);
+        channel.show(ids);
     }
 }
 
-// The engine downloads from an address. This one is a loopback listener of this process, with a
-// path only this process knows, that answers with content the broker authorized and checked.
-struct Channel {
-    assets: Arc<dyn Deliver>,
-    base: String,
-    token: blake3::Hash,
-    turns: Gate,
-    open: AtomicUsize,
-    closed: AtomicBool,
-}
-
-// The engine resolver passes an id but no run identity. Never rebind it to
-// another account. Only the guest workers are eligible for process reuse.
-static LIVE: OnceLock<Weak<Channel>> = OnceLock::new();
-
-fn current() -> Option<Arc<Channel>> {
-    LIVE.get()?.upgrade().filter(|channel| !channel.closed.load(Ordering::Acquire))
-}
-
-fn token() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    // Each state is keyed by the system's randomness.
-    (0..4u32).map(|part| format!("{:016x}", RandomState::new().hash_one((std::process::id(), part)))).collect()
-}
-
-fn resolve(id: u64) -> Result<String, kiu_mesh::fetch::FetchError> {
-    let refused = |why: &str| kiu_mesh::fetch::FetchError::Account(why.into());
-    let channel = current().ok_or_else(|| refused(OUTSIDE))?;
-    channel.assets.register(id);
-    if let Some(why) = channel.assets.refusal(id) {
-        return Err(refused(why));
-    }
-    Ok(format!("{}{id}", channel.base))
-}
-
-// What the engine's downloader does with each: it asks again after 401, 429 (once the pause it
-// is told has passed) and 5xx, and keeps any other refusal for the run.
 fn http_code(error: &'static str) -> u16 {
     match error {
         EXPIRED => 401,
@@ -1705,106 +1680,32 @@ fn http_code(error: &'static str) -> u16 {
     }
 }
 
-// The request line of the engine's client: "GET /<token>/<id> HTTP/1.1".
-fn asked(head: &[u8], channel: &Channel) -> Option<u64> {
-    let line = std::str::from_utf8(head.split(|&b| b == b'\r').next()?).ok()?;
-    let (token, id) = line.strip_prefix("GET /")?.strip_suffix(" HTTP/1.1")?.split_once('/')?;
-    // Hashes compare in constant time.
-    if blake3::hash(token.as_bytes()) != channel.token || id.is_empty() || id.len() > 19
-        || !id.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    id.parse().ok()
-}
-
-fn answer(mut stream: TcpStream, channel: &Channel) {
-    let until = Instant::now() + REQUEST;
-    let _ = stream.set_write_timeout(Some(TRANSFER));
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return;
-        }
-        match stream.read(&mut chunk) {
-            Ok(count) if count > 0 && head.len() + count <= 8192 => head.extend_from_slice(&chunk[..count]),
-            _ => return,
-        }
-    }
-    let outcome = match asked(&head, channel) {
-        Some(id) => {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            match channel.turns.acquire(channel.assets.urgent(id), Some(deadline)) {
-                None => Err(cache::BUSY),
-                Some(_) if channel.closed.load(Ordering::Acquire) => return,
-                Some(_turn) => channel.assets.deliver(id),
-            }
-        }
-        None => Err(OUTSIDE),
-    };
-    if channel.closed.load(Ordering::Acquire) {
-        return;
-    }
-    let (code, body) = match outcome {
-        Ok(body) => (200, body),
-        Err(error) => (http_code(error), Vec::new()),
-    };
-    let head = format!(
-        "HTTP/1.1 {code} Asset\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-        body.len(), if code == 429 { "Retry-After: 2\r\n" } else { "" });
-    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body)).and_then(|_| stream.flush());
-    let _ = stream.shutdown(Shutdown::Write);
-}
-
-fn serve(listener: TcpListener) {
-    for stream in listener.incoming() {
-        let Some(channel) = current() else { break };
-        let Ok(stream) = stream else {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        };
-        // The engine's stores open a few dozen connections at most. More are not the engine's.
-        if channel.open.fetch_add(1, Ordering::AcqRel) >= 64 {
-            channel.open.fetch_sub(1, Ordering::AcqRel);
-            continue;
-        }
-        let worker = channel.clone();
-        let started = std::thread::Builder::new().name("asset-auth".into()).spawn(move || {
-            answer(stream, &worker);
-            worker.open.fetch_sub(1, Ordering::AcqRel);
-        });
-        if started.is_err() {
-            channel.open.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
+// The 1.6 transport remains a test fixture for its wire-level refusal checks.
+#[cfg(test)]
+include!("asset_http_fixture.rs");
 
 /// A Play's access to the saved place's assets, granted as the engine asks for them.
 pub struct Live {
     broker: Arc<Broker<Studio>>,
     options: Options,
-    channel: Arc<Channel>,
-    address: std::net::SocketAddr,
-    server: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.channel.closed.store(true, Ordering::Release);
-        held(&self.broker.fatal).get_or_insert(CHANNEL);
-        held(&self.broker.grants.ready).clear();
-        // Wake accept without a polling loop on every frame.
-        if let Some(server) = self.server.take()
-            && TcpStream::connect_timeout(&self.address, Duration::from_millis(250)).is_ok()
-        {
-            let _ = server.join();
-        }
+        self.broker.close(CHANNEL);
+        held(&RESIDENT).active = None;
     }
 }
 
 impl Live {
+    pub fn principal(&self) -> u64 {
+        self.broker.source.principal
+    }
+
+    pub fn source(&self) -> Arc<dyn kiu_mesh::fetch::AssetSource> {
+        direct::source(&self.broker)
+    }
+
     pub fn check_scope(&self, doc: &Doc) -> Result<(), String> {
         if self.broker.scope != scope(doc, &self.options)? {
             return Err("asset_auth: saved asset list changed between devices".into());
@@ -1821,7 +1722,10 @@ impl Live {
     /// written either way: a check that fails is returned for the run to carry beside its report.
     pub fn report(&self, result: &mut Value) -> Result<(), String> {
         let end = self.broker.confirm();
-        if end.is_ok() {
+        if let Err(error) = end {
+            self.broker.close(error);
+            *held(&permissions::SAVED) = None;
+        } else {
             self.broker.save_permissions(&permissions::SAVED);
         }
         let mut access = self.broker.access(true);
@@ -1832,40 +1736,30 @@ impl Live {
 }
 
 pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> {
-    if LIVE.get().is_some() {
+    let mut resident = RESIDENT.try_lock().map_err(|_| CHANNEL)?;
+    if resident.active.is_some() {
         return Err(CHANNEL.into());
     }
+    let saved = held(&permissions::SAVED).take();
     let options = options(request)?;
     let scope = scope(doc, &options)?;
-    let saved = held(&permissions::SAVED).take();
-    let (studio, store) = connect(file, &options)?;
-    let broker = Arc::new(Broker::new(studio, store, scope, None).with(&options, true));
+    let (studio, store) = connect(file, &options, resident.principal, true)?;
+    let mut broker = Broker::new(studio, store, scope, None).with(&options, true);
+    broker.direct = true;
     broker.restore_permissions(saved)?;
+    let broker = Arc::new(broker);
+    // A legacy caller without the per-run source must fail closed.
+    kiu_mesh::fetch::set_cloud_asset_resolver(|_| Err(kiu_mesh::fetch::FetchError::Account(CHANNEL.into())));
+    resident.principal = Some(broker.source.principal);
+    resident.active = Some(Arc::downgrade(&broker));
+    drop(resident);
     broker.schedule_renewal();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| CHANNEL)?;
-    let address = listener.local_addr().map_err(|_| CHANNEL)?;
-    let port = address.port();
-    let token = token();
-    let channel = Arc::new(Channel {
-        assets: broker.clone(),
-        base: format!("http://127.0.0.1:{port}/{token}/"),
-        token: blake3::hash(token.as_bytes()),
-        turns: Gate::new(WORKERS),
-        open: AtomicUsize::new(0),
-        closed: AtomicBool::new(false),
-    });
-    if LIVE.set(Arc::downgrade(&channel)).is_err() {
-        return Err(CHANNEL.into());
+    if broker.store.keeps() && (options.rest == Rest::All || options.wide || !options.paths.is_empty()) {
+        let warm = Arc::clone(&broker);
+        let limit = options.timeout;
+        let _ = std::thread::Builder::new().name("asset-prefetch".into()).spawn(move || warm.warm(limit));
     }
-    let server = std::thread::Builder::new().name("asset-auth".into()).spawn(move || serve(listener)).map_err(|_| CHANNEL)?;
-    let live = Live { broker, options, channel, address, server: Some(server) };
-    // The engine never holds a signed address.
-    kiu_mesh::fetch::set_cloud_asset_resolver(resolve);
-    live.broker.warm(live.options.timeout);
-    if let Some(error) = live.broker.fatal() {
-        return Err(error.into());
-    }
-    Ok(live)
+    Ok(Live { broker, options })
 }
 
 fn selection(request: &Value) -> Result<Option<BTreeSet<u64>>, String> {
@@ -1911,7 +1805,7 @@ pub fn seed(request: &Value) -> Result<Value, String> {
         return Err("seed_assets: none of the ids is a static asset of the saved place".into());
     }
     let outside: Vec<u64> = wanted.iter().flatten().copied().filter(|&id| !scope.names(id)).collect();
-    let (studio, mut store) = connect(file, &options)?;
+    let (studio, mut store) = connect(file, &options, None, false)?;
     store.require_disk()?;
     let broker = Broker::new(studio, store, scope, Some(Instant::now() + options.timeout)).with(&options, false);
     for id in outside {
@@ -3474,8 +3368,8 @@ mod tests {
         let secret = token();
         assert!(secret.len() == 64 && secret != token() && secret.bytes().all(|b| b.is_ascii_hexdigit()));
         let channel = Channel {
-            assets: broker.clone(), base: String::new(), token: blake3::hash(secret.as_bytes()),
-            turns: Gate::new(2), open: AtomicUsize::new(0), closed: AtomicBool::new(false),
+            assets: broker.clone(), token: blake3::hash(secret.as_bytes()),
+            turns: Gate::new(2), closed: AtomicBool::new(false),
         };
         assert_eq!(asked(format!("GET /{secret}/12 HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(), &channel), Some(12));
         for line in [format!("GET /{secret}x/12 HTTP/1.1"), "GET /12 HTTP/1.1".to_string(), format!("POST /{secret}/12 HTTP/1.1"),

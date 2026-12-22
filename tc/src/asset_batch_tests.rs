@@ -1,4 +1,5 @@
 use super::*;
+use kiu_mesh::fetch::{AssetFailure, AssetKey, AssetKind, AssetRequest, Priority};
 use std::fs;
 use std::path::PathBuf;
 
@@ -86,7 +87,9 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new() -> Self {
-        let root = crate::scratch().unwrap().canonicalize().unwrap();
+        let root = crate::scratch().unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
         fs::create_dir(root.join(".studio-workflow")).unwrap();
         Self(root)
     }
@@ -125,6 +128,80 @@ fn fetch(broker: &Broker<Server>, ids: &[u64], until: Instant) -> Vec<Checked<Ve
 
 fn soon() -> Instant {
     Instant::now() + Duration::from_secs(60)
+}
+
+fn request(id: u64) -> AssetRequest {
+    AssetRequest { key: AssetKey { id, kind: AssetKind::Sound }, priority: Priority::Visible }
+}
+
+#[test]
+fn direct_delivery_shares_one_body_and_rejects_late_callbacks_after_close() {
+    let home = Folder::new();
+    let mut broker = home.open(7, Some(9), success);
+    broker.direct = true;
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let mut wrong = request(2);
+    wrong.key.kind = AssetKind::Mesh;
+    let rows = source.fetch_batch(&[request(2), request(200), request(2), wrong], soon());
+    assert_eq!(&**rows[0].as_ref().unwrap(), sound(2).as_slice());
+    assert_eq!(&**rows[1].as_ref().unwrap(), sound(200).as_slice());
+    assert!(Arc::ptr_eq(rows[0].as_ref().unwrap(), rows[2].as_ref().unwrap()));
+    assert_eq!(rows[3], Err(AssetFailure::Permanent { status: 422 }));
+    assert_eq!(broker.access(true).runtime, 1);
+    assert_eq!(*held(&broker.source.posts), [vec![2, 200]]);
+    broker.close(CHANNEL);
+    assert_eq!(source.fetch(request(2), soon()), Err(AssetFailure::Closed));
+    drop(broker);
+    let next = Arc::new(home.open(8, Some(9), refused));
+    assert_eq!(source.fetch(request(2), soon()), Err(AssetFailure::Closed));
+    assert!(held(&next.source.posts).is_empty());
+    assert_eq!(direct::source(&next).fetch(request(2), soon()), Err(AssetFailure::Permanent { status: 403 }));
+    assert_eq!(next.access(true).read, 0);
+}
+
+#[test]
+fn direct_delivery_returns_temporary_errors_to_the_scheduler_without_sleeping() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, |items, _| {
+        (200, json!([error(&items[0], 408), error(&items[1], 503), error(&items[2], 429)]))
+    });
+    broker.direct = true;
+    broker.pace = Duration::from_secs(5);
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let timeout = Err(AssetFailure::Temporary { status: 408, retry_after: None });
+    assert_eq!(source.fetch(request(1), Instant::now()), timeout);
+    assert!(held(&broker.source.posts).is_empty());
+    let results = source.fetch_batch(&[request(1), request(2), request(3)], soon());
+    assert_eq!(results[0], timeout);
+    assert_eq!(results[1], Err(AssetFailure::Temporary { status: 503, retry_after: None }));
+    assert_eq!(results[2], Err(AssetFailure::Temporary { status: 429, retry_after: Some(broker.pace) }));
+    assert_eq!(source.fetch(request(3), soon()), results[2]);
+    assert_eq!(held(&broker.source.posts).len(), 1);
+    assert_eq!(broker.store.network.limited.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn direct_delivery_invalidates_the_source_on_logout_or_account_change() {
+    for logout in [true, false] {
+        let home = Folder::new();
+        let mut broker = home.open(7, None, success);
+        broker.direct = true;
+        broker.source.switch_during_post = !logout;
+        let broker = Arc::new(broker);
+        let source = direct::source(&broker);
+        if logout {
+            assert!(source.fetch(request(1), soon()).is_ok());
+            broker.source.current.store(0, Ordering::SeqCst);
+        }
+        assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Closed));
+        assert_eq!(broker.fatal(), Some(CHANGED));
+        assert!(held(&broker.grants.ready).is_empty());
+        broker.source.current.store(7, Ordering::SeqCst);
+        assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Closed));
+        assert_eq!(held(&broker.source.posts).len(), 1);
+    }
 }
 
 #[test]

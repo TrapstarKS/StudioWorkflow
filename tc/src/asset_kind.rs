@@ -95,7 +95,12 @@ impl Kind {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn valid_download(self, bytes: &[u8]) -> bool {
+        self.validate_before(bytes, None)
+    }
+
+    pub(super) fn validate_before(self, bytes: &[u8], deadline: Option<std::time::Instant>) -> bool {
         if self != Self::Texture {
             return self.accepts(bytes);
         }
@@ -110,7 +115,7 @@ impl Kind {
         limits.max_image_height = Some(4096);
         limits.max_alloc = Some(80 * 1024 * 1024);
         reader.limits(limits);
-        let _turn = DECODES.enter(false);
+        let Some(_turn) = DECODES.acquire(false, deadline) else { return false };
         reader.decode().is_ok_and(|image| image.width() > 0 && image.height() > 0)
     }
 }

@@ -55,7 +55,16 @@ impl Network {
         }
     }
 
+    #[cfg(test)]
     pub(in super::super) fn turn(&self, until: Instant) -> Checked<Permit> {
+        self.acquire(until, true)
+    }
+
+    pub(in super::super) fn cooldown(&self) -> Duration {
+        held(&self.pause).saturating_duration_since(Instant::now())
+    }
+
+    pub(in super::super) fn acquire(&self, until: Instant, wait: bool) -> Checked<Permit> {
         let mut index = self.next.fetch_add(1, Ordering::Relaxed);
         let mut polls = 0u64;
         loop {
@@ -65,7 +74,7 @@ impl Network {
             }
             let delay = held(&self.pause).saturating_duration_since(now);
             if !delay.is_zero() {
-                if delay >= until - now {
+                if !wait || delay >= until - now {
                     return Err(LIMITED);
                 }
                 std::thread::sleep(delay);

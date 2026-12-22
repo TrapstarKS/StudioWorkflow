@@ -71,9 +71,14 @@ fn replies(text: &str, ids: &[u64], expected: impl Fn(u64) -> Option<Kind>) -> O
 }
 
 impl<S: Source> Broker<S> {
+    pub(super) fn attempts(&self) -> u32 {
+        // The live scheduler owns retries and can cancel them when a frame closes.
+        if self.direct { 1 } else { ATTEMPTS }
+    }
+
     fn post_once(&self, ids: &[u64], place: Option<u64>, until: Instant) -> Checked<Option<Answers>> {
         let request = body(ids, place, |id| self.expected(id))?;
-        let _turn = self.store.network.turn(until)?;
+        let _turn = self.store.network.acquire(until, !self.direct)?;
         if let Some(error) = self.fatal() {
             return Err(error);
         }
@@ -118,6 +123,9 @@ impl<S: Source> Broker<S> {
                 false
             });
             if limited {
+                if self.direct && !self.store.network.cooldown().is_zero() {
+                    break;
+                }
                 if let Err(error) = self.store.network.throttle(self.pace * (1u32 << attempt), until) {
                     answers.extend(pending.iter().map(|&id| (id, Err(error))));
                     break;
@@ -178,12 +186,24 @@ impl<S: Source> Broker<S> {
             indices.push(index);
         }
         for chunk in order.chunks(WIDTH) {
+            if let Some(error) = self.fatal() {
+                for id in chunk {
+                    receive(&positions[id], Err(error));
+                }
+                continue;
+            }
+            if self.direct && Instant::now() >= until {
+                for id in chunk {
+                    receive(&positions[id], Err(TIMEOUT));
+                }
+                continue;
+            }
             let missing: Vec<_> = chunk.iter().copied().filter(|&id| {
                 self.refusal(id).is_none() && !self.scope.conflicts.contains(&id)
                     && !held(&self.denied).contains(&id)
                     && !held(&self.grants.ready).get(&id).is_some_and(|grant| grant.valid(self.expected(id)))
             }).collect();
-            let prepared = Mutex::new(self.permissions(&missing, until, ATTEMPTS));
+            let prepared = Mutex::new(self.permissions(&missing, until, self.attempts()));
             let next = AtomicUsize::new(0);
             let work = || {
                 while let Some(&id) = chunk.get(next.fetch_add(1, Ordering::Relaxed)) {

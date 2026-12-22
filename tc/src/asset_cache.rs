@@ -211,6 +211,7 @@ pub(super) struct Cache {
     dir: Option<Arc<Directory>>,
     pub(super) network: broker::Network,
     wrote: AtomicBool,
+    closed: AtomicBool,
     scope: blake3::Hasher,
     seed: bool,
     policy: Policy,
@@ -259,6 +260,7 @@ impl Cache {
             Self {
                 network: broker::Network::new(dir.clone()),
                 dir, scope, seed: false, policy: Policy::Use, wrote: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
                 known: Mutex::new(BTreeMap::new()), limit: DISK_BYTES,
             }
         };
@@ -282,6 +284,10 @@ impl Cache {
             return Err(UNSAFE);
         }
         Ok(made(Some(Directory::pin(dir)?)))
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
     }
 
     pub(super) fn with(mut self, policy: Policy) -> Self {
@@ -449,8 +455,15 @@ impl Cache {
         if Instant::now() >= deadline {
             return Err(TIMEOUT);
         }
-        if !kind.valid_download(&bytes) {
+        let valid = kind.validate_before(&bytes, Some(deadline));
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
+        if !valid {
             return Err(INVALID);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(super::CHANNEL);
         }
         if guard.is_some() && let Some(dir) = &self.dir {
             let tier = TIERS.iter().position(|&(limit, _)| bytes.len() <= limit).ok_or(INVALID)?;
