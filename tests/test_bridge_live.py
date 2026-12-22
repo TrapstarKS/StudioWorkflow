@@ -115,6 +115,30 @@ class Poll(LiveCase):
         self.assertTrue(restarted.poll(self.request(generation))["work"])
         self.assertTrue(restarted.poll(self.request(generation + 1))["work"])
 
+    def test_the_first_poll_after_a_restart_does_not_trust_an_equal_number(self):
+        self.open()
+        generation = self.current()
+        self.local("return 2\n")
+        with patch.object(bridge_live.secrets, "randbelow", return_value=generation - 2):
+            restarted = bridge.Workspace(self.root)
+        restarted.queue_apply("main", self.path)
+        answer = restarted.poll(self.request(generation))
+        self.assertEqual((answer["work"], answer["generation"]), (True, generation), "the numbers meet by chance")
+        self.assertFalse(restarted.poll(self.request(generation))["work"])
+        self.assertIsNone(restarted.poll_probe(self.request(generation)))
+
+    def test_the_first_poll_of_each_session_is_answered_at_once(self):
+        self.open()
+        generation = self.current()
+        self.assertIsNone(self.ws.poll_probe(self.request(generation)))
+        self.post("/disconnect")
+        self.session = "plugin-again"
+        self.open()
+        with self.ws.connect() as connection:
+            generation = self.ws.work_generation(connection, "main")
+        self.assertTrue(self.ws.poll_probe(self.request(generation))["work"])
+        self.assertIsNone(self.ws.poll_probe(self.request(generation)))
+
     def test_a_commit_from_another_process_is_noticed(self):
         self.open()
         waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))

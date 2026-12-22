@@ -3434,6 +3434,7 @@ class Workspace(LiveSync):
             return self.root / "studio" / row["place"] / "Files" / row["path"]
 
         changed = []
+        locked = set()
         known = 0
         for row in paths:  # stat only; the database is reopened only on a change
             path = local_path(row)
@@ -3442,7 +3443,9 @@ class Workspace(LiveSync):
             except (FileNotFoundError, NotADirectoryError):
                 fingerprints.pop(str(path), None)
                 continue
-            except OSError:
+            except OSError:  # the file is there, and whatever holds it may be saving it
+                fingerprints.pop(str(path), None)
+                locked.add((row["place"], row["path"]))
                 continue
             key = str(path)
             previous = fingerprints.get(key)
@@ -3479,7 +3482,7 @@ class Workspace(LiveSync):
                         fingerprints.pop(key, None)
             fingerprints.update(archived)
             time.sleep(0)
-        return {(place, name) for place, name, _, _ in changed}
+        return locked.union((place, name) for place, name, _, _ in changed)
 
     def unread_files(self, changed, fingerprints):
         """The files archive_local_changes returned without reading them."""

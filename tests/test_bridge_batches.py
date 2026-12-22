@@ -1,6 +1,8 @@
 """Several operations in one heartbeat, and the queue that outlives a Play session. No Studio."""
 
 import json
+import os
+from pathlib import Path
 import time
 import unittest
 from unittest.mock import patch
@@ -187,6 +189,25 @@ class UnreadableFile(BatchCase):
         self.assertEqual(self.scan(), {FIRST})
         self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), set())
         self.assertEqual([job["path"] for job in self.fetch()], [FIRST])
+        self.assertEqual(self.scan(), set())
+
+    def test_a_file_that_refuses_even_its_date_is_unread_and_a_missing_one_is_not(self):
+        self.prepare()
+        self.scan()
+        self.save(FIRST, "return 'locked'\n")
+        held, stat = self.ws.work_file("main", FIRST), os.stat
+        for error, expected in ((PermissionError(13, "in use"), {FIRST}), (FileNotFoundError(2, "gone"), set())):
+            def refuse(path, *arguments, **options):
+                if not isinstance(path, int) and Path(path) == held:
+                    raise error
+                return stat(path, *arguments, **options)
+            with self.subTest(error=type(error).__name__), patch.object(bridge.os, "stat", side_effect=refuse):
+                changed = {("main", path) for path in self.scan()}
+                self.assertEqual(changed, {("main", path) for path in expected})
+                self.assertEqual(self.ws.unread_files(changed, self.fingerprints), changed)
+        # No new write: the file only opened.
+        self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), set())
         self.assertEqual(self.scan(), set())
 
 
