@@ -141,6 +141,20 @@ class URLContracts:
         jobs = self.post("/heartbeat", protocol=3, epoch=3)["operations"]
         self.assertEqual([(item["id"], item["epoch"]) for item in jobs], [(job["id"], 3)])
 
+    def test_reverting_a_save_during_play_withdraws_the_queued_write(self):
+        self.snapshot(protocol=3)
+        file = self.workspace.work_file("main", self.path)
+        atomic_write(file, "return 77")
+        job = self.workspace.queue_apply("main", self.path)
+        self.assertEqual(self.post("/heartbeat", protocol=3, mode="Play", epoch=2)["operations"], [])
+        atomic_write(file, self.record()["source"])
+        self.post("/heartbeat", protocol=3, epoch=3)
+        self.snapshot(protocol=3, epoch=3)
+        self.assertEqual(self.post("/heartbeat", protocol=3, epoch=3)["operations"], [])
+        operation = self.workspace.operation(job["id"])
+        self.assertEqual(operation["state"], "expired")
+        self.assertIsNone(operation["delivered_at"])
+
     def test_heartbeat_receipt_loses_permission(self):
         self.snapshot(protocol=3)
         atomic_write(self.workspace.work_file("main", self.path), "return 42\n")
