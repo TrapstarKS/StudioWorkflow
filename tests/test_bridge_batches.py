@@ -275,6 +275,33 @@ class QueueDuringPlay(BatchCase):
         job, = self.fetch(epoch=4)
         self.assertEqual((job["baseline"], job["source"]), ("return 1\n", "return 'second'\n"))
 
+    def test_an_apply_during_play_ends_the_one_queued_before_it(self):
+        for source, state in (("return 1\n", "no_local_change"), ("return 'second'\n", "waiting_for_editor")):
+            with self.subTest(state=state):
+                self.setUp()
+                self.ws.config.update(auto_sync=False)
+                self.open()
+                operation = self.edit(FIRST, "return 'first'\n")
+                self.play()
+                self.save(FIRST, source)
+                self.assertEqual(self.ws.defer_apply("main", FIRST)["state"], state)
+                self.assertEqual(self.row(operation)["result"]["delivery"], "not_delivered")
+                self.save(FIRST, "return 'first'\n")  # saved again, and not applied
+                self.back_to_edit()
+                self.ws.deliver_deferred()
+                self.assertEqual(self.fetch(epoch=4), [])
+
+    def test_an_edit_applied_during_play_goes_after_it(self):
+        self.ws.config.update(auto_sync=False)
+        self.open()
+        self.edit(FIRST, "return 'first'\n")
+        self.play()
+        self.save(FIRST, "return 'second'\n")
+        self.ws.defer_apply("main", FIRST)
+        self.back_to_edit()
+        self.assertEqual(self.ws.deliver_deferred(), {"main"})
+        self.assertEqual([job["source"] for job in self.fetch(epoch=4)], ["return 'second'\n"])
+
     def apply_over_a_delivered_write(self, source):
         """Studio takes one edit right before Play, and another apply of the same file comes during it."""
         self.ws.config.update(auto_sync=False)
