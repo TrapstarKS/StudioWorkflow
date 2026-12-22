@@ -1928,7 +1928,7 @@ mod tests {
     #[ignore = "needs a GPU adapter"]
     fn a_bone_moved_between_frames_of_one_tree_poses_the_mesh_again() {
         use kiu_mesh::{Envelope, MeshBone, MeshData, Skin};
-        let Some((device, queue)) = kiu_render::headless_device() else { return };
+        let (device, queue) = kiu_render::headless_device().expect("a GPU adapter");
         let mut world = SceneRenderer::new(&device);
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let ws = doc.service("Workspace").unwrap();
