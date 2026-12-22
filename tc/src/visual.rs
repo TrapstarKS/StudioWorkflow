@@ -883,7 +883,6 @@ struct Gpu {
     meshes: Arc<kiu_mesh::MeshStore>,
     textures: Arc<kiu_texture::TextureStore>,
     csg: Arc<kiu_csg::CsgStore>,
-    fits: kiu_render::layered::FitStore,
     bounds: HashMap<u64, (Vec3, Vec3)>,
     scene: scene::SceneCache,
     sky_missing: bool,
@@ -955,7 +954,6 @@ impl Gpu {
             meshes,
             csg,
             textures,
-            fits: Default::default(),
             bounds: HashMap::new(),
             scene,
             sky_missing: false,
@@ -1039,7 +1037,7 @@ impl Gpu {
             queue: self.generation.queue(),
             main: &mut self.world,
             meshes: &self.meshes,
-            fits: &self.fits,
+            fits: self.scene.fits(),
             textures: &self.textures,
             csg: &self.csg,
             bounds: &mut self.bounds,
@@ -1078,7 +1076,7 @@ impl Gpu {
         let manifest = self.manifest.as_mut().unwrap();
         let source = scene::Drawn {
             stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
-            fits: &self.fits,
+            fits: self.scene.fits(),
             world: &self.world,
         };
         let (progress, retry) = request_scene(manifest, shared.model.read().active(), &source);
@@ -1145,7 +1143,7 @@ impl Gpu {
         let scene = &mut self.scene;
         frame.step = Some(self.playback.advance(doc, time, effects, |r, call, age| scene.call_effect(r, call, age)));
         let (pending, waited) = self.wake.settle_with_retry(until, || {
-            let source = scene::Drawn { stores, fits: &self.fits, world: &*gpu.renderer };
+            let source = scene::Drawn { stores, fits: scene.fits(), world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
             let changed = scene.update(doc, &changes, &frame, stores, &mut gpu);
             scene.apply(stores, &mut gpu);
@@ -1154,7 +1152,7 @@ impl Gpu {
             // Arrivals repaint this same frame. Never reapply edits or advance the effects twice.
             changes = scene::Changes::default();
             frame.step = Some(0.);
-            let pending = scene.waiting().max(progress.coming);
+            let pending = scene.waiting_visible().max(progress.coming);
             (pending, pending > 0, retry)
         });
         self.waited += waited;
@@ -1163,8 +1161,8 @@ impl Gpu {
         self.items_reused = if unchanged { scene.items().len() } else { 0 };
         self.previous = Some(key);
         let absent = manifest.missing();
-        self.sky_missing = absent.iter().any(|item| item.role == scene::Role::Sky);
-        self.world_fonts_pending = absent.iter().any(|item| {
+        self.sky_missing = scene.sky_pending() || absent.iter().any(|item| item.role == scene::Role::Sky);
+        self.world_fonts_pending = scene.fonts_pending() || absent.iter().any(|item| {
             matches!(item.need, scene::Need::Font(_)) && !matches!(item.state, scene::NeedState::Failed(_))
         });
         let meshes = absent.iter().filter(|item| {

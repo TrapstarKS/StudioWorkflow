@@ -866,6 +866,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_mesh_only_holds_a_picture_that_sees_it() {
+        use super::super::Gpu;
+        use kiu_engine::assets::*;
+        use std::sync::{Arc, Mutex, mpsc};
+        struct Delayed(Mutex<mpsc::Receiver<()>>);
+        impl AssetSource for Delayed {
+            fn fetch(&self, request: AssetRequest, deadline: Instant) -> AssetBytes {
+                if request.key.id == 117 {
+                    let _ = self.0.lock().unwrap().recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+                Err(AssetFailure::Permanent { status: 403 })
+            }
+        }
+        let directory = ViewportDir::new();
+        let scope = AssetScope { account_id: 1, workspace: [2; 32], place_id: 0, universe_id: 0 };
+        let stores = AssetStores::new(scope, directory.0.clone(), AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 });
+        let (release, blocked) = mpsc::channel();
+        let run = stores.begin(scope, Some(Arc::new(Delayed(Mutex::new(blocked))))).unwrap();
+        let generation = kiu_render::headless_gpu(Instant::now() + Duration::from_secs(60)).unwrap();
+        let mut gpu = Gpu::in_cache([0.; 4], None, Some(run.stores()), &directory.0, generation).unwrap();
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let place = doc.root();
+        let materials = doc.service("MaterialService").unwrap_or_else(|| doc.create("MaterialService", place));
+        doc.set_prop(materials, "Use2022Materials", Some(Variant::Bool(false)));
+        let ws = doc.service("Workspace").unwrap();
+        let part = doc.create("MeshPart", ws);
+        doc.set_prop(part, "MeshId", Some(Variant::ContentId("rbxassetid://117".into())));
+        doc.set_prop(part, "CFrame", Some(cframe(0., 10., 0.)));
+        let mut camera = Camera { position: Vec3::new(0., 10., 9.), ..Default::default() };
+        for visible in [true, false, true] {
+            camera.look_at(Vec3::new(0., 10., if visible { 0. } else { 20. }));
+            let changes = scene::Changes::drain(&mut doc);
+            gpu.begin();
+            gpu.world(&doc, &camera, [96, 128], Some(0.), Instant::now(), true, changes, &Default::default());
+            assert!(gpu.scene.waiting() > 0);
+            assert_eq!(gpu.awaiting > 0, visible);
+        }
+        drop(release);
+    }
+
+    #[test]
     fn incremental_frame_matches_a_fresh_picture_after_color_and_pose_edits() {
         use super::super::{Gpu, Shot};
         let root = ViewportDir::new();
