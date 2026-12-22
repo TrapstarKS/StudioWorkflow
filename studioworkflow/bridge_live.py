@@ -37,8 +37,10 @@ class LiveSync:
         self.work = threading.Condition()
         self.activity = 0  # rises with every commit of this process
         self.work_marks = {}
+        # A plugin that lost its first answer still holds a number of the previous process.
         self.first_generation = 1 + secrets.randbelow(1_000_000)
         self.generations = {}
+        self.polled = {}
         self.ready_saves = {}
 
     def signal_work(self):
@@ -68,8 +70,7 @@ class LiveSync:
         return json.loads(session["capabilities"])
 
     def work_generation(self, connection, place):
-        """A number that changes when the plugin has something to fetch. It lives in this process only and
-        starts anywhere, so after a restart the first poll of every plugin answers at once."""
+        """A number that changes when the plugin has something to fetch. It lives in this process only."""
         session = connection.execute("SELECT expected<0 AS stale FROM sessions WHERE place=?", (place,)).fetchone()
         # Rows are never deleted from these tables, so a higher rowid is a newer request.
         queued = connection.execute("SELECT max(rowid) FROM operations WHERE place=? AND state='queued'",
@@ -100,7 +101,10 @@ class LiveSync:
             return {"ok": True, "work": True, "generation": current, "stale": True}
         if "poll" not in self.session_capabilities(row):
             raise ValueError("Poll was not negotiated")
-        return {"ok": True, "work": current != generation, "generation": current, "epoch": epoch}
+        with self.work:
+            # The number a plugin brings from another process can equal ours and still say nothing.
+            first, self.polled[place] = self.polled.get(place) != session, session
+        return {"ok": True, "work": first or current != generation, "generation": current, "epoch": epoch}
 
     def poll_probe(self, payload, client=None):
         """The /poll answer without holding the request, or None when the plugin has nothing to fetch."""
