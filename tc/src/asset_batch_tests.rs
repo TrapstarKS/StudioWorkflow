@@ -9,6 +9,7 @@ struct Server {
     reply: Reply,
     posts: Mutex<Vec<Vec<u64>>>,
     singles: Mutex<Vec<u64>>,
+    places: Mutex<Vec<Option<u64>>>,
     bodies: AtomicUsize,
     account: u64,
     current: Arc<std::sync::atomic::AtomicU64>,
@@ -40,13 +41,14 @@ impl Source for Server {
         (self.current.load(Ordering::SeqCst) == self.account).then_some(()).ok_or(CHANGED)
     }
 
-    fn post(&self, body: &[u8], timeout: Duration) -> Checked<(u16, String)> {
+    fn post(&self, body: &[u8], place: Option<u64>, timeout: Duration) -> Checked<(u16, String)> {
         self.check(false)?;
         assert!(!timeout.is_zero() && timeout <= REQUEST);
         let items: Vec<Value> = serde_json::from_slice(body).unwrap();
         assert!((1..=128).contains(&items.len()));
         let ids: Vec<_> = items.iter().enumerate().map(|(index, item)| {
             assert_eq!(item["requestId"], index.to_string());
+            assert_eq!(item["placeId"].as_u64(), place);
             if !item["placeId"].is_null() {
                 assert_eq!(item["placeId"].as_u64(), self.place);
             }
@@ -69,10 +71,11 @@ impl Source for Server {
         Ok((self.place == Some(place)).then_some(42))
     }
 
-    fn grant(&self, id: u64, timeout: Duration, _: Option<u64>, _: &Arc<cache::Permit>) -> Checked<String> {
+    fn grant(&self, id: u64, timeout: Duration, place: Option<u64>, _: &Arc<cache::Permit>) -> Checked<String> {
         self.check(false)?;
         assert!(!timeout.is_zero() && timeout <= REQUEST);
         held(&self.singles).push(id);
+        held(&self.places).push(place);
         Ok(ok(&json!({"assetId":id})).to_string())
     }
 
@@ -97,7 +100,7 @@ impl Folder {
     fn open(&self, account: u64, place: Option<u64>, reply: Reply) -> Broker<Server> {
         let source = Server {
             reply, posts: Mutex::default(), singles: Mutex::default(), bodies: AtomicUsize::new(0),
-            account, current: Arc::new(std::sync::atomic::AtomicU64::new(account)),
+            account, current: Arc::new(std::sync::atomic::AtomicU64::new(account)), places: Mutex::default(),
             switch_during_post: false, place,
         };
         let store = cache::Cache::new(&self.0.join("example.rbxl"), account, place).unwrap();
@@ -117,7 +120,7 @@ impl Drop for Folder {
 
 fn fetch(broker: &Broker<Server>, ids: &[u64], until: Instant) -> Vec<Checked<Vec<u8>>> {
     let results = Mutex::new(vec![None; ids.len()]);
-    broker.fetch_batch(ids, until, |positions, result| {
+    broker.fetch_batch(ids, Fetch { until, wait: !broker.direct }, |positions, result| {
         let mut rows = held(&results);
         for &index in positions {
             assert!(rows[index].replace(result.clone()).is_none());
@@ -287,6 +290,54 @@ fn schema_refusal_stops_batching_for_the_run_but_keeps_individual_authorization(
     assert_eq!(fetch(&broker, &[2], soon()), [Ok(sound(2))]);
     assert_eq!(held(&broker.source.posts).len(), 1);
     assert_eq!(*held(&broker.source.singles), [1, 2]);
+}
+
+#[test]
+fn live_warmup_waits_for_service_limits_and_retries_the_missing_items() {
+    let root = Folder::new();
+    let mut broker = root.open(7, None, |items, call| match call {
+        1 => (429, Value::Null),
+        2 => (200, json!([ok(&items[0]), error(&items[1], 429)])),
+        _ => success(items, call),
+    });
+    broker.direct = true;
+    broker.rest = Rest::All;
+    broker.scope.assets.retain(|id, _| *id <= 2);
+    broker.warm(Duration::from_secs(10));
+    let posts = held(&broker.source.posts);
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[0], posts[1]);
+    assert_eq!(posts[2], [posts[1][1]]);
+    assert_eq!(broker.access(true).failed, 0);
+    assert_eq!(broker.source.bodies.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_batch_level_forbidden_response_does_not_deny_any_id() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), |items, call| {
+        if call == 1 { (403, Value::Null) } else { success(items, call) }
+    });
+    broker.direct = true;
+    assert_eq!(fetch(&broker, &[1, 2], soon()), [Err(NETWORK), Err(NETWORK)]);
+    assert!(held(&broker.denied).is_empty());
+    assert_eq!(fetch(&broker, &[2], soon()), [Ok(sound(2))]);
+    assert_eq!(broker.access(true).contexts, [0, 0]);
+}
+
+#[test]
+fn a_partial_place_batch_uses_individual_context_only_for_missing_rows() {
+    let root = Folder::new();
+    let broker = root.open(7, Some(9), |items, call| match call {
+        1 => (200, Value::Array(items.iter().map(|item| error(item, 403)).collect())),
+        _ => (200, json!([ok(&items[1])])),
+    });
+    assert_eq!(fetch(&broker, &[1, 2, 3], soon()), [Ok(sound(1)), Ok(sound(2)), Ok(sound(3))]);
+    let mut singles = held(&broker.source.singles).clone();
+    singles.sort_unstable();
+    assert_eq!(singles, [1, 3]);
+    assert_eq!(*held(&broker.source.places), [Some(9), Some(9)]);
+    assert_eq!(broker.access(true).contexts, [3, 3]);
 }
 
 #[test]

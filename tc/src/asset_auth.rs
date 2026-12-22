@@ -626,7 +626,7 @@ fn verify_principal(code: u16, text: &str, principal: u64) -> Checked<()> {
 
 trait Source: Send + Sync {
     const BATCH: bool = false;
-    fn post(&self, _body: &[u8], _timeout: Duration) -> Checked<(u16, String)> {
+    fn post(&self, _body: &[u8], _place: Option<u64>, _timeout: Duration) -> Checked<(u16, String)> {
         Err(INVALID)
     }
 
@@ -699,9 +699,22 @@ impl Source for Studio {
         self.check(false)
     }
 
-    fn post(&self, body: &[u8], timeout: Duration) -> Checked<(u16, String)> {
+    fn post(&self, body: &[u8], place: Option<u64>, timeout: Duration) -> Checked<(u16, String)> {
+        let values;
+        let headers;
+        let extra: &[(&str, &str)] = if let Some(place) = place {
+            let Some((confirmed, universe)) = *held(&self.edits) else { return Err(DENIED) };
+            if confirmed != place {
+                return Err(DENIED);
+            }
+            values = (place.to_string(), universe.to_string());
+            headers = [("Roblox-Place-Id", values.0.as_str()), ("Roblox-Universe-Id", values.1.as_str())];
+            &headers
+        } else {
+            &[]
+        };
         self.session.post_csrf_with_timeout("https://assetdelivery.roblox.com/v1/assets/batch",
-            "application/json", body, &[], Some(timeout)).map_err(unanswered)
+            "application/json", body, extra, Some(timeout)).map_err(unanswered)
     }
 
     fn check(&self, verify: bool) -> Checked<()> {
@@ -926,6 +939,18 @@ fn engine_pack(id: u64) -> bool {
     kiu_render::material::TEXTURE_PACKS.iter().any(|&(_, pack)| pack == id)
 }
 
+#[derive(Clone, Copy)]
+struct Fetch {
+    until: Instant,
+    wait: bool,
+}
+
+impl Fetch {
+    fn attempts(self) -> u32 {
+        if self.wait { ATTEMPTS } else { 1 }
+    }
+}
+
 struct Broker<S> {
     source: S,
     direct: bool,
@@ -1117,18 +1142,23 @@ impl<S: Source> Broker<S> {
     }
 
     // Release the HTTP permit before waiting. A cache hit never needs one.
-    fn retry<T>(&self, until: Instant, call: impl Fn(&Arc<cache::Permit>) -> Checked<T>) -> Checked<T> {
-        for attempt in 0..self.attempts() {
+    fn retry<T>(&self, fetch: Fetch, call: impl Fn(&Arc<cache::Permit>) -> Checked<T>) -> Checked<T> {
+        let until = fetch.until;
+        for _ in 0..fetch.attempts() {
             if let Some(error) = self.fatal() {
                 return Err(error);
             }
-            let turn = Arc::new(self.store.network.acquire(until, !self.direct)?);
+            let turn = Arc::new(self.store.network.acquire(until, fetch.wait)?);
             if let Some(error) = self.fatal() {
                 return Err(error);
             }
             budget(until)?;
             match call(&turn) {
-                Err(LIMITED) => self.store.network.throttle(self.pace * (1u32 << attempt), until)?,
+                Err(LIMITED) => self.store.network.throttle(self.pace, until)?,
+                Ok(result) => {
+                    self.store.network.success();
+                    return Ok(result);
+                }
                 Err(error) if error != UNSURE && reason(error).is_none() => {
                     held(&self.fatal).get_or_insert(error);
                     held(&self.grants.ready).clear();
@@ -1204,7 +1234,7 @@ impl<S: Source> Broker<S> {
 
     // Whether the place of the request may be named. Asked of Roblox once, and a few times more
     // only while no answer came: a refusal is final, and without an answer the place is not used.
-    fn vouched(&self, until: Instant) -> Option<u64> {
+    fn vouched(&self, fetch: Fetch) -> Option<u64> {
         let place = self.place?;
         let mut vouched = held(&self.vouched);
         let tries = match *vouched {
@@ -1212,7 +1242,7 @@ impl<S: Source> Broker<S> {
             Vouched::Unknown(tries) if tries < 3 => tries,
             _ => return None,
         };
-        *vouched = match self.retry(until, |_| self.source.context(place, budget(until)?)) {
+        *vouched = match self.retry(fetch, |_| self.source.context(place, budget(fetch.until)?)) {
             Ok(Some(_)) => Vouched::Confirmed,
             Ok(None) => Vouched::Refused,
             Err(_) => Vouched::Unknown(tries + 1),
@@ -1221,8 +1251,8 @@ impl<S: Source> Broker<S> {
     }
 
     // A single 401 or 403 cannot distinguish a denied asset from a revoked session.
-    fn reverify(&self, until: Instant) -> Checked<()> {
-        if self.direct && until.saturating_duration_since(Instant::now()) < REQUEST {
+    fn reverify(&self, fetch: Fetch) -> Checked<()> {
+        if self.direct && fetch.until.saturating_duration_since(Instant::now()) < REQUEST {
             // The final verification remains mandatory, even when the asset deadline has passed.
             return self.source.current();
         }
@@ -1230,7 +1260,7 @@ impl<S: Source> Broker<S> {
         if verified.is_some_and(|at| at.elapsed() < REVERIFY) {
             return Ok(());
         }
-        self.retry(until, |_| self.source.check(true))?;
+        self.retry(fetch, |_| self.source.check(true))?;
         *verified = Some(Instant::now());
         Ok(())
     }
@@ -1239,10 +1269,10 @@ impl<S: Source> Broker<S> {
     // request that names its place, as Studio's own requests do: a refused asset is asked for
     // once more that way. Only the place the host vouches for is named, only after Roblox
     // confirmed that this account edits its experience, and Roblox still decides each asset.
-    fn ask(&self, source: u64, kind: Option<Kind>, place: Option<u64>, until: Instant) -> batch::Answer {
-        self.retry(until, |turn| {
+    fn ask(&self, source: u64, kind: Option<Kind>, place: Option<u64>, fetch: Fetch) -> batch::Answer {
+        self.retry(fetch, |turn| {
             self.source.check(false)?;
-            let remaining = budget(until)?;
+            let remaining = budget(fetch.until)?;
             self.grants.calls.fetch_add(1, Ordering::Relaxed);
             let text = self.source.grant(source, remaining, place, turn)?;
             location(&text, kind)
@@ -1257,19 +1287,23 @@ impl<S: Source> Broker<S> {
         held(&self.grants.ready).remove(&source);
     }
 
-    fn granted(&self, source: u64, kind: Option<Kind>, until: Instant) -> batch::Answer {
-        match self.ask(source, kind, None, until) {
+    fn granted(&self, source: u64, kind: Option<Kind>, fetch: Fetch) -> batch::Answer {
+        match self.ask(source, kind, None, fetch) {
             Err(DENIED) => {}
             other => return other,
         }
-        let Some(place) = self.vouched(until) else {
+        let Some(place) = self.vouched(fetch) else {
             if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
                 self.deny(source);
             }
             return Err(DENIED);
         };
         self.contexts[0].fetch_add(1, Ordering::Relaxed);
-        let found = self.ask(source, kind, Some(place), until);
+        self.granted_in_place(source, kind, place, fetch)
+    }
+
+    fn granted_in_place(&self, source: u64, kind: Option<Kind>, place: u64, fetch: Fetch) -> batch::Answer {
+        let found = self.ask(source, kind, Some(place), fetch);
         match found {
             Ok(_) => {
                 self.contexts[1].fetch_add(1, Ordering::Relaxed);
@@ -1280,9 +1314,9 @@ impl<S: Source> Broker<S> {
         found
     }
 
-    fn authorized(&self, source: u64, expected: Option<Kind>, until: Instant,
-                  prepared: Option<batch::Answer>) -> Checked<(Grant, Option<Location>)> {
-        budget(until)?;
+    fn authorized(&self, source: u64, expected: Option<Kind>, fetch: Fetch,
+                  prepared: Option<batch::Row>) -> Checked<(Grant, Option<Location>)> {
+        budget(fetch.until)?;
         if let Some(error) = self.fatal() {
             return Err(error);
         }
@@ -1290,7 +1324,7 @@ impl<S: Source> Broker<S> {
         if held(&self.denied).contains(&source) {
             return Err(DENIED);
         }
-        if let Some(Err(error)) = prepared {
+        if let Some(batch::Row::Result(Err(error))) = prepared {
             return Err(error);
         }
         {
@@ -1303,16 +1337,18 @@ impl<S: Source> Broker<S> {
             }
         }
         let (found, delivered) = match prepared {
-            Some(Ok(answer)) if answer.0.expires > Instant::now() => answer,
-            _ => self.granted(source, expected, until)?,
+            Some(batch::Row::Result(Ok(answer))) if answer.0.expires > Instant::now() => answer,
+            Some(batch::Row::InPlace(place)) => self.granted_in_place(source, expected, place, fetch)?,
+            _ => self.granted(source, expected, fetch)?,
         };
         Ok((Grant {
             expected, delivered, content: found.content.clone(), expires: found.expires,
         }, Some(found)))
     }
 
-    fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace,
-               mut prepared: Option<batch::Answer>) -> Checked<(Vec<u8>, bool)> {
+    fn attempt(&self, id: u64, kind: Option<Kind>, fetch: Fetch, trace: &mut Trace,
+               mut prepared: Option<batch::Row>) -> Checked<(Vec<u8>, bool)> {
+        let until = fetch.until;
         const EVICTED: &str = "asset_auth: previously granted entry no longer cached";
         let mut all_hits = true;
         let mut expected = kind;
@@ -1321,7 +1357,7 @@ impl<S: Source> Broker<S> {
             trace.stage = "permission";
             trace.kind = expected;
             let _turn = self.grants.enter(source, until)?;
-            let (grant, found) = self.authorized(source, expected, until, prepared.take())?;
+            let (grant, found) = self.authorized(source, expected, fetch, prepared.take())?;
             let delivered = grant.delivered;
             trace.kind = Some(delivered);
             if delivered.wrapper().is_some() && source != id {
@@ -1341,7 +1377,7 @@ impl<S: Source> Broker<S> {
                 let found = found.as_ref().ok_or(EVICTED)?;
                 let (tier, reserved) = self.reserve(id, delivered.limit(), until)?;
                 *served = tier;
-                let received = self.retry(until, |_| {
+                let received = self.retry(fetch, |_| {
                     self.source.check(false)?;
                     self.source.content(found, reserved, until)
                 });
@@ -1429,14 +1465,14 @@ impl<S: Source> Broker<S> {
     }
 
     fn fetch(&self, id: u64, until: Instant) -> Checked<Vec<u8>> {
-        self.fetch_with(id, until, None)
+        self.fetch_with(id, Fetch { until, wait: true }, None)
     }
 
     fn expected(&self, id: u64) -> Option<Kind> {
         self.scope.assets.get(&id).copied().or_else(|| engine_pack(id).then_some(Kind::TexturePack))
     }
 
-    fn fetch_with(&self, id: u64, until: Instant, prepared: Option<batch::Answer>) -> Checked<Vec<u8>> {
+    fn fetch_with(&self, id: u64, fetch: Fetch, prepared: Option<batch::Row>) -> Checked<Vec<u8>> {
         if let Some(error) = self.refusal(id) {
             return Err(error);
         }
@@ -1447,7 +1483,7 @@ impl<S: Source> Broker<S> {
         let _flight = Flight::new(&self.flying, id);
         let mut trace = Trace { source: id, kind, stage: "permission", bytes: 0, tier: self.tier(id) };
         let result = if self.scope.conflicts.contains(&id) { Err(INVALID) }
-            else { self.attempt(id, kind, until, &mut trace, prepared) };
+            else { self.attempt(id, kind, fetch, &mut trace, prepared) };
         // A cache hit reserves nothing: it is counted in the tier the asset has now.
         let tier = if trace.bytes == 0 { self.tier(id) } else { trace.tier };
         let error = match result {
@@ -1459,7 +1495,7 @@ impl<S: Source> Broker<S> {
             Err(error) => error,
         };
         let error = match (error, trace.stage) {
-            (EXPIRED | DENIED, "permission") => match self.reverify(until) {
+            (EXPIRED | DENIED, "permission") => match self.reverify(fetch) {
                 // Being unable to ask is not proof that the session is gone.
                 Err(lost) if lost != UNSURE && reason(lost).is_none() => lost,
                 _ => error,
@@ -1487,7 +1523,7 @@ impl<S: Source> Broker<S> {
     // A few assets at a time, in the order given.
     fn each(&self, ids: &[u64], until: Instant) {
         if S::BATCH {
-            self.fetch_batch(ids, until, |_, _| {});
+            self.fetch_batch(ids, Fetch { until, wait: true }, |_, _| {});
             return;
         }
         let next = AtomicUsize::new(0);
@@ -1568,7 +1604,7 @@ impl<S: Source> Broker<S> {
         let until = Instant::now() + WINDOW;
         let mut wait = self.pace / 2;
         for last in [false, false, false, true] {
-            match self.retry(until, |_| self.source.check(true)) {
+            match self.retry(Fetch { until, wait: true }, |_| self.source.check(true)) {
                 Err(UNSURE) if !last => std::thread::sleep(wait),
                 Err(UNSURE) => break,
                 other => return other,

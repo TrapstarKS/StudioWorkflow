@@ -87,9 +87,15 @@ impl<S: Source> Broker<S> {
                 break;
             }
             let keys: Vec<_> = group.iter().map(|&(id, _)| id).collect();
-            let mut replies = self.permissions(&keys, until, 1);
+            let fetch = super::Fetch { until, wait: false };
+            let mut replies = self.permissions(&keys, fetch);
             for &(id, previous) in group {
-                let answer = replies.remove(&id).unwrap_or_else(|| self.granted(id, self.expected(id), until));
+                let answer = match replies.remove(&id) {
+                    Some(super::batch::Row::Result(answer)) => answer,
+                    Some(super::batch::Row::InPlace(place)) =>
+                        self.granted_in_place(id, self.expected(id), place, fetch),
+                    None => self.granted(id, self.expected(id), fetch),
+                };
                 let result = answer.and_then(|reply| self.source.check(false).map(|()| reply));
                 if let Err(error) = result
                     && error != UNSURE && reason(error).is_none()

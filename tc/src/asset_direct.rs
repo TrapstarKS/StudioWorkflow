@@ -82,7 +82,7 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
             broker.show(&visible);
         }
         let results = Mutex::new(closed());
-        broker.fetch_batch(&ids, deadline, |indices, result| {
+        broker.fetch_batch(&ids, super::Fetch { until: deadline, wait: false }, |indices, result| {
             let bytes: AssetBytes = result.map(Arc::from).map_err(|error| broker.failure(error));
             for &index in indices {
                 let answer = match &bytes {

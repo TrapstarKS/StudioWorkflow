@@ -27,6 +27,7 @@ pub(in super::super) struct Network {
     dir: Option<Arc<Directory>>,
     next: AtomicUsize,
     pause: Mutex<Instant>,
+    consecutive: AtomicUsize,
     pub(in super::super) limited: AtomicUsize,
 }
 
@@ -51,7 +52,7 @@ impl Network {
     pub(super) fn new(dir: Option<Arc<Directory>>) -> Self {
         Self {
             dir, next: AtomicUsize::new(std::process::id() as usize / 4),
-            pause: Mutex::new(Instant::now()), limited: AtomicUsize::new(0),
+            pause: Mutex::new(Instant::now()), limited: AtomicUsize::new(0), consecutive: AtomicUsize::new(0),
         }
     }
 
@@ -108,9 +109,18 @@ impl Network {
         *next = (*next).max(Instant::now() + delay);
     }
 
-    pub(in super::super) fn throttle(&self, delay: Duration, until: Instant) -> Checked<()> {
+    pub(in super::super) fn success(&self) {
+        self.consecutive.store(0, Ordering::Relaxed);
+    }
+
+    fn backoff(&self, pace: Duration) -> Duration {
+        let streak = self.consecutive.fetch_add(1, Ordering::Relaxed).min(4);
+        (pace * (1u32 << streak)).min(MAX_PAUSE)
+    }
+
+    pub(in super::super) fn throttle(&self, pace: Duration, until: Instant) -> Checked<()> {
         self.limited.fetch_add(1, Ordering::Relaxed);
-        let delay = delay.min(MAX_PAUSE);
+        let delay = self.backoff(pace);
         self.defer(delay);
         let Some(dir) = &self.dir else { return Ok(()) };
         let _guard = lock(dir, &dir.path.join("http.lock"), until, Duration::from_millis(500))?.ok_or(BUSY)?;
@@ -127,5 +137,16 @@ impl Network {
         drop(file);
         dir.replace(&tmp, &dir.path.join("http.pause")).map_err(|_| IO)
     }
+}
+
+#[test]
+fn consecutive_service_limits_back_off_across_calls_until_success() {
+    let network = Network::new(None);
+    let pace = Duration::from_secs(1);
+    for factor in [1, 2, 4, 8, 16, 16] {
+        assert_eq!(network.backoff(pace), pace * factor);
+    }
+    network.success();
+    assert_eq!(network.backoff(pace), pace);
 }
 
