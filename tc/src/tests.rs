@@ -430,6 +430,7 @@ mod observer {
     use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
     use kiu_net::client::Client;
     use kiu_net::drafts::DraftStore;
+    use kiu_net::guard::StudioLook;
     use kiu_net::live::{JoinStage, LiveEdit, LiveEvent, LiveSession, Mode};
     use kiu_net::replicator::{PropValue as P, RepOp};
     use serde_json::{Value, json};
@@ -576,21 +577,220 @@ mod observer {
         let mut open = kiu_net::guard::OpenInStudio::default();
         open.places.insert(21);
         open.universes.insert(10);
-        assert!(crate::place_in_studio(&health, "main", 10, 20, || open.clone()));
-        assert!(!crate::place_in_studio(&health, "main", 11, 20, || open));
+        assert_eq!(crate::place_in_studio(&health, "main", 10, 20, || open.clone()), StudioLook::Open);
+        assert_eq!(crate::place_in_studio(&health, "main", 11, 20, || open), StudioLook::Free);
     }
 
     #[test]
     fn a_studio_opened_after_the_bridge_reply_vetoes_the_ticket() {
         let health = other_place_report();
         let mut open = kiu_net::guard::OpenInStudio::default();
-        assert!(!crate::place_in_studio(&health, "main", 10, 20, || open.clone()));
+        assert_eq!(crate::place_in_studio(&health, "main", 10, 20, || open.clone()), StudioLook::Free);
         open.places.insert(20);
-        assert!(crate::place_in_studio(&health, "main", 10, 20, || open));
+        assert_eq!(crate::place_in_studio(&health, "main", 10, 20, || open), StudioLook::Open);
+    }
+
+    #[test]
+    fn a_different_place_report_cannot_clear_a_blocked_join_or_change_its_reason() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-verdict-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let health = other_place_report();
+        for (answer, code, state, reason) in [
+            (StudioLook::Unknown, 5, "exited", "studio_unidentified"),
+            (StudioLook::Open, 4, "studio-open", "studio_open"),
+        ] {
+            let mut status = crate::Status::new(&root, "test", 20, false);
+            let verdict = crate::studio_verdict(&health, "main", 20, || answer);
+            assert_eq!(verdict, answer);
+            assert_eq!(status.finish_if_studio_blocks(verdict), Some(code));
+            assert_eq!(status.value["state"], state);
+            assert_eq!(status.value["exit_reason"], reason);
+            assert_eq!(status.value["exit_code"], code);
+        }
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let free = crate::studio_verdict(&health, "main", 20, || StudioLook::Free);
+        assert_eq!(status.finish_if_studio_blocks(free), None);
+    }
+
+    /// Answers each look in turn, starting with `spent` of the wait already used.
+    fn settle(tag: &str, spent: Duration, looks: &[StudioLook]) -> (StudioLook, usize, Duration, Value) {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let answers = looks.to_vec();
+        let checks = crate::StudioChecks::new(root.join("stop"), move || answers[count.fetch_add(1, Ordering::Relaxed)]);
+        let start = Instant::now();
+        if !spent.is_zero() {
+            let mut doubt = checks.doubt.lock().unwrap();
+            doubt.spent = spent;
+            doubt.begin(start);
+        }
+        let found = crate::settle(&checks, &mut status);
+        (found, asked.load(Ordering::Relaxed), spent + start.elapsed(), status.value.clone())
+    }
+
+    #[test]
+    fn a_studio_that_gets_identified_lets_the_join_go_on() {
+        let (found, asked, doubt, status) = settle("doubt-clears", Duration::ZERO, &[StudioLook::Unknown, StudioLook::Free]);
+        assert_eq!((found, asked), (StudioLook::Free, 2));
+        assert!(doubt >= crate::STUDIO_LOOK && doubt < crate::STUDIO_DOUBT);
+        assert_eq!(status["state"], "joining");
+        assert!(status["last_error"].is_null(), "the reason to wait is over");
+        assert_eq!(settle("doubt-opens", Duration::ZERO, &[StudioLook::Unknown, StudioLook::Open]).0, StudioLook::Open);
+    }
+
+    #[test]
+    fn the_wait_for_an_unidentified_studio_ends_without_freeing_the_place() {
+        let spent = crate::STUDIO_DOUBT - Duration::from_millis(500);
+        let (found, asked, doubt, status) = settle("doubt-ends", spent, &[StudioLook::Unknown; 3]);
+        assert_eq!((found, asked), (StudioLook::Unknown, 1));
+        assert!(doubt >= crate::STUDIO_DOUBT);
+        assert_eq!(status["last_error"], "studio_unidentified");
+        let (found, asked, _, _) = settle("doubt-spent", crate::STUDIO_DOUBT, &[StudioLook::Free]);
+        assert_eq!((found, asked), (StudioLook::Unknown, 0));
+    }
+
+    #[test]
+    fn a_stalled_final_check_cannot_outlive_the_first_doubt_or_use_a_late_answer() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-slow-look-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut calls = 0;
+        let checks = crate::StudioChecks::new(root.join("stop"), move || {
+            calls += 1;
+            if calls == 1 {
+                return StudioLook::Free;
+            }
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            StudioLook::Free
+        });
+        assert_eq!(checks.look(), StudioLook::Free);
+        assert!(checks.doubt.lock().unwrap().until().is_none());
+        let last = checks.clone();
+        let until = Instant::now() + Duration::from_millis(150);
+        checks.doubt.lock().unwrap().begin(until - crate::STUDIO_DOUBT);
+        assert_eq!(last.look(), StudioLook::Unknown);
+        assert!(Instant::now() >= until);
+        assert!(until.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        assert_eq!(checks.look(), StudioLook::Unknown);
+        assert_eq!(checks.doubt.lock().unwrap().until(), Some(until));
+    }
+
+    #[test]
+    fn a_final_lookup_timeout_before_the_callback_spends_the_same_budget() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-no-look-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Open);
+        checks.guarded = false;
+        assert_eq!(checks.look(), StudioLook::Free);
+        let timeout = || crate::ended(kiu_net::live::STUDIO_LOOKUP_TIMEOUT);
+        assert!(matches!(timeout(), crate::Ended::StudioUnknown));
+        checks.finish_attempt(&Err(timeout()));
+        let deadline = checks.doubt.lock().unwrap().until().unwrap();
+        checks.finish_attempt(&Err(timeout()));
+        assert_eq!(checks.doubt.lock().unwrap().until(), Some(deadline));
+        assert_eq!(checks.look(), StudioLook::Open);
+        let refusal = crate::Refusal::default();
+        refusal.gives_up(StudioLook::Open);
+        assert!(matches!(refusal.explain(timeout()), crate::Ended::StudioOpen));
+    }
+
+    #[test]
+    fn a_clear_studio_stops_spending_time_during_a_long_join() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-slow-join-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut first = true;
+        let checks = crate::StudioChecks::new(root.join("stop"), move || {
+            if std::mem::take(&mut first) { StudioLook::Unknown } else { StudioLook::Free }
+        });
+        assert_eq!(checks.look(), StudioLook::Unknown);
+        let previous_limit = checks.doubt.lock().unwrap().until().unwrap();
+        assert_eq!(checks.look(), StudioLook::Free);
+        assert!(!checks.doubt.lock().unwrap().expired(previous_limit + Duration::from_secs(45)));
+        let mut looks = 0;
+        let (end, _) = enter_with_doubt("slow-resolved", &[JoinStage::Connecting], &checks.doubt, |server| {
+            looks += 1;
+            if looks == 1 {
+                server.send(LiveEvent::Stage(JoinStage::Handshake)).unwrap();
+            }
+            looks == 2
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn a_resolved_doubt_does_not_shorten_a_network_retry() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-network-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Free);
+        checks.doubt.lock().unwrap().begin(Instant::now() - Duration::from_secs(3));
+        assert_eq!(checks.look(), StudioLook::Free);
+        checks.finish_attempt(&Err(crate::Ended::Lost("session_lost")));
+        let next = Instant::now() + Duration::from_secs(60);
+        assert_eq!(checks.limit(next), next);
+        assert!(checks.doubt.lock().unwrap().spent >= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn two_periods_of_doubt_share_twenty_seconds_across_attempts() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-sum-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let mut checks = crate::StudioChecks::new(root.join("stop"), || StudioLook::Free);
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let now = Instant::now();
+        {
+            let mut doubt = checks.doubt.lock().unwrap();
+            doubt.begin(now - Duration::from_secs(80));
+            doubt.clear(now - Duration::from_secs(68));
+            assert!(!doubt.expired(now - Duration::from_secs(9)));
+            doubt.begin(now - Duration::from_secs(8));
+            assert_eq!(doubt.until(), Some(now));
+        }
+        checks.finish_attempt(&Err(crate::Ended::StudioUnknown));
+        assert_eq!(crate::settle(&checks, &mut status), StudioLook::Unknown);
+    }
+
+    #[test]
+    fn a_stop_during_a_lookup_disallows_even_a_free_answer() {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-stop-look-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let stop = root.join("stop");
+        let checks = crate::StudioChecks::new(stop.clone(), move || {
+            std::fs::write(&stop, b"stop").unwrap();
+            StudioLook::Free
+        });
+        assert_eq!(checks.look(), StudioLook::Unknown);
+        assert!(checks.stop.exists());
+        assert_eq!(checks.look(), StudioLook::Unknown);
+    }
+
+    #[test]
+    fn a_join_given_up_for_doubt_is_told_from_a_studio_that_has_the_place() {
+        let explained = |looks: &[StudioLook], end: crate::Ended| {
+            let refusal = crate::Refusal::default();
+            for look in looks {
+                assert_eq!(refusal.gives_up(*look), *look != StudioLook::Free);
+            }
+            refusal.explain(end)
+        };
+        assert!(matches!(explained(&[StudioLook::Free, StudioLook::Unknown], crate::Ended::StudioOpen), crate::Ended::StudioUnknown));
+        assert!(matches!(explained(&[StudioLook::Unknown, StudioLook::Open], crate::Ended::StudioOpen), crate::Ended::StudioOpen));
+        // A refusal without an inconclusive check keeps its original reason.
+        assert!(matches!(explained(&[StudioLook::Free], crate::Ended::StudioOpen), crate::Ended::StudioOpen));
+        assert!(matches!(explained(&[StudioLook::Unknown], crate::Ended::Lost("session_lost")), crate::Ended::Lost("session_lost")));
     }
 
     /// Plays the part of Roblox while the observer tries to get in. `studio_open` answers each look.
-    fn enter(tag: &str, stages: &[JoinStage], mut studio_open: impl FnMut(&SyncSender<LiveEvent>) -> bool) -> (Option<crate::Ended>, bool) {
+    fn enter(tag: &str, stages: &[JoinStage], studio_open: impl FnMut(&SyncSender<LiveEvent>) -> bool) -> (Option<crate::Ended>, bool) {
+        enter_with_doubt(tag, stages, &Mutex::default(), studio_open)
+    }
+
+    fn enter_with_doubt(tag: &str, stages: &[JoinStage], doubt: &Mutex<crate::Doubt>,
+                        mut studio_open: impl FnMut(&SyncSender<LiveEvent>) -> bool) -> (Option<crate::Ended>, bool) {
         let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id())));
         std::fs::create_dir_all(&*root).unwrap();
         let (session, server, _edits) = LiveSession::mock(Mode::Edit, 9);
@@ -599,7 +799,7 @@ mod observer {
             server.send(LiveEvent::Stage(*stage)).unwrap();
         }
         let mut status = crate::Status::new(&root, "test", 20, false);
-        let end = crate::enter(client, &mut status, &root.join("stop"), &mut || studio_open(&server)).err();
+        let end = crate::enter(client, &mut status, &root.join("stop"), doubt, &mut || studio_open(&server)).err();
         (end, server.send(LiveEvent::Ready).is_err())
     }
 

@@ -1484,7 +1484,7 @@ def connect_locked(game, a):
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
-    owner = edit_owner.read(game, place, observer=current)
+    owner = edit_owner.read(game, place, observer=current, for_connect=True)
     if owner.source == edit_owner.PLUGIN and not owner.vacant:
         if current["state"] in LIVE_STATES:
             raise ToolError(edit_owner.WAIT)
@@ -1531,7 +1531,7 @@ def connect_locked(game, a):
     started_bridge = game.ensure_bridge()
     # Another session can join during a slow rebuild or bridge startup.
     ensure_observer_start(game, place, current)
-    latest = edit_owner.read(game, place, observer=current)
+    latest = edit_owner.read(game, place, observer=current, for_connect=True)
     if CALLS.gave_up():
         raise ToolError("Connection cancelled.")
     if latest.ready and latest.source == edit_owner.PLUGIN:
@@ -1554,7 +1554,7 @@ def connect_locked(game, a):
             possible_studio = studio.studio_pids(place_id, title)
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             raise ToolError("Cannot verify Studio for this place. " + edit_owner.WAIT) from error
-        final = edit_owner.read(game, place, observer=current)
+        final = edit_owner.read(game, place, observer=current, for_connect=True)
         if final.ready and final.source == edit_owner.PLUGIN:
             return plugin_connection(game, place, started_bridge)
         if (possible_studio or final != owner or CALLS.gave_up() or observer_stamp(status_path) != stamp
@@ -1584,6 +1584,9 @@ def connect_locked(game, a):
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
             hint = {4: "Roblox Studio may have this place or another place in its universe open. " + edit_owner.WAIT,
+                    5: "An open Studio could not be identified in time, so the observer did not join. Leave Studio "
+                       "running and keep editing Files/; play_test with source=\"saved\" still works. Call connect again "
+                       "after that Studio opens a place or closes. Do not retry in a loop.",
                     2: f"Configuration error; see {log_file}"}.get(code, f"See {log_file}")
             raise ToolError(f"Team Create observer exited with code {code}. {hint}".strip())
         if CALLS.gave_up():

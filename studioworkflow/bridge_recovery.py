@@ -5,7 +5,8 @@ many Studios are open. Without that proof the older rule applies: one Studio on 
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -42,8 +43,7 @@ def windows_pids(*names):
 
 
 LOADED_TITLE = " - Roblox Studio"
-HOME_SECONDS = 60  # a start page unchanged for this long is not opening a place
-IDENTIFY_SECONDS = HOME_SECONDS + 30  # allow one more check at maximum backoff
+IDENTIFY_SECONDS = 90
 TITLE_SECONDS = 60
 
 
@@ -157,9 +157,13 @@ def _owner(record):
     return tuple(record.get(key) for key in ("session", "epoch", "pid", "started", "mode", "exe", "place_id"))
 
 
-def _terminal(record):
+HANDOFFS = (("studio-open", "studio_open", 4), ("handed-over-to-studio", "duplicate_login", 3))
+UNIDENTIFIED = "exited", "studio_unidentified", 5
+
+
+def _terminal(record, outcomes=HANDOFFS):
     outcome = record.get("state"), record.get("exit_reason"), record.get("exit_code")
-    if (outcome not in (("studio-open", "studio_open", 4), ("handed-over-to-studio", "duplicate_login", 3))
+    if (outcome not in outcomes
             or type(record.get("exit_code")) is not int
             or type(record.get("ended")) not in (int, float)
             or not record["started"] <= record["ended"] <= time.time()):
@@ -222,6 +226,7 @@ class _Joining:
     child: subprocess.Popen
     started: float
     mode: str
+    plugin: str | None = None
 
 
 @dataclass
@@ -257,7 +262,45 @@ class _Bound:
     gone_at: float | None = None
     next_check: float = 0
     identify_by: float | None = None
-    homes: dict = field(default_factory=dict)
+
+    def save(self, db, place, *, decision=None, deadline=None):
+        """Only the current plugin can consume its attempt. A fresh snapshot can replace the sessions row."""
+        expires = time.time() + (deadline - time.monotonic()) if deadline is not None else None
+        changed = db.execute("""
+            INSERT INTO studio_recovery(place,session,client_pid,client_started,identify_by,expires,decision)
+            SELECT place,session,client_pid,client_started,?,?,? FROM sessions
+            WHERE place=? AND session=? AND client_pid=? AND client_started=?
+            ON CONFLICT(place) DO UPDATE SET
+                session=excluded.session, client_pid=excluded.client_pid, client_started=excluded.client_started,
+                identify_by=excluded.identify_by, expires=excluded.expires, decision=excluded.decision,
+                child=CASE WHEN excluded.decision='launched' THEN NULL ELSE studio_recovery.child END
+            WHERE studio_recovery.session<>excluded.session OR studio_recovery.decision IS NULL
+        """, (deadline, expires, decision, place, self.session, self.pid, self.started))
+        if changed.rowcount != 1:
+            raise ValueError("Recovery generation changed")
+
+    def deadline(self, ws, place, until):
+        if self.identify_by != until:
+            with ws.connect() as db:
+                self.save(db, place, deadline=until)
+            self.identify_by = until
+
+    def restore(self, ws, place):
+        with ws.connect() as db:
+            saved = db.execute("SELECT * FROM studio_recovery WHERE place=? AND session=?",
+                               (place, self.session)).fetchone()
+        if not saved:
+            return None
+        if (saved["client_pid"], saved["client_started"]) != (self.pid, self.started):
+            return "identity_changed"
+        if saved["decision"] is not None:
+            return saved["decision"]
+        if saved["identify_by"] is not None:
+            # A reboot can reset the monotonic clock. Neither clock may extend the original budget.
+            now = time.monotonic()
+            remaining = min(saved["identify_by"] - now, saved["expires"] - time.time())
+            self.identify_by = now + (remaining if 0 < remaining <= IDENTIFY_SECONDS else 0)
+        return None
 
 
 def _timely(watch, terminal):
@@ -275,7 +318,6 @@ class Recovery:
         self.consumed = set()
         self.bound = {}
         self.dropped = {}
-        self.spawned = {}
         self.leased = {}
         self.started_at = time.time()
 
@@ -302,8 +344,13 @@ class Recovery:
             current["next_check_monotonic"] = time.monotonic() + delay
         status[place] = current
 
-    def _drop(self, place, bound, reason=None):
+    def _drop(self, place, bound, reason=None, *, db=None):
         """No further attempt for this plugin session."""
+        if db is None:
+            with self.workspace.connect() as connection:
+                return self._drop(place, bound, reason, db=connection)
+        bound.save(db, place, decision=reason or "closed")
+        db.commit()
         self.bound.pop(place, None)
         self.dropped[place] = bound.session
         if reason:
@@ -481,6 +528,26 @@ class Recovery:
                                       heartbeat=proof["heartbeat"], terminal=terminal)
         self._report(place, "monitoring")
 
+    def _child_exit(self, place, joining, code):
+        if joining.plugin is None:
+            return
+        ws = self.workspace
+        proof = None
+        try:
+            item = _observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+            if item:
+                record = item[2]
+                if (record["pid"] == joining.child.pid and record["session"].endswith("-s0")
+                        and record.get("mode") == joining.mode and record.get("exit_code") == code
+                        and joining.started <= record["started"]):
+                    proof = json.dumps((_owner(record), _terminal(record, (*HANDOFFS, UNIDENTIFIED))))
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+        with ws.connect() as db:
+            db.execute("""UPDATE studio_recovery SET decision=?, child=?
+                          WHERE place=? AND session=? AND decision='launched'""",
+                       ("exit5" if code == UNIDENTIFIED[2] else "exited", proof, place, joining.plugin))
+
     def _tick(self, place):
         ws = self.workspace
         reported = ws.reconnect_status.get(place, {})
@@ -490,9 +557,15 @@ class Recovery:
                 ws.reconnect_status.pop(place, None)
         joining = self.joining.get(place)
         if joining and joining.child.poll() is not None:
+            code = joining.child.returncode
+            self._child_exit(place, joining, code)
             self.joining.pop(place)
-            self.spawned[place] = joining.child.pid
-            self._report(place, "exited", exit_code=joining.child.returncode)
+            if code == UNIDENTIFIED[2]:
+                # The observer waited for the same answer this bridge did, so both end in the same way.
+                self._report(place, "unverified", reason="studio_identification_timeout", exit_code=code,
+                             action="Check Studio and observer status.")
+            else:
+                self._report(place, "exited", exit_code=code)
         row = _session(ws, place)
         # A request can commit while opening the read connection.
         now = time.time()
@@ -591,7 +664,7 @@ class Recovery:
     def _wait_identity(self, place, bound, state, reason, delay):
         now = time.monotonic()
         if bound.identify_by is None:
-            bound.identify_by = now + IDENTIFY_SECONDS
+            bound.deadline(self.workspace, place, now + IDENTIFY_SECONDS)
         delay = min(delay, bound.identify_by - now)
         if delay <= 0:
             return self._drop(place, bound, "studio_identification_timeout")
@@ -608,16 +681,28 @@ class Recovery:
             for known in (self.watches, self.suspended, self.previous):
                 known.pop(place, None)
             self.consumed.add(place)
-            bound = self.bound[place] = _Bound(session, pid, started, row["last_snapshot"] or row["heartbeat"] or now)
+            bound = _Bound(session, pid, started, row["last_snapshot"] or row["heartbeat"] or now)
+            decision = bound.restore(ws, place)
+            if decision is not None:
+                self.bound.pop(place, None)
+                self.dropped[place] = session
+                if decision in ("exit5", "studio_identification_timeout"):
+                    details = {"exit_code": 5} if decision == "exit5" else {}
+                    self._report(place, "unverified", reason="studio_identification_timeout",
+                                 action="Check Studio and observer status.", **details)
+                else:
+                    self._report(place, "unverified", reason="attempt_ended", action="Check Studio and observer status.")
+                return
+            self.bound[place] = bound
             if (ws.state / f"tc-{place}.json").is_file():
                 self._report(place, "monitoring")
             else:
                 ws.reconnect_status.pop(place, None)
         if row["heartbeat"] and now - row["heartbeat"] < 3:
             if bound.silent is not None or bound.gone is not None or bound.identify_by is not None:
-                bound.silent = bound.gone = bound.gone_at = bound.identify_by = None
+                bound.deadline(ws, place, None)
+                bound.silent = bound.gone = bound.gone_at = None
                 bound.next_check = 0
-                bound.homes.clear()
                 self._wait(place, "monitoring")
             return self._read_title(bound)
         if bound.identify_by is not None and time.monotonic() >= bound.identify_by:
@@ -645,7 +730,7 @@ class Recovery:
                     if not bound.title or titles != [bound.title]:
                         return self._wait_identity(place, bound, "verifying_exit", "studio_running",
                                                    min(5, 0.4 + elapsed))
-                    bound.identify_by = None
+                    bound.deadline(ws, place, None)
                     bound.title_at = time.monotonic() + TITLE_SECONDS
                 self._wait(place, "verifying_exit", "studio_running", 0.4 + elapsed if elapsed < 5 else None)
             return
@@ -658,7 +743,7 @@ class Recovery:
             if waiting[1] in ("unidentified_studio", "unreadable_studio"):
                 return self._wait_identity(place, bound, *waiting, delay)
             if waiting[1] == "place_open_in_another_studio":
-                bound.identify_by = None
+                bound.deadline(ws, place, None)
             bound.next_check = time.monotonic() + delay
             self._wait(place, *waiting, delay)
 
@@ -688,7 +773,6 @@ class Recovery:
         pids = _studios()
         titles = _titles(pids)
         own_title = bound.title or studio._cached_title(ws, place_id)
-        homes = {}
         reason = None
         for pid in sorted(pids):
             identity = _identity(pid)
@@ -703,13 +787,8 @@ class Recovery:
                     reason = "place_open_in_another_studio"
                 continue
             elsewhere = _elsewhere(titles.get(pid, []), _launch_places(pid), place_id, own_title)
-            if elsewhere is None:
-                key = pid, identity[1]
-                homes[key] = bound.homes.get(key, time.monotonic())
-                elsewhere = time.monotonic() - homes[key] >= HOME_SECONDS
             if not elsewhere:
                 reason = reason or "unidentified_studio"
-        bound.homes = homes
         return reason
 
     def _handoff(self, place):
@@ -724,18 +803,26 @@ class Recovery:
         record = item[2]
         if _identity(record["pid"]) is not None and process_matches(record):
             return None, "observer_active"
-        if record["session"].endswith("-s0"):
-            # It never joined. Only the observer this bridge started continues an earlier handoff.
-            proven = record["pid"] == self.spawned.get(place)
-        else:
-            with ws.connect() as db:
+        try:
+            terminal = _terminal(record, (*HANDOFFS, UNIDENTIFIED))
+        except ValueError:
+            return None, "unverified_handoff"
+        with ws.connect() as db:
+            if terminal[0] == UNIDENTIFIED:
+                # Doubt alone cannot transfer ownership. Require a later plugin snapshot for this place.
+                current = _session(ws, place, db)
+                if (not current or current["session"].startswith("tc") or not current["client_pid"]
+                        or not current["client_started"] or current["last_snapshot"] < record["started"]):
+                    return None, "unverified_handoff"
+            if record["session"].endswith("-s0"):
+                # A PID can be reused. Require the same child and its exact terminal record.
+                proof = json.dumps((_owner(record), terminal))
+                proven = db.execute("SELECT 1 FROM studio_recovery WHERE place=? AND child=?",
+                                    (place, proof)).fetchone()
+            else:
                 proven = ws._retired(db, place, record["session"])
         if not proven:
             return None, "no_previous_observer"
-        try:
-            _terminal(record)
-        except ValueError:
-            return None, "unverified_handoff"
         return record, None
 
     def _rejoin(self, place, bound):
@@ -797,7 +884,7 @@ class Recovery:
                     return "verifying_exit", "session_changed"
                 config = read_config(ws.root)
                 if config.get("auto_reconnect", True) is not True:
-                    return self._drop(place, bound, "disabled")
+                    return self._drop(place, bound, "disabled", db=db)
                 if config != ws.config:
                     return "verifying_exit", "config_changed"
                 with ws.busy_activity_lock:
@@ -810,26 +897,28 @@ class Recovery:
                 if reason:
                     return "waiting_other_studio", reason
                 if bound.identify_by is not None and time.monotonic() >= bound.identify_by:
-                    return self._drop(place, bound, "studio_identification_timeout")
+                    return self._drop(place, bound, "studio_identification_timeout", db=db)
                 if row["heartbeat"]:
                     # A crashed Studio never said goodbye, and its session would refuse the observer.
                     ws._end_session(db, place, row)
-                db.commit()
 
                 def verify():
                     if any(key[0] == place for key in ws.active_requests):
                         raise ValueError("Observer request pending")
+                    # Consume before spawn so a crash cannot replay this attempt.
+                    bound.save(db, place, decision="launched")
+                    db.commit()
+                    self.bound.pop(place, None)
+                    self.dropped[place] = bound.session
 
-                # The bound session is dropped only after the start, so a refusal here is tried again.
                 place_id = ws.config["places"][place]["place_id"]
                 self._start(place, executable, record["mode"], operation, guard, stream, absent_at=bound.gone_at,
-                            verify=verify, evidence=(place_id, bound.title or studio._cached_title(ws, place_id)))
-                self.bound.pop(place, None)
-                self.dropped[place] = bound.session
+                            verify=verify, plugin=bound.session,
+                            evidence=(place_id, bound.title or studio._cached_title(ws, place_id)))
             operation.finish({"state": "joining"})
 
     def _start(self, place, executable, mode, operation, guard, stream, *, absent_at, verify=None,
-               evidence=None):
+               evidence=None, plugin=None):
         """Launch the observer. The caller holds the observer lock, the lifecycle record and the index.
         `evidence` lets `published` answer for the process named beside it only, so an observer started by
         anything else keeps its own Studio check."""
@@ -838,21 +927,27 @@ class Recovery:
         command = [executable, "--root", str(ws.root), "--place", place]
         if mode == "read-only":
             command.append("--read-only")
-        operation.verify_record()
-        with ws.busy_activity_lock:
-            if verify is not None:
-                verify()
+
+        def check_guard():
             for stop in (ws.state / f"tc-{place}.stop", ws.state / "supervisor.stop"):
                 if is_link(stop) or stop.exists():
                     raise ValueError("Stop requested")
             if is_link(guard) or not os.path.samestat(guard.stat(), os.fstat(stream.fileno())):
                 raise ValueError("Observer lock changed")
+
+        operation.verify_record()
+        with ws.busy_activity_lock:
+            if plugin is not None:
+                check_guard()
+            if verify is not None:
+                verify()
+            check_guard()
             # The observer acquires the same lock at startup. Keep the lifecycle lock.
             stream.close()
             started = time.time()
             self._report(place, "joining", studio_absent_since=absent_at, started_at=started)
             child = mcp.spawn(command, subprocess.DEVNULL)
-            self.joining[place] = _Joining(child, started, mode)
+            self.joining[place] = _Joining(child, started, mode, plugin)
             self._report(place, "joining", studio_absent_since=absent_at, started_at=started,
                          observer_pid=child.pid, **({"evidence": evidence} if evidence else {}))
 

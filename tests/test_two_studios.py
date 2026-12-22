@@ -364,6 +364,32 @@ class TwoStudios(resume.ResumeCase):
         self.assertEqual(self.recovery.dropped["main"], "plugin-a")
         self.spawn.assert_not_called()
 
+    def restart_recovery(self):
+        self.ws.reconnect_status.clear()
+        self.recovery = recovery.Recovery(self.ws)
+
+    def test_a_bridge_restart_cannot_extend_or_rearm_an_unknown_studio(self):
+        self.game()
+        self.other(place=None)
+        self.launched[18] = {1}
+        self.post("/disconnect")
+        self.quit()
+        self.tick(1)
+        self.assertEqual(self.reconnect()["reason"], "unidentified_studio")
+        with patch.object(recovery, "_leases", return_value=[(None, None, None, {})]), \
+                patch.object(mcp, "process_matches", return_value=True):
+            self.restart_recovery()
+            self.tick(89)
+            self.assertEqual(self.recovery.bound["main"].identify_by, 101 + recovery.IDENTIFY_SECONDS)
+            self.tick(91)
+            self.assert_identification_stopped()
+            self.quit(18)
+            self.restart_recovery()
+            self.tick(200)
+            self.assert_identification_stopped()
+            self.open("plugin-b", 19, 201)
+            self.assertEqual(self.recovery.bound["main"].session, "plugin-b")
+
     def test_an_unknown_window_and_an_unreadable_pid_share_one_deadline(self):
         self.game()
         self.other(place=None)
@@ -445,7 +471,7 @@ class TwoStudios(resume.ResumeCase):
             self.assertIsNone(recovery._elsewhere(["Roblox Studio"], launched, 1, "Main - Roblox Studio"))
         self.assertFalse(recovery._elsewhere(["Other - Roblox Studio"], {2}, 1, None))
 
-    def test_a_start_page_left_alone_stops_blocking(self):
+    def test_a_start_page_requires_new_evidence_even_after_a_minute(self):
         self.game()
         self.other(place=None)
         self.titles[18] = ["Roblox Studio"]
@@ -453,7 +479,11 @@ class TwoStudios(resume.ResumeCase):
         self.quit()
         self.tick(0.1)
         self.assertEqual(self.reconnect()["reason"], "unidentified_studio")
-        self.tick(recovery.HOME_SECONDS + 1)
+        self.tick(61)
+        self.assertEqual(self.reconnect()["reason"], "unidentified_studio")
+        self.spawn.assert_not_called()
+        studio_registry.announce(18, self.now - 100, 2)
+        self.tick(80)
         self.spawn.assert_called_once()
         self.assertIs(self.seen()["studio_elsewhere"], False)
 
@@ -515,6 +545,70 @@ class TwoStudios(resume.ResumeCase):
         self.quit(19)
         self.tick(2.5)
         self.assertEqual(self.spawn.call_count, 2)
+
+    def test_an_observer_that_left_in_doubt_ends_the_attempt_and_not_the_next_one(self):
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        self.tick(0.1)
+        self.spawn.assert_called_once()
+        self.status(pid=43, session="tc2b1234-s0", started=self.now + 0.2, state="exited",
+                    exit_reason="studio_unidentified", exit_code=5, ended=self.now + 1)
+        self.child.returncode = self.child.poll.return_value = 5
+        for offset in (1.5, 60):
+            self.tick(offset)
+            self.assertEqual((self.reconnect()["state"], self.reconnect()["reason"], self.reconnect()["exit_code"]),
+                             ("unverified", "studio_identification_timeout", 5))
+        self.spawn.assert_called_once()
+        self.open("plugin-b", 19, 61)
+        self.tick(61.5)
+        self.assertEqual(self.recovery.bound["main"].session, "plugin-b")
+        self.at(62)
+        self.post("/disconnect")
+        self.quit(19)
+        self.tick(62.5)
+        self.assertEqual(self.spawn.call_count, 2)
+
+    def test_leaving_in_doubt_is_not_a_handoff_to_a_studio_nobody_bound(self):
+        record = dict(state="exited", exit_reason="studio_unidentified", exit_code=5, started=1, ended=2)
+        with self.assertRaises(ValueError):
+            recovery._terminal(record)
+
+    def unidentified_child(self):
+        self.game()
+        self.post("/disconnect")
+        self.quit()
+        self.tick(0.1)
+        self.spawn.assert_called_once()
+        child = dict(pid=43, session="tc2b1234-s0", epoch=0, started=self.now + 0.2, state="exited",
+                     exit_reason="studio_unidentified", exit_code=5, ended=self.now + 1)
+        self.status(**child)
+        self.child.returncode = self.child.poll.return_value = 5
+        self.tick(1.5)
+        self.restart_recovery()
+        self.tick(60)
+        self.assertEqual(self.reconnect()["exit_code"], 5)
+        self.assertEqual(self.reconnect()["reason"], "studio_identification_timeout")
+        self.spawn.assert_called_once()
+        self.open("plugin-b", 19, 61)
+        self.at(62)
+        self.post("/disconnect")
+        self.quit(19)
+        return child
+
+    def test_restart_keeps_the_child_for_a_new_verified_plugin_only(self):
+        with patch.object(recovery, "_leases", return_value=[(None, None, None, {})]), \
+                patch.object(mcp, "process_matches", return_value=True):
+            self.unidentified_child()
+            self.tick(62.5)
+            self.assertEqual(self.spawn.call_count, 2)
+
+    def test_restart_does_not_mistake_a_reused_pid_for_the_child(self):
+        child = self.unidentified_child()
+        self.status(**(child | dict(session="tc2b5678-s0", started=self.now + 2, ended=self.now + 3)))
+        self.tick(62.5)
+        self.assertEqual(self.reconnect()["reason"], "no_previous_observer")
+        self.spawn.assert_called_once()
 
     def test_an_observer_that_is_not_ours_and_never_joined_is_not_continued(self):
         self.game()

@@ -122,6 +122,134 @@ class OwnerTests(unittest.TestCase):
                 self.opened()
         self.assertFalse(self.record.exists())
 
+    def left_in_doubt(self):
+        self.held = False
+        (self.ws.state / "tc-main.observer.lock").touch()
+        now = time.time()
+        record = dict(alias="main", place_id=1, pid=43, lifetime_lock=True, mode="edit",
+                      state="exited", exit_reason="studio_unidentified", exit_code=5,
+                      started=now, ended=now, session="tc2b1234-s0", epoch=0)
+        self.record.write_text(json.dumps(record), encoding="utf-8")
+        return self.enterContext(patch.object(bridge, "_observer_pid_absent", return_value=True))
+
+    def test_new_connect_after_exit_five_rechecks_the_retired_generation(self):
+        self.team()
+        self.ws.receive("/disconnect", dict(place_id=1, session="tc2a1234-s1", epoch=1, mode="Edit",
+                                            protocol_version=3, request_id=str(next(self.requests))))
+        absent = self.left_in_doubt()
+        self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
+        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              patch.object(studio, "studio_pids", return_value=[]) as studios,
+              patch.object(mcp, "spawn") as spawn):
+            absent.return_value = False
+            with self.assertRaises(mcp.ToolError):
+                self.connect(rebuild=False)
+            absent.return_value = True
+            self.held = True
+            with self.assertRaises(mcp.ToolError):
+                self.connect(rebuild=False)
+            self.held = False
+            studios.side_effect = lambda *_: self.update(epoch=2) or []
+            with self.assertRaises(mcp.ToolError):
+                self.connect(rebuild=False)
+            spawn.assert_not_called()
+            self.update(epoch=1)
+            studios.side_effect = None
+            result = self.connect(rebuild=False, timeout=0)
+            self.assertFalse(result["connected"])
+            spawn.assert_called_once()
+            self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
+
+    def test_exit_five_does_not_retire_a_silent_session(self):
+        self.team()
+        self.update(heartbeat=0, complete=0)
+        self.left_in_doubt()
+        with self.assertRaises(mcp.ToolError):
+            self.connect(rebuild=False)
+
+    def test_connect_after_exit_five_reconciles_without_redelivering(self):
+        path = "ReplicatedStorage/Example.luau"
+
+        def post(route, session, **fields):
+            return self.ws.receive(route, dict(place_id=1, session=session, epoch=1, mode="Edit",
+                                               protocol_version=3, request_id=str(next(self.requests)), **fields))
+
+        def inventory(session, source):
+            record = dict(path=path, instance_path="ReplicatedStorage.Example", source=source,
+                          metadata={"instance_id": "one"}, sync_status="Bridge")
+            snapshot_id = session + "-snap1"
+            post("/snapshot/start", session, count=1, snapshot_id=snapshot_id)
+            post("/snapshot/batch", session, scripts=[record], snapshot_id=snapshot_id)
+            post("/snapshot/finish", session, snapshot_id=snapshot_id)
+
+        first, second, third = "tc2a1234-s1", "tc2c1234-s1", "tc2d1234-s1"
+        inventory(first, "return 1\n")
+        local = self.ws.work_file("main", path)
+        bridge.atomic_write(local, "return 2\n")
+        job = self.ws.queue_apply("main", path)["id"]
+        with self.ws.connect() as db:
+            db.execute("""INSERT INTO package_exports(id,place,package_id,state,created)
+                          VALUES('export','main','7','requested',?)""", (time.time(),))
+        delivery = post("/heartbeat", first, package_exports=True)
+        self.assertEqual([item["id"] for item in delivery["operations"]], [job])
+        self.assertEqual([item["id"] for item in delivery["package_exports"]], ["export"])
+        post("/disconnect", first)
+        self.assertEqual(self.ws.operation(job)["state"], "uncertain")
+        self.left_in_doubt()
+        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              patch.object(studio, "studio_pids", return_value=[]),
+              patch.object(mcp, "spawn") as spawn):
+            self.connect(rebuild=False, timeout=0)
+            spawn.assert_called_once()
+        self.assertEqual(self.ws.operation(job)["state"], "uncertain")
+        inventory(second, "return 1\n")
+        following = post("/heartbeat", second, package_exports=True)
+        self.assertEqual(following["operations"], [])
+        self.assertEqual(following["package_exports"], [])
+        self.assertEqual(self.ws.operation(job)["state"], "uncertain")
+        self.assertEqual(bridge.read_text(local), "return 2\n")
+        with self.assertRaises(bridge.ApplyConflict):
+            self.ws.queue_apply("main", path)
+        post("/disconnect", second)
+        inventory(third, "return 2\n")
+        self.assertEqual(post("/heartbeat", third)["operations"], [])
+        self.assertEqual(self.ws.operation(job)["state"], "superseded")
+
+    def test_connect_after_exit_five_accepts_only_a_current_close_without_a_plugin_pid(self):
+        self.snapshot()
+        self.ws.receive("/disconnect", dict(place_id=1, session="plugin-a", epoch=1, mode="Edit",
+                                            protocol_version=3, unloaded=True, request_id=str(next(self.requests))))
+        self.left_in_doubt()
+        marker = bridge.closed_marker(self.ws.state, "main")
+        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              patch.object(studio, "studio_pids", return_value=[]),
+              patch.object(mcp, "spawn") as spawn):
+            for stamp in (time.time() - 3600, time.time() + 3600):
+                marker.write_text(repr(stamp), encoding="ascii")
+                with self.assertRaises(mcp.ToolError):
+                    self.connect(rebuild=False)
+            spawn.assert_not_called()
+            marker.write_text(repr(time.time()), encoding="ascii")
+            self.connect(rebuild=False, timeout=0)
+            spawn.assert_called_once()
+
+    def test_new_connect_after_exit_five_needs_the_bound_studio_to_be_gone(self):
+        self.snapshot()
+        self.update(client_pid=17, client_started=10)
+        self.ws.receive("/disconnect", dict(place_id=1, session="plugin-a", epoch=1, mode="Edit",
+                                            protocol_version=3, unloaded=True, request_id=str(next(self.requests))))
+        self.left_in_doubt()
+        with (patch.object(bridge.Workspace, "_studio_gone", return_value=False) as gone,
+              patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              patch.object(studio, "studio_pids", return_value=[]),
+              patch.object(mcp, "spawn") as spawn):
+            with self.assertRaises(mcp.ToolError):
+                self.connect(rebuild=False)
+            spawn.assert_not_called()
+            gone.return_value = True
+            self.connect(rebuild=False, timeout=0)
+            spawn.assert_called_once()
+
     def test_manual_close_then_recovered_observer_then_reopened_plugin(self):
         self.snapshot()
         self.assertTrue(self.connect()["connected"])
