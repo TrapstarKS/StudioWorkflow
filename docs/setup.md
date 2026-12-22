@@ -57,7 +57,7 @@ An explicit `--place` avoids the optional key prompt. A configured key triggers 
 
 ## Native tools
 
-Both scripts run `python -I -m studioworkflow.prebuilt` inside the setup venv. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.6.1, native setup stops without a matching pin or verified local package. The 1.6.0 ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
+Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.6.1, native setup stops without a matching pin or verified local package. The 1.6.0 ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
 
 | Host | What to expect |
 | --- | --- |
