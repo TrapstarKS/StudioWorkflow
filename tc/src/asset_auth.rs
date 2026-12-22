@@ -5,6 +5,11 @@ mod cache;
 mod select;
 #[path = "asset_kind.rs"]
 mod kind;
+#[path = "asset_batch.rs"]
+mod batch;
+#[cfg(test)]
+#[path = "asset_batch_tests.rs"]
+mod batch_tests;
 
 use kind::{Kind, image_id};
 use kiu_core::Doc;
@@ -605,6 +610,11 @@ fn verify_principal(code: u16, text: &str, principal: u64) -> Checked<()> {
 }
 
 trait Source: Send + Sync {
+    const BATCH: bool = false;
+    fn post(&self, _body: &[u8], _timeout: Duration) -> Checked<(u16, String)> {
+        Err(INVALID)
+    }
+
     /// Whether the Studio account is still the one that started. `verify` asks Roblox.
     fn check(&self, verify: bool) -> Checked<()>;
     /// The experience of `place`, when Roblox says this account edits it: only then does Studio
@@ -660,6 +670,13 @@ impl Studio {
 }
 
 impl Source for Studio {
+    const BATCH: bool = true;
+
+    fn post(&self, body: &[u8], timeout: Duration) -> Checked<(u16, String)> {
+        self.session.post_csrf_with_timeout("https://assetdelivery.roblox.com/v1/assets/batch",
+            "application/json", body, &[], Some(timeout)).map_err(unanswered)
+    }
+
     fn check(&self, verify: bool) -> Checked<()> {
         {
             // Reading the Studio sign-in costs a credential lookup: parallel workers share one.
@@ -815,6 +832,7 @@ struct Grant {
 #[derive(Default)]
 struct Grants {
     ready: Mutex<BTreeMap<u64, Grant>>,
+    individual: AtomicBool,
     active: Mutex<BTreeSet<u64>>,
     changed: Condvar,
     calls: AtomicUsize,
@@ -1140,65 +1158,70 @@ impl<S: Source> Broker<S> {
     // request that names its place, as Studio's own requests do: a refused asset is asked for
     // once more that way. Only the place the host vouches for is named, only after Roblox
     // confirmed that this account edits its experience, and Roblox still decides each asset.
-    fn granted(&self, source: u64, kind: Option<Kind>, until: Instant) -> Checked<(Location, Kind)> {
-        if held(&self.denied).contains(&source) {
-            return Err(DENIED);
+    fn ask(&self, source: u64, kind: Option<Kind>, place: Option<u64>, until: Instant) -> batch::Answer {
+        self.retry(until, |turn| {
+            self.source.check(false)?;
+            let remaining = budget(until)?;
+            self.grants.calls.fetch_add(1, Ordering::Relaxed);
+            let text = self.source.grant(source, remaining, place, turn)?;
+            location(&text, kind)
+        })
+    }
+
+    fn deny(&self, source: u64) {
+        let mut denied = held(&self.denied);
+        if denied.len() < MAX_ASSETS * 2 {
+            denied.insert(source);
         }
-        let ask = |place: Option<u64>| -> Checked<(Location, Kind)> {
-            self.retry(until, |turn| {
-                self.source.check(false)?;
-                let remaining = budget(until)?;
-                self.grants.calls.fetch_add(1, Ordering::Relaxed);
-                let text = self.source.grant(source, remaining, place, turn)?;
-                location(&text, kind)
-            })
-        };
-        let refused = match ask(None) {
-            Err(DENIED) => DENIED,
+    }
+
+    fn granted(&self, source: u64, kind: Option<Kind>, until: Instant) -> batch::Answer {
+        match self.ask(source, kind, None, until) {
+            Err(DENIED) => {}
             other => return other,
-        };
+        }
         let Some(place) = self.vouched(until) else {
             if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
-                let mut denied = held(&self.denied);
-                if denied.len() < MAX_ASSETS * 2 {
-                    denied.insert(source);
-                }
+                self.deny(source);
             }
-            return Err(refused);
+            return Err(DENIED);
         };
         self.contexts[0].fetch_add(1, Ordering::Relaxed);
-        let found = ask(Some(place));
+        let found = self.ask(source, kind, Some(place), until);
         match found {
             Ok(_) => {
                 self.contexts[1].fetch_add(1, Ordering::Relaxed);
             }
-            Err(DENIED) => {
-                let mut denied = held(&self.denied);
-                if denied.len() < MAX_ASSETS * 2 {
-                    denied.insert(source);
-                }
-            }
+            Err(DENIED) => self.deny(source),
             Err(_) => {}
         }
         found
     }
 
-    fn authorized(&self, source: u64, expected: Option<Kind>, until: Instant) -> Checked<(Grant, Option<Location>)> {
+    fn authorized(&self, source: u64, expected: Option<Kind>, until: Instant,
+                  prepared: Option<batch::Answer>) -> Checked<(Grant, Option<Location>)> {
         budget(until)?;
         if let Some(error) = self.fatal() {
             return Err(error);
         }
         self.source.check(false)?;
+        if held(&self.denied).contains(&source) {
+            return Err(DENIED);
+        }
+        if let Some(Err(error)) = prepared {
+            return Err(error);
+        }
         if let Some(grant) = held(&self.grants.ready).remove(&source)
             && grant.expected == expected
         {
             return Ok((grant, None));
         }
-        let (found, delivered) = self.granted(source, expected, until)?;
+        let (found, delivered) = prepared.unwrap_or_else(|| self.granted(source, expected, until))?;
         Ok((Grant { expected, delivered, content: found.content.clone() }, Some(found)))
     }
 
-    fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace) -> Checked<(Vec<u8>, bool)> {
+    fn attempt(&self, id: u64, kind: Option<Kind>, until: Instant, trace: &mut Trace,
+               mut prepared: Option<batch::Answer>) -> Checked<(Vec<u8>, bool)> {
         const EVICTED: &str = "asset_auth: previously granted entry no longer cached";
         let mut all_hits = true;
         let mut expected = kind;
@@ -1207,7 +1230,7 @@ impl<S: Source> Broker<S> {
             trace.stage = "permission";
             trace.kind = expected;
             let _turn = self.grants.enter(source, until)?;
-            let (grant, found) = self.authorized(source, expected, until)?;
+            let (grant, found) = self.authorized(source, expected, until, prepared.take())?;
             let delivered = grant.delivered;
             trace.kind = Some(delivered);
             if delivered.wrapper().is_some() && source != id {
@@ -1302,16 +1325,25 @@ impl<S: Source> Broker<S> {
     }
 
     fn fetch(&self, id: u64, until: Instant) -> Checked<Vec<u8>> {
+        self.fetch_with(id, until, None)
+    }
+
+    fn expected(&self, id: u64) -> Option<Kind> {
+        self.scope.assets.get(&id).copied().or_else(|| engine_pack(id).then_some(Kind::TexturePack))
+    }
+
+    fn fetch_with(&self, id: u64, until: Instant, prepared: Option<batch::Answer>) -> Checked<Vec<u8>> {
         if let Some(error) = self.refusal(id) {
             return Err(error);
         }
         if let Some(error) = self.fatal() {
             return Err(error);
         }
-        let kind = self.scope.assets.get(&id).copied().or_else(|| engine_pack(id).then_some(Kind::TexturePack));
+        let kind = self.expected(id);
         let _flight = Flight::new(&self.flying, id);
         let mut trace = Trace { source: id, kind, stage: "permission", bytes: 0, tier: self.tier(id) };
-        let result = if self.scope.conflicts.contains(&id) { Err(INVALID) } else { self.attempt(id, kind, until, &mut trace) };
+        let result = if self.scope.conflicts.contains(&id) { Err(INVALID) }
+            else { self.attempt(id, kind, until, &mut trace, prepared) };
         // A cache hit reserves nothing: it is counted in the tier the asset has now.
         let tier = if trace.bytes == 0 { self.tier(id) } else { trace.tier };
         let error = match result {
@@ -1350,6 +1382,10 @@ impl<S: Source> Broker<S> {
 
     // A few assets at a time, in the order given.
     fn each(&self, ids: &[u64], until: Instant) {
+        if S::BATCH {
+            self.fetch_batch(ids, until, |_, _| {});
+            return;
+        }
         let next = AtomicUsize::new(0);
         let work = || {
             while self.fatal().is_none() {

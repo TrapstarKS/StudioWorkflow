@@ -1,0 +1,202 @@
+//! One permission per id. Only the validated content name survives a transfer.
+use super::{ATTEMPTS, Broker, Checked, DENIED, INVALID, Kind, LIMITED, Location, NETWORK, SLOW,
+    Source, TIMEOUT, Vouched, WORKERS, budget, held, location, status};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub(super) const WIDTH: usize = 128;
+pub(super) type Answer = Checked<(Location, Kind)>;
+type Answers = BTreeMap<u64, Answer>;
+
+fn body(ids: &[u64], place: Option<u64>, expected: impl Fn(u64) -> Option<Kind>) -> Checked<Vec<u8>> {
+    let requests: Vec<_> = ids.iter().enumerate().map(|(index, id)| {
+        let mut item = json!({"assetId":id,"requestId":index.to_string()});
+        if let Some(kind) = expected(*id) {
+            item["assetType"] = json!(match kind {
+                Kind::Texture => "Image",
+                Kind::TexturePack => "TexturePack",
+                Kind::Sound => "Audio",
+                Kind::Mesh => "Mesh",
+                Kind::Union => "SolidModel",
+                Kind::Animation => "Animation",
+                Kind::FontFamily => "FontFamily",
+                Kind::FontFace => "FontFile",
+                Kind::Shirt => "Shirt",
+                Kind::Pants => "Pants",
+                Kind::TShirt => "TShirt",
+                Kind::Decal => "Decal",
+            });
+        }
+        if let Some(place) = place {
+            item["placeId"] = json!(place);
+        }
+        item
+    }).collect();
+    serde_json::to_vec(&requests).map_err(|_| INVALID)
+}
+
+fn replies(text: &str, ids: &[u64], expected: impl Fn(u64) -> Option<Kind>) -> Option<Answers> {
+    if text.len() > 1024 * 1024 {
+        return None;
+    }
+    let rows = serde_json::from_str::<Vec<Value>>(text).ok()?;
+    let mut indexed = vec![None; ids.len()];
+    let mut ambiguous = vec![false; ids.len()];
+    for row in &rows {
+        let Some(key) = row["requestId"].as_str() else { continue };
+        let Ok(index) = key.parse::<usize>() else { continue };
+        if index >= ids.len() || key != index.to_string() {
+            continue;
+        }
+        if indexed[index].replace(row).is_some() {
+            ambiguous[index] = true;
+        }
+    }
+    let mut answers = Answers::new();
+    for (index, &id) in ids.iter().enumerate() {
+        let Some(row) = indexed[index] else { continue };
+        if ambiguous[index] || row.get("assetId").is_some_and(|value| value.as_u64() != Some(id)) {
+            continue;
+        }
+        if row.get("errors").is_none() && row.get("location").is_none() && row.get("locations").is_none() {
+            continue;
+        }
+        // A refusal, unsafe location or type mismatch is an answer. Never reinterpret it as a miss.
+        answers.insert(id, location(&row.to_string(), expected(id)));
+    }
+    (!answers.is_empty()).then_some(answers)
+}
+
+impl<S: Source> Broker<S> {
+    fn post_once(&self, ids: &[u64], place: Option<u64>, until: Instant) -> Checked<Option<Answers>> {
+        let request = body(ids, place, |id| self.expected(id))?;
+        let _turn = self.store.network.turn(until)?;
+        if let Some(error) = self.fatal() {
+            return Err(error);
+        }
+        self.source.check(false)?;
+        let timeout = budget(until)?;
+        self.grants.calls.fetch_add(1, Ordering::Relaxed);
+        let (code, text) = self.source.post(&request, timeout)?;
+        self.source.check(false)?;
+        budget(until)?;
+        match code {
+            200 => Ok(replies(&text, ids, |id| self.expected(id))),
+            400 | 404 | 405 | 413 | 415 | 422 | 501 => Ok(None),
+            _ => Err(status(code).err().unwrap_or(INVALID)),
+        }
+    }
+
+    // Missing or ambiguous positions go to the individual route. On overload only the affected
+    // positions go back into the batch, with the original deadline and no permit held while idle.
+    fn query(&self, ids: &[u64], place: Option<u64>, until: Instant, attempts: u32) -> Answers {
+        let mut pending = ids.to_vec();
+        let mut answers = Answers::new();
+        for attempt in 0..attempts {
+            if pending.is_empty() || self.grants.individual.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut batch = match self.post_once(&pending, place, until) {
+                Ok(Some(batch)) => batch,
+                Ok(None) => {
+                    self.grants.individual.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(error) => pending.iter().map(|&id| (id, Err(error))).collect(),
+            };
+            let mut limited = false;
+            pending.retain(|id| {
+                let Some(answer) = batch.remove(id) else { return false };
+                limited |= matches!(answer, Err(LIMITED));
+                if matches!(answer, Err(LIMITED | NETWORK | SLOW)) && attempt + 1 < attempts {
+                    return true;
+                }
+                answers.insert(*id, answer);
+                false
+            });
+            if limited {
+                if let Err(error) = self.store.network.throttle(self.pace * (1u32 << attempt), until) {
+                    answers.extend(pending.iter().map(|&id| (id, Err(error))));
+                    break;
+                }
+            } else if !pending.is_empty() {
+                let delay = self.pace.min(Duration::from_millis(100)) * (1u32 << attempt);
+                if delay >= until.saturating_duration_since(Instant::now()) {
+                    answers.extend(pending.iter().map(|&id| (id, Err(TIMEOUT))));
+                    break;
+                }
+                std::thread::sleep(delay);
+            }
+        }
+        answers
+    }
+
+    fn permissions(&self, ids: &[u64], until: Instant, attempts: u32) -> Answers {
+        let mut answers = self.query(ids, None, until, attempts);
+        let refused: Vec<_> = ids.iter().copied().filter(|id| {
+            answers.get(id).is_some_and(|answer| matches!(*answer, Err(DENIED)))
+        }).collect();
+        if refused.is_empty() {
+            return answers;
+        }
+        let Some(place) = self.vouched(until) else {
+            if self.place.is_none() || matches!(*held(&self.vouched), Vouched::Refused) {
+                for id in refused {
+                    self.deny(id);
+                }
+            }
+            return answers;
+        };
+        self.contexts[0].fetch_add(refused.len(), Ordering::Relaxed);
+        let mut context = self.query(&refused, Some(place), until, attempts);
+        for id in refused {
+            let answer = context.remove(&id).unwrap_or_else(|| self.ask(id, self.expected(id), Some(place), until));
+            match answer {
+                Ok(_) => { self.contexts[1].fetch_add(1, Ordering::Relaxed); }
+                Err(DENIED) => self.deny(id),
+                Err(_) => {}
+            }
+            answers.insert(id, answer);
+        }
+        answers
+    }
+
+    /// The receiver gets all original indices of an id together. A seed can discard the bytes
+    /// immediately, while an in-memory consumer can share a single allocation across duplicates.
+    pub(super) fn fetch_batch(&self, ids: &[u64], until: Instant,
+                              receive: impl Fn(&[usize], Checked<Vec<u8>>) + Sync) {
+        let mut order = Vec::new();
+        let mut positions = BTreeMap::<u64, Vec<usize>>::new();
+        for (index, &id) in ids.iter().enumerate() {
+            let indices = positions.entry(id).or_default();
+            if indices.is_empty() {
+                order.push(id);
+            }
+            indices.push(index);
+        }
+        for chunk in order.chunks(WIDTH) {
+            let missing: Vec<_> = chunk.iter().copied().filter(|&id| {
+                self.refusal(id).is_none() && !self.scope.conflicts.contains(&id)
+                    && !held(&self.denied).contains(&id)
+                    && !held(&self.grants.ready).contains_key(&id)
+            }).collect();
+            let prepared = Mutex::new(self.permissions(&missing, until, ATTEMPTS));
+            let next = AtomicUsize::new(0);
+            let work = || {
+                while let Some(&id) = chunk.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let answer = held(&prepared).remove(&id);
+                    receive(&positions[&id], self.fetch_with(id, until, answer));
+                }
+            };
+            std::thread::scope(|threads| {
+                for _ in 1..WORKERS.min(chunk.len()) {
+                    let _ = std::thread::Builder::new().spawn_scoped(threads, &work);
+                }
+                work();
+            });
+        }
+    }
+}
