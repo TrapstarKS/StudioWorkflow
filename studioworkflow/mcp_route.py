@@ -123,7 +123,9 @@ def studio_answer(reply):
             break
         if isinstance(answer, dict) and type(answer.get("ok")) is bool:
             if not answer["ok"]:
-                raise Answered(str(answer.get("error"))[:1000])
+                error = Answered(str(answer.get("error"))[:1000])
+                error.restored = answer.get("restored") is True
+                raise error
             if isinstance(answer.get("result"), dict):
                 return answer["result"]
     raise ValueError("Studio's answer was cut or not understood. Ask for less with path, depth or limit")
@@ -460,9 +462,13 @@ def write(host, game, place, operation, fields):
         reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True)
         left = True
         if other and other in json.dumps(reply, default=str):
-            raise Answered("this window has another place open now")
+            error = Answered("this window has another place open now")
+            error.restored = True
+            raise error
         result = reply if operation == "run" else studio_answer(reply)
     except Answered as error:
+        if not getattr(error, "restored", False):
+            raise unknown(host, game, place, error) from error
         raise host.ToolError(f"Studio: {error}. Nothing was changed.") from error
     except (host.ToolError, RuntimeError, ValueError, OSError) as error:
         if left or getattr(error, "sent", False):

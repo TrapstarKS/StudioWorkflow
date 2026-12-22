@@ -11,6 +11,7 @@ local HIDDEN_PROPERTIES = { Source = true, Attributes = true, AttributesSerializ
 
 local request = HttpService:JSONDecode(REQUEST)
 local segments = {}
+local unchanged = {} -- one check for each thing that this request tried to change
 
 local function fail(message)
     error(message, 0)
@@ -476,10 +477,21 @@ local function planProperty(instance, name, value, cleared)
         revert = function()
             instance[name] = current
         end,
+        restored = function()
+            return instance[name] == current or sameJson(toJson(instance[name]), toJson(current))
+        end,
         holds = function()
             return sameJson(toJson(instance[name]), toJson(planned))
         end,
     }
+end
+
+local function toJsonTable(values)
+    local converted = {}
+    for key, value in values do
+        converted[key] = toJson(value)
+    end
+    return converted
 end
 
 local function planAttributes(instance, values, cleared)
@@ -505,6 +517,9 @@ local function planAttributes(instance, values, cleared)
         end,
         revert = function()
             put(before)
+        end,
+        restored = function()
+            return sameJson(toJsonTable(instance:GetAttributes()), toJsonTable(before))
         end,
         holds = function()
             for key, value in planned do
@@ -544,6 +559,12 @@ local function planTags(instance, tags)
         end,
         revert = function()
             put(before)
+        end,
+        restored = function()
+            local now = instance:GetTags()
+            table.sort(now)
+            table.sort(before)
+            return sameJson(now, before)
         end,
         holds = function()
             for _, tag in tags do
@@ -597,14 +618,17 @@ end
 local function applyPlan(plan)
     local done, changed, unverified = {}, {}, {}
     for _, step in plan do
+        -- A step that fails may have made a part of its change.
+        table.insert(done, step)
+        table.insert(unchanged, step.restored)
         local ok, message = pcall(step.apply)
         if not ok then
             for index = #done, 1, -1 do
                 pcall(done[index].revert)
             end
+            segments = {}
             fail(`{step.name}: {message}`)
         end
-        table.insert(done, step)
     end
     segments = {}
     for _, step in plan do
@@ -642,7 +666,13 @@ function operations.create()
         return created
     end)
     if not done then
-        instance:Destroy()
+        pcall(instance.Destroy, instance)
+        -- What was set on it goes away with it.
+        unchanged = {
+            function()
+                return instance.Parent == nil
+            end,
+        }
         fail(result)
     end
     return result
@@ -654,6 +684,10 @@ function operations.delete()
         fail("services cannot be deleted")
     end
     local path, descendants = pathOf(instance), #instance:GetDescendants()
+    local parent = instance.Parent
+    table.insert(unchanged, function()
+        return instance.Parent == parent
+    end)
     -- Destroy would lock Parent, and Studio's undo could not bring the instance back.
     instance.Parent = nil
     return { deleted = path, descendants = descendants }
@@ -686,5 +720,44 @@ local function answer()
     return result
 end
 
+-- Read after a cancelled recording took its own changes back.
+local function isRestored()
+    segments = {}
+    for _, check in unchanged do
+        local read, same = pcall(check)
+        if not read or not same then
+            return false
+        end
+    end
+    return true
+end
+
+-- JSONEncode refuses text that is not valid UTF-8, which a name or a tag can hold.
+local function clean(value)
+    if type(value) == "string" then
+        if utf8.len(value) then
+            return value
+        end
+        return (value:gsub("[\128-\255]", function(character)
+            return string.format("\\x%02X", character:byte())
+        end))
+    elseif type(value) == "table" then
+        local copy = {}
+        for key, inner in value do
+            copy[clean(key)] = clean(inner)
+        end
+        return copy
+    end
+    return value
+end
+
 local ok, result = pcall(answer)
-return MARK .. HttpService:JSONEncode(if ok then { ok = true, result = result } else { ok = false, error = tostring(result) })
+local reply: any = if ok then { ok = true, result = result }
+    else { ok = false, error = tostring(result), restored = isRestored() }
+local encoded, text = pcall(function()
+    return HttpService:JSONEncode(clean(reply))
+end)
+if not encoded then
+    text = HttpService:JSONEncode({ ok = false, error = "the answer could not be encoded", restored = isRestored() })
+end
+return MARK .. text

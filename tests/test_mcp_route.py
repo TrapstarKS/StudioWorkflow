@@ -335,10 +335,21 @@ class WriteRouteTests(RouteCase):
         self.assertTrue(self.recorded())
 
     def test_a_refusal_says_that_nothing_changed(self):
-        self.game.window.answer = lambda request: {"ok": False, "error": "Size: expected [x, y, z]"}
+        self.game.window.answer = lambda request: {"ok": False, "error": "Size: expected [x, y, z]", "restored": True}
         with self.assertRaisesRegex(mcp.ToolError, "Size: expected.*Nothing was changed"):
             self.call("set_properties", **self.EDIT)
         self.assertFalse(self.recorded())
+
+    def test_an_edit_that_could_not_be_taken_back_never_says_that_nothing_changed(self):
+        for reply in ({"ok": False, "error": "Color: locked", "restored": False}, {"ok": False, "error": "Color: locked"}):
+            with self.subTest(reply=reply):
+                self.game.window.answer = lambda request: reply
+                with self.assertRaises(mcp.ToolError) as raised:
+                    self.call("set_properties", **self.EDIT)
+                self.assertEqual(raised.exception.details["code"], "delivery_unknown")
+                self.assertIn("Color: locked", str(raised.exception))
+                self.assertNotIn("Nothing was changed", str(raised.exception))
+        self.assertTrue(self.recorded())
 
     def test_nothing_leaves_without_an_editor_or_while_one_is_changing(self):
         cases = ((CLOSED, False, "No editor has this place open"),
