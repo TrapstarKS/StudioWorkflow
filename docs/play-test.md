@@ -178,7 +178,7 @@ For a Part or Model already in the file, this call frames it in Edit.
 
 An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. The wait covers only what the camera sees: `missing.outside_view` counts what still loads elsewhere and does not fail the picture. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
 
-`missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`.
+`missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`, except those of a `BillboardGui` or `SurfaceGui`, which are listed here.
 
 - A row has `kind` (`image`, `font` or `video`), the content `asked` for, the `screen`, the object in `where` and the `reason`. `drawn` names what takes its place, when something does. `others` counts the other objects asking for the same.
 - `asked` keeps only public content addresses: asset ids, the documented `rbxthumb://` fields and `rbxasset://` files. `(other text omitted)` marks an address with more in it. `a web address` and `(redacted)` stand for text a report does not repeat, names in `screen` and `where` included. The object itself has the original.
