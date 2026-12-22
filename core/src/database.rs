@@ -68,12 +68,11 @@ pub fn handle(db: &mut Connection, init: &Value, dependencies: bool, request: &V
     let p = &request["payload"];
     match request["action"].as_str() {
         Some(endpoint @ ("/heartbeat" | "/snapshot/batch")) => observe(db, init, dependencies, endpoint, p),
-        Some("/console") => console(db, init, p).map(Some),
         _ => Ok(None),
     }
 }
 
-fn console(db: &mut Connection, init: &Value, payload: &Value) -> Result<Reply> {
+pub fn console(db: &mut Connection, init: &Value, payload: &Value) -> Result<Reply> {
     let Some(place) = alias(init, &payload["place_id"]) else {
         return Ok(error(400, "Place is not allowlisted"));
     };
@@ -137,7 +136,8 @@ fn observe(db: &mut Connection, init: &Value, dependencies: bool, endpoint: &str
         alias(init, &p["place_id"]), p["session"].as_str(), p["request_id"].as_str(),
         p["epoch"].as_i64(), request_hash(endpoint, p)
     ) else { return Ok(None) };
-    if p["protocol_version"] != 3 || p["mode"] != "Edit" || epoch < 0
+    if p["protocol_version"] != 3 || init["minimum_observer_protocol"].as_u64().is_some_and(|n| n > 3)
+        || p["mode"] != "Edit" || epoch < 0 || p.get("capabilities").is_some()
         || !(1..=100).contains(&session.chars().count()) || !(1..=100).contains(&id.chars().count())
         || p["snapshot_incomplete"] == true || p.get("plugin_transport_error").is_some()
         || p.get("operation_limit").is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=16).contains(&n)))
@@ -243,10 +243,9 @@ fn delivery(tx: &Connection, p: &Value, place: &str, session: &str, epoch: i64,
                 params![place, path, job["baseline"].as_str(), job["instance_id"].as_str()], |r| r.get(0),
             )?;
             if !eligible {
-                let detail = json!({"write_attempted":false,"message":"Script identity or baseline changed"});
-                tx.execute("UPDATE operations SET state='rejected',completed_at=?,result=?
-                    WHERE id=? AND state='queued'", params![time, detail.to_string(), job["id"].as_str()])?;
-            } else if tx.execute("UPDATE operations SET state='delivered',delivered_at=?1,activity_at=?1
+                return Ok(None);
+            }
+            if tx.execute("UPDATE operations SET state='delivered',delivered_at=?1,activity_at=?1
                 WHERE id=?2 AND state='queued'", params![time, job["id"].as_str()])? != 1 {
                 return Ok(None);
             } else {

@@ -1,0 +1,215 @@
+//! Private, per-user control socket. No bridge route can register a workspace.
+use crate::helper::Pool;
+use crate::{bridge, Options, Result};
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Semaphore};
+use tokio::time::{timeout, Instant};
+
+type Signature = Hmac<Sha256>;
+const MAX_CONTROL: usize = 8 * 1024 * 1024;
+
+pub struct Registration {
+    pub init: Value,
+    pub ready: oneshot::Sender<()>,
+}
+
+pub fn acquire(path: &Path) -> io::Result<File> {
+    if path.is_symlink() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let lock = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
+fn publish(path: &Path, data: &str) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = file.write_all(data.as_bytes());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn heartbeat(state: &Path, running: bool) {
+    let record = json!({
+        "at":crate::database::now(),"pid":std::process::id(),"core":"rust",
+        "state":if running {"running"} else {"stopped"}
+    });
+    let _ = publish(&state.join("supervisor.heartbeat"), &record.to_string());
+}
+
+pub fn stopping(state: &Path, installation: &str) -> bool {
+    let stop = state.join("supervisor.stop");
+    if !stop.exists() || stop.is_symlink() {
+        return false;
+    }
+    let Ok(_guard) = acquire(&state.join("supervisor.stop.lock")) else { return false };
+    if fs::metadata(&stop).is_ok_and(|m| m.len() == installation.len() as u64)
+        && fs::read_to_string(&stop).is_ok_and(|s| s == installation)
+    {
+        let _ = fs::remove_file(stop);
+        return true;
+    }
+    false
+}
+
+struct Daemon {
+    key: Vec<u8>,
+    opts: Options,
+    pool: Pool,
+    workspaces: Arc<AtomicUsize>,
+    slots: Arc<Semaphore>,
+}
+
+struct Reservation(Arc<AtomicUsize>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Daemon {
+    async fn register(&self, mut data: Value) -> Value {
+        let mut options = self.opts.clone();
+        let root = PathBuf::from(data["root"].as_str().unwrap_or(""));
+        if !root.is_absolute() || !data["init"]["installation_id"].as_str().is_some_and(|s| s.len() == 16)
+            || !data["init"]["port"].as_u64().is_some_and(|n| (1024..=65535).contains(&n))
+        {
+            return json!({"ok":false,"reason":"invalid_registration"});
+        }
+        options.root = root;
+        options.stop_on_eof = false;
+        let (ready, waiting) = oneshot::channel();
+        let registration = Registration { init: data["init"].take(), ready };
+        let pool = self.pool.clone();
+        self.workspaces.fetch_add(1, Ordering::Relaxed);
+        let reservation = Reservation(self.workspaces.clone());
+        let launched = std::thread::Builder::new().name("workspace".into()).spawn(move || {
+            let _reservation = reservation;
+            // Dropping this runtime cancels just this listener's connections, monitors and watchers.
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let _ = rt.block_on(bridge::serve(options, pool, Some(registration)));
+            }
+        });
+        if launched.is_ok() && waiting.await.is_ok() {
+            json!({"ok":true,"pid":std::process::id()})
+        } else {
+            json!({"ok":false,"reason":"listener_failed"})
+        }
+    }
+
+    async fn dispatch(&self, data: Value) -> Value {
+        match data["action"].as_str() {
+            Some("register") => self.register(data).await,
+            Some("studio") => {
+                let pool = self.pool.clone();
+                match tokio::task::spawn_blocking(move || pool.call(Path::new(""), &data)).await {
+                    Ok(Ok((200, reply))) => reply,
+                    _ => json!({"ok":false,"reason":"studio_unconfirmed"}),
+                }
+            }
+            Some("ping") => json!({"ok":true,"pid":std::process::id()}),
+            _ => json!({"ok":false,"reason":"unknown_command"}),
+        }
+    }
+
+    fn sign(&self, side: &[u8], client: &[u8], server: &[u8]) -> Signature {
+        let mut mac = Signature::new_from_slice(&self.key).expect("valid HMAC key");
+        mac.update(side);
+        mac.update(client);
+        mac.update(server);
+        mac
+    }
+
+    async fn authenticate(&self, stream: &mut TcpStream) -> io::Result<Value> {
+        let mut client = [0; 32];
+        let mut server = [0; 32];
+        stream.read_exact(&mut client).await?;
+        getrandom::fill(&mut server).map_err(|_| io::ErrorKind::Other)?;
+        let proof = self.sign(b"server", &client, &server).finalize().into_bytes();
+        stream.write_all(&server).await?;
+        stream.write_all(&proof).await?;
+        let mut signature = [0; 32];
+        stream.read_exact(&mut signature).await?;
+        let length = stream.read_u32().await? as usize;
+        if length > MAX_CONTROL {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await?;
+        let mut mac = self.sign(b"client", &client, &server);
+        mac.update(&body);
+        mac.verify_slice(&signature).map_err(|_| io::ErrorKind::PermissionDenied)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn connection(&self, mut stream: TcpStream) {
+        let _ = stream.set_nodelay(true);
+        let Ok(Ok(request)) = timeout(Duration::from_secs(5), self.authenticate(&mut stream)).await else {
+            return;
+        };
+        let response = self.dispatch(request).await.to_string();
+        let _ = timeout(Duration::from_secs(5), async {
+            stream.write_u32(response.len() as u32).await?;
+            stream.write_all(response.as_bytes()).await
+        }).await;
+    }
+}
+
+pub async fn run(opts: Options, pool: Pool) -> Result<()> {
+    let _lock = acquire(&opts.root.join("daemon.lock"))?;
+    let key = fs::read(opts.root.join("control.key"))?;
+    if key.len() != 64 {
+        return Err("Invalid control credential".into());
+    }
+    let port = opts.root.join("daemon.port");
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    publish(&port, &socket.local_addr()?.port().to_string())?;
+    let daemon = Arc::new(Daemon {
+        key, opts, pool, workspaces: Arc::default(), slots: Arc::new(Semaphore::new(32)),
+    });
+    let mut last = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            next = socket.accept() => {
+                let (stream, peer) = next?;
+                if !peer.ip().is_loopback() { continue; }
+                let Ok(permit) = daemon.slots.clone().try_acquire_owned() else { continue };
+                let daemon = daemon.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    daemon.connection(stream).await;
+                });
+                last = Instant::now();
+            }
+            _ = tick.tick() => {
+                if daemon.workspaces.load(Ordering::Relaxed) != 0 || daemon.slots.available_permits() != 32 {
+                    last = Instant::now();
+                } else if last.elapsed() >= Duration::from_secs(120) {
+                    break;
+                }
+                let pool = daemon.pool.clone();
+                tokio::task::spawn_blocking(move || pool.reap_idle());
+            }
+        }
+    }
+    let _ = fs::remove_file(port);
+    Ok(())
+}

@@ -125,10 +125,12 @@ class PythonContracts(URLContracts, unittest.TestCase):
 
 
 class RustServer:
+    package = PROJECT
+
     def start_bridge(self):
         self.server = subprocess.Popen(
             [CORE, "bridge", "--root", str(self.root), "--python", sys.executable,
-             "--package", str(PROJECT), "--no-recovery", "--stop-on-eof"],
+             "--package", str(self.package), "--no-recovery", "--stop-on-eof"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=PROJECT,
         )
         self.addCleanup(self.stop_bridge)
@@ -214,3 +216,86 @@ class WatcherContracts(RustServer, unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(body["done"])
         self.assertTrue(body["files"][0]["confirmed"])
+
+
+def instrument_package(folder):
+    package = folder / "studioworkflow"
+    package.mkdir()
+    # Deliberately break the real pipe after a committed request. No fault controls in the product.
+    (package / "__init__.py").write_text(f"""
+import os
+from pathlib import Path
+__path__ = [{str(PROJECT / 'studioworkflow')!r}]
+__file__ = str(Path(__path__[0]) / '__init__.py')
+exec(Path(__file__).read_bytes())
+from . import bridge
+
+_original = bridge.Workspace.try_receive
+
+def _receive(self, action, payload, *args):
+    result = _original(self, action, payload, *args)
+    marker = self.state / 'crash'
+    if marker.exists():
+        marker.unlink()
+        os._exit(77)
+    return result
+
+def _probe(self, payload, client=None):
+    (self.state / 'waiting').touch()
+    return None
+
+def _closed(self, place, session, epoch):
+    (self.state / 'closed').write_text(f'{{place}} {{session}} {{epoch}}')
+
+bridge.Workspace.try_receive = _receive
+bridge.Workspace.poll_probe = _probe
+bridge.Workspace.poll_closed = _closed
+""", encoding="utf-8")
+
+
+@unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
+class HelperContracts(RustServer, unittest.TestCase):
+    auto_sync = False
+    request = URLContracts.request
+    snapshot = URLContracts.snapshot
+    post = URLContracts.post
+    record = URLContracts.record
+
+    def setUp(self):
+        self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        instrument_package(self.package)
+        URLContracts.setUp(self)
+
+    def test_lost_helper_reply_does_not_reissue_operation(self):
+        self.snapshot(protocol=3)
+        atomic_write(self.workspace.work_file("main", self.path), "return 9")
+        job = self.workspace.queue_apply("main", self.path)
+        (self.workspace.state / "crash").touch()
+        payload = {"place_id": 1, "session": "observer-1", "mode": "Edit", "epoch": 1,
+                   "protocol_version": 3, "request_id": "once", "operation_limit": 2}
+        self.assertEqual(self.request("/heartbeat", payload)[0], 503)
+        self.assertEqual(self.request("/health?status=0")[0], 200)
+        with self.workspace.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM operations WHERE id=?", (job["id"],)).fetchone()[0],
+                             "delivered")
+        self.assertEqual(self.request("/heartbeat", dict(payload, request_id="second"))[1]["operations"], [])
+        self.assertEqual(self.request("/heartbeat", payload)[1]["operations"][0]["id"], job["id"])
+
+    def marker(self, name):
+        path = self.workspace.state / name
+        deadline = time.monotonic() + 3
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(path.exists(), name)
+        return path
+
+    def test_poll_socket_disconnect_wakes_only_the_bound_session(self):
+        payload = {"place_id": 1, "session": "observer-1", "mode": "Edit", "epoch": 1,
+                   "protocol_version": 3, "request_id": "poll-1", "generation": 0, "wait_seconds": 6}
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=6)
+        try:
+            conn.request("POST", "/poll", json.dumps(payload), {"X-Studio-Workflow-Key": self.workspace.key})
+            self.marker("waiting")
+        finally:
+            conn.close()
+        self.assertEqual(self.marker("closed").read_text(), "main observer-1 1")

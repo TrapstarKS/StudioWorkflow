@@ -1,6 +1,6 @@
 use crate::database::{alias, now};
 use crate::events::Events;
-use crate::worker::{error, Client, Reply};
+use crate::worker::{error, retry, Client, Reply};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, Method, Request, StatusCode};
@@ -23,6 +23,7 @@ pub struct App {
     pub client: Client,
     pub events: Arc<Events>,
     pub slots: Semaphore,
+    pub waits: Semaphore,
 }
 
 pub async fn handle(
@@ -30,10 +31,7 @@ pub async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request<Body>,
 ) -> Response {
-    let (status, body) = match app.slots.try_acquire() {
-        Ok(_permit) => dispatch(&app, peer, req).await,
-        Err(_) => error(503, "Bridge busy"),
-    };
+    let (status, body) = dispatch(&app, peer, req).await;
     (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body)).into_response()
 }
 
@@ -48,6 +46,10 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         return error(401, "Authentication required");
     }
     let path = head.uri.path();
+    let limit = if matches!(path, "/poll" | "/wait") { &app.waits } else { &app.slots };
+    let Ok(_permit) = limit.try_acquire() else {
+        return if head.method == Method::POST { retry() } else { error(503, "Bridge busy") };
+    };
     if head.method == Method::GET {
         let query = head.uri.query().unwrap_or_default();
         let field = |key: &str| query.split('&').filter_map(|p| p.split_once('='))
@@ -130,6 +132,8 @@ fn duration(body: &Value, field: &str, max: f64) -> Option<Duration> {
 struct WatchDisconnect<'a> {
     app: &'a App,
     place: &'a str,
+    session: &'a str,
+    epoch: i64,
     armed: bool,
 }
 
@@ -137,7 +141,8 @@ impl Drop for WatchDisconnect<'_> {
     fn drop(&mut self) {
         if self.armed {
             let client = self.app.client.clone();
-            let request = json!({"action":"disconnect_hint","place":self.place});
+            let request = json!({"action":"disconnect_hint","place":self.place,
+                                 "session":self.session,"epoch":self.epoch});
             tokio::spawn(async move { client.call(request).await });
         }
     }
@@ -154,10 +159,23 @@ async fn poll(app: &App, p: Value) -> Reply {
         return error(400, "Invalid poll");
     }
     let mut rx = app.events.subscribe(place).expect("configured place");
-    let mut guard = WatchDisconnect { app, place, armed: true };
+    let mut guard = WatchDisconnect { app, place, session, epoch, armed: true };
     let deadline = Instant::now() + limit;
     let response = loop {
         let s = rx.borrow_and_update().clone();
+        let (code, probe) = app.client.call(json!({"action":"poll_probe","payload":p})).await;
+        if code != 200 || (!probe.is_null() && probe["fallback"] != true) {
+            break (code, probe);
+        }
+        if probe.is_null() {
+            if Instant::now() >= deadline {
+                break (200, json!({"ok":true,"work":false,"generation":generation,"epoch":epoch}));
+            }
+            if let Ok(Err(_)) = timeout_at(deadline, rx.changed()).await {
+                break error(503, "Bridge stopped");
+            }
+            continue;
+        }
         if s.epoch != epoch || s.session != session || s.deadline <= now() {
             break (200, json!({"ok":true,"work":true,"generation":s.generation,"stale":true}));
         }
