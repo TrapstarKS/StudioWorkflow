@@ -1,0 +1,158 @@
+//! Notifications are hints. Only the state of the assets in the picture decides readiness.
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+pub(super) struct Wake(Arc<(Mutex<u64>, Condvar)>);
+
+impl Wake {
+    pub(super) fn attach(
+        &self, meshes: &kiu_mesh::MeshStore, textures: &kiu_texture::TextureStore,
+        csg: &kiu_csg::CsgStore, ctx: &egui::Context,
+    ) {
+        let notify = || {
+            let wake = self.clone();
+            move || wake.signal()
+        };
+        meshes.set_on_ready(notify());
+        textures.set_on_ready(notify());
+        csg.set_on_ready(notify());
+        let repaint = notify();
+        let owner = std::thread::current().id();
+        ctx.set_repaint_observer(move |request| {
+            // Uploads queued for the next GUI pass and completed background image loads.
+            if request.delay == Duration::from_nanos(1) || std::thread::current().id() != owner {
+                repaint();
+            }
+        });
+    }
+
+    fn signal(&self) {
+        let (epoch, changed) = &*self.0;
+        let mut n = epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.wrapping_add(1);
+        changed.notify_all();
+    }
+
+    /// Read the epoch before looking in the stores. A concurrent completion cannot slip
+    /// between the last read and sleeping, and no store lock is taken under this lock.
+    pub(super) fn settle<T>(&self, until: Instant, mut probe: impl FnMut() -> (T, bool)) -> (T, Duration) {
+        let (epoch, changed) = &*self.0;
+        let mut waited = Duration::ZERO;
+        loop {
+            let before = *epoch.lock().unwrap_or_else(|e| e.into_inner());
+            let (snapshot, pending) = probe();
+            let now = Instant::now();
+            if !pending || now >= until {
+                return (snapshot, waited);
+            }
+            let latest = epoch.lock().unwrap_or_else(|e| e.into_inner());
+            let _result = changed.wait_timeout_while(latest, until - now, |n| *n == before)
+                .unwrap_or_else(|e| e.into_inner());
+            waited += now.elapsed();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::assets::{self, Fate, Held, Status};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn snapshot(state: Fate) -> (Status, bool) {
+        let mut status = Status::default();
+        status.record("mesh", 17, state);
+        let pending = status.coming > 0;
+        (status, pending)
+    }
+
+    #[test]
+    fn completion_during_wait_wakes_the_capture() {
+        let wake = Wake::default();
+        let ready = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = wake.clone();
+            let flag = &ready;
+            scope.spawn(move || {
+                rx.recv().unwrap();
+                flag.store(true, Ordering::Release);
+                worker.signal();
+            });
+            let limit = Duration::from_secs(5);
+            let (status, waited) = wake.settle(Instant::now() + limit, || {
+                if ready.load(Ordering::Acquire) {
+                    return snapshot(Fate::Here);
+                }
+                tx.send(()).unwrap();
+                snapshot(Fate::Coming)
+            });
+            assert_eq!((status.here, status.coming), (1, 0));
+            assert!(waited < limit / 2);
+        });
+    }
+
+    #[test]
+    fn unrelated_completion_cannot_finish_the_wait_or_lose_the_next_signal() {
+        let wake = Wake::default();
+        let mut reads = 0;
+        let limit = Duration::from_secs(5);
+        let (status, waited) = wake.settle(Instant::now() + limit, || {
+            reads += 1;
+            if reads < 3 {
+                wake.signal();
+                return snapshot(Fate::Coming);
+            }
+            snapshot(Fate::Here)
+        });
+        assert_eq!(reads, 3);
+        assert_eq!(status.here, 1);
+        assert!(waited < limit / 2);
+    }
+
+    #[test]
+    fn permanent_failure_reports_the_reason_without_waiting() {
+        let wake = Wake::default();
+        let (status, waited) = wake.settle(Instant::now() + Duration::from_secs(5), || {
+            snapshot(assets::fate(Held::Loading, Some("http_403")))
+        });
+        assert_eq!(waited, Duration::ZERO);
+        assert_eq!((status.lost, status.coming), (1, 0));
+        let mut missing = json!({});
+        status.report(&mut missing);
+        assert_eq!(missing["assets"], json!({"mesh":{"http_403":[17]}}));
+    }
+
+    #[test]
+    fn deadline_keeps_the_exact_ids_and_the_next_capture_uses_late_arrivals() {
+        let wake = Wake::default();
+        let ready = AtomicBool::new(false);
+        let probe = || {
+            let mut status = Status::default();
+            for (kind, id) in [("mesh", 23), ("union", 7), ("mesh", 17), ("mesh", 23)] {
+                status.record(kind, id, if ready.load(Ordering::Acquire) { Fate::Here } else { Fate::Coming });
+            }
+            status.record("texture", 42, Fate::Here);
+            status.record("hud", 15, Fate::Lost("outside".into()));
+            let pending = status.coming > 0;
+            (status, pending)
+        };
+        let (first, _) = wake.settle(Instant::now(), probe);
+        let mut missing = json!({});
+        first.report(&mut missing);
+        assets::normalize(&mut missing);
+        assert_eq!(missing["assets"], json!({
+            "mesh":{"pending":[17,23]}, "union":{"pending":[7]}, "hud":{"outside":[15]}
+        }));
+        ready.store(true, Ordering::Release);
+        wake.signal();
+        let (second, waited) = wake.settle(Instant::now() + Duration::from_secs(5), probe);
+        assert_eq!(waited, Duration::ZERO);
+        assert_eq!((second.here, second.coming), (5, 0));
+        let mut after = json!({});
+        second.report(&mut after);
+        assert_eq!(after["assets"], json!({"hud":{"outside":[15]}}));
+    }
+}

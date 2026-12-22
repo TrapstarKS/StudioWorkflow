@@ -1,5 +1,5 @@
 //! ViewportFrames share a bounded texture pool across the HUD and projected world previews.
-use super::assets::{Lacking, Tracked};
+use super::assets::{self, Lacking, Status, Tracked};
 use glam::{Vec3, Vec4};
 use kiu_core::{Doc, Ref, Variant};
 use kiu_render::{Camera, GuiScene, SceneParams, SceneRenderer, Shape, scene, wgpu};
@@ -33,11 +33,10 @@ struct Slot {
     /// Document, revision and size the picture was drawn from.
     key: (u64, u64, [u32; 2]),
     lacking: Lacking,
-    /// How many of `lacking` had arrived, and how many could still, when it was drawn.
-    here: usize,
-    coming: usize,
-    /// Unions or fitted clothing were not ready, as of these generations of their makers.
-    unmade: Option<[u64; 2]>,
+    status: Status,
+    maps: usize,
+    map_status: Status,
+    unmade: Option<u64>,
     /// The main renderer's uploads and material maps the picture sampled.
     assets: (u64, u64),
     meshes: Vec<u64>,
@@ -49,7 +48,7 @@ pub(super) struct Frames {
     renderer: Option<SceneRenderer>,
     slots: HashMap<Ref, Slot>,
     capture: u64,
-    settled: [u64; 2],
+    settled: [u64; 3],
     /// World GUIs holding a ViewportFrame, as of a document and tree version.
     world: Option<((u64, u64), Instant, Vec<(Ref, Ref)>)>,
     placed: Vec<Placement>,
@@ -60,6 +59,13 @@ pub(super) struct Frames {
 }
 
 impl Frames {
+    pub(super) fn append_ids(&self, missing: &mut serde_json::Value) {
+        for slot in self.slots.values().filter(|slot| slot.capture == self.capture) {
+            slot.status.append_ids(missing);
+            slot.map_status.append_ids(missing);
+        }
+    }
+
     pub(super) fn begin(&mut self) {
         self.capture += 1;
         self.placed.clear();
@@ -88,10 +94,11 @@ impl Frames {
         self.drawn = 0;
         self.not_rendered = 0;
         self.coming = 0;
-        let settled = [meshes.generation(), textures.generation()];
+        let settled = [meshes.generation(), textures.generation(), csg.generation()];
         let arrivals = settled != self.settled;
+        let textures_changed = settled[1] != self.settled[1];
         self.settled = settled;
-        let made = [csg.generation(), kiu_render::layered::generation()];
+        let made = kiu_render::layered::generation();
         let materials = scene::uses_2022_materials(&doc.dom);
         let mut changed = false;
         let mut variants = None;
@@ -113,17 +120,18 @@ impl Frames {
             let key = (doc.serial, doc.version, size);
             if let Some(slot) = self.slots.get_mut(&frame)
                 && slot.key == key
+                && !(textures_changed && slot.maps > 0)
                 && slot.unmade.is_none_or(|at| at == made)
                 && slot.assets == main.asset_state()
             {
-                let status = (arrivals && !slot.lacking.is_empty()).then(|| slot.lacking.status(meshes, textures));
-                if status.as_ref().is_none_or(|status| status.here == slot.here) {
+                let status = (arrivals && !slot.lacking.is_empty()).then(|| slot.lacking.status(meshes, textures, csg));
+                if status.as_ref().is_none_or(|status| status.here == slot.status.here) {
                     if let Some(status) = status {
-                        slot.coming = status.coming;
+                        slot.status = status;
                     }
                     slot.capture = self.capture;
                     self.drawn += 1;
-                    self.coming += slot.coming;
+                    self.coming += slot.status.coming + slot.maps + usize::from(slot.unmade.is_some());
                     continue;
                 }
             }
@@ -133,9 +141,11 @@ impl Frames {
                 ready = true;
             }
             let variants = variants.get_or_insert_with(|| scene::Variants::collect(&doc.dom));
-            let mut lacking = Lacking::default();
+            let view = kiu_render::ViewportCull::for_camera(&camera, size);
+            let mut lacking = Lacking::in_view(view);
             let build = {
                 let mut assets = Tracked {
+                    effects: None,
                     inner: scene::StoreAssets {
                         meshes,
                         textures,
@@ -154,8 +164,8 @@ impl Frames {
                 changed |= self.release(frame, painter, shown);
                 continue;
             };
-            let status = lacking.status(meshes, textures);
-            let unmade = (build.loading > 0 || lacking.unions).then_some(made);
+            let status = lacking.status(meshes, textures, csg);
+            let unmade = (build.loading > 0).then_some(made);
             let mut items = build.items;
             items.extend(build.garments.into_iter().map(|g| g.item));
             if items.is_empty() && self.placed.iter().any(|p| p.frame == frame) {
@@ -200,7 +210,8 @@ impl Frames {
             });
             // The maps of a material only a frame draws are asked for here. They land in the main
             // renderer, whose state then differs from the one this picture records.
-            let maps = if materials { scene::request_material_textures(textures, main, device, queue, &items) } else { 0 };
+            let samples = if materials { assets::material_items(view, &items) } else { Vec::new() };
+            let maps = scene::request_material_textures(textures, main, device, queue, &samples);
             main.load_studs(device, queue, &items);
             let assets = main.asset_state();
             renderer.share_assets(main, &items, &decals);
@@ -211,14 +222,15 @@ impl Frames {
             let meshes_drawn: Vec<u64> =
                 items.iter().filter_map(|item| if let Shape::Mesh(key) = item.shape { Some(key) } else { None }).collect();
             self.drawn += 1;
-            self.coming += status.coming + maps;
+            self.coming += status.coming + maps + usize::from(unmade.is_some());
             self.slots.insert(frame, Slot {
                 texture,
                 id,
                 key,
                 lacking,
-                here: status.here,
-                coming: status.coming + maps,
+                status,
+                maps,
+                map_status: assets::material_status(textures, &samples),
                 unmade,
                 assets,
                 meshes: meshes_drawn,

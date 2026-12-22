@@ -232,6 +232,9 @@ struct Frame {
 }
 
 pub(super) fn world_ready(missing: &Value) -> bool {
+    if missing.get("assets").is_some() || missing.get("assets_from_frame").is_some() || missing["tracking_limit"] == true {
+        return false;
+    }
     if missing.get("saved_assets").is_some_and(|v| v != false) {
         return false;
     }

@@ -2150,6 +2150,9 @@ impl<'a> Run<'a> {
                     session.after_step(&self.engine, done);
                 }
                 self.frames += u64::from(done);
+                if let Some(visual) = &mut self.visual {
+                    visual.warm_hud(&self.shared);
+                }
                 if done != frames {
                     self.stop = Some(Stop::Engine(format!("stepped {done} of {frames} frames")));
                 }
@@ -3012,6 +3015,7 @@ fn play_once(
     }
     if plan.output.is_some() {
         *shared.meshes.lock() = Some(Arc::new(kiu_mesh::MeshStore::new(kiu_mesh::MeshStore::default_cache_dir())));
+        *shared.csg.lock() = Some(Arc::new(kiu_csg::CsgStore::new(kiu_csg::CsgStore::default_cache_dir())));
     }
     let engine = Engine::start(shared.clone());
     let extra_players = stage.players[1..].iter().map(|p| PlayIdentity { user_id: p.user_id, name: p.name.clone(), display_name: p.name.clone(), avatar: None }).collect();
@@ -3027,6 +3031,7 @@ fn play_once(
     let mut visual = plan.session(device, startup);
     if let Some(session) = &mut visual {
         session.incomplete_assets = assets_failed();
+        session.warm_hud(&shared);
     }
     let mut run = Run {
         visual,
@@ -3598,6 +3603,7 @@ impl Plan {
         let size = device.map_or([1280,720], |d| d.view.map(|v| v as u32));
         let insets = device.map_or([0.;4], |d| d.emulation.insets);
         let mut session = visual::Session::new(dir, size, insets, started + Duration::from_secs_f64(self.real));
+        session.prefetch_hud = self.steps.iter().any(|s| matches!(&s.action, Action::Capture(shot) if shot.draws_hud()));
         session.recording = self.video.map(|_| video::Recording::default());
         Some(session)
     }
