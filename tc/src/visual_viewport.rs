@@ -1,6 +1,7 @@
 //! ViewportFrames share a bounded texture pool across the HUD and projected world previews.
 use super::assets::{self, Lacking, Status, Tracked};
 use glam::{Vec3, Vec4};
+use kiu_core::tree_log::{TreeLogReader, TreeRead};
 use kiu_core::{Doc, Ref, Variant};
 use kiu_render::{Camera, GuiScene, SceneParams, SceneRenderer, Shape, scene, wgpu};
 use std::collections::HashMap;
@@ -56,8 +57,8 @@ pub(super) struct Frames {
     slots: HashMap<Ref, Slot>,
     capture: u64,
     settled: [u64; 3],
-    /// World GUIs holding a ViewportFrame, as of a document and tree version.
-    world: Option<((u64, u64), Instant, Vec<(Ref, Ref)>)>,
+    world: Option<WorldFrames>,
+    tree: TreeLogReader,
     placed: Vec<Placement>,
     /// Of the frames the last layout shows: drawn, left without their world, assets still coming.
     pub(super) drawn: usize,
@@ -284,22 +285,38 @@ impl Frames {
         }
     }
 
+    fn world_candidates(&mut self, doc: &Doc, video: bool) -> bool {
+        if let Some(last) = &self.world {
+            if last.serial == doc.serial && video && last.at.elapsed() < Duration::from_millis(500) {
+                return !last.frames.is_empty();
+            }
+            match self.tree.read(doc) {
+                TreeRead::Unchanged => return !last.frames.is_empty(),
+                // A leaf edit cannot add a world preview unless the leaf is a ViewportFrame.
+                TreeRead::Changes(edits) if last.complete && last.frames.is_empty()
+                    && edits.iter().all(|e| doc.children_of(e.r).is_empty() && !doc.is_a(e.r, "ViewportFrame")) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        } else {
+            let _ = self.tree.read(doc);
+        }
+        let next = world_frames(doc);
+        let found = !next.frames.is_empty();
+        self.world = Some(next);
+        found
+    }
+
     /// Count candidates without a safe projection. The shared HUD budget counts overflow.
     pub(super) fn in_world(&mut self, doc: &Doc, camera: &Camera, size: [u32; 2], video: bool) -> usize {
         self.placed.clear();
-        let aspect = size[0] as f32 / size[1] as f32;
-        let key = (doc.serial, doc.tree_version);
-        // A clip walks the tree again at most twice a second.
-        let fresh = self.world.as_ref().is_some_and(|(at, when, _)| {
-            *at == key || video && at.0 == key.0 && when.elapsed() < Duration::from_millis(500)
-        });
-        if !fresh {
-            self.world = Some((key, Instant::now(), world_frames(doc)));
-        }
-        let Some((_, _, frames)) = &self.world else { return 0 };
-        if frames.is_empty() {
+        if !self.world_candidates(doc, video) {
             return 0;
         }
+        let frames = &self.world.as_ref().unwrap().frames;
+        let aspect = size[0] as f32 / size[1] as f32;
         let projection = camera.view_proj(aspect);
         let mut omitted = 0;
         for &(gui, frame) in frames {
@@ -395,7 +412,14 @@ fn build_under(
     Some(out)
 }
 
-fn world_frames(doc: &Doc) -> Vec<(Ref, Ref)> {
+struct WorldFrames {
+    serial: u64,
+    at: Instant,
+    complete: bool,
+    frames: Vec<(Ref, Ref)>,
+}
+
+fn world_frames(doc: &Doc) -> WorldFrames {
     let mut found = Vec::new();
     let mut stack: Vec<(Ref, Ref)> = ["Workspace", "Players"].iter().filter_map(|name| doc.service(name)).map(|r| (r, Ref::none())).collect();
     let mut read = 0;
@@ -414,7 +438,12 @@ fn world_frames(doc: &Doc) -> Vec<(Ref, Ref)> {
         let gui = if gui.is_none() && (doc.is_a(r, "BillboardGui") || doc.is_a(r, "SurfaceGui")) { r } else { gui };
         stack.extend(doc.children_of(r).iter().map(|&child| (child, gui)));
     }
-    found
+    WorldFrames {
+        serial: doc.serial,
+        at: Instant::now(),
+        complete: read <= MAX_WORLD && found.len() < MAX_WORLD_FRAMES,
+        frames: found,
+    }
 }
 
 fn adornee(doc: &Doc, gui: Ref) -> Ref {
@@ -781,6 +810,26 @@ mod tests {
     }
 
     #[test]
+    fn a_world_without_previews_skips_leaf_edits_and_notices_an_incoming_gui() {
+        let mut doc = Doc::new(kiu_core::io::new_place(false));
+        let ws = doc.service("Workspace").unwrap();
+        let folder = doc.create("Folder", Ref::none());
+        let gui = doc.create("SurfaceGui", folder);
+        let preview = doc.create("ViewportFrame", gui);
+        let mut frames = Frames::default();
+        assert!(!frames.world_candidates(&doc, false));
+        let first = frames.world.as_ref().unwrap().at;
+        doc.create("Part", ws);
+        assert!(!frames.world_candidates(&doc, false));
+        assert_eq!(frames.world.as_ref().unwrap().at, first);
+        doc.set_parent(folder, ws);
+        assert!(frames.world_candidates(&doc, false));
+        assert_eq!(frames.world.as_ref().unwrap().frames, [(gui, preview)]);
+        doc.destroy(folder);
+        assert!(!frames.world_candidates(&doc, false));
+    }
+
+    #[test]
     fn a_frame_in_a_world_gui_is_counted_as_not_drawn_only_when_it_would_show() {
         let mut doc = Doc::new(kiu_core::io::new_place(true));
         let ws = doc.service("Workspace").unwrap();
@@ -866,6 +915,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a GPU adapter"]
     fn a_pending_mesh_only_holds_a_picture_that_sees_it() {
         use super::super::Gpu;
         use kiu_engine::assets::*;
@@ -879,6 +929,7 @@ mod tests {
                 Err(AssetFailure::Permanent { status: 403 })
             }
         }
+        crate::play::seal_test_engine();
         let directory = ViewportDir::new();
         let scope = AssetScope { account_id: 1, workspace: [2; 32], place_id: 0, universe_id: 0 };
         let stores = AssetStores::new(scope, directory.0.clone(), AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 });
@@ -907,8 +958,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a GPU adapter"]
     fn incremental_frame_matches_a_fresh_picture_after_color_and_pose_edits() {
         use super::super::{Gpu, Shot};
+        crate::play::seal_test_engine();
         let root = ViewportDir::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         let generation = kiu_render::headless_gpu(deadline).unwrap();
