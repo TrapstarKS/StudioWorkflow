@@ -137,6 +137,23 @@ class ApplyTest(unittest.TestCase):
             self.assertEqual(raised.exception.details["operation_id"], operation["id"])
             self.assertEqual(raised.exception.details["code"], "operation_pending")
 
+    def test_cli_stores_the_edit_while_the_place_has_no_editor(self):
+        with self.workspace.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=1 WHERE place='main'")
+        command = ["apply", "--place", "main", "--path", self.path]
+        code, stdout, _ = self.invoke(*command)
+        self.assertEqual((code, json.loads(stdout)["state"]), (1, "no_local_change"))
+        self.local("return 2\n")
+        code, _, stderr = self.invoke(*command, "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("Edit snapshot", json.loads(stderr)["error"])
+        self.assertEqual(self.workspace.deferred("main"), [])
+        code, stdout, stderr = self.invoke(*command)
+        result = json.loads(stdout)
+        self.assertEqual((code, stderr, result["state"], result["deferred"]), (1, "", "waiting_for_editor", True))
+        self.assertEqual(result["requested_sha256"], digest("return 2\n"))
+        self.assertEqual([row["path"] for row in self.workspace.deferred("main")], [self.path])
+
     def test_wait_cli_optional_value_and_default_remain_compatible(self):
         command = ["apply", "--place", "main", "--path", self.path]
         self.assertEqual(parser().parse_args(command).wait, 20)

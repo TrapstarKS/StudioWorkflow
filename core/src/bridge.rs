@@ -1,13 +1,16 @@
+use crate::daemon::{self, Registration};
 use crate::events::Events;
+use crate::helper::Pool;
 use crate::http::{self, App};
 use crate::worker::Worker;
 use crate::{Options, Result};
 use axum::Router;
-use serde_json::json;
+use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -55,14 +58,45 @@ fn bind_v6(port: u16) -> io::Result<Option<TcpListener>> {
     }
 }
 
-pub async fn serve(options: Options) -> Result<()> {
+// A registration may outlive its caller's deadline. Recheck the selected owner under the lock.
+fn confirm_registration(root: &Path, init: &Value) -> Result<()> {
+    let config: Value = serde_json::from_slice(&fs::read(root.join("studio-workflow.json"))?)?;
+    let places = init["places"].as_object().ok_or("Missing places")?;
+    if config["core"] != "rust" || config["installation_id"] != init["installation_id"]
+        || config["port"] != init["port"]
+        || config["places"].as_object().map(|p| p.len()) != Some(places.len())
+        || places.iter().any(|(name, id)| config["places"][name.as_str()]["place_id"] != *id)
+    {
+        return Err("Workspace registration changed".into());
+    }
+    match fs::read(root.join(".studio-workflow/core-runtime.json")) {
+        Ok(bytes) => {
+            let owner: Value = serde_json::from_slice(&bytes)?;
+            if owner["core"] != "rust" || owner["installation_id"] != init["installation_id"] {
+                return Err("Bridge owner changed".into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub async fn serve(options: Options, pool: Pool, registration: Option<Registration>) -> Result<()> {
     let state = options.root.join(".studio-workflow");
-    if !state.is_dir() {
+    if !state.is_dir() || state.is_symlink() || state.join("key").is_symlink()
+        || state.join("index.sqlite3").is_symlink() {
         return Err("Initialize the workspace before starting the bridge".into());
     }
-    let lock = OpenOptions::new().read(true).append(true).create(true).open(state.join("bridge.lock"))?;
-    lock.try_lock().map_err(|_| "Another bridge owns this workspace")?;
-    let mut worker = Worker::start(&options)?;
+    let managed = registration.is_some();
+    let _supervisor = managed.then(|| daemon::acquire(&state.join("supervisor.lock"))).transpose()?;
+    let lock = daemon::acquire(&state.join("bridge.lock"))?;
+    if let Some(registration) = &registration {
+        confirm_registration(&options.root, &registration.init)?;
+    }
+    // A worker may still be finishing an accepted request after the previous daemon exited.
+    drop(daemon::acquire(&state.join("core-helper.lock"))?);
+    let mut worker = Worker::start(&options, pool, registration.as_ref().map(|r| r.init.clone()))?;
     let init = worker.init.clone();
     let port = init["port"].as_u64().and_then(|n| u16::try_from(n).ok()).ok_or("Invalid port")?;
     let key = fs::read_to_string(state.join("key"))?.trim().to_owned();
@@ -78,18 +112,22 @@ pub async fn serve(options: Options) -> Result<()> {
     let _watcher = events.watch(&options.root, client.clone()).map_err(|_| {
         eprintln!("Native file notifications unavailable. Using safety scans.");
     });
-    let app = Arc::new(App { init, key, events, client: client.clone(), slots: Semaphore::new(96) });
-    println!("{}", json!({"listening":["127.0.0.1",port],"pid":std::process::id()}));
-    io::stdout().flush()?;
+    let installation = init["installation_id"].as_str().unwrap_or_default().to_owned();
+    let app = Arc::new(App {
+        init, key, events: events.clone(), client: client.clone(),
+        slots: Semaphore::new(96), waits: Semaphore::new(96),
+    });
+    let shutdown = if let Some(registration) = registration {
+        daemon::heartbeat(&state, true);
+        let _ = registration.ready.send(());
+        Some(registration.shutdown)
+    } else {
+        println!("{}", json!({"listening":["127.0.0.1",port],"pid":std::process::id()}));
+        io::stdout().flush()?;
+        None
+    };
     let other = app.clone();
-    let (end, eof) = tokio::sync::oneshot::channel();
-    if options.stop_on_eof {
-        std::thread::spawn(move || {
-            let mut buffer = [0; 512];
-            while let Ok(1..) = io::stdin().read(&mut buffer) {}
-            let _ = end.send(());
-        });
-    }
+    let eof = crate::monitor_eof(options.stop_on_eof);
     let result = tokio::select! {
         result = listener(v4, app) => result,
         result = async move {
@@ -100,9 +138,29 @@ pub async fn serve(options: Options) -> Result<()> {
         } => result,
         _ = stopped => Err(io::Error::other("Bridge worker stopped")),
         _ = eof, if options.stop_on_eof => Ok(()),
+        _ = async {
+            if let Some(mut receiver) = shutdown {
+                let _ = receiver.wait_for(|stop| *stop).await;
+            }
+        }, if managed => Ok(()),
+        _ = async {
+            loop {
+                if daemon::stopping(&state, &installation) {
+                    break;
+                }
+                tokio::select! {
+                    _ = events.stop.notified() => (),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) =>
+                        daemon::heartbeat(&state, true),
+                }
+            }
+        }, if managed => Ok(()),
     };
     client.stop().await;
     let _ = thread.join();
+    if managed && result.is_ok() {
+        daemon::heartbeat(&state, false);
+    }
     drop(lock);
     result?;
     Ok(())

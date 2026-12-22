@@ -275,7 +275,8 @@ def run(game, args, *, wait, save, proof, cancelled):
                 raise ValueError("Linked change lock")
             stream = stack.enter_context(lock.open("a+b"))
             try:
-                bridge.lock_file(stream, blocking=False)
+                with edit_owner.PROBE:
+                    bridge.lock_file(stream, blocking=False)
             except BlockingIOError:
                 raise ValueError(f"Another change owns {path}. Wait for it to finish.") from None
         edits = prepare(ws, place, args["edits"])
@@ -297,7 +298,8 @@ def run(game, args, *, wait, save, proof, cancelled):
             require_owner(ws, None, place, owner)
 
         if saving:
-            operation = stack.enter_context(studio_lifecycle.operation(game, place, "change"))
+            with edit_owner.PROBE:
+                operation = stack.enter_context(studio_lifecycle.operation(game, place, "change"))
             operation.change_session = owner[:2]
             operation.edit_generation = owner[-1]
             operation.check_batch = check_batch

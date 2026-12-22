@@ -430,7 +430,7 @@ mod observer {
     use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
     use kiu_net::client::Client;
     use kiu_net::drafts::DraftStore;
-    use kiu_net::live::{LiveEdit, LiveEvent, LiveSession, Mode};
+    use kiu_net::live::{JoinStage, LiveEdit, LiveEvent, LiveSession, Mode};
     use kiu_net::replicator::{PropValue as P, RepOp};
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -532,6 +532,89 @@ mod observer {
         health["status"]["main"]["state"] = json!("ready");
         health["status"]["main"]["observer_version"] = json!("1.6.1");
         assert!(!crate::active_plugin(&health, "main", 20));
+    }
+
+    #[test]
+    fn only_a_join_the_bridge_verified_skips_the_studio_guard() {
+        let health = json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
+        }}});
+        assert!(crate::studios_elsewhere(&health, "main", 43, 100.5));
+        assert!(!crate::studios_elsewhere(&health, "main", 44, 100.5));
+        assert!(!crate::studios_elsewhere(&health, "other", 43, 100.5));
+        assert!(!crate::studios_elsewhere(&Value::Null, "main", 43, 100.5));
+        for (field, value) in [("state", json!("connected")), ("studio_elsewhere", json!(false)),
+                               ("studio_elsewhere", Value::Null), ("observer_pid", Value::Null),
+                               ("studios_checked_at", Value::Null), ("studios_checked_at", json!("now"))] {
+            let mut changed = health.clone();
+            changed["status"]["main"]["auto_reconnect"][field] = value;
+            assert!(!crate::studios_elsewhere(&changed, "main", 43, 100.5));
+        }
+    }
+
+    #[test]
+    fn an_old_look_at_the_open_studios_does_not_skip_the_guard() {
+        let health = json!({"ok":true, "status":{"main":{
+            "auto_reconnect":{"state":"joining", "studio_elsewhere":true, "observer_pid":43, "studios_checked_at":100.0}
+        }}});
+        assert!(crate::studios_elsewhere(&health, "main", 43, 100.0));
+        for now in [102.0, 160.0, 99.0] {
+            assert!(!crate::studios_elsewhere(&health, "main", 43, now));
+        }
+    }
+
+    /// Plays the part of Roblox while the observer tries to get in. `studio_open` answers each look.
+    fn enter(tag: &str, stages: &[JoinStage], mut studio_open: impl FnMut(&SyncSender<LiveEvent>) -> bool) -> (Option<crate::Ended>, bool) {
+        let root = TempRoot(std::env::temp_dir().join(format!("studioworkflow-tc-test-{tag}-{}", std::process::id())));
+        std::fs::create_dir_all(&*root).unwrap();
+        let (session, server, _edits) = LiveSession::mock(Mode::Edit, 9);
+        let client = Client::with_session(session, 10, 20, "Test".into(), DraftStore::new(root.join("drafts")));
+        for stage in stages {
+            server.send(LiveEvent::Stage(*stage)).unwrap();
+        }
+        let mut status = crate::Status::new(&root, "test", 20, false);
+        let end = crate::enter(client, &mut status, &root.join("stop"), &mut || studio_open(&server)).err();
+        (end, server.send(LiveEvent::Ready).is_err())
+    }
+
+    #[test]
+    fn a_studio_that_opens_while_the_server_is_awaited_cancels_the_join() {
+        let mut looks = 0;
+        let (end, cancelled) = enter("studio-opens", &[JoinStage::SignIn, JoinStage::Matchmaking], |_| {
+            looks += 1;
+            looks == 3
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert!(cancelled, "the client that was getting in must be gone");
+        assert_eq!(looks, 3);
+    }
+
+    #[test]
+    fn the_studios_are_looked_at_once_more_right_before_the_connection() {
+        let mut looks = 0;
+        let started = Instant::now();
+        let (end, _) = enter("studio-connecting", &[JoinStage::Matchmaking], |server| {
+            looks += 1;
+            if looks == 1 {
+                server.send(LiveEvent::Stage(JoinStage::Connecting)).unwrap();
+            }
+            looks == 2
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioOpen)));
+        assert!(started.elapsed() < crate::STUDIO_LOOK, "a new stage does not wait for the next second");
+    }
+
+    #[test]
+    fn a_studio_that_comes_after_the_observer_got_in_is_left_to_the_server() {
+        let mut looks = 0;
+        let (end, _) = enter("studio-later", &[JoinStage::Matchmaking], |server| {
+            looks += 1;
+            server.send(LiveEvent::Stage(JoinStage::Handshake)).unwrap();
+            server.send(LiveEvent::Disconnected("joined from another device".into())).unwrap();
+            false
+        });
+        assert!(matches!(end, Some(crate::Ended::StudioTookOver | crate::Ended::Lost(_))));
+        assert_eq!(looks, 1);
     }
 
     #[test]

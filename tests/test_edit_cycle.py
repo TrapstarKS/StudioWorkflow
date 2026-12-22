@@ -146,6 +146,27 @@ class EditCycleTest(unittest.TestCase):
             edit.main(["tc", "--engine-config", str(config)])
         self.popen.assert_not_called()
 
+    def test_a_committed_lock_that_cargo_changes_is_restored_and_stops_the_cycle(self):
+        config = self.root.parent / "engine.toml"
+        lock = self.root.parent / "engine" / "Cargo.lock"
+        config.write_text(f'[resolver]\nlockfile-path = "{lock.as_posix()}"\n', encoding="utf-8")
+        committed = self.root / "tc" / "Cargo.lock"
+        committed.parent.mkdir(parents=True, exist_ok=True)
+        committed.write_bytes(b"committed\r\n")
+        reports = [json.dumps(self.artifact(name)) for name in edit.SCOPES["tc"]]
+        for failed in (0, 101):
+            def cargo(command, **options):
+                self.process.stdout = reports
+                committed.write_bytes(b"local paths\n")
+                return mock.DEFAULT
+
+            self.popen.side_effect = cargo
+            self.process.wait.return_value = failed
+            with self.subTest(cargo=failed):
+                self.assertEqual(edit.main(["tc", "--engine-config", str(config)]), 1)
+                self.assertEqual(committed.read_bytes(), b"committed\r\n")
+                self.run_child.assert_not_called()
+
     def test_query_rechecks_cargo_even_with_a_warm_cache(self):
         query = self.artifact("rbx_query")
         self.process.stdout = [json.dumps(query)]

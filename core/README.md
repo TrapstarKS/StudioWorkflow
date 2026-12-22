@@ -17,6 +17,19 @@ interpreter or package. With `--stop-on-eof`, close stdin to shut down the liste
 When switching back, stop the bridge first and start the existing Python server on the same workspace.
 Leave the index, key, receipts, leases and mirrors in place.
 
+To try the installed daemon on a disposable workspace, set `"core": "rust"` in
+`studio-workflow.json` and use the normal `run` command. Each workspace keeps its own listener.
+The supervisor refuses to switch while a write, lease or confirmation is outstanding.
+Stop only that workspace and set `"core": "python"` or remove the field before running again to revert.
+After three failed registrations or early crashes, the supervisor selects Python when safe and
+records `rust_fallback` in `.studio-workflow/core-runtime.json`. Run once in Python mode to
+clear that choice before opting in again.
+
+The per-user daemon starts the shared compatibility process on demand. It checks for 60 seconds of
+inactivity before retiring the process, keeping it for active editors, writes or reconnects.
+The daemon exits after two idle minutes without any listeners. The local control channel
+authenticates both peers and their messages independently of the per-workspace HTTP credentials.
+
 Rust owns HTTP/1.1, the write queue, native file notifications, status counters, change notifications,
 console ingestion, ordinary protocol 3 staging and heartbeat transactions. A private Python worker uses
 the installed workspace implementation for file reconciliation, recovery, autosync, replays, protocol

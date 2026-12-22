@@ -1,15 +1,19 @@
 mod bridge;
+mod daemon;
 mod database;
 mod events;
+mod helper;
 mod http;
 mod worker;
 
 use std::error::Error;
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[derive(Clone)]
 struct Options {
     root: PathBuf,
     python: PathBuf,
@@ -54,17 +58,34 @@ impl Options {
     }
 }
 
+fn monitor_eof(enabled: bool) -> tokio::sync::oneshot::Receiver<()> {
+    let (end, eof) = tokio::sync::oneshot::channel();
+    if enabled {
+        std::thread::spawn(move || {
+            let mut buffer = [0; 512];
+            while let Ok(1..) = io::stdin().read(&mut buffer) {}
+            let _ = end.send(());
+        });
+    }
+    eof
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("bridge") => {
+        Some(mode @ ("bridge" | "daemon")) => {
             let options = Options::parse(args.collect())?;
-            tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
-                .build()?
-                .block_on(bridge::serve(options))
+                .build()?;
+            let pool = helper::Pool::new(&options);
+            if mode == "daemon" {
+                runtime.block_on(daemon::run(options, pool))
+            } else {
+                runtime.block_on(bridge::serve(options, pool, None))
+            }
         }
-        _ => Err("Usage: sw_core bridge --root PATH --python EXE --package PATH".into()),
+        _ => Err("Usage: sw_core bridge|daemon --root PATH --python EXE --package PATH".into()),
     }
 }

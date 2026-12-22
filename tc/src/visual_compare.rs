@@ -232,6 +232,12 @@ struct Frame {
 }
 
 pub(super) fn world_ready(missing: &Value) -> bool {
+    if missing["assets"].as_object().is_some_and(|kinds| kinds.keys().any(|k| k != "hud"))
+        || (missing.get("assets_from_frame").is_some() && missing["hud_only"] != true)
+        || missing.get("fitting").is_some() || missing["tracking_limit"] == true
+    {
+        return false;
+    }
     if missing.get("saved_assets").is_some_and(|v| v != false) {
         return false;
     }
@@ -835,6 +841,20 @@ mod tests {
         assert_eq!(result["bounds"], json!([6,9,1,1]));
         case.request.max_changed_ratio = 0.249;
         assert_eq!(case.result(&pixels)["status"], "fail");
+    }
+
+    #[test]
+    fn settled_hud_denials_alone_do_not_disqualify_an_image_comparison() {
+        let mut case = Example::new();
+        let failed = json!({"hud":{"http_403":[7]}});
+        case.info["missing"]["assets"] = failed.clone();
+        case.info["missing_visible"] = json!([{"id":7, "where":"Hud.Icon", "reason":"http_403"}]);
+        case.report["visual"]["captures"][0]["missing"]["assets"] = failed;
+        case.save();
+        assert_eq!(case.result(&PIXELS)["status"], "pass");
+        assert!(!super::super::complete(&case.info));
+        case.info["missing"]["assets"]["mesh"] = json!({"pending":[8]});
+        assert_eq!(case.result(&PIXELS)["reason"], "candidate_assets");
     }
 
     #[test]

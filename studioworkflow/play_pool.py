@@ -1,4 +1,4 @@
-"""Bounded private guest processes. Never replay a job once its input may have reached a worker."""
+"""Bounded Play workers. Studio identity is verified and pinned inside the child."""
 
 import atexit
 import contextlib
@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 from . import play_process
 
@@ -21,11 +22,22 @@ MAX_SECONDS = 300
 MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
 MAX_RESIDENT = 1024 << 20
+RETRY_SECONDS = 15
 
 _lock = threading.Lock()
 _workers = []
 _support = {}
 _closed = False
+
+
+class _Key(NamedTuple):
+    workspace: tuple
+    binary: tuple
+    offline: bool
+    settings: tuple
+    studio: bool
+    place: str
+    place_id: int | None
 
 
 def _identity(path):
@@ -38,7 +50,10 @@ def _key(workspace, binary, request, env):
     if (not workspace or "TMPDIR" not in env or not request.get("file")
             or not Path(binary).is_absolute() or not Path(request["file"]).is_absolute()):
         return None
-    if (request.keys() & {"asset_auth", "asset_account", "profile", "profile_dir", "seed", "perf",
+    studio = request.get("asset_auth") == "studio"
+    offline = request.get("mode") == "check"
+    if ("asset_auth" in request and (not studio or offline)
+            or request.keys() & {"asset_account", "profile", "profile_dir", "seed", "perf",
                           "seed_from_real", "replication", "replication_v1"}
             or request.get("allow_http", False) is not False or request.get("reset_profile", False) is not False):
         return None
@@ -46,13 +61,13 @@ def _key(workspace, binary, request, env):
         if Path(request["file"]).stat().st_size > MAX_PLACE:
             return None
         root = _identity(workspace)
+        place = os.path.normcase(str(Path(request["file"]).resolve(strict=True)))
         info = Path(binary).stat()
         exe = _identity(binary), info.st_size, info.st_mtime_ns, info.st_ctime_ns
     except (OSError, ValueError):
         return None
-    policy = request.get("mode") == "check"
     settings = tuple(sorted((k, v) for k, v in env.items() if v != env["TMPDIR"]))
-    return root, exe, policy, settings
+    return _Key(root, exe, offline, settings, studio, place, request.get("asset_place_id"))
 
 
 def _windows_slot(root):
@@ -96,7 +111,7 @@ def _discard_support(key, cache):
 def guest_support(key, environment):
     """Private disk cache across guest worker replacements. No account or offline check enters it."""
     cache = None
-    if key is not None and not key[2]:
+    if key is not None and not key.offline and not key.studio:
         with _lock:
             if not _closed:
                 cache = _support.get(key)
@@ -127,6 +142,12 @@ def guest_support(key, environment):
 
 def _large(process):
     if os.name != "nt":
+        if os.path.isfile("/proc/self/statm"):
+            try:
+                resident = int(Path(f"/proc/{process.pid}/statm").read_text().split()[1])
+                return resident * os.sysconf("SC_PAGE_SIZE") > MAX_RESIDENT
+            except (IndexError, ValueError, OSError):
+                return True
         return False
     import ctypes as c
     from ctypes import wintypes as w
@@ -209,7 +230,7 @@ class _Worker:
         try:
             if deadline <= time.monotonic():
                 raise subprocess.TimeoutExpired("play_test", 0)
-            self.io = threading.Thread(target=pump, daemon=True, name="play_test guest I/O")
+            self.io = threading.Thread(target=pump, daemon=True, name="play_test worker I/O")
             self.io.start()
             done = job._io_ready.wait(max(0, deadline - time.monotonic()))
             job.raise_if_cancelled()
@@ -228,14 +249,21 @@ class _Worker:
 
     def start(self, job, command, environment, deadline):
         if os.name == "nt":
-            self.slot = _windows_slot(self.key[0][0])
+            self.slot = _windows_slot(self.key.workspace[0])
             if self.slot is None:
                 return False
-        self.scratch = tempfile.TemporaryDirectory(prefix="sw-guest-")
+        self.scratch = tempfile.TemporaryDirectory(prefix="sw-play-worker-")
         folder = self.scratch.name
-        env = dict(self.leases.enter_context(guest_support(self.key, environment)))
-        # Do not inherit real account paths, even if a caller constructed an invalid environment.
-        env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"), folder))
+        studio = self.key.studio
+        expected = {"serve": 1}
+        if studio:
+            env = dict(environment)
+            env.pop("SW_PLAY_GUEST_SUPPORT", None)
+            expected["asset_auth"] = "studio"
+        else:
+            env = dict(self.leases.enter_context(guest_support(self.key, environment)))
+            env.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"), folder))
+        env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), folder))
         self.process = subprocess.Popen(
             [*command, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             bufsize=0, cwd=folder, env=env, start_new_session=os.name != "nt",
@@ -246,7 +274,7 @@ class _Worker:
         else:
             self.close_tree = lambda: play_process._kill_group(self.process)
         reply = self.exchange(job, None, min(deadline, time.monotonic() + 2))
-        return type(reply.get("serve")) is int and reply == {"serve": 1}
+        return type(reply.get("serve")) is int and reply == expected
 
 
 def _expire(worker, stamp):
@@ -258,28 +286,50 @@ def _expire(worker, stamp):
 
 
 def _take(key):
+    discard = []
     with _lock:
         if _closed:
             return None
-        candidates = [w for w in _workers if w.key[0] == key[0]]
+        now = time.monotonic()
+        for worker in list(_workers):
+            if not worker.busy and worker.stale(now):
+                _workers.remove(worker)
+                discard.append(worker)
+        candidates = [w for w in _workers if w.key.workspace == key.workspace]
         for worker in candidates:
-            if not worker.busy and worker.key == key and not worker.stale(time.monotonic()):
+            if not worker.busy and worker.key == key:
                 worker.busy = True
                 worker.timer.cancel()
-                return worker
-        if len(candidates) >= MAX_WORKSPACE or len(_workers) >= MAX_TOTAL:
-            return None
-        worker = _Worker(key)
-        _workers.append(worker)
-        return worker
+                break
+        else:
+            if len(candidates) >= MAX_WORKSPACE or len(_workers) >= MAX_TOTAL:
+                victims = candidates if len(candidates) >= MAX_WORKSPACE else _workers
+                idle = min((w for w in victims if not w.busy), key=lambda w: w.used, default=None)
+                if idle:
+                    _workers.remove(idle)
+                    discard.append(idle)
+            worker = None
+            if len(_workers) < MAX_TOTAL and sum(w.key.workspace == key.workspace for w in _workers) < MAX_WORKSPACE:
+                worker = _Worker(key)
+                _workers.append(worker)
+    try:
+        with contextlib.ExitStack() as cleanup:
+            for old in discard:
+                cleanup.callback(old.close)
+    except Exception:
+        if worker is not None:
+            _release(worker, False)
+        raise
+    return worker
 
 
 def _release(worker, keep):
     with _lock:
         now = time.monotonic()
-        if keep and not _closed and not worker.stale(now):
+        worker.used = now
+        if (keep and not _closed and not worker.stale(now)
+                and not any(w.key == worker.key and not w.busy for w in _workers)):
             worker.busy = False
-            worker.used = now
             worker.timer = threading.Timer(min(IDLE_SECONDS, MAX_SECONDS - (now - worker.born)),
                                            _expire, (worker, now))
             worker.timer.daemon = True
@@ -292,7 +342,7 @@ def _release(worker, keep):
 def close_idle(workspace=None):
     root = _identity(workspace) if workspace is not None else None
     with _lock:
-        idle = [w for w in _workers if not w.busy and (root is None or root == w.key[0])]
+        idle = [w for w in _workers if not w.busy and (root is None or root == w.key.workspace)]
         for worker in idle:
             _workers.remove(worker)
     for worker in idle:
@@ -312,14 +362,31 @@ def _shutdown():
         _discard_support(key, cache)
 
 
+def _can_retry(request):
+    # Account workers cannot write profiles or use game HTTP. Never mix two capture attempts.
+    if "capture_dir" not in request:
+        return True
+    try:
+        with os.scandir(request["capture_dir"]) as entries:
+            return next(entries, None) is None
+    except (TypeError, ValueError, OSError):
+        return False
+
+
 def run(job, command, request, text, deadline, environment):
-    """Return None when ineligible, False on pre-dispatch startup failure. Never retry after dispatch."""
-    if (len(command) != 1 or "file" not in request or "TMPDIR" not in environment
+    """None is ineligible. False asks the host for one isolated attempt within the original deadline."""
+    studio = request.get("asset_auth") == "studio"
+    if (not command or list(command[1:]) != (["--asset-auth", "studio"] if studio else [])
+            or "file" not in request or "TMPDIR" not in environment
             or not getattr(job, "workspace", None) or len(text) >= MAX_LINE):
         return None
     key = _key(job.workspace, command[0], request, environment)
     if key is None:
         return None
+    if studio:
+        text = json.dumps({"workspace": key.workspace[0], "play": request}, separators=(",", ":"))
+        if len(text) >= MAX_LINE:
+            return None
     if request.get("reset_failed_assets") is True:
         close_idle(job.workspace)
     worker = _take(key)
@@ -338,19 +405,38 @@ def run(job, command, request, text, deadline, environment):
         if worker.process.poll() is not None:
             return False
         worker.count += 1
-        frame = worker.exchange(job, (text + "\n").encode("utf-8"), deadline)
+        attempt = deadline
+        if studio:
+            attempt -= min(RETRY_SECONDS, max(0, deadline - time.monotonic()) / 3)
+        try:
+            frame = worker.exchange(job, (text + "\n").encode("utf-8"), attempt)
+        except (subprocess.TimeoutExpired, play_process.MissingReport):
+            if not studio:
+                raise
+            # Stop and reap before checking for partial output or starting another process.
+            failed, worker = worker, None
+            _release(failed, False)
+            job.raise_if_cancelled()
+            if time.monotonic() < deadline and _can_retry(request):
+                return False
+            raise
+        if (studio and type(frame.get("seq")) is int and frame["seq"] == worker.count
+                and frame.get("retire") is True and frame.get("retry_fresh") is True and "result" not in frame):
+            return False
         report = frame.get("result")
         if (type(frame.get("seq")) is not int or frame["seq"] != worker.count or
                 type(frame.get("retire")) is not bool or not isinstance(report, dict) or
                 type(report.get("ok")) is not bool and not isinstance(report.get("error"), str)):
             raise play_process.MissingReport("Invalid play_test worker frame.", worker.process.poll())
         job.raise_if_cancelled()
-        if report.get("ok") is True and not frame["retire"] and not report.get("error"):
+        if (report.get("ok") is True and not frame["retire"] and not report.get("error")
+                and (not studio or report.get("asset_auth") == "studio")):
             with contextlib.suppress(OSError, AttributeError):
                 keep = not _large(worker.process)
         return (1 if report.get("error") else 0), report, ""
     finally:
-        _release(worker, keep)
+        if worker is not None:
+            _release(worker, keep)
         with job.lock:
             job.raise_if_cancelled()
             job._io_ready.clear()

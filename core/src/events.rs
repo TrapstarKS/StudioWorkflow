@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify};
 
 use crate::worker::Client;
@@ -27,6 +27,7 @@ struct Saves {
 }
 
 pub struct Events {
+    pub stop: Notify,
     senders: BTreeMap<String, watch::Sender<Stamp>>,
     refresh: Notify,
     scan: Notify,
@@ -47,6 +48,7 @@ impl Events {
             [], |row| row.get(0),
         )?;
         let events = Arc::new(Self {
+            stop: Notify::new(),
             senders: channels,
             refresh: Notify::new(),
             scan: Notify::new(),
@@ -128,6 +130,10 @@ impl Events {
             Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
             Ok(event) => {
                 for file in event.paths {
+                    if file.file_name().is_some_and(|name| name == "supervisor.stop") {
+                        self.stop.notify_one();
+                        continue;
+                    }
                     if file.file_name().is_some_and(|name| name == "index.sqlite3-wal") {
                         self.refresh();
                         continue;
@@ -158,7 +164,25 @@ impl Events {
 
     pub fn watch(self: &Arc<Self>, root: &Path, client: Client) -> notify::Result<notify::RecommendedWatcher> {
         let folder = root.join("studio");
-        std::fs::create_dir_all(&folder).map_err(notify::Error::io)?;
+        let directory = root.to_owned();
+        let safety = self.clone();
+        tokio::spawn(async move {
+            let mut fingerprints = None;
+            loop {
+                let root = directory.clone();
+                let result = tokio::task::spawn_blocking(move || safety_scan(&root, fingerprints)).await;
+                let changed;
+                (fingerprints, changed) = match result {
+                    Ok(Ok((current, dirty))) => (Some(current), dirty),
+                    _ => (None, true),
+                };
+                if changed {
+                    safety.saves.lock().unwrap().full = true;
+                    safety.scan.notify_one();
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
         let events = self.clone();
         tokio::spawn(async move {
             loop {
@@ -178,10 +202,43 @@ impl Events {
         });
         let events = self.clone();
         let prefix = folder.clone();
+        std::fs::create_dir_all(&folder).map_err(notify::Error::io)?;
         let config = notify::Config::default().with_follow_symlinks(false);
         let mut watcher = notify::RecommendedWatcher::new(move |event| events.record(&prefix, event), config)?;
         watcher.watch(&folder, RecursiveMode::Recursive)?;
         let _ = watcher.watch(&root.join(".studio-workflow"), RecursiveMode::NonRecursive);
         Ok(watcher)
     }
+}
+
+type Fingerprints = BTreeMap<(String, String), (SystemTime, u64)>;
+
+// The helper can be asleep and the native watcher can miss a replacement.
+fn safety_scan(root: &Path, previous: Option<Fingerprints>) -> rusqlite::Result<(Fingerprints, bool)> {
+    let db = Connection::open_with_flags(
+        root.join(".studio-workflow/index.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let studio = root.join("studio");
+    let last_report = studio.join("sync-status.json").metadata().and_then(|m| m.modified()).ok();
+    let mut current = BTreeMap::new();
+    let mut query = db.prepare("SELECT place,path FROM file_bases")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let (place, path): (String, String) = (row.get(0)?, row.get(1)?);
+        if [&place, &path].iter().any(|p| Path::new(p).components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))) {
+            continue;
+        }
+        let file = studio.join(&place).join("Files").join(&path);
+        if let Ok(meta) = file.symlink_metadata() {
+            if let Ok(modified) = meta.modified() {
+                current.insert((place, path), (modified, meta.len()));
+            }
+        }
+    }
+    let dirty = match previous {
+        Some(old) => old != current,
+        None => current.values().any(|(at, _)| last_report.is_none_or(|last| *at >= last)),
+    };
+    Ok((current, dirty))
 }

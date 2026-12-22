@@ -31,7 +31,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install .
 ```
 
-Use the venv interpreter for `python` below. Use half of the processor threads for `CARGO_BUILD_JOBS`, here 6 of 12. Reuse trusted build caches. Monitor CPU, RAM, disk and GPU, pause under pressure and leave GPU tests disabled unless explicitly requested.
+Use the venv interpreter for `python` below. Use half of the processor threads for `CARGO_BUILD_JOBS`. Reuse trusted build caches. Monitor CPU, RAM, disk and GPU, pause under pressure and leave GPU tests disabled unless explicitly requested.
 
 ## Layout
 

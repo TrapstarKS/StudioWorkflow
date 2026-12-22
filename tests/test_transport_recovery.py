@@ -637,8 +637,7 @@ class TransportRecoveryTest(unittest.TestCase):
     def test_replacement_snapshot_removes_and_delivers_nothing_before_it_is_whole(self):
         delivered, queued = self.begin_replacement()
         self.assertEqual(self.operation_row(delivered)['state'], 'uncertain')
-        self.assertEqual(self.operation_row(queued)['state'], 'expired')
-        self.assertEqual(json.loads(self.operation_row(queued)['result'])['delivery'], 'not_delivered')
+        self.assertEqual(self.operation_row(queued)['state'], 'queued')
 
         heartbeat = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)
         self.assertEqual((heartbeat['complete'], heartbeat['operations']), (False, []))
@@ -686,14 +685,21 @@ class TransportRecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'reused'):
             self.post_v3('/operation/result', request_id='result', **{**result, 'outcome': 'rejected'})
 
-        # a late result cannot revive the write that was never delivered
+        # a result for a write that was never delivered settles nothing
         late = self.post_v3('/operation/result', id=queued['id'], outcome='applied')
         self.assertEqual((late['terminal'], late['snapshot_required']), (True, False))
-        self.assertEqual(self.operation_row(queued)['state'], 'expired')
+        self.assertEqual(self.operation_row(queued)['state'], 'queued')
         self.assertEqual(self.base(self.other), 'return "other"\n')
+        # the new snapshot shows its baseline under the same identity, so it leaves now, once
+        jobs = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations']
+        self.assertEqual([(job['id'], job['baseline'], job['source']) for job in jobs],
+                         [(queued['id'], 'return "other"\n', 'return "local"\n')])
         self.assertEqual(self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations'], [])
+        self.post_v3('/changes', scripts=[self.script(self.other, 'return "local"\n', 'identity-2')])
+        self.post_v3('/operation/result', id=queued['id'], outcome='applied')
+        self.assertEqual(self.operation_row(queued)['state'], 'applied')
 
-        # automatic sync queues new operations, one file at a time, each from the base it checked
+        # automatic sync queues the newer save, from the base it checked
         self.tick()
         self.tick(3)
         newer = self.jobs()[-1]
@@ -701,21 +707,15 @@ class TransportRecoveryTest(unittest.TestCase):
         self.assertEqual((newer['path'], newer['baseline'], newer['source']), (self.path, 'return 2\n', 'return 3\n'))
         jobs = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations']
         self.assertEqual([job['id'] for job in jobs], [newer['id']])
-        self.post_v3('/changes', scripts=[self.script(self.path, 'return 3\n', 'identity-1')])
-        self.tick(3)
-        again = self.jobs()[-1]
-        self.assertEqual(len(self.jobs()), 4)
-        self.assertNotEqual(again['id'], queued['id'])
-        self.assertEqual((again['path'], again['baseline'], again['source'], again['state'], again['epoch']),
-                         (self.other, 'return "other"\n', 'return "local"\n', 'queued', 0))
-        self.assertEqual(self.operation_row(queued)['state'], 'expired')
 
     def test_replacement_snapshot_without_the_delivered_source_proves_no_delivery(self):
-        delivered, _ = self.begin_replacement()
+        delivered, queued = self.begin_replacement()
         # the snapshot still shows the baseline: the write failed, or has not happened yet
         self.finish_replacement('return 1\n')
         self.assertEqual(self.operation_row(delivered)['state'], 'uncertain')
         self.assertEqual(self.base(), 'return 1\n')
+        jobs = self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations']
+        self.assertEqual([job['id'] for job in jobs], [queued['id']])
         self.assertEqual(self.post_v3('/heartbeat', operation_chunks=True, package_exports=False)['operations'], [])
         with self.assertRaisesRegex(ValueError, 'pending or uncertain'):
             self.workspace.queue_apply('main', self.path)

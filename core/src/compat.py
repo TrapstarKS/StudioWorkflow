@@ -1,27 +1,47 @@
 """Private pipe adapter to the installed Workspace. No listener or credentials on this pipe."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import secrets
 import sys
 import threading
 import time
 from pathlib import Path
 
-_, _, package, root, recover = sys.argv
+_, _, package, recover = sys.argv
 sys.path.insert(0, package)
 from studioworkflow import bridge, code_identity
+from studioworkflow.config import read_config
 
-pipe = sys.stdout.buffer
+pipe = os.fdopen(os.dup(1), "wb")
+with open(os.devnull, "wb") as sink:
+    os.dup2(sink.fileno(), 1)
 sys.stdout = sys.stderr
 
 
+output_lock = threading.Lock()
+
+
 def send(body):
-    pipe.write(json.dumps(body, ensure_ascii=False, allow_nan=False).encode() + b"\n")
-    pipe.flush()
+    packet = json.dumps(body, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+    with output_lock:
+        pipe.write(packet)
+        pipe.flush()
 
 
 class Workspace(bridge.Workspace):
     def __init__(self, folder):
-        super().__init__(folder)
+        path = folder / ".studio-workflow" / "core-helper.lock"
+        if bridge.is_link(path):
+            raise OSError("Unsafe helper lock")
+        self._owner = path.open("a+b")
+        try:
+            bridge.lock_file(self._owner, blocking=False)
+            super().__init__(folder)
+        except BaseException:
+            self._owner.close()
+            raise
         self.pool_connections()
         self._issues = {}
         self._dirty = set()
@@ -29,9 +49,12 @@ class Workspace(bridge.Workspace):
         self._force_scan = False
         self._dirty_lock = threading.Lock()
         self._closed = threading.Event()
+        self._recovery_wake = threading.Event()
         self._threads = []
 
     def _status(self, db, place=None, *, compact=False):
+        if hasattr(self, "counters"):
+            return super()._status(db, place, compact=compact)
         result = super()._status(db, place, compact=True)
         if compact:
             return result
@@ -86,24 +109,52 @@ class Workspace(bridge.Workspace):
                 self._dirty.clear()
         self.maintenance_wake.set()
 
+    def idle(self):
+        with self._dirty_lock:
+            if self._dirty or self._active or self._force_scan:
+                return False
+        if any(item.get("state") in {"monitoring", "joining", "verifying_exit", "waiting_other_studio"}
+               for item in self.reconnect_status.copy().values()):
+            return False
+        with self.connect() as db:
+            return not db.execute("""
+                SELECT EXISTS(SELECT 1 FROM sessions WHERE heartbeat>?)
+                  OR EXISTS(SELECT 1 FROM operations WHERE state IN ('queued','delivered'))
+                  OR EXISTS(SELECT 1 FROM autosync WHERE state='waiting')
+            """, (time.time() - self.config["heartbeat_timeout_seconds"],)).fetchone()[0]
+
     def start(self):
-        for target in ([self.scan, self.recover] if recover == "1" else [self.scan]):
+        if self._threads:
+            return
+        for target in (self.scan, self.recover):
             thread = threading.Thread(target=target, daemon=True)
             thread.start()
             self._threads.append(thread)
 
     def stop(self):
         self._closed.set()
+        self._recovery_wake.set()
         self.maintenance_wake.set()
         for thread in self._threads:
-            thread.join(timeout=2)
+            thread.join()
         self.close()
+        self._owner.close()
+
+    def _signal_recovery(self, place):
+        super()._signal_recovery(place)
+        self._recovery_wake.set()
 
     def recover(self):
         from studioworkflow.bridge_recovery import Recovery
-        schedule = bridge._RecoverySchedule(self, Recovery(self))
+
+        class NoReconnect:
+            def tick(self, place):
+                pass
+
+        schedule = bridge._RecoverySchedule(self, Recovery(self) if recover == "1" else NoReconnect())
         checkpoint = time.monotonic() + 300
         while not self._closed.is_set():
+            self._recovery_wake.clear()
             try:
                 schedule.tick()
                 if time.monotonic() >= checkpoint:
@@ -114,7 +165,7 @@ class Workspace(bridge.Workspace):
                             self.checkpoint(name)
             except Exception:
                 pass
-            self._closed.wait(max(0.05, schedule.timeout(time.monotonic() + 0.5)))
+            self._recovery_wake.wait(max(0.05, schedule.timeout(time.monotonic() + bridge.RECOVERY_INTERVAL)))
 
     def archive_saves(self, dirty, fingerprints):
         for place, relative in dirty:
@@ -141,32 +192,47 @@ class Workspace(bridge.Workspace):
 
     def scan(self):
         fingerprints = {}
+        saves = bridge.SaveClock(self) if hasattr(bridge, "SaveClock") else None
         safety = report = next_active = 0
         backoff = 0.5
         while not self._closed.is_set():
             self.maintenance_wake.clear()
+            with self.recovery_lock:
+                if self.recovery_events:
+                    self._recovery_wake.set()
             with self._dirty_lock:
                 dirty, self._dirty = self._dirty, set()
                 full, self._force_scan = self._force_scan, False
                 active, self._active = self._active, False
             now = time.monotonic()
             try:
+                with self.connect() as db:
+                    live = db.execute("SELECT 1 FROM sessions WHERE heartbeat>? LIMIT 1",
+                                      (time.time() - self.config["heartbeat_timeout_seconds"],)).fetchone()
+                changed = dirty
                 if full or now >= safety:
+                    changed = set()
                     try:
-                        self.archive_local_changes(fingerprints)
+                        changed = self.archive_local_changes(fingerprints)
                     except (OSError, ValueError):
                         # auto_sync records individual unreadable files as blocked.
                         pass
                     safety = time.monotonic() + 30
-                    dirty = None
+                    dirty = None if live else dirty.union(changed)
                     self._issues.clear()
                 elif dirty:
                     self.archive_saves(dirty, fingerprints)
                     for place, _ in dirty:
                         self._issues.pop(place, None)
-                if dirty is None or active or now >= next_active:
+                settled = saves and saves.due() <= now
+                if saves:
+                    saves.tick(changed, now)
+                if dirty is None or active or settled or now >= next_active:
+                    if hasattr(self, "deliver_deferred"):
+                        self.deliver_deferred()
                     due = self.auto_sync(only=dirty)
-                    next_active = time.monotonic() + (1 if due is None else max(0.02, min(1, due - time.time())))
+                    delay = 1 if due is None else max(0.02, min(1, due - time.time()))
+                    next_active = time.monotonic() + (delay if live else bridge.IDLE_TICK_SECONDS)
                 if now >= report:
                     self.write_sync_status()
                     report = time.monotonic() + 5
@@ -176,7 +242,8 @@ class Workspace(bridge.Workspace):
                 self._closed.wait(backoff)
                 backoff = min(30, backoff * 2)
                 continue
-            self.maintenance_wake.wait(max(0.01, min(next_active, report, safety) - time.monotonic()))
+            deadline = min(next_active, report, safety, saves.due() if saves else float("inf"))
+            self.maintenance_wake.wait(max(0.01, deadline - time.monotonic()))
 
     def probe(self, payload):
         place = payload["place"]
@@ -258,8 +325,16 @@ class Workspace(bridge.Workspace):
 
 def dispatch(ws, request):
     action = request["action"]
-    if action == "start":
+    if action == "init":
+        return {"code": code_identity(), "port": ws.config["port"],
+                "installation_id": ws.config["installation_id"],
+                "minimum_observer_protocol": ws.config["minimum_observer_protocol"],
+                "timeout": ws.config["heartbeat_timeout_seconds"],
+                "places": {name: v["place_id"] for name, v in ws.config["places"].items()}}
+    if action != "bind_failure":
         ws.start()
+    if action == "start":
+        return {"ok": True}
     elif action == "bind_failure":
         from studioworkflow.bridge_ports import _report
         path = ws.state / "bridge_bind_failed.json"
@@ -272,16 +347,28 @@ def dispatch(ws, request):
     elif action == "scan":
         ws.schedule(map(tuple, request["paths"]), request["full"])
     elif action == "probe":
-        return ws.probe(request["payload"])
+        return getattr(ws, "wait_probe", ws.probe)(request["payload"])
+    elif action == "poll_probe":
+        if hasattr(ws, "poll_probe"):
+            return ws.poll_probe(request["payload"])
+        return {"fallback": True}
     elif action == "disconnect_hint":
-        ws._signal_recovery(request["place"])
+        if hasattr(ws, "poll_closed"):
+            ws.poll_closed(request["place"], request["session"], request["epoch"])
+        else:
+            ws._signal_recovery(request["place"])
     elif action == "wake":
         ws.schedule()
+        if hasattr(ws, "wake"):
+            return ws.wake({"place": request["place"]})
     else:
         payload = request["payload"]
         version = payload.get("protocol_version", 1)
         if type(version) is int and version >= 2:
-            result = ws.try_receive(action, payload)
+            client = ()
+            if hasattr(ws, "resolve_client"):
+                client = (ws.resolve_client(action, payload, request["peer"][1], ws.config["port"]),)
+            result = ws.try_receive(action, payload, *client)
             if result is None:
                 return {"ok": True, "retry": True, "retry_after_seconds": 0.2}
         else:
@@ -292,18 +379,108 @@ def dispatch(ws, request):
     return {"ok": True}
 
 
-workspace = Workspace(Path(root))
-send({"code": code_identity(), "port": workspace.config["port"],
-      "timeout": workspace.config["heartbeat_timeout_seconds"],
-      "places": {name: v["place_id"] for name, v in workspace.config["places"].items()}})
+class StudioBroker:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proxy = self.generation = None
+
+    def close(self):
+        if self.proxy:
+            self.proxy.close()
+        self.proxy = self.generation = None
+
+    def request(self, request):
+        from studioworkflow.studio import StudioMCP, StudioMCPError, studio_mcp_command
+        with self.lock:
+            deadline = request["deadline"]
+            if deadline <= time.monotonic():
+                return {"ok": False, "reason": "expired"}
+            if self.proxy and (self.proxy.closed or self.proxy.failure or self.proxy.process.poll() is not None):
+                self.close()
+            method = request["method"]
+            if method == "open":
+                if not self.proxy:
+                    command = studio_mcp_command()
+                    if not command:
+                        return {"ok": False, "reason": "not_installed"}
+                    proxy = StudioMCP(command, timeout=120)
+                    proxy.deadline = deadline
+                    self.proxy = proxy.__enter__()
+                    self.generation = secrets.token_hex(16)
+                return {"ok": True, "generation": self.generation}
+            if not self.proxy or request["generation"] != self.generation:
+                return {"ok": False, "reason": "session_changed"}
+            params = request["params"]
+            if method == "tools/call":
+                if params.get("name") != "list_roblox_studios" and not params.get("arguments", {}).get("studio_id"):
+                    return {"ok": False, "reason": "missing_target"}
+            elif method != "tools/list":
+                return {"ok": False, "reason": "unsupported_method"}
+            self.proxy.deadline = deadline
+            try:
+                return {"ok": True, "result": self.proxy.request(method, params)}
+            except StudioMCPError:
+                return {"ok": False, "reason": "studio_rejected"}
+            except Exception:
+                self.close()
+                return {"ok": False, "reason": "studio_unconfirmed"}
+
+
+workspaces = {}
+locks = {}
+studio = StudioBroker()
+
+
+def handle(packet):
+    root, request = packet["root"], packet["request"]
+    action = request["action"]
+    if action == "studio":
+        return studio.request(request)
+    if action == "idle":
+        return {"idle": all(ws.idle() for ws in list(workspaces.values()))}
+    with locks.setdefault(root, threading.Lock()):
+        if action == "close":
+            ws = workspaces.pop(root, None)
+            if ws:
+                ws.stop()
+            return {"ok": True}
+        ws = workspaces.get(root)
+        if ws is None:
+            binding = request.get("binding")
+            if binding:
+                config = read_config(Path(root))
+                if (binding["installation_id"] != config["installation_id"]
+                        or binding["port"] != config["port"]
+                        or binding["timeout"] != config["heartbeat_timeout_seconds"]
+                        or binding["places"] != {k: v["place_id"] for k, v in config["places"].items()}
+                        or binding["minimum_observer_protocol"] != config["minimum_observer_protocol"]
+                        or binding["code"]["fingerprint"] != code_identity()["fingerprint"]):
+                    raise ValueError("Workspace or installation changed. Restart the bridge.")
+            ws = Workspace(Path(root))
+            if binding and ws.config != config:
+                ws.stop()
+                raise ValueError("Workspace changed while opening. Restart the bridge.")
+            workspaces[root] = ws
+        return dispatch(ws, request)
+
+
+def respond(packet):
+    try:
+        send({"id": packet["id"], "status": 200, "body": handle(packet)})
+    except (ValueError, TypeError, KeyError) as exc:
+        status = 400 if packet["request"]["action"] in ("probe", "poll_probe") else 409
+        send({"id": packet["id"], "status": status, "body": {"error": str(exc)}})
+    except Exception:
+        send({"id": packet["id"], "status": 500, "body": {"error": "Workspace operation failed"}})
+
+
 try:
-    for raw in sys.stdin.buffer:
-        request = json.loads(raw)
-        try:
-            send({"status": 200, "body": dispatch(workspace, request)})
-        except (ValueError, TypeError, KeyError) as exc:
-            send({"status": 400 if request["action"] == "probe" else 409, "body": {"error": str(exc)}})
-        except Exception:
-            send({"status": 500, "body": {"error": "Workspace operation failed"}})
+    with ThreadPoolExecutor(max_workers=8) as workers, ThreadPoolExecutor(max_workers=1) as broker:
+        for raw in sys.stdin.buffer:
+            packet = json.loads(raw)
+            executor = broker if packet["request"]["action"] == "studio" else workers
+            executor.submit(respond, packet)
 finally:
-    workspace.stop()
+    studio.close()
+    for workspace in workspaces.values():
+        workspace.stop()

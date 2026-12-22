@@ -15,6 +15,7 @@ local plugin = fixture.plugin
 local _G = fixture.globals
 local os = { clock = function() return fixture.now end }
 local warn = function(message) table.insert(fixture.warnings, message) end
+local Enum = { HashAlgorithm = { Sha256 = "sha256" } }
 local __WORKFLOW_CONFIGURATION__ = fixture.configuration
 ]] .. observer)
 
@@ -35,6 +36,7 @@ local function newFixture()
         warnings = {},
         operations = {},
         operationChunks = {},
+        history = {},
         results = {},
         mirror = {},
         staging = {},
@@ -42,6 +44,7 @@ local function newFixture()
         outboundPaused = false,
         runEdit = true,
         writes = 0,
+        generation = 1,
         updateCalls = 0,
         connected = 0,
         destroyedEvents = 0,
@@ -393,9 +396,25 @@ local function newFixture()
         if endpoint == "/snapshot/start" then
             fixture.complete = false
             fixture.staging = {}
+        elseif endpoint == "/snapshot/manifest" then
+            response.missing = {}
+
+            for _, entry in payload.entries do
+                assert(entry.source == nil and #entry.sha256 == 64)
+                local source = fixture.history[entry.sha256]
+
+                if source then
+                    local record = table.clone(entry)
+                    record.source = source
+                    fixture.staging[entry.path] = record
+                else
+                    table.insert(response.missing, entry.path)
+                end
+            end
         elseif endpoint == "/snapshot/batch" then
             for _, record in payload.scripts do
                 fixture.staging[record.path] = record
+                fixture.history[serde.hash("sha256", record.source)] = record.source
             end
         elseif endpoint == "/snapshot/finish" then
             fixture.mirror = fixture.staging
@@ -427,6 +446,15 @@ local function newFixture()
             response = table.clone(assert(fixture.operationChunks[payload.id])[payload.position])
         elseif endpoint == "/operation/result" then
             fixture.results[payload.id] = payload
+        elseif endpoint == "/operation/results" then
+            assert(#payload.results >= 1 and #payload.results <= 16)
+
+            for _, result in payload.results do
+                fixture.results[result.id] = result
+            end
+
+            response.terminal = true
+            response.snapshot_required = false
         else
             error("Unexpected request: " .. endpoint)
         end
@@ -448,6 +476,29 @@ local function newFixture()
             fixture.beforeRequest(endpoint, payload)
         end
 
+        if endpoint == "/poll" then
+            assert(not fixture.poll, "Overlapping polls")
+            local answer
+
+            if payload.generation ~= fixture.generation then
+                answer = { ok = true, work = true, generation = fixture.generation, epoch = payload.epoch }
+            else
+                local held = { thread = coroutine.running() }
+                fixture.poll = held
+                held.timer = fixture.task.delay(payload.wait_seconds, function()
+                    fixture:answerPoll({ ok = true, work = false, generation = fixture.generation, epoch = payload.epoch })
+                end)
+                answer = coroutine.yield()
+            end
+
+            if answer == "dropped" then
+                error("Simulated connection reset")
+            end
+
+            return { Success = answer ~= "refused", StatusCode = if answer == "refused" then 400 else 200,
+                Body = self:JSONEncode(if answer == "refused" then {} else answer) }
+        end
+
         if fixture.busyResponse then
             local busy = fixture.busyResponse(endpoint, payload)
 
@@ -460,6 +511,10 @@ local function newFixture()
 
         if cached then
             assert(cached.body == request.Body, "Request identity changed content")
+        end
+
+        if fixture.refusedRoute == endpoint then
+            return { Success = false, StatusCode = 400, Body = "{}" }
         end
 
         local response = if cached then nil else serverResponse(endpoint, payload)
@@ -500,6 +555,16 @@ local function newFixture()
 
     local services = {
         HttpService = http,
+        EncodingService = {
+            ComputeStringHash = function(_, input, algorithm)
+                assert(algorithm == "sha256")
+
+                -- Roblox returns the 32 bytes, not their hex form.
+                return (string.gsub(serde.hash("sha256", input), "%x%x", function(pair)
+                    return string.char(tonumber(pair, 16))
+                end))
+            end,
+        },
         RunService = { IsEdit = function() return fixture.runEdit end },
         StudioTestService = fixture.studio,
         ScriptEditorService = editor,
@@ -521,6 +586,19 @@ local function newFixture()
         return self.controller
     end
 
+    function fixture:answerPoll(answer)
+        local held = assert(self.poll, "No open poll")
+        self.poll = nil
+        self.task.cancel(held.timer)
+        schedule(held.thread, 0, { answer })
+    end
+
+    function fixture:announceWork()
+        self.generation += 1
+        self:answerPoll({ ok = true, work = true, generation = self.generation, epoch = 0 })
+        self:advance(0)
+    end
+
     function fixture:release()
         local held = assert(self.held, "No suspended HTTP request")
         self.held = nil
@@ -529,13 +607,13 @@ local function newFixture()
         self:advance(0)
     end
 
-    function fixture:operation(source, chunked)
-        local record = assert(self.mirror["ReplicatedStorage/Example.luau"])
+    function fixture:operation(source, chunked, name)
+        local record = assert(self.mirror["ReplicatedStorage/" .. (name or "Example") .. ".luau"])
         local operation = {
             id = "operation-" .. tostring(#self.requests + #self.operations + 1),
             instance_id = record.metadata.instance_id,
             path = record.path,
-            baseline = self.script.Source,
+            baseline = if name then record.source else self.script.Source,
             source = source,
         }
 
@@ -1367,6 +1445,277 @@ test("queued operations drain back to back while idle polling stays at one per s
     assert(fixture:count("/heartbeat") == heartbeats + 4)
     fixture:advance(3)
     assert(fixture:count("/heartbeat") == heartbeats + 7)
+end)
+
+local function polled(fixture)
+    fixture.responseHook = function(endpoint, payload, response)
+        if endpoint == "/snapshot/start" then
+            assert(table.find(payload.capabilities, "poll"))
+            response.capabilities = { "poll" }
+        end
+    end
+    fixture:start()
+    fixture:advance(3)
+    assert(fixture.poll, "The poll is not open")
+end
+
+test("an open poll delivers a save without waiting for the next heartbeat", function(fixture)
+    polled(fixture)
+    local operation = fixture:operation("return 'now'")
+    local before = fixture.now
+    fixture:announceWork()
+    assert(fixture.now == before and fixture.results[operation.id].outcome == "applied")
+    fixture:advance(0.2)
+    assert(fixture.poll, "The next poll did not open")
+end)
+
+test("work announced while a heartbeat is on its way is fetched at once", function(fixture)
+    polled(fixture)
+    fixture.holdRoute = "/heartbeat"
+    fixture:advance(2.5)
+    assert(fixture.held, "No heartbeat is on its way")
+    local operation = fixture:operation("return 'now'")
+    fixture:announceWork()
+    fixture:release()
+    fixture:advance(0.3)
+    assert(fixture.results[operation.id] and fixture.results[operation.id].outcome == "applied")
+end)
+
+test("with a poll open an idle observer sends a heartbeat every two seconds", function(fixture)
+    polled(fixture)
+    local heartbeats, polls = fixture:count("/heartbeat"), fixture:count("/poll")
+    fixture:advance(12)
+    local sent = fixture:count("/heartbeat") - heartbeats
+    assert(sent >= 5 and sent <= 7)
+    assert(fixture:count("/poll") - polls <= 3)
+    assert(fixture.controller.transportStatus().polling)
+end)
+
+test("a dropped poll returns to one-second heartbeats and is opened again", function(fixture)
+    polled(fixture)
+    local polls = fixture:count("/poll")
+    fixture:answerPoll("dropped")
+    fixture:advance(0)
+    assert(not fixture.controller.transportStatus().polling and fixture.controller.transportStatus().retryFailures == 0)
+    local operation = fixture:operation("return 'fallback'")
+    fixture:advance(1.9)
+    assert(fixture:count("/poll") == polls and fixture.results[operation.id].outcome == "applied")
+    fixture:advance(1)
+    assert(fixture:count("/poll") == polls + 1 and fixture.poll)
+    assert(fixture:count("/snapshot/start") == 1)
+end)
+
+test("a refused poll is not repeated before the next snapshot", function(fixture)
+    polled(fixture)
+    local polls = fixture:count("/poll")
+    fixture:answerPoll("refused")
+    fixture:advance(20)
+    assert(fixture:count("/poll") == polls and not fixture.controller.transportStatus().polling)
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setMode(true)
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/start") == 2 and fixture:count("/poll") > polls)
+end)
+
+test("a poll that outlives its epoch cannot start work for the new one", function(fixture)
+    polled(fixture)
+    fixture:setMode(false)
+    fixture:advance(1)
+    local requests = fixture:count("/heartbeat")
+    fixture:announceWork()
+    assert(fixture:count("/heartbeat") == requests and fixture.writes == 0)
+    fixture:setMode(true)
+    fixture:advance(2)
+    assert(fixture:count("/snapshot/start") == 2 and fixture.poll)
+end)
+
+test("a bridge that does not offer the poll never receives one", function(fixture)
+    fixture:start()
+    fixture:advance(5)
+    assert(fixture:count("/poll") == 0 and fixture:count("/heartbeat") >= 5)
+end)
+
+-- Three scripts, and a bridge that grants batches.
+local function batched(fixture)
+    fixture:add("Second", "return 'second'")
+    fixture:add("Third", "return 'third'")
+    fixture.responseHook = function(endpoint, payload, response)
+        if endpoint == "/snapshot/start" then
+            assert(table.find(payload.capabilities, "operation_batch"))
+            response.capabilities = { "operation_batch" }
+        end
+    end
+    fixture:start()
+    fixture:advance(1)
+    return fixture:operation("return 1"), fixture:operation("return 2", false, "Second"), fixture:operation("return 3", false, "Third")
+end
+
+
+
+test("a batch is applied in order and answered in one request", function(fixture)
+    local first, second, third = batched(fixture)
+    local order = {}
+    fixture.afterWrite = function(instance)
+        table.insert(order, instance.Name)
+    end
+    local heartbeats, changes = fixture:count("/heartbeat"), fixture:count("/changes")
+    fixture:advance(1)
+
+    for _, operation in { first, second, third } do
+        assert(fixture.results[operation.id].outcome == "applied")
+        assert(fixture.mirror[operation.path].source == operation.source)
+    end
+
+    assert(table.concat(order, " ") == "Example Second Third")
+    assert(fixture:count("/operation/results") == 1 and fixture:count("/operation/result") == 0)
+    assert(fixture:count("/changes") == changes + 1 and fixture:count("/heartbeat") == heartbeats + 2)
+
+    for _, request in fixture.requests do
+        assert(request.endpoint ~= "/heartbeat" or request.payload.operation_limit == 16)
+    end
+end)
+
+test("a refused write in a batch stops only what depends on it", function(fixture)
+    local first, second, third = batched(fixture)
+    second.after = { first.id }
+    fixture.beforeWrite = function(instance)
+        if instance == fixture.script then
+            fixture:setSource(instance, "return 'teammate'")
+        end
+    end
+    fixture:advance(1)
+    assert(fixture.results[first.id].outcome == "rejected" and fixture.script.Source == "return 'teammate'")
+    local result = fixture.results[second.id]
+    assert(result.outcome == "rejected" and result.details.code == "dependency_failed" and result.details.write_attempted == false)
+    assert(fixture.mirror[second.path].source == "return 'second'")
+    assert(fixture.results[third.id].outcome == "applied" and fixture.writes == 1)
+end)
+
+test("Play in the middle of a batch answers for every write that did not start", function(fixture)
+    local first, second, third = batched(fixture)
+    fixture.beforeWrite = function(instance)
+        if instance ~= fixture.script then
+            fixture:setMode(false)
+        end
+    end
+    fixture:advance(2)
+    assert(fixture.writes == 1 and fixture.updateCalls == 2)
+    assert(fixture:count("/operation/results") == 0)
+    fixture:setMode(true)
+    fixture:advance(2)
+    assert(fixture.results[first.id].outcome == "applied")
+
+    for _, operation in { second, third } do
+        local result = fixture.results[operation.id]
+        assert(result.outcome == "rejected" and result.details.code == "play_mode" and result.details.write_attempted == false)
+    end
+
+    assert(fixture.writes == 1 and fixture:count("/operation/results") == 1)
+end)
+
+test("a bridge that stopped taking batches still receives every result once", function(fixture)
+    local first, second, third = batched(fixture)
+    fixture.refusedRoute = "/operation/results"
+    fixture.responseHook = nil
+    fixture:advance(6)
+
+    for _, operation in { first, second, third } do
+        assert(fixture.results[operation.id].outcome == "applied")
+    end
+
+    assert(fixture:count("/operation/results") == 1 and fixture:count("/operation/result") == 3 and fixture.writes == 3)
+end)
+
+test("a bridge that does not offer batches is asked for one operation at a time", function(fixture)
+    fixture:start()
+    local operation = fixture:operation("return 'alone'")
+    fixture:advance(1)
+    assert(fixture.results[operation.id].outcome == "applied" and fixture:count("/operation/results") == 0)
+
+    for _, request in fixture.requests do
+        assert(request.payload.operation_limit == nil)
+    end
+end)
+
+local function sentSources(fixture, from)
+    local paths = {}
+
+    for index = from, #fixture.requests do
+        local request = fixture.requests[index]
+
+        if request.endpoint == "/snapshot/batch" then
+            for _, record in request.payload.scripts do
+                table.insert(paths, record.path)
+            end
+        end
+    end
+
+    table.sort(paths)
+    return table.concat(paths, " ")
+end
+
+test("a new snapshot sends only the sources the bridge never saw", function(fixture)
+    fixture:add("Second", "return 'second'")
+    fixture.responseHook = function(endpoint, payload, response)
+        if endpoint == "/snapshot/start" then
+            assert(table.find(payload.capabilities, "manifest"))
+            response.capabilities = { "manifest" }
+        end
+    end
+    fixture:start()
+    fixture:advance(1)
+    assert(sentSources(fixture, 1) == "ReplicatedStorage/Example.luau ReplicatedStorage/Second.luau")
+    local from = #fixture.requests + 1
+    fixture:setMode(false)
+    fixture:advance(1)
+    fixture:setSource(fixture.script, "return 'play'")
+    fixture:setMode(true)
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/manifest") == 2 and fixture:count("/snapshot/finish") == 2)
+    assert(sentSources(fixture, from) == "ReplicatedStorage/Example.luau")
+    assert(fixture.mirror["ReplicatedStorage/Example.luau"].source == "return 'play'")
+    assert(fixture.mirror["ReplicatedStorage/Second.luau"].source == "return 'second'")
+end)
+
+test("a manifest is cut before its size limit and a longer entry goes whole", function(fixture)
+    for index = 1, 3 do
+        fixture:add("Long" .. index .. string.rep("a", 90000), "return " .. index)
+    end
+
+    fixture:add("Longer" .. string.rep("a", 250000), "return 'longer'")
+    fixture.responseHook = function(endpoint, _, response)
+        if endpoint == "/snapshot/start" then
+            response.capabilities = { "manifest" }
+        end
+    end
+    fixture:start()
+    fixture:advance(1)
+    local entries = 0
+
+    for _, request in fixture.requests do
+        if request.endpoint == "/snapshot/manifest" then
+            entries += #request.payload.entries
+            assert(#request.body < 401000)
+        end
+    end
+
+    assert(fixture:count("/snapshot/manifest") == 2 and entries == 4)
+    assert(fixture:count("/snapshot/finish") == 1)
+    local received = 0
+
+    for _ in fixture.mirror do
+        received += 1
+    end
+
+    assert(received == 5)
+end)
+
+test("a bridge that does not offer the manifest receives every source", function(fixture)
+    fixture:start()
+    fixture:advance(1)
+    assert(fixture:count("/snapshot/manifest") == 0)
+    assert(sentSources(fixture, 1) == "ReplicatedStorage/Example.luau")
 end)
 
 print("Observer lifecycle: " .. tostring(passed) .. " scenarios passed")
