@@ -1061,11 +1061,11 @@ impl Gpu {
             let mut sampled: Option<Generations> = None;
             let mut status = assets::Status::default();
             let mut pass = BuildPass::default();
-            let (_, waited) = self.wake.clone().settle(until, || {
+            let (_, waited) = self.wake.clone().settle_with_retry(until, || {
                 let now = self.generations();
-                if sampled != Some(now) {
-                    if fits > 0 && sampled.is_none_or(|last| last[0] != now[0] || last[3] != now[3])
-                        && let Some(manifest) = &mut self.manifest
+                let retry = self.manifest.as_mut().and_then(|manifest| {
+                    if manifest.ask_again_in().is_some()
+                        || (fits > 0 && sampled.is_none_or(|last| last[0] != now[0] || last[3] != now[3]))
                     {
                         let source = scene::Drawn {
                             stores: scene::Stores { meshes: &self.meshes, textures: &self.textures, csg: &self.csg },
@@ -1075,6 +1075,9 @@ impl Gpu {
                         manifest.request(&doc.dom, &source);
                         fits = fitting(manifest.visible());
                     }
+                    manifest.ask_again_in()
+                });
+                if sampled != Some(now) {
                     if sampled.is_none_or(|last| last[1] != now[1]) {
                         if maps[0] > 0 {
                             maps[0] = self.material_maps(&samples);
@@ -1088,7 +1091,7 @@ impl Gpu {
                     self.settled = now;
                     sampled = Some(now);
                 }
-                ((), status.coming > 0 || maps != [0, 0] || fits > 0)
+                ((), status.coming > 0 || maps != [0, 0] || fits > 0 || retry.is_some(), retry)
             });
             self.waited += waited;
             // Coalesce the whole wave. A texture behind a mesh can start a new one.
@@ -1245,9 +1248,9 @@ impl Gpu {
                 super::observe_assets(doc, ids);
             }
         });
-        let (_, waited) = self.wake.settle(until, || {
+        let (_, waited) = self.wake.settle_with_retry(until, || {
             let progress = manifest.request(&doc.dom, &source);
-            ((), !progress.settled())
+            ((), !progress.settled(), manifest.ask_again_in())
         });
         self.waited += waited;
     }

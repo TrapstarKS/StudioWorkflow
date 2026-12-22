@@ -84,17 +84,31 @@ impl Wake {
     /// Read the epoch before looking in the stores. A concurrent completion cannot slip
     /// between the last read and sleeping, and no store lock is taken under this lock.
     pub(super) fn settle<T>(&self, until: Instant, mut probe: impl FnMut() -> (T, bool)) -> (T, Duration) {
+        self.settle_with_retry(until, || {
+            let (snapshot, pending) = probe();
+            (snapshot, pending, None)
+        })
+    }
+
+    /// A transient failure may become eligible for another request without a store event.
+    pub(super) fn settle_with_retry<T>(
+        &self, until: Instant, mut probe: impl FnMut() -> (T, bool, Option<Duration>),
+    ) -> (T, Duration) {
         let (epoch, changed) = &*self.0;
         let mut waited = Duration::ZERO;
         loop {
             let before = *epoch.lock().unwrap_or_else(|e| e.into_inner());
-            let (snapshot, pending) = probe();
-            let now = Instant::now();
-            if !pending || now >= until {
+            let (snapshot, pending, retry) = probe();
+            if !pending {
                 return (snapshot, waited);
             }
             let latest = epoch.lock().unwrap_or_else(|e| e.into_inner());
-            let _result = changed.wait_timeout_while(latest, until - now, |n| *n == before)
+            let now = Instant::now();
+            if now >= until {
+                return (snapshot, waited);
+            }
+            let delay = retry.map_or(until - now, |interval| interval.min(until - now));
+            let _result = changed.wait_timeout_while(latest, delay, |n| *n == before)
                 .unwrap_or_else(|e| e.into_inner());
             waited += now.elapsed();
         }
@@ -113,6 +127,25 @@ mod tests {
         status.record("mesh", 17, state);
         let pending = status.coming > 0;
         (status, pending)
+    }
+
+    #[test]
+    fn transient_failure_retries_without_an_arrival_but_not_after_the_budget() {
+        let wake = Wake::default();
+        let mut requests = 0;
+        let until = Instant::now() + Duration::from_secs(5);
+        let (ready, _) = wake.settle_with_retry(until, || {
+            requests += 1;
+            (Instant::now() < until, requests == 1, Some(Duration::from_millis(1)))
+        });
+        assert!(ready);
+        assert_eq!(requests, 2);
+        let (_, waited) = wake.settle_with_retry(Instant::now(), || {
+            requests += 1;
+            ((), true, Some(Duration::from_secs(30)))
+        });
+        assert_eq!(requests, 3);
+        assert_eq!(waited, Duration::ZERO);
     }
 
     #[test]
