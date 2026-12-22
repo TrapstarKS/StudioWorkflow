@@ -282,6 +282,44 @@ class QueueDuringPlay(BatchCase):
     def test_replacing_a_write_studio_already_took_is_not_a_conflict(self):
         self.apply_over_a_delivered_write("return 'second'\n")
 
+    def packaged(self, path):
+        """The same script and source, now under a package another place owns."""
+        self.ws.config["package_owner"] = "hub"
+        script = self.script
+        return patch.object(self, "script", side_effect=lambda name: dict(script(name), metadata=dict(
+            script(name)["metadata"], **({"package": {"root": "ReplicatedStorage/Kit"}} if name == path else {}))))
+
+    def test_a_script_that_joined_a_package_during_play_is_not_written(self):
+        self.open()
+        packaged, kept = self.edit(FIRST), self.edit(SECOND)
+        self.play()
+        with self.packaged(FIRST):
+            self.back_to_edit()
+        self.assertEqual([job["id"] for job in self.fetch(epoch=4)], [kept])
+        self.assertEqual(self.states(packaged), ["expired"])
+        self.assertEqual(self.row(packaged)["result"]["delivery"], "not_delivered")
+        self.assertIn("package", self.row(packaged)["result"]["error"])
+
+    def test_a_script_that_joins_a_package_while_its_edit_is_queued_is_not_written(self):
+        self.open()
+        packaged, kept = self.edit(FIRST), self.edit(SECOND)
+        with self.packaged(FIRST):
+            self.post("/changes", scripts=[self.script(FIRST)])
+        self.assertEqual(self.row(packaged)["result"]["delivery"], "not_delivered")
+        self.assertEqual([job["id"] for job in self.fetch()], [kept])
+
+    def test_a_bridge_that_reopens_with_another_package_rule_checks_the_queue_again(self):
+        self.open()
+        packaged = self.edit(FIRST)
+        with self.packaged(FIRST):
+            self.ws.config.pop("package_owner")
+            self.post("/changes", scripts=[self.script(FIRST)])
+            self.assertEqual(self.states(packaged), ["queued"])
+            self.ws.config["package_owner"] = "hub"
+            self.play()
+            self.back_to_edit()
+        self.assertEqual(self.states(packaged), ["expired"])
+
     def test_keeping_the_studio_version_ends_the_queued_edit(self):
         self.open()
         operation = self.edit(FIRST)

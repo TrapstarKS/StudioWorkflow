@@ -875,8 +875,8 @@ class Workspace(LiveSync):
                            (time.time(), json.dumps({"error": reason, "delivery": "not_delivered"}), place, path))
 
     def _outdated(self, connection, row, current):
-        """Why work queued before this inventory may no longer go to Studio, or None. The script and the local
-        file are proven again, because a Play session leaves time for any of them to change."""
+        """Why work queued before this inventory may no longer go to Studio, or None. The script, the permission
+        to edit it and the local file are proven again: a Play session leaves time for any of them to change."""
         record = connection.execute("""SELECT s.source,s.metadata,l.created AS held FROM scripts s
             LEFT JOIN leases l ON l.place=s.place AND l.path=s.path WHERE s.place=? AND s.path=?""",
                                     (row["place"], row["path"])).fetchone()
@@ -887,6 +887,9 @@ class Workspace(LiveSync):
                 # A duplicate-name identity is verified again after every epoch.
                 or ("~g" in row["path"] and row["epoch"] != current["epoch"])):
             return "The script changed before this edit was sent"
+        blocked = self.package_delivery_block(row["place"], metadata)
+        if blocked:
+            return blocked
         try:
             local = read_text(self.work_file(row["place"], row["path"]))
         except (OSError, UnicodeError, ValueError):
@@ -1389,6 +1392,10 @@ class Workspace(LiveSync):
         work_file = self.work_file(place, record["path"])
         if observed:
             self.observe_operations(connection, place, record, snapshot)
+        # Here and not at the hand-out, which the Rust bridge also does.
+        blocked = self.package_delivery_block(place, record["metadata"])
+        if blocked:
+            self._withdraw(connection, place, record["path"], blocked)
         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?",
                                   (place, record["path"])).fetchone()
         session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
