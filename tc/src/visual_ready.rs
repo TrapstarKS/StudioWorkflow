@@ -38,23 +38,24 @@ fn shared_events(wake: &Wake) {
 }
 
 impl Wake {
+    fn on_ready(&self) -> impl Fn() + Send + Sync + 'static + use<> {
+        let weak = Arc::downgrade(&self.0);
+        move || {
+            if let Some(signal) = weak.upgrade() {
+                Wake(signal).signal();
+            }
+        }
+    }
+
     pub(super) fn attach(
         &self, meshes: &kiu_mesh::MeshStore, textures: &kiu_texture::TextureStore,
         csg: &kiu_csg::CsgStore, images: &kiu_gui2d::ImageStore,
     ) {
-        let notify = || {
-            let weak = Arc::downgrade(&self.0);
-            move || {
-                if let Some(signal) = weak.upgrade() {
-                    Wake(signal).signal();
-                }
-            }
-        };
-        meshes.set_on_ready(notify());
-        textures.set_on_ready(notify());
-        csg.set_on_ready(notify());
+        meshes.set_on_ready(self.on_ready());
+        textures.set_on_ready(self.on_ready());
+        csg.set_on_ready(self.on_ready());
         shared_events(self);
-        images.set_on_ready(notify());
+        images.set_on_ready(self.on_ready());
     }
 
     fn signal(&self) {
@@ -112,6 +113,27 @@ mod tests {
         listeners.signal_all();
         assert_eq!(*b.0.0.lock().unwrap(), 2);
         assert_eq!(listeners.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn image_callback_during_a_probe_is_seen_and_does_not_keep_a_session_alive() {
+        let wake = Wake::default();
+        let session = Arc::downgrade(&wake.0);
+        let ready = wake.on_ready();
+        let mut probes = 0;
+        let limit = Duration::from_secs(5);
+        let (_, waited) = wake.settle(Instant::now() + limit, || {
+            probes += 1;
+            if probes == 1 {
+                ready();
+            }
+            ((), probes == 1)
+        });
+        assert_eq!(probes, 2);
+        assert!(waited < limit / 2);
+        drop(wake);
+        ready();
+        assert!(session.upgrade().is_none());
     }
 
     #[test]

@@ -662,6 +662,12 @@ fn hud_wait(
     assets::held(doc, absolute, textures, pending, &shown).then_some(shown)
 }
 
+// Local uploads and font installation can finish without another store event.
+fn local_pass(previous: Option<(usize, bool)>, pending: usize, fonts: bool, can_upload: bool) -> bool {
+    (fonts && previous.is_none_or(|(_, installing)| !installing))
+        || (can_upload && pending > 0 && previous.is_none_or(|(count, _)| pending < count))
+}
+
 /// Passes on the images a picture shows when they are not the ones last told: another screen or
 /// crop names its own before anything asks for them.
 fn tell(last: &mut Vec<u64>, ids: Vec<u64>, sink: impl FnOnce(&[u64])) {
@@ -1251,12 +1257,24 @@ impl Gpu {
             if layers && self.viewports(doc, scale, !containers.is_empty()) {
                 pass = self.pass(doc, area, containers, Some(id), video_time);
             }
-            let (output, absolute) = pass;
-            let pending = if !containers.is_empty() && self.gui.layer_images_pending() { self.gui.pending_images() } else { 0 };
-            let fonts_pending = !containers.is_empty() && self.gui.fonts_pending();
-            let held = hud_wait(doc, area, size, spec, &absolute, &self.textures, pending).is_some();
-            let due = held || fonts_pending || self.frames.coming > 0;
-            ((output, absolute, pending, fonts_pending, held), due)
+            let mut previous = None;
+            loop {
+                let (output, absolute) = pass;
+                let pending = if !containers.is_empty() && self.gui.layer_images_pending() { self.gui.pending_images() } else { 0 };
+                let fonts_pending = !containers.is_empty() && self.gui.fonts_pending();
+                let shown = hud_wait(doc, area, size, spec, &absolute, &self.textures, pending);
+                let can_upload = shown.as_ref().is_some_and(|ids| ids.iter().any(|&key|
+                    matches!(self.textures.get(key), Some(kiu_texture::TextureState::Ready(_)))
+                ));
+                if Instant::now() < until && local_pass(previous, pending, fonts_pending, can_upload) {
+                    previous = Some((pending, fonts_pending));
+                    pass = self.pass(doc, area, containers, Some(id), video_time);
+                    continue;
+                }
+                let held = shown.is_some();
+                let due = held || fonts_pending || self.frames.coming > 0;
+                break ((output, absolute, pending, fonts_pending, held), due);
+            }
         });
         self.waited += waited;
         let jobs = self.ctx.tessellate(output.shapes, scale);
@@ -1624,6 +1642,17 @@ mod tests {
             assert_eq!(asset_cutoff(start, after(400), wait, None, None), after(150));
             assert_eq!(asset_cutoff(start, after(200), wait, None, None), start);
         }
+    }
+
+    #[test]
+    fn local_uploads_progress_without_an_event_and_stall_without_spinning() {
+        assert!(local_pass(None, 3, false, true));
+        assert!(local_pass(Some((3, false)), 1, false, true));
+        assert!(!local_pass(Some((1, false)), 1, false, true));
+        assert!(!local_pass(None, 3, false, false));
+        assert!(!local_pass(None, 0, false, true));
+        assert!(local_pass(None, 0, true, false));
+        assert!(!local_pass(Some((0, true)), 0, true, false));
     }
 
     #[test]
