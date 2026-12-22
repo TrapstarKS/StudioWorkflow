@@ -17,6 +17,8 @@ use std::{
 mod assets;
 #[path = "visual_compare.rs"]
 mod compare;
+#[path = "visual_driver.rs"]
+mod driver;
 #[path = "play_progress.rs"]
 mod progress;
 #[path = "visual_ready.rs"]
@@ -344,6 +346,7 @@ pub struct Session {
     dir: PathBuf,
     deadline: Instant,
     gpu: Option<Box<Gpu>>,
+    driver: driver::Driver,
     pub(super) stores: Option<Arc<kiu_engine::assets::AssetStores>>,
     pub(super) prefetch_hud: bool,
     hud_revision: Option<[u64; 4]>,
@@ -363,6 +366,7 @@ impl Session {
             dir,
             deadline,
             gpu: None,
+            driver: driver::Driver::default(),
             stores: None,
             prefetch_hud: false,
             hud_revision: None,
@@ -465,22 +469,50 @@ impl Session {
             if Instant::now() >= self.deadline {
                 return Err("real_seconds expired building the scene".into());
             }
-            if !gpu.generation.is_lost() {
+            let generation = gpu.generation.clone();
+            let mut gpu = self.gpu.take().unwrap();
+            let drawn = self.driver.run(self.deadline, retried, || generation.discard(), move |_| {
+                if gpu.generation.is_lost() {
+                    return Err(kiu_render::GpuError::Lost.to_string());
+                }
                 let view = gpu.world.render(&gpu.device, &gpu.queue, size, &cam, &gpu.params);
-                if self.recording.is_none() {
-                    // Count a failed optional crop, but never count a device retry twice.
-                    self.frames = frame;
+                if gpu.generation.is_lost() {
+                    return Err(kiu_render::GpuError::Lost.to_string());
                 }
-                let composed = gpu.compose(
-                    doc, view, area, size, &containers, spec, self.deadline, until, video_time, &mut self.pixels,
-                );
-                if !gpu.generation.is_lost() {
-                    break (init, build, missing, composed?);
+                Ok((gpu, view))
+            });
+            let error = match drawn {
+                Ok((mut gpu, view)) => {
+                    if self.recording.is_none() {
+                        // Count a failed optional crop, but never count a device retry twice.
+                        self.frames = frame;
+                    }
+                    let composed = gpu.compose(doc, view, area, size, &containers, spec, until, video_time);
+                    let (composed, read) = match composed {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            self.gpu = Some(gpu);
+                            return Err(error);
+                        }
+                    };
+                    let mut pixels = std::mem::take(&mut self.pixels);
+                    let result = self.driver.run(self.deadline, retried, || generation.discard(), move |limit| {
+                        gpu.read_pixels(read, &mut pixels, limit)?;
+                        Ok((gpu, pixels))
+                    });
+                    match result {
+                        Ok((gpu, pixels)) => {
+                            self.gpu = Some(gpu);
+                            self.pixels = pixels;
+                            break (init, build, missing, composed);
+                        }
+                        Err(error) => error,
+                    }
                 }
-            }
-            self.gpu = None;
+                Err(error) => error,
+            };
             if retried || Instant::now() >= self.deadline {
-                return Err(kiu_render::GpuError::Lost.to_string());
+                return Err(error);
             }
             retried = true;
         };
@@ -642,6 +674,13 @@ struct Composed {
     missing_visible: Vec<Value>,
     hud_assets: assets::Status,
     omitted: usize,
+}
+
+struct Readback {
+    buffers: Vec<wgpu::CommandBuffer>,
+    id: egui::TextureId,
+    row: u32,
+    size: [u32; 2],
 }
 
 // A pixel region of the scaled picture, in the points the HUD is laid out in.
@@ -1263,11 +1302,9 @@ impl Gpu {
         size: [u32; 2],
         containers: &[Ref],
         spec: &Shot,
-        deadline: Instant,
         until: Instant,
         video_time: Option<f64>,
-        pixels: &mut Vec<u8>,
-    ) -> Result<Composed, String> {
+    ) -> Result<(Composed, Readback), String> {
         let id = self.painter.register_native_texture(&self.device, &view, wgpu::FilterMode::Linear);
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
@@ -1347,7 +1384,7 @@ impl Gpu {
             pixels_per_point: scale,
         };
         let mut enc = d.create_command_encoder(&Default::default());
-        let buffers = self.painter.update_buffers(d, q, &mut enc, &jobs, &screen);
+        let mut buffers = self.painter.update_buffers(d, q, &mut enc, &jobs, &screen);
         if self.target.as_ref().is_none_or(|t| [t.width(), t.height()] != size) {
             self.target = Some(d.create_texture(&wgpu::TextureDescriptor {
                 label: Some("game viewport"),
@@ -1413,14 +1450,26 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = q.submit(buffers.into_iter().chain([enc.finish()]));
+        buffers.push(enc.finish());
+        let composed = Composed { region, loading: pending, held, fonts_pending, missing_visible, omitted, hud_assets };
+        Ok((composed, Readback { buffers, id, row, size: [w, h] }))
+    }
+
+    fn read_pixels(&mut self, read: Readback, pixels: &mut Vec<u8>, deadline: Instant) -> Result<(), String> {
+        let Readback { buffers, id, row, size: [w, h] } = read;
+        let bytes = u64::from(row) * u64::from(h);
+        let buffer = self.readback.as_ref().unwrap();
+        if self.generation.is_lost() {
+            return Err(kiu_render::GpuError::Lost.to_string());
+        }
+        let submission = self.queue.submit(buffers);
         self.painter.free_texture(&id);
         let slice = buffer.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        d.poll(wgpu::PollType::Wait {
+        self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(deadline.saturating_duration_since(Instant::now())),
         })
@@ -1441,7 +1490,10 @@ impl Gpu {
             }
         }
         buffer.unmap();
-        Ok(Composed { region, loading: pending, held, fonts_pending, missing_visible, omitted, hud_assets })
+        if self.generation.is_lost() {
+            return Err(kiu_render::GpuError::Lost.to_string());
+        }
+        Ok(())
     }
 }
 
