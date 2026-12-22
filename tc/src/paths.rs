@@ -299,6 +299,7 @@ fn non_script_children(doc: &Doc, r: Ref) -> Value {
 }
 
 // computed from scratch; the observer gets the same from a `Layout`
+#[cfg(test)]
 pub fn metadata(doc: &Doc, r: Ref, identity: &str, ambiguous: bool) -> Value {
     let package = package_link(doc, r).map(|(holder, link)| (instance_path(doc, holder).0, link));
     script_metadata(doc, r, identity, ambiguous, &non_script_children(doc, r), package.as_ref().map(|(root, link)| (root.as_str(), *link)))
