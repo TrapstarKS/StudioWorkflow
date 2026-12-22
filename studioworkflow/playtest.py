@@ -1190,6 +1190,10 @@ def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS, request=N
             raise RuntimeError("Invalid asset_scope from play_test. " + UPDATE_PLAY)
     if "asset_report" in result:
         play_assets.validate_report(result, budget)
+        scope = result.get("asset_scope")
+        maximum = scope["static"] + scope.get("runtime", 0) if scope else limit
+        if result["asset_report"].get("pending", 0) > (0 if seed else maximum - access["total"]):
+            raise RuntimeError(invalid)
         if seed and result["asset_report"].get("cache") == "off":
             raise RuntimeError("seed_assets did not confirm an active cache. " + UPDATE_PLAY)
     if failed:
@@ -1265,6 +1269,7 @@ def _asset_report(request, result):
             heading = f"{count} asset load failures. " if _integer(count, 1, 2**64 - 1) else ""
             report["asset_note"] = (f"WARNING: {heading}Some content failed to load or was pending. Missing content alone does not "
                                     "confirm a permissions issue. " + hint)
+    play_assets.add_summary(result, capture="capture_dir" in request)
 
 
 def _short_visual(visual, folder):
@@ -1320,7 +1325,7 @@ def verdict(report):
                 "place_cache_hit", "perf_id", "log", "cancelled"):
         if report.get(key) is not None:
             result[key] = report[key]
-    for key in ("summary", "error", "profile_note"):
+    for key in ("summary", "asset_summary", "error", "profile_note"):
         if isinstance(report.get(key), str):
             result[key] = report[key][:240].partition("\n")[0]
     for key in ("api_diagnostics", "perf_comparison"):
@@ -1536,7 +1541,8 @@ def _play(request, job):
         result["binary"] = str(binary)
         captures.publish(log, json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"), job)
         if not full:
-            fields = ("ok", "summary", "failed_step", "stopped", "time", "steps", "steps_skipped", "visual", "video", "assets_failed",
+            fields = ("ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
+                      "visual", "video", "assets_failed", "asset_counts",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
                       "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",
                       "asset_scope", "asset_failures_reset", "asset_report", "error",

@@ -144,6 +144,19 @@ class Assets(unittest.TestCase):
         resolve.assert_not_called()
         self.run.assert_not_called()
 
+    def test_pending_assets_share_the_limit_and_stay_out_of_completed_tier_counts(self):
+        result = response()
+        result["asset_scope"] = dict(static=3, asked=1, outside=0, time_limit=0, byte_limit=0, mode="on_demand")
+        result["asset_report"]["pending"] = 2
+        result["player"] = {"from": "default", "user_id": -1}
+        playtest._asset_report(dict(AUTH, **OPTIONS), result)
+        self.assertEqual(result["asset_summary"],
+                         "Assets · 3 requested · 1 ready · 2 pending · 0 refused · main reason pending.")
+        for count in (-1, 3, True):
+            result["asset_report"]["pending"] = count
+            with self.assertRaises((ValueError, RuntimeError)):
+                playtest._asset_access(result, request=OPTIONS)
+
     def test_runtime_references_share_the_limit_and_cannot_enter_a_seed(self):
         report = response()
         report["asset_scope"] = dict(static=0, runtime=1, asked=1, outside=0,
