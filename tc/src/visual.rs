@@ -810,7 +810,6 @@ struct Readback {
     size: [u32; 2],
 }
 
-// A pixel region of the scaled picture, in the points the HUD is laid out in.
 /// How many fonts the screen's text asks for and is drawn without, for good as far as the run knows.
 fn fonts_replaced(doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4]) -> usize {
     use kiu_gui2d::{GuiInsets, TOPBAR_INSET, UiNeed, measure};
@@ -823,6 +822,7 @@ fn fonts_replaced(doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4]) -
         .count()
 }
 
+// A pixel region of the scaled picture, in the points the HUD is laid out in.
 fn points(region: [u32; 4], scale: f32) -> Rect {
     let [x, y, w, h] = region.map(|v| v as f32 / scale);
     Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
