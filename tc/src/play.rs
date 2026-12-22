@@ -3555,7 +3555,7 @@ pub(crate) fn scripted_with(
     let started = Instant::now();
     let stores = active.as_ref().map(|session| session.run.stores());
     if plan.edit {
-        let mut report = plan.inspect(&load()?, started, assets_failed, stores)?;
+        let mut report = plan.inspect(load()?, started, assets_failed, stores)?;
         if request.get("asset_auth").is_none() {
             visual::guest_markers(plan.output.as_deref().unwrap(), &mut report);
         }
@@ -3678,8 +3678,9 @@ impl Plan {
     }
 
     fn inspect(
-        &self, doc: &Doc, started: Instant, assets_failed: &dyn Fn() -> bool, stores: Option<&Arc<AssetStores>>,
+        &self, doc: Doc, started: Instant, assets_failed: &dyn Fn() -> bool, stores: Option<&Arc<AssetStores>>,
     ) -> Result<Value, String> {
+        let doc = Arc::new(doc);
         let load_ms = started.elapsed().as_millis();
         let mut session = self.session(self.devices[0].as_ref(), started).unwrap();
         session.stores = stores.cloned();
@@ -3689,7 +3690,7 @@ impl Plan {
         for (i, step) in self.steps.iter().enumerate() {
             let Action::Capture(spec) = &step.action else {unreachable!()};
             for round in 0..step.times {
-                if let Err(error) = session.capture(visual::Source::Edit(doc), spec, i + 1, round, None) {
+                if let Err(error) = session.capture(visual::Source::Edit(&doc), spec, i + 1, round, None) {
                     failed = Some(i+1);
                     reason = error;
                     break;
