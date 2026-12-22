@@ -744,9 +744,11 @@ def ensure_bridge(workspace, timeout=5.0):
         with _election(workspace.state / "bridge-wake.lock", deadline):
             child = None
             while True:
-                if (workspace.state / "supervisor.stop").exists():
+                locked = bridge_locked(workspace)
+                # An offline stop leaves a marker for the next launcher to consume.
+                if (workspace.state / "supervisor.stop").exists() and (locked or _supervisor_running(workspace)):
                     return report("blocked", "stopping")
-                if bridge_locked(workspace):
+                if locked:
                     health, problem = probe_bridge(workspace, min(_remaining(deadline), 1))
                     if health and health.get("ok") is True:
                         return report("online")

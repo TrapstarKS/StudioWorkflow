@@ -142,13 +142,33 @@ class Selection(Fixture):
         marker = self.ws.state / "supervisor.stop"
         marker.write_text(self.ws.config["installation_id"])
         with patch.object(installation, "_start_direct") as start:
-            self.assertEqual(supervisor.ensure_bridge(self.ws)["reason"], "stopping")
+            for locked, running in ((True, False), (False, True), (True, True)):
+                with patch.object(bridge_ports, "bridge_locked", return_value=locked), \
+                        patch.object(installation, "_supervisor_running", return_value=running):
+                    self.assertEqual(supervisor.ensure_bridge(self.ws)["reason"], "stopping")
             marker.unlink()
             with patch.object(bridge_ports, "bridge_locked", return_value=True), \
                     patch.object(installation, "probe_bridge", return_value=(None, "owner_changed")):
                 self.assertEqual(supervisor.ensure_bridge(self.ws)["state"], "blocked")
             start.assert_not_called()
 
+    def test_stop_while_offline_does_not_disable_the_next_call(self):
+        marker = self.ws.state / "supervisor.stop"
+        for core in ("python", "rust"):
+            self.ws.config["core"] = core
+            supervisor.request_stop(marker, self.ws.config["installation_id"])
+
+            def launch(workspace):
+                self.assertTrue(marker.exists())
+                marker.unlink()  # run consumes it under the stop guard
+                return Mock()
+
+            with patch.object(config, "read_config", return_value=self.ws.config), \
+                    patch.object(installation, "_start_direct", side_effect=launch) as start, \
+                    patch.object(bridge_ports, "bridge_locked", side_effect=[False, True]), \
+                    patch.object(installation, "probe_bridge", return_value=({"ok": True}, None)):
+                self.assertTrue(supervisor.ensure_bridge(self.ws)["ok"])
+                start.assert_called_once_with(self.ws)
 
 
 class ResourceBudget(Fixture):
