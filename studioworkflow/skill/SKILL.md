@@ -65,6 +65,7 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 - On `studio_open` (exit 4), leave Studio running. Another place in the same universe can block the join. Use the saved copy for reads.
 - On `studio_identification_timeout`, automatic recovery stopped. Keep pending edits and wait for a new verified session.
 - `bridge_start` in an answer means that the sync bridge had stopped. `restarted` needs nothing from you, and `starting` only a few seconds. For `stopped`, read `reason` before `connect`.
+- With the shared bridge, `rust_fallback` means Python took over. Keep the index and receipts. Check pending operations before retrying an edit.
 - Send independent reads together. Edits to one place run in the order sent.
 - A stopped or refused action never justifies another account, another tool or a workaround.
 

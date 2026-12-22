@@ -28,7 +28,9 @@ flowchart LR
 | Offline tools (`tools/`) | `check_syntax` compiles scripts, `rbxl_query` reads place and model files | Matching native tools or Rust |
 | Team Create observer and headless Play (`tc/`) | Sync with Studio closed, live DataModel tools, `play_test` | Matching native tools or a private engine build |
 
-The bridge uses only the Python standard library and calls no model and no cloud service. It syncs script sources and a little script metadata. Creating or deleting a file does not create or delete an instance, assets and terrain stay in Studio, and nothing is published unless you run a publish command with `--confirm`.
+The default bridge uses only the Python standard library and calls no model and no cloud service. It syncs script sources and a little script metadata. Creating or deleting a file does not create or delete an instance, assets and terrain stay in Studio, and nothing is published unless you run a publish command with `--confirm`.
+
+For several games, the experimental [shared Rust service](docs/setup.md#shared-bridge) keeps a separate port and index for each workspace. It can return to Python automatically. Existing workspaces keep Python by default.
 
 ### Native tools
 
