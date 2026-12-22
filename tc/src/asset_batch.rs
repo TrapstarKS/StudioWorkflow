@@ -194,6 +194,32 @@ impl<S: Source> Broker<S> {
         answers
     }
 
+    fn batch_place(&self, fetch: Fetch) -> Checked<Option<u64>> {
+        let mut result = self.vouched(fetch);
+        if !self.direct || !fetch.wait {
+            return result;
+        }
+        // Only prefetch retries here. Release the place turn and HTTP permit between tries.
+        for attempt in 1..fetch.attempts() {
+            let delay = match result {
+                Err(LIMITED) => self.store.network.cooldown().max(self.pace),
+                Err(NETWORK | super::cache::BUSY) =>
+                    self.pace.min(Duration::from_millis(100)) * (1u32 << (attempt - 1)),
+                _ => break,
+            };
+            if delay >= fetch.until.saturating_duration_since(Instant::now()) {
+                break;
+            }
+            // Closing the broker wakes a warmup even during a long service cooldown.
+            drop(self.freed.wait_timeout_while(held(&self.bytes), delay, |_| self.fatal().is_none()));
+            if let Some(error) = self.fatal() {
+                return Err(error);
+            }
+            result = self.vouched(fetch);
+        }
+        result
+    }
+
     pub(super) fn permissions(&self, ids: &[u64], fetch: Fetch, mut send: impl FnMut(u64, Option<Row>) -> bool) {
         let mut answers = self.query(ids, None, fetch);
         let mut refused = Vec::new();
@@ -208,7 +234,7 @@ impl<S: Source> Broker<S> {
         if refused.is_empty() {
             return;
         }
-        let place = match self.vouched(fetch) {
+        let place = match self.batch_place(fetch) {
             Ok(Some(place)) => place,
             outcome => {
                 for id in refused {
