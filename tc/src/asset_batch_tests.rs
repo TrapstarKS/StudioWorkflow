@@ -544,6 +544,29 @@ fn unanswered_place_checks_saturate_in_play_but_stop_in_a_seed() {
 }
 
 #[test]
+fn visible_request_joins_the_place_check_in_progress() {
+    let root = Folder::new();
+    let mut broker = root.open(7, Some(9), success);
+    broker.direct = true;
+    held(&broker.source.context_errors).push(UNSURE);
+    let turn = broker.grants.enter(None, soon()).unwrap();
+    std::thread::scope(|threads| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let broker = &broker;
+        let waiter = threads.spawn(move || {
+            tx.send(()).unwrap();
+            broker.vouched(Fetch { until: soon(), wait: false })
+        });
+        rx.recv_timeout(REQUEST).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        *held(&broker.vouched) = Vouched::Confirmed;
+        drop(turn);
+        assert_eq!(waiter.join().unwrap(), Ok(Some(9)));
+    });
+    assert_eq!(held(&broker.source.context_errors).len(), 1);
+}
+
+#[test]
 fn warm_checks_do_not_wait_under_the_place_or_verification_lock_or_charge_a_pause() {
     let root = Folder::new();
     let mut broker = root.open(7, Some(9), success);
@@ -552,9 +575,10 @@ fn warm_checks_do_not_wait_under_the_place_or_verification_lock_or_charge_a_paus
     let warm = Fetch { until: soon(), wait: true };
     let direct = Fetch { wait: false, ..warm };
     {
-        let _place = held(&broker.vouched);
+        let _place = broker.grants.enter(None, soon()).unwrap();
         let _account = held(&broker.verified);
-        assert_eq!(broker.vouched(direct), Err(NETWORK));
+        let short = Fetch { until: Instant::now() + Duration::from_millis(10), ..direct };
+        assert_eq!(broker.vouched(short), Err(NETWORK));
         assert_eq!(broker.reverify(direct), Err(UNSURE));
     }
     held(&broker.source.context_errors).push(LIMITED);

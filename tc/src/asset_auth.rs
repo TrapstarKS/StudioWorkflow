@@ -930,16 +930,17 @@ struct Grants {
     individual: AtomicBool,
     renewing: AtomicBool,
     due: AtomicBool,
-    active: Mutex<BTreeSet<u64>>,
+    // None is the shared place check, Some(id) is a single asset.
+    active: Mutex<BTreeSet<Option<u64>>>,
     changed: Condvar,
     calls: AtomicUsize,
     hits: AtomicUsize,
 }
 
-struct GrantTurn<'a>(&'a Grants, u64);
+struct GrantTurn<'a>(&'a Grants, Option<u64>);
 
 impl Grants {
-    fn enter(&self, id: u64, until: Instant) -> Checked<GrantTurn<'_>> {
+    fn enter(&self, id: Option<u64>, until: Instant) -> Checked<GrantTurn<'_>> {
         let mut active = held(&self.active);
         while !active.insert(id) {
             let left = until.saturating_duration_since(Instant::now());
@@ -1258,32 +1259,34 @@ impl<S: Source> Broker<S> {
     // the offline seed limits how many unanswered checks it makes in total.
     fn vouched(&self, fetch: Fetch) -> Checked<Option<u64>> {
         let Some(place) = self.place else { return Ok(None) };
-        let mut vouched = if self.direct {
-            self.vouched.try_lock().map_err(|_| NETWORK)?
+        // Join an in-flight check without spending the engine's retries on contention.
+        let until = if self.direct {
+            fetch.until.min(Instant::now() + REQUEST + Duration::from_secs(1))
         } else {
-            held(&self.vouched)
+            fetch.until
         };
-        let tries = match *vouched {
+        let _turn = self.grants.enter(None, until).map_err(|_| NETWORK)?;
+        let tries = match *held(&self.vouched) {
             Vouched::Confirmed => return Ok(Some(place)),
             Vouched::Refused => return Ok(None),
             Vouched::Unknown(tries) if self.direct || tries < 3 => tries,
             _ => return Err(DENIED),
         };
-        // Prefetch shares the lock with visible requests. Never wait out a cooldown here.
+        // Prefetch shares the turn with visible requests. Never wait out a cooldown here.
         let fetch = if self.direct { Fetch { wait: false, ..fetch } } else { fetch };
         match self.retry(fetch, |_| self.source.context(place, budget(fetch.until)?)) {
             Ok(Some(_)) => {
-                *vouched = Vouched::Confirmed;
+                *held(&self.vouched) = Vouched::Confirmed;
                 Ok(Some(place))
             }
             Ok(None) => {
-                *vouched = Vouched::Refused;
+                *held(&self.vouched) = Vouched::Refused;
                 Ok(None)
             }
             Err(error @ (LIMITED | cache::BUSY | TIMEOUT)) => Err(if fetch.wait { DENIED } else { error }),
             Err(_) => {
                 let unanswered = tries.saturating_add(1);
-                *vouched = Vouched::Unknown(unanswered);
+                *held(&self.vouched) = Vouched::Unknown(unanswered);
                 Err(if self.direct || (!fetch.wait && unanswered < 3) { NETWORK } else { DENIED })
             }
         }
@@ -1401,7 +1404,7 @@ impl<S: Source> Broker<S> {
             let source = trace.source;
             trace.stage = "permission";
             trace.kind = expected;
-            let _turn = self.grants.enter(source, until)?;
+            let _turn = self.grants.enter(Some(source), until)?;
             let (grant, found) = self.authorized(source, expected, fetch, prepared.take())?;
             let delivered = grant.delivered;
             trace.kind = Some(delivered);
