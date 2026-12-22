@@ -224,7 +224,8 @@ class PrebuiltTest(unittest.TestCase):
             return rename(path, target)
 
         with mock.patch.object(prebuilt, "__version__", "9.0.0"), \
-                mock.patch.object(Path, "rename", autospec=True, side_effect=busy):
+                mock.patch.object(Path, "rename", autospec=True, side_effect=busy), \
+                mock.patch.object(prebuilt.time, "sleep"):
             release = self.bundle(core=True)
             parent = prebuilt.directory(release).parent
             held[:] = [None] * 9
