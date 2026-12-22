@@ -1123,6 +1123,12 @@ class Workspace(LiveSync):
             if expired and not self.busy_request_keeps_session_alive(place, current, payload, now):
                 return None
             pause = self.outbound_pause(connection, place)
+            # An empty answer would send the plugin away from the edit it was woken for. A lock held for longer
+            # goes back to empty answers, because the plugin gives up a request after 55 s.
+            if not pause["paused"] and connection.execute("""SELECT 1 FROM operations WHERE place=? AND session=?
+                    AND epoch=? AND state='queued' AND created>? LIMIT 1""",
+                                                          (place, session_id, epoch, now - BUSY_RETRY_SECONDS)).fetchone():
+                return None
             restart_required = current["protocol_version"] < self.config.get("minimum_observer_protocol", 1)
             issues = [row["path"] + ": " + row["detail"] for row in connection.execute(
                 "SELECT path,detail FROM autosync WHERE place=? AND state='blocked' ORDER BY path LIMIT 3", (place,))]
@@ -3912,6 +3918,7 @@ CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit cop
 FULL_SCAN_SECONDS = 30
 IDLE_TICK_SECONDS = 10
 SCAN_PAUSE_SECONDS = 0.25
+BUSY_RETRY_SECONDS = 5
 UNWATCHED_TICK_SECONDS = 0.5  # nothing but the scan notices a save there
 OPEN_ROUTES = frozenset({"/console", "/poll", "/wait", "/wake"})  # no receipt, and no answer waits for the index lock
 

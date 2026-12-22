@@ -1469,6 +1469,18 @@ test("an open poll delivers a save without waiting for the next heartbeat", func
     assert(fixture.poll, "The next poll did not open")
 end)
 
+test("work announced while a heartbeat is on its way is fetched at once", function(fixture)
+    polled(fixture)
+    fixture.holdRoute = "/heartbeat"
+    fixture:advance(2.5)
+    assert(fixture.held, "No heartbeat is on its way")
+    local operation = fixture:operation("return 'now'")
+    fixture:announceWork()
+    fixture:release()
+    fixture:advance(0.3)
+    assert(fixture.results[operation.id] and fixture.results[operation.id].outcome == "applied")
+end)
+
 test("with a poll open an idle observer sends a heartbeat every two seconds", function(fixture)
     polled(fixture)
     local heartbeats, polls = fixture:count("/heartbeat"), fixture:count("/poll")

@@ -166,6 +166,7 @@ local accepted = {}
 local pollThread
 local polling = false
 local pollGeneration = 0
+local pollSignals = 0
 
 local function signalWake()
     wakePending = true
@@ -465,6 +466,7 @@ local function pollForWork()
             accepted.poll = nil
         elseif answer.stale then
             polling = false
+            pollSignals += 1
             lastHeartbeat = 0
             signalWake()
             task.wait(0.5)
@@ -474,6 +476,7 @@ local function pollForWork()
             pollGeneration = answer.generation
 
             if answer.work and expectedEpoch == epoch then
+                pollSignals += 1
                 lastHeartbeat = 0
                 signalWake()
 
@@ -1679,6 +1682,7 @@ task.spawn(function()
             end
 
             if os.clock() - lastHeartbeat >= (if polling then POLLED_HEARTBEAT_SECONDS else 1) then
+                local signals = pollSignals
                 local response = post("/heartbeat", {
                     operation_chunks = true,
                     package_exports = true,
@@ -1706,8 +1710,9 @@ task.spawn(function()
                     handled += 1
                 end
 
-                if handled > 0 then
-                    -- While a queue drains, ask for the rest at once instead of a full interval later.
+                if handled > 0 or pollSignals ~= signals then
+                    -- While a queue drains, ask for the rest at once instead of a full interval later. A poll
+                    -- answered during this heartbeat may announce work the heartbeat did not bring.
                     lastHeartbeat = 0
                     signalWake()
                 else
