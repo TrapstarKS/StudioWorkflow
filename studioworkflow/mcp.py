@@ -2464,13 +2464,14 @@ def tool_verify_sync(game, a):
     return game.cli("verify", "--place", game.place(a.get("place")), "--limit", int(a.get("limit", 20)))
 
 
-CONSOLE_CURSORS = {}
+CONSOLE_CURSORS = {}  # (workspace root, place) -> (generation, cursor). A cursor that moves back starts a generation
 
 
 def tool_console(game, a):
     place = game.place(a.get("place"))
     key = (str(getattr(game, "root", "")), place)
-    began = CONSOLE_CURSORS.get(key)
+    with STATE_LOCK:
+        generation, began = CONSOLE_CURSORS.get(key, (0, None))
     since = a["since"] if a.get("since") is not None else began
     arguments = ["console", "--place", place, "--limit", int(a.get("limit", 100))]
     if since:
@@ -2483,11 +2484,15 @@ def tool_console(game, a):
             arguments.append(f"--{name}={a[name]}")
     result = game.cli(*arguments)
     if isinstance(result, dict) and result.get("next") is not None:
+        following = result["next"]
         with STATE_LOCK:
-            # A slower call that read an older page must not move the cursor back. An index that started over does.
-            now = CONSOLE_CURSORS.get(key)
-            if now is None or now == began or result["next"] > now:
-                CONSOLE_CURSORS[key] = result["next"]
+            current, now = CONSOLE_CURSORS.get(key, (0, None))
+            # Calls run side by side. One that began before the cursor moved back knows nothing about the lines since,
+            # and one that began at an older cursor must not move it back.
+            if current == generation and (now is None or following > now):
+                CONSOLE_CURSORS[key] = generation, following
+            elif current == generation and now == began and following < now:
+                CONSOLE_CURSORS[key] = generation + 1, following
     return result
 
 

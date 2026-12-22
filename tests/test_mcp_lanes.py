@@ -357,36 +357,65 @@ class SharedStateTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
-    def test_a_slower_console_read_does_not_move_the_cursor_back(self):
+    def console(self, slow_next):
+        """A console whose calls at level=slow stay inside until the returned function lets them go."""
         entered, proceed = threading.Event(), threading.Event()
-        place = {"place": "main"}
+        self.addCleanup(proceed.set)
+        self.enterContext(mock.patch.dict(mcp.CONSOLE_CURSORS, clear=True))
 
         class Console:
             root = self.root
+            asked = []
 
             def place(self, name):
                 return name
 
             def cli(self, *arguments):
+                self.asked.append(arguments[arguments.index("--since") + 1] if "--since" in arguments else None)
                 if "slow" in arguments:
                     entered.set()
                     proceed.wait(10)
-                    return {"next": 5}
+                    return {"next": slow_next}
                 return {"next": self.following}
 
         game = Console()
-        with mock.patch.dict(mcp.CONSOLE_CURSORS, clear=True):
-            slow = threading.Thread(target=mcp.tool_console, args=(game, {**place, "level": "slow"}))
-            slow.start()
+
+        def read(following):
+            game.following = following
+            mcp.tool_console(game, {"place": "main"})
+
+        def start():
+            thread = threading.Thread(target=mcp.tool_console, args=(game, {"place": "main", "level": "slow"}))
+            thread.start()
             self.assertTrue(entered.wait(10))
-            game.following = 9
-            mcp.tool_console(game, place)
-            proceed.set()
-            slow.join(10)
-            self.assertEqual(list(mcp.CONSOLE_CURSORS.values()), [9])
-            game.following = 2  # the index started over
-            mcp.tool_console(game, place)
-            self.assertEqual(list(mcp.CONSOLE_CURSORS.values()), [2])
+
+            def finish():
+                proceed.set()
+                thread.join(10)
+            return finish
+        return game, read, start
+
+    def cursor(self):
+        return [cursor for _, cursor in mcp.CONSOLE_CURSORS.values()]
+
+    def test_a_slower_console_read_does_not_move_the_cursor_back(self):
+        _, read, start = self.console(slow_next=5)
+        finish = start()
+        read(9)
+        finish()
+        self.assertEqual(self.cursor(), [9])
+
+    def test_a_console_read_from_before_the_index_started_over_is_forgotten(self):
+        game, read, start = self.console(slow_next=105)
+        read(100)
+        finish = start()
+        read(2)  # the index started over
+        self.assertEqual(self.cursor(), [2])
+        finish()
+        self.assertEqual(self.cursor(), [2])
+        read(4)
+        self.assertEqual(self.cursor(), [4])
+        self.assertEqual(game.asked, [None, 100, 100, 2], "no line after the restart was skipped")
 
     def test_two_calls_start_one_bridge(self):
         game = mcp.Game.__new__(mcp.Game)
