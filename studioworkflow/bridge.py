@@ -350,6 +350,17 @@ def read_text(path: Path) -> str | None:
         return None
 
 
+UNREADABLE = object()  # equal to no source
+
+
+def read_local(path: Path):
+    """read_text for an inventory, where a file with invalid UTF-8 is an edit to keep and not a failure."""
+    try:
+        return read_text(path)
+    except UnicodeDecodeError:
+        return UNREADABLE
+
+
 def read_mirror(path: Path) -> str | None:
     """None when missing or torn into invalid UTF-8; either way it counts as different."""
     try:
@@ -1311,7 +1322,7 @@ class Workspace(LiveSync):
             missed = connection.execute("""SELECT * FROM operations WHERE place=? AND path=? AND (session<>? OR epoch<>?)
                 AND (state='uncertain' OR (state='applied' AND observed=0)) ORDER BY rowid""",
                 (place, record["path"], session["session"], session["epoch"])).fetchall()
-            local = read_text(self.work_file(place, record["path"])) if missed else None
+            local = read_local(self.work_file(place, record["path"])) if missed else None
             for operation in missed:
                 # Studio took this write. The file held it too, so what the file holds now is a later edit, even
                 # when that is the text from before. Shared source never was in the file.
@@ -1422,7 +1433,7 @@ class Workspace(LiveSync):
         identity = connection.execute("SELECT * FROM file_identities WHERE place=? AND path=?",
                                       (place, record["path"])).fetchone()
         if local is UNREAD:
-            local = read_text(work_file)
+            local = read_local(work_file)
         held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, record["path"])).fetchone()
         replaced_identity = bool(identity and session and identity["session"] == session["session"]
                                  and identity["instance_id"] != record["metadata"].get("instance_id", "")
@@ -1431,7 +1442,7 @@ class Workspace(LiveSync):
             # Even identical sources cannot establish a pending edit's owner after reconnect.
             replaced_identity = (not identity or not session or identity["session"] != session["session"]
                                  or identity["instance_id"] != record["metadata"]["instance_id"])
-        if local is not None and local != record["source"]:
+        if isinstance(local, str) and local != record["source"]:
             self.archive(connection, local)
         if not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
             if local != record["source"]:
@@ -1474,7 +1485,7 @@ class Workspace(LiveSync):
                 writes.append(pool.submit(atomic_write, *arguments, **options))
 
             reads = [read for record in records for read in (
-                (read_text, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
+                (read_local, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
             contents = read_ahead(pool, reads)
             for record in records:
                 local, mirrored = next(contents), next(contents)
@@ -1489,10 +1500,10 @@ class Workspace(LiveSync):
             return
         self.archive(connection, old["source"])
         work_file = self.work_file(place, path)
-        local = read_text(work_file)
+        local = read_local(work_file)
         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
         held = connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
-        if local is not None:
+        if isinstance(local, str):
             self.archive(connection, local)
         if not held and base and local == base["source"]:
             work_file.unlink(missing_ok=True)
