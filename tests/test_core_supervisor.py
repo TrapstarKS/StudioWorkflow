@@ -126,6 +126,14 @@ class Selection(Fixture):
         self.assertEqual(launch.call_count, 2)
         python.assert_not_called()
 
+    def test_watcher_counts_crashes_even_before_the_first_heartbeat(self):
+        with patch.object(supervisor, "_register", side_effect=[None] * 3) as register, \
+                patch.object(supervisor, "_run_python", return_value=True) as python:
+            self.assertTrue(supervisor.run(self.ws))
+            self.assertEqual(register.call_count, 3)
+            self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
+            python.assert_called_once_with(self.ws, stopped=None)
+
     def test_watcher_leaves_a_newer_registration_alone(self):
         def replace(workspace, started, stopped):
             supervisor._record_core(workspace, "rust", 0, started=started + 1)
@@ -356,6 +364,66 @@ class Daemon(Fixture):
         supervisor._register(ws)
         self.assertTrue(bridge_ports.bridge_locked(ws))
         return json.loads((ws.state / "supervisor.heartbeat").read_text())["pid"]
+
+    def test_daemon_loss_then_startup_failures_preserve_receipt_and_queue(self):
+        ws = self.ws
+        self.listeners.append(ws)
+        register = supervisor._register
+        request = dict(place_id=1, session="observer", mode="Edit", epoch=1, protocol_version=3)
+        delivery = dict(request, request_id="once")
+        jobs = []
+        receipt = {}
+
+        def post(path, payload):
+            for _ in range(10):
+                status, reply = self.http(ws, path, payload)
+                self.assertEqual(status, 200)
+                if not reply.get("retry"):
+                    return reply
+                time.sleep(0.2)
+            self.fail("Bridge remained busy")
+
+        def start_then_crash(workspace):
+            if jobs:
+                raise ConnectionError("simulated startup failure")
+            register(workspace)
+            records = [dict(path=f"ReplicatedStorage/{name}.luau", source="return 1",
+                            instance_path=f"ReplicatedStorage.{name}", metadata=dict(instance_id=name),
+                            sync_status="Bridge") for name in ("First", "Second")]
+            snapshot = dict(request, snapshot_id="inventory")
+            post("/snapshot/start", dict(snapshot, request_id="start", count=2))
+            post("/snapshot/batch", dict(snapshot, request_id="batch", scripts=records))
+            post("/snapshot/finish", dict(snapshot, request_id="finish"))
+            for item in records:
+                bridge.atomic_write(ws.work_file("main", item["path"]), "return 2")
+                jobs.append(ws.queue_apply("main", item["path"])["id"])
+            receipt.update(post("/heartbeat", delivery))
+            self.assertEqual([job["id"] for job in receipt["operations"]], jobs[:1])
+            child = self.children[0]
+            child.kill()
+            child.wait(timeout=5)
+            child.stdin.close()
+            self.children.remove(child)
+
+        def recover(workspace, *, stopped):
+            self.assertEqual(supervisor.core_status(workspace)["reason"], "rust_fallback")
+            self.assertEqual(workspace.receive("/heartbeat", delivery), receipt)
+            next_reply = workspace.receive("/heartbeat", dict(delivery, request_id="next"))
+            self.assertEqual([job["id"] for job in next_reply["operations"]], jobs[1:])
+            self.assertEqual(workspace.receive("/heartbeat", dict(delivery, request_id="empty"))["operations"], [])
+            return True
+
+        cancel = threading.Event()
+        timeout = threading.Timer(25, cancel.set)
+        timeout.start()
+        try:
+            with patch.object(supervisor, "_register", side_effect=start_then_crash) as launch, \
+                    patch.object(supervisor, "_run_python", side_effect=recover) as fallback:
+                self.assertTrue(supervisor.run(ws, stopped=cancel))
+                self.assertEqual(launch.call_count, 3)
+                fallback.assert_called_once()
+        finally:
+            timeout.cancel()
 
     def test_requested_stop_and_daemon_shutdown_are_distinguishable(self):
         second = self.workspace("second")

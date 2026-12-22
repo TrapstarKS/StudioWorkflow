@@ -721,14 +721,18 @@ def _log_registration_failure(workspace, error):
         pass
 
 
-def _select_core(workspace):
+def _select_core(workspace, *, lost=None):
     """Return the selected core and its registration time, used to fence older watchers."""
     from .bridge_ports import bridge_locked
     previous = core_status(workspace)
     if workspace.config.get("core", "python") == "python":
         _transition(workspace, "python", 0)
         return "python", None
-    failures = _startup_failures(workspace, previous)
+    if lost is not None and 0 <= time.time() - lost < 30:
+        # The watcher saw this registration disappear, even if its first heartbeat was lost.
+        failures = min(3, previous["failures"] + 1)
+    else:
+        failures = _startup_failures(workspace, previous)
     if failures < 3 and _transition(workspace, "rust", failures) == "python":
         return "python", None
     while failures < 3:
@@ -814,7 +818,7 @@ def run(workspace, *, stopped=None):
                             return True
                     elif pending:
                         stop.unlink(missing_ok=True)
-                selected, started = _select_core(workspace)
+                selected, started = _select_core(workspace, lost=started)
         except BlockingIOError:
             if started is None:
                 raise
