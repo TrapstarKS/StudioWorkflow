@@ -158,10 +158,11 @@ fn two_authenticated_plays_validate_separately_after_ambient_access_is_disabled(
     let saved = Mutex::new(None);
     let mut validations = 0;
     for expected_posts in [1, 0] {
-        let mut broker = sign_in(7, |id| Some(id.to_string()), || panic!("unexpected fallback"), |_| {
+        let (mut broker, unindexed) = sign_in(7, |id| Some(id.to_string()), || panic!("unexpected fallback"), |_| {
             validations += 1;
             Ok((7, home.open(7, Some(9), success)))
-        }).unwrap();
+        }, || panic!("unexpected reuse")).unwrap();
+        assert!(!unindexed);
         assert_eq!(kiu_mesh::account_cache(), Some(0));
         broker.direct = true;
         broker.restore_permissions(held(&saved).take()).unwrap();
@@ -175,7 +176,19 @@ fn two_authenticated_plays_validate_separately_after_ambient_access_is_disabled(
         assert_eq!(source.fetch(request(2), soon()), Err(AssetFailure::Closed));
     }
     assert_eq!(validations, 2);
-    assert_eq!(sign_in(7, |_| None, || Some(8.to_string()), |_| Ok((8, ()))), Err(CHANGED));
+    assert_eq!(sign_in(7, |_| None, || Some(8.to_string()), |_| Ok((8, ())), || panic!()), Err(CHANGED));
+}
+
+#[test]
+fn an_unindexed_session_requires_new_online_confirmation_for_every_play() {
+    let (first, unindexed) = sign_in(7, |_| None, || Some(7.to_string()), |_| Ok((7, 42)), || panic!()).unwrap();
+    assert!(unindexed);
+    let again = |answer: Checked<u64>| sign_in(7, |_| None, || None, |_| panic!(), || Ok((answer?, first)));
+    assert_eq!(again(Ok(7)), Ok((42, true)));
+    assert_eq!(again(Ok(8)), Err(CHANGED));
+    assert_eq!(again(Err(REVOKED)), Err(REVOKED));
+    assert_eq!(again(Err(UNVERIFIED)), Err(UNVERIFIED));
+    assert_eq!(sign_in::<()>(7, |_| Some(7.to_string()), || None, |_| Err(EXPIRED), || panic!()), Err(EXPIRED));
 }
 
 #[test]

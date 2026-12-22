@@ -650,6 +650,7 @@ trait Source: Send + Sync {
 
 struct Studio {
     session: Arc<Session>,
+    unindexed: bool,
     principal: u64,
     cdn: ureq::Agent,
     seen: Mutex<Option<Instant>>,
@@ -736,9 +737,7 @@ impl Source for Studio {
 
     fn verify(&self, timeout: Duration) -> Checked<()> {
         self.current()?;
-        let (code, text) = self.session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", timeout)
-            .map_err(|_| UNSURE)?;
-        verify_principal(code, &text, self.principal)
+        verify_session(&self.session, self.principal, timeout)
     }
 
     fn context(&self, place: u64, budget: Duration) -> Checked<Option<u64>> {
@@ -778,23 +777,35 @@ impl Source for Studio {
     }
 }
 
-// Resolve the active account explicitly. Ambient lookups are disabled after the first Play.
+fn verify_session(session: &Session, principal: u64, timeout: Duration) -> Checked<()> {
+    if session.profile.id != principal {
+        return Err(CHANGED);
+    }
+    let (code, text) = session.get_with_timeout("https://users.roblox.com/v1/users/authenticated", timeout)
+        .map_err(|_| UNSURE)?;
+    verify_principal(code, &text, principal)
+}
+
+// Ambient lookups are disabled after the first Play. A fresh credential always takes precedence.
 fn sign_in<T>(principal: u64, by_id: impl FnOnce(u64) -> Option<String>,
               fallback: impl FnOnce() -> Option<String>,
-              validate: impl FnOnce(kiu_net::Redacted) -> Checked<(u64, T)>) -> Checked<T> {
-    let credential = by_id(principal).filter(|s| !s.is_empty())
-        .or_else(fallback).filter(|s| !s.is_empty())
-        .ok_or("asset_auth: Studio session unavailable or unverified")?;
-    let (account, session) = validate(kiu_net::Redacted::new(credential))?;
+              validate: impl FnOnce(kiu_net::Redacted) -> Checked<(u64, T)>,
+              revalidate: impl FnOnce() -> Checked<(u64, T)>) -> Checked<(T, bool)> {
+    let indexed = by_id(principal).filter(|s| !s.is_empty());
+    let unindexed = indexed.is_none();
+    let (account, session) = match indexed.or_else(fallback).filter(|s| !s.is_empty()) {
+        Some(credential) => validate(kiu_net::Redacted::new(credential))?,
+        None => revalidate()?,
+    };
     if account != principal {
         return Err(CHANGED);
     }
     kiu_mesh::use_account_cache(0);
-    Ok(session)
+    Ok((session, unindexed))
 }
 
 fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant,
-          pinned: Option<u64>) -> Checked<(Studio, cache::Cache)> {
+          pinned: Option<u64>, previous: Option<Arc<Session>>) -> Checked<(Studio, cache::Cache)> {
     let principal = kiu_mesh::studio_user_id().filter(|id| *id != 0).ok_or("asset_auth: no active Studio account")?;
     if pinned.is_some_and(|account| account != principal) {
         return Err(CHANGED);
@@ -809,28 +820,36 @@ fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant
             else if message.contains("403") || message.contains("refused") { DENIED }
             else { "asset_auth: Studio session unavailable or unverified" }
         })?;
+        Ok((session.profile.id, Arc::new(session)))
+    }, || {
+        let session = previous.ok_or("asset_auth: Studio session unavailable or unverified")?;
+        if pinned != Some(principal) {
+            return Err(CHANGED);
+        }
+        verify_session(&session, principal, budget(until)?).map_err(|e| if e == UNSURE { UNVERIFIED } else { e })?;
         Ok((session.profile.id, session))
     });
     if matches!(session, Err(LIMITED)) {
         store.network.throttle(Duration::from_secs(2), until)?;
     }
-    let session = session?;
+    let (session, unindexed) = session?;
     if kiu_mesh::studio_user_id() != Some(principal) {
         return Err(CHANGED);
     }
     // The session owns its transport. The CDN client never receives credentials.
     let cdn: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
         .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into();
-    Ok((Studio { session: Arc::new(session), principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) }, store))
+    Ok((Studio { session, unindexed, principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) }, store))
 }
 
-fn connect(file: &Path, options: &Options, pinned: Option<u64>, live: bool) -> Result<(Studio, cache::Cache), String> {
+fn connect(file: &Path, options: &Options, pinned: Option<u64>, previous: Option<Arc<Session>>,
+           live: bool) -> Result<(Studio, cache::Cache), String> {
     let (file, place, policy) = (file.to_owned(), options.place, options.cache);
     let timeout = if live { options.timeout.min(Duration::from_secs(15)) } else { Duration::from_secs(30) };
     let until = Instant::now() + timeout;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(studio(&file, place, policy, until, pinned));
+        let _ = tx.send(studio(&file, place, policy, until, pinned, previous));
     }).map_err(|_| "asset_auth: cannot start asset preparation")?;
     let verified = rx.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| TIMEOUT)??;
     Ok(verified)
@@ -1729,9 +1748,10 @@ impl<S: Source> Broker<S> {
 struct Resident {
     principal: Option<u64>,
     active: Option<Weak<Broker<Studio>>>,
+    unindexed: Option<Arc<Session>>,
 }
 
-static RESIDENT: Mutex<Resident> = Mutex::new(Resident { principal: None, active: None });
+static RESIDENT: Mutex<Resident> = Mutex::new(Resident { principal: None, active: None, unindexed: None });
 
 fn current() -> Option<Arc<Broker<Studio>>> {
     RESIDENT.try_lock().ok()?.active.as_ref()?.upgrade()
@@ -1814,6 +1834,8 @@ impl Live {
     /// written either way: a check that fails is returned for the run to carry beside its report.
     pub fn report(&self, result: &mut Value) -> Result<(), String> {
         let end = self.broker.confirm();
+        held(&RESIDENT).unindexed = (end.is_ok() && self.broker.source.unindexed)
+            .then(|| Arc::clone(&self.broker.source.session));
         if let Err(error) = end {
             self.broker.close(error);
             *held(&permissions::SAVED) = None;
@@ -1835,7 +1857,7 @@ pub fn prepare(doc: &Doc, file: &Path, request: &Value) -> Result<Live, String> 
     let saved = held(&permissions::SAVED).take();
     let options = options(request)?;
     let scope = scope(doc, &options)?;
-    let (studio, store) = connect(file, &options, resident.principal, true)?;
+    let (studio, store) = connect(file, &options, resident.principal, resident.unindexed.take(), true)?;
     let mut broker = Broker::new(studio, store, scope, None).with(&options, true);
     broker.direct = true;
     broker.restore_permissions(saved)?;
@@ -1897,7 +1919,7 @@ pub fn seed(request: &Value) -> Result<Value, String> {
         return Err("seed_assets: none of the ids is a static asset of the saved place".into());
     }
     let outside: Vec<u64> = wanted.iter().flatten().copied().filter(|&id| !scope.names(id)).collect();
-    let (studio, mut store) = connect(file, &options, None, false)?;
+    let (studio, mut store) = connect(file, &options, None, None, false)?;
     store.require_disk()?;
     let broker = Broker::new(studio, store, scope, Some(Instant::now() + options.timeout)).with(&options, false);
     for id in outside {
