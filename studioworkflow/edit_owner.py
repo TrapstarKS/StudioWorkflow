@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 
 from . import bridge
@@ -12,6 +13,9 @@ from . import bridge
 
 PLUGIN = "studio-plugin"
 OBSERVER = "team-create-observer"
+# An OS lock is probed by taking it for an instant. Two threads of one process probing together would each read the
+# other's probe as an owner, so every probe holds this.
+PROBE = threading.RLock()
 WAIT = ("Keep Play running. Wait for a complete Edit snapshot and check status. "
         "Local files and history remain available. Do not disconnect or repeat writes.")
 
@@ -69,7 +73,8 @@ def read(ws, place, *, db=None, observer=None):
         return View("unverified")
     try:
         row = _session(ws, place, db)
-        held = _held(ws.state / f"tc-{place}.observer.lock")
+        with PROBE:
+            held = _held(ws.state / f"tc-{place}.observer.lock")
         if row is None:
             if held or observer and observer.get("state") in ("handed-over-to-studio", "studio-open", "unknown"):
                 return View("recovering")

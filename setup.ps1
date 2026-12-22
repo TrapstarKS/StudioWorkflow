@@ -10,6 +10,11 @@ if (-not (Test-Path .venv\Scripts\python.exe)) {
     py -3 -m venv .venv
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
+# Verify this version's tools before pip replaces a working one, so a failed download leaves that one usable.
+if ($env:STUDIOWORKFLOW_SKIP_BINARIES -ne "1") {
+    .\.venv\Scripts\python.exe -I -c "import sys; sys.path.insert(0, sys.argv[1]); from studioworkflow.prebuilt import main; main([])" $PSScriptRoot
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
 .\.venv\Scripts\python.exe -m pip install --quiet --upgrade .
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($env:STUDIOWORKFLOW_SKIP_BINARIES -ne "1") {
