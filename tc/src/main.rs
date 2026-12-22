@@ -16,7 +16,7 @@ use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
 use kiu_net::drafts::DraftStore;
 use kiu_net::live::{JoinStage, LiveSession, Mode};
-use protocol::{Bridge, Failure, Health, Record};
+use protocol::{Bridge, Failure, Record};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -202,6 +202,9 @@ impl Status {
         self.set("ended", json!(now()));
         if state == "exited" {
             self.set("last_error", json!(reason));
+        } else if code == EXIT_STUDIO_OPEN {
+            self.set("last_error", json!("studio_place_or_universe_conflict"));
+            self.set("join_stage", Value::Null);
         }
         self.set("collaborators", json!([]));
         // A reader can briefly prevent replacement of the status file on Windows.
@@ -930,9 +933,7 @@ fn active_plugin(health: &Value, alias: &str, place: u64) -> bool {
 /// The bridge looks at the open Studios for the request that comes right before the join.
 const STUDIOS_CHECK_SECONDS: f64 = 2.0;
 
-/// Every open Studio has just told its own bridge that it has another place. The engine guard can still
-/// name a place that a closed Studio had open. The proof is for one process, and an old one proves nothing:
-/// a Studio may have opened since.
+/// Diagnostic only. A different place can share the universe, and a Studio can open after the reply.
 fn studios_elsewhere(health: &Value, alias: &str, pid: u32, now: f64) -> bool {
     let reconnect = &health["status"][alias]["auto_reconnect"];
     health["ok"] == true && reconnect["state"] == "joining" && reconnect["studio_elsewhere"] == true
@@ -940,12 +941,16 @@ fn studios_elsewhere(health: &Value, alias: &str, pid: u32, now: f64) -> bool {
         && reconnect["studios_checked_at"].as_f64().is_some_and(|at| (0.0..STUDIOS_CHECK_SECONDS).contains(&(now - at)))
 }
 
-/// Whether a Studio here may have this place open. The bridge's proof counts only for the first join.
-fn place_in_studio(health: &Health, alias: &str, universe: u64, place: u64, first: bool) -> bool {
-    let health = health.read().unwrap_or_default();
-    active_plugin(&health, alias, place)
-        || (!(first && studios_elsewhere(&health, alias, std::process::id(), now()))
-            && kiu_net::guard::studio_conflict(universe, place, &kiu_net::guard::open_in_studio()).is_some())
+fn place_in_studio(health: &Value, alias: &str, universe: u64, place: u64,
+                   look: impl FnOnce() -> kiu_net::guard::OpenInStudio) -> bool {
+    if active_plugin(health, alias, place) {
+        return true;
+    }
+    let conflict = kiu_net::guard::studio_conflict(universe, place, &look()).is_some();
+    if conflict && studios_elsewhere(health, alias, std::process::id(), now()) {
+        eprintln!("{} Studio may still have this place or its universe open despite a different place report", timestamp());
+    }
+    conflict
 }
 
 fn handover(status: &mut Status, bridge: &mut Bridge) -> i32 {
@@ -1000,9 +1005,10 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         if stopping(&stop) {
             break 0;
         }
-        let (first, guarded) = (retry == 0, !options.take_over || retry > 0);
+        let guarded = !options.take_over || retry > 0;
         let (health, alias, place) = (observer.bridge.health(), options.alias.clone(), workspace.place_id);
-        let studio_open = move || guarded && place_in_studio(&health, &alias, universe, place, first);
+        let studio_open = move || guarded && place_in_studio(
+            &health.read().unwrap_or_default(), &alias, universe, place, kiu_net::guard::open_in_studio);
         let occupied = studio_open();
         if stopping(&stop) {
             break 0;

@@ -22,6 +22,8 @@ For Studio controls, match a responsive window to the configured place and selec
 
 ### After a manual close
 
+The observer checks for a Studio conflict before joining and again before sending the ticket, including on the first automatic rejoin. A bridge report of another place cannot override a match for the place or its universe. Exit code 4 (`studio_open`) can also mean an old log still suggests a conflict. Leave Studio running and use the saved copy for reads until the conflict clears.
+
 **1.6.1 on Windows and macOS.** The bridge can group session changes, Edit snapshots and plugin unloads when reassessing a place. These signals alone cannot prove exit. The thresholds below are design limits. Native behavior and recovery times remain unverified.
 
 With workspace `auto_reconnect` enabled (the default), automatic recovery requires evidence from the same bridge run.

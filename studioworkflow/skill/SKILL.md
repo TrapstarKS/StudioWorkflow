@@ -62,6 +62,7 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 - **Never repeat a write whose result is unknown**: `delivery_unknown`, `uncertain`, `unconfirmed`, a timeout or a lost reply. Read the target, `history(operation=ID)` or the saved version first.
 - Read `source` and `age_seconds` on every instance answer. `saved_version` and `last_export` are a file, not the place now.
 - Two games can be open at once. Always name the place, and pin `arguments.studio_id` in `studio_call`.
+- On `studio_open` (exit 4), leave Studio running. Another place in the same universe can block the join. Use the saved copy for reads.
 - `bridge_start` in an answer means that the sync bridge had stopped. `restarted` needs nothing from you, and `starting` only a few seconds. For `stopped`, read `reason` before `connect`.
 - Send independent reads together. Edits to one place run in the order sent.
 - A stopped or refused action never justifies another account, another tool or a workaround.
