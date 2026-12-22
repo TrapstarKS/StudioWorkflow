@@ -695,8 +695,23 @@ fn changed_items(old: &[kiu_render::DrawItem], new: &[kiu_render::DrawItem]) -> 
     Some(changed)
 }
 
-fn rebuild(builds: usize, initial: usize, here: usize, fitted: bool) -> bool {
-    builds < 4 && (fitted || here > initial || builds == 1 && initial > 0)
+const MAX_BUILDS: usize = 4;
+
+#[derive(Default)]
+struct BuildPass {
+    initial: Option<usize>,
+    arrived: bool,
+}
+
+impl BuildPass {
+    fn sample(&mut self, here: usize) {
+        self.arrived = here > *self.initial.get_or_insert(here);
+    }
+
+    fn rebuild(&self, builds: usize, fitted: bool) -> bool {
+        // Only the first pass can miss an arrival between the build and the first sample.
+        builds < MAX_BUILDS && (fitted || self.arrived || builds == 1 && self.initial.unwrap_or(0) > 0)
+    }
 }
 
 struct Gpu {
@@ -920,7 +935,7 @@ impl Gpu {
             let mut maps = [samples.len(), usize::from(!b.terrain.indices.is_empty())];
             let mut sampled: Option<Generations> = None;
             let mut status = assets::Status::default();
-            let mut initial = None;
+            let mut pass = BuildPass::default();
             let (_, waited) = self.wake.clone().settle(until, || {
                 let now = self.generations();
                 if sampled != Some(now) {
@@ -933,7 +948,7 @@ impl Gpu {
                         }
                     }
                     status = self.status(&lacking);
-                    initial.get_or_insert(status.here);
+                    pass.sample(status.here);
                     self.settled = now;
                     sampled = Some(now);
                 }
@@ -943,7 +958,7 @@ impl Gpu {
             self.waited += waited;
             // Coalesce the whole wave. A texture behind a mesh can start a new one.
             let fitted = fit && before_fit != self.settled[3];
-            if final_build || !rebuild(builds, initial.unwrap_or(0), status.here, fitted) {
+            if final_build || !pass.rebuild(builds, fitted) {
                 break (b, lacking, status, maps, samples);
             }
             final_build = Instant::now() >= until;
@@ -1529,6 +1544,12 @@ mod tests {
 
     #[test]
     fn rebuilds_require_new_visible_results_and_stop_at_four() {
+        let rebuild = |builds, initial, here, fitted| {
+            let mut pass = BuildPass::default();
+            pass.sample(initial);
+            pass.sample(here);
+            pass.rebuild(builds, fitted)
+        };
         assert!(!rebuild(1, 0, 0, false));
         assert!(rebuild(1, 1, 1, false));
         assert!(!rebuild(2, 1, 1, false));

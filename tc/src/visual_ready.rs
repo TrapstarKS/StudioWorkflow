@@ -129,6 +129,31 @@ mod tests {
     }
 
     #[test]
+    fn discarded_mesh_does_not_rebuild_on_unrelated_arrivals() {
+        let wake = Wake::default();
+        let mut builds = 0;
+        loop {
+            builds += 1;
+            let mut pass = super::super::BuildPass::default();
+            let mut samples = 0;
+            wake.settle(Instant::now() + Duration::from_secs(2), || {
+                samples += 1;
+                pass.sample(1);
+                if samples < 64 {
+                    wake.signal();
+                }
+                ((), samples < 64)
+            });
+            assert_eq!(samples, 64);
+            if !pass.rebuild(builds, false) {
+                break;
+            }
+            assert!(builds < 3);
+        }
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
     fn permanent_failure_reports_the_reason_without_waiting() {
         let wake = Wake::default();
         let (status, waited) = wake.settle(Instant::now() + Duration::from_secs(5), || {
