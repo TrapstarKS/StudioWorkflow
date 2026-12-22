@@ -200,7 +200,7 @@ class LiveSync:
         identities = {(place, path) for path in paths}
         try:
             self.mark_saved(identities)
-            self.auto_sync(only=identities)
+            self.auto_sync(only=identities, pending_place=place)
         except sqlite3.OperationalError as error:
             from .bridge import index_busy
             if not index_busy(error):

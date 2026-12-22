@@ -3060,15 +3060,17 @@ class Workspace(LiveSync):
             connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
         return {"resumed": path, "note": "Normal conflict checks still apply; held checkouts remain paused"}
 
-    def _sync_paths(self, connection, only):
+    def _sync_paths(self, connection, only, pending_place=None):
         if only is None:
             return connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
 
         active = set(only)
         active.update(tuple(row) for row in connection.execute("""
             SELECT place,path FROM autosync WHERE state NOT IN ('synced','blocked','package')
+                AND (:scope IS NULL OR place=:scope)
             UNION ALL SELECT place,path FROM operations
-            WHERE state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)"""))
+            WHERE (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))
+                AND (:scope IS NULL OR place=:scope)""", {"scope": pending_place}))
         paths = []
         pending = iter(sorted(active))
         while batch := list(islice(pending, MAINTENANCE_BATCH_SIZE)):
@@ -3282,9 +3284,10 @@ class Workspace(LiveSync):
         return holds
 
     @batch_paths
-    def auto_sync(self, now=None, only=None):
+    def auto_sync(self, now=None, only=None, *, pending_place=None):
         """`only` limits the scan to those (place, path) pairs plus files still in progress; None scans
-        everything. A blocked file waits for a file change, an explicit action or the periodic full scan.
+        everything. A /wait flush includes unfinished files only from its own place.
+        A blocked file waits for a file change, an explicit action or the periodic full scan.
         Returns when a still-settling save's debounce ends, so the caller can scan again then."""
         now = time.time() if now is None else now
         with self.connect() as connection:
@@ -3300,7 +3303,7 @@ class Workspace(LiveSync):
         settling = None
         debounce = self.config.get("sync_debounce_seconds", 1.5)
         with self.connect() as connection:
-            paths = self._sync_paths(connection, only)
+            paths = self._sync_paths(connection, only, pending_place)
         for offset in range(0, len(paths), MAINTENANCE_BATCH_SIZE):
             # A settled file needs no write, so scanning an idle workspace never takes the index write lock.
             with self.connect() as connection:
