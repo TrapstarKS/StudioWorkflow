@@ -365,6 +365,14 @@ _changes = bridge.Workspace.changes
 _answer = bridge.Workspace._wait_answer
 _status = bridge.Workspace._status
 _close = bridge.Workspace.close
+_archive = bridge.Workspace.archive
+
+def _full_disk(self, connection, source):
+    if source == 'return 987' and (Path.cwd() / 'disk-full').exists():
+        import sqlite3
+        (Path.cwd() / 'archive-failed').touch()
+        raise sqlite3.OperationalError('database or disk is full')
+    return _archive(self, connection, source)
 
 def _delayed_close(self):
     if (self.state / 'slow-close').exists():
@@ -389,6 +397,8 @@ def _wait(self, place, paths):
     return answer
 
 def _published(self, *args, **kwargs):
+    if (self.state / 'crash-on-status').exists():
+        os._exit(78)
     if (self.state / 'joining').exists():
         from . import bridge_recovery
         bridge_recovery._all_elsewhere = lambda *a: (self.state / 'elsewhere').exists()
@@ -428,6 +438,7 @@ def _closed(self, place, session, epoch):
 
 bridge.Workspace.try_receive = _receive
 bridge.Workspace.close = _delayed_close
+bridge.Workspace.archive = _full_disk
 bridge.Workspace.apply_snapshot = _apply
 bridge.Workspace.changes = _select
 bridge.Workspace._wait_answer = _wait
@@ -445,6 +456,32 @@ class LockedSaveContracts(RustServer, unittest.TestCase):
     snapshot = URLContracts.snapshot
     post = URLContracts.post
     record = URLContracts.record
+
+    def test_disk_full_during_archive_retries_the_save_once_space_returns(self):
+        self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        instrument_package(self.package)
+        URLContracts.setUp(self)
+        self.snapshot(protocol=3)
+        full = self.package / "disk-full"
+        full.touch()
+        atomic_write(self.workspace.work_file("main", self.path), "return 987")
+        deadline = time.monotonic() + 5
+        while not (self.package / "archive-failed").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((self.package / "archive-failed").exists())
+        with self.workspace.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+        full.unlink()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            with self.workspace.connect() as db:
+                if db.execute("SELECT 1 FROM operations WHERE state='queued'").fetchone():
+                    break
+            time.sleep(0.02)
+        else:
+            self.fail("save never queued after disk recovery")
+        self.assertEqual([op["source"] for op in self.post("/heartbeat", protocol=3)["operations"]], ["return 987"])
+        self.assertEqual(self.post("/heartbeat", protocol=3)["operations"], [])
 
     def test_editor_unlock_without_a_second_save_retries_before_the_safety_scan(self):
         self.package = Path(self.enterContext(tempfile.TemporaryDirectory()))

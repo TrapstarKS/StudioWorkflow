@@ -141,7 +141,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<()>) {
+    pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<&'static str>) {
         let (tx, mut rx) = mpsc::channel::<Message>(64);
         let quit = tx.downgrade();
         let (logs, mut batches) = mpsc::channel::<Message>(32);
@@ -154,6 +154,7 @@ impl Worker {
             // Count before enqueue. A dequeued job is busy even before the pipe write starts.
             let pending = AtomicUsize::new(0);
             let stopping = AtomicBool::new(false);
+            let mut failures = 0;
             let (fallback, mut compat) = mpsc::channel::<Message>(32);
             let (pool, root, config) = (self.pool.clone(), self.root.clone(), self.init.clone());
             std::thread::scope(|scope| {
@@ -165,16 +166,29 @@ impl Worker {
                             continue;
                         }
                         job.request["binding"] = config.clone();
-                        let reply = pool.call(&root, &job.request).unwrap_or_else(|err| match err.kind() {
-                            io::ErrorKind::WouldBlock => busy(&job.request),
-                            io::ErrorKind::TimedOut =>
-                                error(504, "Workspace deadline exceeded. Delivery unconfirmed. Inspect status."),
-                            _ => error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status."),
-                        });
+                        let reply = match pool.call(&root, &job.request) {
+                            Ok(reply) => {
+                                failures = 0;
+                                reply
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => busy(&job.request),
+                            Err(err) => {
+                                failures += 1;
+                                if err.kind() == io::ErrorKind::TimedOut {
+                                    error(504, "Workspace deadline exceeded. Delivery unconfirmed. Inspect status.")
+                                } else {
+                                    error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
+                                }
+                            }
+                        };
                         pending.fetch_sub(1, Ordering::Release);
-                        if reply.0 == 410 {
+                        if reply.0 == 410 || failures >= 3 {
                             stopping.store(true, Ordering::Release);
-                            let _ = job.response.send(error(503, "Bridge package changed. Reconnecting."));
+                            let _ = job.response.send(if reply.0 == 410 {
+                                error(503, "Bridge package changed. Reconnecting.")
+                            } else {
+                                reply
+                            });
                             // A full inbox already wakes the reader, and a closed one exits.
                             if let Some(inbox) = quit.upgrade() {
                                 let (response, _) = oneshot::channel();
@@ -236,7 +250,7 @@ impl Worker {
                 drop(logs);
             });
             drop(self);
-            let _ = stopped.send(());
+            let _ = stopped.send(if failures >= 3 { "helper_failed" } else { "supervisor_error" });
         });
         (client, thread, done)
     }

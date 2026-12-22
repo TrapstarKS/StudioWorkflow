@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
+import errno
 import json
 import hmac
 import math
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 
+from . import __version__
 from .bridge import atomic_write, is_link, lock_file
 from .bridge_ports import bind_failure
 from .installation import module_environment
@@ -30,6 +32,11 @@ POLL_INTERVAL = 0.5
 CHILD_WAIT = 8
 READER_WAIT = 2
 TASKKILL_TIMEOUT = 2
+DEFAULT_CORE = "python"
+
+
+def _requested_core(workspace):
+    return workspace.config.get("core", DEFAULT_CORE)
 
 
 class SelectiveStopError(RuntimeError):
@@ -362,7 +369,7 @@ def _run_python(workspace, *, stopped=None):
                 retry_at = time.monotonic() + RESTART_DELAY
             if child is None and time.monotonic() >= retry_at:
                 command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "serve"]
-                if workspace.config.get("core") == "rust":
+                if _requested_core(workspace) == "rust":
                     command = [sys.executable, "-I", "-c",
                                "import sys;sys.path.insert(0,sys.argv[1]);"
                                "from studioworkflow.supervisor import _serve_fallback;_serve_fallback(sys.argv[2])",
@@ -602,6 +609,11 @@ def _register(workspace):
                     "code": code_identity(), "timeout": config["heartbeat_timeout_seconds"],
                     "minimum_observer_protocol": config["minimum_observer_protocol"],
                     "places": {name: item["place_id"] for name, item in config["places"].items()}}
+    try:
+        with _safe_file(_runtime_path(workspace)).open("rb") as stream:
+            registration["started"] = json.loads(stream.read(1025)).get("started")
+    except FileNotFoundError:
+        pass
     response = _control({"action": "register", "root": str(workspace.root),
                          "package": str(_package_root()), "init": registration}, deadline)
     if response.get("reason") == "daemon_outdated":
@@ -616,7 +628,7 @@ def _runtime_path(workspace):
 
 def core_status(workspace):
     """Read-only status, including the reason why a Rust workspace is served by Python."""
-    requested = workspace.config.get("core", "python")
+    requested = _requested_core(workspace)
     default = {"core": "python", "requested": requested, "failures": 0, "reason": None}
     try:
         with _safe_file(_runtime_path(workspace)).open("rb") as stream:
@@ -627,7 +639,8 @@ def core_status(workspace):
                 or record.get("reason") not in (None, "rust_start_failed", "rust_fallback",
                                                 "edits_pending", "daemon_outdated")):
             raise ValueError
-        return dict(default, core=record["core"], failures=record["failures"], reason=record.get("reason"))
+        failures = record["failures"] if record.get("version") == __version__ else 0
+        return dict(default, core=record["core"], failures=failures, reason=record.get("reason"))
     except FileNotFoundError:
         return default
     except (OSError, ValueError, RecursionError):
@@ -652,8 +665,15 @@ def _pending(db):
 
 def _record_core(workspace, core, failures, reason=None, *, started=None):
     record = {"core": core, "failures": failures, "reason": reason,
-              "installation_id": workspace.config["installation_id"], "started": started}
-    atomic_write(_safe_file(_runtime_path(workspace)), json.dumps(record))
+              "installation_id": workspace.config["installation_id"], "started": started, "version": __version__}
+    for delay in (0.05, 0.2, 0.5, None):
+        try:
+            atomic_write(_safe_file(_runtime_path(workspace)), json.dumps(record))
+            return
+        except OSError as error:
+            if delay is None or error.errno not in (errno.ENOSPC, errno.EACCES, errno.EBUSY):
+                raise
+            time.sleep(delay)
 
 
 def _remove_core_metrics(db):
@@ -669,7 +689,7 @@ def _remove_core_metrics(db):
     db.execute("DROP TABLE IF EXISTS core_counts")
 
 
-def _transition(workspace, core, failures, reason=None):
+def _transition(workspace, core, failures, reason=None, *, started=None):
     """Change owner only under the transport lock and an exclusive writer reservation."""
     with _election(workspace.state / "bridge.lock", time.monotonic() + 0.25), \
             _safe_file(workspace.state / "core-helper.lock").open("a+b") as helper:
@@ -688,9 +708,9 @@ def _transition(workspace, core, failures, reason=None):
                 if core == "python":
                     _remove_core_metrics(db)
                     db.commit()
-                _record_core(workspace, core, failures, reason)
+                _record_core(workspace, core, failures, reason, started=started)
         else:
-            _record_core(workspace, core, failures, reason)
+            _record_core(workspace, core, failures, reason, started=started)
         return core
 
 
@@ -703,7 +723,7 @@ def _startup_failures(workspace, previous):
             started = json.loads(stream.read(1025)).get("started")
         with _safe_file(workspace.state / "supervisor.heartbeat").open("rb") as stream:
             last = json.loads(stream.read(1025))
-        if (last.get("core") == "rust"
+        if (last.get("core") == "rust" and last.get("started", started) == started
                 and (last.get("state") == "running" or last.get("reason") == "supervisor_error")
                 and type(started) in (int, float) and 0 <= last["at"] - started < 30):
             return min(3, count + 1)
@@ -724,19 +744,23 @@ def _log_registration_failure(workspace, error):
 def _select_core(workspace, *, lost=None):
     """Return the selected core and its registration time, used to fence older watchers."""
     from .bridge_ports import bridge_locked
+    from .installation import _supervisor_running
     previous = core_status(workspace)
-    if workspace.config.get("core", "python") == "python":
+    if _requested_core(workspace) == "python":
         _transition(workspace, "python", 0)
         return "python", None
-    if lost is not None and 0 <= time.time() - lost < 30:
+    if lost is not None and _listener_heartbeat(workspace, lost).get("reason") == "helper_failed":
+        failures = 3
+    elif lost is not None and 0 <= time.time() - lost < 30:
         # The watcher saw this registration disappear, even if its first heartbeat was lost.
         failures = min(3, previous["failures"] + 1)
     else:
         failures = _startup_failures(workspace, previous)
-    if failures < 3 and _transition(workspace, "rust", failures) == "python":
-        return "python", None
     while failures < 3:
         started = time.time()
+        # Persist the fence before sending. A lost reply must not orphan an active listener.
+        if _transition(workspace, "rust", failures, started=started) == "python":
+            return "python", None
         try:
             _register(workspace)
         except _DaemonOutdated as error:
@@ -745,12 +769,17 @@ def _select_core(workspace, *, lost=None):
             return "python", None
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             _log_registration_failure(workspace, error)
-            if bridge_locked(workspace):
+            try:
+                with _election(workspace.state / "bridge.lock", time.monotonic() + 0.25):
+                    if not _same_registration(workspace, started):
+                        raise StartupError("Bridge ownership changed during registration") from None
+                    failures += 1
+                    _record_core(workspace, "rust", failures, "rust_start_failed")
+            except TimeoutError:
+                if bridge_locked(workspace) and _supervisor_running(workspace) and _same_registration(workspace, started):
+                    return "rust", started
                 raise StartupError("Bridge ownership changed during registration") from None
-            failures += 1
-            _record_core(workspace, "rust", failures, "rust_start_failed")
             continue
-        _record_core(workspace, "rust", failures, started=started)
         return "rust", started
     _transition(workspace, "python", failures, "rust_fallback")
     return "python", None
@@ -763,14 +792,23 @@ def _same_registration(workspace, started):
             and owner.get("core") == "rust" and owner.get("started") == started)
 
 
-def _requested_shutdown(workspace, started):
+def _listener_heartbeat(workspace, started):
     try:
         with _safe_file(workspace.state / "supervisor.heartbeat").open("rb") as stream:
             last = json.loads(stream.read(1025))
-        return (last.get("core") == "rust" and last.get("state") == "stopped"
-                and last.get("at", 0) >= started and last.get("reason") != "supervisor_error")
+        if last.get("core") == "rust":
+            if "started" in last:
+                return last if last["started"] == started else {}
+            if last.get("at", 0) >= started:
+                return last
     except (OSError, ValueError, TypeError, AttributeError):
-        return False
+        pass
+    return {}
+
+
+def _requested_shutdown(workspace, started):
+    last = _listener_heartbeat(workspace, started)
+    return last.get("state") == "stopped" and last.get("reason") not in ("supervisor_error", "helper_failed")
 
 
 def _watch_listener(workspace, started, stopped):
@@ -784,11 +822,16 @@ def _watch_listener(workspace, started, stopped):
         while _supervisor_running(workspace):
             if cancel.wait(2):
                 with _election(workspace.state / "core-select.lock", time.monotonic() + 5):
-                    if _same_registration(workspace, started) and _supervisor_running(workspace):
+                    if (_same_registration(workspace, started) and _supervisor_running(workspace)
+                            and _listener_heartbeat(workspace, started).get("started") == started):
                         request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
                 return False
-            if not _same_registration(workspace, started):
-                return False
+            try:
+                if not _same_registration(workspace, started):
+                    return False
+            except PermissionError:
+                # A scanner can hold the record across a watch tick. Never transfer ownership here.
+                continue
         return not cancel.is_set()
     finally:
         for signum, handler in old_handlers.items():
@@ -796,7 +839,7 @@ def _watch_listener(workspace, started, stopped):
 
 
 def run(workspace, *, stopped=None):
-    if workspace.config.get("core", "python") == "python" and not _runtime_path(workspace).exists():
+    if _requested_core(workspace) == "python" and not _runtime_path(workspace).exists():
         return _run_python(workspace, stopped=stopped)
     from .bridge_ports import bridge_locked
     from .config import read_config
@@ -935,8 +978,9 @@ class _SharedStudio:
 
 def studio_proxy(workspace, timeout=120):
     """Return an unopened StudioMCP client. A shared client never switches broker mid-session."""
-    if workspace.config.get("core") == "rust" and core_status(workspace)["reason"] not in (
-            "rust_fallback", "edits_pending", "daemon_outdated"):
+    status = core_status(workspace)
+    if (status["requested"] == "rust" and status["reason"] is None
+            and ("core" in workspace.config or status["core"] == "rust")):
         return _SharedStudio(timeout)
     from .studio import StudioMCP, studio_mcp_command
     command = studio_mcp_command()

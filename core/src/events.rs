@@ -26,6 +26,16 @@ struct Saves {
     full: bool,
 }
 
+impl Saves {
+    fn resume(&mut self, previous: SystemTime, now: SystemTime) -> bool {
+        if now.duration_since(previous).is_ok_and(|gap| gap < Duration::from_secs(10)) {
+            return false;
+        }
+        self.full = true;
+        true
+    }
+}
+
 pub struct Events {
     pub stop: Notify,
     senders: BTreeMap<String, watch::Sender<Stamp>>,
@@ -120,6 +130,15 @@ impl Events {
 
     pub fn refresh(&self) {
         self.refresh.notify_one();
+    }
+
+    pub fn check_clock(&self, previous: &mut SystemTime) {
+        let now = SystemTime::now();
+        if self.saves.lock().unwrap().resume(*previous, now) {
+            self.scan.notify_one();
+            self.refresh();
+        }
+        *previous = now;
     }
 
     pub fn wake(&self, place: &str) {
@@ -250,4 +269,24 @@ fn safety_scan(root: &Path, previous: Option<Fingerprints>) -> rusqlite::Result<
         None => current.values().any(|(at, _)| last_report.is_none_or(|last| *at >= last)),
     };
     Ok((current, dirty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sleep_or_clock_reset_requests_a_full_scan_without_losing_locked_paths() {
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let mut saves = Saves::default();
+        saves.paths.insert(("main".into(), "example.luau".into()));
+        assert!(!saves.resume(before, before + Duration::from_secs(5)));
+        assert!(!saves.full);
+        for after in [before + Duration::from_secs(900), before - Duration::from_secs(120)] {
+            saves.full = false;
+            assert!(saves.resume(before, after));
+            assert!(saves.full);
+            assert_eq!(saves.paths.len(), 1);
+        }
+    }
 }

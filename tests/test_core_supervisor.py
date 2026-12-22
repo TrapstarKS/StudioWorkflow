@@ -1,6 +1,7 @@
 """No installed services, real user state, Studio or task scheduler."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import errno
 from http.client import HTTPConnection, IncompleteRead
 import json
 import os
@@ -39,6 +40,96 @@ class Fixture(unittest.TestCase):
 
 
 class Selection(Fixture):
+    def test_implicit_rust_default_respects_an_explicit_python_choice(self):
+        del self.ws.config["core"]
+        with patch.object(supervisor, "DEFAULT_CORE", "rust"), patch.object(supervisor, "_register") as register:
+            self.assertEqual(supervisor._select_core(self.ws)[0], "rust")
+            self.ws.config["core"] = "python"
+            self.assertEqual(supervisor._select_core(self.ws), ("python", None))
+        register.assert_called_once()
+
+    def test_fallback_resets_once_per_release_and_still_checks_pending_edits(self):
+        supervisor._transition(self.ws, "python", 3, "rust_fallback")
+        with patch.object(supervisor, "_register", side_effect=OSError()) as register:
+            self.assertEqual(supervisor._select_core(self.ws), ("python", None))
+            register.assert_not_called()
+            with patch.object(supervisor, "__version__", "next"):
+                self.pending("uncertain")
+                self.assertEqual(supervisor._select_core(self.ws), ("python", None))
+                self.assertEqual(supervisor.core_status(self.ws)["reason"], "edits_pending")
+                register.assert_not_called()
+                with self.ws.connect() as db:
+                    db.execute("DELETE FROM operations")
+                for _ in range(2):
+                    self.assertEqual(supervisor._select_core(self.ws), ("python", None))
+                self.assertEqual(register.call_count, 3)
+                self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
+
+    def test_disk_full_cannot_launch_an_unrecorded_listener(self):
+        self.pending("delivered")
+        supervisor._transition(self.ws, "python", 0)
+        path = supervisor._runtime_path(self.ws)
+        before = path.read_bytes()
+        with patch.object(supervisor, "atomic_write", side_effect=OSError(errno.ENOSPC, "full")), \
+                patch.object(supervisor.time, "sleep") as delay, patch.object(supervisor, "_register") as launch:
+            with self.assertRaises(OSError):
+                supervisor._select_core(self.ws)
+            self.assertEqual(delay.call_count, 3)
+            launch.assert_not_called()
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(supervisor._select_core(self.ws), ("python", None))
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM operations").fetchone()[0], "delivered")
+
+    def test_reservation_retries_a_locked_file_before_registering_once(self):
+        write = supervisor.atomic_write
+        attempts = []
+
+        def locked(path, data):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError(errno.EACCES, "held")
+            write(path, data)
+
+        def register(workspace):
+            self.assertEqual(len(attempts), 2)
+            self.assertIsNotNone(json.loads(attempts[-1].read_text())["started"])
+
+        with patch.object(supervisor, "atomic_write", side_effect=locked), \
+                patch.object(supervisor, "_register", side_effect=register) as launch:
+            self.assertEqual(supervisor._select_core(self.ws)[0], "rust")
+        launch.assert_called_once()
+        self.assertEqual(len(attempts), 2)
+
+    def test_watch_survives_temporarily_unreadable_registration(self):
+        cancel = Mock()
+        cancel.wait.return_value = cancel.is_set.return_value = False
+        with patch.object(installation, "_supervisor_running", side_effect=[True, True, False]), \
+                patch.object(supervisor, "_same_registration", side_effect=[PermissionError(), True]):
+            self.assertTrue(supervisor._watch_listener(self.ws, time.time(), cancel))
+        self.assertEqual(cancel.wait.call_count, 2)
+
+    def test_clock_jump_cannot_hide_a_stop_or_borrow_an_old_stop(self):
+        heartbeat = self.ws.state / "supervisor.heartbeat"
+        for started, at, expected in ((20, 10, True), (10, 30, False)):
+            heartbeat.write_text(json.dumps(dict(core="rust", state="stopped", reason="stop_requested",
+                                                 started=started, at=at)))
+            self.assertEqual(supervisor._requested_shutdown(self.ws, 20), expected)
+
+    def test_update_waits_for_rust_drain_without_extending_the_health_check(self):
+        supervisor._transition(self.ws, "rust", 0)
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 45, 46]
+        clock.time.return_value = 0
+        with patch.object(installation, "time", clock), patch.object(installation, "_read_record", return_value={}), \
+                patch.object(installation, "_record_matches"), patch.object(installation, "preflight", return_value=None), \
+                patch.object(installation, "bind_failure", return_value=None), patch.object(supervisor, "request_stop"), \
+                patch.object(installation, "_supervisor_running", side_effect=[True, False]), \
+                patch.object(installation, "bridge_health", side_effect=[{"ok": True}, None, {"ok": True}]), \
+                patch.object(installation, "_start_direct") as start:
+            self.assertTrue(installation.restart_bridge(self.ws)["restarted"])
+            start.assert_called_once()
+
     def test_unknown_daemon_stays_up_and_only_the_new_workspace_uses_python(self):
         with patch.object(supervisor, "_control", return_value={"ok": True, "pid": 42}) as control, \
                 patch.object(supervisor, "_run_python") as python:
@@ -307,6 +398,66 @@ class ResourceBudget(Fixture):
 
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
 class Daemon(Fixture):
+    def test_repeated_helper_crashes_fall_back_only_for_the_affected_workspace(self):
+        other = self.workspace("other")
+        self.register(other)
+        self.listeners.append(self.ws)
+        selected, started = supervisor._select_core(self.ws)
+        self.assertEqual(selected, "rust")
+        (self.ws.state / "crash-on-status").touch()
+        for _ in range(3):
+            try:
+                self.assertEqual(self.http(self.ws)[0], 503)
+            except (ConnectionError, IncompleteRead):
+                pass
+        deadline = time.monotonic() + 5
+        while installation._supervisor_running(self.ws) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.assertFalse(installation._supervisor_running(self.ws))
+        self.assertEqual(supervisor._listener_heartbeat(self.ws, started)["reason"], "helper_failed")
+        self.assertFalse(supervisor._requested_shutdown(self.ws, started))
+        self.assertEqual(supervisor._select_core(self.ws, lost=started), ("python", None))
+        self.assertEqual(supervisor.core_status(self.ws)["reason"], "rust_fallback")
+        self.assertEqual(self.http(other)[0], 200)
+        self.assertEqual(self.start.call_count, 1)
+
+    def test_lost_registration_ack_keeps_its_watch_and_rejects_a_stale_attempt(self):
+        self.listeners.append(self.ws)
+        control = supervisor._control
+        packets = []
+
+        def drop_ack(request, deadline):
+            result = control(request, deadline)
+            if request["action"] == "register":
+                self.assertTrue(result["ok"])
+                packets.append(request)
+                raise TimeoutError
+            return result
+
+        with patch.object(supervisor, "_control", side_effect=drop_ack):
+            selected, started = supervisor._select_core(self.ws)
+        self.assertEqual(selected, "rust")
+        self.assertEqual(len(packets), 1)
+        self.assertTrue(supervisor._same_registration(self.ws, started))
+        self.assertEqual(supervisor._listener_heartbeat(self.ws, started)["state"], "running")
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.stop(self.ws)
+        self.assertTrue(supervisor._watch_listener(self.ws, started, threading.Event()))
+        self.assertTrue(supervisor._requested_shutdown(self.ws, started))
+        supervisor._transition(self.ws, "rust", 0, started=started + 1)
+        self.assertFalse(control(packets[0], time.monotonic() + 4)["ok"])
+        self.assertFalse(bridge_ports.bridge_locked(self.ws))
+
+    def test_implicit_default_needs_a_supervisor_reservation(self):
+        self.listeners.append(self.ws)
+        del self.ws.config["core"]
+        (self.ws.root / "studio-workflow.json").write_text(json.dumps(self.ws.config), encoding="utf-8")
+        with self.assertRaises(supervisor.StartupError):
+            supervisor._register(self.ws)
+        with patch.object(supervisor, "DEFAULT_CORE", "rust"):
+            self.assertEqual(supervisor._select_core(self.ws)[0], "rust")
+        self.assertEqual(self.http(self.ws)[1]["core"], "rust")
+
     def setUp(self):
         super().setUp()
         self.package = self.temp / "instrumented"

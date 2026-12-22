@@ -62,7 +62,8 @@ fn bind_v6(port: u16) -> io::Result<Option<TcpListener>> {
 fn confirm_registration(root: &Path, init: &Value) -> Result<()> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("studio-workflow.json"))?)?;
     let places = init["places"].as_object().ok_or("Missing places")?;
-    if config["core"] != "rust" || config["installation_id"] != init["installation_id"]
+    let implicit = config.get("core").is_none();
+    if (!implicit && config["core"] != "rust") || config["installation_id"] != init["installation_id"]
         || config["port"] != init["port"]
         || config["places"].as_object().map(|p| p.len()) != Some(places.len())
         || places.iter().any(|(name, id)| config["places"][name.as_str()]["place_id"] != *id)
@@ -72,11 +73,13 @@ fn confirm_registration(root: &Path, init: &Value) -> Result<()> {
     match fs::read(root.join(".studio-workflow/core-runtime.json")) {
         Ok(bytes) => {
             let owner: Value = serde_json::from_slice(&bytes)?;
-            if owner["core"] != "rust" || owner["installation_id"] != init["installation_id"] {
+            if owner["core"] != "rust" || owner["installation_id"] != init["installation_id"]
+                || owner["started"] != init["started"] || (implicit && !init["started"].is_number()) {
                 return Err("Bridge owner changed".into());
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            && !implicit && init["started"].is_null() => (),
         Err(error) => return Err(error.into()),
     }
     Ok(())
@@ -117,12 +120,13 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
         eprintln!("Native file notifications unavailable. Using safety scans.");
     });
     let installation = init["installation_id"].as_str().unwrap_or_default().to_owned();
+    let started = init["started"].as_f64();
     let app = Arc::new(App {
         init, key, events: events.clone(), client: client.clone(),
         slots: Semaphore::new(96), waits: Semaphore::new(96),
     });
     let shutdown = if let Some(registration) = registration {
-        let _ = daemon::heartbeat(&state, None);
+        let _ = daemon::heartbeat(&state, started, None);
         let _ = registration.ready.send(());
         Some(registration.shutdown)
     } else {
@@ -141,7 +145,10 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
                 None => std::future::pending().await,
             }
         } => result,
-        _ = stopped => Err(io::Error::other("Bridge worker stopped")),
+        exit = stopped => {
+            reason = exit.unwrap_or("supervisor_error");
+            Err(io::Error::other("Bridge worker stopped"))
+        },
         _ = eof, if options.stop_on_eof => Ok(()),
         _ = async {
             if let Some(mut receiver) = shutdown {
@@ -149,14 +156,16 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
             }
         }, if managed => Ok(()),
         _ = async {
+            let mut previous = std::time::SystemTime::now();
             loop {
-                if daemon::stopping(&state, &installation) {
+                if daemon::stopping(&state, &installation, started) {
                     break;
                 }
                 tokio::select! {
                     _ = events.stop.notified() => (),
                     _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                        let _ = daemon::heartbeat(&state, None);
+                        events.check_clock(&mut previous);
+                        let _ = daemon::heartbeat(&state, started, None);
                     }
                 }
             }
@@ -168,7 +177,10 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
     client.stop().await;
     let _ = thread.join();
     if managed {
-        let _ = daemon::heartbeat(&state, Some(if result.is_err() { "supervisor_error" } else { reason }));
+        if result.is_err() && reason == "shutdown" {
+            reason = "supervisor_error";
+        }
+        let _ = daemon::heartbeat(&state, started, Some(reason));
     }
     drop(lock);
     result?;
