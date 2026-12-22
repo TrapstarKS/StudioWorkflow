@@ -2772,7 +2772,8 @@ def tool_undo(game, a):
     if action not in ("undo", "redo", "history"):
         raise ToolError("action must be undo, redo or history")
     place = game.place(a.get("place"))
-    return game.live(place, action) if action == "history" else live_write(game, place, action)
+    result = game.live(place, action) if action == "history" else live_write(game, place, action)
+    return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 
 
 def tool_delete_instance(game, a):
