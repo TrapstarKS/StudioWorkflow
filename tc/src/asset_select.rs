@@ -60,6 +60,7 @@ pub(super) struct Scope {
     /// The first instance that names each id.
     pub(super) named: BTreeMap<u64, String>,
     pub(super) chosen: Chosen,
+    pub(super) limited: bool,
 }
 
 impl Scope {
@@ -164,6 +165,12 @@ fn place(doc: &Doc, r: Ref) -> String {
 // Bytes, names and arbitrary numeric properties never create a content reference.
 fn content_ids(class: &str, name: &str, value: &Variant) -> Option<[(u64, Kind); 2]> {
     let single = |id, kind| [(id, kind), (0, kind)];
+    // Consume metadata even during a whole-place text scan.
+    if matches!((class, name), ("PackageLink", "PackageId") | ("VideoFrame", "Video" | "VideoContent"))
+        || name == "LinkedSource" && reflect::is_a(class, "BaseScript")
+    {
+        return Some(single(0, Kind::Texture));
+    }
     match value {
         Variant::Enum(material) if name == "Material" && reflect::is_a(class, "BasePart") => {
             return Some(single(kiu_render::material::texture_pack(material.to_u32())?, Kind::TexturePack));
@@ -229,25 +236,52 @@ struct Scan<'a> {
     doc: &'a Doc,
     limit: usize,
     scope: Scope,
+    live: bool,
+    ranked: BTreeSet<(Tier, u64)>,
 }
 
 impl Scan<'_> {
-    fn note(&mut self, id: u64, r: Ref, tier: Option<Tier>) -> Result<(), String> {
+    fn note(&mut self, id: u64, r: Ref, tier: Option<Tier>) -> Result<bool, String> {
         if !self.scope.names(id) {
             if self.scope.len() >= self.limit {
-                return Err(format!("asset_auth: saved place exceeds asset_limit of {} distinct static assets", self.limit));
+                if !self.live {
+                    return Err(format!("asset_auth: saved place exceeds asset_limit of {} distinct static assets", self.limit));
+                }
+                // Rank only on overflow. A later HUD or selected path displaces a lazy reference.
+                if !self.scope.limited {
+                    self.ranked.extend(self.scope.ids().map(|key| (self.scope.tier(key), key)));
+                    self.scope.limited = true;
+                }
+                let Some(&(last, key)) = self.ranked.last() else { return Ok(false) };
+                if tier.unwrap_or(Tier::Lazy) >= last {
+                    return Ok(false);
+                }
+                self.ranked.pop_last();
+                self.scope.assets.remove(&key);
+                self.scope.named.remove(&key);
+                self.scope.tiers.remove(&key);
+                self.scope.loose.remove(&key);
+                self.scope.conflicts.remove(&key);
             }
             self.scope.named.insert(id, place(self.doc, r));
+        }
+        if self.scope.limited {
+            self.ranked.remove(&(self.scope.tier(id), id));
         }
         if let Some(tier) = tier {
             let known = self.scope.tiers.entry(id).or_insert(tier);
             *known = (*known).min(tier);
         }
-        Ok(())
+        if self.scope.limited {
+            self.ranked.insert((self.scope.tier(id), id));
+        }
+        Ok(true)
     }
 
     fn typed(&mut self, id: u64, kind: Kind, r: Ref, tier: Option<Tier>) -> Result<(), String> {
-        self.note(id, r, tier)?;
+        if !self.note(id, r, tier)? {
+            return Ok(());
+        }
         self.scope.loose.remove(&id);
         match self.scope.assets.get(&id) {
             Some(&known) if known != kind => {
@@ -262,8 +296,7 @@ impl Scan<'_> {
     }
 
     fn loose(&mut self, id: u64, r: Ref, tier: Option<Tier>) -> Result<(), String> {
-        self.note(id, r, tier)?;
-        if !self.scope.assets.contains_key(&id) {
+        if self.note(id, r, tier)? && !self.scope.assets.contains_key(&id) {
             self.scope.loose.insert(id);
         }
         Ok(())
@@ -272,6 +305,14 @@ impl Scan<'_> {
 
 /// Every id the request may ask for, in the order of the place, with the tier of each.
 pub(super) fn scan(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
+    collect(doc, wanted, false)
+}
+
+pub(super) fn live(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
+    collect(doc, wanted, true)
+}
+
+fn collect(doc: &Doc, wanted: &Wanted, live: bool) -> Result<Scope, String> {
     let mut chosen = HashSet::new();
     for parts in wanted.paths {
         let reached = reach(doc, parts);
@@ -300,7 +341,7 @@ pub(super) fn scan(doc: &Doc, wanted: &Wanted) -> Result<Scope, String> {
         }
     }
     let gui: HashSet<Ref> = doc.service("StarterGui").map(|top| doc.walk_descendants(top).collect()).unwrap_or_default();
-    let mut scan = Scan { doc, limit: wanted.limit, scope: Scope::default() };
+    let mut scan = Scan { doc, limit: wanted.limit, scope: Scope::default(), live, ranked: BTreeSet::new() };
     scan.scope.chosen.instances = chosen.len();
     scan.scope.chosen.followed = followed.len();
     for r in doc.walk_descendants(doc.root()) {
@@ -722,6 +763,39 @@ mod tests {
         assert!(!reached.contains(&folder));
         assert!(requires(&doc, script, &"-".repeat(MAX_SOURCE + 1)).is_empty());
         assert!(requires(&doc, script, "require(script.Parent.Parent.Parent.Parent.A)").is_empty());
+    }
+
+    #[test]
+    fn live_overflow_keeps_paths_then_visible_and_seed_still_fails_closed() {
+        let mut doc = empty();
+        let top = doc.root();
+        with(&mut doc, top, "Sound", "Sound", "SoundId", "rbxassetid://1");
+        with(&mut doc, top, "ImageLabel", "Hud", "Image", "rbxassetid://2");
+        with(&mut doc, top, "MeshPart", "Focus", "MeshId", "rbxassetid://3");
+        let paths = [vec!["Focus".into()]];
+        let mut wanted = Wanted { paths: &paths, whole: false, follow: false, limit: 2 };
+        assert!(scan(&doc, &wanted).is_err());
+        let scope = live(&doc, &wanted).unwrap();
+        assert!(scope.limited);
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [2, 3]);
+        wanted.limit = 1;
+        assert_eq!(live(&doc, &wanted).unwrap().ids().collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn metadata_and_video_never_spend_the_scene_budget_even_under_chosen_paths() {
+        let mut doc = empty();
+        let top = doc.root();
+        let folder = add(&mut doc, top, "Folder", "Chosen");
+        for (class, key, id) in [("PackageLink", "PackageId", 1), ("Script", "LinkedSource", 2),
+                                 ("VideoFrame", "Video", 3), ("ImageLabel", "Image", 4)] {
+            with(&mut doc, folder, class, class, key, &format!("rbxassetid://{id}"));
+        }
+        let scope = scan(&doc, &Wanted {
+            paths: &[vec!["Chosen".into()]], whole: true, follow: false, limit: 1,
+        }).unwrap();
+        assert_eq!(scope.ids().collect::<Vec<_>>(), [4]);
+        assert_eq!(scope.assets[&4], Kind::Texture);
     }
 
     #[test]

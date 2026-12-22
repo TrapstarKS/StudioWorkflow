@@ -18,7 +18,8 @@ MAX_TIMEOUT = 900
 OPTIONS = ("asset_paths", "asset_rest", "asset_bytes", "asset_timeout", "asset_cache", "asset_scope",
            "follow_requires", "preload_ui")
 MAX_ID = 2**63 - 1
-MAX_LOG = 2 * 1024 * 1024
+# Room for two lists of up to MAX_ASSETS instance names (160 Unicode characters each).
+MAX_LOG = 28 * 1024 * 1024
 KEEP_LOGS = 64
 KEEP_BYTES = 32 * 1024 * 1024
 MAX_SCAN = 4096
@@ -397,7 +398,11 @@ def _location(root):
     return CaptureArea(state / "captures"), state / "asset-failures"
 
 
-def _save(root, run, rows, truncated, job):
+def _record_bytes(record):
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _save(root, run, rows, truncated, job, details):
     area, folder = _location(root)
     with area.directory(folder, create=True):
         try:
@@ -406,9 +411,13 @@ def _save(root, run, rows, truncated, job):
             with contextlib.suppress(FileExistsError):
                 area.publish(folder / ".key", os.urandom(32), job)
         record = {"asset_failures": rows, "asset_failures_truncated": truncated}
-        data = json.dumps(record, separators=(",", ":")).encode("ascii")
-        record["integrity"] = _tag(area, folder, run, data)
-        area.publish(folder / (run + ".json"), json.dumps(record, separators=(",", ":")).encode("ascii"), job)
+        if details:
+            record["asset_details"] = details
+        record["integrity"] = _tag(area, folder, run, _record_bytes(record))
+        data = _record_bytes(record)
+        if len(data) > MAX_LOG:
+            raise ValueError("Oversized asset log")
+        area.publish(folder / (run + ".json"), data, job)
         with contextlib.suppress(OSError, ValueError):
             _prune(area, folder, run)
 
@@ -416,12 +425,13 @@ def _save(root, run, rows, truncated, job):
 def _verified_rows(area, folder, run):
     record = _read(area, folder / (run + ".json"), MAX_LOG)
     report = json.loads(record, object_pairs_hook=play_recovery._unique)
-    if not isinstance(report, dict) or report.keys() != {"asset_failures", "asset_failures_truncated", "integrity"}:
+    if (not isinstance(report, dict) or report.keys() - {"asset_details"}
+            != {"asset_failures", "asset_failures_truncated", "integrity"}):
         raise ValueError
     rows = report["asset_failures"]
     _validate_rows(rows, report["asset_failures_truncated"])
     tag = report.pop("integrity")
-    data = json.dumps(report, separators=(",", ":")).encode("ascii")
+    data = _record_bytes(report)
     if not isinstance(tag, str) or not tag.isascii() or not hmac.compare_digest(tag, _tag(area, folder, run, data)):
         raise ValueError
     return rows
@@ -507,18 +517,29 @@ def collect(result, job, *, captures=None):
         raise ValueError("Asset failures require a top-level report")
     for key in ("asset_failure_run", "asset_failure_count", "asset_retry_count"):
         result.pop(key, None)
-    if not result.keys() & {"asset_failures", "asset_failures_truncated"}:
+    report = result.get("asset_report", {})
+    details = report.pop("additional_failures", []) if isinstance(report, dict) else []
+    if not details and not result.keys() & {"asset_failures", "asset_failures_truncated"}:
         return
-    rows = result.pop("asset_failures", None)
-    truncated = result.pop("asset_failures_truncated", None)
+    if not result.keys() & {"asset_failures", "asset_failures_truncated"}:
+        rows, truncated = [], False
+    else:
+        rows = result.pop("asset_failures", None)
+        truncated = result.pop("asset_failures_truncated", None)
     _validate_rows(rows, truncated)
     result.update(asset_failure_count=len(rows), asset_retry_count=len(_retry_ids(rows)),
                   asset_failures_truncated=truncated)
-    if rows:
+    if rows or details:
         root = getattr(job, "workspace", None)
         if root is None and captures is not None and captures.standard:
             root = captures.root
         if root is not None:
             run = "run-" + os.urandom(12).hex()
-            _save(root, run, rows, truncated, job)
+            private = []
+            if details:
+                for group in (report.get("failed", []), details):
+                    for detail in group:
+                        _sample(detail)
+                        private.append({k: detail[k] for k in ("id", "reason", "related_id", "where") if k in detail})
+            _save(root, run, rows, truncated, job, private)
             result["asset_failure_run"] = run

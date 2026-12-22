@@ -292,7 +292,7 @@ fn numeric_id(value: &str) -> Option<u64> {
 
 // The shared, immutable part of a Play's scope. Runtime requests are tracked separately.
 fn scope(doc: &Doc, options: &Options) -> Result<Scope, String> {
-    select::scan(doc, &select::Wanted {
+    select::live(doc, &select::Wanted {
         paths: &options.paths, whole: options.whole, follow: options.follow, limit: options.limit,
     })
 }
@@ -482,6 +482,7 @@ pub struct Access {
     late: usize,
     spent: usize,
     statics: usize,
+    limited: bool,
     runtime: usize,
     outside: usize,
     on_demand: bool,
@@ -564,6 +565,9 @@ impl Access {
         });
         if self.runtime != 0 {
             result["asset_scope"]["runtime"] = json!(self.runtime);
+        }
+        if self.limited {
+            result["asset_scope"]["limited"] = json!(true);
         }
         let mut tiers = json!({"skipped":self.skipped});
         for (tier, share) in Tier::ALL.into_iter().zip(&self.shares) {
@@ -1030,12 +1034,16 @@ impl<S: Source> Broker<S> {
     // Why an id is never asked for, when it is not: counted, with no question to Roblox and no
     // byte of the budget.
     fn refusal(&self, id: u64) -> Option<&'static str> {
-        if !self.known(id) {
-            let mut outside = held(&self.outside);
-            if (1..=i64::MAX as u64).contains(&id) && outside.len() < MAX_ASSETS {
-                outside.insert(id);
+        if !self.scope.names(id) {
+            // Match register's lock order so a newly registered id cannot also land outside.
+            let runtime = held(&self.runtime);
+            if !runtime.contains(&id) {
+                let mut outside = held(&self.outside);
+                if (1..=i64::MAX as u64).contains(&id) && outside.len() < MAX_ASSETS {
+                    outside.insert(id);
+                }
+                return Some(OUTSIDE);
             }
-            return Some(OUTSIDE);
         }
         if self.rest == Rest::Skip && !chosen(&self.scope, self.wide, id) {
             held(&self.skipped).insert(id);
@@ -1498,6 +1506,7 @@ impl<S: Source> Broker<S> {
             bytes: spent,
             read,
             statics: self.scope.len(),
+            limited: self.scope.limited,
             on_demand,
             whole: self.whole,
             budget: self.total,
@@ -1521,17 +1530,21 @@ impl<S: Source> Broker<S> {
         // The chosen first: they are what the request was made for.
         failed.sort_by_key(|row| (row.0, row.1));
         let skipped: Vec<u64> = held(&self.skipped).iter().copied().collect();
-        let outside: Vec<u64> = held(&self.outside).iter().copied().collect();
+        let runtime = held(&self.runtime);
+        let outside: Vec<u64> = held(&self.outside).difference(&runtime).copied().collect();
+        access.runtime = runtime.len();
+        drop(runtime);
         access.skipped = skipped.len();
         access.outside = outside.len();
         access.left = skipped.into_iter().map(|id| (id, "not_selected"))
             .chain(outside.into_iter().map(|id| (id, "outside"))).collect();
-        access.runtime = held(&self.runtime).len();
         let names = held(&self.names);
         let origin = |id: u64| {
             names.get(&id).or_else(|| self.scope.named.get(&id))
                 .map(String::as_str).filter(|name| !name.is_empty())
-                .unwrap_or_else(|| if engine_pack(id) { "MaterialService" } else { "runtime" })
+                .unwrap_or_else(|| if engine_pack(id) { "MaterialService" }
+                    else if self.scope.names(id) { "saved place" }
+                    else { "runtime" })
         };
         for (tier, id, reason, kind, related) in failed {
             let mut row = json!({"id":id, "reason":reason, "tier":tier.label(),
@@ -1883,7 +1896,9 @@ pub fn seed(request: &Value) -> Result<Value, String> {
     local_file(file)?;
     let doc = kiu_core::io::load_place(file).map(Doc::new).map_err(|_| "seed_assets: cannot read saved place")?;
     cache::require_workspace(file)?;
-    let scope = scope(&doc, &options)?;
+    let scope = select::scan(&doc, &select::Wanted {
+        paths: &options.paths, whole: options.whole, follow: options.follow, limit: options.limit,
+    })?;
     drop(doc);
     // With paths, a seed asks for what they chose unless the request says all. The ids only
     // choose among the assets the place names: they never add one.
@@ -2691,7 +2706,8 @@ mod tests {
         assert_eq!(info["by_tier"]["paths"], json!({"asked":2,"loaded":2,"failed":0,"cache_hits":0,"bytes":2 * size}));
         assert_eq!(info["by_tier"]["lazy"], json!({"asked":4,"loaded":2,"failed":2,"cache_hits":0,"bytes":2 * size}));
         assert_eq!(info["failed"], json!([
-            {"id":5,"reason":"byte_limit","tier":"lazy","kind":"sound"}, {"id":6,"reason":"byte_limit","tier":"lazy","kind":"sound"},
+            {"id":5,"reason":"byte_limit","tier":"lazy","kind":"sound","where":"saved place"},
+            {"id":6,"reason":"byte_limit","tier":"lazy","kind":"sound","where":"saved place"},
         ]));
         assert_eq!(info["failed_truncated"], false);
         // What the chosen do not use, the rest may: the reserve is not a second limit.

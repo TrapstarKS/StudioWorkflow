@@ -161,6 +161,15 @@ class Assets(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             playtest._asset_access(report, request=options, seed=True)
 
+    def test_limited_scope_requires_the_live_static_limit_and_warns(self):
+        report = response()
+        report["asset_scope"] = dict(static=1, limited=True, asked=1, outside=0,
+                                     time_limit=0, byte_limit=0, mode="on_demand")
+        playtest._asset_access(report, request=dict(OPTIONS, asset_limit=1))
+        self.assertIn("asset_limit", report["asset_note"])
+        with self.assertRaises(RuntimeError):
+            playtest._asset_access(report, request=dict(OPTIONS, asset_limit=2))
+
     def test_complete_failure_details_are_checked_redacted_and_kept_out_of_previews(self):
         result = response()
         report = result["asset_report"]
@@ -178,6 +187,38 @@ class Assets(unittest.TestCase):
             result["asset_report"]["additional_failures"] = [dict(detail, **bad)]
             with self.assertRaises(ValueError):
                 play_assets.validate_report(result, 2**31)
+
+    def test_failure_details_are_local_even_for_short_mcp_previews_and_report_pages(self):
+        area = playtest.CaptureArea(self.root / ".studio-workflow" / "captures")
+        detail = {"id": 49, "reason": "outside", "where": "Workspace.PrivateInstance"}
+        report = response()
+        report["asset_report"]["additional_failures"] = [detail]
+        report.update(asset_failures=[{"id": 49, "reason": "outside"}], asset_failures_truncated=False)
+        play_assets.validate_report(report, 2**31)
+        play_assets.collect(report, None, captures=area)
+        self.assertNotIn("additional_failures", report["asset_report"])
+        for view in (report, play_assets.short_report(report["asset_report"]), mcp.play_preview(report)):
+            self.assertNotIn("PrivateInstance", json.dumps(view))
+        job = SimpleNamespace(cancelled=False, error=None, result=report, report_json=None,
+                              root=self.root, isolated=False)
+        report["padding"] = "x" * mcp.MAX_OUTPUT
+        with mock.patch.dict(mcp.PLAYS, {"local": job}), mock.patch.object(mcp, "once_per_session"):
+            preview = mcp.take_play_answer("local", job, True, None)
+            self.assertTrue(preview["truncated"])
+            self.assertNotIn("PrivateInstance", json.dumps(preview))
+            offset = preview["next_offset"]
+            while offset is not None:
+                page = mcp.take_play_answer("local", job, True, offset)
+                self.assertNotIn("PrivateInstance", page["report_json"])
+                offset = page["next_offset"]
+        run = report["asset_failure_run"]
+        log = self.root / ".studio-workflow" / "asset-failures" / (run + ".json")
+        self.assertEqual(json.loads(log.read_bytes())["asset_details"], [detail])
+        with self.assertRaisesRegex(ValueError, "no recoverable"):
+            play_assets.selection(self.root, dict(AUTH, from_run=run))
+        log.write_bytes(log.read_bytes().replace(b"PrivateInstance", b"Different"))
+        with self.assertRaisesRegex(ValueError, "intact"):
+            play_assets.selection(self.root, dict(AUTH, from_run=run))
 
     def test_budget_and_report_must_match(self):
         for bad in ({"budget_bytes": 1}, {"used_bytes": False}, {"used_bytes": 2**31 + 1},

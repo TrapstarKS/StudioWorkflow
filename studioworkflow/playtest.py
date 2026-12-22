@@ -1175,7 +1175,9 @@ def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS, request=N
         if not isinstance(scope, dict):
             raise RuntimeError("Invalid asset_scope from play_test. " + UPDATE_PLAY)
         runtime = scope.get("runtime", 0)
-        if (scope.keys() - {"runtime"} != counts | {"mode", "outside"}
+        if (scope.keys() - {"runtime", "limited"} != counts | {"mode", "outside"}
+                or type(scope.get("limited", False)) is not bool
+                or scope.get("limited") and (seed or scope.get("static") != limit)
                 or not _integer(runtime, 0, 0 if seed or request.get("asset_rest") == "skip" else limit)
                 or scope["mode"] != ("batch" if seed else "on_demand")
                 or not all(_integer(scope[k], 0, limit) for k in counts)
@@ -1194,6 +1196,9 @@ def _asset_access(result, *, seed=False, limit=play_assets.MAX_ASSETS, request=N
                                 + (f'{denied} returned HTTP 403. Check Studio account permissions. ' if denied else '')
                                 + "See asset_access.reasons for sample IDs. Rendering may be incomplete.")
     scope = result.get("asset_scope", {})
+    if scope.get("limited"):
+        result["asset_note"] = (result.get("asset_note", "") +
+                                " asset_limit reached. Selected paths and UI took priority.").strip()
     for key in ("byte_limit", "time_limit", "outside", "not_selected", "timeout", "pending"):
         count = scope.get(key) or reasons.get(key, {}).get("count")
         if key == "not_selected":
