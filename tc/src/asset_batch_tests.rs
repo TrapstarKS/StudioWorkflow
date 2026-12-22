@@ -159,6 +159,35 @@ fn request(id: u64) -> AssetRequest {
 }
 
 #[test]
+fn untyped_preloads_accept_validated_files_only() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, success);
+    broker.direct = true;
+    broker.grants.individual.store(true, Ordering::Relaxed);
+    broker.scope.assets.insert(1, Kind::Texture);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    broker.source.files.insert(1, (1, png.clone()));
+    broker.source.files.insert(3, (10, sound(3)));
+    broker.source.files.insert(4, (3, png.clone()));
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let requests = [1, 2, 3, 4].map(|id| {
+        let mut raw = request(id);
+        raw.key.kind = AssetKind::Other;
+        raw
+    });
+    let rows = source.fetch_batch(&requests, soon());
+    assert_eq!(rows[0].as_deref().unwrap(), png.as_slice());
+    assert_eq!(rows[1].as_deref().unwrap(), sound(2).as_slice());
+    for row in &rows[2..] {
+        assert_eq!(row, &Err(AssetFailure::Permanent { status: 422 }));
+    }
+    assert_eq!(source.fetch(request(1), soon()), Err(AssetFailure::Permanent { status: 422 }));
+}
+
+#[test]
 fn an_avatar_file_arrives_before_its_separately_authorized_texture() {
     fn shirts(items: &[Value], _: usize) -> (u16, Value) {
         (200, Value::Array(items.iter().map(|item| {

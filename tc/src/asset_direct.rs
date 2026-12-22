@@ -22,7 +22,8 @@ fn matches_request(kind: AssetKind, delivered: Kind) -> bool {
         AssetKind::Font => matches!(delivered, Kind::FontFace | Kind::FontFamily),
         AssetKind::Sound => delivered == Kind::Sound,
         AssetKind::Animation => delivered == Kind::Animation,
-        AssetKind::Other => delivered.wrapper().is_some() || matches!(delivered, Kind::Body | Kind::Accessory),
+        // PreloadAsync may request an id before the caller knows its type.
+        AssetKind::Other => true,
     }
 }
 
