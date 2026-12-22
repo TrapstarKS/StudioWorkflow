@@ -23,6 +23,7 @@ MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
 MAX_RESIDENT = 1024 << 20
 RETRY_SECONDS = 15
+HANDSHAKE_BACKOFF = 10 * 60
 
 _lock = threading.Lock()
 _workers = []
@@ -282,12 +283,16 @@ class _Worker:
                 raise
             reply = {}
         if type(reply.get("serve")) is int and reply == expected:
+            if studio:
+                with _lock:
+                    _unsupported_studio.pop(self.key.binary, None)
             return True
         if studio:
+            incompatible = type(reply.get("serve")) is int and reply["serve"] != expected["serve"]
             with _lock:
-                if len(_unsupported_studio) >= 8:
+                if self.key.binary not in _unsupported_studio and len(_unsupported_studio) >= 8:
                     del _unsupported_studio[next(iter(_unsupported_studio))]
-                _unsupported_studio[self.key.binary] = None
+                _unsupported_studio[self.key.binary] = None if incompatible else time.monotonic() + HANDSHAKE_BACKOFF
         return False
 
 
@@ -302,9 +307,15 @@ def _expire(worker, stamp):
 def _take(key):
     discard = []
     with _lock:
-        if _closed or key.studio and key.binary in _unsupported_studio:
+        if _closed:
             return None
         now = time.monotonic()
+        if key.studio and key.binary in _unsupported_studio:
+            until = _unsupported_studio[key.binary]
+            if until is not None and now >= until:
+                del _unsupported_studio[key.binary]
+            elif not any(w.key == key and not w.busy and not w.stale(now) for w in _workers):
+                return None
         for worker in list(_workers):
             if not worker.busy and worker.stale(now):
                 _workers.remove(worker)

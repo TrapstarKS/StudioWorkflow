@@ -131,6 +131,24 @@ class PoolContracts(unittest.TestCase):
             self.assertIs(self.studio(), False)
             self.assertEqual(launch.call_count, 2)
 
+    def test_slow_start_expires_after_ten_minutes_but_an_old_protocol_does_not(self):
+        with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
+                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
+                mock.patch.object(subprocess, "Popen") as launch, \
+                mock.patch.object(play_pool.time, "monotonic", return_value=50) as clock, \
+                mock.patch.object(play_pool._Worker, "exchange",
+                                  side_effect=[subprocess.TimeoutExpired("play_test", 2), {"serve": 1}]):
+            self.assertIs(self.studio(), False)
+            clock.return_value = 649
+            self.assertIsNone(self.studio())
+            launch.assert_called_once()
+            clock.return_value = 650
+            self.assertIs(self.studio(), False)
+            clock.return_value = 90_000
+            self.assertIsNone(self.studio())
+            self.assertEqual(launch.call_count, 2)
+
     def test_studio_reuse_requires_same_workspace_place_and_channel(self):
         key = self.key(mode="play", asset_auth="studio")
         self.assertIsNotNone(key)
