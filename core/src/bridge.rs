@@ -89,13 +89,17 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
         return Err("Initialize the workspace before starting the bridge".into());
     }
     let managed = registration.is_some();
-    let _supervisor = managed.then(|| daemon::acquire(&state.join("supervisor.lock"))).transpose()?;
-    let lock = daemon::acquire(&state.join("bridge.lock"))?;
+    let _supervisor = if managed {
+        Some(daemon::listener_lock(&state.join("supervisor.lock")).await?)
+    } else {
+        None
+    };
+    let lock = daemon::listener_lock(&state.join("bridge.lock")).await?;
     if let Some(registration) = &registration {
         confirm_registration(&options.root, &registration.init)?;
     }
     // A worker may still be finishing an accepted request after the previous daemon exited.
-    drop(daemon::acquire(&state.join("core-helper.lock"))?);
+    drop(daemon::listener_lock(&state.join("core-helper.lock")).await?);
     let mut worker = Worker::start(&options, pool, registration.as_ref().map(|r| r.init.clone()))?;
     let init = worker.init.clone();
     let port = init["port"].as_u64().and_then(|n| u16::try_from(n).ok()).ok_or("Invalid port")?;
@@ -118,7 +122,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
         slots: Semaphore::new(96), waits: Semaphore::new(96),
     });
     let shutdown = if let Some(registration) = registration {
-        daemon::heartbeat(&state, true);
+        let _ = daemon::heartbeat(&state, None);
         let _ = registration.ready.send(());
         Some(registration.shutdown)
     } else {
@@ -128,6 +132,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
     };
     let other = app.clone();
     let eof = crate::monitor_eof(options.stop_on_eof);
+    let mut reason = "shutdown";
     let result = tokio::select! {
         result = listener(v4, app) => result,
         result = async move {
@@ -150,16 +155,20 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
                 }
                 tokio::select! {
                     _ = events.stop.notified() => (),
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) =>
-                        daemon::heartbeat(&state, true),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        let _ = daemon::heartbeat(&state, None);
+                    }
                 }
             }
-        }, if managed => Ok(()),
+        }, if managed => {
+            reason = "stop_requested";
+            Ok(())
+        },
     };
     client.stop().await;
     let _ = thread.join();
-    if managed && result.is_ok() {
-        daemon::heartbeat(&state, false);
+    if managed {
+        let _ = daemon::heartbeat(&state, Some(if result.is_err() { "supervisor_error" } else { reason }));
     }
     drop(lock);
     result?;

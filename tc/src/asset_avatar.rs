@@ -5,12 +5,46 @@ use xml::reader::{EventReader, ParserConfig, XmlEvent};
 
 const MAX_ITEMS: usize = 2048;
 
+fn word(bytes: &[u8], start: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(bytes.get(start..start.checked_add(4)?)?.try_into().ok()?) as usize)
+}
+
+// The decoder reserves space from the inner counts before reading the arrays.
+fn check_counts(tag: &[u8], body: &[u8], remaining: &mut usize, items: usize) -> Option<()> {
+    match tag {
+        b"INST" => {
+            let name = word(body, 4)?;
+            if !(1..=512).contains(&name) {
+                return None;
+            }
+            let count = word(body, 9 + name)?;
+            *remaining = remaining.checked_sub(count)?;
+            body.get(..13 + name + count * 4)?;
+        }
+        b"PRNT" => {
+            let count = word(body, 1)?;
+            if count > items {
+                return None;
+            }
+            body.get(..5 + count * 8)?;
+        }
+        b"META" => {
+            let pairs = word(body, 0)?;
+            if pairs > MAX_ITEMS || pairs > (body.len() - 4) / 8 {
+                return None;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
 fn binary(bytes: &[u8]) -> Option<()> {
-    let word = |start| -> Option<usize> {
-        Some(u32::from_le_bytes(bytes.get(start..start + 4)?.try_into().ok()?) as usize)
-    };
+    let items = word(bytes, 20)?;
+    let mut remaining = items;
+    let mut classes = word(bytes, 16)?;
     if !bytes.starts_with(b"<roblox!\x89\xff\r\n\x1a\n\0\0")
-        || !(1..=256).contains(&word(16)?) || !(1..=MAX_ITEMS).contains(&word(20)?)
+        || !(1..=256).contains(&classes) || !(1..=MAX_ITEMS).contains(&items)
     {
         return None;
     }
@@ -18,16 +52,29 @@ fn binary(bytes: &[u8]) -> Option<()> {
     let mut budget = 16 * 1024 * 1024usize;
     for _ in 0..4096 {
         let header = bytes.get(offset..offset + 16)?;
-        let stored = word(offset + 4)?;
-        let expanded = word(offset + 8)?;
+        let tag = &header[..4];
+        let stored = word(header, 4)?;
+        let expanded = word(header, 8)?;
         budget = budget.checked_sub(expanded)?;
         let length = if stored == 0 { expanded } else { stored };
-        if length > bytes.len() - offset - 16 {
+        if length > bytes.len() - offset - 16 || (stored != 0 && stored < 4) {
             return None;
         }
+        if tag == b"INST" {
+            classes = classes.checked_sub(1)?;
+            if expanded > 13 + 512 + items * 5 {
+                return None;
+            }
+        }
+        if tag == b"PRNT" && expanded > 5 + items * 8 {
+            return None;
+        }
+        if stored == 0 {
+            check_counts(tag, &bytes[offset + 16..offset + 16 + length], &mut remaining, items)?;
+        }
         offset += 16 + length;
-        if &header[..4] == b"END\0" {
-            return (offset == bytes.len()).then_some(());
+        if tag == b"END\0" {
+            return (offset == bytes.len() && classes == 0).then_some(());
         }
     }
     None
@@ -145,6 +192,23 @@ mod tests {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let child = dom.insert(dom.root_ref(), item);
         kiu_core::io::encode_binary(&dom, &[child]).unwrap()
+    }
+
+    #[test]
+    fn uncompressed_chunks_cannot_reserve_more_than_the_header_or_body() {
+        let mut body = vec![0u8; 21];
+        body[4..8].copy_from_slice(&4u32.to_le_bytes());
+        body[8..12].copy_from_slice(b"Part");
+        body[13..17].copy_from_slice(&1u32.to_le_bytes());
+        let mut remaining = 1;
+        assert!(check_counts(b"INST", &body, &mut remaining, 1).is_some());
+        assert!(check_counts(b"INST", &body, &mut remaining, 1).is_none());
+        remaining = 2;
+        assert!(check_counts(b"INST", &body[..20], &mut remaining, 2).is_none());
+        body[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(check_counts(b"INST", &body, &mut remaining, 2).is_none());
+        assert!(check_counts(b"PRNT", &[0xff; 13], &mut remaining, 2).is_none());
+        assert!(check_counts(b"META", &[0xff; 12], &mut remaining, 2).is_none());
     }
 
     #[test]

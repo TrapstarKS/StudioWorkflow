@@ -849,11 +849,12 @@ class LiveWriteTests(unittest.TestCase):
 
     def test_reading_the_undo_history_is_not_an_edit(self):
         self.game.live.return_value = {"undo": [], "redo": []}
-        mcp.tool_undo(self.game, {"action": "history"})
+        self.assertEqual(mcp.tool_undo(self.game, {"action": "history"}), {"undo": [], "redo": [], "source": "observer"})
         self.game.live.assert_called_once_with("lobby", "history")
         self.assertNotIn(self.key, mcp.LIVE_EDITS)
         self.game.live.return_value = delivery("unconfirmed")
-        self.assertEqual(mcp.tool_undo(self.game, {})["note"], mcp.DELIVERY_NOTES["unconfirmed"])
+        undone = mcp.tool_undo(self.game, {})
+        self.assertEqual((undone["note"], undone["source"]), (mcp.DELIVERY_NOTES["unconfirmed"], "observer"))
         self.game.live.assert_called_with("lobby", "undo")
         self.assertIn(self.key, mcp.LIVE_EDITS)
 

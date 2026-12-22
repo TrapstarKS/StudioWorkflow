@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -17,6 +18,18 @@ if not SCRIPT.exists() and (SCRIPT.parents[1] / "PKG-INFO").is_file():
 SPEC = importlib.util.spec_from_file_location("edit_cycle", SCRIPT)
 edit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(edit)
+
+
+class SuiteListTest(unittest.TestCase):
+    def test_a_suite_that_skips_without_a_public_binary_runs_where_it_is_built(self):
+        # unittest exits with 0 after a skip, so a suite missing from these lists would never run and never say so.
+        skips = re.compile(r"[sS]kip(?:Unless|Test)\(.*(?:uild sw_core|uild tools/|(?:rbx_query|luau_check) is not built)")
+        tests = SCRIPT.parent
+        needed = {path.stem for path in tests.glob("test_*.py") if skips.search(path.read_text(encoding="utf-8"))}
+        self.assertIn("test_core_supervisor", needed)
+        workflow = (tests.parent / ".github/workflows/test.yml").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'"(test_\w+)\.py"', workflow)), needed)
+        self.assertEqual({suite for name in ("luau_check", "rbx_query", "sw_core") for suite in edit.SUITES[name]}, needed)
 
 
 class EditCycleTest(unittest.TestCase):
@@ -87,7 +100,8 @@ class EditCycleTest(unittest.TestCase):
         for key in ("SW_CORE_TEST_BINARY", "STUDIOWORKFLOW_CORE"):
             self.assertNotIn(key, cargo.kwargs["env"])
             self.assertEqual(python.kwargs["env"][key], core["executable"])
-        self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol"])
+        self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol",
+                                              "test_core_supervisor"])
 
     def test_rust_tests_include_the_library_of_a_crate_that_has_one(self):
         source = self.root / "tc" / "src"

@@ -130,6 +130,15 @@ impl Pool {
         Self { opts: Arc::new(opts.clone()), process: Arc::default() }
     }
 
+    pub fn note_busy(&self, root: &Path, payload: &Value) {
+        // A snapshot can still hold the workspace writer. Never wait for it here.
+        if let Ok(mut state) = self.process.try_lock() {
+            if let Some(helper) = state.as_mut().filter(|h| h.roots.contains(root)) {
+                let _ = helper.enqueue(root, &json!({"action":"busy","payload":payload}));
+            }
+        }
+    }
+
     pub fn call(&self, root: &Path, request: &Value) -> io::Result<Reply> {
         let (rx, generation) = {
             let mut state = self.process.lock().unwrap();
@@ -148,6 +157,7 @@ impl Pool {
             (h.enqueue(root, request)?, h.pending.clone())
         };
         let timeout = match request["action"].as_str() {
+            Some("/snapshot/finish") => 120,
             Some("studio") => 135,
             Some("close") => 5,
             _ => 15,

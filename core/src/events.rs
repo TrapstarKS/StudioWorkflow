@@ -122,6 +122,14 @@ impl Events {
         self.refresh.notify_one();
     }
 
+    pub fn wake(&self, place: &str) {
+        self.refresh();
+        if let Some(signal) = self.senders.get(place) {
+            // File changes need not produce a database write, e.g. restoring the local base.
+            signal.send_modify(|_| {});
+        }
+    }
+
     fn record(&self, root: &Path, event: notify::Result<notify::Event>) {
         let mut batch = self.saves.lock().unwrap();
         match event {
@@ -152,6 +160,7 @@ impl Events {
                         }
                         if let Some(relative) = tail.to_str() {
                             batch.paths.insert((place.to_owned(), relative.replace('\\', "/")));
+                            self.wake(place);
                         }
                     }
                 }

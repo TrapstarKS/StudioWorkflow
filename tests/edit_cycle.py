@@ -30,11 +30,11 @@ SCOPES = {
     "all": ("luau_check", "rbx_query", "sw_core", "play_test", "studioworkflow-tc"),
 }
 SUITES = {
-    "luau_check": "test_syntax",
-    "rbx_query": "test_rbxl",
-    "sw_core": "test_core_protocol",
-    "play_test": "test_playtest",
-    "studioworkflow-tc": "test_transport_recovery",
+    "luau_check": ("test_syntax",),
+    "rbx_query": ("test_rbxl",),
+    "sw_core": ("test_core_protocol", "test_core_supervisor"),
+    "play_test": ("test_playtest",),
+    "studioworkflow-tc": ("test_transport_recovery",),
 }
 
 
@@ -134,7 +134,7 @@ def cycle(scope, rust_tests, config=None):
         if names:
             with committed(ROOT / crate / "Cargo.lock"):
                 overrides.update(build(crate, names, env, rust_tests, config if crate == "tc" else None))
-    suites = ["test_protocol_integration", *(SUITES[name] for name in SCOPES[scope])]
+    suites = ["test_protocol_integration", *(suite for name in SCOPES[scope] for suite in SUITES[name])]
     env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
     with stage("Python " + " ".join(suites)):
         subprocess.run([sys.executable, "-m", "unittest", *suites], cwd=ROOT, env=env, check=True)

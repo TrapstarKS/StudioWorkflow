@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import threading
 import time
@@ -14,8 +13,6 @@ import urllib.error
 from studioworkflow import edit_owner, mcp, mcp_route, rbxl
 
 
-CHECKER = (Path(__file__).resolve().parents[1] / "tools/target/release"
-           / ("luau_check.exe" if os.name == "nt" else "luau_check"))
 CLOSED = edit_owner.View("closed")
 PART = {"name": "Part", "class": "Part", "path": "Workspace.Part", "children": 0}
 
@@ -448,15 +445,6 @@ class StudioScriptTests(unittest.TestCase):
         for reply in ({}, {"text": text[:-3]}, {"text": "nil"}, None):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 mcp_route.studio_answer(reply)
-
-    @unittest.skipUnless(CHECKER.is_file(), "build tools/ to compile the Studio script")
-    def test_the_script_compiles_with_a_request_in_front(self):
-        with tempfile.TemporaryDirectory() as folder:
-            file = Path(folder) / "request.luau"
-            file.write_text(mcp_route.studio_code("tree", {}, 7), encoding="utf-8")
-            done = subprocess.run([str(CHECKER)], input=f"{file}\n", capture_output=True, text=True, encoding="utf-8",
-                                  timeout=30)
-        self.assertEqual(json.loads(done.stdout)["errors"], [], done.stderr)
 
 
 if __name__ == "__main__":

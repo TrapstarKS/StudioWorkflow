@@ -188,6 +188,39 @@ fn untyped_preloads_accept_validated_files_only() {
 }
 
 #[test]
+fn runtime_avatar_packs_get_a_grant_and_never_substitute_for_a_clip() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, |items, _| {
+        (200, Value::Array(items.iter().map(|item| {
+            let mut answer = ok(item);
+            answer["assetTypeId"] = json!(53);
+            answer
+        }).collect()))
+    });
+    let pack = br#"<roblox version="4"><Item class="Folder" referent="RBX0"><Properties/>
+        <Item class="Animation" referent="RBX1"><Properties/></Item></Item></roblox>"#;
+    let script = std::str::from_utf8(pack).unwrap().replace("</Item></Item>",
+        r#"</Item><Item class="Script" referent="RBX2"><Properties/></Item></Item>"#);
+    broker.direct = true;
+    broker.source.files.insert(200, (53, pack.to_vec()));
+    broker.source.files.insert(201, (53, script.into_bytes()));
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let mut file = request(200);
+    file.key.kind = AssetKind::Other;
+    let mut clip = file;
+    clip.key.kind = AssetKind::Animation;
+    let mut invalid = file;
+    invalid.key.id = 201;
+    let rows = source.fetch_batch(&[file, clip, invalid], soon());
+    assert_eq!(rows[0].as_deref().unwrap(), pack.as_slice());
+    assert_eq!(rows[1], Err(AssetFailure::Permanent { status: 422 }));
+    assert_eq!(rows[2], Err(AssetFailure::Permanent { status: 422 }));
+    assert_eq!(*held(&broker.source.posts), [vec![200, 201]]);
+    assert_eq!(broker.source.bodies.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn an_avatar_file_arrives_before_its_separately_authorized_texture() {
     fn shirts(items: &[Value], _: usize) -> (u16, Value) {
         (200, Value::Array(items.iter().map(|item| {

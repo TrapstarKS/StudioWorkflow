@@ -180,9 +180,12 @@ class UnreadableFile(BatchCase):
             return read(path)
         with patch.object(bridge, "read_text", side_effect=refuse):
             for _ in range(2):
-                self.assertIn(FIRST, self.scan())
+                changed = self.scan()
+                self.assertIn(FIRST, changed)
+                self.assertEqual(self.ws.unread_files({("main", path) for path in changed}, self.fingerprints), {("main", FIRST)})
             self.assertEqual([job["path"] for job in self.fetch()], [THIRD])
         self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), set())
         self.assertEqual([job["path"] for job in self.fetch()], [FIRST])
         self.assertEqual(self.scan(), set())
 
