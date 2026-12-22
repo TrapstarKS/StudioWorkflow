@@ -35,6 +35,13 @@ pub async fn handle(
     (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(body)).into_response()
 }
 
+fn capacity<'a>(path: &str, requests: &'a Semaphore, waits: &'a Semaphore) -> &'a Semaphore {
+    match path {
+        "/poll" | "/wait" => waits,
+        _ => requests,
+    }
+}
+
 async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
     let (head, body) = req.into_parts();
     let keys = head.headers.get_all("x-studio-workflow-key");
@@ -46,9 +53,13 @@ async fn dispatch(app: &App, peer: SocketAddr, req: Request<Body>) -> Reply {
         return error(401, "Authentication required");
     }
     let path = head.uri.path();
-    let limit = if matches!(path, "/poll" | "/wait") { &app.waits } else { &app.slots };
+    let limit = capacity(path, &app.slots, &app.waits);
     let Ok(_permit) = limit.try_acquire() else {
-        return if head.method == Method::POST { retry() } else { error(503, "Bridge busy") };
+        return if head.method == Method::POST && !matches!(path, "/console" | "/wait" | "/wake") {
+            retry()
+        } else {
+            error(503, "Bridge busy")
+        };
     };
     if head.method == Method::GET {
         let query = head.uri.query().unwrap_or_default();
@@ -233,5 +244,24 @@ async fn wait(app: &App, mut payload: Value) -> Reply {
         if let Ok(Err(_)) = timeout_at(until, rx.changed()).await {
             return error(503, "Bridge stopped");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_long_polls_leave_capacity_for_heartbeats() {
+        let requests = Semaphore::new(1);
+        let waits = Semaphore::new(96);
+        let held: Vec<_> = (0..96).map(|i| {
+            let path = if i % 2 == 0 { "/poll" } else { "/wait" };
+            capacity(path, &requests, &waits).try_acquire().unwrap()
+        }).collect();
+        assert!(capacity("/poll", &requests, &waits).try_acquire().is_err());
+        let _heartbeat = capacity("/heartbeat", &requests, &waits).try_acquire().unwrap();
+        drop(held);
+        assert!(capacity("/wait", &requests, &waits).try_acquire().is_ok());
     }
 }

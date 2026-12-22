@@ -219,6 +219,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn neither_full_queue_accepts_a_request_that_it_asks_the_observer_to_retry() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let client = Client(tx.clone());
+        let (response, _first) = oneshot::channel();
+        assert!(tx.try_send(Message { request: json!({"action":"first"}), response }).is_ok());
+        for version in [2, 3] {
+            let request = json!({"action":"/heartbeat","payload":{"protocol_version":version}});
+            let expected = (200, json!({"ok":true,"retry":true,"retry_after_seconds":0.2}));
+            assert_eq!(client.call(request.clone()).await, expected);
+            let (response, reply) = oneshot::channel();
+            assert!(!forward(&tx, Message { request, response }));
+            assert_eq!(reply.await.unwrap(), expected);
+        }
+        assert_eq!(rx.try_recv().unwrap().request["action"], "first");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn client_deadline_cancels_queued_work_without_authorizing_replay() {
         let (tx, mut rx) = mpsc::channel(1);
         let request = json!({"action":"/heartbeat","payload":{"protocol_version":3}});
