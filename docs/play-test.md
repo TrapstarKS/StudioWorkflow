@@ -178,6 +178,15 @@ For a Part or Model already in the file, this call frames it in Edit.
 
 An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. The wait covers only what the camera sees: `missing.outside_view` counts what still loads elsewhere and does not fail the picture. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
 
+`missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`.
+
+- A row has `kind` (`image`, `font` or `video`), the content `asked` for, the `screen`, the object in `where` and the `reason`. `drawn` names what takes its place, when something does. `others` counts the other objects asking for the same.
+- `asked` keeps only public content addresses: asset ids, the documented `rbxthumb://` fields and `rbxasset://` files. `(other text omitted)` marks an address with more in it. `a web address` and `(redacted)` stand for text a report does not repeat, names in `screen` and `where` included. The object itself has the original.
+- Images here are `rbxthumb://` pictures and addresses that name no image. Text in a replaced font can have other widths. Videos are not played.
+- Rows cover what shows inside the crop, on the screen and on each BillboardGui and SurfaceGui. An object behind another one still counts. A `HoverImage` or `PressedImage` that fails is not listed, because the button keeps its `Image`.
+- A row tells how the picture was painted. Something still loading is listed with that reason, even when it arrives right after. A later capture can have it.
+- There are at most 32 rows, those of the screen first and then those of the world, each with the largest objects first. `missing_ui_omitted` counts the rest. In a video only the first frame has the list.
+
 For manual review on Windows or macOS, open each `visual.captures[].path` in a local image viewer on the test host. Check the frame number and game time against the intended step, then inspect the crop, occlusion and HUD at actual size. Read `log` for the full capture report. Keep images and logs private.
 
 ### 3D previews

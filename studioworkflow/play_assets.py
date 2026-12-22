@@ -34,6 +34,25 @@ RETRYABLE = {"time_limit", "byte_limit", "timeout", "pending", "network", "cache
              "http_408", "http_429", "http_500", "http_502", "http_503", "http_504"}
 FAILURE_REASON = re.compile(r"(?:cached: )?(?:HTTP [45][0-9]{2}|request failed|forbidden|timeout|empty|unknown)"
                             r"|(?:cached_)?(?:http_[45][0-9]{2}|request_failed|forbidden|timeout|unknown|other)")
+# What a missing_ui row may repeat: public content addresses and fixed words, as tc writes them. Nothing else passes.
+UI_REASONS = {"no such font family", "still loading", "no connection", "blocked by Roblox", "in review",
+              "no such thumbnail", "not a thumbnail type", "not a file of this Studio", "not the address of an image",
+              "not an image", "not a font", "no fonts of Studio were found", "made by a script", "videos are not played"}
+_THUMB = (r"(?:type=(?:Asset|Avatar|AvatarBust|AvatarHeadShot|BadgeIcon|BundleThumbnail|FontFamily|GameIcon|GamePass"
+          r"|GameThumbnail|GroupIcon|Look|Outfit)|id=[0-9]{1,20}|[wh]=[0-9]{1,5}|filters=circular)")
+UI_ASKED = re.compile(
+    rf"(?:[0-9]{{1,20}}|rbxassetid://[0-9]{{1,20}}|rbxthumb://{_THUMB}(?:&{_THUMB}){{0,7}}"
+    r"|rbxasset://(?:[A-Za-z0-9_@ -][A-Za-z0-9_@. -]*/)*[A-Za-z0-9_@ -][A-Za-z0-9_@. -]*"
+    r"\.(?i:json|ttf|otf|png|jpe?g|bmp|tga|dds|gif)"
+    r"|a web address|an EditableImage|\(redacted\))(?: \(other text omitted\))?(?: [0-9]{1,4}(?: italic)?)?")
+UI_DRAWN = re.compile(r"its public thumbnail|a plain bar|rbxassetid://[0-9]{1,20}(?: \(other text omitted\))?"
+                      r"|[A-Za-z0-9_-]{1,64}|\(redacted\)")
+UI_PATH = re.compile(r"(?:[^\x00-\x7f]|[A-Za-z0-9 ._+!(),'\[\]-])*")
+# A run this long with a digit in it can be a key.
+UI_KEY = re.compile(r"(?=[A-Za-z_+-]*[0-9])[A-Za-z0-9_+-]{32,}")
+# A name with one of these can hold a credential. tc has the same list.
+UI_SECRETS = ("roblosecurity", "bearer", "cookie", "apikey", "api_key", "api-key", "api key", "token", "signature",
+              "secret", "password", "credential", "authorization")
 
 
 def positive_id(value):
@@ -155,6 +174,34 @@ def _sample(row, *, visible=False):
     if where and (not re.fullmatch(r"[\w .~/\[\]#?+\-…]+", where)
                   or re.search(r"(?i)roblosecurity|bearer |cookie|api[_-]?key|token|https?[/ ]|//", where)):
         row["where"] = "(redacted)"
+
+
+def _public_path(path):
+    # Its names come joined, and a name can have dots of its own: the path is public whole or not at all.
+    return (UI_PATH.fullmatch(path) and not UI_KEY.search(path)
+            and not any(word in path.lower() for word in UI_SECRETS))
+
+
+def _ui_row(row):
+    """Check a row of what the interface asks for and is not drawn with, and keep only text known to be public."""
+    if (not isinstance(row, dict) or row.keys() - {"kind", "asked", "screen", "where", "reason", "drawn", "others"}
+            or row.get("kind") not in ("image", "font", "video")
+            or type(row.get("others", 0)) is not int or not 0 <= row.get("others", 0) <= 2**32 - 1):
+        raise ValueError("Invalid missing_ui row")
+    for key in ("asked", "screen", "where", "reason", "drawn"):
+        text = row.get(key, "" if key == "drawn" else None)
+        if not isinstance(text, str) or len(text) > 256 or not text.isprintable():
+            raise ValueError("Invalid missing_ui row details")
+        if key not in row:
+            continue
+        if key in ("screen", "where"):
+            if not _public_path(text):
+                row[key] = "(redacted)"
+        elif key == "reason":
+            if text not in UI_REASONS and text not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(text):
+                row[key] = "unknown"
+        elif not (UI_ASKED if key == "asked" else UI_DRAWN).fullmatch(text) or UI_KEY.search(text):
+            row[key] = "(redacted)"
 
 
 def validate_report(result, budget):
@@ -429,8 +476,15 @@ def capture_details(report, visual, request):
                 or type(frame.get("wait_timed_out", False)) is not bool
                 or type(frame.get("missing_visible_omitted", 0)) is not int
                 or not 0 <= frame.get("missing_visible_omitted", 0) <= 2**32 - 1
-                or not isinstance(rows, list) or len(rows) > MAX_ASSETS):
+                or not isinstance(rows, list) or len(rows) > MAX_ASSETS
+                or not isinstance(frame.get("missing_ui", []), list)
+                or len(frame.get("missing_ui", [])) > 32
+                or type(frame.get("missing_ui_omitted", 0)) is not int
+                or not 0 <= frame.get("missing_ui_omitted", 0) <= 2**32 - 1):
             raise ValueError("Invalid capture asset diagnostics")
+        # Not the place's assets: told, and no reason to fail the run.
+        for row in frame.get("missing_ui", []):
+            _ui_row(row)
         if "viewport_frames_not_rendered" in frame:
             viewports = max(viewports or 0, count)
         for row in rows:

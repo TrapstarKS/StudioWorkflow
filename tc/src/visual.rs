@@ -575,6 +575,7 @@ impl Session {
             let mut pixels = std::mem::take(&mut self.pixels);
             let reader = access.clone();
             let drain = std::mem::take(&mut first_draw);
+            let device = self.insets;
             let drawn = self.driver.draw(self.deadline, until, retried, || generation.discard(), move |slot, submit| {
                 let gpu = slot.as_mut().ok_or("missing GPU worker state")?;
                 picture.freeze(&mut gpu.scene, &reader)?;
@@ -601,10 +602,15 @@ impl Session {
                     return Err(kiu_render::GpuError::Lost.to_string());
                 }
                 let composed = gpu.compose(doc, view, area, size, &containers, &shot, until, video_time);
-                let (composed, read) = match composed {
+                let (mut composed, read) = match composed {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
                 };
+                // Asked right after the painting it tells of. A video has it for its first frame.
+                if video_round.is_none_or(|round| round == 0) {
+                    let scale = shot.scale.unwrap_or(1.);
+                    composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, composed.region, scale);
+                }
                 gpu.read_pixels(read, &mut pixels, limit)?;
                 gpu.frames.append_ids(&mut missing);
                 Ok(Ok((build, missing, composed, cam, gpu.stats(), pixels)))
@@ -635,7 +641,9 @@ impl Session {
         if self.incomplete_assets {
             missing["saved_assets"] = json!(true);
         }
-        let Composed { region, loading, held, fonts_pending, missing_visible, omitted, hud_assets } = composed;
+        let Composed {
+            region, loading, held, fonts_pending, missing_visible, omitted, hud_assets, missing_ui,
+        } = composed;
         let fonts_pending = fonts_pending || gpu.world_fonts_pending;
         hud_assets.append_ids(&mut missing);
         outfit.report(&mut missing);
@@ -693,6 +701,13 @@ impl Session {
             info["missing_visible"] = Value::Array(missing_visible);
             if omitted > 0 {
                 info["missing_visible_omitted"] = json!(omitted);
+            }
+        }
+        let (missing_ui, omitted) = missing_ui;
+        if !missing_ui.is_empty() {
+            info["missing_ui"] = Value::Array(missing_ui);
+            if omitted > 0 {
+                info["missing_ui_omitted"] = json!(omitted);
             }
         }
         if wait.is_some() {
@@ -786,6 +801,8 @@ struct Composed {
     missing_visible: Vec<Value>,
     hud_assets: assets::Status,
     omitted: usize,
+    /// Rows for what the interface asks for and is not drawn with, and how many more there were.
+    missing_ui: (Vec<Value>, usize),
 }
 
 struct Readback {
@@ -1393,8 +1410,26 @@ impl Gpu {
             },
         );
         buffers.push(enc.finish());
-        let composed = Composed { region, loading: pending, held, fonts_pending, missing_visible, omitted, hud_assets };
+        let composed = Composed {
+            region, loading: pending, held, fonts_pending, missing_visible, omitted, hud_assets, missing_ui: Default::default(),
+        };
         Ok((composed, Readback { buffers, id, row, size: [w, h] }))
+    }
+
+    /// What the interface asks for and this picture is not drawn with, on the screen and on the GUIs of the world.
+    /// `region`: the pixels the picture is cut to.
+    fn missing_ui(
+        &self, doc: &Doc, containers: &[Ref], area: Rect, device: [f32; 4], region: [u32; 4], scale: f32,
+    ) -> (Vec<Value>, usize) {
+        let mut undrawn = if containers.is_empty() {
+            Vec::new()
+        } else {
+            let insets = kiu_gui2d::GuiInsets { top: kiu_gui2d::TOPBAR_INSET, device };
+            self.gui.undrawn(doc, containers, [area.width(), area.height()], insets, Some(points(region, scale)))
+        };
+        // The screen is asked in its points, and the world in the pixels of the picture.
+        undrawn.extend(self.scene.undrawn_guis(doc, Some(points(region, 1.))));
+        assets::missing_ui(doc, undrawn, |id| assets::texture_fate(&self.textures, id))
     }
 
     fn read_pixels(&mut self, read: Readback, pixels: &mut Vec<u8>, deadline: Instant) -> Result<(), String> {
@@ -1731,6 +1766,10 @@ mod tests {
         let mut undrawn = ready.clone();
         undrawn["viewport_frames_not_rendered"] = json!(2);
         assert!(complete(&undrawn));
+        // Told, and not a reason to refuse the picture.
+        let mut told = ready.clone();
+        told["missing_ui"] = json!([{"kind":"font", "asked":"rbxassetid://7 400", "screen":"Hud", "where":"Hud.Title", "reason":"http 403"}]);
+        assert!(complete(&told));
         assert_eq!(unrendered(&json!({"captures":[ready, undrawn, {"viewport_frames_not_rendered":1}]})), 2);
         assert_eq!(unrendered(&json!({"captures":[]})), 0);
         assert_eq!(unrendered(&Value::Null), 0);

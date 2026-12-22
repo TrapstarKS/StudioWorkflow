@@ -1284,7 +1284,7 @@ def _short_visual(visual, folder):
         missing = shot.get("missing")
         missing = missing if isinstance(missing, dict) else {}
         for key in ("meshes", "textures", "pending", "loading", "saved_assets",
-                    "assets_pending", "ui_pending", "fonts_pending", "sky_missing"):
+                    "assets_pending", "ui_pending", "fonts_pending", "sky_missing", "missing_ui"):
             value = missing.get(key, shot.get(key))
             if value:
                 item = issues.setdefault(key, {"frames": 0, "samples": []})
@@ -1312,6 +1312,11 @@ def _short_visual(visual, folder):
             omitted = shot.get("missing_visible_omitted", 0) + max(0, len(shot["missing_visible"]) - 3)
             if omitted:
                 item["missing_visible_omitted"] = omitted
+        if "missing_ui" in shot:
+            item["missing_ui"] = shot["missing_ui"][:3]
+            omitted = shot.get("missing_ui_omitted", 0) + max(0, len(shot["missing_ui"]) - 3)
+            if omitted:
+                item["missing_ui_omitted"] = omitted
         sample.append(item)
     return dict(visual, captures=sample, captures_omitted=max(0, len(shots) - len(sample)), missing=issues,
                 comparison_counts=comparisons, directory=str(folder), png_pattern="frame-%03d.png")

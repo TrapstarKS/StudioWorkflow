@@ -12,6 +12,40 @@ const MAX_ROWS: usize = 32;
 const MAX_SHOWN: usize = 4096;
 const MAX_WHERE: usize = 256;
 const MAX_REASONS: usize = 8;
+const MAX_FIELDS: usize = 8;
+/// A run this long with a digit in it can be a key.
+const KEY: usize = 32;
+/// Stands for text a report does not repeat.
+const REDACTED: &str = "(redacted)";
+const OMITTED: &str = " (other text omitted)";
+/// The thumbnail types Roblox documents for `rbxthumb://`.
+const THUMBNAILS: [&str; 13] = [
+    "Asset", "Avatar", "AvatarBust", "AvatarHeadShot", "BadgeIcon", "BundleThumbnail", "FontFamily", "GameIcon", "GamePass",
+    "GameThumbnail", "GroupIcon", "Look", "Outfit",
+];
+/// A name with one of these can hold a credential. The host has the same list.
+const SECRETS: [&str; 13] = [
+    "roblosecurity", "bearer", "cookie", "apikey", "api_key", "api-key", "api key", "token", "signature", "secret", "password",
+    "credential", "authorization",
+];
+const FILES: [&str; 10] = ["json", "ttf", "otf", "png", "jpg", "jpeg", "bmp", "tga", "dds", "gif"];
+/// What a reason says, and the words a report has for it. The first comes before the rest: its text repeats a name.
+const REASONS: [(&str, &str); 14] = [
+    ("no font family", "no such font family"),
+    ("still ", "still loading"),
+    ("no connection", "no connection"),
+    ("blocked", "blocked by Roblox"),
+    ("in review", "in review"),
+    ("no such thumbnail", "no such thumbnail"),
+    ("not a thumbnail", "not a thumbnail type"),
+    ("not among the files", "not a file of this Studio"),
+    ("not the address", "not the address of an image"),
+    ("not an image", "not an image"),
+    ("not a font", "not a font"),
+    ("fonts were not found", "no fonts of Studio were found"),
+    ("made by scripts", "made by a script"),
+    ("not played", "videos are not played"),
+];
 
 /// The assets one scene build asked for and did not get.
 #[derive(Default)]
@@ -388,13 +422,21 @@ fn shown_part(doc: &Doc, absolute: &HashMap<Ref, Rect>, r: Ref, mut rect: Rect) 
     let mut at = doc.parent_of(r);
     // A cyclic or absurdly deep tree ends the walk instead of the capture.
     for _ in 0..256 {
-        if at.is_none() || !doc.is_a(at, "GuiBase2d") {
+        if at.is_none() {
+            return Some(rect);
+        }
+        // A Folder takes no part in the layout, and what holds it still clips.
+        if doc.is_a(at, "Folder") {
+            at = doc.parent_of(at);
+            continue;
+        }
+        if !doc.is_a(at, "GuiBase2d") {
             return Some(rect);
         }
         if flag(doc, at, "Visible") == Some(false) || flag(doc, at, "Enabled") == Some(false) {
             return None;
         }
-        if (flag(doc, at, "ClipsDescendants") == Some(true) || doc.is_a(at, "ScrollingFrame"))
+        if (flag(doc, at, "ClipsDescendants") == Some(true) || doc.is_a(at, "ScrollingFrame") || doc.is_a(at, "CanvasGroup"))
             && let Some(bounds) = absolute.get(&at)
         {
             rect = rect.intersect(*bounds);
@@ -496,10 +538,13 @@ pub(super) fn held(
     })
 }
 
-// The host refuses a report whose `where` holds anything it cannot print.
+// The host refuses a report that holds anything it cannot print.
+fn plain(text: &str) -> String {
+    text.chars().map(|c| if c.is_alphanumeric() || c.is_ascii_graphic() { c } else { ' ' }).take(MAX_WHERE).collect()
+}
+
 fn place(doc: &Doc, r: Ref) -> String {
-    let plain = |c: char| if c.is_alphanumeric() || c.is_ascii_graphic() { c } else { ' ' };
-    let name: String = doc.full_name(r).chars().map(plain).take(MAX_WHERE).collect();
+    let name = plain(&doc.full_name(r));
     if name.trim().is_empty() { "PlayerGui".into() } else { name }
 }
 
@@ -527,9 +572,339 @@ pub(super) fn missing_visible(
     (rows, omitted, status)
 }
 
+fn digits(text: &str, most: usize) -> bool {
+    (1..=most).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_key(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "_+-".contains(c)))
+        .any(|run| run.len() >= KEY && run.bytes().any(|b| b.is_ascii_digit()))
+}
+
+/// Whether a report may repeat the name of an instance, which can have dots of its own.
+fn public_name(name: &str) -> bool {
+    let whole = name.replace('.', "_").to_ascii_lowercase();
+    !has_key(&whole)
+        && !SECRETS.iter().any(|word| whole.contains(word))
+        && name.chars().all(|c| {
+            !c.is_ascii() || c.is_ascii_control() || c.is_ascii_alphanumeric() || " ._+!(),'[]-".contains(c)
+        })
+}
+
+/// The path of an object, without the names that can hold an address or a key. Each is judged before they are joined:
+/// split at its dots, what follows an address would look like the name of another object.
+fn public_place(doc: &Doc, r: Ref) -> String {
+    let root = doc.root();
+    let mut names = Vec::new();
+    let mut at = r;
+    // A cyclic or absurdly deep tree ends the walk instead of the capture.
+    while names.len() < 256
+        && at != root
+        && let Some(inst) = doc.get(at)
+    {
+        let name = inst.name.as_str();
+        names.push(if public_name(name) { name } else { REDACTED });
+        at = doc.parent_of(at);
+    }
+    names.reverse();
+    let path = plain(&names.join("."));
+    if path.trim().is_empty() { "PlayerGui".into() } else { path }
+}
+
+/// A thumbnail's address with the fields Roblox documents, in the order they have.
+fn thumbnail(query: &str) -> String {
+    let mut known = Vec::new();
+    let mut omitted = false;
+    for field in query.split('&') {
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        let field = match key.to_ascii_lowercase().as_str() {
+            "type" => THUMBNAILS.iter().find(|kind| kind.eq_ignore_ascii_case(value)).map(|kind| format!("type={kind}")),
+            "id" if digits(value, 20) => Some(format!("id={value}")),
+            "w" if digits(value, 5) => Some(format!("w={value}")),
+            "h" if digits(value, 5) => Some(format!("h={value}")),
+            "filters" if value.eq_ignore_ascii_case("circular") => Some("filters=circular".to_string()),
+            _ => None,
+        };
+        match field {
+            Some(field) if known.len() < MAX_FIELDS => known.push(field),
+            _ => omitted = true,
+        }
+    }
+    if known.is_empty() {
+        return REDACTED.into();
+    }
+    format!("rbxthumb://{}{}", known.join("&"), if omitted { OMITTED } else { "" })
+}
+
+/// A file of Studio's content folder.
+fn public_file(path: &str) -> bool {
+    path.len() <= 160
+        && path.rsplit_once('.').is_some_and(|(_, kind)| FILES.iter().any(|file| file.eq_ignore_ascii_case(kind)))
+        && path.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && !has_key(part)
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@. -".contains(&b))
+        })
+}
+
+/// A content address written again from its public parts alone: any other text of it can be a signed address.
+fn public_content(text: &str) -> String {
+    let text = text.trim();
+    if digits(text, 20) {
+        return text.into();
+    }
+    if text.starts_with("//") {
+        return "a web address".into();
+    }
+    let Some((scheme, rest)) = text.split_once("://") else { return REDACTED.into() };
+    match scheme.to_ascii_lowercase().as_str() {
+        "rbxassetid" => {
+            let id = &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()];
+            if !digits(id, 20) {
+                return REDACTED.into();
+            }
+            format!("rbxassetid://{id}{}", if id.len() == rest.len() { "" } else { OMITTED })
+        }
+        "rbxthumb" => thumbnail(rest),
+        "rbxasset" if public_file(rest) => format!("rbxasset://{rest}"),
+        "http" | "https" => "a web address".into(),
+        _ => REDACTED.into(),
+    }
+}
+
+/// What an object asks for. A font has its weight and slant after the family.
+fn asked(kind: &str, text: &str) -> String {
+    if kind == "image" && text == "an EditableImage" {
+        return text.into();
+    }
+    if kind == "font" {
+        let (face, slant) = text.strip_suffix(" italic").map_or((text, ""), |face| (face, " italic"));
+        if let Some((family, weight)) = face.rsplit_once(' ')
+            && digits(weight, 4)
+        {
+            return format!("{} {weight}{slant}", public_content(family));
+        }
+    }
+    public_content(text)
+}
+
+fn public_reason(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    REASONS.iter().find(|(says, _)| lower.contains(says))
+        .map_or_else(|| super::super::asset_reason(text), |(_, told)| told.to_string())
+}
+
+/// What is drawn in the place of what was asked for: a published face, or a file of Studio's by its name.
+fn substitute(text: &str) -> String {
+    if ["its public thumbnail", "a plain bar"].contains(&text) {
+        return text.into();
+    }
+    if text.starts_with("rbxassetid://") {
+        return public_content(text);
+    }
+    let name = (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    if name && !has_key(text) { text.into() } else { REDACTED.into() }
+}
+
+/// Rows for what the interface asks for and is not drawn with, and how many more were left out. An asset image that
+/// `fate` does not have here is told among the assets of the place instead.
+pub(super) fn missing_ui(
+    doc: &Doc, undrawn: Vec<kiu_gui2d::Undrawn>, fate: impl Fn(u64) -> Fate,
+) -> (Vec<Value>, usize) {
+    use kiu_gui2d::UndrawnKind;
+    let mut rows = Vec::new();
+    let mut omitted = 0;
+    for lost in undrawn {
+        let kind = match lost.kind {
+            UndrawnKind::Image => "image",
+            UndrawnKind::Font => "font",
+            UndrawnKind::Video => "video",
+        };
+        if kind == "image" && image_id(doc, lost.owner).is_some_and(|id| fate(id) != Fate::Here) {
+            continue;
+        }
+        if rows.len() >= MAX_ROWS {
+            omitted += 1;
+            continue;
+        }
+        let mut row = json!({
+            "kind": kind, "asked": asked(kind, &lost.asked), "screen": public_place(doc, lost.screen),
+            "where": public_place(doc, lost.owner), "reason": public_reason(&lost.reason),
+        });
+        if let Some(drawn) = &lost.drawn {
+            row["drawn"] = json!(substitute(drawn));
+        }
+        if lost.others > 0 {
+            row["others"] = json!(lost.others);
+        }
+        rows.push(row);
+    }
+    (rows, omitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_interface_lacks_is_told_with_its_screen_and_no_private_address() {
+        use kiu_core::InstanceBuilder;
+        use kiu_gui2d::{Undrawn, UndrawnKind};
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
+        let face = doc.insert_builder(InstanceBuilder::new("ImageLabel").with_name("Face"), gui);
+        let asset = Variant::Content(rbx_types::Content::from_uri("rbxassetid://15"));
+        let icon = InstanceBuilder::new("ImageLabel").with_name("Icon").with_property("ImageContent", asset);
+        let icon = doc.insert_builder(icon, gui);
+        let lost = |kind, asked: &str, owner, reason: &str| Undrawn {
+            kind, asked: asked.into(), owner, screen: gui, others: 0, reason: reason.into(), drawn: None,
+        };
+        // Which of two ids an address means is for the engine to say: the row repeats the address.
+        let thumb = "rbxthumb://type=AvatarHeadShot&id=11&id=12";
+        let undrawn = vec![
+            Undrawn { others: 2, ..lost(UndrawnKind::Image, thumb, face, "HTTP 429") },
+            Undrawn { drawn: Some("SourceSansPro-Regular".into()), ..lost(UndrawnKind::Font, "rbxassetid://9 700", face, "http 403") },
+            lost(UndrawnKind::Video, "https://example.invalid/clip?key=secret", face, "failed at https://example.invalid/?key=secret"),
+            lost(UndrawnKind::Image, "rbxassetid://15", icon, "HTTP 403"),
+        ];
+        let (rows, omitted) = missing_ui(&doc, undrawn.clone(), |_| Fate::Lost("http_403".into()));
+        assert_eq!(rows, [
+            json!({"kind":"image", "asked":thumb, "screen":"Hud", "where":"Hud.Face", "reason":"HTTP 429", "others":2}),
+            json!({"kind":"font", "asked":"rbxassetid://9 700", "screen":"Hud", "where":"Hud.Face", "reason":"HTTP 403",
+                "drawn":"SourceSansPro-Regular"}),
+            json!({"kind":"video", "asked":"a web address", "screen":"Hud", "where":"Hud.Face", "reason":"unknown"}),
+        ]);
+        assert_eq!(omitted, 0);
+        // The store has the asset and the picture still went without it: nothing else would tell.
+        assert_eq!(missing_ui(&doc, undrawn, |_| Fate::Here).0.len(), 4);
+        let many = vec![lost(UndrawnKind::Image, "picture.png", face, "not the address of an image"); MAX_ROWS + 3];
+        let (rows, omitted) = missing_ui(&doc, many, |_| Fate::Here);
+        assert_eq!((rows.len(), omitted), (MAX_ROWS, 3));
+    }
+
+    #[test]
+    fn a_row_repeats_only_the_public_parts_of_what_is_asked_for() {
+        for (kind, text, told) in [
+            ("image", "15", "15"),
+            ("image", "rbxassetid://15", "rbxassetid://15"),
+            ("image", "RbxAssetId://15?signature=MARK", "rbxassetid://15 (other text omitted)"),
+            ("image", "rbxassetid://MARK", "(redacted)"),
+            ("image", "rbxthumb://type=AvatarHeadShot&id=7&w=150&h=150", "rbxthumb://type=AvatarHeadShot&id=7&w=150&h=150"),
+            ("image", "rbxthumb://type=avatar&id=7&filters=circular", "rbxthumb://type=Avatar&id=7&filters=circular"),
+            ("image", "rbxthumb://type=Avatar&id=7&signature=MARK", "rbxthumb://type=Avatar&id=7 (other text omitted)"),
+            ("image", "rbxthumb://type=MARK&id=7", "rbxthumb://id=7 (other text omitted)"),
+            ("image", "rbxthumb://type=Avatar&id=7MARK", "rbxthumb://type=Avatar (other text omitted)"),
+            ("image", "rbxthumb://MARK", "(redacted)"),
+            ("image", "rbxasset://textures/ui/face.png", "rbxasset://textures/ui/face.png"),
+            ("image", "rbxasset://textures/ui/face.png?sig=MARK", "(redacted)"),
+            ("image", "rbxasset://MARK", "(redacted)"),
+            ("image", "an EditableImage", "an EditableImage"),
+            ("image", "see rbxassetid://15 MARK", "(redacted)"),
+            ("image", "cdn.example.invalid/face.png?key=MARK", "(redacted)"),
+            ("image", "picture MARK", "(redacted)"),
+            ("video", "//cdn.example.invalid/clip?signature=MARK", "a web address"),
+            ("video", "https://example.invalid/clip?signature=MARK", "a web address"),
+            ("font", "rbxassetid://9 700 italic", "rbxassetid://9 700 italic"),
+            ("font", "rbxasset://fonts/families/Arial.json 400", "rbxasset://fonts/families/Arial.json 400"),
+            ("font", "rbxassetid://9?sig=MARK 400", "rbxassetid://9 (other text omitted) 400"),
+            ("font", "//example.invalid/family.json?sig=MARK 400 italic", "a web address 400 italic"),
+            ("font", "MARK 400", "(redacted) 400"),
+        ] {
+            assert_eq!(asked(kind, text), told, "{text}");
+        }
+        let long = format!("rbxasset://textures/{}.png", "a1".repeat(KEY / 2));
+        assert_eq!(asked("image", &long), "(redacted)");
+        let many = format!("rbxthumb://type=Asset{}", "&id=7".repeat(99));
+        assert!(asked("image", &many).len() <= MAX_WHERE);
+
+        for (text, told) in [
+            ("HTTP 429", "HTTP 429"), ("http 403", "HTTP 403"), ("timeout", "timeout"), ("still downloading", "still loading"),
+            ("not the address of an image", "not the address of an image"),
+            ("there is no font family \"https://example.invalid/?sig=MARK\"", "no such font family"),
+            ("refused by //example.invalid/?sig=MARK", "unknown"), ("MARK", "unknown"),
+        ] {
+            assert_eq!(public_reason(text), told, "{text}");
+        }
+        for (text, told) in [
+            ("its public thumbnail", "its public thumbnail"), ("SourceSansPro-Bold", "SourceSansPro-Bold"),
+            ("rbxassetid://9", "rbxassetid://9"), ("rbxassetid://9?sig=MARK", "rbxassetid://9 (other text omitted)"),
+            ("//example.invalid/?sig=MARK", "(redacted)"), ("", "(redacted)"),
+        ] {
+            assert_eq!(substitute(text), told, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_row_leaves_out_the_names_that_can_hold_an_address_or_a_key() {
+        use kiu_core::InstanceBuilder;
+        let mut doc = Doc::new(kiu_core::io::new_place(true));
+        let root = doc.root();
+        let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
+        let long = "a1".repeat(KEY / 2);
+        for (name, told) in [
+            ("Row (2), new!", "Hud.Row (2), new!.Face"),
+            ("Loja \u{e9}pica\n", "Hud.Loja \u{e9}pica .Face"),
+            ("v1.2 Panel", "Hud.v1.2 Panel.Face"),
+            ("icon.png", "Hud.icon.png.Face"),
+            ("clip?signature=MARK", "Hud.(redacted).Face"),
+            ("//cdn/clip?MARK", "Hud.(redacted).Face"),
+            (long.as_str(), "Hud.(redacted).Face"),
+        ] {
+            let row = doc.insert_builder(InstanceBuilder::new("Frame").with_name(name), gui);
+            let face = doc.insert_builder(InstanceBuilder::new("ImageLabel").with_name("Face"), row);
+            assert_eq!(public_place(&doc, face), told, "{name}");
+        }
+        let long = doc.insert_builder(InstanceBuilder::new("Frame").with_name("a.".repeat(MAX_WHERE)), gui);
+        assert_eq!(public_place(&doc, long).chars().count(), MAX_WHERE);
+    }
+
+    #[test]
+    fn no_part_of_a_private_name_with_dots_reaches_a_row() {
+        use kiu_core::InstanceBuilder;
+        use kiu_gui2d::{Undrawn, UndrawnKind};
+        for name in [
+            "clip?signature=v1.MARK", "?signature=v1.MARK", "clip.mp4?MARK", "clip.mp4?v1.MARK", "https://example.invalid/clip.MARK",
+            "Bearer MARK", "Bearer v1.MARK", "bearer.MARK", "Api.Key.MARK", "signature v1.MARK", "a.b=c.MARK",
+        ] {
+            let mut doc = Doc::new(kiu_core::io::new_place(true));
+            let root = doc.root();
+            let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name(name), root);
+            let row = doc.insert_builder(InstanceBuilder::new("Frame").with_name(name), gui);
+            let clip = doc.insert_builder(InstanceBuilder::new("VideoFrame").with_name("Clip"), row);
+            let lost = Undrawn {
+                kind: UndrawnKind::Video, asked: "https://example.invalid/clip".into(), owner: clip, screen: gui, others: 2,
+                reason: "videos are not played yet".into(), drawn: None,
+            };
+            let (rows, omitted) = missing_ui(&doc, vec![lost], |_| Fate::Here);
+            assert_eq!(rows, [json!({
+                "kind":"video", "asked":"a web address", "screen":"(redacted)", "where":"(redacted).(redacted).Clip",
+                "reason":"videos are not played", "others":2,
+            })], "{name}");
+            assert_eq!(omitted, 0);
+            assert!(!Value::Array(rows).to_string().contains("MARK"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_panel_clips_an_image_through_a_folder() {
+        use kiu_core::InstanceBuilder;
+        for (class, clips) in [("Frame", true), ("CanvasGroup", false)] {
+            let mut doc = Doc::new(kiu_core::io::new_place(true));
+            let root = doc.root();
+            let gui = doc.insert_builder(InstanceBuilder::new("ScreenGui").with_name("Hud"), root);
+            let panel = doc.insert_builder(InstanceBuilder::new(class).with_name("Panel"), gui);
+            doc.set_prop(panel, "ClipsDescendants", Some(Variant::Bool(clips)));
+            let folder = doc.insert_builder(InstanceBuilder::new("Folder").with_name("Folder"), panel);
+            let image = Variant::Content(rbx_types::Content::from_uri("rbxassetid://11"));
+            let icon = InstanceBuilder::new("ImageLabel").with_name("Icon").with_property("ImageContent", image);
+            let icon = doc.insert_builder(icon, folder);
+            let at = |x: f32, w: f32| Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(w, 40.));
+            let mut absolute = HashMap::from([(panel, at(0., 100.)), (icon, at(10., 40.))]);
+            assert_eq!(shown_images(&doc, &absolute, at(0., 200.)), BTreeMap::from([(11, icon)]), "{class}");
+            absolute.insert(icon, at(120., 40.));
+            assert!(shown_images(&doc, &absolute, at(0., 200.)).is_empty(), "{class}");
+        }
+    }
 
     #[test]
     fn visible_terrain_and_clothing_report_only_safe_details() {
