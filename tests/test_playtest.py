@@ -134,16 +134,34 @@ def disposable_studio(root):
     return str(directory)
 
 
-def synthetic_sky(studio_dir):
+def black_png(size):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
-    def black_png(size):
-        header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
-        rows = bytes((1 + 3 * size) * size)  # Filter byte and RGB pixels per row.
-        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    rows = bytes((1 + 3 * size) * size)  # Filter byte and RGB pixels per row.
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
+
+def default_content(studio_dir):
+    """The two files a character and a text ask of Studio by default: the face and the font."""
+    content = Path(studio_dir) / "content"
+    (content / "textures").mkdir()
+    (content / "textures" / "face.png").write_bytes(black_png(1))
+    for font in (Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "arial.ttf",
+                 Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                 Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")):
+        if font.is_file():
+            (content / "fonts" / "default.ttf").write_bytes(font.read_bytes())
+            (content / "fonts" / "families").mkdir()
+            (content / "fonts" / "families" / "LegacyArial.json").write_text(json.dumps({
+                "name": "Default", "faces": [{"name": "Regular", "weight": 400, "style": "normal",
+                                              "assetId": "rbxasset://fonts/default.ttf"}]}), encoding="utf-8")
+            return
+
+
+def synthetic_sky(studio_dir):
     # The renderer resolves these exact names but decodes images by their contents.
     content = Path(studio_dir) / "content"
     faces = content / "textures" / "sky"
@@ -882,6 +900,7 @@ class RealScriptedPlayTest(_NativePlay):
         super().setUp()
         self.place = self.root / "game.rbxlx"
         self.place.write_text(SCRIPTED_PLACE, encoding="utf-8")
+        default_content(self.environment["KIUSTUDIO_STUDIO_DIR"])  # A missing file is reported as a failed asset.
 
     def play(self, **fields):
         return playtest.play_test({"file": str(self.place), **fields, "_binary": self.binary})
