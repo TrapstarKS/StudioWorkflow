@@ -131,8 +131,19 @@ impl Network {
 
     pub(in super::super) fn throttle(&self, pace: Duration, until: Instant) -> Checked<()> {
         self.limited.fetch_add(1, Ordering::Relaxed);
-        let delay = self.backoff(pace);
-        self.defer(delay);
+        let delay = {
+            let mut pause = held(&self.pause);
+            let now = Instant::now();
+            let pace = pace.min(MAX_PAUSE);
+            if *pause > now {
+                // Several in-flight requests may observe the same service limit.
+                *pause = (*pause).max(now + pace);
+                return Ok(());
+            }
+            let delay = self.backoff(pace);
+            *pause = now + delay;
+            delay
+        };
         let Some(dir) = &self.dir else { return Ok(()) };
         let _guard = lock(dir, &dir.path.join("http.lock"), until, Duration::from_millis(500))?.ok_or(BUSY)?;
         if pending(dir)? >= delay {
@@ -148,6 +159,25 @@ impl Network {
         drop(file);
         dir.replace(&tmp, &dir.path.join("http.pause")).map_err(|_| IO)
     }
+}
+
+#[test]
+fn concurrent_rate_limits_extend_one_pause_and_advance_only_one_step() {
+    let network = Network::new(None);
+    let pace = Duration::from_secs(5);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| network.throttle(pace, Instant::now() + MAX_PAUSE).unwrap());
+        }
+    });
+    assert_eq!(network.limited.load(Ordering::Relaxed), 8);
+    assert_eq!(network.streak(), 1);
+    assert!(network.cooldown() <= pace);
+    let next = Instant::now();
+    *held(&network.pause) = next;
+    network.throttle(pace, next + MAX_PAUSE).unwrap();
+    assert_eq!(network.streak(), 2);
+    assert!(*held(&network.pause) >= next + pace * 2);
 }
 
 #[test]
