@@ -1,7 +1,7 @@
 """No installed services, real user state, Studio or task scheduler."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -473,6 +473,32 @@ class Daemon(Fixture):
         self.register(other)
         self.assertEqual(self.children[0].wait(timeout=8), 0)
         self.assertEqual(self.start.call_count, 2)
+
+    def test_changed_package_releases_only_the_stale_listener_for_python(self):
+        self.register(self.ws)
+        self.assertEqual(self.http(self.ws)[0], 200)
+        other = self.workspace("other")
+        self.listeners.append(other)
+        selected, started = supervisor._select_core(other)
+        self.assertEqual(selected, "rust")
+        (self.package / "updated").touch()
+        try:
+            code, _ = self.http(other)
+        except (ConnectionError, IncompleteRead):
+            pass  # The listener can close before its response reaches the socket.
+        else:
+            self.assertEqual(code, 503)
+        deadline = time.monotonic() + 5
+        while installation._supervisor_running(other) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.assertFalse(bridge_ports.bridge_locked(other))
+        heartbeat = json.loads((other.state / "supervisor.heartbeat").read_text())
+        self.assertEqual((heartbeat["state"], heartbeat["reason"]), ("stopped", "supervisor_error"))
+        self.assertFalse(supervisor._requested_shutdown(other, started))
+        self.assertEqual(supervisor._select_core(other, lost=started), ("python", None))
+        self.assertEqual(supervisor.core_status(other)["reason"], "daemon_outdated")
+        self.assertEqual(self.http(self.ws)[0], 200)
+        self.assertEqual(self.start.call_count, 1)
 
     def test_lazy_helper_rejects_a_changed_place_binding(self):
         self.register(self.ws)

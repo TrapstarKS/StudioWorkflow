@@ -308,6 +308,13 @@ exec(Path(__file__).read_bytes())
 from . import bridge, studio
 import atexit
 
+_identity = code_identity
+def code_identity():
+    identity = _identity()
+    if (Path.cwd() / "updated").exists():
+        identity["fingerprint"] = "replacement"
+    return identity
+
 _read = bridge.read_text
 def _read_locked(path):
     if path.name == "Example.luau" and (Path.cwd() / "locked").exists():

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,11 +124,16 @@ impl Helper {
 pub struct Pool {
     opts: Arc<Options>,
     process: Arc<Mutex<Option<Helper>>>,
+    outdated: Arc<AtomicBool>,
 }
 
 impl Pool {
     pub fn new(opts: &Options) -> Self {
-        Self { opts: Arc::new(opts.clone()), process: Arc::default() }
+        Self { opts: Arc::new(opts.clone()), process: Arc::default(), outdated: Arc::default() }
+    }
+
+    pub fn outdated(&self) -> bool {
+        self.outdated.load(Ordering::Acquire)
     }
 
     pub fn note_busy(&self, root: &Path, payload: &Value) {
@@ -163,7 +169,13 @@ impl Pool {
             _ => 15,
         };
         match rx.recv_timeout(Duration::from_secs(timeout)) {
-            Ok(reply) => Ok(reply),
+            Ok(reply) => {
+                // A supervisor started before the update can still have the old fingerprint cached.
+                if reply.0 == 410 {
+                    self.outdated.store(true, Ordering::Release);
+                }
+                Ok(reply)
+            }
             Err(_) => {
                 // Never resend. The transaction might have committed before the pipe broke.
                 self.abort(&generation);

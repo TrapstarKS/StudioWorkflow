@@ -143,6 +143,7 @@ impl Worker {
 
     pub fn launch(mut self) -> (Client, std::thread::JoinHandle<()>, oneshot::Receiver<()>) {
         let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let quit = tx.downgrade();
         let (logs, mut batches) = mpsc::channel::<Message>(32);
         let client = Client {
             inbox: tx, logs: logs.downgrade(), activity: Some((self.pool.clone(), self.root.clone())),
@@ -168,6 +169,16 @@ impl Worker {
                             error(503, "Workspace helper stopped. Delivery unconfirmed. Inspect status.")
                         });
                         pending.fetch_sub(1, Ordering::Release);
+                        if reply.0 == 410 {
+                            stopping.store(true, Ordering::Release);
+                            let _ = job.response.send(error(503, "Bridge package changed. Reconnecting."));
+                            // A full inbox already wakes the reader, and a closed one exits.
+                            if let Some(inbox) = quit.upgrade() {
+                                let (response, _) = oneshot::channel();
+                                let _ = inbox.try_send(Message { request: json!({"action":"stop"}), response });
+                            }
+                            break;
+                        }
                         let _ = job.response.send(reply);
                     }
                 });
@@ -185,7 +196,7 @@ impl Worker {
                     }
                 });
                 while let Some(job) = rx.blocking_recv() {
-                    if job.request["action"] == "stop" { break; }
+                    if stopping.load(Ordering::Acquire) || job.request["action"] == "stop" { break; }
                     if job.response.is_closed() { continue; }
                     let heartbeat = job.request["action"] == "/heartbeat";
                     let result = if self.live_sync || self.dependencies {

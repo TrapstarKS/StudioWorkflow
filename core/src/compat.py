@@ -466,6 +466,10 @@ locks = {}
 studio = StudioBroker()
 
 
+class PackageChanged(Exception):
+    pass
+
+
 def handle(packet):
     root, request = packet["root"], packet["request"]
     action = request["action"]
@@ -496,9 +500,10 @@ def handle(packet):
                         or binding["port"] != config["port"]
                         or binding["timeout"] != config["heartbeat_timeout_seconds"]
                         or binding["places"] != {k: v["place_id"] for k, v in config["places"].items()}
-                        or binding["minimum_observer_protocol"] != config["minimum_observer_protocol"]
-                        or binding["code"]["fingerprint"] != code_identity()["fingerprint"]):
+                        or binding["minimum_observer_protocol"] != config["minimum_observer_protocol"]):
                     raise ValueError("Workspace or installation changed. Restart the bridge.")
+                if binding["code"]["fingerprint"] != code_identity()["fingerprint"]:
+                    raise PackageChanged
             ws = Workspace(Path(root))
             if binding and ws.config != config:
                 ws.stop()
@@ -510,6 +515,8 @@ def handle(packet):
 def respond(packet):
     try:
         send({"id": packet["id"], "status": 200, "body": handle(packet)})
+    except PackageChanged:
+        send({"id": packet["id"], "status": 410, "body": {"error": "Bridge package changed"}})
     except (ValueError, TypeError, KeyError) as exc:
         status = 400 if packet["request"]["action"] in ("probe", "poll_probe") else 409
         send({"id": packet["id"], "status": status, "body": {"error": str(exc)}})
