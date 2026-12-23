@@ -8,6 +8,7 @@ The second also opens and closes a place. Use a disposable place that `init` alr
 Studio to save it. Results go to build/mac-check.json, without personal paths."""
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -122,7 +123,7 @@ def tool(name):
     from studioworkflow import binaries, prebuilt
     override = os.environ.get(binaries.OVERRIDES[name])
     if override:
-        return Path(override)
+        return Path(override) if Path(override).is_file() else None
     found = binaries.built(name)
     return found[0] if found else prebuilt.installed(binaries.file_name(name))
 
@@ -186,6 +187,8 @@ def running(pid):
 def login_service(check, folder):
     """Install the LaunchAgent, let launchd restart it after a crash, check that stop holds, then remove it."""
     mac_only()
+    if subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"], capture_output=True).returncode:
+        raise Skipped("this user has no login session on the screen, and login items need one")
     game = folder / "game"
     game.mkdir()
     timings = {}
@@ -277,17 +280,30 @@ def offline(check, folder):
     return checked
 
 
+def metal():
+    device = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal").MTLCreateSystemDefaultDevice
+    device.argtypes, device.restype = [], ctypes.c_void_p
+    return bool(device())
+
+
 def play(check, folder):
     if tool("play_test") is None:
         raise Skipped("play_test is not installed. Build it with tc/mac/build.py")
+    if sys.platform == "darwin" and not metal():
+        raise Skipped("this Mac offers no Metal device, as in some virtual machines")
     game = sample(check, folder)
     steps = json.dumps([{"wait": 0.5}, {"capture": {"region": [0, 0, 320, 180]}}])
     begun = time.monotonic()
+    # A failed Play exits with 1 and still reports.
     report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "2", "--steps", steps,
-                                       timeout=90))
+                                       timeout=90, codes=(0, 1)))
+    if report.get("ok") is not True:
+        raise RuntimeError("the Play failed: " + json.dumps(report)[:1500])
+    if "mac-check 42" not in Path(report["log"]).read_text(encoding="utf-8"):
+        raise RuntimeError("the script of the place did not print")
     shots = (report.get("visual") or {}).get("captures") or []
-    if report.get("ok") is not True or len(shots) != 1 or "mac-check 42" not in json.dumps(report):
-        raise RuntimeError("incomplete Play: " + json.dumps(report)[:500])
+    if len(shots) != 1:
+        raise RuntimeError(f"expected one picture, found {len(shots)}")
     width, height, colors = pixels(Path(shots[0]["path"]))
     if colors < 4:
         raise RuntimeError("the picture has a single color")

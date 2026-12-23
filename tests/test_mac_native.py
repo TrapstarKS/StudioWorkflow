@@ -2,6 +2,7 @@
 
 No Studio, no permission prompt and nothing outside a temporary folder."""
 
+import ctypes
 import os
 from pathlib import Path
 import shutil
@@ -62,19 +63,40 @@ class Processes(NativeCase):
         print(f"Studio lookup: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
         self.assertEqual(list(mac_process.loopback_rows(1)), [])
 
-    def test_the_kernel_keeps_the_name_of_a_deleted_program(self):
-        with tempfile.TemporaryDirectory() as folder:
-            program = Path(folder) / "RobloxStudio"
+    def waiting_program(self, program):
+        """Start `program`, a small file that only waits. macOS can refuse a copy of its own programs."""
+        def compiled():
+            source = program.with_suffix(".c")
+            source.write_text("#include <unistd.h>\nint main(void) { return (int)sleep(60); }\n")
+            subprocess.run(["/usr/bin/cc", "-o", program, source], check=True, capture_output=True)
+
+        def copied():
             shutil.copy("/bin/sleep", program)
-            # An arm64 copy of a system program runs only with a signature of its own.
+
+        def signed():
             subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", program], check=True, capture_output=True)
-            child = subprocess.Popen([program, "30"])
+
+        # Without the command line tools, cc only asks the person to install them.
+        tools = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True).returncode == 0
+        for prepare in ((compiled,) if tools else ()) + (copied, signed):
+            try:
+                prepare()
+                child = subprocess.Popen([program, "60"], stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.CalledProcessError):
+                continue
             self.addCleanup(child.wait)
             self.addCleanup(child.kill)
             for _ in range(1500):
                 if child.pid in mac_process.studio_pids():
+                    return child
+                if child.poll() is not None:
                     break
                 time.sleep(0.02)
+        self.skipTest("macOS runs no small program here: install the command line tools with xcode-select --install")
+
+    def test_the_kernel_keeps_the_name_of_a_deleted_program(self):
+        with tempfile.TemporaryDirectory() as folder:
+            child = self.waiting_program(Path(folder) / "RobloxStudio")
         self.assertIn(child.pid, mac_process.studio_pids())
         self.assertEqual(mac_process.process_identity(child.pid)[0], "RobloxStudio")
 
@@ -98,15 +120,25 @@ class Windows(NativeCase):
                 mac_windows.windows(os.getpid())
             return
         finder = subprocess.run(["/usr/bin/pgrep", "-x", "Finder"], capture_output=True, text=True).stdout.split()
-        if finder:
-            pid = int(finder[0])
-            self.assertTrue(all(isinstance(window.title, str) for window in mac_windows.windows(pid)))
-            with mac_windows._application(pid) as application:
-                bar = mac_windows._copy(application, "AXMenuBar")
-                roles = mac_windows._each(bar, "AXChildren", lambda item: mac_windows._text(item, "AXRole"))
+        if not finder:
+            self.skipTest("Finder is not running: there is no login session on the screen")
+        pid = int(finder[0])
+        lib = mac_windows._accessibility()
+        with mac_windows._application(pid) as application:
+            key, bar = mac_windows.cf_string("AXMenuBar"), ctypes.c_void_p()
+            status = lib.AXUIElementCopyAttributeValue(application, key, ctypes.byref(bar))
+            mac_windows.core_foundation().CFRelease(key)
+            # cannot complete, not implemented and disabled: Finder or the session answers nobody.
+            if status in (-25204, -25208, -25211):
+                self.skipTest(f"Finder does not answer Accessibility in this session ({status})")
+            self.assertEqual(status, 0)
+            try:
+                roles = mac_windows._each(bar.value, "AXChildren", lambda item: mac_windows._text(item, "AXRole"))
+            finally:
                 mac_windows.core_foundation().CFRelease(bar)
-            self.assertIn("AXMenuBarItem", roles)
-            self.assertFalse(mac_windows.press_menu_item(pid, "File", "No such item"))
+        self.assertIn("AXMenuBarItem", roles)
+        self.assertTrue(all(isinstance(window.title, str) for window in mac_windows.windows(pid)))
+        self.assertFalse(mac_windows.press_menu_item(pid, "File", "No such item"))
 
     def test_quit_refuses_what_is_not_studio(self):
         child = self.child()
