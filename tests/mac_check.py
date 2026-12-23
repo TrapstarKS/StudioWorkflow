@@ -29,7 +29,9 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 BUDGET_SECONDS = 290
-PICTURE_FILES = {"content-fonts.zip": "content/fonts", "content-textures3.zip": "PlatformContent/pc/textures"}
+# The default sky is drawn only when its six sides, the sun and the moon are all there. The last two have their own package.
+PICTURE_FILES = {"content-fonts.zip": "content/fonts", "content-textures3.zip": "PlatformContent/pc/textures",
+                 "content-sky.zip": "content/sky"}
 PLACE = """<roblox version="4">
   <Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
     <Item class="Part" referent="B"><Properties><string name="Name">Floor</string><bool name="Anchored">true</bool>
@@ -161,16 +163,22 @@ def tool(name):
     return found[0] if found else prebuilt.installed(binaries.file_name(name))
 
 
-def unit_tests(check, module):
+def unit_tests(check, module, **variables):
     result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
-                            capture_output=True, text=True, timeout=min(90, check.left()))
-    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*)$", result.stderr, re.M)
+                            capture_output=True, text=True, timeout=min(90, check.left()), env={**os.environ, **variables})
+    # unittest writes a dot for each test, with no new line after it.
+    summary = re.findall(r"^[.sxFEu]*?(Ran .*|OK.*|FAILED.*|FSEvents .*|Studio lookup.*|\d+ rounds.*)$", result.stderr, re.M)
     if result.returncode:
         # The end of each block has the line that failed and its message. This run can be the only one on such a Mac.
         blocks = re.split(r"^={70}\n", re.split(r"^-{70}\nRan ", result.stderr, flags=re.M)[0], flags=re.M)[1:]
         blocks = [f"{block.splitlines()[0]}\n{block.strip()[-900:]}" for block in blocks[:10]] or [result.stderr[-2000:]]
         raise RuntimeError("; ".join(summary) + "\n" + "\n\n".join(blocks))
     return summary
+
+
+def file_notices(check):
+    mac_only()
+    return unit_tests(check, "test_folder_watch", SW_TEST_SECONDS="15")
 
 
 def signatures(check):
@@ -424,7 +432,7 @@ def play(check, folder, picture=True):
     begun = time.monotonic()
     # A failed Play exits with 1 and still reports.
     report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "20", "--steps", steps,
-                                       timeout=90, codes=(0, 1)))
+                                       timeout=230, codes=(0, 1)))  # the Play ends by itself before and says why
     shots = (report.get("visual") or {}).get("captures") or []
     kept = check.options.output.with_suffix(".png")  # somebody has to look at it: colors do not tell a right picture
     if picture and shots and shots[0].get("path"):
@@ -488,6 +496,7 @@ def main(argv=None):
         check.step("host", host, check)
         check.step("macOS modules against the system", unit_tests, check, "test_mac_native")
         check.step("macOS paths with doubles", unit_tests, check, "test_mac_port")
+        check.step("file notices against the disk", file_notices, check)
         before = len(check.steps)
         if options.tools:
             check.step("files of Studio for the picture", studio_files, folder)

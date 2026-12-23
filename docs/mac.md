@@ -35,6 +35,8 @@ All of this is written for macOS. [How far each part was tested](#what-was-teste
 | Headless `play_test`, pictures and video | Yes. Video also needs FFmpeg | No |
 | Team Create observer (`connect`) | Yes | No |
 
+**A saved script.** macOS tells the bridge which files were saved, so a save in a large game does not cost a look at all the others. The bridge looks at every file when macOS says that it lost notices, and otherwise every 10 seconds, because macOS reports a write only when the program closes the file. On a network disk, or when a place's `Files` folder is a link to somewhere else, it looks at every file after each save.
+
 ## Permissions
 
 | Permission | Needed for | Without it |
@@ -86,6 +88,7 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 | --- | --- |
 | Simulated system answers, on every system | Which Studio process owns a place, open, save and close, dialogs, the login item, the Play helper, file events |
 | Real Macs of GitHub, without Studio: Apple Silicon on macOS 15.8 and 26.7, Intel on macOS 26.7 | For 1.8.0: installation in one command, the login item and its new start after a crash, `tools/` built, signed and tested, `core/` built and its Rust tests |
+| A real Mac of GitHub, without Studio: Apple Silicon on macOS 15.8 | For 1.8.1: which files macOS says were saved, compared with the disk, also after a rename, a replaced file and through another name of the folder |
 | `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | From 1.8.0 on: installation in one command, the login item, the suites above and the macOS calls against the real system |
 | Files inspected without running them | Tools built on another system: header, linked libraries, and the signature on Apple Silicon |
 

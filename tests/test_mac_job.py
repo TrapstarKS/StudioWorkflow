@@ -22,7 +22,7 @@ import zlib
 import mac_check
 import mac_job
 from mac_job import Stage
-from studioworkflow import studio_fonts
+from studioworkflow import playtest, studio_fonts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -245,7 +245,7 @@ class StagesTest(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         packages = {}
         for package, name in (("content-fonts.zip", "families\\Arial.json"), ("content-textures3.zip", "sky\\up.tex"),
-                              ("unsafe", "..\\..\\..\\..\\up.tex")):
+                              ("content-sky.zip", "sun.jpg"), ("unsafe", "..\\..\\..\\..\\up.tex")):
             with zipfile.ZipFile(data := io.BytesIO(), "w") as bundle:
                 bundle.writestr("\\families\\", "")  # as Roblox writes a folder
                 bundle.writestr(name, "{}")
@@ -274,7 +274,8 @@ class StagesTest(unittest.TestCase):
             self.assertNotIn("KIUSTUDIO_STUDIO_DIR", os.environ)
         self.assertEqual(list(folder.rglob("up.tex")), [])
         packages["content-textures3.zip"] = good
-        self.assertEqual(mac_check.studio_files(folder), "2 files from Roblox")
+        self.assertEqual(mac_check.studio_files(folder), "3 files from Roblox")
+        self.assertTrue((folder / "studio/content/sky/sun.jpg").is_file())  # without it the whole sky is left out
         self.assertTrue((folder / "studio/content/fonts/families/Arial.json").is_file())
         self.assertTrue((folder / "studio/PlatformContent/pc/textures/sky/up.tex").is_file())
         self.assertEqual(os.environ.pop("KIUSTUDIO_STUDIO_DIR"), str(folder / "studio"))
@@ -327,7 +328,11 @@ class StagesTest(unittest.TestCase):
                 mac_check.play(check, folder)
             metal.return_value = True
             self.assertEqual(mac_check.play(check, folder)["picture"], [100, 60])
-            self.assertIn("capture", check.workflow.call_args.args[-1])
+            asked = check.workflow.call_args
+            self.assertIn("capture", asked.args[-1])
+            # The Play tells why it stopped only when nobody cuts it first. A first picture on a virtual Mac is slow.
+            limit = playtest.time_limit({"seconds": 20, "steps": json.loads(asked.args[-1])})
+            self.assertGreaterEqual(asked.kwargs["timeout"], limit)
             self.assertEqual((folder / "new/check.png").read_bytes(), shot.read_bytes())
             for parts, lost in ((("ball", "floor"), "the red block"), (("block", "ball"), "the gray floor"),
                                 ((), "the red block, the blue ball, the gray floor")):
@@ -349,8 +354,13 @@ class StagesTest(unittest.TestCase):
             "    def test_a(self): self.assertEqual('launchd', 'systemd')\n"
             "    def test_b(self): open('no-such-file')\n    def test_c(self): pass\n", encoding="utf-8")
         (folder / "tests/unreadable.py").write_text("import no_such_module\n", encoding="utf-8")
+        (folder / "tests/measured.py").write_text(
+            "import sys, unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+            "    def test_b(self): print('FSEvents notice: 7 ms', file=sys.stderr)\n", encoding="utf-8")
         check = SimpleNamespace(left=lambda: 60)
         with mock.patch.object(mac_check, "ROOT", folder):
+            measured, ran, ok = mac_check.unit_tests(check, "measured")
+            self.assertEqual((measured, ran[:11], ok), ("FSEvents notice: 7 ms", "Ran 2 tests", "OK"))
             with self.assertRaises(RuntimeError) as caught:
                 mac_check.unit_tests(check, "broken")
             for part in ("Ran 3 tests", "test_a (", "'launchd' != 'systemd'", "test_b (", "no-such-file"):

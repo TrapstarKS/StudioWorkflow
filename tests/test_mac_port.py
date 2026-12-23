@@ -1,4 +1,4 @@
-"""macOS paths on any system: libproc, CoreFoundation, Accessibility and FSEvents are played by Python doubles.
+"""macOS paths on any system: libproc, CoreFoundation and Accessibility are played by Python doubles.
 
 The doubles write the same bytes and hand out the same references as the C APIs, so a wrong offset, a leaked
 reference or a Windows-only branch fails here. They cannot show that a real macOS agrees."""
@@ -21,8 +21,8 @@ from unittest import mock
 from unittest.mock import patch
 
 import test_two_studios as windows_case
-from studioworkflow import (binaries, bridge_live, bridge_ports, bridge_recovery as recovery, bridge_repair,
-                            mac_events, mac_process, mac_windows, mcp, play_guard, play_pool, play_process, playtest,
+from studioworkflow import (binaries, bridge_ports, bridge_recovery as recovery, bridge_repair,
+                            mac_process, mac_windows, mcp, play_guard, play_pool, play_process, playtest,
                             studio, studio_lifecycle, studio_registry, supervisor)
 
 APP = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
@@ -715,63 +715,6 @@ class Launch(MacCase):
         with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "open")), \
                 self.assertRaisesRegex(studio._StudioUnsafe, "RobloxStudio.app"):
             studio.launch_in_background("roblox-studio:1")
-
-
-class Files(unittest.TestCase):
-    """The folder watch, with the FSEvents stream played by a double."""
-
-    def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.streams, self.opened = [], threading.Semaphore(0)
-        case = self
-
-        class Stream:
-            def __init__(self, folders, changed):
-                self.folders, self.changed, self.open = folders, changed, True
-                case.streams.append(self)
-                case.opened.release()
-
-            def close(self):
-                self.open = False
-
-        self.enterContext(patch.object(mac_events, "Stream", Stream))
-        self.services = self.enterContext(patch.object(mac_events, "_services"))
-        self.folders = [root / "a", root / "b"]
-        self.folders[0].mkdir()
-        self.wake, self.stopped = threading.Event(), threading.Event()
-
-    def test_a_change_wakes_the_bridge_and_a_new_folder_joins(self):
-        names = [str(folder) for folder in self.folders]
-        thread = threading.Thread(target=mac_events.watch, args=(names, self.wake, self.stopped),
-                                  kwargs={"settle": 0, "poll": 0.01}, daemon=True)
-        thread.start()
-        self.addCleanup(self.stopped.set)
-        self.assertTrue(self.opened.acquire(timeout=30))
-        self.assertEqual(self.streams[0].folders, names[:1])
-        self.assertTrue(self.wake.wait(30), "saves made before the stream need a scan")
-        self.wake.clear()
-        self.streams[0].changed()
-        self.assertTrue(self.wake.wait(30))
-        self.wake.clear()
-        self.folders[1].mkdir()
-        self.assertTrue(self.opened.acquire(timeout=30))
-        self.assertTrue(self.wake.wait(30), "saves made in the new folder before its stream need a scan")
-        self.assertEqual((self.streams[0].open, self.streams[1].folders), (False, names))
-        self.stopped.set()
-        thread.join(30)
-        self.assertEqual((thread.is_alive(), self.streams[1].open), (False, False))
-
-    def test_the_bridge_uses_it_on_macos_and_scans_without_it(self):
-        self.enterContext(patch.object(bridge_live, "sys", SimpleNamespace(platform="darwin")))
-        self.enterContext(patch.object(bridge_live, "os", SimpleNamespace(name="posix")))
-        watch = bridge_live.FolderWatch(self.folders, self.wake)
-        self.addCleanup(watch.stopped.set)
-        self.services.side_effect = OSError()
-        self.assertFalse(watch.start())
-        self.assertFalse(watch.active)
-        self.services.side_effect = None
-        self.assertTrue(watch.start())
-        self.assertTrue(self.opened.acquire(timeout=30))
 
 
 class PlayGuard(unittest.TestCase):
