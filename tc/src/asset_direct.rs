@@ -1,7 +1,7 @@
 //! One source belongs to one run. Late callers can never acquire the next run's broker.
 use super::{Broker, CHANNEL, EXPIRED, KEPT, Kind, LIMITED, NETWORK, SLOW, Source, TIMEOUT,
     cache, http_code};
-use kiu_mesh::fetch::{AssetBytes, AssetFailure, AssetKind, AssetRequest, AssetSource, Priority};
+use kiu_mesh::fetch::{AssetBytes, AssetFailure, AssetKey, AssetKind, AssetRequest, AssetSource, Priority};
 use crate::play::pace;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -70,6 +70,12 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
             results.fill(Err(AssetFailure::Closed));
         }
         results
+    }
+
+    fn hurry(&self, key: AssetKey) {
+        if let Some(broker) = self.0.upgrade() {
+            broker.show(&[key.id]);
+        }
     }
 
     fn fetch_batch_each(&self, requests: &[AssetRequest], deadline: Instant,

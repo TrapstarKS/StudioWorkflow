@@ -966,6 +966,15 @@ fn missing_sky(faces: &[String; 8], key: impl Fn(&str) -> Option<u64>) -> bool {
     })
 }
 
+/// Assets arrive by the hundred, and each could rebuild the scene. While more are coming, building it
+/// takes at most a fifth of the wait. `None` when it is time to, always before the wait ends.
+fn rebuild_in(built: Option<(Instant, Duration)>, now: Instant, until: Instant) -> Option<Duration> {
+    const LAST: Duration = Duration::from_millis(100);
+    let (at, took) = built?;
+    let rest = (at + (took * 4).min(Duration::from_millis(500))).checked_duration_since(now).filter(|d| !d.is_zero())?;
+    (now + rest + LAST < until).then_some(rest)
+}
+
 fn request_scene(
     manifest: &mut scene::Manifest, doc: &Doc, source: &dyn scene::Sources,
 ) -> (scene::Progress, Option<Duration>) {
@@ -1081,6 +1090,7 @@ impl Gpu {
         let textures = stores.map(|s| s.textures.clone())
             .or_else(|| shared.map(|s| s.texture_store()))
             .unwrap_or_else(|| Arc::new(kiu_texture::TextureStore::new(cache.join("textures"))));
+        generation.keep_textures_of(&textures);
         let meshes = stores.map(|s| s.meshes.clone())
             .or_else(|| shared.map(|s| s.mesh_store()))
             .unwrap_or_else(|| Arc::new(kiu_mesh::MeshStore::new(cache.join("meshes"))));
@@ -1292,11 +1302,19 @@ impl Gpu {
         let mut unchanged = video && self.previous == Some(key);
         let scene = &mut self.scene;
         frame.step = Some(self.playback.advance(doc, time, effects, |r, call, age| scene.call_effect(r, call, age)));
+        let mut built = None;
         let ((pending, outside_view, blocked), waited) = self.wake.settle_with_retry(patience.clone(), || {
             let source = scene::Drawn { stores, fits: scene.fits(), world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
+            if progress.coming > 0 && let Some(rest) = rebuild_in(built, Instant::now(), patience.until()) {
+                let pending = scene.waiting_visible().max(progress.coming);
+                let outside_view = scene.waiting().saturating_sub(scene.waiting_visible());
+                return ((pending, outside_view, false), true, Some(retry.map_or(rest, |retry| retry.min(rest))));
+            }
+            let started = Instant::now();
             let changed = scene.update(doc, &changes, &frame, stores, &mut gpu);
             scene.apply(stores, &mut gpu);
+            built = Some((Instant::now(), started.elapsed()));
             let stats = scene.take_stats();
             unchanged &= !changed && stats.is_some_and(|s| s.full.is_none() && s.set_items_calls == 0);
             // Arrivals repaint this same frame. Never reapply edits or advance the effects twice.
@@ -1622,6 +1640,19 @@ impl BuildPass {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrivals_share_one_rebuild_of_the_scene_and_the_last_one_never_waits_for_the_end() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let late = start + ms(10_000);
+        assert_eq!(rebuild_in(None, start, late), None, "nothing is built yet");
+        assert_eq!(rebuild_in(Some((start, ms(10))), start + ms(15), late), Some(ms(25)));
+        assert_eq!(rebuild_in(Some((start, ms(10))), start + ms(40), late), None);
+        assert_eq!(rebuild_in(Some((start, ms(900))), start, late), Some(ms(500)), "a heavy scene still shows progress");
+        // The picture is taken with what is here: the wait must not end on an older scene.
+        assert_eq!(rebuild_in(Some((start, ms(100))), start, start + ms(450)), None);
+    }
+
     #[test]
     fn a_picture_takes_no_time_from_the_other_steps_and_leaves_some_to_be_drawn() {
         let soft = Instant::now() + Duration::from_secs(2);
