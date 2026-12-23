@@ -742,6 +742,8 @@ def workspace_command(args, resources, read_only, waiting):
             workspace = open_index(False)
     if args.command == "serve":
         from .bridge import serve
+        from .supervisor import end_with_supervisor
+        end_with_supervisor()
         serve(workspace)
         return
     if args.command == "run":

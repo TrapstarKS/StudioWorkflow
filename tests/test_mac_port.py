@@ -8,6 +8,7 @@ import errno
 import hashlib
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from unittest.mock import patch
 import test_two_studios as windows_case
 from studioworkflow import (binaries, bridge_live, bridge_ports, bridge_recovery as recovery, bridge_repair,
                             mac_events, mac_process, mac_windows, mcp, play_guard, play_pool, play_process, playtest,
-                            studio, studio_lifecycle, studio_registry)
+                            studio, studio_lifecycle, studio_registry, supervisor)
 
 APP = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
 TITLE = "Game - Roblox Studio"
@@ -737,6 +738,58 @@ class PlayGuard(unittest.TestCase):
         self.guard.add(300)
         self.guard.remove(300)
         self.guard.close()
+
+
+class OrphanBridge(unittest.TestCase):
+    """A killed supervisor must not leave a bridge that holds the lock and that nobody supervises."""
+
+    def end(self, *, started_by, parents, group=900):
+        ended = threading.Event()
+        signals = mock.Mock(killpg=mock.Mock(side_effect=lambda *_: ended.set()),
+                            kill=mock.Mock(side_effect=lambda *_: ended.set()))
+        system = SimpleNamespace(name="posix", environ=started_by, getpid=lambda: 900, getpgrp=lambda: group,
+                                 getppid=mock.Mock(side_effect=parents), killpg=signals.killpg, kill=signals.kill)
+        with patch.object(supervisor, "os", system), patch.object(supervisor.time, "sleep"):
+            supervisor.end_with_supervisor()
+            ended.wait(2 if parents else 0.05)
+        self.assertEqual(started_by, {})  # nothing the bridge starts takes itself for a bridge
+        return signals.mock_calls
+
+    def test_it_ends_its_own_group_once_the_supervisor_is_gone(self):
+        ours = {supervisor.SUPERVISOR_PID: "500"}
+        self.assertEqual(self.end(started_by=dict(ours), parents=[500, 500, 1]), [mock.call.killpg(900, signal.SIGTERM)])
+        self.assertEqual(self.end(started_by=dict(ours), parents=[1]), [mock.call.killpg(900, signal.SIGTERM)])
+        # Without a group of its own, nothing else in that group is touched.
+        self.assertEqual(self.end(started_by=dict(ours), parents=[1], group=77), [mock.call.kill(900, signal.SIGTERM)])
+
+    def test_a_bridge_started_by_hand_follows_nobody(self):
+        self.assertEqual(self.end(started_by={}, parents=[]), [])
+
+
+@unittest.skipIf(os.name == "nt", "POSIX parents")
+class OrphanBridgeProcess(unittest.TestCase):
+    def test_killing_the_supervisor_ends_the_bridge(self):
+        bridge = "import time; from studioworkflow import supervisor; supervisor.end_with_supervisor(); time.sleep(60)"
+        host = ("import os, subprocess, sys, time\n"
+                "from studioworkflow import supervisor\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {bridge!r}], start_new_session=True,\n"
+                "                         env={**os.environ, supervisor.SUPERVISOR_PID: str(os.getpid())})\n"
+                "print(child.pid, flush=True)\n"
+                "time.sleep(60)\n")
+        root = Path(play_process.__file__).resolve().parents[1]
+        with subprocess.Popen([sys.executable, "-c", host], cwd=root, stdout=subprocess.PIPE) as server:
+            child = int(server.stdout.readline())
+            time.sleep(1.5)
+            os.kill(child, 0)
+            server.kill()
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(child, signal.SIGKILL)
+        self.fail("the bridge outlived its supervisor")
 
 
 @unittest.skipIf(os.name == "nt", "Windows uses a job object")
