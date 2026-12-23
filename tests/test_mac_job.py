@@ -245,7 +245,7 @@ class StagesTest(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         packages = {}
         for package, name in (("content-fonts.zip", "families\\Arial.json"), ("content-textures3.zip", "sky\\up.tex"),
-                              ("content-sky.zip", "sun.jpg"), ("unsafe", "..\\..\\..\\..\\up.tex")):
+                              ("content-sky.zip", "sun.jpg"), ("content-textures2.zip", "face.png"), ("unsafe", "..\\..\\..\\..\\up.tex")):
             with zipfile.ZipFile(data := io.BytesIO(), "w") as bundle:
                 bundle.writestr("\\families\\", "")  # as Roblox writes a folder
                 bundle.writestr(name, "{}")
@@ -274,8 +274,9 @@ class StagesTest(unittest.TestCase):
             self.assertNotIn("KIUSTUDIO_STUDIO_DIR", os.environ)
         self.assertEqual(list(folder.rglob("up.tex")), [])
         packages["content-textures3.zip"] = good
-        self.assertEqual(mac_check.studio_files(folder), "3 files from Roblox")
+        self.assertEqual(mac_check.studio_files(folder), "4 files from Roblox")
         self.assertTrue((folder / "studio/content/sky/sun.jpg").is_file())  # without it the whole sky is left out
+        self.assertTrue((folder / "studio/content/textures/face.png").is_file())  # of the default character
         self.assertTrue((folder / "studio/content/fonts/families/Arial.json").is_file())
         self.assertTrue((folder / "studio/PlatformContent/pc/textures/sky/up.tex").is_file())
         self.assertEqual(os.environ.pop("KIUSTUDIO_STUDIO_DIR"), str(folder / "studio"))
