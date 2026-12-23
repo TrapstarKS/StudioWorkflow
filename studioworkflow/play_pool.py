@@ -26,6 +26,7 @@ MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
 MAX_RESIDENT = 1024 << 20
 REAP_SECONDS = 120
+EXIT_SECONDS = 1  # what a folder still held may add to the end of the server
 FOLDERS = "sw-play-worker-", "sw-guest-assets-"
 LEFTOVER_SECONDS = 24 * 60 * 60  # far past the longest life of a worker
 RETRY_SECONDS = 15
@@ -368,8 +369,8 @@ def _take(key):
     return worker
 
 
-def _reap(close):
-    deadline, delay = time.monotonic() + REAP_SECONDS, 0.05
+def _reap(close, limit=REAP_SECONDS):
+    deadline, delay = time.monotonic() + limit, 0.05
     while time.monotonic() < deadline:
         time.sleep(delay)
         delay = min(delay * 2, 5)
@@ -387,6 +388,9 @@ def _finish(*closes):
         except (RuntimeError, OSError) as error:
             if isinstance(error, RuntimeError):
                 failure = failure or error
+            elif _closed:  # Windows holds the folder a moment longer, and no thread outlives the interpreter
+                _reap(close, EXIT_SECONDS)
+                continue
             with contextlib.suppress(RuntimeError):  # no thread starts once the interpreter is ending
                 threading.Thread(target=_reap, args=(close,), daemon=True, name="play_test reaper").start()
     return failure
