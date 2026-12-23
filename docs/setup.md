@@ -107,7 +107,7 @@ Setup reports encoder status on stderr. In MCP, inspect `status.encoder` from th
 
 1. `STUDIOWORKFLOW_FFMPEG` in the process environment. An unusable override, even an empty one, returns `invalid_override` and ends the search. Unset it to allow the next sources.
 2. Workspace `video.ffmpeg`. The resolved executable must be named `ffmpeg.exe` on Windows or `ffmpeg` on macOS. An unusable path sets `video_ffmpeg: "ignored"` and permits PATH discovery. Malformed configuration can also fail workspace validation.
-3. Trusted absolute PATH directories. If the search fails, expect `invalid_config` after an ignored workspace setting or `missing` otherwise.
+3. Trusted absolute PATH directories. On macOS also `/opt/homebrew/bin`, `/usr/local/bin` and `/opt/local/bin`, because apps start with a short PATH. If the search fails, expect `invalid_config` after an ignored workspace setting or `missing` otherwise.
 
 Check `source` even with `status: "found"`. Discovery leaves `libx264` null. Codec verification runs only for a requested recording.
 
