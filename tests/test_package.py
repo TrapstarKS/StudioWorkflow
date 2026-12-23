@@ -32,7 +32,7 @@ class LocalCiTest(unittest.TestCase):
         repo, copy = self.root / "repo", self.root / "copy"
         repo.mkdir()
         self.git("init", "-q")
-        (repo / "kept.txt").write_text("one")
+        (repo / "kept.txt").write_bytes(b"one\n")
         self.git("add", ".")
         self.git("commit", "-qm", "one")
         first = self.git("rev-parse", "HEAD")
@@ -43,7 +43,7 @@ class LocalCiTest(unittest.TestCase):
         (repo / "kept.txt").write_text("edited")
         with mock.patch.object(local_ci, "ROOT", repo):
             local_ci.clean_copy(second, copy)
-            self.assertEqual((copy / "kept.txt").read_text(), "one")
+            self.assertEqual((copy / "kept.txt").read_bytes(), b"one\n", "the release ships the commit's line endings")
             dated = (copy / "kept.txt").stat().st_mtime_ns
             (copy / "left over.txt").write_text("from the last run")
             local_ci.clean_copy(first, copy)

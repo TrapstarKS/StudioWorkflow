@@ -107,7 +107,9 @@ def clean_copy(commit, folder):
     """A clone that borrows this checkout's objects. Files that did not change keep their dates, so Cargo reuses work."""
     if not (folder / ".git").exists():
         folder.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(folder)], check=True)
+        # Git for Windows would turn the files into CRLF, and the release ships the bytes of the commit.
+        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", "-c", "core.autocrlf=false",
+                        str(ROOT), str(folder)], check=True)
     git("checkout", "-q", "--force", "--detach", commit, cwd=folder)
     git("clean", "-ffdxq", cwd=folder)
     if git("rev-parse", "HEAD", cwd=folder) != commit or git("status", "--porcelain", cwd=folder):

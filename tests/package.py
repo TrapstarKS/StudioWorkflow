@@ -161,17 +161,19 @@ def distributions(report, public):
             raise Refused(f"{name} changed after its test. Run local_ci.py again")
 
 
-def check(output, public):
+def check(commit, output, public):
     """The release contracts on the final bytes, which the suite skips when there is no package."""
+    source = local_ci.WORK / "source"
+    local_ci.clean_copy(commit, source)
     env = dict(os.environ, STUDIOWORKFLOW_TEST_WHEEL=str(next(public.glob("*.whl"))),
                STUDIOWORKFLOW_TEST_SDIST=str(next(public.glob("*.tar.gz"))))
     windows = output / "packages" / "windows-x64"
     if windows.is_dir():
         env["STUDIOWORKFLOW_TEST_WINDOWS_RELEASE"] = str(windows)
     result = output / "contracts.json"
-    subprocess.run([sys.executable, str(ROOT / "tests" / "run.py"), "test_release_130", "test_prepare_prebuilt",
+    subprocess.run([sys.executable, str(source / "tests" / "run.py"), "test_release_130", "test_prepare_prebuilt",
                     "test_prebuilt", "--report", str(result), "--memory", str(output / "memory.json")],
-                   cwd=ROOT, env=env, check=True)
+                   cwd=source, env=env, check=True)
     left_out = [name for name, (outcome, _) in json.loads(result.read_text(encoding="utf-8"))["tests"].items()
                 if outcome == "skipped" and name.startswith("test_release_130")]
     if left_out:
@@ -206,7 +208,7 @@ def main(argv=None):
                 raise Refused(f"The {manifest.target} package is not the one pinned in {PINS.name}. Run this with --pin")
         distributions(report, output / "public")
         public = output / "public"
-        check(output, public)
+        check(commit, output, public)
         lines = [f"{digest(path)}  {path.name}\n" for path in sorted(public.iterdir())]
         (public / "SHA256SUMS").write_text("".join(lines), encoding="ascii", newline="\n")
     except (Refused, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
