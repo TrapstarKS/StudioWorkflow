@@ -1753,17 +1753,17 @@ def launch_places(command):
 def studio_pids(place_id, title=None):
     """Read-only launch hints. A command line alone never authorizes a save or quit."""
     place_argument = re.compile(rf"\bplaceId[:\s]+{place_id}\b", re.I)
-    if os.name == "nt":
-        def matches(titles, command):
-            # The launch argument outlives a place switch, but it is useful during splash and login.
-            if title and any(t.endswith(" - Roblox Studio") for t in titles):
-                return title in titles
-            return bool(place_argument.search(command))
 
+    def matches(titles, command):
+        # The launch argument outlives a place switch, but it is useful during splash and login.
+        if title and any(t.endswith(PLACE_TITLE) for t in titles):
+            return title in titles
+        return bool(place_argument.search(command))
+
+    if os.name == "nt":
         return [pid for pid, titles, command in windows_studio_processes() if matches(titles, command)]
     windows = mac_studio_windows() if title else None
-    return [pid for pid, command in _mac_commands().items()
-            if (title in windows[pid] if windows and pid in windows else place_argument.search(command))]
+    return [pid for pid, command in _mac_commands().items() if matches((windows or {}).get(pid, ()), command)]
 
 
 def _mac_commands(*, names_only=False, timeout=4):

@@ -441,7 +441,7 @@ class StudioWindows(MacCase):
         self.trusted = self.enterContext(patch.object(mac_windows, "trusted", return_value=True))
         self.enterContext(patch.object(mac_windows, "windows", side_effect=self.windows))
         self.enterContext(patch.object(studio, "_mac_commands", side_effect=lambda **_: {
-            pid: APP for pid in self.lib.processes}))
+            pid: self.launched.get(pid, APP) for pid in self.lib.processes}))
         self.launched = {}
         self.enterContext(patch.object(mac_process, "command_line", side_effect=lambda pid: self.launched.get(pid, APP)))
         self.elsewhere = self.enterContext(patch.object(studio_registry, "place_of", return_value=None))
@@ -506,6 +506,19 @@ class StudioWindows(MacCase):
         self.lib.processes[40] = (APP, 300, {})
         del self.lib.processes[41]
         self.assertIn("not the Studio that reported this place", str(self.refused(self.CLIENT)))
+
+    def test_launch_hints_count_a_loading_studio_and_one_opened_by_hand(self):
+        loading = APP + " -protocolString roblox-studio:1+placeId:77"
+        self.launched = {40: loading}
+        for shown, expected in (([], [40]), ([mac_windows.Window("Roblox Studio", False)], [40]), (OSError("busy"), [40]),
+                                ([mac_windows.Window("Another - Roblox Studio", False)], [])):
+            self.shown[40] = shown
+            with self.subTest(shown=shown):
+                self.assertEqual(studio.studio_pids(77, TITLE), expected)
+        self.launched = {}
+        self.shown[40] = [mac_windows.Window(TITLE, False)]
+        self.assertEqual(studio.studio_pids(77, TITLE), [40])
+        self.assertEqual(studio.studio_pids(77), [])
 
     def test_the_menu_saves_only_the_identified_place(self):
         with patch.object(mac_windows, "press_menu_item", return_value=True) as press:
