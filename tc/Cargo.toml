@@ -63,10 +63,11 @@ strip = true
 panic = "unwind"
 
 # `--profile edit`: release code without the whole-program link, for edit cycles. Under thin LTO
-# every executable, test harnesses included, optimises all the dependencies again. Never ship it.
+# every executable, test harnesses included, optimises all the dependencies again, and `lto = false` still
+# does it between the units of each crate. Never ship it.
 [profile.edit]
 inherits = "release"
-lto = false
+lto = "off"
 incremental = true
 
 # The 4 units of release would recompile a quarter of the crate after a one-line edit.
