@@ -127,8 +127,8 @@ def _supported():
 
 def _studios():
     if sys.platform == "darwin":
-        # ucomm is the kernel process name, without arguments or environment.
-        listing = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ucomm="], capture_output=True,
+        # ucomm is the kernel process name, without arguments or environment. Without -a: only this user's.
+        listing = subprocess.run(["/bin/ps", "-xww", "-o", "pid=,ucomm="], capture_output=True,
                                  timeout=1, check=True)
         if not listing.stdout.strip() or listing.stderr:
             raise OSError("Cannot verify Studio process list")

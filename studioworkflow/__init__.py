@@ -1,7 +1,6 @@
 """Local source bridge for Roblox Studio."""
 
 from functools import lru_cache
-import hashlib
 from pathlib import Path
 
 __version__ = "1.7.2"
@@ -12,6 +11,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 @lru_cache(maxsize=1)
 def code_fingerprint() -> str:
     """Lets two installed copies tell whether they run the same code."""
+    import hashlib
     digest = hashlib.sha256()
     for path in sorted(PACKAGE_ROOT.rglob("*")):
         if path.suffix in (".py", ".luau", ".md") and "__pycache__" not in path.parts:

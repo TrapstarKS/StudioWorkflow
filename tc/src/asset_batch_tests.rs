@@ -1,4 +1,5 @@
 use super::*;
+use super::batch::{BEHIND, LastRow, Line};
 use kiu_mesh::fetch::{AssetFailure, AssetKey, AssetKind, AssetRequest, Priority};
 use std::fs;
 use std::path::PathBuf;
@@ -452,6 +453,50 @@ fn only_successful_grants_reset_the_service_limit_streak() {
     network.throttle(Duration::ZERO, soon()).unwrap();
     assert_eq!(fetch(&broker, &[1], soon()), [Ok(sound(1))]);
     assert_eq!(network.streak(), 0);
+}
+
+#[test]
+fn an_asset_that_becomes_visible_passes_the_others_of_its_batch() {
+    let home = Folder::new();
+    let mut broker = home.open(7, None, success);
+    broker.direct = true;
+    let broker = Arc::new(broker);
+    let source = direct::source(&broker);
+    let line = Line::default();
+    for id in 1..=5 {
+        broker.register(id);
+        line.push(id, None);
+    }
+    let next = || line.next(&broker.shown, || broker.gives_way()).map(|(id, _)| id);
+    assert_eq!(next(), Some(1));
+    source.hurry(request(4).key);
+    assert_eq!([next(), next()], [Some(4), Some(2)]);
+    drop(LastRow(&line));
+    assert_eq!([next(), next(), next()], [Some(3), Some(5), None]);
+}
+
+#[test]
+fn what_nobody_sees_leaves_the_downloads_to_a_picture_that_waits() {
+    let home = Folder::new();
+    let broker = home.open(7, None, success);
+    let flight = |id| Flight::new(&broker.flying, id);
+    let unseen: Vec<_> = (1..=BEHIND as u64).map(flight).collect();
+    assert!(!broker.gives_way(), "no picture waits");
+    broker.show(&[50]);
+    let seen = flight(50);
+    assert!(broker.gives_way());
+    let line = Line::default();
+    line.push(60, None);
+    std::thread::scope(|threads| {
+        let taken = threads.spawn(|| line.next(&broker.shown, || broker.gives_way()).map(|(id, _)| id));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!taken.is_finished());
+        drop(seen);
+        assert_eq!(taken.join().unwrap(), Some(60));
+    });
+    let _seen = flight(50);
+    drop(unseen);
+    assert!(!broker.gives_way(), "a few go beside it");
 }
 
 #[test]

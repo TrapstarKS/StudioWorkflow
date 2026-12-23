@@ -36,13 +36,13 @@ For several games, the experimental [shared Rust service](docs/setup.md#shared-b
 
 Both setup scripts look for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Require verified SHA-256 pins for the ZIP and all four executables. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. See [installation and repair](docs/setup.md#native-tools).
 
-[1.7.2 targets Windows x64](docs/release-1.7.2.md). Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. Use a separately qualified build on macOS. Only source builds of `tc/` need the private kiustudio repository.
+[1.7.2 targets Windows x64](docs/release-1.7.2.md). Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. 1.7.2 has no native package for it. Sync and Studio control need none. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Coordinate any MCP reload after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
 ## Install
 
-Use Git and Python 3.11 or newer on Windows or macOS. Install Roblox Studio for the Studio plugin. Local Play on a disposable file needs a compatible binary and a configured workspace, with no Studio session or Open Cloud key required.
+Use Git and Python 3.11 or newer on Windows, macOS or [Linux](docs/setup.md#linux). Install Roblox Studio for the Studio plugin. Studio has no Linux version: there, Play runs headless and files sync with a Studio on another computer. Local Play on a disposable file needs a compatible binary and a configured workspace, with no Studio session or Open Cloud key required.
 
 ### Let your agent do it
 
@@ -62,9 +62,9 @@ When you finish, tell me what I still have to do in Roblox Studio.
 
 ### Install steps for agents
 
-Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS). Replace `GAME_FOLDER` with the user's game folder.
+Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS and Linux). Replace `GAME_FOLDER` with the user's game folder.
 
-1. Check `git --version` and Python 3.11 or newer (`py -3 --version` on Windows, `python3 --version` on macOS). If one is missing, stop and tell the user what to install.
+1. Check `git --version` and Python 3.11 or newer (`py -3 --version` on Windows, `python3 --version` on macOS and Linux). If one is missing, stop and tell the user what to install.
 2. Ask the user for two things:
    - The game folder. A local folder for this game's files, one per game, outside OneDrive, iCloud and other synced folders. Setup creates it.
    - The places, as `alias=PLACE_ID`. The Place ID is the number in `roblox.com/games/<id>/...`, or what `print(game.PlaceId)` prints in Studio's command bar. It is not the Universe ID. An alias is a short lowercase name such as `lobby` or `arena`.
@@ -86,7 +86,7 @@ Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\py
    ```
 
    Replace the example mapping and repeat `--place` per place. Check `place_ids` and `port` in the final JSON. Quote the real folder and key file paths wherever you substitute them.
-5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
+5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. On macOS, `Skipping native tools` or `does not start` means that setup finished without them: continue, and tell the user that headless Play, syntax checks and place file queries are missing. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
 6. For a requested Claude Code plugin install, use the setup interpreter. The plugin brings the MCP server, the skill and the `/studioworkflow:setup` command.
 
    ```sh

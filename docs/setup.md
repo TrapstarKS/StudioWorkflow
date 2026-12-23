@@ -6,7 +6,7 @@ The [README](../README.md#install) has the short path. This page has the options
 
 ## What setup does
 
-Use a writable checkout with Git and Python 3.11+. `setup.sh` (macOS) and `setup.ps1` (Windows) create `.venv`, upgrade the Python package, check [native tools](#native-tools), then run `studioworkflow --root GAME_FOLDER init` with the remaining arguments. Run as the normal user. Use absolute, quoted paths for folders and file arguments, including spaces and Unicode. Keep platform security policies enabled. If local script execution is restricted, use the individual venv, pip, prebuilt and init steps with an approved interpreter.
+Use a writable checkout with Git and Python 3.11+. `setup.sh` (macOS and Linux) and `setup.ps1` (Windows) create `.venv`, upgrade the Python package, check [native tools](#native-tools), then run `studioworkflow --root GAME_FOLDER init` with the remaining arguments. Run as the normal user. Use absolute, quoted paths for folders and file arguments, including spaces and Unicode. Keep platform security policies enabled. If local script execution is restricted, use the individual venv, pip, prebuilt and init steps with an approved interpreter.
 
 ```sh
 sh setup.sh "$HOME/Roblox/My Game" --place lobby=123456 --place arena=987654 --agent both
@@ -64,6 +64,7 @@ Both scripts verify or download the native tools inside the setup venv before pi
 | Windows x64 | For 1.7.2 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
 | macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet: see [Install on a Mac](mac.md). |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
+| Linux x64 | Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). No pin yet. See [Linux](#linux). |
 
 A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.7.2.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
@@ -80,9 +81,23 @@ From the checkout, choose one command. With a matching published pin the first r
 
 ### macOS tools
 
-Run `.venv/bin/python -I -m studioworkflow.prebuilt` to check availability. With no published pin, use the local qualification procedure below for a trusted native build.
+Run `.venv/bin/python -I -m studioworkflow.prebuilt` to check availability. After installing them, setup starts each tool once. When macOS refuses one, setup prints the reason, leaves the whole package out and goes on: sync and Studio control work without it. A later run tries again. With no published pin, use the local qualification procedure below for a trusted native build.
 
 Mac tools must be native executables on a volume that permits execution. The installer sets mode `0755`. For permission failures check the selected architecture, execute access and OS approval. Obtain trusted artifacts through the normal platform approval process. Do not disable security controls.
+
+### Linux
+
+Install Git, Python 3.11 or newer and its `venv` module (`sudo apt-get install git python3-venv` on Debian and Ubuntu), then run `setup.sh` as your normal user. Nothing else needs administrator rights.
+
+```sh
+sh setup.sh "$HOME/Roblox/My Game" --place lobby=123456 --agent both --startup
+```
+
+- **No Studio.** Roblox Studio has no Linux version. `play_test`, search, `check_syntax` and `rbxl_query` work on local files. `connect` does not: the observer signs in with the session that Studio keeps on the same computer.
+- **Native tools.** `play_test`, `check_syntax` and `rbxl_query` come in the Linux package of a release. When your version has none, setup says so and installs the rest: sync and search work, and maintainers can [build the tools](prebuilt.md#build-for-linux).
+- **Sync with a Studio on another computer.** Setup writes the plugin to `~/.local/share/studioworkflow/plugins`. Copy that file to the plugins folder of the Windows or macOS computer that has Studio, and keep it private: it holds the key of this game folder. On that computer, forward the port that setup printed with `ssh -N -L PORT:127.0.0.1:PORT USER@LINUX_HOST`, then reopen Studio. The bridge listens only on the Linux computer itself, so nothing is exposed to the network.
+- **Pictures.** A Play without `capture` needs nothing more. A picture needs the Vulkan loader and a driver, and no graphics card: Mesa's software driver draws it on the CPU. On Debian and Ubuntu run `sudo apt-get install libvulkan1 mesa-vulkan-drivers`. Setup names the packages for your distribution under `pictures` when they are missing.
+- **Login startup.** `--startup` writes `~/.config/systemd/user/studioworkflow-<id>.service`, starts it and enables it for your user. When setup runs in a terminal with no desktop session, such as SSH, it also asks systemd to keep your services after logout (`loginctl enable-linger`). If your system refuses, `startup_note` gives the command to run. `uninstall` removes the service, and the last one restores that setting. Without a systemd user session, as in most containers, setup starts the bridge in the background and says that it will not start at login.
 
 ### Qualify an offline package
 
@@ -95,7 +110,7 @@ Clear executable overrides and set aside any workspace Play copy you own before 
 ### Repair and selection
 
 - On a checksum, format or target error, stop. Obtain the correct archive from a trusted source. Never change the pin to match a download. If the installed folder is damaged, close the affected tools and move only the identified directory aside before retrying. Repeat the original setup if `init` did not run.
-- For plugin-only setup, set `$env:STUDIOWORKFLOW_SKIP_BINARIES = "1"` in PowerShell or prefix `sh setup.sh` with `STUDIOWORKFLOW_SKIP_BINARIES=1` on macOS. In PowerShell, restore normal behavior with `Remove-Item Env:STUDIOWORKFLOW_SKIP_BINARIES`. Skipping leaves existing binaries available.
+- For plugin-only setup, set `$env:STUDIOWORKFLOW_SKIP_BINARIES = "1"` in PowerShell or prefix `sh setup.sh` with `STUDIOWORKFLOW_SKIP_BINARIES=1` on macOS and Linux. In PowerShell, restore normal behavior with `Remove-Item Env:STUDIOWORKFLOW_SKIP_BINARIES`. Skipping leaves existing binaries available.
 - Use [binary selection](mcp.md#binaries) to check overrides, staged Play builds and packaged tools before assuming a rebuild is in use. Restart the MCP client after a change. If a requested report is missing, check the selected executable and obtain a compatible build. Reinstalling the same older ZIP cannot add a feature.
 - A public Rust build can supply the two offline tools. Building `tc/` needs authorized private engine access. Neither build is required for plugin sync.
 
@@ -106,7 +121,7 @@ With the owner's approval, add a top-level `video` entry to the existing `studio
 Setup reports encoder status on stderr. In MCP, inspect `status.encoder` from the launcher that will record. Discovery checks these sources in order.
 
 1. `STUDIOWORKFLOW_FFMPEG` in the process environment. An unusable override, even an empty one, returns `invalid_override` and ends the search. Unset it to allow the next sources.
-2. Workspace `video.ffmpeg`. The resolved executable must be named `ffmpeg.exe` on Windows or `ffmpeg` on macOS. An unusable path sets `video_ffmpeg: "ignored"` and permits PATH discovery. Malformed configuration can also fail workspace validation.
+2. Workspace `video.ffmpeg`. The resolved executable must be named `ffmpeg.exe` on Windows or `ffmpeg` elsewhere. An unusable path sets `video_ffmpeg: "ignored"` and permits PATH discovery. Malformed configuration can also fail workspace validation.
 3. Trusted absolute PATH directories. On macOS also `/opt/homebrew/bin`, `/usr/local/bin` and `/opt/local/bin`, because apps start with a short PATH. If the search fails, expect `invalid_config` after an ignored workspace setting or `missing` otherwise.
 
 Check `source` even with `status: "found"`. Discovery leaves `libx264` null. Codec verification runs only for a requested recording.
@@ -168,6 +183,8 @@ studioworkflow --root GAME_FOLDER init --place lobby=123456 --no-auto-sync --deb
 ```
 
 Each installation gets a plugin with its own name. Different games use separate folders, ports and plugins. Keep one bridge in charge of a place on each computer: a second observer for the same place is rejected.
+
+On Windows the bridge and the MCP server run a little above normal priority, so a busy PC does not hold a saved script or a call. What they start runs at normal priority, and a bridge started below normal stays there.
 
 Setup looks at the other StudioWorkflow plugins in the plugins folder, the older plugin format included. It refuses a Place ID or an explicitly chosen port that another installation already uses, even when that bridge is stopped. Automatic port selection avoids them. To clear a conflict, uninstall the other installation through its own game folder.
 

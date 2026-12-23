@@ -20,10 +20,11 @@ const LOCKS: usize = 256;
 pub(super) const BUSY: &str = "asset_auth: busy private cache slot";
 // (largest payload, slots), for the 16384 assets one place may name. Slot counts are multiples of
 // LOCKS, so every probe of a key shares its lock. A file is as large as its payload, so the bound
-// (about 10.6 GiB if every slot were full) is far above what a place uses.
+// (about 16.6 GiB if every slot were full) is far above DISK_BYTES, which trims the folder. A place
+// with dozens of large files needs the room: one that finds none of its slots free is downloaded each time.
 const TIERS: [(usize, usize); 6] = [
     (16 * 1024, 8192), (64 * 1024, 8192), (256 * 1024, 8192),
-    (1024 * 1024, 2048), (MAX_BYTES, 512), (LARGE_BYTES, 256),
+    (1024 * 1024, 2048), (MAX_BYTES, 1024), (LARGE_BYTES, 512),
 ];
 // v1 keyed entries by file path and CDN host, and is left untouched.
 const FOLDER: &str = "private-play-assets-v2";
@@ -675,6 +676,38 @@ mod tests {
     }
 
     #[test]
+    fn large_assets_that_share_a_lock_are_all_kept_and_an_older_slot_is_still_read() {
+        let (root, cache) = fixture();
+        let index = |id| {
+            let key = cache.key(id, Kind::Sound, "a");
+            usize::from(u16::from_le_bytes([key.as_bytes()[0], key.as_bytes()[1]]))
+        };
+        let ids: Vec<u64> = (1..).filter(|&id| index(id) % LOCKS == index(1) % LOCKS).take(4).collect();
+        let mut large = DATA.to_vec();
+        large.resize(1024 * 1024 + 1, 0);
+        let until = Instant::now() + Duration::from_secs(20);
+        for &id in &ids {
+            assert!(!cache.content(id, Kind::Sound, "a", until, || Ok(large.clone())).unwrap().1);
+        }
+        for &id in &ids {
+            assert!(cache.content(id, Kind::Sound, "a", until, || unreachable!()).unwrap().1);
+        }
+        // There were 512 of these slots.
+        let folder = cache.dir.as_ref().unwrap().path.clone();
+        let old = folder.join(format!("4-{:04x}.bin", index(1) % 512));
+        let known = held(&cache.known).get(cache.key(1, Kind::Sound, "a").as_bytes()).copied().unwrap();
+        let now = folder.join(format!("4-{:04x}.bin", known.1));
+        if now != old {
+            fs::rename(now, old).unwrap();
+        }
+        drop(cache);
+        let reader = Cache::new(&root.join("local.rbxl"), 11, None).unwrap();
+        assert!(reader.content(1, Kind::Sound, "a", until, || unreachable!()).unwrap().1);
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn five_concurrent_readers_publish_one_successful_download() {
         let (root, cache) = fixture();
         let file = root.join("local.rbxl");
@@ -737,6 +770,33 @@ mod tests {
         assert_eq!(alone.len(), TRANSFERS);
         drop((alone, first, second));
         assert!(private(&home.join("absent")).is_none(), "without a home the limit is the process's own");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_ends_leaves_its_slot_to_one_that_waits_in_the_same_game() {
+        let home = crate::scratch().unwrap();
+        #[cfg(unix)]
+        let home = home.canonicalize().unwrap();
+        let open = || broker::Transfers::new(Some(Arc::new(private(&home).unwrap())));
+        let (game, other) = (open(), open());
+        let brief = || Instant::now() + Duration::from_millis(60);
+        let free = || Instant::now() + Duration::from_secs(10);
+        let mut taken: Vec<_> = (0..TRANSFERS).map(|_| game.acquire(free()).unwrap()).collect();
+        // Many wait at once, and each gets one as they come back.
+        std::thread::scope(|threads| {
+            let waiting: Vec<_> = (0..12).map(|_| threads.spawn(|| game.acquire(free()).map(drop))).collect();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(waiting.iter().all(|thread| !thread.is_finished()));
+            taken.truncate(TRANSFERS - 2);
+            assert!(waiting.into_iter().all(|thread| thread.join().unwrap().is_ok()));
+        });
+        // Those that gave up, or are done, hold nothing back from the other game.
+        let rest: Vec<_> = (0..2).map(|_| other.acquire(free()).unwrap()).collect();
+        assert!(game.acquire(brief()).is_err() && other.acquire(brief()).is_err());
+        drop(taken);
+        let all: Vec<_> = (2..TRANSFERS).map(|_| other.acquire(free()).unwrap()).collect();
+        drop((rest, all, game, other));
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -814,7 +874,7 @@ mod tests {
 
     #[test]
     fn every_slot_count_keeps_the_probes_of_a_key_under_one_lock() {
-        assert_eq!(TIERS[5], (16 * 1024 * 1024, LOCKS));
+        assert_eq!(TIERS[5], (16 * 1024 * 1024, 2 * LOCKS));
         assert!(TIERS[..5].iter().all(|&(limit, _)| limit <= MAX_BYTES));
         for (limit, count) in TIERS {
             assert!(count % LOCKS == 0 && count <= usize::from(u16::MAX) + 1 && limit <= LARGE_BYTES);

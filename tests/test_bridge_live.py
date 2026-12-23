@@ -548,6 +548,7 @@ class Folders(LiveCase):
         self.assertTrue(watch.start())
         self.addCleanup(time.sleep, 1.2)  # the handles close before the folder is removed
         self.addCleanup(watch.stopped.set)
+        self.assertTrue(wake.wait(30))  # set once the folders are watched
         time.sleep(0.2)
         wake.clear()
         self.local("return 2\n")
@@ -619,6 +620,25 @@ class Routes(LiveCase):
         self.http("/heartbeat", self.request(epoch=3, mode="Play"))
         self.assertLess(time.monotonic() - started, 0.9)
         self.assertTrue(waiting()[0]["timed_out"])
+
+    def test_only_the_heartbeat_that_finds_studio_away_starts_a_scan(self):
+        self.open()
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = bridge.make_server(self.ws, self.ws.maintenance_wake)
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        for live, route, wakes in ((False, "/heartbeat", True), (True, "/heartbeat", False), (True, "/changes", True)):
+            with self.subTest(live=live, route=route):
+                self.ws.scans_live = live
+                self.ws.maintenance_wake.clear()
+                self.http(route, self.request())
+                self.assertEqual(self.ws.maintenance_wake.is_set(), wakes)
+
+    def test_a_scan_pauses_for_as_long_as_it_costs(self):
+        self.assertEqual(bridge.scan_pause(0.01), 0.04)
+        self.assertEqual(bridge.scan_pause(9), bridge.SCAN_PAUSE_SECONDS)
 
     def test_wake_starts_a_scan(self):
         self.ws.maintenance_wake.clear()

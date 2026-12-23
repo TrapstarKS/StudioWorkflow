@@ -4,6 +4,7 @@ include core/Cargo.toml core/Cargo.lock core/README.md
 recursive-include core/src *.rs *.py *.sql
 include tc/Cargo.toml tc/Cargo.lock tc/src/*.rs tc/src/bin/play_test.rs
 include tc/src/replication/*.rs tc/src/replication/bridge.luau
+include tc/linux/asound.c tc/linux/build.py
 
 # Native integration scenarios. Cargo tests also embed api_parity/scheduler.luau.
 include tests/fixtures/api_parity/compare.py tests/fixtures/api_parity/*.luau

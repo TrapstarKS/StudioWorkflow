@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path
-import plistlib
 import re
 import secrets
 import socket
@@ -21,10 +20,9 @@ import time
 from types import SimpleNamespace
 import uuid
 import xml.etree.ElementTree as ET
-import zipfile
 import zlib
 
-from . import bridge_ports
+from . import bridge_ports, linux
 from .bridge import Workspace, atomic_write, lock_file, read_text
 from .bridge_ports import bind_failure, preflight, windows_port
 from .config import CONFIG_NAME, read_config, validate_config, validate_places
@@ -89,6 +87,9 @@ def plugin_directory():
             raise ValueError("LOCALAPPDATA is unavailable; provide --plugins-dir")
         settings = Path(local_data) / "Roblox/GlobalSettings_13.xml"
         fallback = Path(local_data) / "Roblox/Plugins"
+    elif sys.platform == "linux":
+        # No Studio reads this folder. It keeps the port and Place ID of each installation apart, as on other systems.
+        return linux.data_directory() / "plugins"
     else:
         raise ValueError("Studio plugin discovery supports macOS and Windows; provide --plugins-dir")
     if settings.exists():
@@ -591,7 +592,9 @@ def _startup_path(workspace):
         return Path.home() / "Library/LaunchAgents" / f"local.studioworkflow.{identity}.plist"
     if sys.platform == "win32":
         return _windows_startup_folder() / f"StudioWorkflow-{identity}.vbs"
-    raise ValueError("Login startup supports macOS and Windows")
+    if sys.platform == "linux":
+        return linux.unit_path(identity)
+    raise ValueError("Login startup supports Windows, macOS and Linux")
 
 
 def _vbs_string(value):
@@ -619,14 +622,20 @@ MAC_KEEP_ALIVE = {"SuccessfulExit": False}
 def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive=MAC_KEEP_ALIVE):
     arguments = [executable or sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
     if sys.platform == "darwin":
+        import plistlib
         return plistlib.dumps({
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
             "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
             "RunAtLoad": True, "KeepAlive": keep_alive, "ThrottleInterval": 10,
+            # Without it launchd slows the CPU and the disk of the bridge down. True is the file of 1.7.2 and older.
+            **({} if keep_alive is True else {"ProcessType": "Interactive"}),
             "EnvironmentVariables": {"PYTHONPATH": module_environment()["PYTHONPATH"], "PYTHONUNBUFFERED": "1"},
             "StandardOutPath": str(workspace.state / "launcher.log"),
             "StandardErrorPath": str(workspace.state / "launcher-error.log"),
         }).decode("utf-8")
+    if sys.platform == "linux":
+        return linux.unit_source(workspace.root, arguments, {
+            "PYTHONPATH": str(python_path or PACKAGE_ROOT.parent), "PYTHONUNBUFFERED": "1"})
     command = subprocess.list2cmdline(arguments)
     return ("Set shell = CreateObject(\"WScript.Shell\")\n"
             f"shell.CurrentDirectory = {_vbs_string(workspace.root)}\n"
@@ -672,6 +681,8 @@ def _launcher_module(workspace, record, text):
         venv = Path(executable).parent.parent
         if venv.name == ".venv" and Path(executable).parent.name.lower() == "scripts":
             paths.extend([venv.parent, venv / "Lib/site-packages"])
+        elif venv.name == ".venv" and sys.platform == "linux":
+            paths.extend([venv.parent, *venv.glob("lib/python3.*/site-packages")])
         for module in paths:
             if not module.is_absolute():
                 continue
@@ -761,6 +772,22 @@ def _startup_plan(workspace, *, refresh=False):
     return destination, changes, expected
 
 
+def _unloaded(service):
+    """Take a service out of launchd. False when it stays there. bootout answers 36, or 3 once the service is gone,
+    while the supervisor still closes the bridge."""
+    def loaded():
+        return subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+    if not loaded():
+        return True
+    answer = subprocess.run(["launchctl", "bootout", service], capture_output=True)
+    deadline = time.monotonic() + (30 if answer.returncode in (0, 3, 36) else 0)
+    while loaded():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def install_startup(workspace, *, before_launch=None, after_launch=None):
     destination, changes, expected = _startup_plan(workspace, refresh=before_launch is not None)
 
@@ -774,12 +801,8 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
         if sys.platform == "darwin":
             domain = f"gui/{os.getuid()}"
             service = domain + f"/local.studioworkflow.{workspace.config['installation_id']}"
-            if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+            if not _unloaded(service):
                 subprocess.run(["launchctl", "bootout", service], check=True)
-                deadline = time.monotonic() + 10
-                while (subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
-                       and time.monotonic() < deadline):
-                    time.sleep(0.2)
             for delay in (0.5, 2, None):
                 loaded = subprocess.run(["launchctl", "bootstrap", domain, str(destination)])
                 # 5 and 37: launchd is still removing the previous copy of this service.
@@ -788,11 +811,17 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
                 time.sleep(delay)
             if loaded.returncode:
                 raise subprocess.CalledProcessError(loaded.returncode, "launchctl bootstrap")
+        elif sys.platform == "linux":
+            if not before_launch:
+                _stop_supervisor(workspace)
+            linux.activate(destination, fresh=expected[destination] is None)
         else:
             subprocess.run(["wscript.exe", "//B", str(destination)], check=True, timeout=10)
         if after_launch:
             after_launch()
     _write_transaction(changes, after=activate, expected=expected)
+    if sys.platform == "linux":
+        linux.outlive_logout()
     return destination
 
 
@@ -810,8 +839,10 @@ def remove_startup(workspace):
     request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="uninstall")
     if sys.platform == "darwin":
         service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
-        if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+        if not _unloaded(service):
             subprocess.run(["launchctl", "bootout", service], check=True)
+    elif sys.platform == "linux":
+        linux.deactivate(destination)
     destination.unlink(missing_ok=True)
     for name in ("startup", "startup_platform", "startup_sha256"):
         record.pop(name, None)
@@ -1076,6 +1107,19 @@ def _supervisor_running(workspace):
     return False
 
 
+def _stop_supervisor(workspace, timeout=50):
+    """A service that finds another supervisor running exits at once and stays stopped."""
+    from .supervisor import request_stop
+    if not _supervisor_running(workspace):
+        return
+    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+    deadline = time.monotonic() + timeout
+    while _supervisor_running(workspace):
+        if time.monotonic() >= deadline:
+            raise ValueError("The running bridge did not stop. Run studioworkflow stop, then init --startup again")
+        time.sleep(0.2)
+
+
 def _start_direct(workspace):
     flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
     command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
@@ -1230,6 +1274,7 @@ def binary_update_plan(root):
 
 def update_binaries(root) -> dict:
     """Native-only repair. The MCP caller must require binaries=true and confirm=true."""
+    import zipfile
     from . import binaries, bridge_repair, prebuilt
     try:
         archive = prebuilt.configured_archive()

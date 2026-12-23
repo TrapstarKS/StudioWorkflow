@@ -485,6 +485,7 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(execute.call_args.args[0][:2], ["launchctl", "bootstrap"])
             # A crash restarts the supervisor. A stop request ends it with exit code 0 and must hold.
             self.assertEqual((definition["RunAtLoad"], definition["KeepAlive"]), (True, {"SuccessfulExit": False}))
+            self.assertEqual(definition["ProcessType"], "Interactive")
             installation.remove_startup(workspace)
             self.assertFalse(path.exists())
         self.assertTrue(plugin.exists())
@@ -504,6 +505,24 @@ class InstallationTests(unittest.TestCase):
                 patch.object(installation.time, "sleep"):
             installation.install_startup(workspace)
         self.assertEqual(commands, ["print", "bootout", "print", "print", "bootstrap"])
+
+    def test_macos_bootout_waits_while_the_supervisor_still_closes_the_bridge(self):
+        service = "gui/501/local.studioworkflow.x"
+        for answer, loaded, removed in ((36, [0, 0, 0, 1], True), (3, [0, 1], True), (0, [1], True),
+                                        (5, [0, 0], False), (36, [0] * 400, False)):
+            clock, tried, printed = [0.0], [], iter(loaded)
+
+            def launchctl(arguments, **options):
+                tried.append(arguments[1])
+                return SimpleNamespace(returncode=next(printed) if arguments[1] == "print" else answer)
+
+            with self.subTest(answer=answer, loaded=len(loaded)), \
+                    patch.object(installation.subprocess, "run", side_effect=launchctl), \
+                    patch.object(installation.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(installation.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                self.assertIs(installation._unloaded(service), removed)
+                self.assertEqual(tried.count("bootout"), int(loaded[0] == 0))
+                self.assertLess(clock[0], 31)
 
     def test_macos_bootstrap_is_repeated_only_while_launchd_removes_the_old_service(self):
         workspace, _ = self.configure()
@@ -552,7 +571,8 @@ class InstallationTests(unittest.TestCase):
                 patch.object(installation.subprocess, "run", side_effect=launchctl):
             with patch.object(installation, "_launcher_source", older):
                 path = installation.install_startup(workspace)
-            self.assertIs(plistlib.loads(path.read_bytes())["KeepAlive"], True)
+            released = plistlib.loads(path.read_bytes())
+            self.assertEqual((released["KeepAlive"], "ProcessType" in released), (True, False))
             status = installation.startup_status(workspace)
             self.assertEqual(status["python_path"], str(installation.PACKAGE_ROOT.parent))
             self.assertIn("different", status["warning"])

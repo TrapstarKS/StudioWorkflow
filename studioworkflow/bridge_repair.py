@@ -1,4 +1,4 @@
-"""Repair only the effective, user-local Play copy from a verified package, on Windows and macOS."""
+"""Repair only the effective, user-local Play copy from a verified package."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 
-from . import binaries, mac_process, prebuilt
+from . import binaries, linux, mac_process, prebuilt
 from .bridge import is_link, lock_file
 from .bridge_ports import _file_identity, _matches_descriptor
 from .bridge_recovery import windows_pids
@@ -118,11 +118,15 @@ def _copy(path, folder, suffix, expected):
 
 
 def _idle():
-    mac = sys.platform == "darwin"
-    if os.name != "nt" and not mac:
-        raise ValueError("Automatic repair requires process verification, on Windows or macOS")
+    if os.name != "nt" and sys.platform not in ("darwin", "linux"):
+        raise ValueError("Automatic repair cannot list the processes of this system")
     try:
-        pids = set(mac_process.named_pids("play_test")) if mac else windows_pids("play_test.exe")
+        if sys.platform == "darwin":
+            pids = set(mac_process.named_pids("play_test"))
+        elif sys.platform == "linux":
+            pids = linux.named_pids("play_test")
+        else:
+            pids = windows_pids("play_test.exe")
         if not isinstance(pids, set):
             raise InUse("Cannot verify Play process state")
         if pids:

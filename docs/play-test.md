@@ -74,7 +74,7 @@ With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,3
 
 Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. An ordinary file stays isolated by absolute path, even when its name resembles a downloaded save. A cache hit never grants access. Each new run must authorize saved references again. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
 
-Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. The workspace broker coordinates up to eight concurrent transfers and a shared HTTP 429 pause even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
+Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. All Plays of one computer share up to 64 concurrent transfers. The jobs of a workspace also share an HTTP 429 pause, even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
 
 | Evidence | Interpretation |
 | --- | --- |
@@ -92,7 +92,7 @@ When present, `hints` can point to failed authorization, unsupported `Script.Sou
 
 ### Run from the command line
 
-With the intended venv active on Windows or macOS, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
+With the intended venv active, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
 
 ```sh
 studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --seconds 3
@@ -110,7 +110,7 @@ Check that the loaded `seed_assets` and `play_test` schemas and native tool impl
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216}
 ```
 
-Then request one frame with `play_test` on a GPU-capable host. Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
+Then request one frame with `play_test` on a GPU-capable host. Linux needs no graphics card, only [the Vulkan packages](setup.md#linux). Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
 
 ```json
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216,"mode":"play","steps":[{"capture":{"wait_assets":5}}]}

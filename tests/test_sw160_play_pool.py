@@ -156,7 +156,7 @@ class PoolContracts(unittest.TestCase):
 
     def test_silent_studio_binary_is_skipped_until_replaced(self):
         with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
-                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_process, "_windows_job"), mock.patch.object(play_process, "own_group"), \
                 mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
                 mock.patch.object(subprocess, "Popen") as launch, \
                 mock.patch.object(play_pool._Worker, "exchange", side_effect=subprocess.TimeoutExpired("play_test", 2)):
@@ -172,7 +172,7 @@ class PoolContracts(unittest.TestCase):
 
     def test_slow_start_expires_after_ten_minutes_but_an_old_protocol_does_not(self):
         with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
-                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_process, "_windows_job"), mock.patch.object(play_process, "own_group"), \
                 mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
                 mock.patch.object(subprocess, "Popen") as launch, \
                 mock.patch.object(play_pool.time, "monotonic", return_value=50) as clock, \

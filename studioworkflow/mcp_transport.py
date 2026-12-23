@@ -1,7 +1,6 @@
 """Keep the client's stdio open across worker exits. Never replay an ambiguous write."""
 
 import contextlib
-import hashlib
 import json
 import os
 import queue
@@ -9,7 +8,9 @@ import subprocess
 import sys
 import threading
 
+from . import mcp_tools
 from .mcp_tools import canonical
+from .turns import ask_for_turns
 
 
 MAX_LINE = 8 * 1024 * 1024
@@ -26,6 +27,7 @@ class Cancellations(set):
     @staticmethod
     def key(identifier):
         if isinstance(identifier, str) and len(identifier) > 256:
+            import hashlib
             return hashlib.sha256(identifier.encode("utf-8", "surrogatepass")).digest()
         return identifier
 
@@ -96,7 +98,11 @@ def error_reply(identifier, safe, *, busy=False):
 
 class Proxy:
     def __init__(self, root, write):
-        self.command = [sys.executable, "-m", "studioworkflow.mcp", "--worker"]
+        self.command, self.environment = [sys.executable, "-m", "studioworkflow.mcp", "--worker"], None
+        real = getattr(sys, "_base_executable", None)
+        if os.name == "nt" and real and sys.prefix != sys.base_prefix:
+            # python.exe of a venv only starts the real one with this variable, and stays as one more process.
+            self.command[0], self.environment = real, dict(os.environ, __PYVENV_LAUNCHER__=sys.executable)
         if root is not None:
             self.command.extend(["--root", str(root)])
         self.write = write
@@ -107,7 +113,7 @@ class Proxy:
         self.retained = 0
 
     def start(self):
-        self.worker = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.worker = subprocess.Popen(self.command, env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         threading.Thread(target=relay, args=(self.worker.stdout, self.events, self.worker), daemon=True).start()
 
@@ -205,6 +211,18 @@ class Proxy:
                         self.write(msg)
         finally:
             self.retire()
+
+
+def options(arguments):
+    """--root, and --tools for this process and for its worker."""
+    if "--tools" in arguments:
+        os.environ[mcp_tools.LIST] = arguments[arguments.index("--tools") + 1]
+    return arguments[arguments.index("--root") + 1] if "--root" in arguments else None
+
+
+def main(argv=None):
+    ask_for_turns()
+    serve(options(list(sys.argv[1:] if argv is None else argv)))
 
 
 def serve(root):

@@ -2881,6 +2881,7 @@ name = "studioworkflow-tc"
 version = "1.7.2"
 dependencies = [
  "blake3",
+ "crc32fast",
  "egui",
  "egui-wgpu",
  "glam 0.34.3",

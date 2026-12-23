@@ -327,6 +327,8 @@ studioworkflow --root "WORKSPACE" rebase --place demo --path ReplicatedStorage/I
 
 Start without `keep`. If a replacement instance has the same text, verify its identity and ownership independently. Never rebind based on a matching hash alone. For a reviewed choice of one whole version, MCP accepts `"keep":"local"` or `"keep":"studio"`. The corresponding CLI switch is `--keep local` or `--keep studio`.
 
+**Studio left without saving the place.** When a place opens again with the text from before an edit that Studio had taken, the file keeps the edit. After a crash the edit is sent again by itself. When Studio was closed normally, or the place uses the Team Create observer, the file is reported in `sync_issues` and waits: `apply` sends the edit again and `rebase` with `keep=studio` takes the older text of the place. A text that the place never had before counts as a change made in Studio, and the file follows it.
+
 1. Read `changes --place lobby` and inspect the affected local file plus observed `Source/`. A failed write leaves local work intact.
 2. Run `rebase --place lobby --path PATH` while the observer is ready. A clean merge updates `Files/`, advances the base and holds the file. Inspect the result, then `apply`.
 3. If `rebase` returns `conflict`, open its private conflict JSON. It contains base/local/Studio versions and may contain a proposal with markers. Resolve the source deliberately. Never send conflict markers as an automatic retry.

@@ -41,6 +41,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/observer.luau` | The Studio plugin: observes scripts and writes them with editor-aware compare-and-swap. Setup injects the configuration into a local XML plugin |
 | `studioworkflow/mcp.py`, `studio_session.py` | The stdio MCP server and the Studio proxy's session, Play state and DataModel checks |
 | `studioworkflow/mcp_transport.py`, `mcp_health.py`, `mcp_jobs.py`, `studio_lifecycle.py` | Worker recovery, diagnostics, process-local job handles and per-place operation locks |
+| `studioworkflow/turns.py` | Windows priority of the bridge and of the MCP processes, and of the threads nobody waits for |
 | `studioworkflow/mcp_lanes.py` | Which tool calls run side by side. A new tool that only reads goes in its lists. Any other tool keeps the order of its project |
 | `studioworkflow/mcp_tools.py` | The short tool list. A new tool or action in `mcp.TOOLS` also needs an action here, and a test says so. Calls are turned into the longer names before anything else looks at them |
 | `studioworkflow/mcp_route.py`, `studio_instances.luau` | One instance call for any state of the place. A read may fall to the next source. A write picks its editor before it leaves and never changes it. The Luau file answers inside Studio in the observer's shape, so a change to `tc/src/api.rs` needs the same change there |
@@ -73,6 +74,10 @@ The core uses only the Python standard library. Build tools are packaging depend
 A few things that are easy to break:
 
 - `serve()` calls `Workspace.pool_connections()` to reuse idle SQLite connections. A pooled workspace keeps the index and its WAL open, so call `close()` before deleting it, and fetch rows inside the `connect()` block.
+- The client waits for two Python starts before its first answer. `mcp.py` without `--worker` only relays, and leaves before the other imports. Import what a single tool uses inside that tool. `tests/test_mcp_start.py` lists the modules that must stay out.
+- A save waits for the maintenance thread. Its scan looks only at files that changed and at places with a live session, and the bridge never creates a thread for one request: with every core busy that alone can take a second.
+- That thread also runs once a second with nothing to do. Any query in it needs an index (each `operations` row holds two whole sources, and `events` is never pruned) and any comparison of the file lists must end at identity.
+- The first inventory of a session can show a text older than the last edit Studio took: it left without saving the place. `_edit_never_saved` tells that from a change made in Studio, and only then does the file keep its text.
 - `connect(durable=False)` is only for what the observer reports. Handing out an operation or a package export, copies into `Files/` and user actions keep the full disk sync.
 - The plugin's 15-second inventory only compares scripts with what the bridge acknowledged, and yields after `INVENTORY_SLICE_SECONDS` of work. A lookup shared within one pass must not outlive it.
 - Use bounded waits and backoff for MCP. Preserve process birth and executable checks, including `mac_process.py`. A failed inspection cannot prove exit. A lost save response cannot justify another save or reconnect.
@@ -148,6 +153,8 @@ To build `tc/` with a local engine checkout, keep a Cargo configuration outside 
 A stopped or failed run continues where it was: run the command again. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
 
 A pull request runs Linux only on GitHub, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
+
+macOS runs in the GitHub job `mac`, on Apple Silicon and Intel. It is one script, `python3 tests/mac_job.py`, that installs StudioWorkflow like a user, runs both suites and the Rust tests, never stops at the first failure and writes `build/mac-job/summary.md`. A test that needs something a Mac may lack (Accessibility, a login session, Metal, FFmpeg) skips with the reason written, and never fails because of the machine.
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
 - `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol`, `tests.test_core_supervisor` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.

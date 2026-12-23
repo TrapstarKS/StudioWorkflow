@@ -816,14 +816,14 @@ class BusyIndexTests(unittest.TestCase):
         self.assertEqual((execute.call_count, self.pauses.call_count), (3, 2))
 
     def test_a_read_gives_up_after_a_bounded_wait(self):
-        self.pauses.side_effect = lambda *arguments: time.sleep(0.02)
-        started = time.monotonic()
-        with mock.patch.object(mcp, "INDEX_BUSY_SECONDS", 0.05), \
+        now = [0]
+        self.pauses.side_effect = lambda *arguments: now.append(len(now))
+        with mock.patch.object(mcp, "time", SimpleNamespace(monotonic=lambda: now[-1])), \
                 mock.patch.object(cli, "execute", side_effect=self.locked) as execute:
             with self.assertRaisesRegex(mcp.ToolError, "only reads, so nothing changed"):
                 mcp.run_cli(self.root, "changes", "--place", "lobby")
-        self.assertLess(time.monotonic() - started, 10)
-        self.assertTrue(1 < execute.call_count < 20, execute.call_count)
+        # One attempt per second, the last when the time is up.
+        self.assertEqual((now[-1], execute.call_count), (mcp.INDEX_BUSY_SECONDS, mcp.INDEX_BUSY_SECONDS + 1))
 
     def test_a_cancelled_read_stops_waiting(self):
         gave_up = mock.Mock(gave_up=mock.Mock(return_value=True))

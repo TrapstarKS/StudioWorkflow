@@ -6,7 +6,6 @@ time is not opened again, and one whose hash is the place's own is found through
 from __future__ import annotations
 
 import collections
-from concurrent.futures import ThreadPoolExecutor
 import itertools
 import os
 import re
@@ -377,6 +376,7 @@ class FileSearch:
                 files = [identity for identity, disk in batch if disk]
                 opened += len(files)
                 if pool is None and opened > FEW_FILES:
+                    from concurrent.futures import ThreadPoolExecutor  # it loads logging, and few processes search
                     pool = ThreadPoolExecutor(max_workers=READERS)
                 texts = self._texts(pool, files)
                 for identity, disk in batch:
