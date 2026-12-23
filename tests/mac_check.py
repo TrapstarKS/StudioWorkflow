@@ -163,16 +163,22 @@ def tool(name):
     return found[0] if found else prebuilt.installed(binaries.file_name(name))
 
 
-def unit_tests(check, module):
+def unit_tests(check, module, **variables):
     result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
-                            capture_output=True, text=True, timeout=min(90, check.left()))
-    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*)$", result.stderr, re.M)
+                            capture_output=True, text=True, timeout=min(90, check.left()), env={**os.environ, **variables})
+    # unittest writes a dot for each test, with no new line after it.
+    summary = re.findall(r"^[.sxFEu]*?(Ran .*|OK.*|FAILED.*|FSEvents .*|Studio lookup.*|\d+ rounds.*)$", result.stderr, re.M)
     if result.returncode:
         # The end of each block has the line that failed and its message. This run can be the only one on such a Mac.
         blocks = re.split(r"^={70}\n", re.split(r"^-{70}\nRan ", result.stderr, flags=re.M)[0], flags=re.M)[1:]
         blocks = [f"{block.splitlines()[0]}\n{block.strip()[-900:]}" for block in blocks[:10]] or [result.stderr[-2000:]]
         raise RuntimeError("; ".join(summary) + "\n" + "\n\n".join(blocks))
     return summary
+
+
+def file_notices(check):
+    mac_only()
+    return unit_tests(check, "test_folder_watch", SW_TEST_SECONDS="15")
 
 
 def signatures(check):
@@ -490,6 +496,7 @@ def main(argv=None):
         check.step("host", host, check)
         check.step("macOS modules against the system", unit_tests, check, "test_mac_native")
         check.step("macOS paths with doubles", unit_tests, check, "test_mac_port")
+        check.step("file notices against the disk", file_notices, check)
         before = len(check.steps)
         if options.tools:
             check.step("files of Studio for the picture", studio_files, folder)

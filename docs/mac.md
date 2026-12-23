@@ -35,6 +35,8 @@ All of this is written for macOS. [How far each part was tested](#what-was-teste
 | Headless `play_test`, pictures and video | Yes. Video also needs FFmpeg | No |
 | Team Create observer (`connect`) | Yes | No |
 
+**A saved script.** macOS tells the bridge which files were saved, so a save in a large game does not cost a look at all the others. The bridge looks at every file when macOS says that it lost notices, and otherwise every 10 seconds, because macOS reports a write only when the program closes the file. On a network disk, or when a place's `Files` folder is a link to somewhere else, it looks at every file after each save.
+
 ## Permissions
 
 | Permission | Needed for | Without it |

@@ -352,8 +352,13 @@ class StagesTest(unittest.TestCase):
             "    def test_a(self): self.assertEqual('launchd', 'systemd')\n"
             "    def test_b(self): open('no-such-file')\n    def test_c(self): pass\n", encoding="utf-8")
         (folder / "tests/unreadable.py").write_text("import no_such_module\n", encoding="utf-8")
+        (folder / "tests/measured.py").write_text(
+            "import sys, unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+            "    def test_b(self): print('FSEvents notice: 7 ms', file=sys.stderr)\n", encoding="utf-8")
         check = SimpleNamespace(left=lambda: 60)
         with mock.patch.object(mac_check, "ROOT", folder):
+            measured, ran, ok = mac_check.unit_tests(check, "measured")
+            self.assertEqual((measured, ran[:11], ok), ("FSEvents notice: 7 ms", "Ran 2 tests", "OK"))
             with self.assertRaises(RuntimeError) as caught:
                 mac_check.unit_tests(check, "broken")
             for part in ("Ran 3 tests", "test_a (", "'launchd' != 'systemd'", "test_b (", "no-such-file"):

@@ -388,12 +388,13 @@ class OtherProcesses(FilesCase):
         self.assertEqual(self.found("omega", later), [FIRST])
 
 
-@unittest.skipUnless(os.name == "nt", "Change notifications are used on Windows only")
+@unittest.skipUnless(os.name == "nt" or sys.platform == "darwin", "Only Windows and macOS name the files that changed")
 class Watched(FilesCase):
     def setUp(self):
         super().setUp()
         self.wake = threading.Event()
         self.watch = bridge_live.FolderWatch([self.root / "studio" / place / "Files" for place in ("main", "hub")], self.wake)
+        self.watch.LOOK_AGAIN_SECONDS = float("inf")
         self.assertTrue(self.watch.start())
         self.addCleanup(self.end_watch)
         for _ in range(100):
@@ -415,6 +416,8 @@ class Watched(FilesCase):
         self.fail("The watch did not end")
 
     def test_each_kind_of_change_is_seen_at_once(self):
+        settle = self.watch.settle
+        self.watch.settle = lambda: settle(30)  # a computer that stops for a second is not a lost change
         listing = bridge_files.listing
         with patch.object(bridge_files, "listing", side_effect=listing) as listed:
             for number in range(200):

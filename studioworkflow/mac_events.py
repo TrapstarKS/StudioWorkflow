@@ -1,17 +1,21 @@
-"""File change notices on macOS through FSEvents, so a saved script wakes the bridge without a scan."""
+"""File change notices on macOS through FSEvents: which files were written, so that a save needs no scan."""
 
 from __future__ import annotations
 
 import ctypes
 from functools import lru_cache
 import os
-from pathlib import Path
-import threading
 
 from .mac_windows import FRAMEWORKS, cf_string, core_foundation
 
-LATENCY_SECONDS = 0.02
+LATENCY_SECONDS = 0.005
 NO_DEFER = 0x2  # the first change after a pause is delivered at once
+WATCH_ROOT = 0x4
+FILE_EVENTS = 0x10
+# Events were dropped, the numbers started again, the folder itself moved, or a disk came or went below it.
+LOST = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x80
+CREATED, REMOVED, RENAMED, IS_DIR = 0x100, 0x200, 0x800, 0x20000
+MNT_LOCAL = 0x1000
 SINCE_NOW = 0xFFFFFFFFFFFFFFFF
 CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                             ctypes.c_void_p, ctypes.c_void_p)
@@ -36,18 +40,60 @@ def _services():
     return lib, system
 
 
-class Stream:
-    """One FSEvents stream over existing folders and everything below them."""
+def locate(folder):
+    """The folder as macOS names it in a notice, without links and in the case of the disk, and which folder it is.
+    (None, None) when it is absent."""
+    import fcntl
+    try:
+        descriptor = os.open(folder, os.O_EVTONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None, None
+    try:
+        info = os.fstat(descriptor)
+        path = os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+        return path, (info.st_dev, info.st_ino)
+    except OSError:
+        return None, None
+    finally:
+        os.close(descriptor)
 
-    def __init__(self, folders, changed):
-        self._callback = CALLBACK(lambda *_: changed())  # kept alive until close
+
+def disk(folder):
+    """(kind, whether it is a disk of this Mac). Nobody tells this Mac what another computer writes on a network one."""
+    system = _services()[1]
+    try:
+        statfs = system["statfs$INODE64"]  # Intel keeps the old layout under the plain name
+    except AttributeError:
+        statfs = system["statfs"]
+    statfs.argtypes, statfs.restype = [ctypes.c_char_p, ctypes.c_void_p], ctypes.c_int
+    found = ctypes.create_string_buffer(4096)  # struct statfs has 2168 bytes: f_flags at 64, f_fstypename at 72
+    if statfs(os.fsencode(folder), found):
+        return "", False
+    return found.raw[72:88].split(b"\0", 1)[0].decode(), bool(int.from_bytes(found.raw[64:68], "little") & MNT_LOCAL)
+
+
+class Stream:
+    """One FSEvents stream over existing folders and everything below them. `notice` gets [(path, flags)], or None when
+    they could not be read, on a thread of the system."""
+
+    def __init__(self, folders, notice):
+        def told(_stream, _info, count, paths, flags, _numbers):
+            try:
+                names = ctypes.cast(paths, ctypes.POINTER(ctypes.c_char_p))
+                marks = ctypes.cast(flags, ctypes.POINTER(ctypes.c_uint32))
+                events = [(os.fsdecode(names[i]).rstrip("/"), marks[i]) for i in range(count)]
+            except Exception:
+                events = None
+            notice(events)
+
+        self._callback = CALLBACK(told)  # kept alive until close
         self._stream = self._queue = None
         services, system = _services()
         foundation = core_foundation()
         texts = []
         try:
             for folder in folders:
-                texts.append(cf_string(os.path.realpath(folder)))  # events only name real paths
+                texts.append(cf_string(folder))
             names = (ctypes.c_void_p * len(texts))(*texts)
             # kCFTypeArrayCallBacks retains the strings, so they can be released below.
             retain = ctypes.addressof(ctypes.c_char.in_dll(foundation, "kCFTypeArrayCallBacks"))
@@ -56,7 +102,7 @@ class Stream:
                 raise OSError("Cannot list the folders to watch")
             try:
                 self._stream = services.FSEventStreamCreate(None, self._callback, None, paths, SINCE_NOW,
-                                                            LATENCY_SECONDS, NO_DEFER)
+                                                            LATENCY_SECONDS, NO_DEFER | WATCH_ROOT | FILE_EVENTS)
             finally:
                 foundation.CFRelease(paths)
         finally:
@@ -83,25 +129,3 @@ class Stream:
         if self._stream:
             _services()[0].FSEventStreamStop(self._stream)
             self._release()
-
-
-def watch(folders, wake, stopped, *, settle=0.02, poll=1.0):
-    """Set `wake` when something under the folders is written, until `stopped`. A folder created later is added."""
-    stream, watched = None, []
-    changed = threading.Event()
-    try:
-        while not stopped.is_set():
-            present = [folder for folder in folders if Path(folder).is_dir()]
-            if present != watched:
-                if stream:
-                    stream.close()
-                stream, watched = Stream(present, changed.set) if present else None, present
-                changed.set()  # nobody was told about what was written before this stream
-            if changed.wait(poll):
-                # Editors truncate and then write: let the second half land before the scan reads it.
-                stopped.wait(settle)
-                changed.clear()
-                wake.set()
-    finally:
-        if stream:
-            stream.close()
