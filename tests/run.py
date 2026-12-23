@@ -220,7 +220,7 @@ class Child:
         self.events.put((self, None))
 
     def give(self, job):
-        self.job = job
+        self.job, self.current = job, None
         self.process.stdin.write((json.dumps(job) + "\n").encode())
         self.process.stdin.flush()
 
@@ -282,6 +282,9 @@ class Run:
                 self._finished(child, message)
 
         self._loop(lambda child: {"tests": jobs.popleft()} if jobs else None, answered)
+        for name in {name for ids in groups for name in ids} - self.results.keys():
+            self.failures.append(name)
+            print(f"\nNO ANSWER: {name}", flush=True)
 
     def _finished(self, child, message):
         name = message["test"]
@@ -320,11 +323,11 @@ class Run:
         code = child.process.wait()
         if not child.job:
             return
-        name = child.current or child.job.get("module")
+        tests = child.job.get("tests", ())
+        name = child.current or (tests[0] if tests else child.job["module"])  # a fixture runs before the first test
         self._finished(child, {"test": name, "outcome": "error", "seconds": 0, "extra": [], "entered": None,
                                "detail": f"The worker ended with code {code} during this test\n"})
         self.spawn()
-        tests = child.job.get("tests", ())
         rest = tests[tests.index(name) + 1:] if name in tests else ()
         if rest:
             self.children[-1].give({"tests": rest})

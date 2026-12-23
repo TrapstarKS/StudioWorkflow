@@ -186,6 +186,17 @@ class RunTest(unittest.TestCase):
                 def test_crash(self):
                     os._exit(7)
 
+            class Fatal(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    os._exit(8)
+
+                def test_one(self):
+                    pass
+
+                def test_two(self):
+                    pass
+
             class Broken(unittest.TestCase):
                 @classmethod
                 def setUpClass(cls):
@@ -199,9 +210,9 @@ class RunTest(unittest.TestCase):
             """)
         ran, output = self.run_tests(code=1)
         self.assertEqual({name for name, outcome in ran.items() if outcome == "error"},
-                         {"Crash.test_crash", "Broken.test_one", "Broken.test_two",
+                         {"Crash.test_crash", "Fatal.test_one", "Fatal.test_two", "Broken.test_one", "Broken.test_two",
                           "unittest.loader._FailedTest.test_bad"})
-        self.assertEqual(len(ran), 9)
+        self.assertEqual(len(ran), 11)
         self.assertIn("ended with code 7", output)
         self.assertIn("nothing_with_this_name", output)
 
