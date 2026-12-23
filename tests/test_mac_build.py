@@ -80,9 +80,10 @@ class Stubs(unittest.TestCase):
         self.assertIn("install-name: '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'\n", metal)
         self.assertNotIn("symbols", metal)
 
-    def test_only_tc_away_from_a_mac_uses_them(self):
+    def test_only_the_crates_with_frameworks_use_them_and_only_away_from_a_mac(self):
         with mock.patch.object(build.subprocess, "run") as run, mock.patch.object(build, "stubs", return_value=["STUBS"]):
-            for crate, native, expected in (("tc", False, True), ("tc", True, False), ("tools", False, False)):
+            for crate, native, expected in (("tc", False, True), ("tc", True, False), ("core", False, True),
+                                            ("core", True, False), ("tools", False, False)):
                 build.build(crate, "aarch64-apple-darwin", "release", native)
                 with self.subTest(crate=crate, native=native):
                     self.assertIs("STUBS" in run.call_args.args[0], expected)
@@ -115,9 +116,10 @@ class Finish(unittest.TestCase):
                 self.finish(executable(signed=False), native, target)
 
     def test_only_framework_symbols_may_wait_for_the_loader(self):
-        fine = [("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2)]
+        fine = [("_FSEventStreamCreate", -2), ("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2)]
         self.finish(executable(symbols=fine))
-        self.assertEqual(build.deferred(executable(symbols=fine)), ["_MTLCreateSystemDefaultDevice", "_objc_msgSend"])
+        self.assertEqual(build.deferred(executable(symbols=fine)),
+                         ["_FSEventStreamCreate", "_MTLCreateSystemDefaultDevice", "_objc_msgSend"])
         with self.assertRaisesRegex(ValueError, "nothing defines ___cxa_throw$"):
             self.finish(executable(symbols=[*fine, ("___cxa_throw", -2)]))
 

@@ -23,10 +23,11 @@ MINIMUM_MACOS = "11.0"
 TARGETS = {"macos-arm64": "aarch64-apple-darwin", "macos-x64": "x86_64-apple-darwin"}
 TOOLS = {"tc": ("studioworkflow-tc", "play_test"), "tools": ("rbx_query", "luau_check"), "core": ("sw_core",)}
 FRAMEWORKS = ("AppKit", "AudioToolbox", "AVFAudio", "AVFoundation", "CoreAudio", "CoreFoundation", "CoreGraphics",
-              "Foundation", "IOSurface", "Metal", "QuartzCore", "Security")
+              "CoreServices", "Foundation", "IOSurface", "Metal", "QuartzCore", "Security")
 # What those frameworks and the Objective-C runtime export starts like this.
 SYSTEM_SYMBOLS = ("_objc_", "_OBJC_", "__objc_", "___CFConstantString", "_CF", "_kCF", "_CG", "_kCG", "_CA", "_kCA", "_MTL",
-                  "_NS", "_Audio", "_kAudio", "_AU", "_kAU", "_AV", "_IOSurface", "_kIOSurface", "_Sec", "_kSec")
+                  "_NS", "_Audio", "_kAudio", "_AU", "_kAU", "_AV", "_IOSurface", "_kIOSurface", "_Sec", "_kSec",
+                  "_FSEvent", "_kFSEvent")
 LC_DYLD_INFO = 0x22
 LC_CODE_SIGNATURE = 0x1D
 LC_LOAD_DYLIB = 0xC
@@ -142,7 +143,8 @@ def build(crate, target, profile, native):
     """Folder with the executables of one crate."""
     environment = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": os.environ.get("MACOSX_DEPLOYMENT_TARGET", MINIMUM_MACOS)}
     folder = Path(environment.get("CARGO_TARGET_DIR") or REPOSITORY / crate / "target").resolve()
-    options = stubs(folder / "mac-stubs", target) if crate == "tc" and not native else []
+    # The crates of tools/ use no framework, and there a missing symbol must stop the linker.
+    options = stubs(folder / "mac-stubs", target) if crate != "tools" and not native else []
     subprocess.run(["cargo", "build" if native else "zigbuild", "--locked", "--profile", profile,
                     "--manifest-path", REPOSITORY / crate / "Cargo.toml", "--target", target, *options,
                     *(part for name in TOOLS[crate] for part in ("--bin", name))], check=True, env=environment)
