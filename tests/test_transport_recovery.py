@@ -46,6 +46,8 @@ class TransportRecoveryTest(unittest.TestCase):
         self.local(source)
         operation = self.workspace.queue_apply('main', self.path)
         self.post('/heartbeat', operation_chunks=True)
+        # Autosync and the delivery timeout date an edit by the real clock, which moves on while the disk is slow.
+        self.now = max(self.now, time.time())
         return operation
 
     def test_global_pause_survives_restart_and_blocks_all_outbound_paths(self):
@@ -413,6 +415,7 @@ class TransportRecoveryTest(unittest.TestCase):
         operation = self.delivered()
         self.local('return 3\n')
         self.post_v2('/operation/result', id=operation['id'], outcome='applied')
+        self.now = time.time()  # the timeout counts from the acknowledgment
         self.tick(35)
         self.assertTrue(self.post_v2('/heartbeat')['snapshot_required'])
         self.snapshot_v2([self.record('return "collaborator"\n')], token='latest')
