@@ -7,8 +7,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
-NO_STUDIO = ("Roblox Studio has no Linux version, so this action is not available here. File sync over Team Create, "
-             "search, syntax checks, rbxl_query and play_test work without it.")
+NO_STUDIO = ("Roblox Studio has no Linux version. play_test, search, check_syntax and rbxl_query work without it. "
+             "To sync files with a Studio on another computer, see the Linux section of docs/setup.md.")
 NO_SERVICE = ("This Linux session has no systemd user manager, so the bridge cannot start at login. It is running now "
               "and an MCP client starts it again when needed.")
 NO_LINGER = ("The bridge stops when your last login session ends. To keep it after logout, run once: "

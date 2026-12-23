@@ -42,7 +42,7 @@ Check [which executable the host selects](docs/mcp.md#binaries) before troublesh
 
 ## Install
 
-Use Git and Python 3.11 or newer on Windows or macOS. Install Roblox Studio for the Studio plugin. Local Play on a disposable file needs a compatible binary and a configured workspace, with no Studio session or Open Cloud key required.
+Use Git and Python 3.11 or newer on Windows, macOS or [Linux](docs/setup.md#linux). Install Roblox Studio for the Studio plugin. Studio has no Linux version: there, Play runs headless and files sync with a Studio on another computer. Local Play on a disposable file needs a compatible binary and a configured workspace, with no Studio session or Open Cloud key required.
 
 ### Let your agent do it
 
@@ -62,9 +62,9 @@ When you finish, tell me what I still have to do in Roblox Studio.
 
 ### Install steps for agents
 
-Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS). Replace `GAME_FOLDER` with the user's game folder.
+Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS and Linux). Replace `GAME_FOLDER` with the user's game folder.
 
-1. Check `git --version` and Python 3.11 or newer (`py -3 --version` on Windows, `python3 --version` on macOS). If one is missing, stop and tell the user what to install.
+1. Check `git --version` and Python 3.11 or newer (`py -3 --version` on Windows, `python3 --version` on macOS and Linux). If one is missing, stop and tell the user what to install.
 2. Ask the user for two things:
    - The game folder. A local folder for this game's files, one per game, outside OneDrive, iCloud and other synced folders. Setup creates it.
    - The places, as `alias=PLACE_ID`. The Place ID is the number in `roblox.com/games/<id>/...`, or what `print(game.PlaceId)` prints in Studio's command bar. It is not the Universe ID. An alias is a short lowercase name such as `lobby` or `arena`.

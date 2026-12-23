@@ -92,7 +92,7 @@ When present, `hints` can point to failed authorization, unsupported `Script.Sou
 
 ### Run from the command line
 
-With the intended venv active on Windows or macOS, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
+With the intended venv active, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
 
 ```sh
 studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --seconds 3

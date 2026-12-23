@@ -25,7 +25,7 @@ Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md`, w
 
 | Setting | Value |
 | --- | --- |
-| Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS |
+| Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS and Linux |
 | Argument list | `["-m","studioworkflow.mcp"]`, or `["-m","studioworkflow.mcp","--tools","short"]` for [the short list](#the-short-list) |
 | Environment | `STUDIOWORKFLOW_ROOT` set to the absolute game folder or projects catalog |
 
