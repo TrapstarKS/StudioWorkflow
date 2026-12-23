@@ -4,6 +4,7 @@ The doubles write the same bytes and hand out the same references as the C APIs,
 reference or a Windows-only branch fails here. They cannot show that a real macOS agrees."""
 
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import struct
@@ -18,9 +19,9 @@ from unittest import mock
 from unittest.mock import patch
 
 import test_two_studios as windows_case
-from studioworkflow import (bridge_live, bridge_ports, bridge_recovery as recovery, mac_events, mac_process,
-                            mac_windows, mcp, play_guard, play_pool, play_process, studio, studio_lifecycle,
-                            studio_registry)
+from studioworkflow import (binaries, bridge_live, bridge_ports, bridge_recovery as recovery, bridge_repair,
+                            mac_events, mac_process, mac_windows, mcp, play_guard, play_pool, play_process, playtest,
+                            studio, studio_lifecycle, studio_registry)
 
 APP = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
 TITLE = "Game - Roblox Studio"
@@ -156,6 +157,44 @@ class Processes(MacCase):
             self.lib.resident[60] = size
             self.assertIs(play_pool._large(SimpleNamespace(pid=60)), large)
         self.assertTrue(play_pool._large(SimpleNamespace(pid=999)))
+
+
+class PlayRepair(unittest.TestCase):
+    """`update --binaries` replaces a workspace copy of play_test only while no Play runs."""
+
+    def setUp(self):
+        self.lib = LibProc({40: (APP, 100, {}), 60: ("/usr/bin/curl", 95, {})})
+        self.enterContext(patch.object(mac_process, "_libproc", return_value=self.lib))
+        self.enterContext(patch.object(bridge_repair, "sys", SimpleNamespace(platform="darwin")))
+        self.enterContext(patch.object(binaries, "file_name", side_effect=str))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.target, self.source = folder / "play_test", folder / "new"
+        self.target.write_bytes(b"old")
+        self.source.write_bytes(b"new")
+        self.enterContext(patch.object(playtest, "workspace_binary", return_value=self.target))
+
+    def replace(self):
+        old, new = (hashlib.sha256(text).hexdigest() for text in (b"old", b"new"))
+        with bridge_repair.replace_play(self.target.parent, {"path": str(self.target), "sha256": old},
+                                        self.source, new) as copies:
+            return copies
+
+    def test_an_idle_copy_is_replaced_and_can_run(self):
+        copy, = self.replace()
+        self.assertEqual((self.target.read_bytes(), Path(copy["backup"]).read_bytes()), (b"new", b"old"))
+        if os.name != "nt":
+            self.assertTrue(os.access(self.target, os.X_OK))
+
+    def test_a_running_play_or_an_unreadable_process_list_keeps_the_old_copy(self):
+        self.lib.processes[70] = (str(self.target), 100, {})
+        with self.assertRaises(bridge_repair.InUse):
+            self.replace()
+        self.lib.proc_listallpids = lambda *_: -1
+        with self.assertRaises(bridge_repair.InUse):
+            self.replace()
+        self.assertEqual(self.target.read_bytes(), b"old")
+        self.assertEqual({path.name for path in self.target.parent.iterdir()},
+                         {"play_test", "new", "play_test.update.lock"})
 
 
 class CommandLine(unittest.TestCase):

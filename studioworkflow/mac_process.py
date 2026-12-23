@@ -128,10 +128,14 @@ def _name(lib, pid):
     return os.path.basename(os.fsdecode(path.value)) if lib.proc_pidpath(pid, path, len(path)) > 0 else None
 
 
-def studio_pids():
-    """Processes whose executable is exactly RobloxStudio."""
+def named_pids(name):
+    """Processes whose executable file has exactly this name."""
     lib = _libproc()
-    return [pid for pid in pids() if _name(lib, pid) == STUDIO]
+    return [pid for pid in pids() if _name(lib, pid) == name]
+
+
+def studio_pids():
+    return named_pids(STUDIO)
 
 
 def _loopback(version, raw):
