@@ -242,7 +242,15 @@ class NativeToolsTest(unittest.TestCase):
                 self.assertNotEqual(previous.files[name], baseline.files[name])
                 self.assertNotEqual(current.files[name], selected.files[name])
                 self.assertNotEqual(previous.files[name], selected.files[name])
-            self.assertIsNone(prebuilt.selected("macos-arm64"))
+            # Another system has a complete package of its own or none. Nobody builds one for an Intel Mac yet.
+            for target in ("linux-x64", "macos-arm64"):
+                portable = prebuilt.selected(target)
+                self.assertIs(portable, prebuilt.RELEASES.get((CURRENT_VERSION, target)))
+                if portable is not None:
+                    self.assertEqual(portable.version, __version__)
+                    self.assertTrue(portable.url.endswith(f"/v{CURRENT_VERSION}/StudioWorkflow-{target}.zip"))
+                    self.assertEqual(set(portable.files) - {"sw_core"}, {name.removesuffix(".exe") for name in current.files})
+                    self.assertTrue(set(portable.files.values()).isdisjoint(selected.files.values()))
             self.assertIsNone(prebuilt.selected("macos-x64"))
         self.assertEqual(set(current.files), set(old.files))
         self.assertNotEqual(old.files["play_test.exe"], current.files["play_test.exe"])
