@@ -451,6 +451,29 @@ class Watched(FilesCase):
         self.scan()
         self.assertEqual(bridge.read_text(self.file(FIRST)), "local delta = 4\n")
 
+    def test_an_equal_list_of_files_is_compared_only_once(self):
+        files = self.ws.local_files.places
+        self.assertEqual(self.scan(), set())
+        files["main"] = dict(files["main"])  # what a write that changes no script leaves
+        self.assertEqual(self.scan(), set())
+        self.assertIs(self.ws.quiet_scan[2]["main"], files["main"])
+        self.file(FIRST).write_text("local fresh = 1\n", encoding="utf-8")
+        self.assertEqual(self.scan(), {FIRST})
+
+    def test_an_idle_scan_does_not_read_the_finished_operations(self):
+        asked = []
+        self.ws.pool_size = 1  # as in the bridge: one connection, used again
+        self.addCleanup(self.ws.close)
+        with self.ws.connect() as connection:
+            connection.set_trace_callback(asked.append)
+        self.ws.auto_sync(only=set())
+        with self.ws.connect() as connection:
+            connection.set_trace_callback(None)
+            plans = [row[3] for query in asked if "FROM operations" in query
+                     for row in connection.execute("EXPLAIN QUERY PLAN " + query)]
+        self.assertTrue([plan for plan in plans if "operations_state" in plan], plans)
+        self.assertNotIn("SCAN operations", plans)
+
     def test_a_caller_that_forgets_the_files_has_them_read_again(self):
         self.assertEqual(self.scan(), set())
         self.assertIsNotNone(self.ws.quiet_scan)

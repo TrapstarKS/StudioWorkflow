@@ -738,6 +738,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                             connection.execute("UPDATE sessions SET inventory_id=lower(hex(randomblob(16)))")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_pending ON operations(place,state,path)")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_completed ON operations(completed_at)")
+            # Each scan asks for the unfinished ones, and every row holds two whole sources.
+            connection.execute("CREATE INDEX IF NOT EXISTS operations_state ON operations(state,observed)")
             connection.execute("CREATE INDEX IF NOT EXISTS autosync_operation ON autosync(operation_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS console_recent ON console(place,seq)")
             # Events are never deleted, and a reopened place asks about each file it shows with an older text.
@@ -1470,8 +1472,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         if record["source"] == base:
             return False
         taken = connection.execute("""SELECT baseline FROM operations WHERE place=? AND path=? AND session<>?
-            AND state='applied' AND source=? AND (local_base_hash IS NULL OR local_base_hash=source_hash)
-            ORDER BY rowid DESC LIMIT 1""", (place, record["path"], session, base)).fetchone()
+            AND state='applied' AND source_hash=? AND (local_base_hash IS NULL OR local_base_hash=source_hash)
+            ORDER BY rowid DESC LIMIT 1""", (place, record["path"], session, digest(base))).fetchone()
         return bool(taken) and (taken["baseline"] == record["source"] or connection.execute(
             """SELECT 1 FROM events WHERE place=? AND path=? AND kind IN ('added','changed')
                AND json_extract(details,'$.hash')=? LIMIT 1""",
@@ -3591,6 +3593,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             whole, moved = self._moved_files(fingerprints, versions, seen)
             moved.update(identity for identity in overdue.union(doubtful) if identity[0] not in whole)
             if not whole and not moved:
+                if self.quiet_scan is not None:  # equal lists: kept, the next look tells them apart by identity alone
+                    self.quiet_scan = fingerprints, versions, seen, len(fingerprints)
                 return set()
             self.quiet_scan = None
             paths = []
