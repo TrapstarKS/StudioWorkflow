@@ -27,7 +27,8 @@ FRAMEWORKS = ("AppKit", "AudioToolbox", "AVFAudio", "AVFoundation", "CoreAudio",
 # What those frameworks and the Objective-C runtime export starts like this.
 SYSTEM_SYMBOLS = ("_objc_", "_OBJC_", "__objc_", "___CFConstantString", "_CF", "_kCF", "_CG", "_kCG", "_CA", "_kCA", "_MTL",
                   "_NS", "_Audio", "_kAudio", "_AU", "_kAU", "_AV", "_IOSurface", "_kIOSurface", "_Sec", "_kSec",
-                  "_FSEvent", "_kFSEvent")
+                  "_FSEvent", "_kFSEvent",
+                  "_class_", "_imp_", "_ivar_", "_method_", "_object_", "_property_", "_protocol_", "_sel_")
 LC_DYLD_INFO = 0x22
 LC_CODE_SIGNATURE = 0x1D
 LC_LOAD_DYLIB = 0xC

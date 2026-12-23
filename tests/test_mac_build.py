@@ -116,10 +116,11 @@ class Finish(unittest.TestCase):
                 self.finish(executable(signed=False), native, target)
 
     def test_only_framework_symbols_may_wait_for_the_loader(self):
-        fine = [("_FSEventStreamCreate", -2), ("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2)]
+        fine = [("_FSEventStreamCreate", -2), ("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2),
+                ("_sel_registerName", -2)]
         self.finish(executable(symbols=fine))
         self.assertEqual(build.deferred(executable(symbols=fine)),
-                         ["_FSEventStreamCreate", "_MTLCreateSystemDefaultDevice", "_objc_msgSend"])
+                         ["_FSEventStreamCreate", "_MTLCreateSystemDefaultDevice", "_objc_msgSend", "_sel_registerName"])
         with self.assertRaisesRegex(ValueError, "nothing defines ___cxa_throw$"):
             self.finish(executable(symbols=[*fine, ("___cxa_throw", -2)]))
 
