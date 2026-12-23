@@ -10,6 +10,7 @@ import os
 from unittest import mock
 from pathlib import Path
 
+import loopback
 from studioworkflow import mcp
 from studioworkflow.installation import _plugin_disabled, claude_plugin
 
@@ -105,7 +106,7 @@ class McpProtocolTests(unittest.TestCase):
                 game.live("lobby", "tree")
 
     def test_live_calls_the_observer_directly_even_with_a_proxy_configured(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
 
         class Observer(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -120,7 +121,7 @@ class McpProtocolTests(unittest.TestCase):
             def log_message(self, *arguments):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Observer)
+        server = loopback.Server(("127.0.0.1", 0), Observer)
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
