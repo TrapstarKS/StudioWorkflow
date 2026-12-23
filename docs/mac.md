@@ -39,7 +39,7 @@ All of this is written for macOS. [How far each part was tested](#what-was-teste
 
 | Permission | Needed for | Without it |
 | --- | --- | --- |
-| **Accessibility** for the program that runs StudioWorkflow (Terminal, Claude, Codex) | Reading Studio window titles and dialogs, and the **File > Save to Roblox** fallback when Studio does not offer `save_place` | Open, save and close still work while the plugin is connected. Otherwise the reply is `accessibility_required`, and the fallback asks you to save |
+| **Accessibility** for the program that runs StudioWorkflow (Terminal, Claude, Codex) | Reading Studio window titles and dialogs, and the **File > Save to Roblox** fallback when Studio does not offer `save_place` | Save and close still work while the plugin is connected. Otherwise the reply is `accessibility_required`, and the fallback asks you to save. Opening or connecting a place gives the same reply while another open Studio does not show which place it has |
 | **Login item**, with `--startup` | Starting the bridge at login | Turned off in System Settings > General > Login Items, the bridge starts only by hand |
 | **Files and folders** for Documents, asked once for the terminal | Setup installs the plugin in Studio's folder, by default `~/Documents/Roblox/Plugins` | Setup stops with a permission error. Allow it and run setup again |
 | **Files and folders** for the bridge, only when the game folder is in Documents, Desktop, Downloads or iCloud Drive | The bridge started at login reads and writes there | macOS can refuse in silence. Keep the game in another folder, such as `~/Roblox` |
@@ -97,7 +97,7 @@ No automatic machine has Roblox Studio with an account, or a person to answer ma
 
 1. **Plugin.** After setup, Studio shows the plugin and asks for its permissions, and `status` shows the place as `ready` with a `studio_process`.
 2. **Open and close.** The second form of [the check](#check-this-mac) passes with a disposable place.
-3. **Accessibility.** Granted to the terminal, a close with an open Studio dialog answers `dialog_open`. Refused, it answers `accessibility_required`.
+3. **Accessibility.** Granted to the terminal, a close with an open Studio dialog answers `dialog_open`. Refused, it answers `accessibility_required`, and so does opening a place while a Studio opened by hand is on its start page.
 4. **Two Studio windows.** Closing one place leaves the other open.
 5. **Login.** After a restart of the Mac, `doctor` finds the bridge without any command.
 6. **Headless Play.** With the native tools installed, the check passes "Play with a picture", and the picture looks right.
@@ -109,6 +109,7 @@ Send `build/mac-check.json` with the macOS version and the processor in an [issu
 ## If something fails
 
 - `status` shows no `studio_process`: the bridge could not tie the plugin to a Studio process. Reopen the place and check that a single user runs both.
+- `Installation record belongs to another workspace`: write the path of the game folder with the same capital letters and accents as when you installed. macOS opens both, but StudioWorkflow compares them.
 - The bridge does not start at login: read `.studio-workflow/launcher-error.log` and check System Settings > General > Login Items.
 - `launch_failed`: open RobloxStudio.app by hand once, so macOS finishes its first-run checks.
 - After a crash of the service, launchd starts a new one within about 10 seconds. The bridge of the old one ends by itself.

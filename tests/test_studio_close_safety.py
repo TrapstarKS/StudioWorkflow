@@ -387,6 +387,7 @@ class NativeBoundaryTest(IsolatedTest):
     def test_mac_process_listing_requires_matching_accessibility_results(self):
         studio.subprocess.run.return_value = SimpleNamespace(
             stdout="42 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n")
+        self.enterContext(mock.patch.object(studio.mac_process, "studio_pids", side_effect=OSError))
         started = self.patch("_started", return_value=10)
         native = self.enterContext(mock.patch.object(mac_windows, "windows"))
         for answer in (mac_windows.NotTrusted(), OSError("busy"), []):

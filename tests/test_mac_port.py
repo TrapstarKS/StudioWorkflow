@@ -50,7 +50,8 @@ class LibProc:
     def __init__(self, processes):
         self.processes = processes
         self.resident = {}
-        self.closing, self.deleted = set(), set()
+        self.closing, self.deleted = set(), {}
+        self.others = {}  # {pid: user ID} of processes this user does not own
 
     def proc_listallpids(self, buffer, size):
         if buffer is not None:
@@ -60,7 +61,7 @@ class LibProc:
 
     def proc_pidpath(self, pid, buffer, size):
         if pid in self.deleted:
-            ctypes.set_errno(errno.ENOENT)
+            ctypes.set_errno(self.deleted[pid])
             return 0
         buffer.value = self.processes[pid][0].encode() if pid in self.processes else b""
         return len(buffer.value)
@@ -68,6 +69,12 @@ class LibProc:
     def proc_pidinfo(self, pid, flavor, argument, buffer, size):
         if pid not in self.processes:
             ctypes.set_errno(errno.ESRCH)
+            return 0
+        if flavor == 13:
+            struct.pack_into("=I", buffer, 36, self.others.get(pid, 501))
+            return size
+        if pid in self.others:
+            ctypes.set_errno(errno.EPERM)
             return 0
         if flavor == 3:
             info = buffer._obj
@@ -100,6 +107,7 @@ class MacCase(unittest.TestCase):
     def setUp(self):
         self.lib = LibProc(self.processes())
         self.enterContext(patch.object(mac_process, "_libproc", return_value=self.lib))
+        self.enterContext(patch.object(mac_process.os, "getuid", return_value=501, create=True))
         for module in (mac_process, bridge_ports, recovery, mcp, studio_lifecycle, studio):
             self.enterContext(patch.object(module, "sys", SimpleNamespace(platform="darwin")))
         for module in (bridge_ports, recovery, studio):
@@ -152,10 +160,27 @@ class Processes(MacCase):
         self.assertIsNone(bridge_ports.studio_client(50001, 8647))
 
     def test_a_studio_whose_file_was_replaced_by_an_update_is_still_open(self):
-        self.lib.deleted = {40}
-        self.assertEqual(mac_process.studio_pids(), [40, 41])
-        self.assertEqual(mac_process.process_identity(40), ("RobloxStudio", 100.5))
-        self.assertEqual(studio._started(40), 100.5)
+        for error in (errno.ENOENT, errno.ESRCH):  # macOS gives both for a live process whose file is gone
+            self.lib.deleted = {40: error}
+            with self.subTest(error=error):
+                self.assertEqual(mac_process.studio_pids(), [40, 41])
+                self.assertEqual(mac_process.process_identity(40), ("RobloxStudio", 100.5))
+                self.assertEqual(studio._started(40), 100.5)
+        self.assertIsNone(mac_process.process_identity(999))
+
+    def test_a_studio_of_another_user_is_not_this_users(self):
+        self.lib.others = {41: 502}
+        self.assertEqual(mac_process.studio_pids(), [40])
+        self.assertEqual(mac_process.process_identity(41), (None, None))
+        with patch.object(mac_process, "owner", return_value=None):  # not told: it may be this user's
+            self.assertEqual(mac_process.studio_pids(), [40, 41])
+
+    def test_a_sandbox_that_hides_the_processes_is_not_an_empty_list(self):
+        self.lib.deleted = dict.fromkeys(self.lib.processes, errno.EPERM)
+        with self.assertRaises(PermissionError):
+            mac_process.studio_pids()
+        with patch.object(studio.subprocess, "run", side_effect=PermissionError), self.assertRaises(PermissionError):
+            studio._mac_commands()
 
     def test_open_studios_are_listed_without_starting_a_process(self):
         line = APP + " -protocolString roblox-studio:1+placeId:77"
@@ -189,6 +214,7 @@ class PlayRepair(unittest.TestCase):
     def setUp(self):
         self.lib = LibProc({40: (APP, 100, {}), 60: ("/usr/bin/curl", 95, {})})
         self.enterContext(patch.object(mac_process, "_libproc", return_value=self.lib))
+        self.enterContext(patch.object(mac_process.os, "getuid", return_value=501, create=True))
         self.enterContext(patch.object(bridge_repair, "sys", SimpleNamespace(platform="darwin")))
         self.enterContext(patch.object(binaries, "file_name", side_effect=str))
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -527,6 +553,22 @@ class StudioWindows(MacCase):
         self.shown[40] = [mac_windows.Window(TITLE, False)]
         self.assertEqual(studio.studio_pids(77, TITLE), [40])
         self.assertEqual(studio.studio_pids(77), [])
+
+    def test_a_studio_that_may_have_the_place_without_showing_it_stops_a_second_copy(self):
+        self.launched = {41: APP + " -protocolString roblox-studio:1+placeId:88"}
+        for trusted, shown, error in ((False, [], studio._NeedsAccessibility), (True, [], studio._StudioUnsafe),
+                                      (True, OSError("busy"), studio._StudioUnsafe)):
+            self.trusted.return_value, self.shown[40] = trusted, shown
+            with self.subTest(trusted=trusted, shown=shown), self.assertRaises(error) as caught:
+                studio.studio_pids(77, TITLE)
+            self.assertIn("(PID 40)", str(caught.exception))
+        self.trusted.return_value = False
+        with patch.object(studio, "_has_other_place", side_effect=lambda pid, place: pid == 40):
+            self.assertEqual(studio.studio_pids(77, TITLE), [])  # its own bridge says that it has another place
+        self.launched[40] = APP + " -protocolString roblox-studio:1+placeId:77"
+        self.assertEqual(studio.studio_pids(77, TITLE), [40])
+        del self.lib.processes[40]
+        self.assertEqual(studio.studio_pids(77, TITLE), [])
 
     def test_the_menu_saves_only_the_identified_place(self):
         with patch.object(mac_windows, "press_menu_item", return_value=True) as press:

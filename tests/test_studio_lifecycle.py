@@ -182,6 +182,8 @@ class LifecycleProgressTest(unittest.TestCase):
         with mock.patch.object(studio.os, "name", "posix"), \
                 mock.patch.object(studio, "universe_of", return_value=9), \
                 mock.patch.object(studio, "studio_pids", return_value=[]), \
+                mock.patch.object(studio, "_mac_commands", return_value={}), \
+                mock.patch.object(studio, "_watch_mac_launch", return_value={}), \
                 mock.patch.object(studio.subprocess, "run") as run:
             result = studio.open_place(self.workspace, "main", progress=lambda event: None)
         run.assert_called_once()
@@ -189,6 +191,16 @@ class LifecycleProgressTest(unittest.TestCase):
         self.assertEqual(command[:5], ["open", "-n", "-g", "-j", "-b"])
         self.assertIn("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:5+universeId:9", command)
         self.assertEqual(result["state"], "opening")
+
+    def test_open_on_a_mac_without_studio_says_so(self):
+        with mock.patch.object(studio.os, "name", "posix"), \
+                mock.patch.object(studio, "universe_of", return_value=9), \
+                mock.patch.object(studio, "studio_pids", return_value=[]), \
+                mock.patch.object(studio, "_mac_commands", return_value={}), \
+                mock.patch.object(studio, "launch_in_background", side_effect=studio._StudioUnsafe("no Studio")):
+            result = studio.open_place(self.workspace, "main", progress=lambda event: None)
+        self.assertEqual((result["state"], result["code"], result["message"]),
+                         ("failed", "studio_unverified", "no Studio"))
 
     def test_open_does_not_start_a_second_session_when_studio_already_has_the_place(self):
         with mock.patch.object(studio, "place_window_title", return_value="Game - Roblox Studio"), \
