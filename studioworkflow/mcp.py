@@ -4789,8 +4789,8 @@ def tool_packages(game, a):
 # --- tool catalog ---
 
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
-PLACE = {"place": {**S, "description": "alias (optional with one place), or project/alias in a catalog"}}
-CONFIRM = {"confirm": {**B, "description": "true only when the user explicitly asked for this action"}}
+PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
+CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
