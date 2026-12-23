@@ -11,7 +11,31 @@ use std::time::{Duration, Instant};
 
 const MAX_INPUT: u64 = 8 << 20;
 const MAX_PLACE: u64 = 256 << 20;
+/// An edit and its next Play come closer than this. After it, the decoded assets only cost memory.
+const REST: Duration = Duration::from_secs(10);
 const MAX_JOBS: usize = 12;
+
+/// A heap keeps the pages that a Play freed for its next allocation. A resting worker gives them back.
+fn settle_heap() {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Optimize {
+            version: u32,
+            flags: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn HeapSetInformation(heap: *mut std::ffi::c_void, class: i32, info: *const std::ffi::c_void, len: usize) -> i32;
+        }
+        const HEAP_OPTIMIZE_RESOURCES: i32 = 3;
+        let ask = Optimize { version: 1, flags: 0 };
+        // SAFETY: a null heap means every heap of this process, and `ask` outlives the call.
+        unsafe {
+            HeapSetInformation(std::ptr::null_mut(), HEAP_OPTIMIZE_RESOURCES, (&raw const ask).cast(), size_of::<Optimize>());
+        }
+    }
+}
 
 /// Only before guest engine startup. Authenticated runs must keep the broker in the request path.
 pub(super) unsafe fn guest_support() -> Result<(), String> {
@@ -587,6 +611,7 @@ pub(super) fn serve_studio() -> Result<Value, String> {
         .and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
     for seq in 1..=MAX_JOBS {
         let idle = Instant::now();
+        let mut resting = false;
         let line = loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(line) => break line,
@@ -596,6 +621,13 @@ pub(super) fn serve_studio() -> Result<Value, String> {
                         || worker.resources.owner.as_ref().is_some_and(|owner| !owner.matches(kiu_mesh::studio_user_id()))
                     {
                         return Ok(Value::Null);
+                    }
+                    if !resting && idle.elapsed() >= REST {
+                        resting = true;
+                        if let Some((_, pool)) = &worker.resources.pool {
+                            pool.trim();
+                        }
+                        settle_heap();
                     }
                 }
             }
