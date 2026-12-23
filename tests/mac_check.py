@@ -142,11 +142,13 @@ def signatures(check):
     checked = []
     for name in ("sw_core", "rbx_query", "luau_check", "play_test", "studioworkflow-tc"):
         path = tool(name)
-        if path is not None:
+        # Intel runs a program without a signature, and one linked on another system has none.
+        if path is not None and (platform.machine() == "arm64"
+                                 or not subprocess.run(["/usr/bin/codesign", "-d", path], capture_output=True).returncode):
             check.command("/usr/bin/codesign", "--verify", "--strict", path, timeout=20)
             checked.append(name)
     if not checked:
-        raise Skipped("no native tools installed or built")
+        raise Skipped("no signed native tools installed or built")
     return checked
 
 

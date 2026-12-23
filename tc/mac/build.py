@@ -149,7 +149,7 @@ def build(crate, target, profile, native):
     return folder / target / profile
 
 
-def finish(source, destination, native):
+def finish(source, destination, native, target):
     shutil.copyfile(source, destination)
     destination.chmod(0o755)
     if native:
@@ -157,7 +157,9 @@ def finish(source, destination, native):
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", destination], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", destination], check=True)
     data = destination.read_bytes()
-    verify_signature(data)
+    # Zig signs for Apple Silicon only, the one that refuses an unsigned program.
+    if native or target == "macos-arm64":
+        verify_signature(data)
     foreign = [name for name in libraries(data) if not name.startswith(("/usr/lib/", "/System/Library/"))]
     if foreign:
         raise ValueError(f"{destination.name} needs libraries that another Mac may not have: {', '.join(foreign)}")
@@ -187,7 +189,7 @@ def main(argv=None):
     for crate in crates:
         folder = build(crate, TARGETS[args.target], args.profile, native)
         for name in TOOLS[crate]:
-            finish(folder / name, output / name, native)
+            finish(folder / name, output / name, native, args.target)
     if args.notices:
         sys.path.insert(0, str(REPOSITORY))
         from studioworkflow import __version__

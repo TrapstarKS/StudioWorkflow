@@ -94,11 +94,11 @@ class Finish(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch("builtins.print"))
 
-    def finish(self, data, native=False):
+    def finish(self, data, native=False, target="macos-arm64"):
         source = self.folder / "source"
         source.write_bytes(data)
         with mock.patch.object(build.subprocess, "run") as run:
-            build.finish(source, self.folder / "tool", native)
+            build.finish(source, self.folder / "tool", native, target)
         return [call.args[0][:4] for call in run.call_args_list]
 
     def test_only_system_libraries(self):
@@ -107,6 +107,12 @@ class Finish(unittest.TestCase):
         for name in ("/opt/homebrew/lib/libssl.3.dylib", "@rpath/libc++.1.dylib"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "another Mac"):
                 self.finish(executable(libraries=(name,)))
+
+    def test_only_intel_runs_a_program_without_a_signature(self):
+        self.finish(executable(signed=False), target="macos-x64")
+        for native, target in ((True, "macos-x64"), (False, "macos-arm64")):
+            with self.subTest(target=target), self.assertRaises(build.Unsigned):
+                self.finish(executable(signed=False), native, target)
 
     def test_only_framework_symbols_may_wait_for_the_loader(self):
         fine = [("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2)]
