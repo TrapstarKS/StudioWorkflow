@@ -29,6 +29,7 @@ KINDS = ("install", "suite", "build", "check", "rust", "native", "play")
 CRATES = ("tools", "core")
 TAIL_LINES, TAIL_CHARACTERS = 120, 12_000
 SUMMARY_LIMIT = 900_000  # GitHub drops a step summary above 1 MiB
+ERRORS, MESSAGE_CHARACTERS = 10, 4000  # GitHub keeps 10 errors per step and 4096 characters of each
 MARKS = {"ok": "✅", "failed": "❌", "skipped": "⚪"}
 
 
@@ -180,6 +181,27 @@ def write_summary(content):
         Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(content[:SUMMARY_LIMIT], encoding="utf-8")
 
 
+def announce(kind, title, message):
+    message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    title = title.replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+    print(f"::{kind} title={title}::{message}", flush=True)
+
+
+def annotate(results, host):
+    """The result on the page of the run. A log needs a GitHub login, and these do not."""
+    facts = ", ".join(f"{name}: {value}" for name, value in host.items())
+    table = "\n".join(f"[{result.state}] {result.stage.name} ({result.seconds:.0f} s) {result.detail[:200]}"
+                      for result in results)
+    announce("notice", "Every stage", f"{facts}\n{table}"[:MESSAGE_CHARACTERS])
+    failed = [result for result in results if result.state == "failed"]
+    for result in failed:
+        detail = result.detail[:400]
+        room = max(1, ERRORS // len(failed)) * MESSAGE_CHARACTERS - len(detail) - 1
+        message = f"{detail}\n{tail(result.log)[-room:]}"
+        for start in range(0, len(message), MESSAGE_CHARACTERS):
+            announce("error", result.stage.name, message[start:start + MESSAGE_CHARACTERS])
+
+
 def published():
     """(address, None) of this version's package for this Mac, or (None, why there is none)."""
     sys.path.insert(0, str(ROOT))
@@ -271,6 +293,9 @@ def main(argv=None):
     shutil.rmtree(OUTPUT, ignore_errors=True)
     OUTPUT.mkdir(parents=True)
     host, results = facts(), []
+    if os.environ.get("GITHUB_ACTIONS"):
+        # setup-python turns every traceback line into an error, and they would use up the ten.
+        print("::remove-matcher owner=python::", flush=True)
     with tempfile.TemporaryDirectory(prefix="sw-mac-job-", ignore_cleanup_errors=True) as scratch:
         waiting = [stage for stage in stages(args.python or [sys.executable], Path(scratch).resolve())
                    if not args.only or stage.kind in args.only]
@@ -284,6 +309,8 @@ def main(argv=None):
             print("::endgroup::")
             print(f"[{result.state}] {stage.name} ({result.seconds:.0f} s) {result.detail}", flush=True)
     write_summary(summary(results, (), host))
+    if os.environ.get("GITHUB_ACTIONS"):
+        annotate(results, host)
     failed = [result for result in results if result.state == "failed"]
     for result in failed:
         print(f"\n===== {result.stage.name}: {result.detail}\n{tail(result.log)}")
