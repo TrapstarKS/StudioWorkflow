@@ -635,6 +635,9 @@ class ChangeTests(ObserverCase):
         self.assertTrue(change.locked(game, "main", self.path))
         self.transport.request.assert_not_called()
         self.post("/changes", scripts=[self.script(self.after)])
+        # A save wants a sign of life from the last 5 s, and the real observer gives one every second.
+        self.post("/heartbeat")
+        self.write_status(updated=time.time())
         return {"all_synced": True}
 
     def invoke(self, **options):
