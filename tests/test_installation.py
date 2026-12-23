@@ -67,6 +67,22 @@ class InstallationTests(unittest.TestCase):
         workspace, _ = self.configure()
         self.assertEqual(installation.restart_bridge(workspace)["restarted"], False)
 
+    def test_an_update_killed_with_the_bridge_stopped_starts_it_when_repeated(self):
+        workspace, _ = self.configure()
+        heartbeat, identity = workspace.state / "supervisor.heartbeat", workspace.config["installation_id"]
+        started = []
+        with patch.object(installation, "_start_direct", started.append), \
+                patch.object(installation, "bridge_health", lambda *_: {"ok": True} if started else None):
+            for command, state, reason, expected in (
+                    ("stop", "stopped", "stop_requested", False), ("update", "running", None, False),
+                    ("update", "stopped", "repeated_start_failure", False), ("update", "stopped", "stop_requested", True)):
+                supervisor.request_stop(workspace.state / "supervisor.stop", identity, command=command)
+                (workspace.state / "supervisor.stop").unlink()
+                heartbeat.write_text(json.dumps({"at": 1, "pid": 1, "state": state, "reason": reason}), encoding="utf-8")
+                with self.subTest(command=command, state=state, reason=reason):
+                    self.assertEqual(installation.restart_bridge(workspace)["restarted"], expected)
+                    self.assertEqual(len(started), expected)
+
     def test_parse_places_rejects_unsafe_or_duplicate_values(self):
         self.assertEqual(self.places, {"lobby": {"place_id": 123}, "arena": {"place_id": 456}})
         for values in ([], ["../other=123"], ["Lobby=123"], ["nul=123"], ["arena=0"],
@@ -406,6 +422,78 @@ class InstallationTests(unittest.TestCase):
         with patch.object(installation, "Workspace", side_effect=OSError("database failure")), self.assertRaises(OSError):
             self.configure(port=12003)
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
+    def killed(self, action, writes):
+        """Run `action` and end it after so many written files, with no rollback, as a killed process. True if it got there."""
+        real, unlink, done = installation.atomic_write, Path.unlink, []
+
+        def write(path, *arguments, **options):
+            if len(done) == writes:
+                raise SystemExit
+            real(path, *arguments, **options)
+            done.append(path)
+
+        def remove(path, **options):
+            if len(done) == writes:
+                raise SystemExit
+            unlink(path, **options)
+        with patch.object(installation, "atomic_write", write), patch.object(Path, "unlink", remove):
+            try:
+                action()
+            except SystemExit:
+                return True
+        return False
+
+    def test_an_update_killed_after_any_write_can_be_repeated(self):
+        self.configure(agent="both")
+        for writes in range(40):
+            for name in ("observer.luau", "skill/SKILL.md", "skill/pages/edit.md"):
+                path = self.resources / name
+                path.write_text(f"-- release {writes}\n" + path.read_text(encoding="utf-8").split("\n", writes > 0)[-1],
+                                encoding="utf-8")
+            killed = self.killed(lambda: installation.update(self.root, restart=False), writes)
+            with self.subTest(writes=writes):
+                installation.update(self.root, restart=False)
+                self.assertTrue(installation.plugin_state(self.root)["current"])
+            if not killed:
+                break
+        self.assertFalse(killed)
+        self.assertGreater(writes, 8)
+
+    def test_a_first_setup_killed_after_any_write_can_be_repeated(self):
+        for writes in range(40):
+            self.root, self.plugins = self.directory / f"workspace {writes}", self.directory / f"plugins {writes}"
+            killed = self.killed(lambda: self.configure(agent="both"), writes)
+            with self.subTest(writes=writes):
+                self.configure(agent="both")
+                self.assertTrue(installation.plugin_state(self.root)["current"])
+            if not killed:
+                break
+        self.assertFalse(killed)
+        self.assertGreater(writes, 8)
+
+    def test_a_setup_that_failed_can_be_repeated_and_an_unrelated_skill_is_kept(self):
+        with patch.object(installation, "Workspace", side_effect=OSError("database failure")), self.assertRaises(OSError):
+            self.configure(agent="both")
+        self.configure(agent="both")
+        self.assertTrue((self.root / ".claude/skills/studioworkflow/SKILL.md").is_file())
+        (self.root / ".claude/skills/studioworkflow/.studioworkflow-owned").unlink()
+        with self.assertRaisesRegex(ValueError, "unrelated skill"):
+            self.configure(agent="both")
+
+    def test_a_startup_change_killed_after_any_write_can_be_repeated(self):
+        workspace, _ = self.configure()
+        with patch.object(installation.sys, "platform", "win32"), patch.object(installation.subprocess, "run"), \
+                patch.object(installation, "_windows_startup_folder", return_value=self.directory / "Startup"):
+            for first, writes in ((True, 1), (False, 1), (False, 2)):
+                executable = str(self.directory / f"python {first} {writes}.exe")
+                with self.subTest(first=first, writes=writes), patch.object(installation.sys, "executable", executable):
+                    killed = self.killed(lambda: installation.install_startup(
+                        workspace, before_launch=None if first else lambda: None), writes)
+                    self.assertEqual(killed, writes == 1)
+                    path = installation.install_startup(workspace, before_launch=None if first else lambda: None)
+                    self.assertIn(executable, path.read_text())
+                    self.assertTrue(installation.startup_status(workspace)["configured"])
 
     def test_uninstall_preserves_workspace_and_refuses_changed_plugin(self):
         workspace, plugin = self.configure()
