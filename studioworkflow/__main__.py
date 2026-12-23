@@ -608,7 +608,7 @@ def initialize(args):
     if sys.platform == "linux":
         result.update(restart_studio_required=False, studio=linux.NO_STUDIO, next=(
             "Connect the MCP server, then use play_test on a place file" if args.startup
-            else "Start studioworkflow run or connect the MCP server"))
+            else "Start or restart studioworkflow run, or connect the MCP server"))
         if problem := linux.vulkan_problem():
             result["pictures"] = problem
     return result

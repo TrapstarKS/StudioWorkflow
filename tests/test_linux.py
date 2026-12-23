@@ -178,7 +178,7 @@ class StudioTest(unittest.TestCase):
             result = diagnostics.doctor(root)
         checks = {item["name"]: item for item in result["checks"]}
         self.assertTrue(checks["platform"]["ok"] and checks["studio"]["ok"])
-        self.assertEqual(result["warnings"], ["Install: x"])
+        self.assertEqual((result["pictures"], result["warnings"]), ("Install: x", []))
         self.assertEqual({name for name, item in checks.items() if not item["ok"]}, {"service", "plugin_version"})
 
 

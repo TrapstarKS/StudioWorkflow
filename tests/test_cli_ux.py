@@ -78,7 +78,10 @@ class DoctorTest(WorkspaceCase):
         self.assertFalse(service["ok"])
         self.assertIn("No bridge is listening", service["detail"])
         self.assertIn(diagnostics.command(self.root, "run"), service["fix"])
-        self.assertIn(diagnostics.command(self.root, "studio-open", "--place", "main"), check(result, "studio")["fix"])
+        if sys.platform == "linux":
+            self.assertTrue(check(result, "studio")["ok"], "no Studio can open here")
+        else:
+            self.assertIn(diagnostics.command(self.root, "studio-open", "--place", "main"), check(result, "studio")["fix"])
         self.assertEqual(result["latency"], {"health_round_trip_ms": None, "heartbeat_age_seconds": {"main": None}})
         opener.assert_not_called()
 

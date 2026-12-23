@@ -115,7 +115,7 @@ def doctor(root):
           linux.NO_STUDIO if on_linux else "Roblox Studio runs on macOS and Windows",
           "Run StudioWorkflow on Windows, macOS or Linux")
     if on_linux and (problem := linux.vulkan_problem()):
-        result["warnings"].append(problem)
+        result["pictures"] = problem
     try:
         config = read_config(root)
     except (ValueError, OSError) as error:
