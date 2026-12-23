@@ -457,6 +457,12 @@ class MenuSafetyTest(IsolatedTest):
         self.menu.assert_called_once_with("save", WINDOW)
         self.version.assert_called_once()
 
+    def test_a_menu_refused_before_the_press_is_not_an_unconfirmed_save(self):
+        self.menu.side_effect = studio._StudioUnsafe("Dismiss the dialog.")
+        result = self.save()
+        self.assertEqual((result["state"], result["note"]), ("needs_user_action", "Dismiss the dialog."))
+        self.menu.assert_called_once_with("save", WINDOW)
+
     def test_no_new_version_and_new_place_after_click_are_inconclusive(self):
         self.assertEqual(self.save()["state"], "unconfirmed")
         self.elapsed = 0

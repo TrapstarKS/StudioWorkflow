@@ -1538,8 +1538,12 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
         if hasattr(workspace, "database"):
             observer_save.require_studio_route(workspace, place)
         attempted = True
-        if _mac_action("save", selection.window) != "clicked":
-            raise RuntimeError("Unknown menu response")
+        try:
+            if _mac_action("save", selection.window) != "clicked":
+                raise RuntimeError("Unknown menu response")
+        except _StudioUnsafe:
+            attempted = False  # refused before the menu was pressed
+            raise
         report.update("waiting_for_saved_version", previous_version=before, timeout_seconds=wait)
         deadline = time.monotonic() + wait
         while (remaining := deadline - time.monotonic()) > 0:
@@ -2051,25 +2055,6 @@ def _started(pid):
     return identity[1]
 
 
-# The menu belongs to the whole application, so an extra window or a sheet blocks the click.
-MAC_SAVE_SCRIPT = """
-function run(argv) {
-    const matches = Application("System Events").applicationProcesses.whose({unixId: Number(argv[0])})()
-    if (matches.length !== 1 || matches[0].bundleIdentifier() !== "com.Roblox.RobloxStudio") return "blocked"
-    const p = matches[0]
-    function ready() {
-        const windows = p.windows()
-        return windows.length === 1 && windows[0].subrole() === "AXStandardWindow" &&
-            windows[0].sheets().length === 0 && windows[0].name() === argv[1]
-    }
-    if (!ready()) return "blocked"
-    const file = p.menuBars[0].menuBarItems.byName("File").menus[0]
-    const items = file.menuItems.whose({name: "Save to Roblox"})()
-    if (items.length !== 1 || !items[0].enabled() || !ready()) return "blocked"
-    items[0].click()
-    return "clicked"
-}
-"""
 _BLOCKED = "Studio changed or is busy. Check the window and dismiss any dialogs."
 
 
@@ -2112,12 +2097,18 @@ def _mac_action(action, target=None):
         if _started(target.pid) != target.started:
             raise _StudioUnsafe("Studio process changed before closing. Check the place.")
         return "requested" if mac_windows.quit_application(target.pid) else "refused"
-    reply = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-", str(target.pid), target.title],
-                           input=MAC_SAVE_SCRIPT, text=True, capture_output=True, timeout=6, check=True)
-    value = reply.stdout.strip()
-    if value == "blocked":
+    # The menu belongs to the whole application, so a dialog or another place blocks the press.
+    try:
+        windows = _mac_windows(target.pid)
+    except OSError as error:
+        raise _StudioUnsafe(_BLOCKED) from error
+    if any(window.blocked for window in windows) or _mac_main_titles(windows) != [target.title]:
         raise _StudioUnsafe(_BLOCKED)
-    return value
+    if _started(target.pid) != target.started:
+        raise _StudioUnsafe("Studio process changed before saving. Check the place.")
+    if not mac_windows.press_menu_item(target.pid, "File", "Save to Roblox"):
+        raise _StudioUnsafe("Studio offers no File > Save to Roblox right now. Save this place in Studio.")
+    return "clicked"
 
 
 def _studio_windows(title=None, place_id=None):

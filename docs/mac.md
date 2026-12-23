@@ -16,10 +16,9 @@ Needs macOS 11 or newer, Git, Roblox Studio and Python 3.11 or newer for your pr
 
 | Permission | Needed for | Without it |
 | --- | --- | --- |
-| **Accessibility** for the program that runs StudioWorkflow (Terminal, Claude, Codex) | Reading Studio window titles and dialogs | Open, save and close still work while the plugin is connected. Otherwise the reply is `accessibility_required` |
-| **Automation** of System Events | Only the **File > Save to Roblox** fallback, when Studio does not offer `save_place` | That save asks for user action |
+| **Accessibility** for the program that runs StudioWorkflow (Terminal, Claude, Codex) | Reading Studio window titles and dialogs, and the **File > Save to Roblox** fallback when Studio does not offer `save_place` | Open, save and close still work while the plugin is connected. Otherwise the reply is `accessibility_required`, and the fallback asks you to save |
 
-Both are in System Settings > Privacy & Security. StudioWorkflow never opens the prompt by itself.
+It is in System Settings > Privacy & Security. StudioWorkflow never opens the prompt by itself and needs no Automation permission.
 
 ## Native tools
 

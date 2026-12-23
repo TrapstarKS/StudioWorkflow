@@ -242,6 +242,7 @@ class References:
     def __init__(self):
         self.values, self.counts, self.applications, self.errors = {}, {}, {}, {}
         self.items = set()
+        self.pressed, self.press_status = [], 0
         self.next = 1000
         self.allowed = True
         self.longest_wait = 6
@@ -259,6 +260,9 @@ class References:
         assert self.counts[handle] > 0, "released twice"
         assert handle not in self.items, "an array item belongs to its array"
         self.counts[handle] -= 1
+        if not self.counts[handle] and isinstance(self.values[handle], list):
+            for item in self.values[handle]:
+                self.counts[item] = 0
 
     def CFStringCreateWithCString(self, allocator, text, encoding):
         return self.add(text.decode())
@@ -327,6 +331,20 @@ class References:
         return 0
 
 
+    def AXUIElementPerformAction(self, element, action):
+        assert self.live(action) == "AXPress"
+        self.pressed.append(self.live(element)["AXTitle"])
+        return self.press_status
+
+
+def menu_bar(*items, menu="File"):
+    """One menu next to the Apple one. items: (title, enabled)."""
+    entries = [{"AXRole": "AXMenuItem", "AXTitle": title, "AXEnabled": enabled} for title, enabled in items]
+    return {"AXChildren": [
+        {"AXRole": "AXMenuBarItem", "AXTitle": title, "AXChildren": [{"AXRole": "AXMenu", "AXChildren": children}]}
+        for title, children in (("Apple", []), (menu, entries))]}
+
+
 def window(title, *, subrole="AXStandardWindow", modal=False, children=()):
     return {"AXTitle": title, "AXSubrole": subrole, "AXModal": modal,
             "AXChildren": [{"AXRole": role} for role in children]}
@@ -367,6 +385,34 @@ class Accessibility(unittest.TestCase):
         self.api.allowed = False
         with self.assertRaises(mac_windows.NotTrusted):
             self.windows(window(TITLE))
+
+    def press(self, bar, status=0):
+        self.api.pressed, self.api.press_status = [], status
+        self.api.applications = {40: {"AXMenuBar": bar}}
+        return mac_windows.press_menu_item(40, "File", "Save to Roblox")
+
+    def test_the_menu_item_is_pressed_once(self):
+        save = "Save to Roblox", True
+        self.assertIs(self.press(menu_bar(("Save to File", True), save)), True)
+        self.assertEqual(self.api.pressed, ["Save to Roblox"])
+        # No answer in time: Studio can have received it, so it counts as sent.
+        self.assertIs(self.press(menu_bar(save), status=-25204), True)
+        with self.assertRaises(OSError):
+            self.press(menu_bar(save), status=-25200)
+        self.assertEqual(self.api.pressed, ["Save to Roblox"])
+        self.assert_released()
+
+    def test_nothing_is_pressed_without_one_enabled_item(self):
+        save = "Save to Roblox", True
+        for bar in (None, menu_bar(("Save to Roblox", False)), menu_bar(("Save to File", True)), menu_bar(save, save),
+                    menu_bar(save, menu="Edit")):
+            with self.subTest(bar=bar):
+                self.assertIs(self.press(bar), False)
+                self.assertEqual(self.api.pressed, [])
+        self.api.errors = {"AXEnabled": -25204}
+        self.assertIs(self.press(menu_bar(save)), False)
+        self.assertEqual(self.api.pressed, [])
+        self.assert_released()
 
     def test_a_missing_framework_means_no_permission(self):
         with patch.object(mac_windows, "_accessibility", side_effect=OSError()):
@@ -450,6 +496,30 @@ class StudioWindows(MacCase):
         self.lib.processes[40] = (APP, 300, {})
         del self.lib.processes[41]
         self.assertIn("not the Studio that reported this place", str(self.refused(self.CLIENT)))
+
+    def test_the_menu_saves_only_the_identified_place(self):
+        with patch.object(mac_windows, "press_menu_item", return_value=True) as press:
+            self.shown[40].append(mac_windows.Window("Output", False))
+            self.assertEqual(studio._mac_action("save", self.TARGET), "clicked")
+            press.assert_called_once_with(40, "File", "Save to Roblox")
+            press.reset_mock()
+            for shown in ([], OSError("busy"), [mac_windows.Window(TITLE, True)],
+                          [mac_windows.Window("Another - Roblox Studio", False)],
+                          [mac_windows.Window(TITLE, False), mac_windows.Window("Another - Roblox Studio", False)]):
+                self.shown[40] = shown
+                with self.subTest(shown=shown), self.assertRaises(studio._StudioUnsafe):
+                    studio._mac_action("save", self.TARGET)
+            self.shown[40] = [mac_windows.Window(TITLE, False)]
+            with self.assertRaisesRegex(studio._StudioUnsafe, "process changed"):
+                studio._mac_action("save", studio._Window(40, 99.5, 99.5, TITLE))
+            self.trusted.return_value = False
+            with self.assertRaises(studio._NeedsAccessibility):
+                studio._mac_action("save", self.TARGET)
+            press.assert_not_called()
+            self.trusted.return_value = True
+            press.return_value = False
+            with self.assertRaisesRegex(studio._StudioUnsafe, "offers no File"):
+                studio._mac_action("save", self.TARGET)
 
     def test_quit_goes_once_to_the_identified_process(self):
         with patch.object(mac_windows, "quit_application", return_value=True) as quit_application:

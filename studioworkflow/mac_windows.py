@@ -1,10 +1,12 @@
-"""Studio windows on macOS through the Accessibility C API, and one graceful quit through NSRunningApplication.
+"""Studio windows and one menu item on macOS through the Accessibility C API, and one graceful quit through
+NSRunningApplication.
 
-No osascript, so no Automation prompt and no process per look. Reading windows needs Accessibility for the program
+No osascript, so no Automation prompt and no process per look. Windows and menus need Accessibility for the program
 that runs StudioWorkflow. Asking whether it was granted never opens a prompt."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
@@ -74,6 +76,7 @@ def _accessibility():
     lib.AXUIElementSetMessagingTimeout.restype = ctypes.c_int
     lib.AXUIElementCopyAttributeValue.argtypes = [ref, ref, ctypes.POINTER(ref)]
     lib.AXUIElementCopyAttributeValue.restype = ctypes.c_int
+    lib.AXUIElementPerformAction.argtypes, lib.AXUIElementPerformAction.restype = [ref, ref], ctypes.c_int
     return lib
 
 
@@ -86,6 +89,8 @@ def trusted():
 
 # kAXErrorNoValue and kAXErrorAttributeUnsupported: the element answered that it has none.
 _ABSENT = (-25212, -25205)
+# kAXErrorCannotComplete: no answer in time. The request can still have arrived.
+_UNANSWERED = -25204
 
 
 def _copy(element, name):
@@ -131,11 +136,11 @@ def _flag(element, name):
         lib.CFRelease(value)
 
 
-def _each(element, name, read):
-    """`read` of every item. The items belong to the array, so nothing keeps one after this returns."""
+def _items(element, name, read):
+    """`read` of the list of items. They belong to the array, so nothing keeps one after this returns."""
     value = _copy(element, name)
     if not value:
-        return []
+        return read([])
     lib = core_foundation()
     try:
         if lib.CFGetTypeID(value) != lib.CFArrayGetTypeID():
@@ -143,9 +148,13 @@ def _each(element, name, read):
         count = lib.CFArrayGetCount(value)
         if not 0 <= count <= MAX_ITEMS:
             raise OSError(f"Too many Accessibility items ({name})")
-        return [read(lib.CFArrayGetValueAtIndex(value, position)) for position in range(count)]
+        return read([lib.CFArrayGetValueAtIndex(value, position) for position in range(count)])
     finally:
         lib.CFRelease(value)
+
+
+def _each(element, name, read):
+    return _items(element, name, lambda items: [read(item) for item in items])
 
 
 def _limit_waits(lib):
@@ -164,8 +173,8 @@ def _window(element):
     return Window(_text(element, "AXTitle"), blocked)
 
 
-def windows(pid):
-    """Windows of one process. A fullscreen window on another Space is not listed, so none proves nothing."""
+@contextmanager
+def _application(pid):
     if not trusted():
         raise NotTrusted()
     lib = _accessibility()
@@ -174,13 +183,66 @@ def windows(pid):
     if not application:
         raise OSError("Cannot inspect the Studio windows")
     try:
-        found = _each(application, "AXWindows", _window)
+        yield application
     finally:
         core_foundation().CFRelease(application)
+
+
+def windows(pid):
+    """Windows of one process. A fullscreen window on another Space is not listed, so none proves nothing."""
+    with _application(pid) as application:
+        found = _each(application, "AXWindows", _window)
     if any(window.blocked for window in found):
         # One modal window holds every other window of the application.
         return [Window(window.title, True) for window in found]
     return found
+
+
+def _only(items, role, title=None):
+    found = [item for item in items if _text(item, "AXRole") == role and title in (None, _text(item, "AXTitle"))]
+    return found[0] if len(found) == 1 else None
+
+
+def press_menu_item(pid, menu, title):
+    """Press one enabled menu item, once. False when nothing was pressed. OSError when the result is unknown."""
+    pressed = False
+
+    def press(items):
+        nonlocal pressed
+        item = _only(items, "AXMenuItem", title)
+        if item is None or not _flag(item, "AXEnabled"):
+            return False
+        action = cf_string("AXPress")
+        pressed = True
+        try:
+            status = _accessibility().AXUIElementPerformAction(item, action)
+        finally:
+            core_foundation().CFRelease(action)
+        if status not in (0, _UNANSWERED):
+            raise OSError(f"Studio refused the menu item ({status})")
+        return True
+
+    def open_menu(items):
+        found = _only(items, "AXMenu")
+        return found is not None and _items(found, "AXChildren", press)
+
+    def find_menu(items):
+        found = _only(items, "AXMenuBarItem", menu)
+        return found is not None and _items(found, "AXChildren", open_menu)
+
+    try:
+        with _application(pid) as application:
+            bar = _copy(application, "AXMenuBar")
+            if not bar:
+                return False
+            try:
+                return _items(bar, "AXChildren", find_menu)
+            finally:
+                core_foundation().CFRelease(bar)
+    except OSError:
+        if pressed:
+            raise
+        return False
 
 
 @lru_cache(maxsize=1)
