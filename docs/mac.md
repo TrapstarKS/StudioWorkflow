@@ -78,7 +78,7 @@ For MP4, `brew install ffmpeg` is enough: the Homebrew and MacPorts folders are 
 .venv/bin/python tests/mac_check.py --workspace "$HOME/Roblox/Test" --place test
 ```
 
-It takes under five minutes and writes `build/mac-check.json` without personal paths. A step that this Mac cannot run is skipped with the reason. The first form uses a temporary workspace and needs no Studio. The second also opens and closes a **disposable** place, and closing can ask Studio to save it.
+It takes under five minutes and writes `build/mac-check.json` without personal paths, and the picture of its headless Play beside it, in `build/mac-check.png`: a red brick block, a blue ball and a character on a gray floor with studs, under a sky and a line of text. A step that this Mac cannot run is skipped with the reason. The first form uses a temporary workspace and needs no Studio. The second also opens and closes a **disposable** place, and closing can ask Studio to save it.
 
 ## What was tested, and how
 

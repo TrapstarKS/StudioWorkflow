@@ -30,6 +30,7 @@ CRATES = ("tools", "core")
 TAIL_LINES, TAIL_CHARACTERS = 120, 12_000
 SUMMARY_LIMIT = 900_000  # GitHub drops a step summary above 1 MiB
 ERRORS, MESSAGE_CHARACTERS = 10, 4000  # GitHub keeps 10 errors per step and 4096 characters of each
+TOLD = re.compile(r"\[ *(ok|skipped|failed)\] |skipped \d+: |Ran \d+ |test result: ")  # the lines that count what ran
 MARKS = {"ok": "✅", "failed": "❌", "skipped": "⚪"}
 
 
@@ -193,6 +194,10 @@ def annotate(results, host):
     table = "\n".join(f"[{result.state}] {result.stage.name} ({result.seconds:.0f} s) {result.detail[:200]}"
                       for result in results)
     announce("notice", "Every stage", f"{facts}\n{table}"[:MESSAGE_CHARACTERS])
+    for result in results[:ERRORS - 1]:  # it keeps ten notices too
+        told = [line for line in text(result.log).splitlines() if TOLD.match(line)] if result.state != "skipped" else ()
+        if told:
+            announce("notice", result.stage.name, "\n".join(told)[:MESSAGE_CHARACTERS])
     failed = [result for result in results if result.state == "failed"]
     for result in failed:
         detail = result.detail[:400]
@@ -280,8 +285,10 @@ def stages(pythons, scratch):
         yield Stage(f"Python tests of the executables of {crate}", "native", [
             ["cargo", "build", "--release", "--locked", "--manifest-path", manifest],
             [sys.executable, "-I", "tests/check_native.py", crate]], 900, env, skip=rust)
+    # From the copy, which has nothing built: a check prefers what this checkout built to what setup installed.
     yield Stage("Published package: a Play with a picture", "play",
-                [[installed, "tests/mac_check.py", "--output", OUTPUT / "mac-check-published.json"]], 400, skip=missing)
+                [[installed, copy / "tests/mac_check.py", "--tools", "--output", OUTPUT / "mac-check-published.json"]], 400,
+                skip=missing)
 
 
 def main(argv=None):

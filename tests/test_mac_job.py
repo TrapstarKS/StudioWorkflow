@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 from urllib.error import HTTPError, URLError
+import zlib
 
 import mac_check
 import mac_job
@@ -124,6 +126,11 @@ class JobTest(unittest.TestCase):
             for number in range(4):
                 self.assertTrue(any(title == f"s{number}" and "100% of a" in message for _, title, message in found))
             self.assertEqual([kind for kind, _, _ in announced(Stage("fine", "suite", [python("pass")], 60))], ["notice"])
+            # What a stage that passed counted or skipped shows too.
+            told = "print('[     ok] Play (3 s)\\n[skipped] picture (0 s) no Metal\\nskipped 2: no git\\nRan 9 tests\\nnoise')"
+            _, notice = announced(Stage("check", "check", [python(told)], 60))
+            self.assertEqual(notice, ("notice", "check", "[     ok] Play (3 s)\n[skipped] picture (0 s) no Metal\n"
+                                      "skipped 2: no git\nRan 9 tests"))
         self.assertNotIn("::error", self.job(Stage("bad", "suite", [python("raise SystemExit(3)")], 60))[1])
 
     def test_all_passed(self):
@@ -190,6 +197,55 @@ class StagesTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "no/such/file"}), \
                 self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY names a file that does not exist"):
             mac_check.tool("rbx_query")
+
+    def test_the_published_tools_are_checked_where_nothing_was_built(self):
+        *_, play = self.stages(("https://example.invalid/tools.zip", None))
+        self.assertEqual(play.kind, "play")
+        (interpreter, script, *options), = play.commands
+        self.assertEqual(script, Path("scratch/StudioWorkflow/tests/mac_check.py"))
+        self.assertEqual(interpreter, Path("scratch/StudioWorkflow/.venv/bin/python"))
+        self.assertEqual(options, ["--tools", "--output", mac_job.OUTPUT / "mac-check-published.json"])
+
+    def test_a_tool_that_was_not_checked_fails_only_where_every_tool_is_needed(self):
+        steps = {"signatures": [], "offline": [], "play": {}, "login_service": {}, "unit_tests": []}
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out/check.json"
+        for skipped, options, code in (((), ["--tools"], 0), (("play",), [], 0), (("play",), ["--tools"], 1),
+                                       (("offline",), ["--tools"], 1), (("login_service",), ["--tools"], 0)):
+            with self.subTest(skipped=skipped, options=options), contextlib.ExitStack() as patches:
+                for name, detail in steps.items():
+                    patches.enter_context(mock.patch.object(mac_check, name, side_effect=mac_check.Skipped("not here")
+                                                            if name in skipped else None, return_value=detail))
+                patches.enter_context(mock.patch.object(mac_check, "host", return_value={}))
+                patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                self.assertEqual(int(mac_check.main([*options, "--output", str(output)])), code)
+                self.assertIs(json.loads(output.read_text(encoding="utf-8"))["ok"], not code)
+
+    def test_the_picture_of_the_play_stays_beside_the_report(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        shot, log = folder / "shot.png", folder / "log.txt"
+        rows = b"".join(b"\0" + bytes((row, 90, 200)) * 4 for row in range(4))
+        shot.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+                         + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        log.write_text("mac-check 42\n", encoding="utf-8")
+        report = {"ok": True, "log": str(log), "visual": {"captures": [{"path": str(shot)}]}}
+        check = SimpleNamespace(options=SimpleNamespace(output=folder / "new/check.json"),
+                                workflow=mock.Mock(return_value=json.dumps(report)))
+        with mock.patch.object(mac_check, "tool", return_value=Path("play_test")), \
+                mock.patch.object(mac_check, "metal", return_value=False) as metal, \
+                mock.patch.object(mac_check, "sample", return_value=folder):
+            # A Mac with no graphics device still runs the scripts of a place.
+            self.assertEqual(set(mac_check.play(check, folder, False)), {"seconds"})
+            self.assertNotIn("capture", check.workflow.call_args.args[-1])
+            with mock.patch.object(mac_check.sys, "platform", "darwin"), \
+                    self.assertRaisesRegex(mac_check.Skipped, "no Metal device"):
+                mac_check.play(check, folder)
+            metal.return_value = True
+            self.assertEqual(mac_check.play(check, folder)["picture"], [4, 4])
+        self.assertIn("capture", check.workflow.call_args.args[-1])
+        self.assertEqual((folder / "new/check.png").read_bytes(), shot.read_bytes())
 
     def test_the_check_tells_why_each_native_test_failed(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

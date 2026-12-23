@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -30,11 +31,30 @@ PLACE = """<roblox version="4">
   <Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
     <Item class="Part" referent="B"><Properties><string name="Name">Floor</string><bool name="Anchored">true</bool>
       <Vector3 name="size"><X>60</X><Y>2</Y><Z>60</Z></Vector3>
-      <Color3uint8 name="Color3uint8">4294901760</Color3uint8></Properties></Item>
+      <Color3uint8 name="Color3uint8">4286545791</Color3uint8></Properties></Item>
+    <Item class="Part" referent="C"><Properties><string name="Name">Block</string><bool name="Anchored">true</bool>
+      <Vector3 name="size"><X>6</X><Y>6</Y><Z>6</Z></Vector3><token name="Material">848</token>
+      <CoordinateFrame name="CFrame"><X>-8</X><Y>4</Y><Z>-18</Z><R00>0.866</R00><R01>0</R01><R02>0.5</R02><R10>0</R10>
+        <R11>1</R11><R12>0</R12><R20>-0.5</R20><R21>0</R21><R22>0.866</R22></CoordinateFrame>
+      <Color3uint8 name="Color3uint8">4294920264</Color3uint8></Properties></Item>
+    <Item class="Part" referent="D"><Properties><string name="Name">Ball</string><bool name="Anchored">true</bool>
+      <Vector3 name="size"><X>7</X><Y>7</Y><Z>7</Z></Vector3><token name="shape">0</token>
+      <CoordinateFrame name="CFrame"><X>8</X><Y>4.5</Y><Z>-18</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10>
+        <R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+      <Color3uint8 name="Color3uint8">4280193279</Color3uint8></Properties></Item>
+  </Item>
+  <Item class="StarterGui" referent="G"><Properties><string name="Name">StarterGui</string></Properties>
+    <Item class="ScreenGui" referent="H"><Properties><string name="Name">Gui</string></Properties>
+      <Item class="TextLabel" referent="T"><Properties><string name="Name">Title</string>
+        <string name="Text">StudioWorkflow draws this text</string><float name="TextSize">28</float>
+        <UDim2 name="Size"><XS>0</XS><XO>480</XO><YS>0</YS><YO>60</YO></UDim2>
+        <UDim2 name="Position"><XS>0.5</XS><XO>-240</XO><YS>0</YS><YO>40</YO></UDim2></Properties></Item>
+    </Item>
   </Item>
   <Item class="ServerScriptService" referent="S"><Properties><string name="Name">ServerScriptService</string></Properties>
     <Item class="Script" referent="M"><Properties><string name="Name">Main</string>
-      <ProtectedString name="Source"><![CDATA[print("mac-check " .. 6 * 7)]]></ProtectedString></Properties></Item>
+      <ProtectedString name="Source"><![CDATA[print("mac-check " .. 6 * 7)
+workspace:SetAttribute("Answer", 6 * 7)]]></ProtectedString></Properties></Item>
   </Item>
 </roblox>
 """
@@ -137,7 +157,7 @@ def tool(name):
 def unit_tests(check, module):
     result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
                             capture_output=True, text=True, timeout=min(90, check.left()))
-    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*|Owner of launchd.*)$", result.stderr, re.M)
+    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*)$", result.stderr, re.M)
     if result.returncode:
         # The end of each block has the line that failed and its message. This run can be the only one on such a Mac.
         blocks = re.split(r"^={70}\n", re.split(r"^-{70}\nRan ", result.stderr, flags=re.M)[0], flags=re.M)[1:]
@@ -313,29 +333,34 @@ def metal():
     return bool(device())
 
 
-def play(check, folder):
+def play(check, folder, picture=True):
     if tool("play_test") is None:
         raise Skipped("play_test is not installed. Build it with tc/mac/build.py")
-    if sys.platform == "darwin" and not metal():
+    if picture and sys.platform == "darwin" and not metal():
         raise Skipped("this Mac offers no Metal device, as in some virtual machines")
     game = sample(check, folder)
-    steps = json.dumps([{"wait": 0.5}, {"capture": {"region": [0, 0, 320, 180]}}])
+    steps = json.dumps([{"wait": "workspace:GetAttribute('Answer') == 42", "timeout": 10},
+                        *([{"capture": True}] if picture else [])])
     begun = time.monotonic()
     # A failed Play exits with 1 and still reports.
     report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "2", "--steps", steps,
                                        timeout=90, codes=(0, 1)))
     if report.get("ok") is not True:
         raise RuntimeError("the Play failed: " + json.dumps(report)[:1500])
+    if not picture:
+        return {"seconds": round(time.monotonic() - begun, 1)}
     if "mac-check 42" not in Path(report["log"]).read_text(encoding="utf-8"):
         raise RuntimeError("the script of the place did not print")
     shots = (report.get("visual") or {}).get("captures") or []
     if len(shots) != 1:
         raise RuntimeError(f"expected one picture, found {len(shots)}")
-    width, height, colors = pixels(Path(shots[0]["path"]))
+    kept = check.options.output.with_suffix(".png")  # somebody has to look at it: colors do not tell a right picture
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(shots[0]["path"], kept)
+    width, height, colors = pixels(kept)
     if colors < 4:
         raise RuntimeError("the picture has a single color")
-    return {"seconds": round(time.monotonic() - begun, 1), "picture": [width, height], "distinct_values": colors,
-            "adapter": (report.get("visual") or {}).get("adapter")}
+    return {"seconds": round(time.monotonic() - begun, 1), "picture": [width, height], "distinct_values": colors}
 
 
 def studio_cycle(check, workspace, place):
@@ -367,7 +392,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workspace", type=Path, help="configured game folder of a disposable place")
     parser.add_argument("--place", help="its alias")
-    parser.add_argument("--output", type=Path, default=ROOT / "build/mac-check.json")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/mac-check.json",
+                        help="the report. The picture of the Play goes beside it, as .png")
+    parser.add_argument("--tools", action="store_true", help="every native tool has to be installed and work: "
+                        "a skipped check of them is a failure")
     options = parser.parse_args(argv)
     if (options.workspace is None) != (options.place is None):
         parser.error("give --workspace and --place together")
@@ -378,14 +406,18 @@ def main(argv=None):
         check.step("host", host, check)
         check.step("macOS modules against the system", unit_tests, check, "test_mac_native")
         check.step("macOS paths with doubles", unit_tests, check, "test_mac_port")
+        before = len(check.steps)
         check.step("signatures of the native tools", signatures, check)
         check.step("offline tools", offline, check, folder)
+        check.step("Play without a picture", play, check, folder, False)
         check.step("Play with a picture", play, check, folder)
         check.step("second Play", play, check, folder)
+        needed = check.steps[before:] if options.tools else []
         check.step("login service", login_service, check, folder)
         check.step("Studio open and close", studio_cycle, check, options.workspace and options.workspace.resolve(),
                    options.place)
-    failed = [step["step"] for step in check.steps if step["state"] == "failed"]
+    failed = [step["step"] for step in check.steps if step["state"] == "failed"
+              or step["state"] == "skipped" and step in needed]
     report = {"ok": not failed, "seconds": round(time.monotonic() - check.started, 1), "steps": check.steps}
     options.output.parent.mkdir(parents=True, exist_ok=True)
     options.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
