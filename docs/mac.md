@@ -83,10 +83,11 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 | How | What it covers |
 | --- | --- |
 | Simulated system answers, on every system | Which Studio process owns a place, open, save and close, dialogs, the login item, the Play helper, file events |
-| `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | Installation in one command, the login item, the Python suite, `tools/` and `core/` built and tested, the macOS calls against the real system |
+| A real Apple Silicon Mac of GitHub, without Studio | For 1.7.2: the Python suite, and `tools/` and `core/` built and tested |
+| `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | Newer than 1.7.2: installation in one command, the login item, the suites above and the macOS calls against the real system |
 | Files inspected without running them | Tools built on another system: header, linked libraries, and the signature on Apple Silicon |
 
-The result of the second row is in the summary of the latest **Tests** run on GitHub. The table says what the job checks, not that it passed.
+The third row says what the job checks, not that it passed: the result is in the summary of the latest **Tests** run on GitHub.
 
 ## What still needs a person with a Mac
 
