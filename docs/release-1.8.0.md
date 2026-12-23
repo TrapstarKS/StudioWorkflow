@@ -4,9 +4,9 @@ Saved scripts reach Studio in about half the time in a large game, a warm Play i
 
 ## What is better
 
-**Editing.** Measured with a simulated game of 8 places and 9,000 scripts, two simulated Studio windows and a computer at 99% CPU:
+**Editing.** Measured with a simulated game of 8 places and 9,000 scripts, two simulated Studio windows and a computer at 99% CPU. "Before" is the development version without this change:
 
-| | 1.7.2 | 1.8.0 |
+| | Before | 1.8.0 |
 | --- | --- | --- |
 | One saved script reaches Studio, median | 838 ms | 400 ms |
 | Slowest one | 3,043 ms | 525 ms |
