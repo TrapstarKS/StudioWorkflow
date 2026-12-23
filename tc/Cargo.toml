@@ -21,6 +21,7 @@ kiu-mesh = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4c
 kiu-texture = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
 kiu-csg = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
 blake3 = "1"
+crc32fast = "1"
 egui = "0.37"
 egui-wgpu = "0.37"
 glam = "0.34"
