@@ -623,6 +623,8 @@ def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
             "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
             "RunAtLoad": True, "KeepAlive": keep_alive, "ThrottleInterval": 10,
+            # Without it launchd slows the CPU and the disk of the bridge down. True is the file of 1.7.2 and older.
+            **({} if keep_alive is True else {"ProcessType": "Interactive"}),
             "EnvironmentVariables": {"PYTHONPATH": module_environment()["PYTHONPATH"], "PYTHONUNBUFFERED": "1"},
             "StandardOutPath": str(workspace.state / "launcher.log"),
             "StandardErrorPath": str(workspace.state / "launcher-error.log"),

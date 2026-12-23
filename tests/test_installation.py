@@ -485,6 +485,7 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(execute.call_args.args[0][:2], ["launchctl", "bootstrap"])
             # A crash restarts the supervisor. A stop request ends it with exit code 0 and must hold.
             self.assertEqual((definition["RunAtLoad"], definition["KeepAlive"]), (True, {"SuccessfulExit": False}))
+            self.assertEqual(definition["ProcessType"], "Interactive")
             installation.remove_startup(workspace)
             self.assertFalse(path.exists())
         self.assertTrue(plugin.exists())
@@ -552,7 +553,8 @@ class InstallationTests(unittest.TestCase):
                 patch.object(installation.subprocess, "run", side_effect=launchctl):
             with patch.object(installation, "_launcher_source", older):
                 path = installation.install_startup(workspace)
-            self.assertIs(plistlib.loads(path.read_bytes())["KeepAlive"], True)
+            released = plistlib.loads(path.read_bytes())
+            self.assertEqual((released["KeepAlive"], "ProcessType" in released), (True, False))
             status = installation.startup_status(workspace)
             self.assertEqual(status["python_path"], str(installation.PACKAGE_ROOT.parent))
             self.assertIn("different", status["warning"])
