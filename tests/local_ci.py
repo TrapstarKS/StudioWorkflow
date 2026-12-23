@@ -94,18 +94,20 @@ class Report:
             return None
 
     def crate(self, name, key, folder):
-        """Take over an earlier pass of these sources, if the executables in `folder` are still the tested ones."""
+        """An earlier build of these sources, if its executables are still in `folder`. Its tests count once "passed"."""
         found = None if self.fresh else self.read(self.crates / f"{name}-{key[:16]}.json")
         if not found or found["key"] != key or not unchanged(found["files"], folder):
-            return False
-        self.keep(name, found)
-        print(f"kept          {name}, tested in {found['commit'][:12]}", flush=True)
-        return True
+            return {}
+        if "passed" in found:
+            self.keep(name, found)
+            print(f"kept          {name}, tested in {found['commit'][:12]}", flush=True)
+        return found
 
     def keep(self, name, found):
-        self.data["rust"][name] = found
-        self.data["files"].update(found["files"])
         self.write(self.crates / f"{name}-{found['key'][:16]}.json", found)
+        if "passed" in found:
+            self.data["rust"][name] = found
+            self.data["files"].update(found["files"])
 
     def suites(self):
         """Forget the suites that ran with another wheel or other executables."""
@@ -222,25 +224,29 @@ def rust(report, crate, source, target, env, names, jobs):
     """The tests and the release build of one crate, and the path of each executable."""
     built = {name: target / "release" / binaries.file_name(name) for name in names}
     key = sources(report.data["commit"], crate)
-    if report.crate(crate, key, target / "release"):
+    found = report.crate(crate, key, target / "release")
+    if "passed" in found:
         return built
     manifest = source / crate / "Cargo.toml"
-    common = ["--locked", "-j", str(jobs), "--manifest-path", str(manifest), "--target-dir", str(target)]
-    options = ["--release", *common]
-    with report.step(f"{crate} release build") as run:
-        shipped = [part for name in names for part in ("--bin", name)]  # each one optimises the whole program
-        run(["cargo", "build", "--timings", *options, *shipped], cwd=source, env=env)
-    if crate == "tc":
-        # Each of its harnesses would optimise the whole engine again. The suite tests the release executables.
-        options = ["--profile", "edit", *common]
-    with report.step(f"{crate} tests build") as run:
-        run(["cargo", "test", "--no-run", *options], cwd=source, env=env)
-        harnesses = edit_cycle.compile_tests(["cargo", "test", "--no-run", *options], env)
+    options = ["--timings", "--locked", "-j", jobs, "--manifest-path", manifest, "--target-dir", target]
+    shipped = [part for name in names for part in ("--bin", name)]  # each one optimises the whole program
+    # So would each harness of the engine: they have a build of their own, and the suite tests the release executables.
+    builds = {"release build": ["--release", *shipped], "tests build": ["--profile", "edit", "--tests"]} \
+        if crate == "tc" else {"release build": ["--release", *shipped, "--tests"]}
+    if found and len(builds) > 1:
+        print(f"kept          {crate} {next(iter(builds))}", flush=True)
+        del builds[next(iter(builds))]
+    for name, wanted in builds.items():
+        with report.step(f"{crate} {name}") as run:
+            messages = edit_cycle.cargo_build("cargo", [*wanted, *options], env, source, run.stream)
+        if name == "release build":
+            found = {"key": key, "commit": report.data["commit"],
+                     "files": {path.name: digest(path) for path in built.values()}}
+            report.keep(crate, found)
     with report.step(f"{crate} tests") as run:
         with redirect_stdout(run.stream):
-            passed, ignored = edit_cycle.run_rust_tests(harnesses, manifest.parent, env, jobs)
-    report.keep(crate, {"passed": passed, "ignored": ignored, "key": key, "commit": report.data["commit"],
-                        "files": {path.name: digest(path) for path in built.values()}})
+            passed, ignored = edit_cycle.run_rust_tests(edit_cycle.harnesses(messages), manifest.parent, env, jobs)
+    report.keep(crate, {**found, "passed": passed, "ignored": ignored})
     return built
 
 

@@ -90,7 +90,7 @@ class LocalCiTest(unittest.TestCase):
         folder.mkdir()
         tool = folder / "tool.exe"
         tool.write_bytes(b"tested")
-        found = {"key": "sources", "commit": COMMIT, "files": {"tool.exe": local_ci.digest(tool)}}
+        found = {"key": "sources", "commit": COMMIT, "files": {"tool.exe": local_ci.digest(tool)}, "passed": 3}
         self.report().keep("tools", found)
         for commit in (COMMIT, "b" * 40):  # the same commit, and one that changed something else
             report = self.report(commit)
@@ -139,6 +139,69 @@ class LocalCiTest(unittest.TestCase):
             with self.assertRaisesRegex(local_ci.Failed, "Unexpected bytes"):
                 local_ci.fetch("lune", self.root)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_one_cargo_command_builds_all_that_a_profile_needs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        report = local_ci.Report(root, COMMIT, "tree", "9.8.7", True)
+        self.enterContext(mock.patch.object(local_ci, "sources", return_value="key" * 20))
+        self.enterContext(mock.patch.object(edit_cycle, "run_rust_tests", return_value=(3, 1)))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        for crate, names, profiles in (("tools", ("luau_check", "rbx_query"), ["--release"]),
+                                       ("tc", ("play_test",), ["--release", "--profile"])):
+            target = root / crate
+            (target / "release").mkdir(parents=True)
+            for name in names:
+                (target / "release" / local_ci.binaries.file_name(name)).write_bytes(b"built")
+            with self.subTest(crate=crate), mock.patch.object(edit_cycle, "cargo_build", return_value=[]) as cargo:
+                local_ci.rust(report, crate, root, target, {}, names, 4)
+                asked = [call.args[1] for call in cargo.call_args_list]
+                self.assertEqual([options[0] for options in asked], profiles)
+                self.assertEqual([options.count("--bin") for options in asked], [len(names), 0][:len(profiles)])
+                self.assertEqual(["--tests" in options for options in asked], [*[False] * (len(profiles) - 1), True])
+                self.assertEqual(report.data["rust"][crate]["passed"], 3)
+
+    def test_a_crate_built_again_after_a_failed_test_counts_with_its_new_bytes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(local_ci, "sources", return_value="key" * 20))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        (root / "release").mkdir()
+        tool = root / "release" / local_ci.binaries.file_name("luau_check")
+        for content, tests in ((b"first", RuntimeError("one failed")), (b"second", [(3, 1)])):
+            def cargo(*arguments, content=content):
+                tool.write_bytes(content)
+                return []
+
+            report = local_ci.Report(root, COMMIT, "tree", "9.8.7", True)
+            with mock.patch.object(edit_cycle, "cargo_build", side_effect=cargo), \
+                    mock.patch.object(edit_cycle, "run_rust_tests", side_effect=tests), \
+                    contextlib.suppress(local_ci.Failed):
+                local_ci.rust(report, "tools", root, root, {}, ["luau_check"], 4)
+        self.assertEqual(report.data["files"], {tool.name: local_ci.digest(tool)})
+
+    def test_a_run_that_stops_in_the_engine_tests_keeps_the_release_build(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(local_ci, "sources", return_value="key" * 20))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        (root / "release").mkdir()
+        play = root / "release" / local_ci.binaries.file_name("play_test")
+        play.write_bytes(b"built")
+
+        def run(tests, fresh=False):
+            report = local_ci.Report(root, COMMIT, "tree", "9.8.7", True, fresh)
+            with mock.patch.object(edit_cycle, "cargo_build", return_value=[]) as cargo, \
+                    mock.patch.object(edit_cycle, "run_rust_tests", side_effect=tests):
+                with contextlib.suppress(local_ci.Failed):
+                    local_ci.rust(report, "tc", root, root, {}, ["play_test"], 4)
+            return [call.args[1][0] for call in cargo.call_args_list], "tc" in report.data["rust"]
+
+        stopped, passed = RuntimeError("stopped"), [(3, 1)]
+        self.assertEqual(run(stopped), (["--release", "--profile"], False))
+        self.assertEqual(run(stopped), (["--profile"], False))
+        play.write_bytes(b"another build")
+        self.assertEqual(run(stopped), (["--release", "--profile"], False))
+        self.assertEqual(run(passed), (["--profile"], True))
+        self.assertEqual(run(passed), ([], True))
+        self.assertEqual(run(passed, fresh=True), (["--release", "--profile"], True))
 
     def test_a_skip_in_the_suite_of_a_built_executable_is_not_a_pass(self):
         suites = edit_cycle.SUITES["rbx_query"]

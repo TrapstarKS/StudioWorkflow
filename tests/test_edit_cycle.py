@@ -58,7 +58,7 @@ class EditCycleTest(unittest.TestCase):
         path = self.root / "shared target" / "edit" / edit.binaries.file_name(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(mode=0o700)
-        return {"reason": "compiler-artifact", "target": {"kind": ["bin"], "name": name},
+        return {"reason": "compiler-artifact", "target": {"kind": ["bin"], "name": name}, "profile": {"test": False},
                 "manifest_path": str(self.root / crate / "Cargo.toml"), "executable": str(path), "fresh": fresh}
 
     def test_python_only_never_asks_for_cargo_or_inherits_overrides(self):
@@ -75,20 +75,19 @@ class EditCycleTest(unittest.TestCase):
         observer = self.artifact("studioworkflow-tc", False)
         self.process.stdout = [json.dumps(play), json.dumps(observer)]
         self.assertEqual(edit.main(["tc", "--rust-tests"]), 0)
-        rust, python = self.run_child.call_args_list
-        for call in (self.popen.call_args, rust, python):
+        self.popen.assert_called_once()  # another Cargo command could compile everything again
+        cargo, python = self.popen.call_args, self.run_child.call_args
+        for call in (cargo, python):
             env = call.kwargs["env"]
             self.assertEqual(env["CARGO_BUILD_JOBS"], "6")
             for key in ("RAYON_NUM_THREADS", "RUST_TEST_THREADS"):
                 self.assertEqual(env[key], "1")
             self.assertEqual(env["SW_TEST_GPU"], "0")
-        for call in (self.popen.call_args, rust):
-            args = [part for part in call.args[0] if part != "--no-run"]
-            self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "6"])
-            self.assertEqual(args[args.index("--target-dir") + 1], str(self.root / "shared target"))
-            self.assertNotIn("--release", args)
-            self.assertNotIn("STUDIOWORKFLOW_TC", call.kwargs["env"])
-        self.assertEqual(rust.args[0][1:3], ["test", "--no-run"])
+        args = cargo.args[0]
+        self.assertEqual(args[1:7], ["build", "--profile", "edit", "--locked", "-j", "6"])
+        self.assertEqual(args[args.index("--target-dir") + 1], str(self.root / "shared target"))
+        self.assertNotIn("--release", args)
+        self.assertNotIn("STUDIOWORKFLOW_TC", cargo.kwargs["env"])
         self.assertNotIn("STUDIOWORKFLOW_TC", self.rust.call_args.args[2])
         self.assertEqual(self.rust.call_args.args[1], self.root / "tc")
         self.assertEqual(python.kwargs["env"]["STUDIOWORKFLOW_PLAY_TEST"], play["executable"])
@@ -110,20 +109,26 @@ class EditCycleTest(unittest.TestCase):
         self.assertEqual(python.args[0][1:], self.python("test_protocol_integration", "test_core_protocol",
                                                          "test_core_supervisor"))
 
-    def test_rust_tests_include_the_library_of_a_crate_that_has_one(self):
-        source = self.root / "tc" / "src"
-        source.mkdir(parents=True)
-        for expected in (False, True):
-            if expected:
-                (source / "lib.rs").touch()
-            self.run_child.reset_mock()
-            self.process.stdout = [json.dumps(self.artifact(name)) for name in edit.SCOPES["tc"]]
-            with self.subTest(library=expected):
-                self.assertEqual(edit.main(["tc", "--rust-tests"]), 0)
-                rust = self.run_child.call_args_list[0].args[0]
-                self.assertEqual("--lib" in rust, expected)
-                self.assertEqual(rust.count("--bin"), 2)
-                self.assertNotIn("--lib", self.popen.call_args.args[0])
+    def test_rust_tests_are_those_of_the_library_and_of_the_binaries_asked_for(self):
+        def harness(name, kind):
+            return {"reason": "compiler-artifact", "target": {"kind": [kind], "name": name}, "profile": {"test": True},
+                    "executable": f"{name}-{kind}"}
+
+        built = [harness("studioworkflow_tc", "lib"), harness("studioworkflow-tc", "bin")]
+        for scope, tested in (("tc", built), ("play", built[:1])):
+            self.popen.reset_mock()
+            self.process.stdout = [json.dumps(item) for item in
+                                   (*built, *(self.artifact(name) for name in edit.SCOPES[scope]))]
+            with self.subTest(scope=scope):
+                self.assertEqual(edit.main([scope, "--rust-tests"]), 0)
+                self.popen.assert_called_once()
+                command = self.popen.call_args.args[0]
+                self.assertEqual((command.count("--bin"), command.count("--tests")), (len(edit.SCOPES[scope]), 1))
+                self.assertEqual(self.rust.call_args.args[0],
+                                 [(item["target"]["name"], item["executable"]) for item in tested])
+        self.process.stdout = [json.dumps(self.artifact("play_test"))]
+        self.assertEqual(edit.main(["play"]), 0)
+        self.assertNotIn("--tests", self.popen.call_args.args[0])
 
     def test_a_local_engine_applies_to_tc_only_and_never_touches_the_committed_lock(self):
         config = self.root.parent / "engine.toml"
@@ -217,7 +222,7 @@ class EditCycleTest(unittest.TestCase):
         self.process.stdout = [json.dumps(self.artifact("rbx_query"))]
         self.rust.side_effect = RuntimeError("Failed Rust tests: query::one")
         self.assertEqual(edit.main(["query", "--rust-tests"]), 1)
-        self.run_child.assert_called_once()
+        self.run_child.assert_not_called()
 
     def test_budget_and_failure_are_independent(self):
         self.run_child.side_effect = edit.subprocess.CalledProcessError(1, "unittest")

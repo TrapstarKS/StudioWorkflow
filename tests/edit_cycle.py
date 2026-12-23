@@ -53,13 +53,33 @@ def stage(label):
         print(f"{label} elapsed {monotonic() - start:.2f}s", flush=True)
 
 
-def artifacts(lines, manifest, folder, names):
+def cargo_build(cargo, options, env, folder, log=None):
+    """Cargo's messages. One command builds everything a profile needs: an antivirus may delete a build script that
+    just ran, and the next command would then compile again all that depends on it."""
+    command = [cargo, "build", *map(str, options), "--message-format=json-render-diagnostics"]
+    if log:
+        log.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
+        log.flush()
+    with subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=log) as process:
+        messages = [json.loads(line) for line in process.stdout]
+        if process.wait():
+            raise RuntimeError("Cargo build failed")
+    if not all(isinstance(message, dict) for message in messages):
+        raise RuntimeError("Invalid Cargo output")
+    return messages
+
+
+def harnesses(messages, names=None):
+    """[(target name, executable)] of the test harnesses, in Cargo's order: the library's and those of `names`."""
+    return [(item["target"]["name"], item["executable"]) for item in messages
+            if item.get("reason") == "compiler-artifact" and item["profile"]["test"] and item.get("executable")
+            and (names is None or item["target"]["name"] in names or item["target"]["kind"] != ["bin"])]
+
+
+def artifacts(messages, manifest, folder, names):
     selected = {}
-    for line in lines:
-        msg = json.loads(line)
-        if not isinstance(msg, dict):
-            raise RuntimeError("Invalid Cargo output")
-        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
+    for msg in messages:
+        if msg.get("reason") != "compiler-artifact" or msg["profile"]["test"] or not msg.get("executable"):
             continue
         target = msg["target"]
         name = target["name"]
@@ -107,38 +127,26 @@ def build(crate, names, env, rust_tests, config=None):
     for name in names:
         options.extend(["--bin", name])
 
+    if rust_tests:
+        options.append("--tests")
+
     with stage(f"{crate} build ({cache})"):
-        command = [cargo, "build", *options, "--message-format=json-render-diagnostics"]
-        with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE) as process:
-            selected = artifacts(process.stdout, manifest, folder, names)
-            if process.wait():
-                raise RuntimeError(f"Cargo build failed for {crate}")
+        messages = cargo_build(cargo, options, env, ROOT)
+        selected = artifacts(messages, manifest, folder, names)
         for name, (_, fresh) in selected.items():
             print(name, "fresh" if fresh else "compiled", flush=True)
     if rust_tests:
-        library = ["--lib"] if (manifest.parent / "src" / "lib.rs").is_file() else []
-        with stage(f"{crate} Rust tests build"):
-            harnesses = compile_tests([cargo, "test", "--no-run", *options, *library], env)
         with stage(f"{crate} Rust tests"):
-            run_rust_tests(harnesses, manifest.parent, env)
+            run_rust_tests(harnesses(messages, names), manifest.parent, env)
     return {variable: str(path) for name, (path, _) in selected.items() for variable in variables(name)}
 
 
-def compile_tests(command, env):
-    """[(target name, executable)] of the test harnesses, in Cargo's order."""
-    done = subprocess.run([*command, "--message-format=json-render-diagnostics"], cwd=ROOT, env=env,
-                          stdout=subprocess.PIPE, check=True)
-    found = [json.loads(line) for line in done.stdout.splitlines()]
-    return [(item["target"]["name"], item["executable"]) for item in found
-            if item.get("reason") == "compiler-artifact" and item["profile"]["test"] and item.get("executable")]
-
-
-def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
+def run_rust_tests(built, folder, env, jobs=int(JOBS)):
     """Every harness in a few processes side by side, each with a temporary folder of its own. Inside one the tests run
     in order, as Cargo runs them: a process for each test costs more than most of the tests."""
     env = dict(env, CARGO_MANIFEST_DIR=str(folder))
     found, ignored = [], 0
-    for target, executable in harnesses:
+    for target, executable in built:
         def names(*options):
             listed = subprocess.run([executable, "--list", "--format", "terse", *options], cwd=folder, env=env,
                                     capture_output=True, text=True, encoding="utf-8", check=True).stdout
