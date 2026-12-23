@@ -86,7 +86,7 @@ Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\py
    ```
 
    Replace the example mapping and repeat `--place` per place. Check `place_ids` and `port` in the final JSON. Quote the real folder and key file paths wherever you substitute them.
-5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
+5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. On macOS, `Skipping native tools` or `does not start` means that setup finished without them: continue, and tell the user that headless Play, syntax checks and place file queries are missing. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
 6. For a requested Claude Code plugin install, use the setup interpreter. The plugin brings the MCP server, the skill and the `/studioworkflow:setup` command.
 
    ```sh
