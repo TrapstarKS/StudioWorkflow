@@ -153,11 +153,11 @@ LINUX_181 = Manifest("1.8.1", "linux-x64",
                          "studioworkflow-tc": "0c636fcc4fa1e5ae523d68933de6269d3301843bf58d9d8aa4d18ed4e755c631",
                      })
 MACOS_ARM64_181 = Manifest("1.8.1", "macos-arm64",
-                           "61f7f79ff9c5f5a107c133c7f5e1200183c7fde12404a8418ede5a158de57608", {
+                           "cd76f8ffb432e27e29fa7a651df62a611cda3d6f41f2cf2d62fddaf4afaba02c", {
                                "luau_check": "d986fbc7d43ae3895e2b9e567e78e0bc1e2060d45c322c9c9ca7da1094bf2706",
-                               "play_test": "6742649050d652bc5aca965d9ce2aa407692d2cf75d169407ef869e3ff90e15e",
+                               "play_test": "74c46a84fa60d1c3869667c9dc0bebd409547f1673422cdf1ddba8af4c096018",
                                "rbx_query": "b9584e3bbd2382314d0247b3de63bdb7f7e248a0baec1c2f080bc6f7c86e0a5d",
-                               "studioworkflow-tc": "997e437cb2d459178000daa8f591bc2f7d9018954bcf80362fe1f88cd42d3e4d",
+                               "studioworkflow-tc": "d3e90286529d4faecfea3af6ead650f4f744a43b7a810e815454c912461e4817",
                            })
 # tests/package.py adds the manifests of a new version here after its final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
