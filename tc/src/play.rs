@@ -3301,7 +3301,7 @@ fn play_once(
         _ if !run.log.kicked.is_empty() && (skipped > 0 || plan.until.is_some()) => run.log.kicked[0].text(),
         (_, _, Some(Stop::Budget)) => match run.allowance.used().as_secs_f64() {
             0.0 => format!("real-time budget ({} s)", plan.real),
-            more => format!("real-time budget ({} s, and {more:.0} s for downloads)", plan.real),
+            more => format!("real-time budget ({} s, and {more:.0} s for downloads and pictures)", plan.real),
         },
         (_, _, Some(Stop::Engine(error))) => format!("engine stopped: {error}"),
         (_, _, Some(Stop::Log)) => "lost output or replies".to_string(),
