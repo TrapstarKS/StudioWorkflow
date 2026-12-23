@@ -2,9 +2,12 @@
 
 import itertools
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -310,6 +313,19 @@ class OwnerTests(unittest.TestCase):
             self.connect(rebuild=False)
         pids.assert_called_once_with(1, None)
         self.assertEqual(edit_owner.read(self.game, "main").public()["connection"], "none")
+
+    def test_the_window_title_can_veto_a_join_on_macos(self):
+        title = "Game - Roblox Studio"
+        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              patch.object(studio, "_cached_title", return_value=title),
+              patch.object(mcp, "os", SimpleNamespace(**{**vars(os), "name": "posix"})),
+              patch.object(studio, "studio_pids", return_value=[123]) as pids):
+            for platform, expected in (("darwin", title), ("linux", None)):
+                with self.subTest(platform=platform), \
+                        patch.object(mcp, "sys", SimpleNamespace(**{**vars(sys), "platform": platform})):
+                    with self.assertRaises(mcp.ToolError):
+                        self.connect(rebuild=False)
+                    pids.assert_called_with(1, expected)
 
     def test_switch_during_process_probe_reuses_verified_inventory(self):
         with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
