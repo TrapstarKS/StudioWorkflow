@@ -1560,6 +1560,8 @@ def connect_locked(game, a):
         try:
             title = studio._cached_title(game, place_id) if os.name == "nt" or sys.platform == "darwin" else None
             possible_studio = studio.studio_pids(place_id, title)
+        except studio._StudioUnsafe as error:
+            raise ToolError(str(error)) from error
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             raise ToolError("Cannot verify Studio for this place. " + edit_owner.WAIT) from error
         final = edit_owner.read(game, place, observer=current, for_connect=True)
