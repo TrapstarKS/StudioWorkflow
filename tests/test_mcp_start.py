@@ -137,7 +137,8 @@ class WindowsProcesses(unittest.TestCase):
         import ctypes
         kernel = ctypes.WinDLL("kernel32")
         kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
-        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+        python = sys._base_executable  # the python.exe of a venv only starts this one and waits: it asks for nothing
+        with subprocess.Popen([python, "-c", "input()"], stdin=subprocess.PIPE,
                               creationflags=subprocess.ABOVE_NORMAL_PRIORITY_CLASS) as process:
             highest = kernel.GetPriorityClass(int(process._handle))  # a job object may hold every process of a run lower
             process.communicate(b"\n")
@@ -145,7 +146,7 @@ class WindowsProcesses(unittest.TestCase):
                                 subprocess.BELOW_NORMAL_PRIORITY_CLASS, subprocess.IDLE_PRIORITY_CLASS))
         for worker in ([], ["--worker"]):
             with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
-                process = subprocess.Popen([sys.executable, "-m", "studioworkflow.mcp", *worker, "--root", folder], cwd=ROOT,
+                process = subprocess.Popen([python, "-m", "studioworkflow.mcp", *worker, "--root", folder], cwd=ROOT,
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                            creationflags=subprocess.NORMAL_PRIORITY_CLASS, text=True, encoding="utf-8")
                 with process:
