@@ -1,5 +1,6 @@
 """Linux process identity, login service and picture requirements. Only synthetic files and processes of this test."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import binaries, diagnostics, installation, linux, mcp, studio, supervisor
+from studioworkflow import (binaries, bridge_repair, diagnostics, installation, linux, mcp, playtest, studio,
+                            supervisor)
 
 ON_LINUX = unittest.skipUnless(sys.platform == "linux", "reads the /proc of a Linux kernel")
 
@@ -62,6 +64,32 @@ class ProcessIdentityTest(unittest.TestCase):
         self.assertEqual(before[0], program.name)
         program.unlink()
         self.assertEqual(linux.process_identity(child.pid), before)
+
+    def test_a_running_play_keeps_the_workspace_copy_until_it_ends(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target, source = folder / "play_test", folder / "new"
+        shutil.copy2(shutil.which("sleep"), target)
+        source.write_bytes(b"new")
+        old, new = (hashlib.sha256(path.read_bytes()).hexdigest() for path in (target, source))
+        self.enterContext(mock.patch.object(playtest, "workspace_binary", return_value=target))
+
+        def replace():
+            with bridge_repair.replace_play(folder, {"path": str(target), "sha256": old}, source, new) as copies:
+                return copies
+        self.assertNotIn(os.getpid(), linux.named_pids(target.name))
+        child = self.process(str(target), "30")
+        deadline = time.monotonic() + 10
+        while child.pid not in linux.named_pids(target.name) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with self.assertRaises(bridge_repair.InUse):
+            replace()
+        self.assertNotEqual(target.read_bytes(), b"new")
+        child.kill()
+        child.wait()
+        copy, = replace()
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertTrue(os.access(target, os.X_OK))
+        self.assertEqual(hashlib.sha256(Path(copy["backup"]).read_bytes()).hexdigest(), old)
 
 
 class UnitSourceTest(unittest.TestCase):

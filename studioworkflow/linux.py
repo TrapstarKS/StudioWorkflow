@@ -36,6 +36,24 @@ def process_identity(pid):
         return None, None
 
 
+def named_pids(name):
+    """Processes whose executable file has exactly this name. Another user's hides its file and shows only a title."""
+    found = set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdecimal():
+            continue
+        try:
+            try:
+                running = os.path.basename(os.readlink(f"/proc/{entry}/exe").removesuffix(" (deleted)"))
+            except PermissionError:
+                running = Path(f"/proc/{entry}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
+        except (FileNotFoundError, ProcessLookupError):  # Ended meanwhile, or a kernel thread.
+            continue
+        if running == name:
+            found.add(int(entry))
+    return found
+
+
 def _start_stamp(pid):
     # The command name can hold spaces and parentheses. State is field 3 and the start time field 22.
     fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rpartition(")")[2].split()
