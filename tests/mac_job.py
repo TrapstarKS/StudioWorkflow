@@ -125,12 +125,24 @@ def facts():
               "Python": platform.python_version()}
     if sys.platform == "darwin":
         sys.path.insert(0, str(ROOT))
-        from studioworkflow import mac_windows, play_video
-        values["Accessibility granted"] = mac_windows.trusted()
-        values["Studio"] = Path("/Applications/RobloxStudio.app").exists()
-        values["login session"] = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"],
-                                                 capture_output=True).returncode == 0
-        values["FFmpeg"] = play_video.encoder_status(ROOT)["status"]
+
+        def accessibility():
+            from studioworkflow import mac_windows
+            return mac_windows.trusted()
+
+        def session():
+            return subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"], capture_output=True).returncode == 0
+
+        def encoder():
+            from studioworkflow import play_video
+            return play_video.encoder_status(ROOT)["status"]
+
+        for name, read in (("Accessibility granted", accessibility), ("login session", session), ("FFmpeg", encoder),
+                           ("Studio", Path("/Applications/RobloxStudio.app").exists)):
+            try:
+                values[name] = read()
+            except Exception as error:  # what the stages are here to tell must not stop them
+                values[name] = f"unknown ({type(error).__name__})"
     return values
 
 

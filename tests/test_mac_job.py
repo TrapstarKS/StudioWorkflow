@@ -79,6 +79,18 @@ class JobTest(unittest.TestCase):
         self.assertEqual(self.job(Stage("only", "suite", [python("pass")], 60))[0], 0)
 
 
+class FactsTest(unittest.TestCase):
+    def test_a_fact_that_cannot_be_read_does_not_stop_the_job(self):
+        with (mock.patch.object(mac_job.sys, "platform", "darwin"),
+              mock.patch.object(mac_job.os, "getuid", return_value=501, create=True),
+              mock.patch.object(mac_job.subprocess, "run", side_effect=OSError),
+              mock.patch("studioworkflow.mac_windows.trusted", side_effect=AttributeError),
+              mock.patch("studioworkflow.play_video.encoder_status", return_value={"status": "missing"})):
+            found = mac_job.facts()
+        self.assertEqual((found["Accessibility granted"], found["login session"], found["FFmpeg"]),
+                         ("unknown (AttributeError)", "unknown (OSError)", "missing"))
+
+
 class StagesTest(unittest.TestCase):
     def stages(self, found, **environment):
         with (mock.patch.object(mac_job, "published", return_value=found),
