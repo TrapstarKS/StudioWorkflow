@@ -1764,6 +1764,10 @@ def studio_pids(place_id, title=None):
 
 
 def _mac_commands(*, names_only=False, timeout=4):
+    """{pid: command line, or just a name} of every open Studio. An instance read asks this first, so it starts no
+    process unless libproc fails."""
+    with suppress(OSError, AttributeError):
+        return {pid: "" if names_only else mac_process.command_line(pid) for pid in mac_process.studio_pids()}
     columns = "pid=,comm=" if names_only else "pid=,command="
     listing = subprocess.run(["/bin/ps", "-axww", "-o", columns], capture_output=True, text=True,
                              timeout=timeout, check=True).stdout

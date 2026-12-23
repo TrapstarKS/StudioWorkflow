@@ -55,6 +55,10 @@ class Processes(NativeCase):
         pids = mac_process.pids()
         self.assertIn(os.getpid(), pids)
         self.assertIn(1, pids)
+        self.assertIn(1, mac_process.named_pids("launchd"))
+        started = time.monotonic()
+        self.assertIsInstance(studio._mac_commands(names_only=True), dict)
+        print(f"Studio lookup: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
         self.assertEqual(list(mac_process.loopback_rows(1)), [])
 
     def test_arguments_and_memory(self):

@@ -146,6 +146,17 @@ class Processes(MacCase):
         self.assertEqual(bridge_ports._owner(8647), {})
         self.assertIsNone(bridge_ports.studio_client(50001, 8647))
 
+    def test_open_studios_are_listed_without_starting_a_process(self):
+        line = APP + " -protocolString roblox-studio:1+placeId:77"
+        with patch.object(studio.subprocess, "run") as run, \
+                patch.object(mac_process, "command_line", side_effect=lambda pid: line if pid == 40 else ""):
+            self.assertEqual(set(studio._mac_commands(names_only=True)), {40, 41})
+            self.assertEqual(studio._mac_commands(), {40: line, 41: ""})
+            run.assert_not_called()
+            self.lib.proc_listallpids = lambda *_: -1
+            run.return_value.stdout = f"  40 {APP}\n  50 /usr/bin/curl\n"
+            self.assertEqual(set(studio._mac_commands(names_only=True)), {40})
+
     def test_lifecycle_records_when_this_server_started(self):
         studio_lifecycle._owner_started.cache_clear()
         self.addCleanup(studio_lifecycle._owner_started.cache_clear)

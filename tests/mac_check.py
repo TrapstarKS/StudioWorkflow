@@ -130,7 +130,7 @@ def tool(name):
 def unit_tests(check, module):
     result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
                             capture_output=True, text=True, timeout=min(90, check.left()))
-    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*)$", result.stderr, re.M)
+    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*)$", result.stderr, re.M)
     if result.returncode:
         raise RuntimeError("; ".join(summary) + " " + "; ".join(re.findall(r"^(?:FAIL|ERROR): (\S+)", result.stderr, re.M)))
     return summary
