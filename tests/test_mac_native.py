@@ -57,7 +57,11 @@ class Processes(NativeCase):
         pids = mac_process.pids()
         self.assertIn(os.getpid(), pids)
         self.assertIn(1, pids)
-        self.assertIn(1, mac_process.named_pids("launchd"))
+        # launchd belongs to root. Its name and its owner are told to everybody, so it is never this user's process.
+        self.assertEqual(mac_process._name(mac_process._libproc(), 1), "launchd")
+        self.assertEqual(mac_process.owner(1), 0)
+        self.assertEqual(1 in mac_process.named_pids("launchd"), os.getuid() == 0)
+        self.assertIsNotNone(mac_process.process_identity(1))
         started = time.monotonic()
         self.assertIsInstance(studio._mac_commands(names_only=True), dict)
         print(f"Studio lookup: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
@@ -110,7 +114,6 @@ class Processes(NativeCase):
         self.assertEqual(studio.launch_places(line), {77})
         self.assertNotIn("PATH=", line)
         self.assertEqual(mac_process.owner(os.getpid()), os.getuid())
-        print(f"Owner of launchd: {mac_process.owner(1)}", file=sys.stderr)  # 0, or None when macOS does not tell
         self.assertGreater(mac_process.resident_bytes(os.getpid()), 1 << 20)
         self.assertIsNone(mac_process.resident_bytes(2 ** 30))
 
