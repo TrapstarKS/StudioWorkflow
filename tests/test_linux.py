@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import diagnostics, installation, linux, studio, supervisor
+from studioworkflow import binaries, diagnostics, installation, linux, mcp, studio, supervisor
 
 ON_LINUX = unittest.skipUnless(sys.platform == "linux", "reads the /proc of a Linux kernel")
 
@@ -199,6 +199,12 @@ class StudioTest(unittest.TestCase):
         self.assertEqual((result["state"], result["code"], result["retryable"]), ("failed", "studio_unavailable", False))
         self.assertIn("no Linux version", result["message"])
 
+
+    def test_the_observer_is_refused_before_its_executable_is_looked_up(self):
+        with mock.patch.object(mcp.sys, "platform", "linux"), mock.patch.object(binaries, "cargo_binary") as lookup, \
+                self.assertRaisesRegex(mcp.ToolError, "signed in on this computer.*no Linux version"):
+            mcp.observer_binary()
+        lookup.assert_not_called()
 
     def test_the_doctor_passes_without_studio_and_warns_about_pictures(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
