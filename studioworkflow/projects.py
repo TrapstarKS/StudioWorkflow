@@ -40,7 +40,9 @@ class Projects:
                     or not Path(entry["root"]).is_absolute()
                     or not isinstance(entry.get("installation_id"), str)
                     or not re.fullmatch(r"[a-f0-9]{16}", entry["installation_id"])):
-                raise ValueError(f"Invalid catalog entry for project {name}")
+                raise ValueError(f"Invalid catalog entry for project {name} in {self.path}: it needs an absolute root and "
+                                 "the installation_id of that workspace. Delete the entry from the file, then run "
+                                 f"projects add {name} WORKSPACE.")
         return projects
 
     @staticmethod

@@ -39,7 +39,7 @@ class WorkspaceCase(unittest.TestCase):
     def serve(self, workspace):
         server = make_server(workspace)
         self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)

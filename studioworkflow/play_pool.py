@@ -6,11 +6,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import NamedTuple
+import weakref
 
 from . import play_process
 
@@ -22,8 +25,9 @@ MAX_SECONDS = 300
 MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
 MAX_RESIDENT = 1024 << 20
-# Each waits up to play_process.CLEANUP_SECONDS.
-REAP_TRIES = 30
+REAP_SECONDS = 120
+FOLDERS = "sw-play-worker-", "sw-guest-assets-"
+LEFTOVER_SECONDS = 24 * 60 * 60  # far past the longest life of a worker
 RETRY_SECONDS = 15
 HANDSHAKE_BACKOFF = 10 * 60
 
@@ -32,6 +36,7 @@ _workers = []
 _support = {}
 _unsupported_studio = {}
 _closed = False
+_swept = threading.Event()
 
 
 class _Key(NamedTuple):
@@ -108,7 +113,7 @@ def _discard_support(key, cache):
         if _support.get(key) is not cache or cache.users:
             return
         del _support[key]
-    cache.directory.cleanup()
+    _finish(cache.directory.cleanup)
 
 
 @contextlib.contextmanager
@@ -145,6 +150,13 @@ def guest_support(key, environment):
 
 
 def _large(process):
+    if sys.platform == "darwin":
+        from . import mac_process
+        try:
+            resident = mac_process.resident_bytes(process.pid)
+        except (OSError, AttributeError):
+            return True
+        return resident is None or resident > MAX_RESIDENT
     if os.name != "nt":
         if os.path.isfile("/proc/self/statm"):
             try:
@@ -190,21 +202,30 @@ class _Worker:
         self.used = self.born
         self.count = 0
         self.timer = self.process = self.close_tree = self.scratch = self.io = self.slot = None
+        self.killed = False
         self.stop = threading.Event()
         self.leases = contextlib.ExitStack()
 
     def stale(self, now):
         return now - self.used >= IDLE_SECONDS or now - self.born >= MAX_SECONDS or self.count >= MAX_JOBS
 
+    def kill(self):
+        """Ends the process without waiting for it. The job handle closes once, also when close() comes again."""
+        close_tree, self.close_tree = self.close_tree, None
+        if close_tree is not None:
+            self.killed = True
+            close_tree()
+
     def close(self):
+        """RuntimeError when the process has not ended yet, OSError when only its folder is still held. Call again."""
         if self.timer:
             self.timer.cancel()
         try:
             if self.process is not None:
                 workers = {"stdout": self.io} if self.io else {}
-                # The job handle closes once, also when a slow process is reaped again.
-                close_tree, self.close_tree = self.close_tree, None
-                play_process._cleanup(self.process, workers, self.stop, None, close_tree)
+                self.kill()
+                # Popen.kill takes a process that is still ending for one that ended, with its folder still in use.
+                play_process._cleanup(self.process, workers, self.stop, None, self.kill if self.killed else None)
                 self.process = None
         finally:
             self.leases.close()
@@ -278,7 +299,7 @@ class _Worker:
         if os.name == "nt":
             self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30)
         else:
-            self.close_tree = lambda: play_process._kill_group(self.process)
+            self.close_tree = play_process.own_group(self.process)
         handshake = time.monotonic() + 2
         try:
             reply = self.exchange(job, None, min(deadline, handshake))
@@ -305,10 +326,11 @@ def _expire(worker, stamp):
         if worker not in _workers or worker.busy or worker.used != stamp:
             return
         _workers.remove(worker)
-    worker.close()
+    _finish(worker.close)
 
 
 def _take(key):
+    _sweep()
     discard = []
     with _lock:
         if _closed:
@@ -341,22 +363,50 @@ def _take(key):
             if len(_workers) < MAX_TOTAL and sum(w.key.workspace == key.workspace for w in _workers) < MAX_WORKSPACE:
                 worker = _Worker(key)
                 _workers.append(worker)
-    try:
-        with contextlib.ExitStack() as cleanup:
-            for old in discard:
-                cleanup.callback(old.close)
-    except Exception:
-        if worker is not None:
-            _release(worker, False)
-        raise
+    # The process that leaves belongs to another run. Being slow to end says nothing about this one.
+    _finish(*(old.close for old in discard))
     return worker
 
 
-def _reap(worker):
-    for _ in range(REAP_TRIES):
+def _reap(close):
+    deadline, delay = time.monotonic() + REAP_SECONDS, 0.05
+    while time.monotonic() < deadline:
+        time.sleep(delay)
+        delay = min(delay * 2, 5)
         with contextlib.suppress(RuntimeError, OSError):
-            worker.close()
-            return
+            return close()
+
+
+def _finish(*closes):
+    """Closes each one. What does not close at once keeps being tried in the background, and the first error of a
+    process that has not ended is returned."""
+    failure = None
+    for close in closes:
+        try:
+            close()
+        except (RuntimeError, OSError) as error:
+            if isinstance(error, RuntimeError):
+                failure = failure or error
+            with contextlib.suppress(RuntimeError):  # no thread starts once the interpreter is ending
+                threading.Thread(target=_reap, args=(close,), daemon=True, name="play_test reaper").start()
+    return failure
+
+
+def _sweep():
+    """Once per process, removes the folders of a host that was killed before it could."""
+    if _swept.is_set():
+        return
+    _swept.set()
+
+    def sweep():
+        with contextlib.suppress(OSError), os.scandir(tempfile.gettempdir()) as entries:
+            for entry in entries:
+                with contextlib.suppress(OSError):
+                    if (entry.name.startswith(FOLDERS) and entry.is_dir(follow_symlinks=False)
+                            and time.time() - entry.stat(follow_symlinks=False).st_mtime > LEFTOVER_SECONDS):
+                        shutil.rmtree(entry.path, ignore_errors=True)
+
+    threading.Thread(target=sweep, daemon=True, name="play_test leftovers").start()
 
 
 def _release(worker, keep, reported=False):
@@ -372,13 +422,10 @@ def _release(worker, keep, reported=False):
             worker.timer.start()
             return
         _workers.remove(worker)
-    try:
-        worker.close()
-    except RuntimeError:
-        # The report is whole. A process that ends slowly on a busy computer does not take it back.
-        if not reported:
-            raise
-        threading.Thread(target=_reap, args=(worker,), daemon=True, name="play_test reaper").start()
+    failure = _finish(worker.close)
+    # A whole report stays valid when its process ends slowly on a busy computer.
+    if failure is not None and not reported:
+        raise failure
 
 
 def close_idle(workspace=None):
@@ -388,7 +435,14 @@ def close_idle(workspace=None):
         for worker in idle:
             _workers.remove(worker)
     for worker in idle:
-        worker.close()
+        with contextlib.suppress(OSError):
+            worker.kill()
+    _finish(*(worker.close for worker in idle))
+
+
+# The first temporary folder registers an exit hook that deletes them all. Registered here, it runs after _shutdown
+# and no longer finds a process working inside one.
+weakref.finalize(_lock, int).detach()
 
 
 @atexit.register

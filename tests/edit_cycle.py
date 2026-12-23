@@ -1,12 +1,14 @@
 """Partial local feedback only. See CONTRIBUTING.md for release validation."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from time import monotonic
 import tomllib
 
@@ -17,7 +19,8 @@ if __name__ == "__main__":
 from studioworkflow import binaries
 
 
-JOBS = "6"  # compiler jobs only, Rust tests stay serial
+JOBS = "6"  # compiler jobs, and Rust tests at the same time
+TEST_SECONDS = 180
 SCOPES = {
     "python": (),
     "syntax": ("luau_check",),
@@ -112,9 +115,65 @@ def build(crate, names, env, rust_tests, config=None):
             print(name, "fresh" if fresh else "compiled", flush=True)
     if rust_tests:
         library = ["--lib"] if (manifest.parent / "src" / "lib.rs").is_file() else []
+        with stage(f"{crate} Rust tests build"):
+            harnesses = compile_tests([cargo, "test", "--no-run", *options, *library], env)
         with stage(f"{crate} Rust tests"):
-            subprocess.run([cargo, "test", *options, *library, "--", "--test-threads=1"], cwd=ROOT, env=env, check=True)
+            run_rust_tests(harnesses, manifest.parent, env)
     return {variable: str(path) for name, (path, _) in selected.items() for variable in variables(name)}
+
+
+def compile_tests(command, env):
+    """[(target name, executable)] of the test harnesses, in Cargo's order."""
+    done = subprocess.run([*command, "--message-format=json-render-diagnostics"], cwd=ROOT, env=env,
+                          stdout=subprocess.PIPE, check=True)
+    found = [json.loads(line) for line in done.stdout.splitlines()]
+    return [(item["target"]["name"], item["executable"]) for item in found
+            if item.get("reason") == "compiler-artifact" and item["profile"]["test"] and item.get("executable")]
+
+
+def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
+    """Every test in a process and temporary folder of its own, so they can run side by side."""
+    env = dict(env, CARGO_MANIFEST_DIR=str(folder))
+    waiting, ignored = [], 0
+    for target, executable in harnesses:
+        def names(*options):
+            listed = subprocess.run([executable, "--list", "--format", "terse", *options], cwd=folder, env=env,
+                                    capture_output=True, text=True, encoding="utf-8", check=True).stdout
+            return [line.removesuffix(": test") for line in listed.splitlines() if line.endswith(": test")]
+
+        left_out = set(names("--ignored"))
+        ignored += len(left_out)
+        waiting += [(target, executable, name) for name in names() if name not in left_out]
+    if not waiting:
+        raise RuntimeError("Cargo built no Rust test")
+
+    def run(job):
+        target, executable, name = job
+        start = monotonic()
+        with tempfile.TemporaryDirectory(prefix="swr", ignore_cleanup_errors=True) as scratch:
+            try:
+                done = subprocess.run([executable, name, "--exact", "--test-threads=1"], cwd=folder,
+                                      env={**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)},
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      timeout=TEST_SECONDS)
+                output, passed = done.stdout, done.returncode == 0 and b"ok. 1 passed; 0 failed" in done.stdout
+            except subprocess.TimeoutExpired as error:
+                output, passed = (error.stdout or b"") + f"\nStopped after {TEST_SECONDS}s".encode(), False
+        return f"{target}::{name}", passed, monotonic() - start, output
+
+    failed, times = [], []
+    with ThreadPoolExecutor(jobs) as pool:
+        for name, passed, seconds, output in pool.map(run, waiting):
+            times.append((seconds, name))
+            if not passed:
+                failed.append(name)
+                print(f"\nFAILED: {name}\n{output.decode('utf-8', 'replace')[-6000:]}", flush=True)
+    for seconds, name in sorted(times, reverse=True)[:5]:
+        print(f"{seconds:7.2f}s {name}")
+    print(f"test result: {len(waiting) - len(failed)} passed; {len(failed)} failed; {ignored} ignored", flush=True)
+    if failed:
+        raise RuntimeError("Failed Rust tests: " + ", ".join(failed))
+    return len(waiting), ignored
 
 
 def variables(name):
@@ -137,7 +196,7 @@ def cycle(scope, rust_tests, config=None):
     suites = ["test_protocol_integration", *(suite for name in SCOPES[scope] for suite in SUITES[name])]
     env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
     with stage("Python " + " ".join(suites)):
-        subprocess.run([sys.executable, "-m", "unittest", *suites], cwd=ROOT, env=env, check=True)
+        subprocess.run([sys.executable, str(ROOT / "tests" / "run.py"), *suites], cwd=ROOT, env=env, check=True)
 
 
 def main(argv=None):

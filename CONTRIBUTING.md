@@ -11,7 +11,7 @@ git clone https://github.com/TrapstarKS/StudioWorkflow.git
 cd StudioWorkflow
 ```
 
-Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. For a coordinated change, keep development and review static. After integration and worker shutdown the coordinator alone prepares a clean environment and runs validation. Keep one heavy operation active on that computer across all repositories. No concurrent builds, tests, watchers or measurements there. CI jobs run side by side on their own hosts.
+Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. Keep one heavy command at a time on a computer, a build, the whole suite or a measurement. Each of them already uses six cores.
 
 On macOS use a native Python interpreter.
 
@@ -47,8 +47,12 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/mcp_bridge.py` | The MCP server's own requests to the bridge: its routes, `/wait` and the start of a bridge that stopped. Always keep the path for a bridge without the route |
 | `studioworkflow/bridge_live.py` | How a save reaches Studio without a timer: the plugin's `/poll`, `/wait`, `/wake`, the folder watch and the quiet time of each save |
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
+| `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
+| `studioworkflow/mac_process.py`, `mac_windows.py`, `mac_events.py` | macOS facts through ctypes, with no program started: processes and sockets, Studio windows, file events. `tests/test_mac_port.py` plays the system on any host, `tests/test_mac_native.py` and `tests/mac_check.py` need a Mac |
+| `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
+| `tc/mac/build.py` | Builds, signs and checks the macOS executables, on a Mac or from another system |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
@@ -100,55 +104,52 @@ If you can build it, some notes on `tc/`:
 
 ## Local edit cycle
 
-From a trusted Git checkout, use the venv interpreter and run one command at a time.
-For coordinated work the same validation window and coordinator-only rule apply.
+Test each part as soon as it is written, with the smallest of these that covers it.
 
-| Scope | Windows PowerShell | macOS |
-| --- | --- | --- |
-| Python or docs, protocol smoke test only | `.\.venv\Scripts\python.exe tests/edit_cycle.py python` | `.venv/bin/python tests/edit_cycle.py python` |
-| Headless Play | `.\.venv\Scripts\python.exe tests/edit_cycle.py play` | `.venv/bin/python tests/edit_cycle.py play` |
-| Both private binaries and their Rust tests | `.\.venv\Scripts\python.exe tests/edit_cycle.py tc --rust-tests` | `.venv/bin/python tests/edit_cycle.py tc --rust-tests` |
+| After | Run |
+| --- | --- |
+| A change to Python, Luau or a page | `python tests/run.py --changed` |
+| A change to one test file | `python tests/run.py test_bridge_live` (a module, class, test or part of a name) |
+| A change to `tools/`, `core/` or `tc/` | `python tests/edit_cycle.py tools --rust-tests` (or `core`, `play`, `observer`, `tc`) |
+| A larger piece | `python tests/run.py` |
 
-Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the optional Rust bridge
-and `observer` for Team Create alone.
-For shared changes use the entire affected crate or `all` when unsure. Every scope runs the protocol
-integration suite. Native scopes add the corresponding Python suites. The observer suite uses mock
-transport. Add `--rust-tests` for serial Rust tests of the selected binaries. Use `tc --rust-tests`
-to include the Play tests compiled into the observer harness. GPU tests stay disabled.
+`tests/run.py` runs every Python test in six processes. Each has its own temporary folder, and settings of
+this machine (`STUDIOWORKFLOW_*`) stay out. It commits test databases without waiting for the disk, which no
+test can tell apart. On Python 3.12 or newer it also records in `build/` which functions each test entered and
+which files it opened. `--changed` compares those with the checkout and runs only the tests whose code or files
+differ, the ones that failed and the new ones. The first run of a checkout is always a full one. An edit made
+during a run counts as untested. `--changed --list` only shows what changed, and `--repeat 50 NAME` looks for a
+test that fails now and then.
 
-`python` never requests a native executable. Native scopes always ask Cargo to build the selected
-targets with `--locked --profile edit -j 6`. Keep a stable, trusted `CARGO_TARGET_DIR` dedicated to
-this checkout (relative paths start at the checkout root), or keep each crate's default `target`.
-Only matching Cargo artifacts under `<target>/edit` reach Python through absolute, child-only
-binary overrides. A missing or unexpected artifact stops the cycle. No installed tool is substituted.
+`tests/edit_cycle.py` builds the chosen executables with `--locked --profile edit -j 6` and runs the Python
+suites that use them. `--rust-tests` adds the crate's own tests, each in a process and temporary folder of its
+own. Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the optional Rust bridge,
+`play` for headless Play, `observer` for Team Create, `tc` for both private executables and `all` when unsure.
+GPU tests stay off. Keep a trusted `CARGO_TARGET_DIR` for this checkout (relative paths start at its root), or
+each crate's default `target`. Only the artifacts Cargo reports under `<target>/edit` reach Python, through
+absolute overrides. A missing or unexpected artifact stops the cycle.
 
 To build `tc/` with a local engine checkout, keep a Cargo configuration outside this repository with
 `[patch]` paths and its own absolute `resolver.lockfile-path` (Cargo 1.97 or newer), and pass it as
 `--engine-config FILE`. The committed manifest and lock stay untouched. A release never uses it.
 
-Compare stage and total times across a cold run, a repeat and a one-line change on the same host.
-Cold means the profile's `deps` folder was absent. Cargo reports each binary as fresh or compiled.
-The 600-second warning measures the command only and never cuts short a stage. **Every result is
-partial**, including `all`. Never ship edit binaries or use them as performance references.
-Keep the full release validation below.
+**Every result here is partial**, including `all`. Never ship edit binaries or use them as performance references.
 
 ## Tests
 
-Run one command at a time from the checkout during final validation. Omit both `tc/` commands without private access and record the resulting coverage gap. Build the release executables before running Python integration tests. Make sure a packaged tool or workspace override is not masking the candidate.
+`python tests/local_ci.py` tests one commit the way GitHub does, on this machine:
 
-```sh
-cargo test --release --locked -j 6 --manifest-path tools/Cargo.toml -- --test-threads=1
-cargo build --release --locked -j 6 --manifest-path tools/Cargo.toml
-cargo test --release --locked -j 6 --manifest-path core/Cargo.toml -- --test-threads=1
-cargo build --release --locked -j 6 --manifest-path core/Cargo.toml
-cargo test --release --locked -j 6 --manifest-path tc/Cargo.toml -- --test-threads=1
-cargo build --release --locked -j 6 --manifest-path tc/Cargo.toml
-python -m unittest discover -s tests -v
-```
+1. It copies the commit to `build/ci`, without the changes of the working tree, so you can keep editing.
+2. It builds the wheel and the source archive, then `tools/` and `core/` in release mode, and runs their tests. `--engine` adds `tc/`, whose own tests use the `edit` profile.
+3. It installs that wheel for Python 3.11 and 3.14, compares it with the checkout and runs the whole suite on each with the built executables. The suites of a public executable may not skip. On Windows it downloads the pinned official Python and Lune builds it does not find.
+4. It writes `build/ci/results/<commit>.json` with the steps, counts, skips and the SHA-256 of every file it built.
+
+A pull request runs Linux only on GitHub, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
 - `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol`, `tests.test_core_supervisor` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
-- A new suite that skips without a public binary goes into the build job of `.github/workflows/test.yml`, which refuses skips, and into `SUITES` of `tests/edit_cycle.py`. `tests.test_edit_cycle` compares the lists.
+- A new suite that skips without a public binary goes into `SUITES` of `tests/edit_cycle.py`. GitHub and `local_ci.py` refuse skips in those, and `tests.test_edit_cycle` checks the list.
+- A test waits for an event with a high limit, never for a fixed time. The limit is for a slow machine and no passing test reaches it. A test server gets `serve_forever` with a 0.02 s poll, because the default holds every shutdown for half a second.
 - The Luau fixtures need Lune (CI uses v0.10.5) and skip without it. In the lifecycle fixture, `readCost`, `onFrameYield` and `singleDelivery` drive the timing and queue scenarios.
 - The optional observer benchmarks `scan_cost` and `apply_cost` use mock sessions. Run only the requested benchmark in isolation with single-job Cargo and serial test threads. Do not replace a binary used by a running observer.
 - Never install a test plugin into a real Studio plugins folder, and never test against a real game. Use mocks, or a place made for the test.
@@ -168,7 +169,18 @@ The regression tests cover concurrent edits, lost acknowledgments, stale session
 
 ## Release checks
 
-Run this sequence on **native Windows x64 and then native macOS arm64**, using ordinary user permissions. Intel Mac requires its own evidence. Record host architecture, Python, engine revision, build options, hashes, skips and failures. Mock results and the public CI matrix cannot verify native Studio automation, private engine behavior or rendering.
+Build the files of a release from a tested commit. Nothing is uploaded.
+
+```sh
+python tests/local_ci.py --engine --native     # build and test the executables
+python tests/package.py --legal TEXTS --pin    # write their checksums, then review and commit them
+python tests/local_ci.py --engine              # test that commit completely
+python tests/package.py --legal TEXTS          # build/release/<version>/public, with SHA256SUMS
+```
+
+`TEXTS` holds the reviewed `LICENSE` and `THIRD-PARTY-NOTICES.txt`. `package.py` refuses a checkout with changes, a commit that `local_ci.py` did not pass with every step and both Pythons, executables that changed after their test and a package that differs from its pins. `local_ci.py --cross linux-x64` also builds another system's executables, and `package.py --untested linux-x64` includes them although nobody ran them here.
+
+Then run this sequence on **native Windows x64 and then native macOS arm64**, using ordinary user permissions. Intel Mac requires its own evidence. Record host architecture, Python, engine revision, build options, hashes, skips and failures. Mock results and the public CI matrix cannot verify native Studio automation, private engine behavior or rendering.
 
 1. Build a wheel with `python -m pip wheel --no-deps --wheel-dir DIST .` into a fresh temporary destination. Install that exact wheel with `-m pip install --no-deps` in a second clean venv. From outside the checkout inspect the installed `observer.luau`, `package_apply.luau`, `skill/SKILL.md` and `claude/setup.md`. Verify the CLI version.
 2. Use [isolated setup](docs/setup.md#isolated-setup) with an empty workspace and temporary plugins directory on each OS. Repeat CLI `init` separately from the wheel with its own temporary paths. Test spaces and Unicode, both owned project skills and preservation of existing instructions. Generate the Claude marketplace with `claude-plugin --output TEMP_DIR` without `--install`. Skip login startup, account access and cloud credentials. Never install test plugins into real Studio or client configurations.

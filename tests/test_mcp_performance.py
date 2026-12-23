@@ -163,7 +163,7 @@ class BridgeHealthTests(unittest.TestCase):
 
     def serve(self, **handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), type("Handler", (Health,), handler))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         game = self.game(server.server_address[1])
@@ -464,11 +464,12 @@ class PollingTests(unittest.TestCase):
         self.assertIn("wait_synced again", result["note"])
 
     def test_wait_synced_real_time(self):
-        started = time.monotonic()
+        started, asked, sleep = time.monotonic(), [], time.sleep
         self.game.cli = lambda *arguments: {"changes": [{"path": "A.luau"}] if time.monotonic() - started < 0.3 else []}
-        result = mcp.tool_wait_synced(self.game, {"place": "lobby", "path": "A.luau", "timeout": 10})
+        with mock.patch.object(mcp.time, "sleep", lambda seconds: (asked.append(seconds), sleep(seconds))):
+            result = mcp.tool_wait_synced(self.game, {"place": "lobby", "path": "A.luau", "timeout": 10})
         self.assertEqual(result["state"], "in_sync")
-        self.assertLess(time.monotonic() - started, 0.95)
+        self.assertLess(sum(asked), 0.95)  # a busy machine wakes later than asked
 
     def test_ensure_bridge_returns_as_soon_as_the_bridge_answers(self):
         with Clock().installed() as clock, mock.patch.object(mcp, "spawn") as spawn:

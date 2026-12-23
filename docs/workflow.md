@@ -21,6 +21,8 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 
 `search` matches word prefixes across the path and source, with all query terms required. It searches registered current files in path order, capped at 50 results and 500 characters per excerpt. `--observed` uses the ranked Studio source index. Neither search mutates sync state. `--full` adds diagnostic information; use it when the compact state is insufficient.
 
+The index keeps the size, time and SHA-256 of each file the bridge read. A search opens only the files that changed since then, so an edit made in any editor is found at once, also before it is synced. A file that is in use by another program or is not valid UTF-8 does not end the search: `unread` in the answer gives how many there are and the first paths. `verify` always reads every file.
+
 `read` defaults to 60 lines and 16,000 source characters; maximums are 200 lines and 64,000 characters. `next_line` identifies remaining text. `partial_line` means the last line was cut by the character cap; increase the cap or read that line with local tools. The observed hash refers to Studio's indexed version, not the current local file.
 
 ## Command reference
@@ -31,7 +33,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `init --place trade-hub=456` | Add a place while preserving existing mappings; restart the game's bridge and Studio afterward. |
 | `run` | Supervise the bridge in the foreground; one supervisor per workspace. |
 | `serve` | Run only the HTTP bridge, useful with your own process manager. |
-| `stop` | Request supervisor shutdown; a login service may restart it. |
+| `stop` | Request supervisor shutdown; login startup starts it again at the next login. |
 | `doctor` | Read-only configuration, index, plugin and authenticated service diagnostics, with a `fix` for each failing check. |
 | `status [--place lobby]` | Full observed freshness, pending work and blocked-file details. |
 | `status --mode health [--place lobby]` | [Compact diagnostics](mcp.md#health-and-recovery). Use `--mode full` or `--tools` for MCP-style status and effective binaries. |
@@ -99,11 +101,11 @@ For cross-place publication, inspect `payload_diff.paths` in the dry run. Declar
 
 For `projects` commands, `--root` identifies the collection directory containing `studio-workflows.json`, not an individual game's source tree. `status`, `run` and `stop` require project names or `--all`, never both. A status failure for one project is reported alongside successful observations of the others and returns nonzero; an offline but valid project is still a successful observation. Group startup validates all selections before launching anything and rejects duplicate roots, installation identities, ports and Place IDs. Reassigned installations must be removed and registered again. Catalog mutation is serialized; adding or removing an entry never starts or stops a bridge.
 
-Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: a login service can restart the supervisor, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
+Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: login startup starts the supervisor again at the next login, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
 
 ## Read several scripts
 
-Paths start under `studio/<place>/Files/`. Only use `paths` when the loaded `read` or `read_script` schema supports it. Otherwise use `read_script` with one `path`, `start` and `lines` per range. A batch can look like this.
+Paths start under `studio/<place>/Files/`. A full path such as `studio/lobby/Files/ReplicatedStorage/Config.luau` works too, in every tool that takes a script file: `place` may then be left out, and one that names another place is refused. Only use `paths` when the loaded `read` or `read_script` schema supports it. Otherwise use `read_script` with one `path`, `start` and `lines` per range. A batch can look like this.
 
 ```json
 {"place":"lobby","paths":["ReplicatedStorage/Config.luau",{"path":"ServerScriptService/Main.server.luau","start":12,"lines":20}]}
@@ -196,6 +198,8 @@ Use one record per intended path or property. Include the place, session and obs
 | Live instance operation | `local_ok` describes the observer's copy. A batch can be `partial` or `unconfirmed` with `server_confirmed: false` and `save_confirmed: false`. | Inspect `delivery.status`, warnings and `not_replicated`. Verify each property independently against authorized remote and saved observations. Do not replay the batch. |
 | Save request | A confirmed Team Create receipt (1.6.1) identifies a positive version number. A direct `save_place` receipt describes Studio's response. | Check [the original outcome](studio.md#save-once-in-edit). An accepted task or newer timestamp cannot replace a receipt. Avoid another write even if the reply is lost. |
 | Saved version | Plain `studio-saved` reports `script_edits` and `latest_version`. `safe_to_close` can be true even without an applied operation. | [Interpret the timing evidence](studio.md#interpret-the-windows-autosave-fallback), [verify script content](#verify-a-saved-script) and inspect intended instance properties independently in the same version. Publication is a separate action. |
+
+MCP `changes` gives up to 50 files with their hashes. A longer list has `total`, `by_state` and 200 files per page without hashes; `next_offset` is the `offset` of the next page.
 
 For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `inventory.state` and `inventory.age_seconds`. Only `current` represents active observation. `stale`, `absent` or missing inventory data needs a fresh inventory. Age refers to contact or the last snapshot. In a change entry, `studio_changed: "unknown"` cannot settle a conflict.
 

@@ -1,0 +1,289 @@
+"""Test one commit the way .github/workflows/test.yml does, on this machine, and keep the result.
+
+    python tests/local_ci.py              the public jobs: wheel, tools/, core/ and the suite on both Pythons
+    python tests/local_ci.py --engine     also tc/, which needs access to the private engine
+
+The commit is tested in a clean copy, so the working tree can be edited meanwhile. See CONTRIBUTING.md."""
+
+import argparse
+from collections import Counter
+from contextlib import contextmanager, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import edit_cycle
+from studioworkflow import binaries, prebuilt
+
+WORK = ROOT / "build" / "ci"
+PYTHONS = ("3.11", "3.14")
+CRATES = ("tools", "core")
+# Scripts that build another system's executables here: SCRIPT --profile release OUTPUT. They cannot run here.
+CROSS = {"linux-x64": ["tc/linux/build.py"], "macos-arm64": ["tc/mac/build.py", "--target", "macos-arm64"],
+         "macos-x64": ["tc/mac/build.py", "--target", "macos-x64"]}
+# Official builds that need no installer, used when this Windows machine lacks a version: (address, SHA-256).
+DOWNLOADS = {
+    "3.11": ("https://api.nuget.org/v3-flatcontainer/python/3.11.9/python.3.11.9.nupkg",
+             "9283876d58c017e0e846f95b490da3bca0fc0a6ee1134b2870677cfb7eec3c67"),
+    "3.14": ("https://api.nuget.org/v3-flatcontainer/python/3.14.11/python.3.14.11.nupkg",
+             "8a4fa1ea5416120d30b6488ac4757cd0ccca3f132e3b7da22d696ccad30090ae"),
+    "lune": ("https://github.com/lune-org/lune/releases/download/v0.10.5/lune-0.10.5-windows-x86_64.zip",
+             "ad0305f5cc6d7ff20996644b40bf7de0de613812f431ca241456e16f9fc89cda"),
+}
+
+
+class Failed(RuntimeError):
+    pass
+
+
+class Report:
+    """What ran, for one commit. package.py reads it and refuses a commit without a complete pass."""
+
+    def __init__(self, folder, commit, tree, version, engine):
+        self.path = folder / f"{commit}.json"
+        self.logs = folder / commit[:12]
+        shutil.rmtree(self.logs, ignore_errors=True)
+        self.logs.mkdir(parents=True)
+        self.path.unlink(missing_ok=True)
+        self.data = {"commit": commit, "tree": tree, "version": version, "target": prebuilt.host_target(),
+                     "host": platform.platform(), "engine": engine, "passed": False, "seconds": 0,
+                     "steps": [], "python": {}, "rust": {}, "files": {}, "cross": {}}
+        self.began = time.monotonic()
+
+    @contextmanager
+    def step(self, name):
+        """Its output goes to a log. Only a failure prints it."""
+        log = self.logs / f"{len(self.data['steps']) + 1:02}-{name.replace(' ', '-')}.log"
+        started, entry = time.monotonic(), {"name": name, "passed": False}
+        self.data["steps"].append(entry)
+        with log.open("w", encoding="utf-8", errors="replace") as stream:
+            def run(command, **options):
+                stream.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
+                stream.flush()
+                done = subprocess.run(list(map(str, command)), stdin=subprocess.DEVNULL, stdout=stream,
+                                      stderr=subprocess.STDOUT, **options)
+                if done.returncode:
+                    raise Failed(f"{name} ended with code {done.returncode}")
+            run.stream = stream
+            try:
+                yield run
+                entry["passed"] = True
+            except (Failed, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+                stream.write(f"\n{error}\n")
+                raise Failed(str(error)) from error
+            finally:
+                entry["seconds"] = round(time.monotonic() - started, 1)
+                self.data["seconds"] = round(time.monotonic() - self.began, 1)
+                stream.flush()
+                print(f"{'ok  ' if entry['passed'] else 'FAIL'} {entry['seconds']:6.1f}s {name}", flush=True)
+                if not entry["passed"]:
+                    print(log.read_text(encoding="utf-8", errors="replace")[-8000:], flush=True)
+
+    def save(self):
+        self.path.write_text(json.dumps(self.data, indent=1) + "\n", encoding="utf-8")
+
+
+def git(*arguments, cwd=ROOT):
+    return subprocess.run(["git", *map(str, arguments)], cwd=cwd, stdout=subprocess.PIPE, check=True,
+                          text=True, encoding="utf-8").stdout.strip()
+
+
+def clean_copy(commit, folder):
+    """A clone that borrows this checkout's objects. Files that did not change keep their dates, so Cargo reuses work."""
+    if not (folder / ".git").exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        # Git for Windows would turn the files into CRLF, and the release ships the bytes of the commit.
+        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", "-c", "core.autocrlf=false",
+                        str(ROOT), str(folder)], check=True)
+    git("checkout", "-q", "--force", "--detach", commit, cwd=folder)
+    git("clean", "-ffdxq", cwd=folder)
+    if git("rev-parse", "HEAD", cwd=folder) != commit or git("status", "--porcelain", cwd=folder):
+        raise Failed("The copy of the commit is not clean")
+
+
+def fetch(name, folder):
+    """Download once, and only accept the reviewed bytes."""
+    address, expected = DOWNLOADS[name]
+    done = folder / f"{name}-{expected[:12]}"
+    if not done.is_dir():
+        with urllib.request.urlopen(address, timeout=120) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise Failed(f"Unexpected bytes from {address}")
+        partial = folder / f"{name}.{os.getpid()}"
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            archive.extractall(partial)
+        partial.rename(done)
+    return done
+
+
+def interpreter(version):
+    """An installed Python of this version, or the official Windows build."""
+    if Path(version).is_file():
+        return Path(version).resolve()
+    commands = ([["py", f"-{version}"]] if os.name == "nt" else []) + [[f"python{version}"]]
+    for command in commands:
+        if shutil.which(command[0]):
+            found = subprocess.run([*command, "-I", "-c", "import sys; print(sys.executable)"],
+                                   capture_output=True, text=True)
+            if not found.returncode:
+                return Path(found.stdout.strip())
+    if os.name != "nt":
+        raise Failed(f"Python {version} is not installed")
+    return fetch(version, WORK / "downloads") / "tools" / "python.exe"
+
+
+def scripts(environment):
+    return environment / ("Scripts" if os.name == "nt" else "bin")
+
+
+def program(environment, name):
+    return scripts(environment) / binaries.file_name(name)
+
+
+def rust(report, crate, source, target, env, names, jobs):
+    """The tests and the release build of one crate, and the path of each executable."""
+    manifest = source / crate / "Cargo.toml"
+    common = ["--locked", "-j", str(jobs), "--manifest-path", str(manifest), "--target-dir", str(target)]
+    options = ["--release", *common]
+    with report.step(f"{crate} release build") as run:
+        run(["cargo", "build", *options], cwd=source, env=env)
+    if crate == "tc":
+        # Each of its harnesses would optimise the whole engine again. The suite tests the release executables.
+        options = ["--profile", "edit", *common]
+    with report.step(f"{crate} tests build") as run:
+        run(["cargo", "test", "--no-run", *options], cwd=source, env=env)
+        harnesses = edit_cycle.compile_tests(["cargo", "test", "--no-run", *options], env)
+    with report.step(f"{crate} tests") as run:
+        with redirect_stdout(run.stream):
+            passed, ignored = edit_cycle.run_rust_tests(harnesses, manifest.parent, env, jobs)
+        report.data["rust"][crate] = {"passed": passed, "ignored": ignored}
+    built = {name: target / "release" / binaries.file_name(name) for name in names}
+    for name, path in built.items():
+        report.data["files"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return built
+
+
+def suite(report, version, source, dist, env, native, jobs):
+    """Install the wheel in a new environment and run every test of the checkout with it."""
+    python = interpreter(version)
+    environment = WORK / f"venv-{version if not Path(version).is_file() else 'given'}"
+    wheel, = dist.glob("*.whl")
+    with report.step(f"python {version} install") as run:
+        shutil.rmtree(environment, ignore_errors=True)
+        run([python, "-I", "-m", "venv", environment])
+        run([program(environment, "python"), "-I", "-m", "pip", "install", "-q", "--no-index", "--no-deps", wheel])
+        run([program(environment, "studioworkflow"), "--version"], cwd=WORK)
+        run([program(environment, "python"), "-I", source / "tests" / "check_install.py"], cwd=WORK)
+    version = version if not Path(version).is_file() else python.parent.name
+    results = report.logs / f"python-{version}.json"
+    with report.step(f"python {version} tests") as run:
+        run([program(environment, "python"), "tests/run.py", "-j", jobs, "--slowest", 15, "--report", results,
+             "--memory", WORK / f"memory-{version}.json"],
+            cwd=source, env=env)
+        found = json.loads(results.read_text(encoding="utf-8"))
+        outcomes = Counter(outcome for outcome, _ in found["tests"].values())
+        report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
+                                          "outcomes": dict(outcomes), "skipped": found["skipped"]}
+        if left_out := unproved(found["tests"], native):
+            raise Failed(f"Tests of a built executable did not run: {', '.join(left_out)}")
+
+
+# Suites of the public executables. With those built, none of their tests has a reason to skip.
+STRICT = {name for tool in ("luau_check", "rbx_query", "sw_core") for name in edit_cycle.SUITES[tool]}
+
+
+def unproved(tests, native):
+    """Tests of the built executables that skipped, and their suites that are missing from the results."""
+    needed = {name for tool in native for name in edit_cycle.SUITES[tool]}
+    skipped = {name for name, (outcome, _) in tests.items()
+               if outcome == "skipped" and name.split(".", 1)[0] in STRICT & needed}
+    return sorted(skipped | (needed - {name.split(".", 1)[0] for name in tests}))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--commit", default="HEAD", help="what to test (default HEAD)")
+    parser.add_argument("--engine", action="store_true", help="also build and test tc/")
+    parser.add_argument("--native", action="store_true", help="stop after the executables, for package.py --pin")
+    parser.add_argument("--cross", action="append", default=[], choices=CROSS, metavar="TARGET",
+                        help=f"also build, without running, {', '.join(CROSS)}")
+    parser.add_argument("--python", action="append", help=f"version or path, repeatable (default {', '.join(PYTHONS)})")
+    parser.add_argument("-j", "--jobs", type=int, default=6, help="compiler jobs and tests at the same time")
+    args = parser.parse_args(argv)
+
+    WORK.mkdir(parents=True, exist_ok=True)
+    (WORK / "downloads").mkdir(exist_ok=True)
+    commit = git("rev-parse", "--verify", f"{args.commit}^{{commit}}")
+    if git("status", "--porcelain"):
+        print("Uncommitted changes in this checkout are not part of the test.")
+    version = tomllib.loads(git("show", f"{commit}:pyproject.toml"))["project"]["version"]
+    report = Report(WORK / "results", commit, git("rev-parse", f"{commit}^{{tree}}"), version, args.engine)
+    print(f"Testing {commit[:12]}, version {version}", flush=True)
+    source, dist = WORK / "source", WORK / "dist"
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(("STUDIOWORKFLOW_", "SW_", "CARGO_TARGET_DIR"))}
+    env.update(RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1", SW_TEST_GPU="0")
+    try:
+        with report.step("clean copy"):
+            clean_copy(commit, source)
+        with report.step("wheel and source archive") as run:
+            shutil.rmtree(dist, ignore_errors=True)
+            builder = WORK / "venv-build"
+            if not program(builder, "pyproject-build").is_file():
+                run([interpreter(PYTHONS[-1]), "-I", "-m", "venv", "--clear", builder])
+                run([program(builder, "python"), "-I", "-m", "pip", "install", "-q", "build==1.3.0", "setuptools==80.9.0"])
+            run([program(builder, "python"), "-I", "-m", "build", "--no-isolation", "--outdir", dist, source])
+            for path in dist.iterdir():
+                report.data["files"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        native = {}
+        for crate in (*CRATES, *(("tc",) if args.engine else ())):
+            names = [name for name, owner in binaries.CRATES.items() if owner == crate]
+            native.update(rust(report, crate, source, WORK / "target" / crate, env, names, args.jobs))
+        for name, path in native.items():
+            env.update(dict.fromkeys(edit_cycle.variables(name), str(path)))
+        for target in args.cross:
+            output = WORK / "cross" / target
+            shutil.rmtree(output, ignore_errors=True)
+            with report.step(f"{target} build") as run:
+                script, *options = CROSS[target]
+                run([sys.executable, script, "--profile", "release", *options, output], cwd=source,
+                    env=dict(env, CARGO_TARGET_DIR=str(WORK / "target" / "cross")))
+            report.data["cross"][target] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                            for path in sorted(output.iterdir())}
+        archive, = dist.glob("*.tar.gz")
+        env.update(STUDIOWORKFLOW_TEST_WHEEL=str(next(dist.glob("*.whl"))), STUDIOWORKFLOW_TEST_SDIST=str(archive))
+        if os.name == "nt":
+            env["PATH"] = str(fetch("lune", WORK / "downloads")) + os.pathsep + env["PATH"]
+        for wanted in () if args.native else args.python or PYTHONS:
+            suite(report, wanted, source, dist, env, native, args.jobs)
+        report.data["passed"] = not args.native
+    except (Failed, OSError, subprocess.CalledProcessError, ValueError) as error:
+        report.data["error"] = str(error)
+        print(f"Stopped: {error}", file=sys.stderr)
+    report.save()
+    for name, found in report.data["python"].items():
+        print(f"python {name}: {found['outcomes']}")
+    fine = report.data["passed"] or args.native and "error" not in report.data
+    print(f"{'PASSED' if fine else 'FAILED'} {commit[:12]} in {report.data['seconds']:.0f}s, "
+          f"summary in {report.path}")
+    return 0 if fine else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

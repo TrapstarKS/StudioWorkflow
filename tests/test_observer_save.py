@@ -38,12 +38,16 @@ class ReceiptTests(unittest.TestCase):
         from studioworkflow import mac_process
         record = dict(pid=42, exe="studioworkflow-tc")
         with patch.object(studio, "os", Mock()) as system, patch.object(studio.sys, "platform", "darwin"), \
+                patch.object(studio.bridge_ports, "_owner", return_value={"pid": 42}) as owner, \
                 patch.object(mac_process, "process_identity", return_value=("RobloxStudio", 2)) as process:
             system.name = "posix"
             self.assertIsNone(studio._observer_started(record, 30901))
             process.return_value = ("studioworkflow-tc", 2)
             self.assertEqual(studio._observer_started(record, 30901), 2)
             process.assert_called_with(42)
+            for other in ({"pid": 77}, {}):
+                owner.return_value = other
+                self.assertIsNone(studio._observer_started(record, 30901))
 
     def test_windows_port_and_observer_pid_must_match(self):
         record = dict(pid=42, exe="studioworkflow-tc.exe")
