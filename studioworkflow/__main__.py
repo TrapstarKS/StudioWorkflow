@@ -750,7 +750,7 @@ def workspace_command(args, resources, read_only, waiting):
     if args.command == "stop":
         from .supervisor import request_stop
         request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
-        return {"stop_requested": True, "note": "Use uninstall to remove login startup; a configured service manager may restart the server"}
+        return {"stop_requested": True, "note": "Use uninstall to remove login startup; it starts the server again at the next login"}
     if args.command == "uninstall":
         from .installation import uninstall
         uninstall(workspace)

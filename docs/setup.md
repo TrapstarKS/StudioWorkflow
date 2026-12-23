@@ -320,4 +320,4 @@ studioworkflow --root GAME_FOLDER uninstall
 
 `uninstall` removes the Studio plugin and the login startup that this installation owns. It keeps your source, configuration, key and history, and the skill and instruction block in the game folder: delete those marked entries yourself if you no longer want them. Files that were modified or that it does not own are left alone. You can run `init` in the same folder again later.
 
-`stop` asks a running supervisor to exit. It does not remove login startup, which may start it again, and it does not stop a `serve` process you launched yourself.
+`stop` asks a running supervisor to exit. It does not remove login startup, which starts it again at the next login, and it does not stop a `serve` process you launched yourself.
