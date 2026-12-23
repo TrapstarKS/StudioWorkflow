@@ -23,10 +23,14 @@ for name in names:
     if not expected.is_absolute() or not built or built[0] != expected or LOOKUPS[name]() != expected:
         sys.exit(f"Expected the release build of {name}")
     os.environ.update(dict.fromkeys(edit_cycle.variables(name), str(expected)))
-incomplete = []
+incomplete, reasons = [], []
 for suite in (suite for name in names for suite in edit_cycle.SUITES[name]):
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(suite))
     if not result.testsRun or result.skipped or not result.wasSuccessful():
         incomplete.append(suite)
+    reasons += [f"SKIPPED: {test}: {reason}" for test, reason in result.skipped]
+    reasons += [f"FAILED: {test}\n{trace.strip()[-1200:]}" for test, trace in result.failures + result.errors]
 if incomplete:
+    # Again at the end: the page of a run shows only the last lines of a stage.
+    print("\n" + "\n\n".join(reasons), file=sys.stderr)
     sys.exit(f"Incomplete or failed integration tests in {', '.join(incomplete)}")
