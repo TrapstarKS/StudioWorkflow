@@ -573,8 +573,10 @@ impl Session {
         let (hard, end) = if spec.at_once || video_tick.is_some() { (soft, deadline) } else {
             self.allowance.reach(soft, deadline)
         };
+        let run = self.assets.as_ref().map(Arc::downgrade).unwrap_or_default();
         let patience = ready::Patience::new(soft, hard, super::pace::arrivals).ending(end)
-            .while_working(|| kiu_render::layered::pending() > 0);
+            .while_working(|| kiu_render::layered::pending() > 0)
+            .while_opening(move || run.upgrade().is_some_and(|run| run.opening()));
         let mut actor = self.avatar.as_mut();
         let mut outfit = super::avatar::Frame::default();
         let input = match source {

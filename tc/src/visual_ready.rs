@@ -6,6 +6,9 @@ type Signal = (Mutex<u64>, Condvar);
 
 /// Past its time, a picture still waits this long for the next asset to arrive.
 const QUIET: Duration = Duration::from_secs(10);
+/// How many times longer it waits for news while files that are here are still being opened. Programs that
+/// take the whole processor hold that up for seconds, and a file that never opens must not hold the picture.
+const PATIENT: u32 = 3;
 
 /// How long a picture waits for its assets: until `soft`, and past it while they keep arriving or are
 /// still being put together, never past `hard`. The picture itself is over by `end`. The clones share
@@ -23,6 +26,8 @@ struct Limits {
     arrivals: fn() -> u64,
     // Whether work goes on with what is already here. On a busy computer it outlasts the last download.
     working: fn() -> bool,
+    // Whether files of this run are here and not opened yet. Asked under other locks: it takes none.
+    opening: Arc<dyn Fn() -> bool + Send + Sync>,
     seen: u64,
     last: Option<Instant>,
     late: Duration,
@@ -40,13 +45,18 @@ impl Patience {
     pub(super) fn new(soft: Instant, hard: Instant, arrivals: fn() -> u64) -> Self {
         let hard = hard.max(soft);
         Self(Arc::new(Mutex::new(Limits {
-            from: [soft, hard], soft, hard, end: hard, quiet: QUIET, arrivals, working: || false, seen: arrivals(),
-            last: None, late: Duration::ZERO, counted: None,
+            from: [soft, hard], soft, hard, end: hard, quiet: QUIET, arrivals, working: || false, opening: Arc::new(|| false),
+            seen: arrivals(), last: None, late: Duration::ZERO, counted: None,
         })))
     }
 
     pub(super) fn while_working(self, working: fn() -> bool) -> Self {
         self.limits().working = working;
+        self
+    }
+
+    pub(super) fn while_opening(self, opening: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.limits().opening = Arc::new(opening);
         self
     }
 
@@ -83,7 +93,12 @@ impl Patience {
             limits.seen = count;
             limits.last = Some(Instant::now());
         }
-        limits.last.map_or(limits.soft, |at| (at + limits.quiet).clamp(limits.soft, limits.hard))
+        let opening = (limits.opening)();
+        if opening {
+            limits.last.get_or_insert_with(Instant::now);
+        }
+        let quiet = if opening { limits.quiet * PATIENT } else { limits.quiet };
+        limits.last.map_or(limits.soft, |at| (at + quiet).clamp(limits.soft, limits.hard))
     }
 
     /// The real time the waits of this picture took past their limits.
@@ -384,6 +399,41 @@ mod tests {
         let patience = Patience::new(now + ms(20), now + ms(200), || 0).quiet_after(ms(50)).while_working(|| true);
         wake.settle(patience, || ((), true));
         assert!((ms(200)..ms(30_000)).contains(&now.elapsed()));
+    }
+
+    #[test]
+    fn a_picture_waits_for_files_that_are_here_and_not_forever() {
+        let ms = Duration::from_millis;
+        let wake = Wake::default();
+        let opening = Arc::new(AtomicBool::new(true));
+        let (worker, opened) = (wake.clone(), Arc::clone(&opening));
+        // Nothing arrives any more, and other programs leave no processor to open what is here.
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(ms(400));
+            opened.store(false, Ordering::SeqCst);
+            worker.signal();
+        });
+        let now = Instant::now();
+        let seen = Arc::clone(&opening);
+        let patience = Patience::new(now + ms(30), now + ms(240_000), || 0).quiet_after(ms(60_000))
+            .while_opening(move || seen.load(Ordering::SeqCst));
+        let (complete, _) = wake.settle(patience, || {
+            let opening = opening.load(Ordering::SeqCst);
+            (!opening, opening)
+        });
+        opener.join().unwrap();
+        assert!(complete, "the picture was taken with files still to be opened");
+
+        // One that never opens: longer than without it, and well before the ceiling.
+        let now = Instant::now();
+        let stuck = Patience::new(now + ms(20), now + ms(240_000), || 0).quiet_after(ms(100)).while_opening(|| true);
+        wake.settle(stuck, || ((), true));
+        assert!((ms(300)..ms(60_000)).contains(&now.elapsed()), "{:?}", now.elapsed());
+        // And never past the ceiling.
+        let now = Instant::now();
+        let short = Patience::new(now + ms(20), now + ms(200), || 0).quiet_after(ms(60_000)).while_opening(|| true);
+        wake.settle(short, || ((), true));
+        assert!((ms(200)..ms(60_000)).contains(&now.elapsed()), "{:?}", now.elapsed());
     }
 
     #[test]
