@@ -12,7 +12,7 @@ NO_STUDIO = ("Roblox Studio has no Linux version. play_test, search, check_synta
 NO_SERVICE = ("This Linux session has no systemd user manager, so the bridge cannot start at login. It is running now "
               "and an MCP client starts it again when needed.")
 NO_LINGER = ("The bridge stops when your last login session ends. To keep it after logout, run once: "
-             "sudo loginctl enable-linger")
+             'sudo loginctl enable-linger "$USER"')
 
 
 def process_identity(pid):
