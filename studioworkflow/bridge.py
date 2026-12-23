@@ -1464,25 +1464,26 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return record
 
     @staticmethod
-    def _edit_never_saved(connection, place, session, record, local):
-        """Whether the file holds an edit that an earlier session took, and this one opened with a text the place had
+    def _edit_never_saved(connection, place, session, record, base):
+        """Whether the base is an edit that an earlier session took, and this one opened with a text the place had
         before. Studio left without saving the place."""
-        if record["source"] == local:
+        if record["source"] == base:
             return False
         taken = connection.execute("""SELECT baseline FROM operations WHERE place=? AND path=? AND session<>?
             AND state='applied' AND source=? AND (local_base_hash IS NULL OR local_base_hash=source_hash)
-            ORDER BY rowid DESC LIMIT 1""", (place, record["path"], session, local)).fetchone()
+            ORDER BY rowid DESC LIMIT 1""", (place, record["path"], session, base)).fetchone()
         return bool(taken) and (taken["baseline"] == record["source"] or connection.execute(
             """SELECT 1 FROM events WHERE place=? AND path=? AND kind IN ('added','changed')
                AND json_extract(details,'$.hash')=? LIMIT 1""",
             (place, record["path"], digest(record["source"]))).fetchone() is not None)
 
-    def _keep_unsaved_edit(self, connection, place, session, record, local):
+    def _keep_unsaved_edit(self, connection, place, session, record, local, newer):
         """The edit is pending again. After a crash it is sent by itself. Whoever closed the place without saving may
-        have wanted to drop it, so then it waits for an answer."""
+        have wanted to drop it, so then it waits for an answer. A file held or saved again since (`newer`) follows its
+        own rule: only the base was wrong, and a merge against it would undo the edit."""
         path, now, source_hash = record["path"], time.time(), digest(local)
         self.set_file_base(connection, place, path, record["source"], session, record["metadata"].get("instance_id"))
-        resend = self.after_crash.get(place) == session
+        resend = newer or self.after_crash.get(place) == session
         connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,NULL)",
                            (place, path, source_hash, now, "waiting" if resend else "blocked", "" if resend else UNSAVED_EDIT))
         if not resend:
@@ -1532,9 +1533,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                  or identity["instance_id"] != record["metadata"]["instance_id"])
         if isinstance(local, str) and local != record["source"]:
             self.archive(connection, local)
-        if (snapshot and base and session and not held and not replaced_identity and local == base["source"]
-                and self._edit_never_saved(connection, place, session["session"], record, local)):
-            self._keep_unsaved_edit(connection, place, session["session"], record, local)
+        if (snapshot and base and session and not replaced_identity
+                and isinstance(local, str) and local != record["source"]
+                and self._edit_never_saved(connection, place, session["session"], record, base["source"])):
+            self._keep_unsaved_edit(connection, place, session["session"], record, local,
+                                    bool(held) or local != base["source"])
         elif not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
             if local != record["source"]:
                 write(work_file, record["source"], 0o644, previous=local)

@@ -91,6 +91,30 @@ class UnsavedPlace(fixtures.LiveCase):
         self.assertEqual(self.sent(self.path), [NEWER])
         self.assertEqual(self.issues(), [])
 
+    def test_a_file_saved_again_after_studio_left_is_sent_whole(self):
+        for leave in (self.crash, lambda: self.post("/disconnect")):
+            with self.subTest(crash=leave == self.crash):
+                self.setUp()
+                self.deliver(EDIT)
+                leave()
+                self.local(EDIT + NEWER)
+                self.reopen(OLD)
+                self.assertEqual(self.sent(self.path), [EDIT + NEWER])
+                self.assertEqual((self.text(), self.issues()), (EDIT + NEWER, []))
+
+    def test_a_held_file_stays_held_and_a_rebase_does_not_undo_the_edit(self):
+        self.deliver(EDIT)
+        self.ws.checkout("main", self.path)
+        self.local("-- mine\n" + EDIT)
+        self.crash()
+        self.reopen(OLD)
+        self.assertEqual(self.sent(self.path), [])
+        self.assertEqual(self.ws.rebase("main", self.path)["action"], "keep_local")
+        self.assertEqual(self.text(), "-- mine\n" + EDIT)
+        self.ws.queue_apply("main", self.path)
+        job, = self.post("/heartbeat")["operations"]
+        self.assertEqual((job["baseline"], job["source"]), (OLD, "-- mine\n" + EDIT))
+
     def test_the_file_still_follows_what_was_changed_in_the_place(self):
         self.deliver(EDIT)
         self.post("/changes", scripts=[self.record(OLD)])  # undone in the same session
