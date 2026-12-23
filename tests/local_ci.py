@@ -265,7 +265,7 @@ def suite(report, version, source, dist, env, native, jobs):
              "--memory", WORK / f"memory-{version}.json"],
             cwd=source, env=env)
         found = json.loads(results.read_text(encoding="utf-8"))
-        if left_out := unproved(found["tests"], native):
+        if left_out := unproved(found["tests"], native, found["skipped"]):
             raise Failed(f"Tests of a built executable did not run: {', '.join(left_out)}")
     outcomes = Counter(outcome for outcome, _ in found["tests"].values())
     report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
@@ -278,12 +278,14 @@ def suite(report, version, source, dist, env, native, jobs):
 STRICT = {name for tool in ("luau_check", "rbx_query", "sw_core") for name in edit_cycle.SUITES[tool]}
 
 
-def unproved(tests, native):
-    """Tests of the built executables that skipped, and their suites that are missing from the results."""
+def unproved(tests, native, reasons=()):
+    """Tests of the built executables that skipped, their suites that are missing from the results, and the reasons
+    of any other skip that say an executable is not built when it is."""
     needed = {name for tool in native for name in edit_cycle.SUITES[tool]}
     skipped = {name for name, (outcome, _) in tests.items()
                if outcome == "skipped" and name.split(".", 1)[0] in STRICT & needed}
-    return sorted(skipped | (needed - {name.split(".", 1)[0] for name in tests}))
+    denied = {reason for reason in reasons if any(f"{tool} is not built" in reason for tool in native)}
+    return sorted(skipped | denied | (needed - {name.split(".", 1)[0] for name in tests}))
 
 
 def main(argv=None):

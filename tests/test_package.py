@@ -148,6 +148,10 @@ class LocalCiTest(unittest.TestCase):
         tests[f"{suites[0]}.A.test_two"] = ["skipped", 0]
         self.assertEqual(local_ci.unproved(tests, {"rbx_query": "path"}), [f"{suites[0]}.A.test_two"])
         self.assertEqual(local_ci.unproved(tests, {}), [], "it was not built, so the skip has a reason")
+        tests = {f"{suite}.A.test_one": ["passed", 0.1] for suite in edit_cycle.SUITES["play_test"]}
+        reasons = {"play_test is not built": 3, "requires explicit GPU capture": 2}
+        self.assertEqual(local_ci.unproved(tests, {"play_test": "path"}, reasons), ["play_test is not built"])
+        self.assertEqual(local_ci.unproved(tests, {}, reasons), [])
 
     def test_the_local_run_covers_what_github_runs_on_windows(self):
         workflow = local_ci.ROOT / ".github/workflows/test.yml"
