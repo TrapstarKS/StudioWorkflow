@@ -13,7 +13,7 @@ FRAMEWORKS = "/System/Library/Frameworks/"
 BUNDLE = "com.Roblox.RobloxStudio"
 UTF8 = 0x08000100
 MESSAGE_SECONDS = 1.0
-MAX_ITEMS = 256
+MAX_ITEMS = 1024
 DIALOGS = ("AXDialog", "AXSystemDialog")
 
 
@@ -69,6 +69,7 @@ def _accessibility():
     lib.AXIsProcessTrusted.argtypes, lib.AXIsProcessTrusted.restype = [], ctypes.c_ubyte
     lib.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
     lib.AXUIElementCreateApplication.restype = ref
+    lib.AXUIElementCreateSystemWide.argtypes, lib.AXUIElementCreateSystemWide.restype = [], ref
     lib.AXUIElementSetMessagingTimeout.argtypes = [ref, ctypes.c_float]
     lib.AXUIElementSetMessagingTimeout.restype = ctypes.c_int
     lib.AXUIElementCopyAttributeValue.argtypes = [ref, ref, ctypes.POINTER(ref)]
@@ -147,6 +148,16 @@ def _each(element, name, read):
         lib.CFRelease(value)
 
 
+def _limit_waits(lib):
+    # A limit on any other element covers that element only, and a stuck Studio would hold each window for 6 s.
+    everything = lib.AXUIElementCreateSystemWide()
+    if everything:
+        try:
+            lib.AXUIElementSetMessagingTimeout(everything, MESSAGE_SECONDS)
+        finally:
+            core_foundation().CFRelease(everything)
+
+
 def _window(element):
     blocked = (_text(element, "AXSubrole") in DIALOGS or _flag(element, "AXModal")
                or "AXSheet" in _each(element, "AXChildren", lambda child: _text(child, "AXRole")))
@@ -158,11 +169,11 @@ def windows(pid):
     if not trusted():
         raise NotTrusted()
     lib = _accessibility()
+    _limit_waits(lib)
     application = lib.AXUIElementCreateApplication(pid)
     if not application:
         raise OSError("Cannot inspect the Studio windows")
     try:
-        lib.AXUIElementSetMessagingTimeout(application, MESSAGE_SECONDS)
         found = _each(application, "AXWindows", _window)
     finally:
         core_foundation().CFRelease(application)

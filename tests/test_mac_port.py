@@ -231,6 +231,7 @@ class References:
         self.items = set()
         self.next = 1000
         self.allowed = True
+        self.longest_wait = 6
 
     def add(self, value):
         self.next += 1
@@ -290,11 +291,16 @@ class References:
     def AXUIElementCreateApplication(self, pid):
         return self.add(self.applications.get(pid, {}))
 
+    def AXUIElementCreateSystemWide(self):
+        return self.add(self)
+
     def AXUIElementSetMessagingTimeout(self, element, seconds):
-        assert 0 < seconds <= 2
+        if self.live(element) is self:
+            self.longest_wait = seconds
         return 0
 
     def AXUIElementCopyAttributeValue(self, element, name, out):
+        assert self.longest_wait <= 2, "a stuck Studio would hold every question for 6 s"
         attribute = self.live(name)
         if attribute in self.errors:
             return self.errors[attribute]
