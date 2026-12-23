@@ -51,4 +51,5 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 - `status` shows no `studio_process`: the bridge could not tie the plugin to a Studio process. Reopen the place and check that a single user runs both.
 - The bridge does not start at login: read `.studio-workflow/launcher-error.log` and check System Settings > General > Login Items.
 - `launch_failed`: open RobloxStudio.app by hand once, so macOS finishes its first-run checks.
+- After a crash of the service, launchd starts a new one within about 10 seconds. The bridge of the old one ends by itself.
 - `stop` ends the bridge until the next login. `uninstall` removes the login item and the plugin.
