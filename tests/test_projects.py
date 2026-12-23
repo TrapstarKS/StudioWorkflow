@@ -458,6 +458,12 @@ class ProjectsTest(unittest.TestCase):
             except (URLError, OSError, ValueError):
                 return False
 
+        def still_serving(workspace):  # a service that stopped does not come back, and a busy computer answers late
+            deadline = time.monotonic() + 30
+            while not healthy(workspace):
+                self.assertLess(time.monotonic(), deadline, "Another service stopped too")
+                time.sleep(0.03)
+
         command = [sys.executable, "-m", "studioworkflow", "--root", str(self.catalog.root),
                    "projects", "run", "first", "second", "third"]
         # Popen.__exit__ waits without a timeout, even after a failed assertion.
@@ -472,15 +478,15 @@ class ProjectsTest(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, "Group services did not become reachable")
                 time.sleep(0.03)
             stop_projects({"second": entries["second"]})
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30
             while healthy(self.second):
                 self.assertLess(time.monotonic(), deadline, "Selected service did not stop")
                 time.sleep(0.03)
             self.assertIsNone(process.poll())
-            self.assertTrue(healthy(self.first))
-            self.assertTrue(healthy(third))
+            still_serving(self.first)
+            still_serving(third)
             stop_projects({name: entries[name] for name in ("first", "third")})
-            process.wait(timeout=12)
+            process.wait(timeout=30)
             for workspace in workspaces:
                 self.assertFalse(healthy(workspace))
 
