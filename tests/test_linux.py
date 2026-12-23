@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import installation, linux, studio, supervisor
+from studioworkflow import diagnostics, installation, linux, studio, supervisor
 
 ON_LINUX = unittest.skipUnless(sys.platform == "linux", "reads the /proc of a Linux kernel")
 
@@ -160,6 +160,26 @@ class StudioTest(unittest.TestCase):
             result = studio.open_place.__wrapped__(workspace, "main")
         self.assertEqual((result["state"], result["code"], result["retryable"]), ("failed", "studio_unavailable", False))
         self.assertIn("no Linux version", result["message"])
+
+
+    def test_the_doctor_passes_without_studio_and_warns_about_pictures(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / ".studio-workflow").mkdir()
+        (root / "plugin.rbxmx").write_text("", encoding="utf-8")
+        (root / ".studio-workflow/installation.json").write_text(json.dumps({"plugin": str(root / "plugin.rbxmx")}))
+        index = SimpleNamespace(status=lambda: {"main": {"state": "waiting", "heartbeat_age_seconds": None}})
+        with mock.patch.object(diagnostics.sys, "platform", "linux"), \
+                mock.patch.object(diagnostics.shutil, "which", return_value="/usr/bin/git"), \
+                mock.patch.object(diagnostics, "read_config", return_value={"places": {"main": {"place_id": 5}}, "port": 1}), \
+                mock.patch.object(diagnostics, "Workspace", return_value=index), \
+                mock.patch.object(diagnostics, "probe_health", return_value=(None, None, "offline")), \
+                mock.patch.object(diagnostics, "service_problem", return_value=("offline", "run")), \
+                mock.patch.object(linux, "vulkan_problem", return_value="Install: x"):
+            result = diagnostics.doctor(root)
+        checks = {item["name"]: item for item in result["checks"]}
+        self.assertTrue(checks["platform"]["ok"] and checks["studio"]["ok"])
+        self.assertEqual(result["warnings"], ["Install: x"])
+        self.assertEqual({name for name, item in checks.items() if not item["ok"]}, {"service", "plugin_version"})
 
 
 class PictureTest(unittest.TestCase):
