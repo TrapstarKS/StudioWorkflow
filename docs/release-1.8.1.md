@@ -20,6 +20,7 @@ On a Mac the bridge now reads only the files that macOS says were saved. Before,
 
 ## What was wrong in 1.8.0
 
+- On a computer whose processor was full, opening the GPU could use up the 45 seconds of a Play. The picture came out whole and its step still failed. That time now comes out of the 90 seconds a run may add. A run with its own `real_seconds` keeps that limit.
 - A script renamed only in case, such as `Main.luau` to `main.luau`, stayed in the bridge's list under both names. Now it is one file. The same goes for a name with accents that a Mac writes in two ways.
 - The experimental shared Rust service took five seconds to notice a stop. No package includes it.
 

@@ -9,6 +9,7 @@ See [what 1.8.1 changes](docs/release-1.8.1.md).
 - On a Mac the bridge reads only the files that were saved.
 - `studio-fonts` also brings the sun and the moon, without which the default sky was not drawn.
 - A script renamed only in case is one file.
+- A picture on a busy computer no longer fails because the GPU took long to open.
 
 ## 1.8.0 · Windows x64
 
