@@ -325,6 +325,35 @@ class PathBatchTest(WorkspaceCase):
             with self.assertRaisesRegex(ValueError, "Symlink"):
                 self.workspace.work_file("main", "Folder/Escape.luau")
 
+    def test_directories_below_a_link_are_not_taken_for_contained(self):
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, True)
+        (outside / "Deep/Deeper").mkdir(parents=True)
+        files = self.root / "studio/main/Files"
+        (files / "Real/Inner").mkdir(parents=True)
+        (files / "Group").mkdir()
+        remove = os.rmdir if os.name == "nt" else os.unlink
+        for name, target in (("Out", outside), ("In", files / "Real")):
+            link_directory(files / "Group" / name, target)
+            self.addCleanup(remove, files / "Group" / name)
+        for _ in range(2):
+            with self.workspace.path_batch():
+                for path in ("Group/Out/Deep/Deeper/A.luau", "Group/Out/A.luau", "Group/Out/New/A.luau"):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, "Symlink"):
+                            self.workspace.work_file("main", path)
+                for path in ("Group/In/Inner/A.luau", "Real/Inner/A.luau", "Group/Plain/A.luau", "A.luau"):
+                    self.assertEqual(self.workspace.work_file("main", path), files / path)
+
+    def test_an_opening_place_checks_each_directory_once(self):
+        records = [self.record(f"return {number}\n", f"Folder{number % 3}/Inner/S{number}.luau") for number in range(30)]
+        self.snapshot(records)
+        with patch.object(bridge, "contains_link", side_effect=bridge.contains_link) as looked, \
+                patch.object(bridge.Path, "resolve", autospec=True, side_effect=bridge.Path.resolve) as resolved:
+            self.snapshot(records)
+        self.assertEqual(looked.call_count, 2 * (1 + 3 + 3))
+        self.assertLess(resolved.call_count, 10)
+
     def test_batch_cache_is_scoped_to_the_block_and_thread(self):
         seen = []
         with self.workspace.path_batch():

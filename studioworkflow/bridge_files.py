@@ -1,0 +1,395 @@
+"""What is on disk under Files/, and which of it the index already knows word for word.
+
+`local_files` keeps the size, time and hash of each file when it was last read. A file that still has that size and
+time is not opened again, and one whose hash is the place's own is found through the word index of the place."""
+
+from __future__ import annotations
+
+import collections
+from concurrent.futures import ThreadPoolExecutor
+import itertools
+import os
+import re
+import sqlite3
+import stat
+import threading
+from typing import NamedTuple
+
+
+WORDS = 1  # raise it with every change to UNEVEN
+# Here the word index and `\bterm` can disagree about where a word starts or how a letter folds: private-use icons,
+# combining accents, letters newer than the tables of SQLite. A text with one of these is read, never looked up.
+UNEVEN = re.compile("[^\x01-\u012f\u0132-\u024f\u0400-\u0481\u048a-\u0527\u2000-\u2064\u20a0-\u20b9\u2100-\u2189"
+                    "\u2190-\u23f3\u2460-\u26ff\u2701-\u27bf\u3000-\u303f\u3041-\u3096\u30a0-\u30ff\u4e00-\u9fa5"
+                    "\uac00-\ud7a3\ufe00-\ufe0f\uff01-\uffbe\U0001f300-\U0001f320\U0001f337-\U0001f37c"
+                    "\U0001f380-\U0001f393\U0001f3a0-\U0001f3c4\U0001f3e0-\U0001f3f0\U0001f400-\U0001f43e"
+                    "\U0001f442-\U0001f4f7\U0001f500-\U0001f53d\U0001f550-\U0001f567\U0001f5fb-\U0001f640"
+                    "\U0001f645-\U0001f64f\U0001f680-\U0001f6c5]")
+# Two writes this close can leave the same time and size behind. A file read so soon after its save is read again.
+RACY_NS = 3 * 10 ** 9
+NAMES_LIMIT = 500  # past this many saves at once, looking at the whole place costs less
+SHORT_NAME = re.compile(r"~\d")
+HIDDEN = 0, -1, 0
+READERS = 8
+FEW_FILES = 16  # read by the caller itself: on a busy PC each new thread can wait longer than these reads take
+SHOWN_UNREAD = 8
+DENSE = 4  # a term in one of four scripts is not worth the index
+
+SCHEMA = """CREATE TABLE IF NOT EXISTS local_files (
+    place TEXT NOT NULL, path TEXT NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL, stamp INTEGER NOT NULL,
+    hash TEXT NOT NULL, words INTEGER NOT NULL, checked INTEGER NOT NULL, PRIMARY KEY(place,path)
+) WITHOUT ROWID"""
+
+
+def seen_file(info):
+    """What tells one version of a file from the next: (mtime, size, stamp). The stamp changes with every write on
+    POSIX (ctime) and with every replacement on Windows (file number)."""
+    stamp = info.st_ino if os.name == "nt" else info.st_ctime_ns
+    return info.st_mtime_ns, info.st_size, stamp & 0x7FFFFFFFFFFFFFFF
+
+
+class Known(NamedTuple):
+    """One row of local_files."""
+    mtime: int
+    size: int
+    stamp: int
+    hash: str
+    words: int
+    checked: int
+
+    @property
+    def seen(self):
+        return self[:3]
+
+    @property
+    def settled(self):
+        """Whether the file was old enough when it was read for its time to tell a later write."""
+        written = self.mtime if os.name == "nt" else max(self.mtime, self.stamp)
+        return self.checked - written > RACY_NS
+
+
+class Shelf(NamedTuple):
+    """The scripts of a place, in order, by what its files hold against the index."""
+    version: int
+    records: int
+    seen: dict
+    paths: dict
+    stale: set  # only the file tells
+    uneven: set  # the index has the text, and its words may be split in another way
+
+
+def record(connection, place, path, seen, text, hashed, checked):
+    """`seen` was taken before the text was read, so a write in between leaves another time behind."""
+    known = Known(*seen, hashed, 0 if UNEVEN.search(text) else WORDS, checked)
+    connection.execute("INSERT OR REPLACE INTO local_files VALUES(?,?,?,?,?,?,?,?)", (place, path, *known))
+    return known
+
+
+def listing(root):
+    """{relative path: seen_file} of the .luau files under root, HIDDEN for one that shows nothing. Links are left
+    out, because only work_file decides whether one may be followed."""
+    found, folders = {}, [("", str(root))]
+    while folders:
+        prefix, folder = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    script = entry.name.endswith(".luau")
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if _is_link(info):
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            folders.append((prefix + entry.name + "/", entry.path))
+                        elif script:
+                            # On Windows the entry can still show the time of the previous write.
+                            found[prefix + entry.name] = seen_file(os.stat(entry.path))
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        if script:
+                            found[prefix + entry.name] = HIDDEN
+        except OSError:
+            continue
+    return found
+
+
+def _is_link(info):
+    # Cloud folders mark every entry as a reparse point. Only a tag that names another place is a link.
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0) & 0x20000000)
+
+
+class LocalFiles:
+    """The files of each place as last seen. With a folder watch only the names it reports are looked at again;
+    without one every look goes over the whole place."""
+
+    def __init__(self, root):
+        self.root = root
+        self.watch = None
+        self.locks = {}
+        self.places = {}
+        self.lock = threading.Lock()
+        self.numbers = itertools.count(1)
+        self.touched = {}  # {(place, relative): number} written since they were last read, whatever their time says
+
+    def folder(self, place):
+        return self.root / "studio" / place / "Files"
+
+    def look(self, places, *, settle=True, fresh=False):
+        """{place: {relative: seen_file}}, changed by nobody afterwards. settle=True includes every save made
+        before this call; a scan that the watch wakes again does not need it."""
+        watch = self.watch
+        if watch is not None and settle and not watch.settle():
+            fresh = True
+        return {place: self._look(place, watch, fresh) for place in places}
+
+    def _look(self, place, watch, fresh):
+        with self.lock:
+            lock = self.locks.setdefault(place, threading.Lock())
+        with lock:
+            # Taken before looking, so a save made meanwhile is reported again.
+            names = watch.take(self.folder(place)) if watch is not None else None
+            seen = self.places.get(place)
+            if fresh or seen is None or names is None or len(names) > NAMES_LIMIT:
+                seen = None
+            elif names:
+                seen = self._revise(place, seen, names)
+            if seen is None:
+                seen = listing(self.folder(place))
+                if names:
+                    self.touch(place, (name.replace("\\", "/") for name in names if name.endswith(".luau")))
+            self.places[place] = seen
+            return seen
+
+    @property
+    def watching(self):
+        return self.watch is not None and self.watch.active
+
+    def touch(self, place, relatives):
+        with self.lock:
+            for relative in relatives:
+                self.touched[place, relative] = next(self.numbers)
+
+    def read_again(self):
+        """The files whose record must not be trusted. Pass the answer to `trusted` once they are recorded."""
+        with self.lock:
+            return dict(self.touched)
+
+    def trusted(self, identity, number):
+        with self.lock:
+            if number is not None and self.touched.get(identity) == number:
+                del self.touched[identity]
+
+    def _revise(self, place, seen, names):
+        """`seen` with these files looked at again, or None when the names do not say which files changed."""
+        root, files, touched = self.folder(place), dict(seen), []
+        for name in names:
+            relative = name.replace("\\", "/")
+            script = relative.endswith(".luau")
+            if script and relative not in seen and SHORT_NAME.search(relative):
+                return None  # maybe the short form of a longer name
+            try:
+                info = os.lstat(root / relative)
+            except (FileNotFoundError, NotADirectoryError):
+                if not script and any(path.startswith(relative + "/") for path in seen):
+                    return None
+                files.pop(relative, None)
+                continue
+            except OSError:
+                if script:
+                    files[relative] = HIDDEN
+                    continue
+                return None
+            if not stat.S_ISREG(info.st_mode) or _is_link(info) or not script and SHORT_NAME.search(relative):
+                return None
+            if script:
+                files[relative] = seen_file(info)
+                touched.append(relative)
+        self.touch(place, touched)
+        return files
+
+
+def finder(term):
+    """A function of (text, the text in lower case or None) that gives where the first `\\bterm` starts, or None."""
+    pattern = re.compile(r"\b" + re.escape(term), re.IGNORECASE)
+    lowered_term = term.lower() if term.isascii() else None
+
+    def find(text, lowered):
+        if lowered is None or lowered_term is None:
+            match = pattern.search(text)
+            return match.start() if match else None
+        # Plain ASCII, by far the most scripts: ten times faster than the regular expression.
+        start = lowered.find(lowered_term)
+        while start > 0 and (lowered[start - 1].isalnum() or lowered[start - 1] == "_"):
+            start = lowered.find(lowered_term, start + 1)
+        return start if start >= 0 else None
+
+    return find
+
+
+def excerpt(text, finders, named):
+    """The line where the last of the terms first appears, or None when one is missing. `named` says which terms the
+    path already has: with all of them there, the excerpt is the first line."""
+    lowered = text.lower() if text.isascii() else None
+    last = None
+    for index, find in enumerate(finders):
+        if named[index]:
+            continue
+        found = find(text, lowered)
+        if found is None:
+            return None
+        line = max(text.rfind("\n", 0, found), text.rfind("\r", 0, found)) + 1
+        if last is None or (line, index) > last[:2]:
+            last = line, index, found
+    line, _, found = last or (0, 0, 0)
+    start = max(line, found - 80)
+    # The slice only bounds a minified line of megabytes.
+    return re.match(r"[^\r\n]*", text[start:start + 500])[0]
+
+
+def expression(terms):
+    """The same terms for the word index, which finds every text that has them and some that do not (it splits words
+    at underscores). None when a term has nothing the index keeps."""
+    if any(UNEVEN.search(term) or not term.strip("_") for term in terms):
+        return None
+    return " AND ".join('"' + term + '"*' for term in terms)
+
+
+class FileSearch:
+    """Mixed into Workspace."""
+
+    def known_files(self, connection, place):
+        """{path: Known}. Empty when nothing was recorded, also in an index that no bridge of this release opened."""
+        try:
+            rows = connection.execute("SELECT path,mtime,size,stamp,hash,words,checked FROM local_files WHERE place=?",
+                                      (place,)).fetchall()
+        except sqlite3.OperationalError as error:
+            if "no such table" not in str(error):
+                raise
+            return {}
+        return {row[0]: Known(*tuple(row)[1:]) for row in rows}
+
+    def _shelf(self, connection, place, seen):
+        """What the index knows about the files of this place, kept until the place or one of its files changes."""
+        version, records = self._inventory_versions(connection).get(place), self.file_records
+        kept = self.shelves.get(place)
+        if kept and version is not None and (kept.version, kept.records) == (version, records) and kept.seen is seen:
+            return kept
+        known = self.known_files(connection, place)
+        paths, stale, uneven = {}, set(), set()
+        for path, hashed in connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,)):
+            paths[path] = None
+            now, file = seen.get(path), known.get(path)
+            if now is None or file is None or file.seen != now or file.hash != hashed or not file.settled:
+                stale.add(path)
+            elif file.words != WORDS or UNEVEN.search(path):
+                uneven.add(path)
+        shelf = self.shelves[place] = Shelf(version, records, seen, paths, stale, uneven)
+        return shelf
+
+    def _hits(self, connection, terms, places):
+        """{place: paths} of the scripts whose Source may have every term, or None to look at each one: the word
+        index cannot tell, or so many have them that the first ones in order come sooner without it."""
+        query = expression(terms)
+        if query is None:
+            return None
+        try:
+            total = connection.execute("SELECT count(*) FROM search_docsize").fetchone()[0]
+            if total != connection.execute("SELECT count(*) FROM scripts").fetchone()[0]:
+                return None
+            rows = connection.execute("SELECT rowid FROM search WHERE search MATCH ?", (query,)).fetchall()
+            if len(rows) * DENSE > total:
+                return None
+            hits = {place: set() for place in places}
+            for row in rows:
+                place, path = connection.execute("SELECT place,path FROM search WHERE rowid=?", (row[0],)).fetchone()
+                if place in hits:
+                    hits[place].add(path)
+            return hits
+        except sqlite3.OperationalError as error:
+            if "locked" in str(error) or "busy" in str(error):
+                raise
+            return None
+        except sqlite3.DatabaseError:
+            return None
+
+    def _texts(self, pool, identities):
+        """The text of each file in order, None when it is not there and False when it cannot be read. Without a pool
+        they are read here, one by one."""
+        def read(path):
+            try:
+                with path.open(encoding="utf-8", newline="") as stream:
+                    return stream.read()
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except (OSError, UnicodeError):
+                return False
+
+        def start(identity):
+            try:
+                return pool.submit(read, self.work_file(*identity))  # here, where the checks of a folder are kept
+            except (OSError, ValueError):
+                return None
+
+        if pool is None:
+            for identity in identities:
+                try:
+                    path = self.work_file(*identity)
+                except (OSError, ValueError):
+                    yield False
+                else:
+                    yield read(path)
+            return
+        ahead = collections.deque()
+        identities = iter(identities)
+        while True:
+            ahead.extend(map(start, itertools.islice(identities, 64 - len(ahead))))
+            if not ahead:
+                return
+            first = ahead.popleft()
+            yield False if first is None else first.result()
+
+    def _file_matches(self, connection, terms, places, unread):
+        """(row, excerpt) of the files that have every term, by place and path. What the index already knows word
+        for word is not opened. `unread` collects the files nobody could read."""
+        finders = [finder(term) for term in terms]
+        seen = self.local_files.look(places)
+        doubtful = self.local_files.read_again()
+        connection.execute("BEGIN")  # one moment of the index: a place can be refreshed while this reads
+        shelves = {place: self._shelf(connection, place, seen[place]) for place in sorted(places)}
+        hits = self._hits(connection, terms, places)
+
+        def wanted():
+            """((place, path), whether the file has to be opened)"""
+            for place, shelf in shelves.items():
+                stale = shelf.stale.union(path for name, path in doubtful if name == place and path in shelf.paths)
+                paths = shelf.paths if hits is None else sorted(stale | shelf.uneven | hits[place] & shelf.paths.keys())
+                for path in paths:
+                    yield (place, path), path in stale
+
+        def matched(path, text):
+            lowered = path.lower() if path.isascii() else None
+            return excerpt(text, finders, [find(path, lowered) is not None for find in finders])
+
+        identities, pool, opened = wanted(), None, 0
+        try:
+            while batch := list(itertools.islice(identities, 64)):
+                files = [identity for identity, disk in batch if disk]
+                opened += len(files)
+                if pool is None and opened > FEW_FILES:
+                    pool = ThreadPoolExecutor(max_workers=READERS)
+                texts = self._texts(pool, files)
+                for identity, disk in batch:
+                    text = next(texts) if disk else None
+                    if disk and text is None:
+                        continue
+                    row = connection.execute(
+                        f"""SELECT place,path,instance_path,hash,native_path,metadata,{'NULL' if disk else 'source'} AS source
+                        FROM scripts WHERE place=? AND path=?""", identity).fetchone()
+                    if text is False:
+                        unread.append((row, identity))
+                    elif (found := matched(identity[1], text if disk else row["source"])) is not None:
+                        yield row, found
+        finally:
+            if pool is not None:
+                pool.shutdown()
