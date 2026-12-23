@@ -22,10 +22,19 @@ ON_LINUX = unittest.skipUnless(sys.platform == "linux", "reads the /proc of a Li
 @ON_LINUX
 class ProcessIdentityTest(unittest.TestCase):
     def process(self, *command):
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(child.stdout.close)
+        self.addCleanup(child.stdin.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        return child
+
+    def running(self, program):
+        """A process of a new executable at this path, which runs until it is killed."""
+        # Not `sleep`: Ubuntu 26.04 has one executable for all of coreutils, which acts on the name it is given.
+        shutil.copy2(shutil.which("sh"), program)
+        child = self.process(str(program), "-c", "echo ready; read line")
+        self.assertEqual(child.stdout.readline(), b"ready\n")
         return child
 
     def test_name_and_start_time_belong_to_the_process_and_do_not_change(self):
@@ -55,20 +64,17 @@ class ProcessIdentityTest(unittest.TestCase):
     def test_a_program_replaced_by_an_update_keeps_its_name(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         program = folder / "studioworkflow-tc (1)"
-        shutil.copy2(shutil.which("sleep"), program)
-        child = self.process(str(program), "30")
-        deadline = time.monotonic() + 10
-        while (linux.process_identity(child.pid) or ("",))[0] != program.name and time.monotonic() < deadline:
-            time.sleep(0.01)
+        child = self.running(program)
         before = linux.process_identity(child.pid)
         self.assertEqual(before[0], program.name)
         program.unlink()
         self.assertEqual(linux.process_identity(child.pid), before)
+        self.assertIsNone(child.poll())
 
     def test_a_running_play_keeps_the_workspace_copy_until_it_ends(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         target, source = folder / "play_test", folder / "new"
-        shutil.copy2(shutil.which("sleep"), target)
+        child = self.running(target)
         source.write_bytes(b"new")
         old, new = (hashlib.sha256(path.read_bytes()).hexdigest() for path in (target, source))
         self.enterContext(mock.patch.object(playtest, "workspace_binary", return_value=target))
@@ -77,12 +83,10 @@ class ProcessIdentityTest(unittest.TestCase):
             with bridge_repair.replace_play(folder, {"path": str(target), "sha256": old}, source, new) as copies:
                 return copies
         self.assertNotIn(os.getpid(), linux.named_pids(target.name))
-        child = self.process(str(target), "30")
-        deadline = time.monotonic() + 10
-        while child.pid not in linux.named_pids(target.name) and time.monotonic() < deadline:
-            time.sleep(0.01)
+        self.assertIn(child.pid, linux.named_pids(target.name))
         with self.assertRaises(bridge_repair.InUse):
             replace()
+        self.assertIsNone(child.poll())
         self.assertNotEqual(target.read_bytes(), b"new")
         child.kill()
         child.wait()
