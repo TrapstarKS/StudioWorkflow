@@ -1,0 +1,160 @@
+"""Linux process identity, login service and picture requirements. Only synthetic files and processes of this test."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from studioworkflow import installation, linux, supervisor
+
+ON_LINUX = unittest.skipUnless(sys.platform == "linux", "reads the /proc of a Linux kernel")
+
+
+@ON_LINUX
+class ProcessIdentityTest(unittest.TestCase):
+    def process(self, *command):
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        return child
+
+    def test_name_and_start_time_belong_to_the_process_and_do_not_change(self):
+        name, started = linux.process_identity(os.getpid())
+        self.assertEqual(name, os.path.basename(os.path.realpath(sys.executable)))
+        self.assertTrue(0 < time.time() - started < 86400)
+        self.assertEqual(linux.process_identity(os.getpid()), (name, started))
+
+    def test_a_dead_process_and_an_unreaped_one_have_no_identity(self):
+        child = self.process(sys.executable, "-c", "pass")
+        child.stdout.read()
+        deadline = time.monotonic() + 10
+        while linux.process_identity(child.pid) is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNone(linux.process_identity(child.pid))
+        child.wait()
+        self.assertIsNone(linux.process_identity(child.pid))
+        for invalid in (0, -1, None, "1", True, 2 ** 40):
+            self.assertIsNone(linux.process_identity(invalid))
+
+    def test_a_program_replaced_by_an_update_keeps_its_name(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        program = folder / "studioworkflow-tc (1)"
+        shutil.copy2(shutil.which("sleep"), program)
+        child = self.process(str(program), "30")
+        deadline = time.monotonic() + 10
+        while (linux.process_identity(child.pid) or ("",))[0] != program.name and time.monotonic() < deadline:
+            time.sleep(0.01)
+        before = linux.process_identity(child.pid)
+        self.assertEqual(before[0], program.name)
+        program.unlink()
+        self.assertEqual(linux.process_identity(child.pid), before)
+
+
+class UnitSourceTest(unittest.TestCase):
+    def test_special_characters_stay_literal(self):
+        source = linux.unit_source("/home/a/Jogo 100% ação", [
+            '/home/a/my $tools/"x"/python', "-m", "studioworkflow", "--root", "/home/a/Jogo 100% $HOME ação", "run"],
+            {"PYTHONPATH": "/home/a/100% $x\\y"})
+        self.assertIn('ExecStart="/home/a/my $tools/\\"x\\"/python" "-m" "studioworkflow" "--root" '
+                      '"/home/a/Jogo 100%% $$HOME ação" "run"\n', source)
+        self.assertIn("WorkingDirectory=/home/a/Jogo 100%% ação\n", source)
+        self.assertIn('Environment="PYTHONPATH=/home/a/100%% $x\\\\y"\n', source)
+
+    def test_a_path_cannot_add_lines_to_the_unit(self):
+        for path in ("/home/a\nExecStartPre=/bin/x", "/home/a\x1b"):
+            with self.assertRaisesRegex(ValueError, "control characters"):
+                linux.unit_source(path, ["/usr/bin/python3", "--root", path], {})
+
+
+class ServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = self.home / "Meu Jogo ção"
+        state = root / ".studio-workflow"
+        state.mkdir(parents=True)
+        self.workspace = SimpleNamespace(root=root, state=state, config={"installation_id": "0123456789abcdef"})
+        self.record = state / "installation.json"
+        self.record.write_text(json.dumps({"root": str(root), "installation_id": "0123456789abcdef"}), encoding="utf-8")
+        self.enterContext(mock.patch.object(installation.sys, "platform", "linux"))
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "config")}))
+        os.environ.pop("XDG_SESSION_TYPE", None)
+        self.enterContext(mock.patch.object(supervisor, "request_stop"))
+        self.enterContext(mock.patch.object(linux.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"))
+        self.enterContext(mock.patch.object(linux.os, "getuid", return_value=1000, create=True))
+        self.run = self.enterContext(mock.patch.object(linux.subprocess, "run", side_effect=self.system))
+        self.lingering, self.may_linger, self.failing = False, True, None
+        self.unit = self.home / "config/systemd/user/studioworkflow-0123456789abcdef.service"
+
+    def system(self, command, **options):
+        if command[0] == "loginctl":
+            if command[-1].endswith("-linger") and self.may_linger:
+                self.lingering = command[-1] == "enable-linger"
+            return SimpleNamespace(returncode=0, stdout="yes\n" if self.lingering else "no\n", stderr="")
+        self.assertEqual(command[:2], ["systemctl", "--user"])
+        return SimpleNamespace(returncode=int(command[2] == self.failing), stdout="", stderr="no such unit")
+
+    def actions(self):
+        return [call.args[0][2] for call in self.run.call_args_list if call.args[0][0] == "systemctl"]
+
+    def test_install_starts_the_service_and_uninstall_leaves_nothing(self):
+        self.assertEqual(installation.install_startup(self.workspace), self.unit)
+        self.assertEqual(self.actions(), ["daemon-reload", "enable", "restart"])
+        self.assertTrue(self.lingering)
+        self.assertTrue(json.loads(self.record.read_text(encoding="utf-8"))["startup_linger"])
+        self.assertTrue(installation.startup_status(self.workspace)["configured"])
+        self.assertIsNone(linux.service_note())
+        installation.remove_startup(self.workspace)
+        self.assertFalse(self.unit.exists())
+        self.assertIn("disable", self.actions())
+        self.assertFalse(self.lingering)
+        self.assertEqual({key for key in json.loads(self.record.read_text(encoding="utf-8")) if "startup" in key}, set())
+
+    def test_uninstall_keeps_lingering_the_user_already_had_or_another_service_needs(self):
+        self.lingering = True
+        installation.install_startup(self.workspace)
+        installation.remove_startup(self.workspace)
+        self.assertTrue(self.lingering)
+        self.lingering = False
+        installation.install_startup(self.workspace)
+        wanted = self.unit.parent / "default.target.wants/other.service"
+        wanted.parent.mkdir()
+        wanted.write_text("", encoding="utf-8")
+        installation.remove_startup(self.workspace)
+        self.assertTrue(self.lingering)
+
+    def test_a_service_that_does_not_start_leaves_no_file(self):
+        before = self.record.read_bytes()
+        self.failing = "restart"
+        with self.assertRaisesRegex(ValueError, "restart failed: no such unit"):
+            installation.install_startup(self.workspace)
+        self.assertFalse(self.unit.exists())
+        self.assertEqual(self.record.read_bytes(), before)
+
+    def test_without_permission_to_linger_the_note_names_the_command(self):
+        self.may_linger = False
+        installation.install_startup(self.workspace)
+        self.assertNotIn("startup_linger", json.loads(self.record.read_text(encoding="utf-8")))
+        self.assertIn("loginctl enable-linger", linux.service_note())
+
+
+class PictureTest(unittest.TestCase):
+    def test_the_message_names_the_package_of_each_family(self):
+        for release, command in (("ID=ubuntu\nID_LIKE=debian\n", "apt-get install libvulkan1 mesa-vulkan-drivers"),
+                                 ('ID="rocky"\nID_LIKE="rhel centos fedora"\n', "dnf install vulkan-loader"),
+                                 ("ID=arch\n", "pacman -S vulkan-icd-loader"), ("ID=other\n", "lavapipe")):
+            with self.subTest(release=release), mock.patch("ctypes.CDLL", side_effect=OSError), \
+                    mock.patch.object(Path, "read_text", return_value=release):
+                self.assertIn(command, linux.vulkan_problem())
+                self.assertIn("No graphics card is required", linux.vulkan_problem())
+
+
+if __name__ == "__main__":
+    unittest.main()

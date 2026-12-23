@@ -551,7 +551,8 @@ def ask_key(root):
 
 def initialize(args):
     from .config import read_config
-    from .installation import configure, install_startup, parse_places
+    from . import linux
+    from .installation import _start_direct as start_direct, configure, install_startup, parse_places
 
     if not shutil.which("git"):
         raise ValueError("Install Git before setup; it is required for conflict merges and checkpoints")
@@ -595,10 +596,21 @@ def initialize(args):
     else:
         result["api_key"] = {"ok": False, "problem": "No Open Cloud key configured (only needed for packages, "
                              "studio-close/publish and servers-restart)"}
-    if args.startup:
+    if args.startup and sys.platform == "linux" and not linux.service_available():
+        start_direct(workspace)
+        result["startup"], result["startup_note"] = None, linux.NO_SERVICE
+    elif args.startup:
         result["startup"] = str(install_startup(workspace))
+        if sys.platform == "linux" and (note := linux.service_note()):
+            result["startup_note"] = note
     else:
         result["next"] = "Start or restart studioworkflow run, reopen Studio, then run doctor"
+    if sys.platform == "linux":
+        result.update(restart_studio_required=False, studio=linux.NO_STUDIO, next=(
+            "Connect the MCP server, then use connect for Team Create sync or play_test on a place file"
+            if args.startup else "Start studioworkflow run or connect the MCP server"))
+        if problem := linux.vulkan_problem():
+            result["pictures"] = problem
     return result
 
 
