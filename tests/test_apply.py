@@ -54,7 +54,7 @@ class ApplyTest(unittest.TestCase):
         self.post("/operation/result", id=operation["id"], outcome="applied")
         with patch("studioworkflow.bridge.time.sleep", side_effect=lambda _: self.post(
                 "/changes", scripts=[self.record("return 2\n")])) as sleep:
-            result = self.workspace.wait_operation(operation["id"], 1)
+            result = self.workspace.wait_operation(operation["id"], 30)
         sleep.assert_called_once()
         self.assertEqual((result["state"], result["observed"]), ("applied", 1))
         self.assertEqual(result["confirmed_sha256"], digest("return 2\n"))

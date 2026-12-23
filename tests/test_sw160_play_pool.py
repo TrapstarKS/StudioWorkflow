@@ -147,12 +147,15 @@ class PoolContracts(unittest.TestCase):
             self.assertEqual(self.studio()[1], short)
             self.assertTrue(reaped.wait(30))
         self.assertFalse(play_pool._workers)
-        # Without a report the failure is still told.
+        # Without a report the failure is still told. The thread that tries again has to end with this test.
+        reaped.clear()
+        tries += [RuntimeError("cleanup"), None]
         with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
                 mock.patch.object(play_pool._Worker, "exchange", side_effect=play_process.MissingReport("none", 1)), \
-                mock.patch.object(play_pool._Worker, "close", side_effect=RuntimeError("cleanup")):
+                mock.patch.object(play_pool._Worker, "close", side_effect=close):
             with self.assertRaisesRegex(RuntimeError, "cleanup"):
                 self.studio()
+            self.assertTrue(reaped.wait(30))
 
     def test_silent_studio_binary_is_skipped_until_replaced(self):
         with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \

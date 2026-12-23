@@ -382,11 +382,12 @@ def play(check, folder, picture=True):
     if picture and sys.platform == "darwin" and not metal():
         raise Skipped("this Mac offers no Metal device, as in some virtual machines")
     game = sample(check, folder)
+    # The place has no SpawnLocation. The character falls from a height of 100 studs for a second, out of sight of the floor.
     steps = json.dumps([{"wait": "workspace:GetAttribute('Answer') == 42", "timeout": 10},
-                        *([{"capture": True}] if picture else [])])
+                        *([{"wait": 2}, {"capture": True}] if picture else [])])
     begun = time.monotonic()
     # A failed Play exits with 1 and still reports.
-    report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "2", "--steps", steps,
+    report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "20", "--steps", steps,
                                        timeout=90, codes=(0, 1)))
     if report.get("ok") is not True:
         raise RuntimeError("the Play failed: " + json.dumps(report)[:1500])
