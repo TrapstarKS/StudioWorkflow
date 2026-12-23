@@ -21,7 +21,9 @@ You need:
 2. Close and reopen Studio. Open the place in Edit mode and accept the plugin's permissions (localhost and script access).
 3. Check it: `.venv/bin/python -m studioworkflow --root "$HOME/Roblox/MyGame" doctor`.
 
-## What works
+## What it does, and what each part needs
+
+All of this is written for macOS. [How far each part was tested](#what-was-tested-and-how) is below.
 
 | | Needs the [native tools](#native-tools) | Needs Accessibility |
 | --- | --- | --- |
@@ -49,7 +51,7 @@ Accessibility is in System Settings > Privacy & Security. StudioWorkflow never o
 Setup downloads the tools when the version you install has a package for your processor, checks every SHA-256 and starts each tool once. There are three outcomes, and setup says which one you got:
 
 - **Ready.** They are still called experimental, because they are built on another system.
-- **No package for this Mac.** Setup finishes without them. The first rows of the table above work.
+- **No package for this Mac.** Setup finishes without them. The first four rows of the table above need none.
 - **This Mac refuses to start them.** Setup finishes without them and prints the reason. Please [report it](https://github.com/TrapstarKS/StudioWorkflow/issues). A later setup tries again.
 
 Version 1.7.2 has no macOS package.
