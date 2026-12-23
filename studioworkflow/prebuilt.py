@@ -131,9 +131,16 @@ WINDOWS_172 = Manifest("1.7.2", "windows-x64",
                            "rbx_query.exe": "a3179913f8e7b87e4127c1f1d4b7e2a61efe18914774235f72954b71a89d2718",
                            "studioworkflow-tc.exe": "0f9e56c74c98eaac32e4ac3993225cde5e4fdf1d22c328aa382ee994cf941c46",
                        })
+WINDOWS_180 = Manifest("1.8.0", "windows-x64",
+                       "77c3d8a8ebd147708d01a91293911c10a2dec34a8b4d1544d02c5b257b8b9ebe", {
+                           "luau_check.exe": "32f1d232d6c9001106fa43cd3ebd5e1449e338d574c2c7ce1ddc950c85f425d3",
+                           "play_test.exe": "9fab17c2e35c9ca09c3552957f558e1109d572431413215bcc923cd98cb94170",
+                           "rbx_query.exe": "58971e8670167e1ef640dc9931575ad449c208401b72f8510af0122fadfc0fb9",
+                           "studioworkflow-tc.exe": "fd37e93eb3499d608d430d3222417ad549af066ed00c5f239ab411924b418a78",
+                       })
 # tests/package.py adds the manifests of a new version here after its final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
-            WINDOWS_170, WINDOWS_171, WINDOWS_172)
+            WINDOWS_170, WINDOWS_171, WINDOWS_172, WINDOWS_180)
 _PORTABLE = ()
 RELEASES = {(release.version, release.target): release for release in (*_WINDOWS, *_PORTABLE)}
 

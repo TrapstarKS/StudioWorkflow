@@ -22,8 +22,8 @@ WINDOWS_161_ZIP_SHA256 = "d529d29834b1d7d98494932b0f27a8d2dc7a2301b5db72fe2a3e6a
 WINDOWS_170_ZIP_SHA256 = "4105cda5052b15c331bff557e4ac44a0c3e7be04e3a4ece2bfa61b59bb1dff51"
 # A release changes these two. Copy the digest from the reviewed ZIP, never from prebuilt.py.
 WINDOWS_171_ZIP_SHA256 = "66e914389d61f57df17aec8daa38da0ba9ac2b930cc10dbac6dd47c0e9d7a051"
-CURRENT_VERSION = "1.7.2"
-CURRENT_ZIP_SHA256 = "4f377d89292024488f01c069ce7b206ff058ac3dc8501ec73974c51bde4c7548"
+CURRENT_VERSION = "1.8.0"
+CURRENT_ZIP_SHA256 = "77c3d8a8ebd147708d01a91293911c10a2dec34a8b4d1544d02c5b257b8b9ebe"
 
 
 class NativeToolsTest(unittest.TestCase):
