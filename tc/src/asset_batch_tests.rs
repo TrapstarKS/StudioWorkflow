@@ -133,7 +133,12 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        // A late `asset-results` thread still holds the broker, and Windows keeps an open folder. A leak never lets go.
+        let limit = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = fs::remove_dir_all(&self.0) {
+            assert!(Instant::now() < limit, "{error}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

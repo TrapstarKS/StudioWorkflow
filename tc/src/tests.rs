@@ -3630,7 +3630,16 @@ long.Parent = layout
 
     #[test]
     fn the_short_report_is_small_and_says_what_it_did_not_cover() {
-        let short = played("short", noisy("short"));
+        let mut short = played("short", noisy("short"));
+        // The engine asks for one asset of its own in the background. Without network it fails, before or after the report.
+        if short.get("assets_failed").is_some() {
+            assert_eq!((&short["assets_failed"], &short["assets_failed_why"]), (&json!(1), &json!({ "request failed": 1 })), "{short}");
+            assert!(noted(&short, "assets: 1 did not load "), "{short}");
+            let report = short.as_object_mut().unwrap();
+            report.shift_remove("assets_failed");
+            report.shift_remove("assets_failed_why");
+            report["not_covered"].as_array_mut().unwrap().retain(|line| !text(line).starts_with("assets: "));
+        }
         assert_eq!(short["ok"], json!(true), "{short}");
         let keys: Vec<&str> = short.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["ok", "summary", "steps", "watch", "stopped", "time", "error_count", "errors", "warnings", "engine_gaps", "not_covered"], "{short}");
