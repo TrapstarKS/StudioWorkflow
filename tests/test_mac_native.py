@@ -160,23 +160,32 @@ class Windows(NativeCase):
 
 
 class Files(NativeCase):
-    def test_a_save_wakes_quickly_and_the_stream_closes(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (root / "Files/ServerScriptService").mkdir(parents=True)
+    def notice(self, root, watched, seconds):
+        """Milliseconds from a save under `root` to the notice for the folder `watched`, or None."""
         wake, stopped = threading.Event(), threading.Event()
-        thread = threading.Thread(target=mac_events.watch, args=([str(root / "Files")], wake, stopped), daemon=True)
+        thread = threading.Thread(target=mac_events.watch, args=([str(watched)], wake, stopped), daemon=True)
         thread.start()
         self.addCleanup(stopped.set)
         self.assertTrue(wake.wait(30), "the stream did not start")
-        time.sleep(0.5)  # the folders created above can still be reported
+        time.sleep(0.5)  # the folders created before can still be reported
         wake.clear()
         started = time.monotonic()
         (root / "Files/ServerScriptService/Main.server.luau").write_text("return 1\n")
-        self.assertTrue(wake.wait(30), "no notice for a saved file")
-        print(f"FSEvents notice: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
+        found = round((time.monotonic() - started) * 1000) if wake.wait(seconds) else None
         stopped.set()
         thread.join(30)
         self.assertFalse(thread.is_alive())
+        return found
+
+    def test_a_save_wakes_quickly_and_the_stream_closes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "Files/ServerScriptService").mkdir(parents=True)
+        found = self.notice(root, root / "Files", 30)
+        self.assertIsNotNone(found, "no notice for a saved file")
+        print(f"FSEvents notice: {found} ms", file=sys.stderr)
+        if (root / "files").is_dir():  # a disk that ignores case. Without a notice the bridge still finds it by a scan.
+            print(f"FSEvents notice with another case in the path: {self.notice(root, root / 'files', 5)} ms",
+                  file=sys.stderr)
 
 
 if __name__ == "__main__":
