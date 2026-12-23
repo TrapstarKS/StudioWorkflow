@@ -199,6 +199,8 @@ Use one record per intended path or property. Include the place, session and obs
 | Save request | A confirmed Team Create receipt (1.6.1) identifies a positive version number. A direct `save_place` receipt describes Studio's response. | Check [the original outcome](studio.md#save-once-in-edit). An accepted task or newer timestamp cannot replace a receipt. Avoid another write even if the reply is lost. |
 | Saved version | Plain `studio-saved` reports `script_edits` and `latest_version`. `safe_to_close` can be true even without an applied operation. | [Interpret the timing evidence](studio.md#interpret-the-windows-autosave-fallback), [verify script content](#verify-a-saved-script) and inspect intended instance properties independently in the same version. Publication is a separate action. |
 
+MCP `changes` gives up to 50 files with their hashes. A longer list has `total`, `by_state` and 200 files per page without hashes; `next_offset` is the `offset` of the next page.
+
 For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `inventory.state` and `inventory.age_seconds`. Only `current` represents active observation. `stale`, `absent` or missing inventory data needs a fresh inventory. Age refers to contact or the last snapshot. In a change entry, `studio_changed: "unknown"` cannot settle a conflict.
 
 | Change state | What to do |

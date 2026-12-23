@@ -6,6 +6,7 @@ Run: python -m studioworkflow.mcp --root GAME_FOLDER (a projects catalog folder 
 from __future__ import annotations
 
 import atexit
+import collections
 import contextlib
 import functools
 import http.client
@@ -1998,17 +1999,34 @@ def differing_files(reply):
     return {row["path"]: row for row in rows}
 
 
+WHOLE_CHANGES = 50
+CHANGES_PAGE = 200
+
+
 def tool_changes(game, a):
     reply = game.cli("changes", "--place", game.place(a.get("place")))
     if differing_files(reply) is None:
         raise ToolError("Incomplete answer about the files that differ from the place, so nothing is known in sync. "
                         "Call status and, if it warns about versions, update.")
     inventory = reply.get("inventory")
+    listed = changes_page(reply["changes"], int(a.get("offset") or 0))
     if not isinstance(inventory, dict):
-        return {"changes": reply["changes"], "note": UNDATED_NOTE}
-    result = {"inventory": inventory, "changes": reply["changes"]}
+        return {**listed, "note": UNDATED_NOTE}
+    result = {"inventory": inventory, **listed}
     if inventory.get("state") != "current":
         result["note"] = STALE_INVENTORY_NOTE
+    return result
+
+
+def changes_page(rows, offset):
+    """A short list whole. A long one, such as after a formatter ran, by pages and without the hashes."""
+    if len(rows) <= WHOLE_CHANGES and not offset:
+        return {"changes": rows}
+    page = [{key: row[key] for key in ("path", "state", "studio_changed") if row.get(key) not in (None, False, "unknown")}
+            for row in rows[max(0, offset):][:CHANGES_PAGE]]
+    result = {"total": len(rows), "by_state": dict(collections.Counter(str(row.get("state")) for row in rows)), "changes": page}
+    if max(0, offset) + len(page) < len(rows):
+        result["next_offset"] = max(0, offset) + len(page)
     return result
 
 
@@ -2127,9 +2145,21 @@ def tool_wait_synced(game, a, *, owns_files=False):
                 result[state] = True
         if any(item["state"] == "waiting_for_editor" for item in results):
             result["offline"] = True
-        notes = {item["note"] for item in results if item.get("note")}
+        notes = {}
+        for item in results:
+            if item.get("note"):
+                notes.setdefault(item["note"], []).append(item)
         if notes:
             result["note"] = " | ".join(sorted(notes))
+        if len(results) > REPEATED_NOTES and notes:
+            # One line for many files: the text is said once above, under the state it belongs to.
+            if len(notes) > 1:
+                result["note"] = " | ".join(sorted(f"{'/'.join(sorted({item['state'] for item in items}))}: {note}"
+                                                   for note, items in notes.items()))
+            for items in notes.values():
+                if len(items) > 1:
+                    for item in items:
+                        del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
     if syntax is not None:
@@ -2139,6 +2169,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
             result["note"] = " | ".join(filter(None, ("The file does not compile (loadstring would return nil): fix the "
                                                       "syntax error and save again", result.get("note"))))
     return result
+
+
+REPEATED_NOTES = 8  # files in one answer
 
 
 # What a save alone never sends, by the state the bridge gives the file. Each is final while the place is observed.
@@ -4949,8 +4982,9 @@ TOOLS = {
                 "deleted_in_studio, unbased (differs and never sent), local_only (a new file: not in the place) or "
                 "unknown. inventory says whether the place is observed now (state current) and how old the last "
                 "observation is; when it is not current, studio_changed is unknown and nothing is proven in sync. An "
-                "empty list proves no file either: wait_synced with paths compares each one.",
-                {**PLACE}),
+                "empty list proves no file either: wait_synced with paths compares each one. More than 50 files come "
+                "with total and by_state, 200 at a time: pass next_offset as offset for the rest.",
+                {**PLACE, "offset": {**N, "minimum": 0}}),
     "apply": (tool_apply, "Send one held or pending script file now and wait for confirmation (auto-sync normally does "
               "this). force overwrites a place-side change and needs confirm. confirmed=false means the place was not "
               "seen holding the source yet; state=busy with retry_after means the index was locked after queueing: "

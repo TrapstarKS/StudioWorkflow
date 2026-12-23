@@ -1,5 +1,6 @@
 """Search and status from what the index already knows. A record that is out of date must never hide an edit."""
 
+import json
 import os
 import random
 import re
@@ -319,6 +320,34 @@ class WrongRequests(FilesCase):
                 self.assertIn("Nowhere.luau in main", text)
                 self.assertIn("search finds the path", text)
                 self.assertNotIn(str(self.root), text)
+
+    def test_many_changed_files_come_in_pages_and_a_shared_note_comes_once(self):
+        paths = [f"ReplicatedStorage/Many{number:03}.luau" for number in range(230)]
+        self.post("/changes", scripts=[self.record("return 0\n", path) for path in paths[:120]])
+        self.post("/changes", scripts=[self.record("return 0\n", path) for path in paths[120:]])
+        self.scan()
+        few = json.loads(self.call("changes", place="main")[1])
+        self.assertEqual(few["changes"], [])
+        for path in paths[:3]:
+            self.file(path).write_text("return 1\n", encoding="utf-8")
+        few = json.loads(self.call("changes", place="main")[1])
+        self.assertEqual([len(few["changes"]), "total" in few], [3, False])
+        self.assertIn("local_hash", few["changes"][0])
+        for path in paths:
+            self.file(path).write_text("return 1\n", encoding="utf-8")
+        first = json.loads(self.call("changes", place="main")[1])
+        rest = json.loads(self.call("changes", place="main", offset=first["next_offset"])[1])
+        self.assertEqual((first["total"], first["by_state"]), (230, {"modified": 230}))
+        self.assertEqual([row["path"] for row in first["changes"] + rest["changes"]], paths)
+        self.assertNotIn("next_offset", rest)
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=1")
+        failed, text = self.call("wait_synced", place="main", paths=paths[:120], timeout=1)
+        answer = json.loads(text)
+        self.assertFalse(failed or answer["all_synced"])
+        self.assertEqual({item["state"] for item in answer["files"]}, {"offline"})
+        self.assertEqual(text.count("NOT in the place"), 1)
+        self.assertLess(len(text), 20_000)
 
     def test_a_script_that_the_place_does_not_have_yet(self):
         self.file("ReplicatedStorage/New.luau").write_text("return 1\n", encoding="utf-8")
