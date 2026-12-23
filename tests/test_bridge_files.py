@@ -90,6 +90,25 @@ class Search(FilesCase):
         self.scan()
         self.assertEqual(self.ws.query("beta", "main", 5)["unread"]["count"], 1)
 
+    def test_a_few_changed_files_are_read_without_starting_threads(self):
+        paths = [f"ReplicatedStorage/Few{number:02}.luau" for number in range(bridge_files.FEW_FILES + 1)]
+        self.snapshot(*(self.record("return 1\n", path) for path in paths))
+        for path in paths:
+            self.age(path)
+        self.scan()
+
+        def edit(path):
+            self.file(path).write_text("local fresh = 1\n", encoding="utf-8")
+
+        for path in paths[1:]:
+            edit(path)
+        with patch.object(bridge_files, "ThreadPoolExecutor", side_effect=RuntimeError("a pool")):
+            self.assertEqual(self.found("fresh"), paths[1:])
+            edit(paths[0])
+            with self.assertRaisesRegex(RuntimeError, "a pool"):
+                self.found("fresh")
+        self.assertEqual(self.found("fresh"), paths)
+
     def test_the_answers_are_those_of_reading_every_file(self):
         words = ["alpha", "Beta", "ação", "AÇÃO", "_alpha", "alpha_beta", "x1", "ﬁm", "ßeta", "Kelvin", "\ue000icon", "e\u0301a"]
         choose = random.Random(5)

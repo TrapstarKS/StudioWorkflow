@@ -5704,6 +5704,13 @@ def load_tool_modules():
             LOADED_MODULES.update(TOOL_MODULES)
 
 
+def warm_up():
+    """What the first calls would otherwise wait for."""
+    load_tool_modules()
+    with contextlib.suppress(Exception):  # status reports it
+        mcp_health.fingerprint()
+
+
 def lane_places(target, place, *, studio=False):
     """(project, alias or None, aliases) that a call can change. Without an alias, every place of the project."""
     if isinstance(target, Catalog):
@@ -5784,7 +5791,7 @@ def serve(root: Path | None):
             channel.flush()
 
     threading.Thread(target=read_messages, args=(sys.stdin, inbox), name="stdin", daemon=True).start()
-    threading.Thread(target=load_tool_modules, name="tool modules", daemon=True).start()
+    threading.Thread(target=warm_up, name="tool modules", daemon=True).start()
     try:
         answer_requests(game, inbox, send)
     finally:

@@ -31,6 +31,7 @@ NAMES_LIMIT = 500  # past this many saves at once, looking at the whole place co
 SHORT_NAME = re.compile(r"~\d")
 HIDDEN = 0, -1, 0
 READERS = 8
+FEW_FILES = 16  # read by the caller itself: on a busy PC each new thread can wait longer than these reads take
 SHOWN_UNREAD = 8
 DENSE = 4  # a term in one of four scripts is not worth the index
 
@@ -313,7 +314,8 @@ class FileSearch:
             return None
 
     def _texts(self, pool, identities):
-        """The text of each file in order, None when it is not there and False when it cannot be read."""
+        """The text of each file in order, None when it is not there and False when it cannot be read. Without a pool
+        they are read here, one by one."""
         def read(path):
             try:
                 with path.open(encoding="utf-8", newline="") as stream:
@@ -329,6 +331,15 @@ class FileSearch:
             except (OSError, ValueError):
                 return None
 
+        if pool is None:
+            for identity in identities:
+                try:
+                    path = self.work_file(*identity)
+                except (OSError, ValueError):
+                    yield False
+                else:
+                    yield read(path)
+            return
         ahead = collections.deque()
         identities = iter(identities)
         while True:
@@ -360,10 +371,14 @@ class FileSearch:
             lowered = path.lower() if path.isascii() else None
             return excerpt(text, finders, [find(path, lowered) is not None for find in finders])
 
-        identities = wanted()
-        with ThreadPoolExecutor(max_workers=READERS) as pool:
+        identities, pool, opened = wanted(), None, 0
+        try:
             while batch := list(itertools.islice(identities, 64)):
-                texts = self._texts(pool, [identity for identity, disk in batch if disk])
+                files = [identity for identity, disk in batch if disk]
+                opened += len(files)
+                if pool is None and opened > FEW_FILES:
+                    pool = ThreadPoolExecutor(max_workers=READERS)
+                texts = self._texts(pool, files)
                 for identity, disk in batch:
                     text = next(texts) if disk else None
                     if disk and text is None:
@@ -375,3 +390,6 @@ class FileSearch:
                         unread.append((row, identity))
                     elif (found := matched(identity[1], text if disk else row["source"])) is not None:
                         yield row, found
+        finally:
+            if pool is not None:
+                pool.shutdown()
