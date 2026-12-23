@@ -1535,7 +1535,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                  or identity["instance_id"] != record["metadata"]["instance_id"])
         if isinstance(local, str) and local != record["source"]:
             self.archive(connection, local)
-        if (snapshot and base and session and not replaced_identity
+        # Only the first inventory of a session: what it shows later was changed in Studio while it was open.
+        reopened = identity and session and identity["session"] not in ("", session["session"])
+        if (snapshot and base and reopened and not replaced_identity
                 and isinstance(local, str) and local != record["source"]
                 and self._edit_never_saved(connection, place, session["session"], record, base["source"])):
             self._keep_unsaved_edit(connection, place, session["session"], record, local,

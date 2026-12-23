@@ -131,6 +131,17 @@ class UnsavedPlace(fixtures.LiveCase):
         self.reopen("return 'someone else'\n", "plugin-c")
         self.assertEqual(self.text(), "return 'someone else'\n")
 
+    def test_an_edit_undone_in_the_open_studio_stays_undone_after_a_new_inventory(self):
+        for leave in (self.crash, lambda: self.post("/disconnect")):
+            with self.subTest(crash=leave == self.crash):
+                self.setUp()
+                self.deliver(EDIT)
+                leave()
+                self.reopen(EDIT)  # it was saved
+                self.open(self.record(OLD))  # the same Studio, after changes that nobody reported
+                self.assertEqual(self.text(), OLD)
+                self.assertEqual((self.sent(), self.issues()), ([], []))
+
     def test_team_create_keeps_edits_by_itself_so_an_older_text_is_a_decision(self):
         self.session = "tc2a1234-s1"
         self.crash()
