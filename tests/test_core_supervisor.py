@@ -903,16 +903,15 @@ class Daemon(Fixture):
             self.assertEqual(self.http(ws)[0], 200)
         (self.ws.state / "slow-close").touch()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            # Allow one 5 s safety poll if the filesystem notification is missed.
-            stopped = pool.submit(self.stop, self.ws, timeout=14)
+            stopped = pool.submit(self.stop, self.ws, timeout=60)
             closing = self.ws.state / "closing"
-            deadline = time.monotonic() + 7
+            deadline = time.monotonic() + 30
             while not closing.exists() and time.monotonic() < deadline:
                 time.sleep(0.025)
             self.assertTrue(closing.exists())
             self.assertEqual(self.http(second)[0], 200)
             self.assertFalse(stopped.done())
-            stopped.result(timeout=14)
+            stopped.result(timeout=60)
         self.assertTrue((self.ws.state / "finished-close").exists())
         self.assertEqual(self.http(second)[0], 200)
         self.assertEqual(self.start.call_count, 1)

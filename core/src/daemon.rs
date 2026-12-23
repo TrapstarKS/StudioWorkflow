@@ -67,12 +67,13 @@ pub fn heartbeat(state: &Path, started: Option<f64>, reason: Option<&str>) -> io
     publish(&state.join("supervisor.heartbeat"), &record.to_string())
 }
 
-pub fn stopping(state: &Path, installation: &str, started: Option<f64>) -> bool {
+pub async fn stopping(state: &Path, installation: &str, started: Option<f64>) -> bool {
     let stop = state.join("supervisor.stop");
     if !stop.exists() || stop.is_symlink() {
         return false;
     }
-    let Ok(_guard) = acquire(&state.join("supervisor.stop.lock")) else { return false };
+    // Whoever asks for the stop still holds this lock when the notice of the new file arrives.
+    let Ok(_guard) = listener_lock(&state.join("supervisor.stop.lock")).await else { return false };
     if fs::metadata(&stop).is_ok_and(|m| m.len() == installation.len() as u64)
         && fs::read_to_string(&stop).is_ok_and(|s| s == installation)
     {
@@ -330,6 +331,22 @@ mod tests {
         assert!(acquire(&path).is_err());
         drop(owner);
         fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_is_seen_while_the_one_who_asked_still_holds_its_lock() {
+        let state = std::env::temp_dir().join(format!("sw-core-stop-{}", std::process::id()));
+        fs::create_dir_all(&state).unwrap();
+        let guard = acquire(&state.join("supervisor.stop.lock")).unwrap();
+        fs::write(state.join("supervisor.stop"), "id").unwrap();
+        let asker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(guard);
+        });
+        assert!(stopping(&state, "id", None).await);
+        assert!(!state.join("supervisor.stop").exists());
+        asker.await.unwrap();
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[tokio::test]

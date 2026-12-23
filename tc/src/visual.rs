@@ -336,7 +336,8 @@ fn reuse_frame_assets(missing: &mut Value, shots: &[Value]) {
 const RESERVE: Duration = Duration::from_millis(250);
 // Of the allowance, what a picture that waited to its ceiling keeps for drawing what it has.
 const FINISH: Duration = Duration::from_secs(15);
-/// Real time a run may take beyond real_seconds: while its downloads advance, and to finish a picture that waited for them.
+/// Real time a run may take beyond real_seconds: while its downloads advance, to open the GPU, and to finish a picture
+/// that waited for either.
 #[derive(Clone, Default)]
 pub(super) struct Allowance(Arc<std::sync::Mutex<[Duration; 2]>>);
 
@@ -369,6 +370,12 @@ impl Allowance {
         let time = time.min(state[0]);
         state[0] -= time;
         state[1] += time;
+    }
+
+    /// Gives a run back what a picture that took `took` spent before its scene, nearly all of it opening the GPU,
+    /// and in waits past their limits. The two can overlap, so never more than the picture took.
+    fn pay(&self, took: Duration, opening: Duration, late: Duration) {
+        self.spend((opening + late).min(took));
     }
 }
 
@@ -725,7 +732,8 @@ impl Session {
             }
         };
         drop(input);
-        self.allowance.spend(patience.late());
+        // Once, after the last attempt: `init` counts from the start of the picture in each of them.
+        self.allowance.pay(start.elapsed(), Duration::from_millis(init as u64), patience.late());
         if self.recording.is_none() {
             self.frames = frame;
         }
@@ -1690,6 +1698,28 @@ mod tests {
         // An asked wait is one limit for both.
         assert_eq!(paid(5000, 26_800, 50_000, Some(Duration::from_secs(5))), 50_000 - 10_000);
         assert_eq!(paid(5000, 6000, 7000, None), 0);
+    }
+
+    #[test]
+    fn a_picture_whose_gpu_opened_slowly_leaves_the_run_its_own_time() {
+        let secs = Duration::from_secs;
+        // A picture of 42 s that ends 1 s after the time of the run: is it lost, does the run go on, what was paid.
+        let ended = |more, opening, late| {
+            let past = Instant::now() - secs(1);
+            let mut session = Session::new(PathBuf::from("unused"), [1280, 720], [0.; 4], past);
+            session.allowance = Allowance::new(more);
+            session.allowance.pay(secs(42), opening, late);
+            let lost = session.expired();
+            // The run asks the same of its own clock before it calls the step done.
+            (lost, session.deadline() > Instant::now(), session.allowance.used())
+        };
+        assert_eq!(ended(secs(90), secs(29), Duration::ZERO), (false, true, secs(29)));
+        assert_eq!(ended(secs(90), secs(29), secs(20)), (false, true, secs(42)), "no moment is paid twice");
+        assert_eq!(ended(secs(30), secs(41), Duration::ZERO), (false, true, secs(30)), "never past the allowance");
+        let (lost, goes_on, used) = ended(Duration::ZERO, secs(29), Duration::ZERO);
+        assert_eq!((lost, goes_on, used), (true, false, Duration::ZERO), "an explicit real_seconds is a promise");
+        let (lost, goes_on, _) = ended(secs(90), Duration::ZERO, Duration::ZERO);
+        assert_eq!((lost, goes_on), (false, false), "a run that used its own time still ends");
     }
 
     use super::*;

@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import threading
 from typing import NamedTuple
+import unicodedata
 
 
 WORDS = 1  # raise it with every change to UNEVEN
@@ -118,6 +119,11 @@ def _is_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0) & 0x20000000)
 
 
+def spelled(path):
+    """Equal for two names that a disk of Windows or macOS can take for the same file."""
+    return path.casefold() if path.isascii() else unicodedata.normalize("NFC", path).casefold()
+
+
 class LocalFiles:
     """The files of each place as last seen. With a folder watch only the names it reports are looked at again;
     without one every look goes over the whole place."""
@@ -181,16 +187,20 @@ class LocalFiles:
 
     def _revise(self, place, seen, names):
         """`seen` with these files looked at again, or None when the names do not say which files changed."""
-        root, files, touched = self.folder(place), dict(seen), []
+        root, files, touched, known = self.folder(place), dict(seen), [], None
         for name in names:
             relative = name.replace("\\", "/")
             script = relative.endswith(".luau")
-            if script and relative not in seen and SHORT_NAME.search(relative):
-                return None  # maybe the short form of a longer name
+            if relative not in seen:
+                known = known or {spelled(path) for path in seen}
+                if script and (SHORT_NAME.search(relative) or spelled(relative) in known):
+                    return None  # maybe the short form of a longer name, or a known file in another case
+                if script:
+                    known.add(spelled(relative))
             try:
                 info = os.lstat(root / relative)
             except (FileNotFoundError, NotADirectoryError):
-                if not script and any(path.startswith(relative + "/") for path in seen):
+                if not script and any(path.startswith(spelled(relative) + "/") for path in known):
                     return None
                 files.pop(relative, None)
                 continue

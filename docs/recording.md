@@ -1,6 +1,6 @@
 # Record a local Play
 
-These examples target **1.8.0**. Check [qualification requirements](release-1.8.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.8.1**. Check [qualification requirements](release-1.8.1.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 
@@ -119,7 +119,7 @@ For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"ca
 
 `capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` for the default: one capture waits at most 1.8 seconds in all for its images, counted once the GPU is open and the player's avatar is dressed, and each following frame of a video at most 250 ms. `missing.assets` groups the IDs that were not there by kind and reason, and `missing_visible` still names those of the visible HUD. An explicit wait applies to the first round of each capture step. Only that round reports `waited_ms` (time spent waiting) and `wait_timed_out` (work still pending). A refused image can remain missing even when the wait ends early with `wait_timed_out: false`.
 
-While the assets of a picture keep arriving or a character's clothes are still being fitted, it waits past that time. It stops 10 seconds after the last sign of progress, or 30 while files that already arrived are still being opened, which a busy computer delays. The frames of a video do not, and neither does a capture with `wait_assets: false`. This extra time comes out of the 90 seconds a run without its own `real_seconds` may add for downloads, and 15 of them are kept to draw the picture. The other steps keep their time. A run with `real_seconds` keeps that limit.
+While the assets of a picture keep arriving or a character's clothes are still being fitted, it waits past that time. It stops 10 seconds after the last sign of progress, or 30 while files that already arrived are still being opened, which a busy computer delays. The frames of a video do not, and neither does a capture with `wait_assets: false`. This extra time comes out of the 90 seconds a run without its own `real_seconds` may add for downloads, and 15 of them are kept to draw the picture. Opening the GPU, which a busy computer also delays, comes out of the same 90 seconds. The other steps keep their time. A run with `real_seconds` keeps that limit.
 
 At the limit the picture is delivered as it is, never as complete: `ok` is false, `render_incomplete` is true and `missing` lists what it lacks. `steps_ok` tells the two apart. With `steps_ok: true` no step failed and only the picture is short of assets. With `steps_ok: false` the scenario itself failed.
 

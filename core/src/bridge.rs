@@ -160,7 +160,7 @@ pub async fn serve(options: Options, pool: Pool, registration: Option<Registrati
         stop_reason = async {
             let mut previous = std::time::SystemTime::now();
             loop {
-                if daemon::stopping(&state, &installation, started) {
+                if daemon::stopping(&state, &installation, started).await {
                     break "stop_requested";
                 }
                 if daemon::recovering(&state, &installation, started) {

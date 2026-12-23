@@ -1,6 +1,7 @@
 # Windows is tested before the push with `python tests/local_ci.py`, on both Pythons and with the built tools.
 # A pull request runs Linux only, so it never waits for a macOS machine. main runs all three systems.
 # macOS has one job of its own, `mac`, which runs every check and reports all of them, whatever fails.
+# A manual run that names stages of that job runs nothing else.
 name: Tests
 
 on:
@@ -16,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       mac:
-        description: 'Only these stages of the mac job, such as "build check" (empty: all)'
+        description: 'Only these stages of the mac job, such as "build check", and no other job (empty: everything)'
       machines:
         description: 'Other machines for the mac job, such as ["macos-15", "macos-26"] when no macos-latest is free'
 
@@ -34,6 +35,7 @@ permissions:
 
 jobs:
   python:
+    if: ${{ !inputs.mac }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -58,6 +60,7 @@ jobs:
 
   tools:
     name: ${{ matrix.crate }} (${{ matrix.os }})
+    if: ${{ !inputs.mac }}
     timeout-minutes: 45
     env:
       CRATE: ${{ matrix.crate }}
@@ -93,6 +96,7 @@ jobs:
         run: python -I tests/check_native.py ${{ matrix.crate }}
 
   plugin:
+    if: ${{ !inputs.mac }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:

@@ -1,4 +1,5 @@
-"""Roblox Studio's fonts and default sky on Linux, downloaded from the address Roblox installs Studio from when someone asks.
+"""Roblox Studio's fonts, default sky and built-in images on Linux, downloaded when someone asks from the address Roblox
+installs Studio from.
 
 They belong to Roblox, so no package or repository of StudioWorkflow carries them."""
 
@@ -21,12 +22,15 @@ from . import linux
 
 CURRENT = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64"
 FILES = "https://setup.rbxcdn.com"
-# Package: its folder in a Studio, and a folder it has to bring.
+# Package: its folder in a Studio, and what it has to bring there. The engine draws no default sky without all of its
+# images, and the sun and the moon come apart from the rest. A picture with the default character needs its face.
 PACKAGES = {"content-fonts.zip": ("content/fonts", "families"),
-            "content-textures3.zip": ("PlatformContent/pc/textures", "sky")}
+            "content-textures3.zip": ("PlatformContent/pc/textures", "sky/sky512_up.tex"),
+            "content-sky.zip": ("content/sky", "sun.jpg"),
+            "content-textures2.zip": ("content/textures", "face.png")}
 LIMIT = 64 * 1024 * 1024
 UNPACKED_LIMIT = 256 * 1024 * 1024
-MAX_FILES = 2000
+MAX_FILES = 10000
 SECONDS = 300
 NOTE = ("These files belong to Roblox and come from the address Roblox installs Studio from. "
         "StudioWorkflow does not include them.")
@@ -99,8 +103,8 @@ def _extract(package, bundle, studio, unpacked):
                     raise ValueError(f"{package} does not have the contents Roblox lists")
                 dest.write(chunk)
         count += 1
-    if not (folder / needed).is_dir():
-        raise ValueError(f"{package} has no folder {needed}")
+    if not (folder / needed).exists():
+        raise ValueError(f"{package} has no {needed}")
     return count
 
 
@@ -129,7 +133,7 @@ def fetch(*, confirm=False):
     target = linux.studio_directory()
     result = {"sources": [url for _, url, *_ in packages], "download_bytes": sum(size for *_, size, _ in packages),
               "unpacked_bytes": sum(unpacked for *_, unpacked in packages), "destination": str(target),
-              "installed": linux.studio_fonts() is not None, "note": NOTE}
+              "installed": all((target / place / needed).exists() for place, needed in PACKAGES.values()), "note": NOTE}
     if not confirm:
         return {**result, "state": "dry_run", "next": "repeat with --confirm to download"}
     target.parent.mkdir(parents=True, exist_ok=True)

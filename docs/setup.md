@@ -57,16 +57,16 @@ An explicit `--place` avoids the optional key prompt. A configured key triggers 
 
 ## Native tools
 
-Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.8.0, native setup stops without a matching pin or verified local package. An older ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
+Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.8.1, native setup stops without a matching pin or verified local package. An older ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
 
 | Host | What to expect |
 | --- | --- |
-| Windows x64 | For 1.8.0 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. 1.8.0 has no package: it comes in 1.8.1. See [Install on a Mac](mac.md). |
+| Windows x64 | For 1.8.1 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. The 1.8.1 package is experimental: see [Install on a Mac](mac.md). |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
-| Linux x64 | 1.8.0 has no package: it comes in 1.8.1. Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). See [Linux](#linux). |
+| Linux x64 | Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). See [Linux](#linux). |
 
-A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.0.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.1.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
 Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
 
@@ -94,11 +94,11 @@ sh setup.sh "$HOME/Roblox/My Game" --place lobby=123456 --agent both --startup
 ```
 
 - **No Studio.** Roblox Studio has no Linux version. `play_test`, search, `check_syntax` and `rbxl_query` work on local files. `connect` does not: the observer signs in with the session that Studio keeps on the same computer.
-- **Native tools.** `play_test`, `check_syntax` and `rbxl_query` come in the Linux package of a release, from 1.8.1 on. When your version has none, setup says so and installs the rest: sync and search work, and maintainers can [build the tools](prebuilt.md#build-for-linux).
+- **Native tools.** `play_test`, `check_syntax` and `rbxl_query` come in the Linux package, from 1.8.1 on. Without a package for your version setup says so and installs the rest: sync and search work, and maintainers can [build the tools](prebuilt.md#build-for-linux).
 - **Sync with a Studio on another computer.** Setup writes the plugin to `~/.local/share/studioworkflow/plugins`. Copy that file to the plugins folder of the Windows or macOS computer that has Studio, and keep it private: it holds the key of this game folder. On that computer, forward the port that setup printed with `ssh -N -L PORT:127.0.0.1:PORT USER@LINUX_HOST`, then reopen Studio. The bridge listens only on the Linux computer itself, so nothing is exposed to the network.
 - **Pictures.** A Play without `capture` needs nothing more. A picture needs the Vulkan loader and a driver, and no graphics card: Mesa's software driver draws it on the CPU, which can take tens of seconds. Interface text and the default sky also need the files described below. On Debian and Ubuntu run `sudo apt-get install libvulkan1 mesa-vulkan-drivers`. Setup names the packages for your distribution under `pictures` when they are missing.
 - **Login startup.** `--startup` writes `~/.config/systemd/user/studioworkflow-<id>.service`, starts it and enables it for your user. When setup runs in a terminal with no desktop session, such as SSH, it also asks systemd to keep your services after logout (`loginctl enable-linger`). If your system refuses, `startup_note` gives the command to run. `uninstall` removes the service, and the last one restores that setting. Without a systemd user session, as in most containers, setup starts the bridge in the background and says that it will not start at login.
-- **Interface text and sky.** Play draws text with the fonts of Roblox Studio, and a place without a `Sky` object with its default sky. Without those files a picture shows empty labels and a plain gradient, and its report says that it is incomplete. Setup and `doctor` say so under `interface_text`. `studioworkflow studio-fonts` tells the size, the address and the folder without downloading anything. With `--confirm` it downloads the files (about 10 MB, 21 MB on disk) from the address Roblox installs Studio from, checks them against the sums Roblox publishes and puts them in `~/.local/share/studioworkflow/studio`, where every game folder finds them. They belong to Roblox and StudioWorkflow does not include them. Run it again to update them, or delete that folder to remove them. If you already have a copy of a Studio folder with `content/fonts`, set `KIUSTUDIO_STUDIO_DIR` to it instead.
+- **Interface text and sky.** Play draws text with the fonts of Roblox Studio, and a place without a `Sky` object with its default sky. The face of the default character is a file of Studio too. Without those files a picture shows empty labels, a plain gradient and no face, and its report says that it is incomplete. Setup and `doctor` say so under `interface_text`. `studioworkflow studio-fonts` tells the size, the address and the folder without downloading anything. With `--confirm` it downloads the files (about 18 MB, 31 MB on disk) from the address Roblox installs Studio from, checks them against the sums Roblox publishes and puts them in `~/.local/share/studioworkflow/studio`, where every game folder finds them. They belong to Roblox and StudioWorkflow does not include them. Run it again to update them, or delete that folder to remove them. If you already have a copy of a Studio folder with `content/fonts`, set `KIUSTUDIO_STUDIO_DIR` to it instead.
 
 ### Qualify an offline package
 
@@ -237,18 +237,18 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 
 ## Stage a separate installation
 
-Use this path to prepare 1.8.0 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
+Use this path to prepare 1.8.1 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
 
 1. Record the current interpreter and module directory from `.studio-workflow/installation.json` and the actual MCP launch command, working directory and workspace route. A shared connector can serve other projects. Check [overrides and the workspace Play copy](mcp.md#binaries) under the connector's OS user. Keep a private backup of owned skills, instructions, staged executable, their permissions and the previous launch settings. Record hashes before switching. Keep credentials, plugin contents and game data out of reports and release files.
 2. Obtain the reviewed wheel and native ZIP for the host. Verify both against independently approved release hashes before use. Use `Get-FileHash -Algorithm SHA256 -LiteralPath PATH` on Windows or `shasum -a 256 "PATH"` on macOS. Check the wheel's version and the ZIP's architecture. For an unpublished candidate, configure the [approved local manifest](#qualify-an-offline-package) for this process only. A ZIP alone cannot establish trust.
 3. In a new private folder containing just the approved artifacts, use the Windows example below. The macOS example requires a separately qualified local build and manifest. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
 
 ```powershell
-if (Test-Path -LiteralPath .\sw-180) { throw "Use a fresh destination" }
-py -3 -I -m venv .\sw-180
+if (Test-Path -LiteralPath .\sw-181) { throw "Use a fresh destination" }
+py -3 -I -m venv .\sw-181
 if ($LASTEXITCODE) { throw "venv failed" }
-$python = (Get-Item -LiteralPath .\sw-180\Scripts\python.exe).FullName
-& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.8.0-py3-none-any.whl
+$python = (Get-Item -LiteralPath .\sw-181\Scripts\python.exe).FullName
+& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.8.1-py3-none-any.whl
 if ($LASTEXITCODE) { throw "wheel failed" }
 & $python -I -m studioworkflow.prebuilt .\StudioWorkflow-windows-x64.zip
 if ($LASTEXITCODE) { throw "native tools failed" }
@@ -258,16 +258,16 @@ if ($LASTEXITCODE) { throw "native tools failed" }
 ```sh
 (
   set -e
-  mkdir sw-180
-  python3 -I -m venv sw-180
-  python="$PWD/sw-180/bin/python"
-  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.8.0-py3-none-any.whl
+  mkdir sw-181
+  python3 -I -m venv sw-181
+  python="$PWD/sw-181/bin/python"
+  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.8.1-py3-none-any.whl
   "$python" -I -m studioworkflow.prebuilt ./StudioWorkflow-macos-arm64.zip
   "$python" -I -m studioworkflow --version
 )
 ```
 
-Expect `1.8.0` and a verified tool directory under `sw-180/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
+Expect `1.8.1` and a verified tool directory under `sw-181/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
 
 ### Activate and roll back
 

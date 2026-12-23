@@ -3,6 +3,7 @@
 No Studio, no permission prompt and nothing outside a temporary folder."""
 
 import ctypes
+from functools import partial
 import os
 from pathlib import Path
 import shutil
@@ -15,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from studioworkflow import bridge_ports, mac_events, mac_process, mac_windows, studio
+from studioworkflow import bridge_files, bridge_live, bridge_ports, mac_events, mac_process, mac_windows, studio
 
 SLEEPER = "import time; time.sleep(60)"
 
@@ -172,32 +173,129 @@ class Windows(NativeCase):
 
 
 class Files(NativeCase):
-    def notice(self, root, watched, seconds):
-        """Milliseconds from a save under `root` to the notice for the folder `watched`, or None."""
-        wake, stopped = threading.Event(), threading.Event()
-        thread = threading.Thread(target=mac_events.watch, args=([str(watched)], wake, stopped), daemon=True)
-        thread.start()
-        self.addCleanup(stopped.set)
-        self.assertTrue(wake.wait(30), "the stream did not start")
-        time.sleep(0.5)  # the folders created before can still be reported
-        wake.clear()
+    """What FSEvents tells, one kind of write at a time. test_folder_watch.py mixes them and compares with the disk."""
+
+    SCRIPT = "ServerScriptService/Main.server.luau"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.files = self.root / "studio/main/Files"
+        self.file = self.files / self.SCRIPT
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text("return 1\n")
+
+    def begin(self, files=None):
+        watch = bridge_live.FolderWatch([files or self.files], threading.Event())
+        watch.LOOK_AGAIN_SECONDS = float("inf")
+        watch.settle = partial(watch.settle, 30)
+        self.assertTrue(watch.start())
+        self.addCleanup(self.end, watch)
+        self.assertTrue(watch.wake.wait(30), "the stream did not start")
+        self.assertTrue(watch.settle(), "this disk was not believed")
+        time.sleep(0.2)  # the wake for what was written just before
+        local = bridge_files.LocalFiles(self.root)
+        local.watch = watch
+        local.look(["main"])
+        watch.take(files or self.files)
+        watch.wake.clear()
+        return watch, local
+
+    def end(self, watch):
+        watch.stopped.set()
+        for _ in range(300):
+            if not watch.active:
+                return
+            time.sleep(0.05)
+        self.fail("the stream did not close")
+
+    def notice(self, watch, write):
+        """Milliseconds from a write to the wake of the bridge."""
+        watch.wake.clear()
         started = time.monotonic()
-        (root / "Files/ServerScriptService/Main.server.luau").write_text("return 1\n")
-        found = round((time.monotonic() - started) * 1000) if wake.wait(seconds) else None
-        stopped.set()
-        thread.join(30)
-        self.assertFalse(thread.is_alive())
+        write()
+        self.assertTrue(watch.wake.wait(30), "no notice for a saved file")
+        return round((time.monotonic() - started) * 1000)
+
+    def named(self, local):
+        """The files of the next look, which must not go over the whole folder."""
+        with patch.object(bridge_files, "listing", side_effect=AssertionError("the notice named no file")):
+            found = local.look(["main"])["main"]
+        self.assertEqual(found, bridge_files.listing(self.files))
         return found
 
-    def test_a_save_wakes_quickly_and_the_stream_closes(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (root / "Files/ServerScriptService").mkdir(parents=True)
-        found = self.notice(root, root / "Files", 30)
-        self.assertIsNotNone(found, "no notice for a saved file")
-        print(f"FSEvents notice: {found} ms", file=sys.stderr)
-        if (root / "files").is_dir():  # a disk that ignores case. Without a notice the bridge still finds it by a scan.
-            print(f"FSEvents notice with another case in the path: {self.notice(root, root / 'files', 5)} ms",
-                  file=sys.stderr)
+    def test_a_save_is_named_and_the_stream_closes(self):
+        watch, local = self.begin()
+        print(f"FSEvents notice: {self.notice(watch, lambda: self.file.write_text('return 22'))} ms", file=sys.stderr)
+        self.named(local)
+        self.assertEqual(local.read_again().keys(), {("main", self.SCRIPT)})
+
+    def test_a_save_through_another_file_is_named(self):
+        """As editors do: a new file takes the name of the old one, or the two exchange their contents."""
+        watch, local = self.begin()
+        for number, (function, flags) in enumerate((("rename", None), ("renamex_np", 0x2))):  # RENAME_SWAP
+            other = self.file.with_name(f".Main{number}.tmp")
+            other.write_text("return " + "3" * (number + 3))
+            library = ctypes.CDLL(None, use_errno=True)
+            arguments = [os.fsencode(other), os.fsencode(self.file), *([] if flags is None else [ctypes.c_uint(flags)])]
+            self.notice(watch, lambda: self.assertEqual(getattr(library, function)(*arguments), 0, ctypes.get_errno()))
+            self.assertIn(self.SCRIPT, self.named(local))
+            self.assertEqual(self.file.read_text(), "return " + "3" * (number + 3))
+
+    def test_a_file_that_stays_open_is_found_by_the_look_at_everything(self):
+        watch, local = self.begin()
+        with self.file.open("a") as stream:
+            stream.write("-- more")
+            stream.flush()
+            print(f"FSEvents notice of a file still open: {watch.wake.wait(2)}", file=sys.stderr)
+            watch.LOOK_AGAIN_SECONDS = 0
+            self.assertEqual(local.look(["main"])["main"], bridge_files.listing(self.files))
+
+    def test_the_folder_is_known_by_another_name(self):
+        path, identity = mac_events.locate(self.root)
+        self.assertEqual((path, identity[1]), (os.path.realpath(self.root), self.root.stat().st_ino))
+        self.assertEqual(mac_events.locate(self.root / "missing"), (None, None))
+        kind, ours = mac_events.disk(self.root)
+        self.assertIn(kind, ("apfs", "hfs"))
+        self.assertTrue(ours)
+        link = self.root / "link"
+        link.symlink_to(self.root / "studio")
+        linked = link / "main/Files"
+        folders = [linked]
+        if (self.root / "STUDIO").is_dir():  # a disk that ignores case
+            folders.append(self.root / "STUDIO/main/files")
+        for files in folders:
+            with self.subTest(files.relative_to(self.root)):
+                watch = self.begin(files)[0]
+                found = self.notice(watch, lambda: self.file.write_text(f"return '{files.name}'"))
+                print(f"FSEvents notice through another name of the folder: {found} ms", file=sys.stderr)
+                self.assertTrue(watch.settle())
+                names = watch.take(files)
+                if names is watch.EVERYTHING and files != linked:
+                    print("FSEvents and F_GETPATH disagree about the case of a folder", file=sys.stderr)
+                else:
+                    self.assertEqual(names, {self.SCRIPT.replace("/", "\\")})
+
+    def test_a_save_in_a_large_place_costs_one_file(self):
+        for number in range(5000):
+            if number % 100 == 0:
+                (self.files / f"ReplicatedStorage/Folder{number // 100}").mkdir(parents=True)
+            (self.files / f"ReplicatedStorage/Folder{number // 100}/Module{number}.luau").touch()
+        watch, local = self.begin()
+        costs = {}
+        for fresh in (False, True):
+            for number in range(5):
+                self.notice(watch, lambda: self.file.write_text(f"return {fresh} -- {number}"))
+                self.assertTrue(watch.settle())
+                begun = time.perf_counter()
+                found = local.look(["main"], settle=False, fresh=fresh)["main"]
+                costs.setdefault(fresh, []).append(round((time.perf_counter() - begun) * 1000, 1))
+                self.assertEqual(found[self.SCRIPT], bridge_files.seen_file(self.file.stat()))
+        print(f"FSEvents look after a save with 5,001 files: {min(costs[False])} ms, {min(costs[True])} ms over all",
+              file=sys.stderr)
+        self.assertLess(min(costs[False]), min(costs[True]))
+        begun = time.perf_counter()
+        self.assertTrue(watch.settle())
+        print(f"FSEvents answer to a mark: {round((time.perf_counter() - begun) * 1000)} ms", file=sys.stderr)
 
 
 if __name__ == "__main__":

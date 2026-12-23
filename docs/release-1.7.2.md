@@ -1,6 +1,6 @@
 # StudioWorkflow 1.7.2 for Windows x64
 
-This release corrects the first Play of a heavy game, when its assets are not in the cache yet, and two games playing at the same time. Everything in [1.7.1](release-1.7.1.md) still applies. Use [1.8.0](release-1.8.0.md).
+This release corrects the first Play of a heavy game, when its assets are not in the cache yet, and two games playing at the same time. Everything in [1.7.1](release-1.7.1.md) still applies. Use [1.8.1](release-1.8.1.md).
 
 ## What was wrong in 1.7.1
 

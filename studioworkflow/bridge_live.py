@@ -361,14 +361,17 @@ class SaveClock:
 
 
 class FolderWatch:
-    """Tells which files under studio/<place>/Files were written, and sets `wake` for each save. macOS only sets
-    `wake`. Everywhere else, and whenever this watch cannot tell, take() says that anything may have changed."""
+    """Tells which files under studio/<place>/Files were written, and sets `wake` for each save, on Windows and macOS.
+    Everywhere else, and whenever this watch cannot tell, take() says that anything may have changed."""
 
     BUFFER = 65536  # bytes, the most a network folder accepts
     WRITTEN = 0.02  # editors truncate and then write: the second half lands before the scan reads it
     MODIFIED = 3
     EVERYTHING = None
     MISSES = 3  # marks in a row that never came back: this drive does not report changes
+    # macOS tells of a write when the file is closed, and names only one of the paths of a file that has two.
+    LOOK_AGAIN_SECONDS = 10
+    CHECK_SECONDS = 1  # how often macOS is asked whether the folders are still the same ones
 
     def __init__(self, folders, wake):
         self.folders = [str(folder) for folder in folders]
@@ -382,13 +385,15 @@ class FolderWatch:
         self.marks = {}
         self.numbers = itertools.count()
         self.missed = 0
+        self.mac = sys.platform == "darwin"
+        self.looked = {}  # when take() last said EVERYTHING on a Mac, per folder
+        self.only_wakes = False
 
     def start(self):
-        mac = sys.platform == "darwin"
-        if os.name != "nt" and not mac:
+        if os.name != "nt" and not self.mac:
             return False
         try:
-            if mac:
+            if self.mac:
                 from . import mac_events
                 mac_events._services()
             else:
@@ -396,18 +401,78 @@ class FolderWatch:
         except (OSError, AttributeError, ImportError):
             return False
         self.active = True
-        threading.Thread(target=self._run_mac if mac else self._run, daemon=True,
+        threading.Thread(target=self._run_mac if self.mac else self._run, daemon=True,
                          name="folder watch").start()
         return True
 
     def _run_mac(self):
         from . import mac_events
+        stream, layout, saved = None, None, threading.Event()
         try:
-            mac_events.watch(self.folders, self.wake, self.stopped)
+            while not self.stopped.is_set():
+                found = self._mac_layout()
+                if found != layout:
+                    if stream is not None:
+                        stream.close()  # waits for a running notice, which takes the lock
+                        stream = None
+                    with self.lock:
+                        self.changed = {}
+                    layout = found
+                    root, _, named, others = found
+                    if root is not None:
+                        linked = [other for other in others if not other.startswith(root + "/")]
+                        stream = mac_events.Stream([root, *linked], self._mac_notice(root, others, saved))
+                    with self.lock:
+                        self.changed = dict.fromkeys(named, self.EVERYTHING)  # nobody told of what was written before
+                    saved.set()
+                if saved.wait(self.CHECK_SECONDS):
+                    self.stopped.wait(self.WRITTEN)
+                    saved.clear()
+                    self.wake.set()
         except (OSError, AttributeError, ValueError):
             pass  # the timed scan takes over
         finally:
             self.active = False
+            if stream is not None:
+                stream.close()
+            self._forget()
+
+    def _mac_layout(self):
+        """(studio/ as notices name it, which folder that is, the places they can name files of, the folders whose
+        notices only wake). A place reached through a link is one of the last, and so is everything on a network disk."""
+        from . import mac_events
+        root, identity = mac_events.locate(self.root)
+        if root is None:
+            return None, None, (), ()
+        believed = not self.only_wakes and mac_events.disk(root)[1]
+        named, others = [], []
+        for place, folder in self.places.items():
+            path = mac_events.locate(folder)[0]
+            if believed and (path is None or path.lower() == f"{root}/{place}/files".lower()):
+                named.append(folder)
+            elif path is not None:
+                others.append(path)
+        return root, identity, tuple(named), tuple(others)
+
+    def _mac_notice(self, root, others, saved):
+        from . import mac_events
+
+        def notice(events):
+            names, news = [], False
+            for path, flags in events or ():
+                if flags & mac_events.LOST:
+                    events = None
+                elif any(path == other or path.startswith(other + "/") for other in others):
+                    news = True
+                elif not path.startswith(root + "/") or "\\" in path[len(root):]:
+                    events = None
+                else:
+                    named = flags & (mac_events.CREATED | mac_events.REMOVED | mac_events.RENAMED)
+                    names.append((0 if named or not flags & mac_events.IS_DIR else self.MODIFIED,
+                                  path[len(root) + 1:].replace("/", "\\")))
+            if self._sort(None if events is None else names) or news:
+                saved.set()
+        return notice
 
     def take(self, folder):
         """The names written since the last call, relative to the folder. EVERYTHING when this watch cannot tell."""
@@ -416,10 +481,16 @@ class FolderWatch:
             if folder not in self.changed:
                 return self.EVERYTHING
             names, self.changed[folder] = self.changed[folder], set()
+            if self.mac:
+                now = time.monotonic()
+                if not names and now - self.looked.get(folder, -math.inf) >= self.LOOK_AGAIN_SECONDS:
+                    names = self.EVERYTHING
+                if names is self.EVERYTHING:
+                    self.looked[folder] = now
             return names
 
     def settle(self, timeout=0.5):
-        """Whether take() already knows every change made before this call. Windows reports changes in order but
+        """Whether take() already knows every change made before this call. The system reports changes in order but
         not at once, so this makes one of its own and waits for it to come back."""
         with self.lock:
             if not self.changed:
@@ -427,16 +498,27 @@ class FolderWatch:
             name = f".workflow-mark-{os.getpid()}-{next(self.numbers)}"
             seen = self.marks[name] = threading.Event()
         try:
-            os.close(os.open(self.root / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TEMPORARY))
+            gone = 0 if self.mac else os.O_TEMPORARY
+            os.close(os.open(self.root / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | gone))
+            if self.mac:
+                os.unlink(self.root / name)
             settled = seen.wait(timeout)
         except OSError:
             settled = False
         with self.lock:
             del self.marks[name]
             self.missed = 0 if settled else self.missed + 1
-            if self.missed >= self.MISSES:
+            if self.missed >= self.MISSES and self.mac:
+                self.only_wakes, self.changed = True, {}
+            elif self.missed >= self.MISSES:
                 self.stopped.set()
         return settled
+
+    def _forget(self):
+        with self.lock:
+            self.changed = {}
+            for seen in self.marks.values():
+                seen.set()
 
     @staticmethod
     def _load():
@@ -484,10 +566,7 @@ class FolderWatch:
                     self.wake.set()
         finally:
             self.active = False
-            with self.lock:
-                self.changed = {}
-                for seen in self.marks.values():
-                    seen.set()
+            self._forget()
             if opened is not None:
                 opened.close()
 

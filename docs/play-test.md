@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.8.0 host and native Play for these options. See [release scope](release-1.8.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.8.1 host and native Play for these options. See [release scope](release-1.8.1.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -14,7 +14,7 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 
 ## Check a local file
 
-Use a trusted disposable file and the matching 1.8.0 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+Use a trusted disposable file and the matching 1.8.1 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
 
 ```json
 {"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
@@ -332,7 +332,7 @@ Scripted Play starts paused and is stepped at a fixed 60 Hz. Game clocks (`task.
 | `until` | Luau condition that ends the run after the steps. The run fails when it is not true within `seconds`. |
 | `seconds` | Cap of game time: default 300 with `steps` or `until` (10 without), at most 3600. A plain run plays that much game time: default 10, at most 300. |
 | `speed` | `"max"` (default) or game seconds per real second. `1` is real time. |
-| `real_seconds` | Wall time per scripted run, default 45 seconds or 600 for a [video request](recording.md#cost-and-limits), at most 600. Without it a run may add up to 90 seconds, spent only while its downloads advance. |
+| `real_seconds` | Wall time per scripted run, default 45 seconds or 600 for a [video request](recording.md#cost-and-limits), at most 600. Without it a run may add up to 90 seconds, spent only while its downloads advance, to open the GPU, and on a picture that waits for its assets. |
 | `wait` | Seconds the call waits for the report: default 45, at most 600. A run that outlasts it goes on and the call answers `running` with a `run_id`. |
 | `run_id`, `cancel`, `report_offset` | [Read or cancel](mcp.md#reading-or-cancelling-play) an existing job in this workspace and session. Poll with the ID alone, adding catalog routing when needed. Use `cancel: true` to stop it. For a paged report start at `report_offset: 0` and follow `next_offset`. |
 | `device` | The player's screen and input (below), or a list to play the scenario once per device. |
