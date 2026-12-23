@@ -149,3 +149,24 @@ jobs:
           chmod +x "$RUNNER_TEMP/lune/bin/lune"
           echo "$RUNNER_TEMP/lune/bin" >> "$GITHUB_PATH"
       - run: python -m unittest discover -s tests -v
+
+  # The one command a person runs on a Mac, without Studio. tc needs a private repository, so its Play step is skipped.
+  mac:
+    if: github.event_name != 'pull_request'
+    timeout-minutes: 30
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - run: python tc/mac/build.py "$RUNNER_TEMP/tools" --crate tools --crate core
+      - run: python tests/mac_check.py
+        env:
+          STUDIOWORKFLOW_RBX_QUERY: ${{ runner.temp }}/tools/rbx_query
+          STUDIOWORKFLOW_LUAU_CHECK: ${{ runner.temp }}/tools/luau_check
+          STUDIOWORKFLOW_CORE: ${{ runner.temp }}/tools/sw_core
+      - run: cat build/mac-check.json
+        if: always()
