@@ -114,6 +114,48 @@ class Search(FilesCase):
                 self.assertEqual(self.found(" ".join(terms)), expected[:50])  # the most a search answers
 
 
+class IndexRows(FilesCase):
+    """A script changed or removed in Studio takes its own row out of the word index, found by its path."""
+    ALIKE = ("Shop/A.luau", "Shop/A B.luau", "Shop/B/A.luau", "Shop/-- -.luau", "Shop/Ação.luau", "Shop/it's.luau", "+/-.luau")
+
+    def rows(self):
+        with self.ws.connect() as connection:
+            return sorted(tuple(row) for row in connection.execute("SELECT place,path,source FROM search"))
+
+    def test_only_the_row_of_the_script_leaves(self):
+        with self.ws.lock, self.ws.connect() as connection:
+            connection.executemany("INSERT INTO search VALUES(?,?,?)",
+                                   [(place, path, "text") for place in ("main", "other") for path in self.ALIKE])
+        for path in self.ALIKE:
+            before = self.rows()
+            with self.ws.lock, self.ws.connect() as connection:
+                self.ws._unindex(connection, "main", path)
+            before.remove(("main", path, "text"))
+            self.assertEqual(self.rows(), before, path)
+
+    def test_a_change_and_a_removal_do_not_read_every_script(self):
+        def scans(connection):
+            """The statements that FTS5 can only answer by reading the whole table."""
+            seen = []
+            for query in statements:
+                if re.match(r"(DELETE|SELECT|UPDATE)\b.*\bsearch\b", query, re.S):
+                    plan = " ".join(row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + query))
+                    if re.search(r"SCAN search VIRTUAL TABLE INDEX 0:(?!=|M)", plan):
+                        seen.append(query)
+            return seen
+
+        statements = []
+        with self.ws.lock, self.ws.connect() as connection:
+            connection.set_trace_callback(statements.append)
+            self.ws.apply_changes(connection, "main", [self.record("local changed = 1\n", FIRST)], [SECOND])
+            connection.set_trace_callback(None)
+            self.assertEqual(scans(connection), [])
+            statements[:] = ["DELETE FROM search WHERE place='main' AND path='x'"]
+            self.assertEqual(len(scans(connection)), 1)
+        self.assertEqual((self.found("changed"), self.found("alpha"), self.found("beta")), ([FIRST], [], []))
+        self.assertEqual([row[1] for row in self.rows()], [FIRST, THIRD])
+
+
 class OtherProcesses(FilesCase):
     def other(self, **options):
         workspace = bridge.Workspace(self.root, **options)

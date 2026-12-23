@@ -258,19 +258,35 @@ def inside(root: Path, relative: str, directories: dict | None = None) -> Path:
     if directories is None:
         contained = path.resolve().is_relative_to(root.resolve())
     else:
-        base = directories.get(str(root))
-        if base is None:
-            base = directories[str(root)] = root.resolve()
-        key = (str(root), relative.rpartition("/")[0])
-        state = directories.get(key)
-        if state is None:
-            state = directories[key] = (path.parent.resolve().is_relative_to(base), contains_link(path.parent))
-        contained, linked = state
+        contained, linked = directory_state(root, relative.rpartition("/")[0], directories)
         if linked and is_link(path):
-            contained = path.resolve().is_relative_to(base)
+            contained = path.resolve().is_relative_to(root.resolve())
     if not contained:
         raise ValueError("Symlink escapes configured directory")
     return path
+
+
+def directory_state(root: Path, relative: str, directories: dict) -> tuple[bool, bool]:
+    """Whether a directory resolves inside root and whether it holds any link."""
+    base = str(root)
+    state = directories.get((base, relative))
+    if state is not None:
+        return state
+    if (base, "") not in directories:
+        directories[base, ""] = (True, contains_link(root))
+    state, directory = directories[base, ""], root
+    end = 0
+    while relative and end != -1:
+        end = relative.find("/", end + 1)
+        prefix = relative if end == -1 else relative[:end]
+        directory = root / prefix
+        known = directories.get((base, prefix))
+        if known is None:
+            # A directory of a contained one without links is not a link, so it is contained too.
+            contained = state == (True, False) or directory.resolve().is_relative_to(root.resolve())
+            known = directories[base, prefix] = (contained, contains_link(directory))
+        state = known
+    return state
 
 
 def contains_link(directory: Path) -> bool:
@@ -824,10 +840,23 @@ class Workspace(LiveSync, bridge_files.FileSearch):
     def work_file(self, place: str, relative: str) -> Path:
         if place not in self.config["places"]:
             raise ValueError("Unknown place")
-        return inside(self.root.joinpath("studio", place, "Files"), relative, getattr(self.batch, "directories", None))
+        return self._place_file(place, "Files", relative)
 
     def source_file(self, place: str, relative: str) -> Path:
-        return inside(self.root.joinpath("studio", place, "Source"), relative, getattr(self.batch, "directories", None))
+        return self._place_file(place, "Source", relative)
+
+    def _place_file(self, place: str, folder: str, relative: str) -> Path:
+        directories = getattr(self.batch, "directories", None)
+        if directories is None or not isinstance(relative, str):
+            return inside(self.root.joinpath("studio", place, folder), relative)
+        key = (place, folder, relative)
+        path = directories.get(key)
+        if path is None:
+            root = self.root.joinpath("studio", place, folder)
+            path = inside(root, relative, directories)
+            if not directory_state(root, relative.rpartition("/")[0], directories)[1]:
+                directories[key] = path
+        return path
 
     def package_owner_conflict(self, place, metadata):
         owner = self.config.get("package_owner")
@@ -1475,8 +1504,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                session["session"], record["metadata"].get("instance_id"), current=(base, identity))
         source_file = self.source_file(place, record["path"])
         if not old or old["hash"] != source_hash or (read_mirror(source_file) if mirrored is UNREAD else mirrored) != record["source"]:
-            if old:  # search rows match scripts rows one to one; an FTS5 delete scans the whole table
-                connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, record["path"]))
+            if old:  # search rows match scripts rows one to one
+                self._unindex(connection, place, record["path"])
             connection.execute("INSERT INTO search VALUES(?,?,?)", (place, record["path"], record["source"]))
             # A mirror copy torn by a power loss differs, so it gets rewritten here.
             write(source_file, record["source"], 0o444, durable=False)
@@ -1512,6 +1541,17 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             for pending in writes:
                 pending.result()
 
+    @staticmethod
+    def _unindex(connection, place, path):
+        """Finds the row by the words of its path: comparing the columns reads every script of the game."""
+        phrase = 'path:"' + path.replace('"', '""') + '"'
+        rows = [row[0] for row in connection.execute("SELECT rowid,place,path FROM search WHERE search MATCH ?", (phrase,))
+                if (row[1], row[2]) == (place, path)]
+        if rows:
+            connection.executemany("DELETE FROM search WHERE rowid=?", [(row,) for row in rows])
+        else:  # a path without any word
+            connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, path))
+
     def remove_record(self, connection, place, path):
         old = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
         if not old:
@@ -1530,7 +1570,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             connection.execute("DELETE FROM file_identities WHERE place=? AND path=?", (place, path))
             connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
         connection.execute("DELETE FROM scripts WHERE place=? AND path=?", (place, path))
-        connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, path))
+        self._unindex(connection, place, path)
         snapshot = self.source_file(place, path)
         if os.name == "nt" and snapshot.exists():
             snapshot.chmod(stat.S_IWRITE | stat.S_IREAD)
