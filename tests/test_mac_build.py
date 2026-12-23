@@ -56,6 +56,11 @@ class Signature(unittest.TestCase):
             with self.subTest(position=position), self.assertRaisesRegex(build.Unsigned, "changed after"):
                 build.verify_signature(bytes(changed))
 
+    def test_a_signature_of_only_the_first_page_is_refused(self):
+        data, end = executable(), PAGE * 2 + 100
+        with self.assertRaisesRegex(build.Unsigned, "whole file"):
+            build.verify_signature(data[:end] + signature(data[:PAGE], 0x20002).ljust(len(data) - end, b"\0"))
+
     def test_missing_or_other_signatures_are_refused(self):
         for data in (executable(signed=False), executable(flags=0)):
             with self.assertRaises(build.Unsigned):

@@ -221,6 +221,13 @@ class PlayRepair(unittest.TestCase):
                          {"play_test", "new", "play_test.update.lock"})
 
 
+    def test_a_system_whose_processes_nobody_reads_is_refused(self):
+        with (patch.object(bridge_repair, "sys", SimpleNamespace(platform="linux")),
+              patch.object(bridge_repair, "os", SimpleNamespace(name="posix")),
+              self.assertRaisesRegex(ValueError, "process verification")):
+            bridge_repair._idle()
+
+
 class CommandLine(unittest.TestCase):
     def answer(self, data, status=0):
         def sysctl(name, count, buffer, size, *_):
@@ -747,6 +754,16 @@ class PlayGuard(unittest.TestCase):
         self.assertEqual(self.helpers[1].sent, b"+100\n+200\n")
         self.guard.close()
         self.helpers[1].stdin.close.assert_called_once_with()
+
+    def test_a_play_is_known_to_the_helper_from_its_start_until_it_was_killed(self):
+        process = SimpleNamespace(pid=300)
+        with patch.object(play_process, "_guard", self.guard), patch.object(play_process, "_kill_group") as kill:
+            kill.side_effect = lambda _: self.assertEqual(self.helpers[0].sent, b"+300\n")
+            close = play_process.own_group(process)
+            self.assertEqual(self.helpers[0].sent, b"+300\n")
+            close()
+        kill.assert_called_once_with(process)
+        self.assertEqual(self.helpers[0].sent, b"+300\n-300\n")
 
     def test_a_play_still_runs_when_the_helper_cannot_start(self):
         self.spawn.side_effect = OSError()
