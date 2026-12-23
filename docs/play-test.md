@@ -178,7 +178,7 @@ For a Part or Model already in the file, this call frames it in Edit.
 
 An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. The wait covers only what the camera sees: `missing.outside_view` counts what still loads elsewhere and does not fail the picture. Without an account Roblox refuses the textures of its own materials, such as Wood or Grass. Parts then show the plain color, `missing.plain_materials` lists the IDs and the picture does not fail for them. Use `asset_auth: "studio"` to see the textures. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
 
-`missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`, except those of a `BillboardGui` or `SurfaceGui`, which are listed here.
+`missing_ui` lists what the interface asks for and the picture is drawn without. It informs without failing the picture, with one exception: a `font` row without `drawn` means text that is not in the picture at all, so the picture is not complete. On Linux [install the fonts](setup.md#linux). The place's own image assets stay in `missing_visible` and `missing`, except those of a `BillboardGui` or `SurfaceGui`, which are listed here.
 
 - A row has `kind` (`image`, `font` or `video`), the content `asked` for, the `screen`, the object in `where` and the `reason`. `drawn` names what takes its place, when something does. `others` counts the other objects asking for the same.
 - `asked` keeps only public content addresses: asset ids, the documented `rbxthumb://` fields and `rbxasset://` files. `(other text omitted)` marks an address with more in it. `a web address` and `(redacted)` stand for text a report does not repeat, names in `screen` and `where` included. The object itself has the original.
@@ -445,7 +445,7 @@ A device sets `Camera.ViewportSize`, the safe-area insets, `TouchEnabled`, `Pref
 
 With a `device` and no captures, a completed run ends with a layout audit of what is on screen then (a `layout` step audits at that point instead). It lists GUI **cut** by the screen's edge, **text** that does not fit its object (`TextFits`), and buttons or texts that **overlap**, counting only what the player can see.
 
-Text is measured with the fonts of the Roblox Studio installed on the machine. Without one the text checks are skipped and the report says so. Findings that repeat (the cells of a list) come once with a count, Roblox's own controls are left out, and images that run past the edge are only counted (`images_cut`). `layout_caution` names what the game read that the engine does not emulate, when a GUI sized from it may be laid out differently on Roblox.
+Text is measured with the fonts of the Roblox Studio installed on the machine, or those of [`studio-fonts`](setup.md#linux) on Linux. Without them the text checks are skipped and the report says so. Findings that repeat (the cells of a list) come once with a count, Roblox's own controls are left out, and images that run past the edge are only counted (`images_cut`). `layout_caution` names what the game read that the engine does not emulate, when a GUI sized from it may be laid out differently on Roblox.
 
 ## What a headless run does not cover
 

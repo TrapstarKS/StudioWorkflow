@@ -72,6 +72,9 @@ def profile_folder(root, key, profile):
 def studio_folder():
     """The engine measures text with Studio's fonts. It looks under LOCALAPPDATA and Program Files on its own,
     which a host that redirects those folders hides, so pass the registered install along."""
+    if sys.platform == "linux":
+        from .linux import studio_fonts
+        return studio_fonts()
     if os.name != "nt":
         return None
     try:

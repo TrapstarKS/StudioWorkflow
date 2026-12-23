@@ -3359,8 +3359,10 @@ UNSPLIT_RECORDING_NOTE = (" Rendering a video is not real time and can take minu
                           "video: video.requested_frames is the video's alone, and video.png_files (when present) "
                           "counts every PNG out of video.requested_png_files.")
 FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
-PICTURE_ONLY_HINT = ("steps_ok is true: no step failed. ok is false because the picture lacks assets, listed under missing in each "
-                     "capture. Do not treat it as a game failure, nor the picture as complete.")
+PICTURE_ONLY_HINT = ("steps_ok is true: no step failed. ok is false because the picture lacks what missing and missing_ui list in "
+                     "each capture. Do not treat it as a game failure, nor the picture as complete.")
+TEXT_HINT = ("The picture has no interface text: no font for it was found. missing_ui names each one. Text is drawn "
+             "with the fonts of the Roblox Studio installed on this computer.")
 PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
                   "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
@@ -3411,6 +3413,15 @@ def play_hints(report, preload_steps=()):
     refused = refused_assets(report)
     retry = report.get("asset_failure_run") and report.get("asset_retry_count")
     excluded = False
+    visual = report.get("visual")
+    shots = visual.get("captures") if isinstance(visual, dict) else None
+    textless = any(map(play_assets.text_not_drawn, shots if isinstance(shots, list) else ()))
+    if textless:
+        no_fonts = None
+        if sys.platform == "linux":
+            from .linux import text_problem
+            no_fonts = text_problem()
+        hints.append(no_fonts or TEXT_HINT)
     if report.get("asset_auth") == "studio":
         reasons = report.get("asset_access", {}).get("reasons", {})
         scope = report.get("asset_scope", {})
@@ -3437,7 +3448,7 @@ def play_hints(report, preload_steps=()):
             hints.append(ASSET_403_HINT.format(count=refused["403"]))
         if refused["401"]:
             hints.append(ASSET_401_HINT.format(count=refused["401"]))
-    elif any(refused.values()) or report.get("render_incomplete") is True or (
+    elif any(refused.values()) or report.get("render_incomplete") is True and not textless or (
             report.get("assets_failed") and isinstance(report.get("visual"), dict)):
         hints.append(ASSET_GUEST_HINT)
     if retry and report.get("asset_auth") != "studio":
@@ -3453,6 +3464,8 @@ def play_hints(report, preload_steps=()):
             from .linux import vulkan_problem
             hints.append(vulkan_problem() or "The installed Vulkan driver does not start here. The error of the failed "
                          "step names the packages that work without a graphics card.")
+        elif textless:
+            pass  # Said above, and waiting brings no font.
         elif play_assets.waited_for_assets(visual):
             hints.append("The first frame stayed incomplete after waiting. Inspect missing_visible and asset_scope "
                          "for pending downloads, exclusions, access errors or exhausted budgets.")
