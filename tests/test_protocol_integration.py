@@ -11,6 +11,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 import test_workflow
 from studioworkflow.bridge import Workspace, atomic_write, make_server, read_text
 
+LIMIT = 30  # seconds a thread may take on a slow disk. No test waits for it to end
+
 
 class ProtocolIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -46,7 +48,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
             "Content-Type": "application/json", "X-Studio-Workflow-Key": self.workspace.key,
         })
         try:
-            with (opener or self.client).open(request, timeout=5) as response:
+            with (opener or self.client).open(request, timeout=LIMIT) as response:
                 return json.load(response)
         except HTTPError as error:
             error.add_note(error.read().decode("utf-8"))
@@ -136,18 +138,18 @@ class ProtocolIntegrationTest(unittest.TestCase):
         def hold_snapshot_lock():
             with self.workspace.lock:
                 locked.set()
-                release.wait(5)
+                release.wait(LIMIT)
 
         holder = threading.Thread(target=hold_snapshot_lock, daemon=True)
         holder.start()
-        self.assertTrue(locked.wait(2))
+        self.assertTrue(locked.wait(LIMIT))
         try:
             response = self.post("/changes", scripts=[self.record("return 'pending request'\n")])
             self.assertTrue(response["retry"])
             self.assertEqual(read_text(self.workspace.work_file("main", self.path)), "return 1\n")
         finally:
             release.set()
-            holder.join(2)
+            holder.join(LIMIT)
         self.post("/changes", scripts=[self.record("return 'pending request'\n")])
         self.assertEqual(read_text(self.workspace.work_file("main", self.path)), "return 'pending request'\n")
 
@@ -245,7 +247,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
 
         def hold_commit():
             staged.set()
-            if not release.wait(4):
+            if not release.wait(LIMIT):
                 raise TimeoutError("Test did not release the delivery transaction")
 
         def deliver():
@@ -259,7 +261,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
             original = threading.Thread(target=deliver, daemon=True)
             original.start()
             try:
-                self.assertTrue(staged.wait(2))
+                self.assertTrue(staged.wait(LIMIT))
                 self.assertEqual(self.workspace.operation(operation["id"])["state"], "queued")
                 for fields in (request, {**request, "operation_chunks": True}):
                     duplicate = self.post("/heartbeat", **fields)
@@ -278,7 +280,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
                     self.assertEqual(answer["operations"], [])
             finally:
                 release.set()
-                original.join(5)
+                original.join(LIMIT)
         self.assertFalse(original.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual([job["id"] for job in responses[0]["operations"]], [operation["id"]])
@@ -348,7 +350,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
         def block_main(connection, place, record, **keywords):
             if place == "main" and not main_started.is_set():
                 main_started.set()
-                release_main.wait(2)
+                release_main.wait(LIMIT)
             return original(connection, place, record, **keywords)
 
         def finish_main():
@@ -363,7 +365,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
         with patch.object(self.workspace, "apply_record", side_effect=block_main):
             main_thread = threading.Thread(target=finish_main, daemon=True)
             main_thread.start()
-            self.assertTrue(main_started.wait(1))
+            self.assertTrue(main_started.wait(LIMIT))
             try:
                 busy = self.post(
                     "/snapshot/finish", place=2, protocol=3, request_id="hub-finish",
@@ -372,7 +374,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
                 self.assertTrue(busy["retry"])
             finally:
                 release_main.set()
-                main_thread.join(2)
+                main_thread.join(LIMIT)
 
         self.assertFalse(main_thread.is_alive())
         self.assertEqual(main_errors, [])
@@ -414,7 +416,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
         def block_hub(connection, place, record, **keywords):
             if place == "hub" and not hub_started.is_set():
                 hub_started.set()
-                release_hub.wait(2)
+                release_hub.wait(LIMIT)
             return original(connection, place, record, **keywords)
 
         def finish_hub():
@@ -429,7 +431,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
         with patch.object(self.workspace, "apply_record", side_effect=block_hub):
             hub_thread = threading.Thread(target=finish_hub, daemon=True)
             hub_thread.start()
-            self.assertTrue(hub_started.wait(1))
+            self.assertTrue(hub_started.wait(LIMIT))
             try:
                 for heartbeat_index in range(4):
                     clock.return_value += 0.1
@@ -442,7 +444,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
                     self.assertEqual(keepalive["operations"], [])
             finally:
                 release_hub.set()
-                hub_thread.join(2)
+                hub_thread.join(LIMIT)
 
         self.assertFalse(hub_thread.is_alive())
         self.assertEqual(hub_errors, [])
@@ -468,11 +470,11 @@ class ProtocolIntegrationTest(unittest.TestCase):
         def hold_workspace():
             with self.workspace.lock:
                 locked.set()
-                release.wait(2)
+                release.wait(LIMIT)
 
         holder = threading.Thread(target=hold_workspace, daemon=True)
         holder.start()
-        self.assertTrue(locked.wait(1))
+        self.assertTrue(locked.wait(LIMIT))
         try:
             busy = self.post(
                 "/heartbeat", protocol=3, request_id="expired-busy-heartbeat",
@@ -480,7 +482,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
             self.assertTrue(busy["retry"])
         finally:
             release.set()
-            holder.join(2)
+            holder.join(LIMIT)
 
         heartbeat = self.post(
             "/heartbeat", protocol=3, request_id="expired-busy-heartbeat",
