@@ -30,8 +30,9 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 BUDGET_SECONDS = 290
 # The default sky is drawn only when its six sides, the sun and the moon are all there. The last two have their own package.
+# The default character has a face from textures2: without it the picture counts as incomplete, even seen from behind.
 PICTURE_FILES = {"content-fonts.zip": "content/fonts", "content-textures3.zip": "PlatformContent/pc/textures",
-                 "content-sky.zip": "content/sky"}
+                 "content-sky.zip": "content/sky", "content-textures2.zip": "content/textures"}
 PLACE = """<roblox version="4">
   <Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
     <Item class="Part" referent="B"><Properties><string name="Name">Floor</string><bool name="Anchored">true</bool>
