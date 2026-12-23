@@ -132,6 +132,29 @@ class RunTest(unittest.TestCase):
         self.assertIn("coração \\U0001f980".encode("cp1252"), done.stdout)
         self.assertIn(b"FAILED (failures=1", done.stdout)
 
+    def test_a_clock_that_jumps_finds_the_test_that_a_busy_machine_can_fail(self):
+        self.write("tests/test_clock.py", """
+            import time
+            import unittest
+
+            class Clock(unittest.TestCase):
+                def passes(self, limit):
+                    began, real = time.monotonic(), time.perf_counter()
+                    while time.perf_counter() - real < 0.6:  # past the time assumed for a new test
+                        time.sleep(0.01)
+                    self.assertLess(time.monotonic() - began, limit)
+
+                def test_with_room(self):
+                    self.passes(30)
+
+                def test_without_room(self):
+                    self.passes(2)
+            """)
+        both = {"Clock.test_with_room": "passed", "Clock.test_without_room": "passed"}
+        self.assertEqual(self.run_tests("Clock")[0], both)
+        self.assertEqual(self.run_tests("Clock", "--stall", "3", code=1)[0], {**both, "Clock.test_without_room": "failed"})
+        self.assertEqual(self.run_tests("Clock")[0], both)
+
     def test_everything_then_only_what_an_edit_can_reach(self):
         everything = {"Sums.test_add": "passed", "Sums.test_twice": "passed", "Shared.test_a": "passed",
                       "Sums.test_own_temporary_folder": "passed", "Shared.test_b": "skipped"}
