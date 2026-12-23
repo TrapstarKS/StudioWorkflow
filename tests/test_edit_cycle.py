@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -224,6 +225,16 @@ class EditCycleTest(unittest.TestCase):
             self.assertEqual(edit.main(["python"]), 1)
         self.assertIn("elapsed 600.00s", self.output.getvalue())
         self.assertIn("incomplete, total 602.00s, exceeded 600s", self.output.getvalue())
+
+
+class HarnessTest(unittest.TestCase):
+    def test_an_executable_without_a_harness_has_no_test(self):
+        for crate in ("tc", "tools", "core"):
+            folder = Path(__file__).resolve().parents[1] / crate
+            for item in tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8")).get("bin", []):
+                if item.get("test") is False:
+                    code = (folder / item.get("path", f"src/bin/{item['name']}.rs")).read_text(encoding="utf-8")
+                    self.assertNotRegex(code, r"#\[(\w+::)?test\]|cfg\(test\)|(?m:^\s*(pub )?mod )", item["name"])
 
 
 class RustTestsTest(unittest.TestCase):

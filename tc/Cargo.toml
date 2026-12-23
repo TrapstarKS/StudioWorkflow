@@ -6,6 +6,15 @@ description = "StudioWorkflow observer that joins Team Create directly, without 
 license = "MIT"
 publish = false
 
+# No test lives in these two, and an empty harness of each would link the whole engine again.
+[[bin]]
+name = "play_test"
+test = false
+
+[[bin]]
+name = "tc_probe"
+test = false
+
 # kiu-net speaks the Team Create protocol (see https://github.com/kiuindu/kiustudio).
 # Keep all crates and patches on the same tested revision.
 [dependencies]

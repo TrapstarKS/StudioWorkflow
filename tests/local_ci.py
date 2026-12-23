@@ -228,7 +228,8 @@ def rust(report, crate, source, target, env, names, jobs):
     common = ["--locked", "-j", str(jobs), "--manifest-path", str(manifest), "--target-dir", str(target)]
     options = ["--release", *common]
     with report.step(f"{crate} release build") as run:
-        run(["cargo", "build", "--timings", *options], cwd=source, env=env)
+        shipped = [part for name in names for part in ("--bin", name)]  # each one optimises the whole program
+        run(["cargo", "build", "--timings", *options, *shipped], cwd=source, env=env)
     if crate == "tc":
         # Each of its harnesses would optimise the whole engine again. The suite tests the release executables.
         options = ["--profile", "edit", *common]
