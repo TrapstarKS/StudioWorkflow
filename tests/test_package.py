@@ -153,9 +153,12 @@ class LocalCiTest(unittest.TestCase):
             for name in names:
                 (target / "release" / local_ci.binaries.file_name(name)).write_bytes(b"built")
             with self.subTest(crate=crate), mock.patch.object(edit_cycle, "cargo_build", return_value=[]) as cargo:
-                local_ci.rust(report, crate, root, target, {}, names, 4)
+                local_ci.rust(report, crate, root, target, {"RUSTC_WRAPPER": "sccache"}, names, 4)
                 asked = [call.args[1] for call in cargo.call_args_list]
                 self.assertEqual([options[0] for options in asked], profiles)
+                # What ships never takes an object from a cache that other checkouts fill.
+                self.assertEqual([call.args[2].get("RUSTC_WRAPPER") for call in cargo.call_args_list],
+                                 ["", "sccache"][:len(profiles)])
                 self.assertEqual([options.count("--bin") for options in asked], [len(names), 0][:len(profiles)])
                 self.assertEqual(["--tests" in options for options in asked], [*[False] * (len(profiles) - 1), True])
                 self.assertEqual(report.data["rust"][crate]["passed"], 3)
@@ -208,7 +211,8 @@ class LocalCiTest(unittest.TestCase):
         output, contents = root / "linux-x64", iter((b"first", b"second", b"third"))
         self.enterContext(redirect_stdout(io.StringIO()))
 
-        def build(command, **_):
+        def build(command, env, **_):
+            self.assertEqual(env, {"RUSTC_WRAPPER": ""})
             output.mkdir()
             (output / "play_test").write_bytes(next(contents))
             return mock.Mock(returncode=0)
@@ -217,7 +221,7 @@ class LocalCiTest(unittest.TestCase):
             report = local_ci.Report(root / "results", commit, "tree", "9.8.7", True)
             with mock.patch.object(local_ci, "sources", side_effect=lambda _, crate: f"{crate} {code}"), \
                     mock.patch.object(local_ci.subprocess, "run", side_effect=build) as cargo:
-                local_ci.cross(report, "linux-x64", root, output, {})
+                local_ci.cross(report, "linux-x64", root, output, {"RUSTC_WRAPPER": "sccache"})
             self.assertEqual(report.data["cross"], {"linux-x64": {"play_test": local_ci.digest(output / "play_test")}})
             self.assertEqual((report.data["rust"], report.data["files"]), ({}, {}), "nobody ran it here")
             return cargo.call_count
@@ -299,7 +303,9 @@ class PackageTest(unittest.TestCase):
                         "C:\\Users\\Some One\\x".encode("utf-16-le")):
             with self.subTest(written=written):
                 self.assertTrue(package.personal(b"\0code\0" + written + b"\0", home))
-        self.assertFalse(package.personal(b"\0D:/build/ci/target/out/bindings.rs\0", home))
+        for written in (b"D:/build/ci/target/out/bindings.rs", b"https://example.com/users/someone/x", b"C:\\Users\\"):
+            self.assertFalse(package.personal(b"\0" + written + b"\0", home))
+        self.assertTrue(package.personal(rb"D:\Users\Another\checkout\ldo.cpp", home), "a shared cache brought it")
         built = self.root / "built"
         built.mkdir()
         (built / "tool").write_bytes(b"\0" + str(Path.home() / "ci").encode() + b"\0")

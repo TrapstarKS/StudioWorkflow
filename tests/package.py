@@ -61,8 +61,11 @@ def tested(commit, *, native=False):
 
 
 def personal(content, home=None):
-    """Whether these bytes name the home folder of whoever built them, in any of the ways a compiler writes it."""
+    """Whether these bytes name the home folder of whoever built them, in any of the ways a compiler writes it, or
+    a folder of any user of Windows."""
     home, content = str(home or Path.home()), content.lower()
+    if re.search(rb"[a-z]:[\\/]{1,2}users[\\/]{1,2}[^\\/\0]+[\\/]", content):
+        return True
     return any(name.lower().encode(encoding) in content for encoding in ("utf-8", "utf-16-le")
                for name in (home, home.replace("\\", "/"), home.replace("\\", "\\\\")))
 

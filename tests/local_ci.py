@@ -38,6 +38,8 @@ CRATES = ("tools", "core")
 # What the tests of a crate read outside its folder, besides the scripts that run them.
 INPUTS = {"tools": (), "core": ("studioworkflow",), "tc": ("tests/fixtures",)}
 # Scripts that build another system's executables here: SCRIPT --profile release OUTPUT. They cannot run here.
+# sccache can hand over an object built in another checkout, which names that folder. Nothing shipped comes from it.
+UNSHARED = {"RUSTC_WRAPPER": ""}
 CROSS = {"linux-x64": ["tc/linux/build.py"], "macos-arm64": ["tc/mac/build.py", "--target", "macos-arm64"],
          "macos-x64": ["tc/mac/build.py", "--target", "macos-x64"]}
 # Official builds that need no installer, used when this Windows machine lacks a version: (address, SHA-256).
@@ -239,7 +241,8 @@ def rust(report, crate, source, target, env, names, jobs):
         del builds[next(iter(builds))]
     for name, wanted in builds.items():
         with report.step(f"{crate} {name}") as run:
-            messages = edit_cycle.cargo_build("cargo", [*wanted, *options], env, source, run.stream)
+            messages = edit_cycle.cargo_build("cargo", [*wanted, *options],
+                                              {**env, **UNSHARED} if name == "release build" else env, source, run.stream)
         if name == "release build":
             found = {"key": key, "commit": report.data["commit"],
                      "files": {path.name: digest(path) for path in built.values()}}
@@ -262,7 +265,7 @@ def cross(report, target, source, output, env):
         shutil.rmtree(output, ignore_errors=True)
         with report.step(f"{target} build") as run:
             script, *options = CROSS[target]
-            run([sys.executable, script, "--profile", "release", *options, output], cwd=source, env=env)
+            run([sys.executable, script, "--profile", "release", *options, output], cwd=source, env={**env, **UNSHARED})
         found = {"key": key, "commit": report.data["commit"],
                  "files": {path.name: digest(path) for path in sorted(output.iterdir())}}
         report.keep(target, found)
