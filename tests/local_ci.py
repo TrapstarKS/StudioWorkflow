@@ -210,6 +210,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--commit", default="HEAD", help="what to test (default HEAD)")
     parser.add_argument("--engine", action="store_true", help="also build and test tc/")
+    parser.add_argument("--native", action="store_true", help="stop after the executables, for package.py --pin")
     parser.add_argument("--cross", action="append", default=[], choices=CROSS, metavar="TARGET",
                         help=f"also build, without running, {', '.join(CROSS)}")
     parser.add_argument("--python", action="append", help=f"version or path, repeatable (default {', '.join(PYTHONS)})")
@@ -246,12 +247,6 @@ def main(argv=None):
             native.update(rust(report, crate, source, WORK / "target" / crate, env, names, args.jobs))
         for name, path in native.items():
             env.update(dict.fromkeys(edit_cycle.variables(name), str(path)))
-        archive, = dist.glob("*.tar.gz")
-        env.update(STUDIOWORKFLOW_TEST_WHEEL=str(next(dist.glob("*.whl"))), STUDIOWORKFLOW_TEST_SDIST=str(archive))
-        if os.name == "nt":
-            env["PATH"] = str(fetch("lune", WORK / "downloads")) + os.pathsep + env["PATH"]
-        for wanted in args.python or PYTHONS:
-            suite(report, wanted, source, dist, env, native, args.jobs)
         for target in args.cross:
             output = WORK / "cross" / target
             shutil.rmtree(output, ignore_errors=True)
@@ -261,16 +256,23 @@ def main(argv=None):
                     env=dict(env, CARGO_TARGET_DIR=str(WORK / "target" / "cross")))
             report.data["cross"][target] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                                             for path in sorted(output.iterdir())}
-        report.data["passed"] = True
+        archive, = dist.glob("*.tar.gz")
+        env.update(STUDIOWORKFLOW_TEST_WHEEL=str(next(dist.glob("*.whl"))), STUDIOWORKFLOW_TEST_SDIST=str(archive))
+        if os.name == "nt":
+            env["PATH"] = str(fetch("lune", WORK / "downloads")) + os.pathsep + env["PATH"]
+        for wanted in () if args.native else args.python or PYTHONS:
+            suite(report, wanted, source, dist, env, native, args.jobs)
+        report.data["passed"] = not args.native
     except (Failed, OSError, subprocess.CalledProcessError, ValueError) as error:
         report.data["error"] = str(error)
         print(f"Stopped: {error}", file=sys.stderr)
     report.save()
     for name, found in report.data["python"].items():
         print(f"python {name}: {found['outcomes']}")
-    print(f"{'PASSED' if report.data['passed'] else 'FAILED'} {commit[:12]} in {report.data['seconds']:.0f}s, "
+    fine = report.data["passed"] or args.native and "error" not in report.data
+    print(f"{'PASSED' if fine else 'FAILED'} {commit[:12]} in {report.data['seconds']:.0f}s, "
           f"summary in {report.path}")
-    return 0 if report.data["passed"] else 1
+    return 0 if fine else 1
 
 
 if __name__ == "__main__":

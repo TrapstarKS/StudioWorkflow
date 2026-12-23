@@ -1,10 +1,11 @@
-"""Build the files of a release from a commit that tests/local_ci.py --engine passed, and stop before any upload.
+"""Build the files of a release from a commit that tests/local_ci.py passed, and stop before any upload.
 
-    python tests/package.py --legal DIR                         Windows only
-    python tests/package.py --legal DIR --untested linux-x64    with a package that this machine built and could not run
+    python tests/local_ci.py --engine --native       build and test the executables of the new version
+    python tests/package.py --legal DIR --pin        write their checksums into the checkout, to review and commit
+    python tests/local_ci.py --engine                test that commit completely
+    python tests/package.py --legal DIR              the files, in build/release/VERSION/public
 
-DIR holds the reviewed LICENSE and THIRD-PARTY-NOTICES.txt. The first run writes the checksums of the new version into
-studioworkflow/prebuilt.py: commit that, test the commit again and run this again. See docs/prebuilt.md."""
+DIR holds the reviewed LICENSE and THIRD-PARTY-NOTICES.txt. See CONTRIBUTING.md."""
 
 import argparse
 import hashlib
@@ -26,6 +27,7 @@ import prepare_prebuilt
 from studioworkflow import prebuilt
 
 PINS = ROOT / "studioworkflow" / "prebuilt.py"
+TEST_PINS = ROOT / "tests" / "test_binaries_140.py"
 NATIVE = ("tc", "tools", "core")
 
 
@@ -38,18 +40,20 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def tested(commit):
-    """The result of local_ci.py for exactly this commit."""
+def tested(commit, *, native=False):
+    """The result of local_ci.py for exactly this commit. `native` asks only for the executables, before their pins."""
     path = local_ci.WORK / "results" / f"{commit}.json"
-    command = "python tests/local_ci.py --engine"
+    command = "python tests/local_ci.py --engine" + (" --native" if native else "")
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise Refused(f"{commit[:12]} was never tested here. Run {command}") from None
-    if report["commit"] != commit or not report["passed"] or not all(step["passed"] for step in report["steps"]):
+    if report["commit"] != commit or not report["engine"] or set(report["rust"]) != set(NATIVE):
+        raise Refused(f"{commit[:12]} was tested without every executable. Run {command}")
+    if native:
+        return report
+    if not report["passed"] or not all(step["passed"] for step in report["steps"]):
         raise Refused(f"The tests of {commit[:12]} did not pass. Fix them and run {command}")
-    if not report["engine"]:
-        raise Refused(f"{commit[:12]} was tested without tc/. Run {command}")
     missing = set(local_ci.PYTHONS) - set(report["python"])
     if missing:
         raise Refused(f"{commit[:12]} was not tested on Python {', '.join(sorted(missing))}. Run {command}")
@@ -104,6 +108,22 @@ def pinned(text, manifests):
     return text
 
 
+def test_pinned(text, manifest):
+    """The suite keeps its own copy of the ZIP digest, so an edit to one file alone fails."""
+    for name, value in (("CURRENT_VERSION", manifest.version), ("CURRENT_ZIP_SHA256", manifest.sha256)):
+        text, count = re.subn(rf'(?m)^{name} = "[^"]*"$', f'{name} = "{value}"', text)
+        if count != 1:
+            raise Refused(f"{TEST_PINS.name} lost {name}")
+    return text
+
+
+def write(path, change):
+    """Keep the line endings of the checkout."""
+    text = path.read_bytes().decode("utf-8")
+    ending = "\r\n" if "\r\n" in text else "\n"
+    path.write_bytes(change(text.replace("\r\n", "\n")).replace("\n", ending).encode("utf-8"))
+
+
 def public_name(target):
     return "manifest.json" if target == "windows-x64" else f"manifest-{target}.json"
 
@@ -131,12 +151,14 @@ def build(report, legal, untested, core, output):
         manifests.append(manifest)
         shutil.copyfile(package / manifest.asset, public / manifest.asset)
         shutil.copyfile(package / "manifest.json", public / public_name(target))
-    for name, expected in report["files"].items():
-        if name.endswith((".whl", ".tar.gz")):
-            shutil.copyfile(local_ci.WORK / "dist" / name, public / name)
-            if digest(public / name) != expected:
-                raise Refused(f"{name} changed after its test. Run local_ci.py again")
     return manifests
+
+
+def distributions(report, public):
+    for name in (name for name in report["files"] if name.endswith((".whl", ".tar.gz"))):
+        shutil.copyfile(local_ci.WORK / "dist" / name, public / name)
+        if digest(public / name) != report["files"][name]:
+            raise Refused(f"{name} changed after its test. Run local_ci.py again")
 
 
 def check(output, public):
@@ -161,23 +183,28 @@ def main(argv=None):
     parser.add_argument("--legal", type=Path, required=True, help="folder with the reviewed LICENSE and notices")
     parser.add_argument("--untested", action="append", default=[], choices=prepare_prebuilt.TARGETS, metavar="TARGET",
                         help="include a package local_ci.py --cross built and nobody ran here, repeatable")
+    parser.add_argument("--pin", action="store_true", help="only write the checksums of the new version")
     parser.add_argument("--core", action="store_true", help="ship sw_core too")
     args = parser.parse_args(argv)
     try:
         if local_ci.git("status", "--porcelain"):
             raise Refused("Commit or remove the changes in this checkout first")
         commit = local_ci.git("rev-parse", "HEAD")
-        report = tested(commit)
+        report = tested(commit, native=args.pin)
         output = ROOT / "build" / "release" / report["version"]
         shutil.rmtree(output, ignore_errors=True)
         manifests = build(report, args.legal.resolve(), args.untested, args.core, output)
-        text = PINS.read_text(encoding="utf-8")
-        new = pinned(text, manifests)
-        if new != text and any(prebuilt.RELEASES.get((item.version, item.target)) != item for item in manifests):
-            PINS.write_text(new, encoding="utf-8")
-            print(f"Wrote the checksums of {report['version']} into {PINS.relative_to(ROOT)}.\n"
-                  "Review and commit it, run python tests/local_ci.py --engine and then this command again.")
-            return 3
+        if args.pin:
+            write(PINS, lambda text: pinned(text, manifests))
+            for manifest in (item for item in manifests if item.target == "windows-x64"):
+                write(TEST_PINS, lambda text: test_pinned(text, manifest))
+            print(f"The checksums of {report['version']} are in {PINS.name} and {TEST_PINS.name}. Review and commit them,\n"
+                  "then run python tests/local_ci.py --engine and this command without --pin.")
+            return 0
+        for manifest in manifests:
+            if prebuilt.RELEASES.get((manifest.version, manifest.target)) != manifest:
+                raise Refused(f"The {manifest.target} package is not the one pinned in {PINS.name}. Run this with --pin")
+        distributions(report, output / "public")
         public = output / "public"
         check(output, public)
         lines = [f"{digest(path)}  {path.name}\n" for path in sorted(public.iterdir())]

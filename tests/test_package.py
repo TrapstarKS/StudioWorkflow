@@ -89,22 +89,26 @@ class PackageTest(unittest.TestCase):
         self.enterContext(mock.patch.object(local_ci, "WORK", self.root))
         (self.root / "results").mkdir()
         self.report = {"commit": COMMIT, "passed": True, "engine": True, "steps": [{"name": "x", "passed": True}],
-                       "python": {"3.11": {}, "3.14": {}}, "version": "9.8.7"}
+                       "python": {"3.11": {}, "3.14": {}}, "version": "9.8.7", "rust": dict.fromkeys(package.NATIVE, {})}
 
-    def tested(self, **changes):
+    def tested(self, native=False, **changes):
         path = self.root / "results" / f"{COMMIT}.json"
         path.write_text(json.dumps({**self.report, **changes}), encoding="utf-8")
-        return package.tested(COMMIT)
+        return package.tested(COMMIT, native=native)
 
     def test_only_a_complete_pass_of_the_same_commit_can_be_packaged(self):
         with self.assertRaisesRegex(package.Refused, "never tested"):
             package.tested(COMMIT)
         self.assertEqual(self.tested()["version"], "9.8.7")
-        for changes, reason in (({"passed": False}, "did not pass"), ({"commit": "b" * 40}, "did not pass"),
+        for changes, reason in (({"passed": False}, "did not pass"), ({"commit": "b" * 40}, "without every"),
                                 ({"steps": [{"name": "x", "passed": False}]}, "did not pass"),
-                                ({"engine": False}, "without tc/"), ({"python": {"3.14": {}}}, "Python 3.11")):
+                                ({"engine": False}, "without every"), ({"python": {"3.14": {}}}, "Python 3.11")):
             with self.subTest(changes=changes), self.assertRaisesRegex(package.Refused, reason):
                 self.tested(**changes)
+        # The pins need the tested executables only: without pins the suite itself cannot pass.
+        self.assertEqual(self.tested(native=True, passed=False, python={})["version"], "9.8.7")
+        with self.assertRaisesRegex(package.Refused, "without every"):
+            self.tested(native=True, rust={"tools": {}, "core": {}})
 
     def test_only_the_tested_bytes_are_collected(self):
         built = self.root / "built"
@@ -139,6 +143,14 @@ class PackageTest(unittest.TestCase):
             found = module.RELEASES["9.8.7", item.target]
             self.assertEqual((found.sha256, found.files), (item.sha256, item.files))
         self.assertLessEqual(max(map(len, text.splitlines())), max(120, *map(len, before.splitlines())))
+
+    def test_the_suite_has_its_own_copy_of_the_windows_digest(self):
+        text = package.TEST_PINS.read_text(encoding="utf-8")
+        manifest = prebuilt.Manifest("9.8.7", "windows-x64", "7" * 64, {})
+        found = package.test_pinned(text, manifest)
+        self.assertIn(f'CURRENT_VERSION = "9.8.7"\nCURRENT_ZIP_SHA256 = "{"7" * 64}"', found)
+        with self.assertRaises(package.Refused):
+            package.test_pinned(text.replace("CURRENT_VERSION =", "VERSION ="), manifest)
 
     def test_a_dirty_checkout_or_an_untested_commit_makes_no_package(self):
         for status in (" M file", ""):
