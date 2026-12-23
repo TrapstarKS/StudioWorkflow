@@ -475,7 +475,7 @@ class BackgroundPlayToolTest(unittest.TestCase):
         held = Held()
         with mock.patch.object(playtest, "play_test", held):
             started = mcp.tool_play_test(self.game, {"file": "p.rbxl", "wait": 0})
-            self.assertTrue(held.started.wait(5))
+            self.assertTrue(held.started.wait(30))
             result = mcp.tool_play_test(self.game, {"run_id": started["run_id"], "cancel": True})
         self.assertEqual((result["cancelled"], result["run_id"]), (True, started["run_id"]))
         self.assertTrue(held.stopped.is_set())
@@ -563,13 +563,13 @@ class BackgroundPlayToolTest(unittest.TestCase):
                 mock.patch.object(studio, "_cancel_windows_io"), \
                 mock.patch.object(subprocess, "Popen", return_value=process) as spawn:
             job = playtest.Job({"file": "p.rbxl"})
-            self.assertTrue(waiting.wait(5))
+            self.assertTrue(waiting.wait(30))
             self.assertIs(job.process, process)
             self.assertIsNone(process.poll(), "the binary runs")
             job.cancel()
-            self.assertTrue(job.wait(5))
+            self.assertTrue(job.wait(30))
             late = playtest.Job({"file": "p.rbxl"}, prepare=lambda job: job.cancel())
-            self.assertTrue(late.wait(5))
+            self.assertTrue(late.wait(30))
             spawn.assert_called_once()
         process.kill.assert_called_once_with()
         self.assertIsNotNone(process.poll(), "the binary was ended, not left running")

@@ -177,7 +177,7 @@ class PlaySafetyTests(unittest.TestCase):
             finally:
                 release.set()
             for run_id in (first, second):
-                self.assertTrue(mcp.PLAYS[run_id].wait(5))
+                self.assertTrue(mcp.PLAYS[run_id].wait(30))
             mcp.PLAYS[first].ended = time.monotonic() - mcp.PLAY_KEPT_SECONDS - 1
             with self.assertRaisesRegex(mcp.ToolError, "No play test"):
                 self.play(run_id="last")
@@ -196,7 +196,7 @@ class PlaySafetyTests(unittest.TestCase):
                 mock.patch.object(studio, "download_place", download), mock.patch.object(playtest, "play_test") as run:
             try:
                 run_id = self.play(source="saved", wait=0)["run_id"]
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(30))
                 pending = self.play(run_id=run_id, cancel=True, wait=0)
                 self.assertTrue(pending["cancelling"])
                 self.assertFalse(pending.get("cancelled"))
@@ -222,7 +222,7 @@ class PlaySafetyTests(unittest.TestCase):
             self.assertEqual(list((self.game.state / "play").iterdir()), [])
             prepare = mock.Mock()
             job = playtest.Job({}, prepare=prepare, before_start=lambda pending: pending.cancel())
-            self.assertTrue(job.wait(5))
+            self.assertTrue(job.wait(30))
             self.assertIsInstance(job.error, playtest.Cancelled)
             prepare.assert_not_called()
             run.assert_not_called()

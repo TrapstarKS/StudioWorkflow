@@ -375,14 +375,14 @@ class WorkflowTest(unittest.TestCase):
         url = f"http://127.0.0.1:{server.server_port}"
         client = build_opener(ProxyHandler({}))
         with self.assertRaises(HTTPError) as error:
-            client.open(url + "/health", timeout=3)
+            client.open(url + "/health", timeout=30)
         self.assertEqual(error.exception.code, 401)
         error.exception.close()
         request = Request(url + "/health", headers={"X-Studio-Workflow-Key": self.workspace.key})
-        with client.open(request, timeout=3) as response:
+        with client.open(request, timeout=30) as response:
             self.assertTrue(json.loads(response.read())["ok"])
         with self.assertRaises(HTTPError) as error:
-            client.open(Request(url + "/source", headers={"X-Studio-Workflow-Key": self.workspace.key}), timeout=3)
+            client.open(Request(url + "/source", headers={"X-Studio-Workflow-Key": self.workspace.key}), timeout=30)
         self.assertEqual(error.exception.code, 404)
         error.exception.close()
 

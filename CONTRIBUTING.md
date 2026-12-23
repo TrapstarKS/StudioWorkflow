@@ -127,9 +127,10 @@ during a run counts as untested. `--changed --list` only shows what changed, and
 test that fails now and then.
 
 `tests/edit_cycle.py` builds the chosen executables with `--locked --profile edit -j 6` and runs the Python
-suites that use them. `--rust-tests` adds the crate's own tests, each in a process and temporary folder of its
-own. Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the optional Rust bridge,
-`play` for headless Play, `observer` for Team Create, `tc` for both private executables and `all` when unsure.
+suites that use them. `--rust-tests` adds the crate's own tests, in a few processes side by side, each with a
+temporary folder of its own. Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the
+optional Rust bridge, `play` for headless Play, `observer` for Team Create, `tc` for both private executables and
+`all` when unsure.
 GPU tests stay off. Keep a trusted `CARGO_TARGET_DIR` for this checkout (relative paths start at its root), or
 each crate's default `target`. Only the artifacts Cargo reports under `<target>/edit` reach Python, through
 absolute overrides. A missing or unexpected artifact stops the cycle.
@@ -149,12 +150,14 @@ To build `tc/` with a local engine checkout, keep a Cargo configuration outside 
 3. It installs that wheel for Python 3.11 and 3.14, compares it with the checkout and runs the whole suite on each with the built executables. The suites of a public executable may not skip. On Windows it downloads the pinned official Python and Lune builds it does not find.
 4. It writes `build/ci/results/<commit>.json` with the steps, counts, skips and the SHA-256 of every file it built.
 
+A stopped or failed run continues where it was: run the command again. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
+
 A pull request runs Linux only on GitHub, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
 - `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol`, `tests.test_core_supervisor` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
 - A new suite that skips without a public binary goes into `SUITES` of `tests/edit_cycle.py`. GitHub and `local_ci.py` refuse skips in those, and `tests.test_edit_cycle` checks the list.
-- A test waits for an event with a high limit, never for a fixed time. The limit is for a slow machine and no passing test reaches it. A test server gets `serve_forever` with a 0.02 s poll, because the default holds every shutdown for half a second.
+- A test waits for an event with a high limit, never for a fixed time. The limit is for a slow machine and no passing test reaches it. `python tests/run.py --stall 3` makes the clocks jump 3 s at a random moment of each test, as on a machine that stops for a moment: what fails there can fail on a busy computer. A test server gets `serve_forever` with a 0.02 s poll, because the default holds every shutdown for half a second.
 - The Luau fixtures need Lune (CI uses v0.10.5) and skip without it. In the lifecycle fixture, `readCost`, `onFrameYield` and `singleDelivery` drive the timing and queue scenarios.
 - The optional observer benchmarks `scan_cost` and `apply_cost` use mock sessions. Run only the requested benchmark in isolation with single-job Cargo and serial test threads. Do not replace a binary used by a running observer.
 - Never install a test plugin into a real Studio plugins folder, and never test against a real game. Use mocks, or a place made for the test.
@@ -179,7 +182,7 @@ Build the files of a release from a tested commit. Nothing is uploaded.
 ```sh
 python tests/local_ci.py --engine --native     # build and test the executables
 python tests/package.py --legal TEXTS --pin    # write their checksums, then review and commit them
-python tests/local_ci.py --engine              # test that commit completely
+python tests/local_ci.py --engine              # test that commit; an unchanged crate is not built again
 python tests/package.py --legal TEXTS          # build/release/<version>/public, with SHA256SUMS
 ```
 

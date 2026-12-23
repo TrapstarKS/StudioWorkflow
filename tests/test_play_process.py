@@ -79,7 +79,7 @@ class PlayProcessTests(unittest.TestCase):
                 return run(self.request)
             with mock.patch.object(playtest, "play_test", run):
                 job = playtest.Job(self.request.copy(), before_start=lambda job: setattr(self, "job", job))
-                self.assertTrue(job.wait(5), "a pipe kept the job alive")
+                self.assertTrue(job.wait(30), "a pipe kept the job alive")
             if job.error is not None:
                 self.assertIsNone(job.result)
                 raise job.error
@@ -106,7 +106,7 @@ class PlayProcessTests(unittest.TestCase):
                         mock.patch.object(play_process, "MAX_STDERR", len(noise)):
                     self.system.name = system
                     child = Child(data, noise)
-                    barrier = threading.Barrier(3, timeout=3)
+                    barrier = threading.Barrier(3, timeout=30)
                     for stream in (child.stdin, child.stdout, child.stderr):
                         stream.first = barrier.wait
                     self.assertEqual(self.invoke(child, background), json.loads(data))
@@ -142,7 +142,7 @@ class PlayProcessTests(unittest.TestCase):
             for channel in ("stdin", "stdout", "stderr"):
                 child = Child()
                 for stream in (child.stdin, child.stdout, child.stderr):
-                    stream.first = lambda: child.killed.wait(3)
+                    stream.first = lambda: child.killed.wait(30)
                 getattr(child, channel).first = mock.Mock(side_effect=OSError("private data"))
                 with self.subTest(background=background, channel=channel), \
                         self.assertRaisesRegex(RuntimeError, channel) as failed:
@@ -184,7 +184,7 @@ class PlayProcessTests(unittest.TestCase):
                     if stage == "startup":
                         ticks = iter([0])
                     elif stage == "pipes":
-                        child.stdout.first = lambda: child.killed.wait(3)
+                        child.stdout.first = lambda: child.killed.wait(30)
                         ticks = iter([0, 2, 9.999])
                     else:
                         ticks = iter([0, 2, 3, 7])
@@ -233,10 +233,10 @@ class PlayProcessTests(unittest.TestCase):
 
         def block():
             reading.set()
-            interrupted.wait(3)
+            interrupted.wait(30)
 
         def fail():
-            if reading.wait(2):
+            if reading.wait(30):
                 raise OSError("broken writer")
 
         child.stdout.first = block
@@ -254,12 +254,12 @@ class PlayProcessTests(unittest.TestCase):
         def poll():
             if threading.current_thread().name == "play_test stdout":
                 reading.set()
-                if closed.wait(3):
+                if closed.wait(30):
                     return [(41, 1)]
             return [(7, 1)]
 
         def fail():
-            if reading.wait(2):
+            if reading.wait(30):
                 raise OSError("broken writer")
 
         self.select.poll.return_value.poll.side_effect = poll

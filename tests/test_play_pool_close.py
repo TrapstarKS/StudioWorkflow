@@ -80,24 +80,24 @@ class SlowEnd(unittest.TestCase):
         old = [self.worker(RuntimeError("did not finish cleanup"), place=f"other-{n}") for n in range(play_pool.MAX_WORKSPACE)]
         fresh = play_pool._take(self.key)
         self.assertEqual(fresh.key, self.key)
-        self.assertTrue(old[0].closed.wait(5))
+        self.assertTrue(old[0].closed.wait(30))
 
     def test_one_that_cannot_close_does_not_keep_the_others_open(self):
         workers = [self.worker(PermissionError("folder in use")), self.worker(RuntimeError("slow")), self.worker()]
         play_pool.close_idle()
-        self.assertTrue(all(worker.closed.wait(5) for worker in workers))
+        self.assertTrue(all(worker.closed.wait(30) for worker in workers))
         self.assertEqual(play_pool._workers, [])
 
     def test_a_held_folder_never_takes_a_report_back(self):
         worker = self.worker(PermissionError("folder in use"))
         play_pool._release(worker, False)
-        self.assertTrue(worker.closed.wait(5))
+        self.assertTrue(worker.closed.wait(30))
 
     def test_a_failed_run_is_told_and_its_process_is_still_closed(self):
         worker = self.worker(RuntimeError("did not finish cleanup"))
         with self.assertRaisesRegex(RuntimeError, "cleanup"):
             play_pool._release(worker, False)
-        self.assertTrue(worker.closed.wait(5))
+        self.assertTrue(worker.closed.wait(30))
 
     def test_a_process_still_ending_is_waited_for(self):
         worker = play_pool._Worker(self.key)

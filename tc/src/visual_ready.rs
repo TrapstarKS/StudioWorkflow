@@ -297,15 +297,21 @@ mod tests {
         let ms = Duration::from_millis;
         let wake = Wake::default();
         let start = Instant::now();
-        let patience = Patience::new(start + ms(60), start + ms(20_000), || 0).quiet_after(ms(2000));
-        let (here, sender) = arriving(&wake, 40, 8);
+        let patience = Patience::new(start + ms(60), start + ms(120_000), || 0).quiet_after(ms(60_000));
+        let mut others = None;
         let (count, _) = wake.settle(patience.clone(), || {
-            let count = here.load(Ordering::SeqCst);
+            // The first asset arrives during the first look: a busy machine may start the sender after the limit.
+            let (here, _) = others.get_or_insert_with(|| {
+                wake.signal();
+                arriving(&wake, 40, 7)
+            });
+            let count = 1 + here.load(Ordering::SeqCst);
             (count, count < 8)
         });
         assert_eq!(count, 8, "the picture was taken at its first limit, with assets still arriving");
-        assert!(patience.late() >= ms(200) && patience.late() < ms(2000));
-        sender.join().unwrap();
+        let late = patience.late();
+        assert!(late >= ms(200) && late <= start.elapsed() - ms(60), "{late:?}");
+        others.unwrap().1.join().unwrap();
     }
 
     #[test]

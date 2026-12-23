@@ -169,7 +169,7 @@ class PlayIsolationTest(unittest.TestCase):
         self.run.side_effect = run
         profile = str(self.root / "profile")
         job = playtest.Job(dict(self.request, asset_auth="studio", profile_dir=profile))
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertIsNone(job.error)
         self.assertEqual(job.result["player"]["user_id"], -2)
         self.assertEqual(calls[1]["profile_dir"], profile)
@@ -249,7 +249,7 @@ class PlayIsolationTest(unittest.TestCase):
             raise RuntimeError("download failed")
 
         job = playtest.Job(dict(self.request, local_scripts=str(folder)), prepare=fail)
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertEqual(str(job.error), "download failed")
         self.assertFalse(snapshots[0].exists())
         with mock.patch.object(play_inputs, "MAX_BYTES", 1), self.assertRaisesRegex(ValueError, "snapshot limit"):

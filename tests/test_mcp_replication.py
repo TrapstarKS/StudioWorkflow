@@ -26,6 +26,8 @@ class IsolatedPlayTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(mcp.PLAYS, clear=True))
         self.enterContext(mock.patch.object(mcp, "PLAY_TOPICS", set()))
         self.enterContext(mock.patch.object(mcp, "CALLS", mcp.Calls()))
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("STUDIOWORKFLOW_PLAY_TEST", None)  # an executable chosen there wins over the workspace's
         self.workspace = self.enterContext(mock.patch.object(playtest, "workspace_binary", return_value=self.root / "custom"))
         self.binary = self.enterContext(mock.patch.object(playtest, "play_binary", return_value=self.root / "play_test"))
         self.enterContext(mock.patch.object(playtest, "studio_folder", return_value=None))

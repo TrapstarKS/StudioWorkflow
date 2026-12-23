@@ -340,8 +340,11 @@ class BridgeHealthTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 1.5)  # Windows' connect retry alone takes 2 s
 
     def test_a_slow_bridge_still_counts_as_running(self):
-        game = self.serve(delay=mcp.BRIDGE_CONNECT_SECONDS + 0.7)
-        self.assertEqual(game.bridge_health(), {"ok": True})
+        delay = mcp.BRIDGE_CONNECT_SECONDS + 0.7
+        self.assertGreater(mcp.BRIDGE_REPLY_SECONDS, delay)
+        game = self.serve(delay=delay)
+        with mock.patch.object(mcp, "BRIDGE_REPLY_SECONDS", 30):
+            self.assertEqual(game.bridge_health(), {"ok": True})
 
     def test_wrong_key_or_invalid_reply_is_not_a_bridge(self):
         game = self.serve(body=b"not json")

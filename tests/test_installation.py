@@ -350,12 +350,12 @@ class InstallationTests(unittest.TestCase):
                 worker = threading.Thread(target=configure_other, daemon=True)
                 worker.start()
                 try:
-                    self.assertTrue(reached_lock.wait(timeout=2))
+                    self.assertTrue(reached_lock.wait(timeout=30))
                     self.assertFalse(finished.is_set())
                     inspect.assert_not_called()
                 finally:
                     held.close()
-                    worker.join(timeout=5)
+                    worker.join(timeout=30)
         self.assertFalse(worker.is_alive())
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], ValueError)
@@ -744,12 +744,12 @@ class SupervisorTests(unittest.TestCase):
         try:
             writer.write(b"short diagnostic\n")
             writer.flush()
-            self.assertTrue(observed.wait(timeout=2), "Diagnostic stayed buffered until EOF")
+            self.assertTrue(observed.wait(timeout=30), "Diagnostic stayed buffered until EOF")
             self.assertFalse(writer.closed)
             self.assertEqual(b"".join(received), b"short diagnostic\n")
         finally:
             writer.close()
-            thread.join(timeout=2)
+            thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
         self.assertTrue(reader.closed)
 

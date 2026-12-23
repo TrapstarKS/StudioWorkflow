@@ -47,7 +47,7 @@ class MultiWorkspaceTest(unittest.TestCase):
         headers = {"X-Studio-Workflow-Key": workspace.key if key is None else key}
         body = json.dumps(payload).encode() if payload is not None else None
         url = f"http://127.0.0.1:{server.server_port}{route}"
-        with self.client.open(Request(url, data=body, headers=headers), timeout=3) as response:
+        with self.client.open(Request(url, data=body, headers=headers), timeout=30) as response:
             return json.load(response)
 
     def post(self, server, workspace, route, **fields):

@@ -6,9 +6,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+from threading import Timer
 from time import monotonic
 import tomllib
 
@@ -20,7 +22,7 @@ from studioworkflow import binaries
 
 
 JOBS = "6"  # compiler jobs, and Rust tests at the same time
-TEST_SECONDS = 180
+TEST_SECONDS = 180  # for one process of Rust tests
 SCOPES = {
     "python": (),
     "syntax": ("luau_check",),
@@ -51,13 +53,33 @@ def stage(label):
         print(f"{label} elapsed {monotonic() - start:.2f}s", flush=True)
 
 
-def artifacts(lines, manifest, folder, names):
+def cargo_build(cargo, options, env, folder, log=None):
+    """Cargo's messages. One command builds everything a profile needs: an antivirus may delete a build script that
+    just ran, and the next command would then compile again all that depends on it."""
+    command = [cargo, "build", *map(str, options), "--message-format=json-render-diagnostics"]
+    if log:
+        log.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
+        log.flush()
+    with subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=log) as process:
+        messages = [json.loads(line) for line in process.stdout]
+        if process.wait():
+            raise RuntimeError("Cargo build failed")
+    if not all(isinstance(message, dict) for message in messages):
+        raise RuntimeError("Invalid Cargo output")
+    return messages
+
+
+def harnesses(messages, names=None):
+    """[(target name, executable)] of the test harnesses, in Cargo's order: the library's and those of `names`."""
+    return [(item["target"]["name"], item["executable"]) for item in messages
+            if item.get("reason") == "compiler-artifact" and item["profile"]["test"] and item.get("executable")
+            and (names is None or item["target"]["name"] in names or item["target"]["kind"] != ["bin"])]
+
+
+def artifacts(messages, manifest, folder, names):
     selected = {}
-    for line in lines:
-        msg = json.loads(line)
-        if not isinstance(msg, dict):
-            raise RuntimeError("Invalid Cargo output")
-        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
+    for msg in messages:
+        if msg.get("reason") != "compiler-artifact" or msg["profile"]["test"] or not msg.get("executable"):
             continue
         target = msg["target"]
         name = target["name"]
@@ -105,37 +127,26 @@ def build(crate, names, env, rust_tests, config=None):
     for name in names:
         options.extend(["--bin", name])
 
+    if rust_tests:
+        options.append("--tests")
+
     with stage(f"{crate} build ({cache})"):
-        command = [cargo, "build", *options, "--message-format=json-render-diagnostics"]
-        with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE) as process:
-            selected = artifacts(process.stdout, manifest, folder, names)
-            if process.wait():
-                raise RuntimeError(f"Cargo build failed for {crate}")
+        messages = cargo_build(cargo, options, env, ROOT)
+        selected = artifacts(messages, manifest, folder, names)
         for name, (_, fresh) in selected.items():
             print(name, "fresh" if fresh else "compiled", flush=True)
     if rust_tests:
-        library = ["--lib"] if (manifest.parent / "src" / "lib.rs").is_file() else []
-        with stage(f"{crate} Rust tests build"):
-            harnesses = compile_tests([cargo, "test", "--no-run", *options, *library], env)
         with stage(f"{crate} Rust tests"):
-            run_rust_tests(harnesses, manifest.parent, env)
+            run_rust_tests(harnesses(messages, names), manifest.parent, env)
     return {variable: str(path) for name, (path, _) in selected.items() for variable in variables(name)}
 
 
-def compile_tests(command, env):
-    """[(target name, executable)] of the test harnesses, in Cargo's order."""
-    done = subprocess.run([*command, "--message-format=json-render-diagnostics"], cwd=ROOT, env=env,
-                          stdout=subprocess.PIPE, check=True)
-    found = [json.loads(line) for line in done.stdout.splitlines()]
-    return [(item["target"]["name"], item["executable"]) for item in found
-            if item.get("reason") == "compiler-artifact" and item["profile"]["test"] and item.get("executable")]
-
-
-def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
-    """Every test in a process and temporary folder of its own, so they can run side by side."""
+def run_rust_tests(built, folder, env, jobs=int(JOBS)):
+    """Every harness in a few processes side by side, each with a temporary folder of its own. Inside one the tests run
+    in order, as Cargo runs them: a process for each test costs more than most of the tests."""
     env = dict(env, CARGO_MANIFEST_DIR=str(folder))
-    waiting, ignored = [], 0
-    for target, executable in harnesses:
+    found, ignored = [], 0
+    for target, executable in built:
         def names(*options):
             listed = subprocess.run([executable, "--list", "--format", "terse", *options], cwd=folder, env=env,
                                     capture_output=True, text=True, encoding="utf-8", check=True).stdout
@@ -143,37 +154,60 @@ def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
 
         left_out = set(names("--ignored"))
         ignored += len(left_out)
-        waiting += [(target, executable, name) for name in names() if name not in left_out]
-    if not waiting:
+        found.append((target, executable, [name for name in names() if name not in left_out]))
+    total = sum(len(tests) for _, _, tests in found)
+    if not total:
         raise RuntimeError("Cargo built no Rust test")
+    size = min(100, -(-total // (jobs * 8)))  # a Windows command line holds 32,767 characters
+    # Neighbours stay together, as in Cargo's own run: what one kind of test leaves behind can slow another kind.
+    batches = [(target, executable, tests[start:start + size]) for target, executable, tests in found
+               for start in range(0, len(tests), size)]
 
-    def run(job):
-        target, executable, name = job
-        start = monotonic()
+    def run(target, executable, tests):
+        """(seconds of each test, output of each failure)"""
+        times, output, last = [], [], monotonic()
         with tempfile.TemporaryDirectory(prefix="swr", ignore_cleanup_errors=True) as scratch:
-            try:
-                done = subprocess.run([executable, name, "--exact", "--test-threads=1"], cwd=folder,
-                                      env={**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)},
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      timeout=TEST_SECONDS)
-                output, passed = done.stdout, done.returncode == 0 and b"ok. 1 passed; 0 failed" in done.stdout
-            except subprocess.TimeoutExpired as error:
-                output, passed = (error.stdout or b"") + f"\nStopped after {TEST_SECONDS}s".encode(), False
-        return f"{target}::{name}", passed, monotonic() - start, output
+            process = subprocess.Popen([executable, "--exact", "--test-threads=1", *tests], cwd=folder,
+                                       env={**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)},
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            limit = Timer(TEST_SECONDS, process.kill)
+            limit.start()
+            for line in process.stdout:
+                line = line.decode("utf-8", "replace")
+                output.append(line)
+                if done := re.match(r"test (\S+)(?: - should panic)? \.\.\. ", line):
+                    times.append((monotonic() - last, f"{target}::{done[1]}"))
+                    last = monotonic()
+            code = process.wait()
+            limit.cancel()
+        text = "".join(output)
+        results = re.findall(r"(?m)^test result: \w+\. (\d+) passed; (\d+) failed; 0 ignored", text)
+        if code == 0 and results == [(str(len(tests)), "0")]:
+            return times, {}
+        failed = set(re.findall(r"(?m)^    (\S+)$", text.rpartition("\nfailures:\n")[2])) & set(tests)
+        if len(results) == 1 and failed and int(results[0][0]) + len(failed) == len(tests):
+            return times, {f"{target}::{name}": text for name in failed}
+        if len(tests) == 1:
+            return times, {f"{target}::{tests[0]}": f"{text}\nEnded with code {code}"}
+        # A crash or the time limit took the whole batch. Alone, each test says which one it was.
+        alone = [run(target, executable, [name]) for name in tests]
+        failures = {name: said for _, broken in alone for name, said in broken.items()}
+        return ([item for seconds, _ in alone for item in seconds],
+                failures or {f"{target}::{tests[0]} and {len(tests) - 1} more, only together": text})
 
-    failed, times = [], []
+    times, failures = [], {}
     with ThreadPoolExecutor(jobs) as pool:
-        for name, passed, seconds, output in pool.map(run, waiting):
-            times.append((seconds, name))
-            if not passed:
-                failed.append(name)
-                print(f"\nFAILED: {name}\n{output.decode('utf-8', 'replace')[-6000:]}", flush=True)
+        for seconds, broken in pool.map(lambda batch: run(*batch), batches):
+            times += seconds
+            failures.update(broken)
+            for name, text in broken.items():
+                print(f"\nFAILED: {name}\n{text[-6000:]}", flush=True)
     for seconds, name in sorted(times, reverse=True)[:5]:
         print(f"{seconds:7.2f}s {name}")
-    print(f"test result: {len(waiting) - len(failed)} passed; {len(failed)} failed; {ignored} ignored", flush=True)
-    if failed:
-        raise RuntimeError("Failed Rust tests: " + ", ".join(failed))
-    return len(waiting), ignored
+    print(f"test result: {total - len(failures)} passed; {len(failures)} failed; {ignored} ignored", flush=True)
+    if failures:
+        raise RuntimeError("Failed Rust tests: " + ", ".join(sorted(failures)))
+    return total, ignored
 
 
 def variables(name):
@@ -235,4 +269,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    for output in (sys.stdout, sys.stderr):
+        output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
     sys.exit(main())

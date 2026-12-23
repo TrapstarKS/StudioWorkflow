@@ -12,12 +12,14 @@ import json
 import os
 from pathlib import Path
 import queue
+import random
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from time import monotonic, perf_counter
 import traceback
 import unittest
@@ -55,6 +57,8 @@ class Result(unittest.TestResult):
         faulthandler.dump_traceback_later(LIMIT, exit=True)
         self.running = self.worker.names[id(test)]
         self.outcome, self.detail, self.started = "passed", [], perf_counter()
+        if self.worker.stall:
+            self.worker.stall.begin()
         self.worker.answer(starting=self.running)
 
     def stopTest(self, test):
@@ -120,6 +124,25 @@ class Unsynced(sqlite3.Connection):
         return super().execute("SELECT ?", (self.level,))
 
 
+class Stall:
+    """Clocks that jump ahead once in each test, as they do for a process on a machine that stopped for some seconds."""
+
+    def __init__(self, seconds):
+        self.seconds, self.ahead, self.at, self.within = seconds, 0, None, GUESS
+        for name in ("time", "monotonic"):
+            setattr(time, name, self.over(getattr(time, name)))
+
+    def over(self, clock):
+        def now():
+            if self.at is not None and perf_counter() >= self.at:
+                self.ahead, self.at = self.seconds, None
+            return clock() + self.ahead
+        return now
+
+    def begin(self):
+        self.ahead, self.at = 0, perf_counter() + random.random() * self.within
+
+
 def skip_disk_waits():
     connect = sqlite3.connect
     sqlite3.connect = lambda *arguments, **keywords: connect(*arguments, **{"factory": Unsynced, **keywords})
@@ -129,7 +152,8 @@ def skip_disk_waits():
 class Worker:
     """The child side. Jobs and answers use private copies of stdin and stdout, so a test can print or start a child."""
 
-    def __init__(self):
+    def __init__(self, stall=0):
+        self.stall = Stall(stall) if stall else None  # before any module under test takes a clock
         self.jobs = os.fdopen(os.dup(0), "r", encoding="utf-8")
         self.answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
         self.lock = threading.Lock()
@@ -184,6 +208,8 @@ class Worker:
                 self.answer(module=job["module"], groups=groups, entered=self.recorder.seen()[0])
             else:
                 self.names.clear()
+                if self.stall:
+                    self.stall.within = job["seconds"]
                 tests = [self.fresh(name) for name in job["tests"]]
                 self.recorder.begin()
                 unittest.TestSuite(tests)(Result(self, job["tests"]))
@@ -201,7 +227,7 @@ def environment():
 class Child:
     """The parent side of one worker, with its own temporary folder and log."""
 
-    def __init__(self, number, folder, events):
+    def __init__(self, number, folder, events, stall):
         self.number, self.events = number, events
         self.folder = folder / f"w{number}"
         self.folder.mkdir()
@@ -210,7 +236,8 @@ class Child:
         env = {**environment(), **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.folder))}
         with self.log.open("wb") as log:
             self.process = subprocess.Popen([sys.executable, *(["-X", "utf8"] if sys.flags.utf8_mode else []),
-                                             str(Path(__file__).resolve()), "--worker"], cwd=ROOT, env=env,
+                                             str(Path(__file__).resolve()), "--worker", "--stall", str(stall)],
+                                            cwd=ROOT, env=env,
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -242,14 +269,14 @@ class Child:
 
 
 class Run:
-    def __init__(self, workers, folder, memory, repeat=1):
-        self.workers, self.folder, self.memory, self.repeat = workers, folder, memory, repeat
+    def __init__(self, workers, folder, memory, repeat=1, stall=0):
+        self.workers, self.folder, self.memory, self.repeat, self.stall = workers, folder, memory, repeat, stall
         self.events, self.children, self.started = queue.Queue(), [], 0
         self.results, self.listed, self.eager = {}, {}, {}
         self.runs, self.failures = Counter(), []
 
     def spawn(self):
-        self.children.append(Child(self.started, self.folder, self.events))
+        self.children.append(Child(self.started, self.folder, self.events, self.stall))
         self.started += 1
 
     def list_modules(self, modules):
@@ -281,7 +308,12 @@ class Run:
             else:
                 self._finished(child, message)
 
-        self._loop(lambda child: {"tests": jobs.popleft()} if jobs else None, answered)
+        def job(child):
+            if jobs:
+                ids = jobs.popleft()
+                return {"tests": ids, "seconds": seconds(ids) / len(ids)}
+
+        self._loop(job, answered)
         for name in {name for ids in groups for name in ids} - self.results.keys():
             self.failures.append(name)
             print(f"\nNO ANSWER: {name}", flush=True)
@@ -371,13 +403,16 @@ def main(argv=None):
     parser.add_argument("--slowest", type=int, default=0, metavar="N", help="show the N slowest tests")
     parser.add_argument("--report", type=Path, help="write the result of every test to this JSON file")
     parser.add_argument("--memory", type=Path, help="keep times and what each test touches here, not in build/")
+    parser.add_argument("--stall", type=float, default=0, metavar="SECONDS",
+                        help="the clocks jump this far at a random moment of each test, to find those that a busy "
+                             "machine can fail")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.worker:
         if not sys.warnoptions:
             warnings.simplefilter("default")
         skip_disk_waits()
-        Worker().run()
+        Worker(args.stall).run()
         return 0
     if args.names and args.changed:
         parser.error("choose --changed or names")
@@ -385,7 +420,7 @@ def main(argv=None):
     began = monotonic()
     tree, memory = impact.Tree(), impact.Memory(args.memory)
     folder = Path(tempfile.mkdtemp(prefix="swt")).resolve()
-    run = Run(max(1, args.jobs), folder, memory, repeat=args.repeat)
+    run = Run(max(1, args.jobs), folder, memory, repeat=args.repeat, stall=args.stall)
     try:
         if args.changed and memory.tests:
             stale, relist, changed = memory.stale(tree)
@@ -406,7 +441,7 @@ def main(argv=None):
                 groups = keep(groups, select(groups, args.names))
         run.tests(groups)
         run.close()
-        if impact.Recorder.available:
+        if impact.Recorder.available and not args.stall:
             memory.save(tree, run.results, run.eager, run.listed)
     finally:
         for child in run.children:
@@ -444,4 +479,6 @@ def summary(args, run, elapsed):
 
 
 if __name__ == "__main__":
+    for output in (sys.stdout, sys.stderr):
+        output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
     sys.exit(main())
