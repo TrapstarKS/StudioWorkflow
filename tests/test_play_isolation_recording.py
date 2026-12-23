@@ -618,6 +618,7 @@ class Recording(unittest.TestCase):
         candidate.write_bytes(b"fixture")
         candidate.chmod(0o700)
         with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(("", ".", "tools", str(self.root)))}):
+            os.environ.pop("STUDIOWORKFLOW_FFMPEG", None)  # a machine may name its own, which ends the search
             self.assertIsNone(find_media(self.root, "ffmpeg"))
             self.assertIsNone(find_media(self.root, "ffprobe", candidate))
         self.run.assert_not_called()

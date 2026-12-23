@@ -125,10 +125,11 @@ WINDOWS_172 = Manifest("1.7.2", "windows-x64",
                            "rbx_query.exe": "a3179913f8e7b87e4127c1f1d4b7e2a61efe18914774235f72954b71a89d2718",
                            "studioworkflow-tc.exe": "0f9e56c74c98eaac32e4ac3993225cde5e4fdf1d22c328aa382ee994cf941c46",
                        })
-# A new version adds its reviewed manifest here after the final build. Until then its Windows setup stops.
+# tests/package.py adds the manifests of a new version here after its final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
             WINDOWS_170, WINDOWS_171, WINDOWS_172)
-RELEASES = {(release.version, release.target): release for release in _WINDOWS}
+_PORTABLE = ()
+RELEASES = {(release.version, release.target): release for release in (*_WINDOWS, *_PORTABLE)}
 
 
 def host_target():

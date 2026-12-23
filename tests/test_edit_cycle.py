@@ -27,8 +27,7 @@ class SuiteListTest(unittest.TestCase):
         tests = SCRIPT.parent
         needed = {path.stem for path in tests.glob("test_*.py") if skips.search(path.read_text(encoding="utf-8"))}
         self.assertIn("test_core_supervisor", needed)
-        workflow = (tests.parent / ".github/workflows/test.yml").read_text(encoding="utf-8")
-        self.assertEqual(set(re.findall(r'"(test_\w+)\.py"', workflow)), needed)
+        # check_native.py refuses skips in these, on GitHub and in local_ci.py.
         self.assertEqual({suite for name in ("luau_check", "rbx_query", "sw_core") for suite in edit.SUITES[name]}, needed)
 
 
@@ -45,8 +44,13 @@ class EditCycleTest(unittest.TestCase):
         self.process = self.popen.return_value.__enter__.return_value
         self.process.wait.return_value = 0
         self.run_child = self.enterContext(mock.patch.object(edit.subprocess, "run"))
+        self.run_child.return_value.stdout = b""
+        self.rust = self.enterContext(mock.patch.object(edit, "run_rust_tests"))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(redirect_stderr(io.StringIO()))
+
+    def python(self, *suites):
+        return [str(self.root / "tests" / "run.py"), *suites]
 
     def artifact(self, name, fresh=True):
         crate = edit.binaries.CRATES[name]
@@ -61,11 +65,11 @@ class EditCycleTest(unittest.TestCase):
         self.cargo.assert_not_called()
         self.popen.assert_not_called()
         command = self.run_child.call_args
-        self.assertEqual(command.args[0][1:], ["-m", "unittest", "test_protocol_integration"])
+        self.assertEqual(command.args[0][1:], self.python("test_protocol_integration"))
         self.assertTrue(set(edit.binaries.OVERRIDES.values()).isdisjoint(command.kwargs["env"]))
         self.assertIn("Partial", self.output.getvalue())
 
-    def test_tc_uses_both_cargo_outputs_only_in_python_and_runs_serially(self):
+    def test_tc_uses_both_cargo_outputs_only_in_python(self):
         play = self.artifact("play_test")
         observer = self.artifact("studioworkflow-tc", False)
         self.process.stdout = [json.dumps(play), json.dumps(observer)]
@@ -78,12 +82,14 @@ class EditCycleTest(unittest.TestCase):
                 self.assertEqual(env[key], "1")
             self.assertEqual(env["SW_TEST_GPU"], "0")
         for call in (self.popen.call_args, rust):
-            args = call.args[0]
+            args = [part for part in call.args[0] if part != "--no-run"]
             self.assertEqual(args[2:7], ["--profile", "edit", "--locked", "-j", "6"])
             self.assertEqual(args[args.index("--target-dir") + 1], str(self.root / "shared target"))
             self.assertNotIn("--release", args)
             self.assertNotIn("STUDIOWORKFLOW_TC", call.kwargs["env"])
-        self.assertEqual(rust.args[0][-2:], ["--", "--test-threads=1"])
+        self.assertEqual(rust.args[0][1:3], ["test", "--no-run"])
+        self.assertNotIn("STUDIOWORKFLOW_TC", self.rust.call_args.args[2])
+        self.assertEqual(self.rust.call_args.args[1], self.root / "tc")
         self.assertEqual(python.kwargs["env"]["STUDIOWORKFLOW_PLAY_TEST"], play["executable"])
         self.assertEqual(python.kwargs["env"]["STUDIOWORKFLOW_TC"], observer["executable"])
         self.assertEqual(os.environ["STUDIOWORKFLOW_TC"], "old")
@@ -100,8 +106,8 @@ class EditCycleTest(unittest.TestCase):
         for key in ("SW_CORE_TEST_BINARY", "STUDIOWORKFLOW_CORE"):
             self.assertNotIn(key, cargo.kwargs["env"])
             self.assertEqual(python.kwargs["env"][key], core["executable"])
-        self.assertEqual(python.args[0][1:], ["-m", "unittest", "test_protocol_integration", "test_core_protocol",
-                                              "test_core_supervisor"])
+        self.assertEqual(python.args[0][1:], self.python("test_protocol_integration", "test_core_protocol",
+                                                         "test_core_supervisor"))
 
     def test_rust_tests_include_the_library_of_a_crate_that_has_one(self):
         source = self.root / "tc" / "src"
@@ -206,9 +212,64 @@ class EditCycleTest(unittest.TestCase):
         self.assertEqual(edit.main(["play"]), 1)
         self.run_child.assert_not_called()
 
+    def test_failed_rust_tests_stop_the_cycle_before_python(self):
+        self.process.stdout = [json.dumps(self.artifact("rbx_query"))]
+        self.rust.side_effect = RuntimeError("Failed Rust tests: query::one")
+        self.assertEqual(edit.main(["query", "--rust-tests"]), 1)
+        self.run_child.assert_called_once()
+
     def test_budget_and_failure_are_independent(self):
         self.run_child.side_effect = edit.subprocess.CalledProcessError(1, "unittest")
         with mock.patch.object(edit, "monotonic", side_effect=[0, 1, 601, 602]):
             self.assertEqual(edit.main(["python"]), 1)
         self.assertIn("elapsed 600.00s", self.output.getvalue())
         self.assertIn("incomplete, total 602.00s, exceeded 600s", self.output.getvalue())
+
+
+class RustTestsTest(unittest.TestCase):
+    """The harness of a crate, with answers in the words of Rust's own test runner."""
+
+    def setUp(self):
+        self.names = {"lib": ["a::one", "b::two", "b::slow"], "tool": ["a::one"]}
+        self.answers = {}
+        self.calls = []
+        self.enterContext(mock.patch.object(edit.subprocess, "run", self.child))
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+
+    def child(self, command, *, env, **options):
+        executable, first, *rest = command
+        if first == "--list":
+            names = ["b::slow"] if "--ignored" in rest and executable == "lib" else \
+                [] if "--ignored" in rest else self.names[executable]
+            return mock.Mock(stdout="".join(f"{name}: test\n" for name in names))
+        self.assertTrue(Path(env["TEMP"]).is_dir())
+        self.calls.append((executable, first, env["TEMP"], tuple(rest)))
+        answer = self.answers.get((executable, first), (0, b"test result: ok. 1 passed; 0 failed; 0 ignored"))
+        if isinstance(answer, Exception):
+            raise answer
+        return mock.Mock(returncode=answer[0], stdout=answer[1])
+
+    def run_all(self):
+        return edit.run_rust_tests([("lib", "lib"), ("tool", "tool")], Path("crate"), {})
+
+    def test_every_test_runs_alone_and_ignored_ones_stay_out(self):
+        self.assertEqual(self.run_all(), (3, 1))
+        self.assertEqual({call[:2] for call in self.calls}, {("lib", "a::one"), ("lib", "b::two"), ("tool", "a::one")})
+        self.assertEqual(len({call[2] for call in self.calls}), 3)
+        self.assertEqual({call[3] for call in self.calls}, {("--exact", "--test-threads=1")})
+        self.assertIn("3 passed; 0 failed; 1 ignored", self.output.getvalue())
+
+    def test_a_failure_a_limit_and_a_test_that_did_not_run_are_all_failures(self):
+        self.answers = {("lib", "a::one"): (101, b"panicked at one"),
+                        ("lib", "b::two"): edit.subprocess.TimeoutExpired("lib", 1, output=b"half"),
+                        ("tool", "a::one"): (0, b"test result: ok. 0 passed; 0 failed; 1 filtered out")}
+        with self.assertRaisesRegex(RuntimeError, "lib::a::one, lib::b::two, tool::a::one"):
+            self.run_all()
+        self.assertIn("panicked at one", self.output.getvalue())
+        self.assertIn("half\nStopped after", self.output.getvalue())
+
+    def test_a_harness_without_tests_is_not_a_pass(self):
+        self.names = {"lib": [], "tool": []}
+        self.names["lib"] = ["b::slow"]
+        with self.assertRaisesRegex(RuntimeError, "no Rust test"):
+            self.run_all()
