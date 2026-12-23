@@ -337,6 +337,7 @@ class PlayTreeTest(unittest.TestCase):
         self.spawn = self.enterContext(mock.patch.object(subprocess, "Popen", return_value=child))
         self.system = self.enterContext(mock.patch.object(play_process, "os"))
         self.attach = self.enterContext(mock.patch.object(play_process, "_windows_job"))
+        self.guard = self.enterContext(mock.patch.object(play_process, "_guard"))
 
     def invoke(self):
         return play_process.run(["play_test"], input="{}", timeout=0, env={"TMPDIR": "private"}, creationflags=0)
@@ -348,6 +349,7 @@ class PlayTreeTest(unittest.TestCase):
         self.assertTrue(self.spawn.call_args.kwargs["start_new_session"])
         self.assertEqual(self.spawn.call_args.kwargs["cwd"], "private")
         self.system.killpg.assert_called_once_with(321, 9)
+        self.assertEqual(self.guard.method_calls, [mock.call.add(321), mock.call.remove(321)])
         self.child.wait.assert_called_once()
         self.child.kill.assert_not_called()
         self.attach.assert_not_called()

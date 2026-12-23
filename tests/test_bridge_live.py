@@ -537,7 +537,7 @@ class Summary(LiveCase):
         self.assertEqual([self.counted()[1] for _ in range(2)], [1, 1])
 
 
-@unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")
+@unittest.skipUnless(bridge.sys.platform in ("win32", "darwin"), "Needs change notifications")
 class Folders(LiveCase):
     def test_a_save_in_a_subfolder_wakes_the_bridge(self):
         self.open()

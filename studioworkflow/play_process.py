@@ -1,10 +1,12 @@
 """Bounded binary pipes for a single play_test invocation."""
 
+import atexit
 from contextlib import suppress
 import os
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -69,6 +71,64 @@ def _kill_group(process):
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             kill_child(process)
+
+
+class _Guard:
+    """One helper process per server, started with its first Play. Without it a Play still ends by its own limit."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.groups = set()
+        self.process = None
+
+    def _send(self, text):
+        self.process.stdin.write(text)
+
+    def _start(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "play_guard.py")
+        # Its own session, so a signal to the server's group does not reach it.
+        self.process = subprocess.Popen([sys.executable, "-I", "-S", script], stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+                                        cwd="/", start_new_session=True)
+
+    def add(self, pid):
+        with self.lock:
+            self.groups.add(pid)
+            try:
+                if self.process is not None and self.process.poll() is None:
+                    return self._send(b"+%d\n" % pid)
+                self._start()
+                self._send(b"".join(b"+%d\n" % group for group in sorted(self.groups)))
+            except (OSError, ValueError):
+                pass
+
+    def remove(self, pid):
+        with self.lock:
+            self.groups.discard(pid)
+            with suppress(OSError, ValueError):
+                if self.process is not None and self.process.poll() is None:
+                    self._send(b"-%d\n" % pid)
+
+    def close(self):
+        with self.lock, suppress(OSError, ValueError, subprocess.TimeoutExpired):
+            if self.process is not None:
+                self.process.stdin.close()
+                self.process.wait(timeout=1)
+
+
+_guard = _Guard()
+atexit.register(_guard.close)
+
+
+def own_group(process):
+    """The POSIX side of _windows_job. Returns what ends the group."""
+    pid = process.pid
+    _guard.add(pid)
+
+    def close():
+        _kill_group(process)
+        _guard.remove(pid)
+    return close
 
 
 def kill_child(process):
@@ -212,7 +272,7 @@ def run(command, *, input, timeout, env, creationflags, job=None, stdout_limit=N
                 if os.name == "nt":
                     close_tree = _windows_job(process)
                 else:
-                    close_tree = lambda: _kill_group(process)
+                    close_tree = own_group(process)
             except OSError:
                 raise RuntimeError("Could not isolate the play_test process tree. No request was sent.") from None
         if job is not None:

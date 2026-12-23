@@ -70,6 +70,19 @@ class Encoder(unittest.TestCase):
         self.assertEqual(play_video.encoder_status(self.root)["status"], "missing")
         self.run.assert_not_called()
 
+    def test_macos_finds_a_package_manager_encoder_that_a_short_path_hides(self):
+        os.environ["PATH"] = ""
+        folders = (str(self.root), str(self.standard.parent))
+        self.executable(self.root / self.standard.name)
+        with mock.patch.object(play_video, "MAC_PACKAGE_FOLDERS", folders):
+            for platform, found in (("darwin", self.standard), ("linux", None)):
+                with self.subTest(platform=platform), \
+                        mock.patch.object(play_video, "sys", mock.Mock(platform=platform)):
+                    self.assertEqual(play_video._find(self.root, "ffmpeg"), found)
+            os.environ["STUDIOWORKFLOW_FFMPEG"] = ""
+            with mock.patch.object(play_video, "sys", mock.Mock(platform="darwin")):
+                self.assertIsNone(play_video._find(self.root, "ffmpeg"))
+
     def test_bad_override_never_falls_back_to_path(self):
         local = self.executable(self.root / self.standard.name)
         for invalid in ["", self.standard.name, str(local), str(self.custom.parent), str(self.custom) + ".missing",

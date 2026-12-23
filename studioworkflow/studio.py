@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache, wraps
 import gzip
-import json
 import math
 import ntpath
 import os
@@ -25,7 +24,8 @@ import json as _json
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
-from . import bridge_ports, edit_owner, observer_save, packages, publication, studio_lifecycle, studio_session
+from . import (bridge_ports, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
+               studio_lifecycle, studio_session)
 from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
 from .packages import APIKeyError, CloudError
 from .progress import Progress
@@ -163,6 +163,9 @@ def _problem(error, phase):
     elif isinstance(error, _ReceiptUnconfirmed):
         code, message = "save_unconfirmed", str(error)
         action = "Inspect Studio and studio action=saved with paths. Do not resend the save or close automatically."
+    elif isinstance(error, _NeedsAccessibility):
+        code, message = "accessibility_required", str(error)
+        action = "Allow it in System Settings, or wait for the plugin to connect, then retry."
     elif isinstance(error, _StudioUnsafe):
         message = str(error)
         code = ("sync_pending" if isinstance(error, _Unsaved) else "play_state_unknown" if message == _CHECK_PLAY
@@ -288,6 +291,7 @@ def _launch_place(workspace, place, place_id, progress, *, title=None, owner=Non
         result = {"place": place, "place_id": place_id, "universe_id": universe, "state": "opening",
                   "next": _next(place), "timings": timings}
         guard = FocusGuard() if os.name == "nt" else None
+        existing = set(_mac_commands(names_only=True)) if sys.platform == "darwin" else None
         previous = _plugin(workspace, place)
         if previous and previous["heartbeat"] and previous["heartbeat"] > _closed_at(workspace, place) and (
                 time.time() - previous["heartbeat"] < workspace.config.get("heartbeat_timeout_seconds", 20)):
@@ -313,13 +317,22 @@ def _launch_place(workspace, place, place_id, progress, *, title=None, owner=Non
             launch_in_background(url)
         timings["launch_seconds"] = round(time.monotonic() - started, 3)
         update("loading")
-        if guard:
+        if guard or existing is not None:
             started = time.monotonic()
-            details = guard.watch(
-                heartbeat=lambda: _new_plugin(workspace, place, previous["session"] if previous else None, launched),
-                progress=lambda **fields: report.update("guarding_focus", **fields))
-            result["focus_guard"] = details
-            timings["focus_guard_seconds"] = round(time.monotonic() - started, 3)
+
+            def heartbeat():
+                return _new_plugin(workspace, place, previous["session"] if previous else None, launched)
+
+            if guard:
+                details = guard.watch(heartbeat=heartbeat,
+                                      progress=lambda **fields: report.update("guarding_focus", **fields))
+                result["focus_guard"] = details
+                timings["focus_guard_seconds"] = round(time.monotonic() - started, 3)
+            else:
+                details = _watch_mac_launch(existing, heartbeat=heartbeat,
+                                            progress=lambda **fields: report.update("loading", **fields))
+                result["launch_watch"] = details
+                timings["launch_watch_seconds"] = round(time.monotonic() - started, 3)
             if details.get("plugin"):
                 result["state"] = details["plugin"]
                 if result["state"] == "ready":
@@ -333,6 +346,48 @@ def _launch_place(workspace, place, place_id, progress, *, title=None, owner=Non
                     result["state"] = "needs_user_action" if code == "needs_login" else "failed"
         update(result["state"])
         return result
+
+
+LOGIN_TITLE = re.compile(r"\b(log ?in|sign in|entrar|iniciar sess[ãa]o)\b", re.I)
+PLACE_TITLE = " - Roblox Studio"
+HOME_TITLE = "Roblox Studio"
+
+
+def _watch_mac_launch(existing, *, heartbeat, progress, limit=90, settle=20, appear=30):
+    """Studio starts hidden there, so there is no focus to guard. Ends as soon as the plugin answers, the new
+    process is gone or its window asks for a login. Without Accessibility the windows stay unread."""
+    begun = time.monotonic()
+    begun_waiting, next_scan, seen, opened_at, code = begun, begun + 1, False, None, None
+    while code is None:
+        plugin = heartbeat()
+        now = time.monotonic()
+        if plugin:
+            return {"place_window": opened_at is not None, "plugin": plugin}
+        if now - begun >= limit or opened_at is not None and now - opened_at > settle:
+            code = "launch_unconfirmed" if opened_at is None else "plugin_timeout"
+        elif now >= next_scan:
+            next_scan = now + 2
+            try:
+                fresh = set(_mac_commands(names_only=True)) - existing
+                updating = not fresh and mac_process.studio_updating()
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                continue
+            if not fresh:
+                if updating:
+                    seen, begun_waiting = False, now
+                elif seen or now - begun_waiting > appear:
+                    code = "launch_failed"
+                continue
+            seen = True
+            titles = [title for pid in fresh for title in _readable_titles(pid)]
+            if any(LOGIN_TITLE.search(title) for title in titles):
+                code = "needs_login"
+            elif opened_at is None and any(title.endswith(PLACE_TITLE) for title in titles):
+                opened_at = now
+                progress(place_window=True, settle_seconds=settle)
+        else:
+            time.sleep(0.35)
+    return {"place_window": opened_at is not None, "code": code}
 
 
 class FocusGuard:
@@ -492,8 +547,7 @@ class FocusGuard:
             if opened_at is None:
                 candidates = [titles for pid, titles, cmd in windows_studio_processes()
                               if pid not in self.existing and re.search(rf"\bplaceId[:\s]+{self.place_id}\b", cmd, re.I)]
-                if any(re.search(r"\b(log ?in|sign in|entrar|iniciar sess[ãa]o)\b", title, re.I)
-                       for titles in candidates for title in titles):
+                if any(LOGIN_TITLE.search(title) for titles in candidates for title in titles):
                     code = "needs_login"
                 elif not candidates and not self.studio_pids():
                     code = "launch_failed"
@@ -506,8 +560,12 @@ class FocusGuard:
 def launch_in_background(url):
     """macOS. Through the roblox-studio: URL the protocol handler activates Studio, which steals focus when
     the place loads. open -n -j -g starts a new, hidden, background instance that never comes to the front."""
-    subprocess.run(["open", "-n", "-g", "-j", "-b", "com.Roblox.RobloxStudio", "--args",
-                    "-protocolString", url, "-protocolHandlerLaunch"], check=True)
+    try:
+        subprocess.run(["open", "-n", "-g", "-j", "-b", mac_windows.BUNDLE, "--args",
+                        "-protocolString", url, "-protocolHandlerLaunch"], check=True, timeout=30)
+    except subprocess.CalledProcessError as error:
+        raise _StudioUnsafe("macOS could not start Roblox Studio. Check that RobloxStudio.app is installed and "
+                            "opens by hand.") from error
 
 
 def launch_minimized(url):
@@ -1335,7 +1393,7 @@ def _observer_started(record, port):
     if sys.platform == "darwin":
         from .mac_process import process_identity
         name, created = process_identity(pid) or (None, None)
-        if name == record.get("exe") == "studioworkflow-tc":
+        if name == record.get("exe") == "studioworkflow-tc" and bridge_ports._owner(port).get("pid") == pid:
             return created
     return None
 
@@ -1482,8 +1540,12 @@ def _mac_save(workspace, place, place_id, wait, selection, report, access):
         if hasattr(workspace, "database"):
             observer_save.require_studio_route(workspace, place)
         attempted = True
-        if _mac_action("save", selection.window) != "clicked":
-            raise RuntimeError("Unknown menu response")
+        try:
+            if _mac_action("save", selection.window) != "clicked":
+                raise RuntimeError("Unknown menu response")
+        except _StudioUnsafe:
+            attempted = False  # refused before the menu was pressed
+            raise
         report.update("waiting_for_saved_version", previous_version=before, timeout_seconds=wait)
         deadline = time.monotonic() + wait
         while (remaining := deadline - time.monotonic()) > 0:
@@ -1694,20 +1756,24 @@ def launch_places(command):
 def studio_pids(place_id, title=None):
     """Read-only launch hints. A command line alone never authorizes a save or quit."""
     place_argument = re.compile(rf"\bplaceId[:\s]+{place_id}\b", re.I)
-    if os.name == "nt":
-        def matches(titles, command):
-            # The launch argument outlives a place switch, but it is useful during splash and login.
-            if title and any(t.endswith(" - Roblox Studio") for t in titles):
-                return title in titles
-            return bool(place_argument.search(command))
 
+    def matches(titles, command):
+        # The launch argument outlives a place switch, but it is useful during splash and login.
+        if title and any(t.endswith(PLACE_TITLE) for t in titles):
+            return title in titles
+        return bool(place_argument.search(command))
+
+    if os.name == "nt":
         return [pid for pid, titles, command in windows_studio_processes() if matches(titles, command)]
     windows = mac_studio_windows() if title else None
-    return [pid for pid, command in _mac_commands().items()
-            if (title in windows[pid] if windows and pid in windows else place_argument.search(command))]
+    return [pid for pid, command in _mac_commands().items() if matches((windows or {}).get(pid, ()), command)]
 
 
 def _mac_commands(*, names_only=False, timeout=4):
+    """{pid: command line, or just a name} of every open Studio. An instance read asks this first, so it starts no
+    process unless libproc fails."""
+    with suppress(OSError, AttributeError):
+        return {pid: "" if names_only else mac_process.command_line(pid) for pid in mac_process.studio_pids()}
     columns = "pid=,comm=" if names_only else "pid=,command="
     listing = subprocess.run(["/bin/ps", "-axww", "-o", columns], capture_output=True, text=True,
                              timeout=timeout, check=True).stdout
@@ -1913,41 +1979,28 @@ def windows_studio_processes():
 
 MAC_STUDIO_BINARY = re.compile(r"RobloxStudio\.app/Contents/MacOS/RobloxStudio(\s|$)")
 
-MAC_WINDOWS_SCRIPT = """
-set output to ""
-tell application "System Events"
-    repeat with candidate in (every process whose name is "RobloxStudio")
-        set processId to unix id of candidate
-        set output to output & processId & tab & linefeed
-        repeat with candidateWindow in (every window of candidate)
-            try
-                set output to output & processId & tab & ((name of candidateWindow) as text) & linefeed
-            end try
-        end repeat
-    end repeat
-end tell
-return output
-"""
+
+def _readable_titles(pid):
+    """Titles of one macOS Studio, or none when they cannot be read."""
+    try:
+        return [window.title for window in mac_windows.windows(pid) if window.title]
+    except OSError:
+        return []
 
 
 def mac_studio_windows():
-    """{pid: [window titles]} through System Events, which needs Accessibility for the terminal (as studio-save
-    does). None when it cannot be read."""
-    try:
-        completed = subprocess.run(["/usr/bin/osascript", "-"], input=MAC_WINDOWS_SCRIPT, capture_output=True,
-                                   text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0:
+    """{pid: [window titles]}, or None without Accessibility. A Studio that does not answer is left out."""
+    if not mac_windows.trusted():
         return None
     windows = {}
-    for line in completed.stdout.splitlines():
-        pid, _, title = line.partition("\t")
-        if pid.strip().isdigit():
-            titles = windows.setdefault(int(pid), [])
-            if title.strip() and title != "missing value":
-                titles.append(title)
+    for pid in _mac_commands(names_only=True):
+        with suppress(OSError):
+            windows[pid] = [window.title for window in mac_windows.windows(pid) if window.title]
     return windows
+
+
+class _NeedsAccessibility(_StudioUnsafe):
+    pass
 
 
 class _Unsaved(_StudioUnsafe):
@@ -1962,7 +2015,7 @@ class _ReceiptUnconfirmed(_Unsaved):
 class _Window:
     pid: int
     started: int | float
-    token: int | float  # HWND or NSRunningApplication.launchDate
+    token: int | float  # HWND. On macOS the start time again: the process is the identity there.
     title: str
 
 
@@ -2004,60 +2057,60 @@ def _started(pid):
     return identity[1]
 
 
-# Both the menu and quit operate on an application, so reject extra windows and sheets.
-MAC_ACTION_SCRIPT = """
-ObjC.import("AppKit")
-function run(argv) {
-    const action = argv[0]
-    const processes = Application("System Events").applicationProcesses.whose({name: "RobloxStudio"})()
-    if (action === "quit" && argv[3] === "Roblox Studio" && processes.length !== 1) return "blocked"
-    const rows = []
-    let chosen = null
-    function windowTitle(p) {
-        const windows = p.windows()
-        if (windows.length !== 1 || windows[0].subrole() !== "AXStandardWindow" ||
-            windows[0].sheets().length !== 0) throw Error("Ambiguous Studio windows")
-        return windows[0].name()
-    }
-    for (const p of processes) {
-        const pid = p.unixId()
-        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid)
-        if (ObjC.unwrap(app.bundleIdentifier) !== "com.Roblox.RobloxStudio") throw Error("Wrong app")
-        const launch = app.launchDate.timeIntervalSince1970
-        const title = windowTitle(p)
-        rows.push([pid, launch, title])
-        if (title === argv[3]) {
-            if (chosen || pid !== Number(argv[1]) || launch !== Number(argv[2])) return "blocked"
-            chosen = {app, p}
-        }
-    }
-    if (action === "inspect") return JSON.stringify(rows)
-    if (!chosen) return "blocked"
-    const {app, p} = chosen
-    let save
-    if (action === "save") {
-        const file = p.menuBars[0].menuBarItems.byName("File").menus[0]
-        const items = file.menuItems.whose({name: "Save to Roblox"})()
-        if (items.length !== 1 || !items[0].enabled()) return "blocked"
-        save = items[0]
-    }
-    if (p.unixId() !== Number(argv[1]) || windowTitle(p) !== argv[3] || app.isTerminated) return "blocked"
-    if (action === "quit") return app.terminate ? "requested" : "blocked"
-    if (action !== "save" || save.name() !== "Save to Roblox") return "blocked"
-    save.click()
-    return "clicked"
-}
-"""
+_BLOCKED = "Studio changed or is busy. Check the window and dismiss any dialogs."
+
+
+def _mac_main_titles(windows):
+    """The titles that say which place is open. Undocked widgets have their own windows and names."""
+    main = [window.title for window in windows if window.title == HOME_TITLE or window.title.endswith(PLACE_TITLE)]
+    return main or [window.title for window in windows if window.title]
+
+
+def _mac_windows(pid):
+    try:
+        return mac_windows.windows(pid)
+    except mac_windows.NotTrusted as error:
+        raise _NeedsAccessibility(str(error)) from error
 
 
 def _mac_action(action, target=None):
-    arguments = [] if target is None else [str(target.pid), str(target.token), target.title]
-    reply = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-", action, *arguments],
-                           input=MAC_ACTION_SCRIPT, text=True, capture_output=True, timeout=6, check=True)
-    value = reply.stdout.strip()
-    if value == "blocked":
-        raise _StudioUnsafe("Studio changed or is busy. Check the window and dismiss any dialogs.")
-    return value
+    """inspect: [pid, start time, titles, blocked] of every Studio. quit and save: one request to one window."""
+    if action == "inspect":
+        rows = []
+        for pid in _mac_commands(names_only=True):
+            try:
+                started = _started(pid)
+            except _StudioUnsafe:
+                if _exited(pid):
+                    continue
+                raise
+            try:
+                windows = _mac_windows(pid)
+            except OSError:  # starting, closing or frozen
+                windows = [mac_windows.Window("", True)]
+            rows.append([pid, started, _mac_main_titles(windows), any(window.blocked for window in windows)])
+        return rows
+    if action == "quit":
+        # Without Accessibility only a process named by its own plugin session gets here.
+        if mac_windows.trusted():
+            windows = _mac_windows(target.pid)
+            if any(window.blocked for window in windows) or _mac_main_titles(windows) not in ([], [target.title]):
+                raise _StudioUnsafe(_BLOCKED)
+        if _started(target.pid) != target.started:
+            raise _StudioUnsafe("Studio process changed before closing. Check the place.")
+        return "requested" if mac_windows.quit_application(target.pid) else "refused"
+    # The menu belongs to the whole application, so a dialog or another place blocks the press.
+    try:
+        windows = _mac_windows(target.pid)
+    except OSError as error:
+        raise _StudioUnsafe(_BLOCKED) from error
+    if any(window.blocked for window in windows) or _mac_main_titles(windows) != [target.title]:
+        raise _StudioUnsafe(_BLOCKED)
+    if _started(target.pid) != target.started:
+        raise _StudioUnsafe("Studio process changed before saving. Check the place.")
+    if not mac_windows.press_menu_item(target.pid, "File", "Save to Roblox"):
+        raise _StudioUnsafe("Studio offers no File > Save to Roblox right now. Save this place in Studio.")
+    return "clicked"
 
 
 def _studio_windows(title=None, place_id=None):
@@ -2088,22 +2141,27 @@ def _studio_windows(title=None, place_id=None):
             result[pid] = items[0]
         return result
 
-    pids = _mac_commands(names_only=True)
-    if not pids:
-        return {}
-    rows = json.loads(_mac_action("inspect"))
-    if not isinstance(rows, list) or len(rows) != len(pids):
-        raise _StudioUnsafe("Studio enumeration changed. Check macOS Accessibility and try again.")
-    windows = {}
-    for row in rows:
-        if not isinstance(row, list) or len(row) != 3:
-            raise _StudioUnsafe("Incomplete Studio window details.")
-        pid, launch, title = row
-        if (type(pid) is not int or pid not in pids or pid in windows or type(launch) not in (int, float)
-                or not math.isfinite(launch) or launch <= 0 or not isinstance(title, str) or not title):
-            raise _StudioUnsafe("Cannot identify Studio windows. Check macOS Accessibility.")
-        windows[pid] = (launch, title)
-    return windows
+    rows = _mac_action("inspect")
+    found = title is not None and any(title in titles for _, _, titles, _ in rows)
+    result = {}
+    for pid, started, titles, blocked in rows:
+        if found and title not in titles:
+            if titles:
+                result[pid] = started, titles[0]
+            continue
+        # Loading, or on another Space. Its own bridge or its launch can say that it has another place.
+        if not titles and place_id is not None and _elsewhere(pid, int(place_id)):
+            continue
+        if len(titles) != 1 or blocked:
+            raise _StudioUnsafe("Cannot identify a single Studio window. Check dialogs and loading places, and leave "
+                                "fullscreen.")
+        result[pid] = started, titles[0]
+    return result
+
+
+def _elsewhere(pid, place_id):
+    launched = launch_places(mac_process.command_line(pid))
+    return bool(launched) and place_id not in launched or _has_other_place(pid, place_id)
 
 
 def _has_other_place(pid, place_id):
@@ -2125,6 +2183,22 @@ def _exited(pid):
         return False
 
 
+def _mac_client_window(title, client):
+    """The window of the Studio process that the plugin called from, or None once that process is gone.
+
+    The loopback connection proves the process, so a title that cannot be read (no Accessibility, or a window on
+    another Space) does not matter. One that can be read has to agree."""
+    pid, started = client
+    if _exited(pid) or _started(pid) != started:
+        return None
+    if mac_windows.trusted():
+        windows = _mac_windows(pid)
+        if any(window.blocked for window in windows) or _mac_main_titles(windows) not in ([], [title]):
+            raise _StudioUnsafe("The Studio that reported this place shows a dialog or another window. "
+                                "Check it before retrying.")
+    return _Window(pid, started, started, title)
+
+
 def _still_running(client):
     """False only when the Studio process recorded for the plugin session verifiably exited."""
     from .mcp import process_identity
@@ -2135,6 +2209,8 @@ def _still_running(client):
 def _locate(title, client=None, place_id=None):
     """`client` is the (pid, creation time) recorded for the plugin session. When it is known, the window has
     to belong to that process: another game can have the same title."""
+    if client and title and os.name != "nt" and (window := _mac_client_window(title, client)):
+        return window
     windows = _studio_windows(title, place_id)
     if client and os.name == "nt" and client[0] not in windows and _still_running(client):
         raise _StudioUnsafe("The Studio that reported this place is still running and its window cannot be read. "
@@ -2142,11 +2218,12 @@ def _locate(title, client=None, place_id=None):
     if not windows:
         return None
     matches = [(pid, token) for pid, (token, name) in windows.items() if title and name == title]
-    if (not matches and place_id is not None and os.name == "nt"
+    if (not matches and place_id is not None
             and all(_has_other_place(pid, place_id) for pid in windows)):
         return None
-    if matches and client and os.name == "nt":
-        matches = [match for match in matches if match[0] == client[0]]
+    if matches and client:
+        # On macOS _mac_client_window has just found that process gone, so a match is always another Studio.
+        matches = [match for match in matches if match[0] == client[0] and os.name == "nt"]
         if not matches or abs(_started(client[0]) / 1e7 - 11644473600 - client[1]) >= 0.001:
             raise _StudioUnsafe("The window with this title is not the Studio that reported this place. "
                                 "Check other sessions and wait for the plugin to connect.")
@@ -2260,7 +2337,7 @@ class _Selection:
     def _require_owner(self, client):
         """A title never proves which Studio has the place. The process of the plugin session does, or the PID
         StudioMCP reports for it, or every other open Studio having another place."""
-        if client and os.name == "nt" or self.access.identity.get("pid") is not None:
+        if client or self.access.identity.get("pid") is not None:
             return  # _locate and check_window compared that process with this window
         running = windows_processes(FocusGuard.STUDIO) if os.name == "nt" else _mac_commands(names_only=True)
         unknown = [pid for pid in sorted(set(running) - {self.window.pid})
@@ -2301,6 +2378,33 @@ def _check_dialog(target):
         raise _DialogOpen(dialogs[0][1])
 
 
+def _check_mac_dialog(target):
+    if not mac_windows.trusted():
+        return
+    try:
+        windows = mac_windows.windows(target.pid)
+    except OSError:
+        return  # closing, so it no longer answers
+    if any(window.blocked for window in windows) and alive(target.pid):
+        titles = [window.title for window in windows if window.title not in ("", target.title, HOME_TITLE)]
+        raise _DialogOpen(titles[0] if titles else "Studio dialog")
+
+
+def _mac_start_page(target, mcp, client):
+    """Whether the process shows nothing but the Studio start page, by its own window and by StudioMCP."""
+    if client is None:
+        # Nothing but its window names the process, so it has to be the only Studio.
+        if _studio_windows() != {target.pid: (target.token, target.title)}:
+            return False
+    elif mac_windows.trusted() and _mac_main_titles(_mac_windows(target.pid)) != [target.title]:
+        return False
+    rows = _studio_rows(mcp)
+    mine = [row for row in rows if row.get("pid") == target.pid]
+    if not mine and len(rows) == 1 and "pid" not in rows[0]:
+        mine = rows
+    return len(mine) == 1 and studio_session.start_page(mine[0])
+
+
 def _wait_for_exit(workspace, place, selection, wait, report):
     target = selection.window
     deadline = time.monotonic() + wait
@@ -2316,22 +2420,20 @@ def _wait_for_exit(workspace, place, selection, wait, report):
             if not windows_alive(target.pid, strict=True, wait=min(1, max(0, deadline - time.monotonic()))):
                 break
             continue
+        if os.name != "nt" and now >= inspect_at:
+            _check_mac_dialog(target)
         if os.name != "nt" and not ended_empty and now >= inspect_at:
             # Only an explicit disconnect plus the original app's sole start window permits a second quit.
             state = _require_session(workspace, place, selection.session, exiting=True)
             if state.heartbeat == 0 and not state.complete:
                 report.update("ending_empty_studio", pid=target.pid)
-                home = replace(target, title="Roblox Studio")
-                if _studio_windows() != {target.pid: (home.token, home.title)}:
-                    raise _StudioUnsafe("Could not confirm an empty Studio start page. Inspect the open windows.")
+                home = replace(target, title=HOME_TITLE)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise _StudioUnsafe("Timed out checking the Studio start page.")
                 selection.access.mcp.timeout = min(remaining, selection.access.mcp.timeout)
-                rows = _studio_rows(selection.access.mcp)
-                if (len(rows) != 1 or not studio_session.start_page(rows[0])
-                        or rows[0].get("pid", home.pid) != home.pid):
-                    raise _StudioUnsafe("StudioMCP did not confirm a single empty start page. Check Studio.")
+                if not _mac_start_page(home, selection.access.mcp, selection.session.client):
+                    raise _StudioUnsafe("Could not confirm an empty Studio start page. Inspect the open windows.")
                 state = _require_session(workspace, place, selection.session, exiting=True)
                 if state.heartbeat or state.complete or time.monotonic() >= deadline:
                     raise _StudioUnsafe("Studio changed or timed out. Inspect the open window.")

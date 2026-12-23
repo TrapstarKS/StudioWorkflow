@@ -1,0 +1,354 @@
+"""One command that checks StudioWorkflow on a real Mac in under five minutes and records the result.
+
+    .venv/bin/python tests/mac_check.py
+    .venv/bin/python tests/mac_check.py --workspace "$HOME/Roblox/Test" --place test
+
+The first form needs no Studio and no account. It uses a temporary workspace and removes its own login item.
+The second also opens and closes a place. Use a disposable place that `init` already configured: closing can ask
+Studio to save it. Results go to build/mac-check.json, without personal paths."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+BUDGET_SECONDS = 290
+PLACE = """<roblox version="4">
+  <Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="B"><Properties><string name="Name">Floor</string><bool name="Anchored">true</bool>
+      <Vector3 name="size"><X>60</X><Y>2</Y><Z>60</Z></Vector3>
+      <Color3uint8 name="Color3uint8">4294901760</Color3uint8></Properties></Item>
+  </Item>
+  <Item class="ServerScriptService" referent="S"><Properties><string name="Name">ServerScriptService</string></Properties>
+    <Item class="Script" referent="M"><Properties><string name="Name">Main</string>
+      <ProtectedString name="Source"><![CDATA[print("mac-check " .. 6 * 7)]]></ProtectedString></Properties></Item>
+  </Item>
+</roblox>
+"""
+
+
+class Skipped(Exception):
+    pass
+
+
+class Check:
+    def __init__(self, options):
+        self.options = options
+        self.started = time.monotonic()
+        self.steps = []
+
+    def left(self):
+        return max(0.0, BUDGET_SECONDS - (time.monotonic() - self.started))
+
+    def step(self, name, function, *arguments):
+        begun = time.monotonic()
+        try:
+            if self.left() < 5:
+                raise Skipped("no time left in the five minutes")
+            detail, state = function(*arguments), "ok"
+        except Skipped as reason:
+            detail, state = str(reason), "skipped"
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:
+            detail, state = f"{type(error).__name__}: {error}", "failed"
+        seconds = round(time.monotonic() - begun, 1)
+        self.steps.append({"step": name, "state": state, "seconds": seconds, "detail": clean(detail)})
+        print(f"[{state:>7}] {name} ({seconds} s) {json.dumps(clean(detail), ensure_ascii=False)[:300]}", flush=True)
+
+    def command(self, *arguments, timeout=60, codes=(0,), env=None):
+        result = subprocess.run([str(part) for part in arguments], cwd=ROOT, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=min(timeout, self.left() + 5),
+                                env={**os.environ, "PYTHONPATH": str(ROOT), **(env or {})})
+        if result.returncode not in codes:
+            raise RuntimeError(f"exit code {result.returncode}: {(result.stderr or result.stdout).strip()[-600:]}")
+        return result.stdout
+
+    def workflow(self, root, *arguments, **options):
+        return self.command(sys.executable, "-m", "studioworkflow", "--root", root, *arguments, **options)
+
+
+def clean(value):
+    """No home folder, account name or temporary path leaves in the report."""
+    if isinstance(value, dict):
+        return {key: clean(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [clean(item) for item in value]
+    if isinstance(value, str):
+        for path, name in ((str(ROOT), "<checkout>"), (str(Path.home()), "~"),
+                           (os.path.realpath(tempfile.gettempdir()), "<temp>"), (tempfile.gettempdir(), "<temp>")):
+            value = value.replace(path, name)
+        return value
+    return value
+
+
+def mac_only():
+    if sys.platform != "darwin":
+        raise Skipped("needs macOS")
+
+
+def host(check):
+    detail = {"system": platform.platform(), "machine": platform.machine(), "python": platform.python_version()}
+    if sys.platform == "darwin":
+        translated = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"], capture_output=True, text=True)
+        detail["macos"] = platform.mac_ver()[0]
+        detail["translated_python"] = translated.stdout.strip() == "1"
+        from studioworkflow import mac_windows, studio
+        detail["accessibility"] = mac_windows.trusted()
+        detail["studio_mcp"] = studio.studio_mcp_command() is not None
+    from studioworkflow import __version__, binaries, play_video
+    detail["studioworkflow"] = __version__
+    detail["encoder"] = play_video.encoder_status(ROOT)["status"]
+    detail["tools"] = {}
+    for name in binaries.OVERRIDES:
+        path = tool(name)
+        detail["tools"][name] = path is not None
+    return detail
+
+
+def tool(name):
+    from studioworkflow import binaries, prebuilt
+    override = os.environ.get(binaries.OVERRIDES[name])
+    if override:
+        return Path(override)
+    found = binaries.built(name)
+    return found[0] if found else prebuilt.installed(binaries.file_name(name))
+
+
+def unit_tests(check, module):
+    result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
+                            capture_output=True, text=True, timeout=min(90, check.left()))
+    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*)$", result.stderr, re.M)
+    if result.returncode:
+        raise RuntimeError("; ".join(summary) + " " + "; ".join(re.findall(r"^(?:FAIL|ERROR): (\S+)", result.stderr, re.M)))
+    return summary
+
+
+def signatures(check):
+    mac_only()
+    checked = []
+    for name in ("sw_core", "rbx_query", "luau_check", "play_test", "studioworkflow-tc"):
+        path = tool(name)
+        if path is not None:
+            check.command("/usr/bin/codesign", "--verify", "--strict", path, timeout=20)
+            checked.append(name)
+    if not checked:
+        raise Skipped("no native tools installed or built")
+    return checked
+
+
+def health(folder):
+    state = json.loads((folder / "studio-workflow.json").read_text(encoding="utf-8"))
+    key = (folder / ".studio-workflow/key").read_text(encoding="utf-8").strip()
+    request = Request(f"http://127.0.0.1:{state['port']}/health?status=0", headers={"X-Studio-Workflow-Key": key})
+    try:
+        with build_opener(ProxyHandler({})).open(request, timeout=2) as response:
+            return json.load(response).get("ok") is True
+    except (URLError, OSError, ValueError):
+        return False
+
+
+def until(condition, seconds, message):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(0.25)
+    raise RuntimeError(message)
+
+
+def children(pid):
+    listing = subprocess.run(["/usr/bin/pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=10)
+    return [int(line) for line in listing.stdout.split()]
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def login_service(check, folder):
+    """Install the LaunchAgent, let launchd restart it after a crash, check that stop holds, then remove it."""
+    mac_only()
+    game = folder / "game"
+    game.mkdir()
+    timings = {}
+
+    def service_pid():
+        listing = subprocess.run(["/bin/launchctl", "print", service], capture_output=True, text=True, timeout=10)
+        found = re.search(r"^\s*pid = (\d+)$", listing.stdout, re.M)
+        return int(found[1]) if found else None
+
+    begun = time.monotonic()
+    check.workflow(game, "init", "--place", "check=1", "--plugins-dir", folder / "plugins", "--startup", timeout=60)
+    try:
+        identity = json.loads((game / "studio-workflow.json").read_text(encoding="utf-8"))["installation_id"]
+        service = f"gui/{os.getuid()}/local.studioworkflow.{identity}"
+        plist = Path.home() / f"Library/LaunchAgents/local.studioworkflow.{identity}.plist"
+        until(lambda: health(game), 25, "the bridge did not answer after init --startup")
+        timings["start"] = round(time.monotonic() - begun, 1)
+        first = service_pid()
+        if not first:
+            raise RuntimeError("launchd does not show the process of the service")
+        orphans = children(first)
+        if not orphans:
+            raise RuntimeError("the supervisor shows no bridge process")
+        begun = time.monotonic()
+        os.kill(first, signal.SIGKILL)
+        until(lambda: not any(running(pid) for pid in orphans), 15, "the bridge outlived its supervisor")
+        until(lambda: service_pid() not in (None, first) and children(service_pid()) and health(game), 45,
+              "launchd did not start a new supervisor and bridge after a crash")
+        timings["restart_after_crash"] = round(time.monotonic() - begun, 1)
+        check.workflow(game, "stop")
+        until(lambda: not service_pid() and not health(game), 25, "stop did not end the service")
+        time.sleep(12)  # launchd waits 10 s between starts
+        if service_pid():
+            raise RuntimeError("launchd started the service again after a stop")
+    finally:
+        check.workflow(game, "uninstall", timeout=40)
+    if plist.exists() or subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0:
+        raise RuntimeError("uninstall left the login item behind")
+    return timings
+
+
+def pixels(path):
+    """(width, height, distinct byte values) of a PNG, to tell a picture from an empty frame."""
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError("the picture is not a PNG")
+    offset, body, size = 8, b"", None
+    while offset < len(data):
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        chunk = data[offset + 8:offset + 8 + length]
+        if kind == b"IHDR":
+            size = struct.unpack_from(">II", chunk)
+        elif kind == b"IDAT":
+            body += chunk
+        offset += length + 12
+    return (*size, len(set(zlib.decompress(body))))
+
+
+def sample(check, folder):
+    """A configured game folder with one place file and no running service."""
+    game = folder / "play"
+    if not game.exists():
+        game.mkdir()
+        check.workflow(game, "init", "--place", "check=1", "--plugins-dir", folder / "play-plugins")
+        (game / "check.rbxlx").write_text(PLACE, encoding="utf-8")
+    return game
+
+
+def offline(check, folder):
+    """rbx_query reads the place file and luau_check finds the script with an error."""
+    checked = []
+    if tool("rbx_query"):
+        found = check.workflow(sample(check, folder), "rbxl", "--file", folder / "play/check.rbxlx", "--action", "find",
+                               "--name", "Floor", timeout=20)
+        if "Workspace" not in found or "Floor" not in found:
+            raise RuntimeError("rbx_query did not find the part: " + found[:300])
+        checked.append("rbx_query")
+    if tool("luau_check"):
+        scripts = sample(check, folder) / "studio/check/Files/ServerScriptService"
+        scripts.mkdir(parents=True, exist_ok=True)
+        (scripts / "Good.server.luau").write_text("print(1)\n", encoding="utf-8")
+        (scripts / "Bad.server.luau").write_text("local = 1\n", encoding="utf-8")
+        errors = check.workflow(folder / "play", "syntax", timeout=20)
+        if "Bad.server.luau" not in errors or "Good.server.luau" in errors:
+            raise RuntimeError("luau_check did not tell the scripts apart: " + errors[:300])
+        checked.append("luau_check")
+    if not checked:
+        raise Skipped("rbx_query and luau_check are not installed. Build them with tc/mac/build.py")
+    return checked
+
+
+def play(check, folder):
+    if tool("play_test") is None:
+        raise Skipped("play_test is not installed. Build it with tc/mac/build.py")
+    game = sample(check, folder)
+    steps = json.dumps([{"wait": 0.5}, {"capture": {"region": [0, 0, 320, 180]}}])
+    begun = time.monotonic()
+    report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "2", "--steps", steps,
+                                       timeout=90))
+    shots = (report.get("visual") or {}).get("captures") or []
+    if report.get("ok") is not True or len(shots) != 1 or "mac-check 42" not in json.dumps(report):
+        raise RuntimeError("incomplete Play: " + json.dumps(report)[:500])
+    width, height, colors = pixels(Path(shots[0]["path"]))
+    if colors < 4:
+        raise RuntimeError("the picture has a single color")
+    return {"seconds": round(time.monotonic() - begun, 1), "picture": [width, height], "distinct_values": colors,
+            "adapter": (report.get("visual") or {}).get("adapter")}
+
+
+def studio_cycle(check, workspace, place):
+    """Open, wait for the inventory, check which process has the place, then close."""
+    mac_only()
+    if workspace is None:
+        raise Skipped("give --workspace and --place to open and close a disposable place")
+    detail = {}
+    begun = time.monotonic()
+    opened = json.loads(check.workflow(workspace, "studio-open", "--place", place, timeout=120))
+    detail["open"] = {"state": opened.get("state"), "watch": opened.get("launch_watch"),
+                      "seconds": round(time.monotonic() - begun, 1)}
+    if opened.get("state") == "already_open":
+        raise RuntimeError("the place was already open, so nothing was closed. Close it and repeat")
+    check.workflow(workspace, "wait-ready", "--place", place, "--timeout", "90", timeout=100)
+    status = json.loads(check.workflow(workspace, "status", "--place", place))[place]
+    detail["ready_seconds"] = round(time.monotonic() - begun, 1)
+    detail["process_identified"] = bool(status.get("studio_process"))
+    begun = time.monotonic()
+    closed = json.loads(check.workflow(workspace, "studio-close", "--place", place, timeout=120))
+    detail["close"] = {"state": closed.get("state"), "seconds": round(time.monotonic() - begun, 1),
+                       "problem": closed.get("problem"), "note": closed.get("note")}
+    if closed.get("state") != "closed" or not detail["process_identified"]:
+        raise RuntimeError(json.dumps(clean(detail)))
+    return detail
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--workspace", type=Path, help="configured game folder of a disposable place")
+    parser.add_argument("--place", help="its alias")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/mac-check.json")
+    options = parser.parse_args(argv)
+    if (options.workspace is None) != (options.place is None):
+        parser.error("give --workspace and --place together")
+    sys.path.insert(0, str(ROOT))
+    check = Check(options)
+    with tempfile.TemporaryDirectory(prefix="sw-mac-check-") as scratch:
+        folder = Path(scratch).resolve()
+        check.step("host", host, check)
+        check.step("macOS modules against the system", unit_tests, check, "test_mac_native")
+        check.step("macOS paths with doubles", unit_tests, check, "test_mac_port")
+        check.step("signatures of the native tools", signatures, check)
+        check.step("offline tools", offline, check, folder)
+        check.step("Play with a picture", play, check, folder)
+        check.step("second Play", play, check, folder)
+        check.step("login service", login_service, check, folder)
+        check.step("Studio open and close", studio_cycle, check, options.workspace and options.workspace.resolve(),
+                   options.place)
+    failed = [step["step"] for step in check.steps if step["state"] == "failed"]
+    report = {"ok": not failed, "seconds": round(time.monotonic() - check.started, 1), "steps": check.steps}
+    options.output.parent.mkdir(parents=True, exist_ok=True)
+    options.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"{'OK' if not failed else 'FAILED: ' + ', '.join(failed)} in {report['seconds']} s. Result: {options.output}")
+    return bool(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
