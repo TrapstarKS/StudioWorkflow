@@ -3449,7 +3449,11 @@ def play_hints(report, preload_steps=()):
         hints.append(PICTURE_ONLY_HINT)
     if isinstance(report.get("visual"), dict) and report["visual"].get("first_frame_complete") is False:
         visual = report["visual"]
-        if play_assets.waited_for_assets(visual):
+        if any("No Vulkan driver works here" in text for text in failed):
+            from .linux import vulkan_problem
+            hints.append(vulkan_problem() or "The installed Vulkan driver does not start here. The error of the failed "
+                         "step names the packages that work without a graphics card.")
+        elif play_assets.waited_for_assets(visual):
             hints.append("The first frame stayed incomplete after waiting. Inspect missing_visible and asset_scope "
                          "for pending downloads, exclusions, access errors or exhausted budgets.")
         elif excluded or any(refused.values()):

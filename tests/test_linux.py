@@ -256,6 +256,16 @@ class StudioTest(unittest.TestCase):
 
 
 class PictureTest(unittest.TestCase):
+    def test_a_play_without_a_driver_is_told_the_package_and_not_to_wait_for_assets(self):
+        # The text is gpu_failure's, in tc/src/visual.rs.
+        step = {"ok": False, "error": "GPU unavailable. No Vulkan driver works here. No graphics card is required: ..."}
+        for problem, hint in (("Install: x", "Install: x"), (None, "driver does not start here")):
+            report = {"failed_step": 1, "steps": [step], "visual": {"first_frame_complete": False, "captures": []}}
+            with self.subTest(problem=problem), mock.patch.object(linux, "vulkan_problem", return_value=problem):
+                mcp.play_hints(report)
+                self.assertEqual(len(report["hints"]), 1)
+                self.assertIn(hint, report["hints"][0])
+
     def test_the_message_names_the_package_of_each_family(self):
         for release, command in (("ID=ubuntu\nID_LIKE=debian\n", "apt-get install libvulkan1 mesa-vulkan-drivers"),
                                  ('ID="rocky"\nID_LIKE="rhel centos fedora"\n', "dnf install vulkan-loader"),
