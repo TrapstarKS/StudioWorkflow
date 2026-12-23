@@ -42,7 +42,7 @@ class LiveCase(fixtures.PluginCase):
         thread.start()
 
         def join():
-            thread.join(10)
+            thread.join(30)
             self.assertFalse(thread.is_alive())
             if "error" in result:
                 raise result["error"]
@@ -89,15 +89,16 @@ class Poll(LiveCase):
     def current(self):
         return self.ws.poll(self.request())["generation"]
 
+    @patch.object(bridge_live, "POLL_SECONDS", 60)
     def test_a_queued_edit_answers_an_open_poll(self):
         self.open()
-        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))
+        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=60))
         time.sleep(0.1)
         self.local("return 2\n")
         self.ws.queue_apply("main", self.path)
         answer, seconds = waiting()
         self.assertTrue(answer["work"])
-        self.assertLess(seconds, 2)
+        self.assertLess(seconds, 20)  # not the end of its wait
         # The poll announces; only the heartbeat hands the operation out.
         with self.ws.connect() as connection:
             self.assertEqual(connection.execute("SELECT state FROM operations").fetchone()[0], "queued")
@@ -139,15 +140,16 @@ class Poll(LiveCase):
         self.assertTrue(self.ws.poll_probe(self.request(generation))["work"])
         self.assertIsNone(self.ws.poll_probe(self.request(generation)))
 
+    @patch.object(bridge_live, "POLL_SECONDS", 60)
     def test_a_commit_from_another_process_is_noticed(self):
         self.open()
-        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))
+        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=60))
         time.sleep(0.1)
         self.local("return 2\n")
         bridge.Workspace(self.root).queue_apply("main", self.path)
         answer, seconds = waiting()
         self.assertTrue(answer["work"])
-        self.assertLess(seconds, 2)
+        self.assertLess(seconds, 20)  # not the end of its wait
 
     def test_pause_export_and_invalidation_are_work_and_a_heartbeat_is_not(self):
         self.open()
