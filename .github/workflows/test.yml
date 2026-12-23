@@ -14,6 +14,9 @@ on:
       - '*.md'
       - 'docs/**'
   workflow_dispatch:
+    inputs:
+      mac:
+        description: 'Only these stages of the mac job, such as "build check" (empty: all)'
 
 # A new push to a pull request replaces its running tests. Every commit on main keeps its own run.
 concurrency:
@@ -140,7 +143,9 @@ jobs:
             tools/target
             core/target
           key: cargo-mac-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/Cargo.lock', 'core/Cargo.lock') }}
-      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11
+      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11 ${STAGES:+--only $STAGES}
+        env:
+          STAGES: ${{ inputs.mac }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always() && steps.cache.outputs.cache-hit != 'true'
         with:

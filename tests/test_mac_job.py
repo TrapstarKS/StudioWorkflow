@@ -31,10 +31,10 @@ class JobTest(unittest.TestCase):
         self.github = self.folder / "github.md"
         self.enterContext(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.github)}))
 
-    def job(self, *stages):
+    def job(self, *stages, arguments=()):
         output = io.StringIO()
         with mock.patch.object(mac_job, "stages", return_value=stages), contextlib.redirect_stdout(output):
-            code = mac_job.main([])
+            code = mac_job.main(arguments)
         return code, output.getvalue(), self.github.read_text(encoding="utf-8")
 
     def test_every_stage_runs_and_the_summary_tells_all_of_them(self):
@@ -75,6 +75,13 @@ class JobTest(unittest.TestCase):
         self.assertIn("| ✅ | done |", summary)
         self.assertIn("| ⏳ | cut |", summary)
 
+    def test_a_second_run_can_repeat_only_what_failed(self):
+        chosen = [Stage(kind, kind, [python("pass")], 30) for kind in ("build", "check", "suite")]
+        for arguments in (["--only", "build", "check"], ["--only", "build", "--only", "check"]):
+            with self.subTest(arguments=arguments):
+                code, _, summary = self.job(*chosen, arguments=arguments)
+                self.assertEqual((code, re.findall(r"^\| \S+ \| (\w+) \| \d", summary, re.M)), (0, ["build", "check"]))
+
     def test_all_passed(self):
         self.assertEqual(self.job(Stage("only", "suite", [python("pass")], 60))[0], 0)
 
@@ -105,6 +112,9 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(stages[0].env, {"STUDIOWORKFLOW_SKIP_BINARIES": "1"})
         published = self.stages(("https://example.invalid/tools.zip", None))
         self.assertEqual((published[0].env, [stage for stage in published if stage.skip]), ({}, []))
+
+    def test_every_kind_of_stage_can_be_chosen(self):
+        self.assertEqual({stage.kind for stage in self.stages((None, "not yet"))}, set(mac_job.KINDS))
 
     def test_only_github_uses_the_plugin_folder_of_the_user(self):
         for github, inside in (("", True), ("true", False)):
