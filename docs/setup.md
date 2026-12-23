@@ -62,8 +62,8 @@ Both scripts verify or download the native tools inside the setup venv before pi
 | Host | What to expect |
 | --- | --- |
 | Windows x64 | For 1.7.2 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Experimental. Use native arm64 Python: a translated x86_64 interpreter selects Intel, and setup says so. 1.7.2 has no macOS package. See [Install on a Mac](mac.md). |
-| macOS Intel | Experimental, with its own x64 package or build. 1.7.2 has none. |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet: see [Install on a Mac](mac.md). |
+| macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 
 A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.7.2.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
