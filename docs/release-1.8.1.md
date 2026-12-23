@@ -6,7 +6,7 @@ The headless Play, syntax checks and place file queries now have a package for L
 
 `setup.sh` installs on x64 systems with glibc 2.28 or newer. It was tried on Debian 12, Ubuntu 24.04 and Ubuntu 26.04, together with the bridge service and syncing with a simulated Studio.
 
-The headless Play draws pictures there without a graphics card. On a small virtual machine an earlier build took 13 to 40 seconds for each, and 3 of 7 ran out of time. This version waits longer, which is not confirmed yet.
+The headless Play draws pictures there without a graphics card. On a virtual machine with two processors and Debian 12, on a busy computer, six of seven Plays ended with a complete picture. The first Play of a new installation took almost two minutes, and the others 18 to 37 seconds. The one that failed was a first Play: its report said that a file was still pending, and the next run was complete.
 
 Interface text and the default sky need files of Roblox Studio. `studioworkflow studio-fonts` tells what it downloads from Roblox and does it with `--confirm`. It now brings the sun and the moon too, without which the sky was not drawn, and the face of the default character. Without these files the report of a picture says that it is incomplete.
 
