@@ -32,7 +32,7 @@ class JobTest(unittest.TestCase):
         self.enterContext(mock.patch.object(mac_job, "OUTPUT", self.folder / "out"))
         self.enterContext(mock.patch.object(mac_job, "facts", return_value={"macOS": "26.7"}))
         self.github = self.folder / "github.md"
-        self.enterContext(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.github)}))
+        self.enterContext(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.github), "GITHUB_ACTIONS": ""}))
 
     def job(self, *stages, arguments=()):
         output = io.StringIO()
@@ -96,6 +96,35 @@ class JobTest(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 code, _, summary = self.job(*chosen, arguments=arguments)
                 self.assertEqual((code, re.findall(r"^\| \S+ \| (\w+) \| \d", summary, re.M)), (0, ["build", "check"]))
+
+    def test_the_page_of_the_run_tells_the_failures_without_the_log(self):
+        def announced(*stages):
+            output = self.job(*stages)[1]
+            self.assertLess(output.index("::remove-matcher owner=python::"), output.index("::group::"))
+            found = re.findall(r"^::(notice|error) title=(.*?)::(.*)$", output, re.M)
+            found = [(kind, title, message.replace("%0A", "\n").replace("%25", "%")) for kind, title, message in found]
+            self.assertTrue(all(len(message) <= 4096 for _, _, message in found))
+            return found
+
+        long = python("print('start ' + 'x' * 9000); print('100% of a: b, c'); raise SystemExit(3)")
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            notice, *errors = announced(Stage("Suite, one: two", "suite", [long], 60),
+                                        Stage("left out", "play", [], 60, skip="no package"))
+            self.assertEqual(notice[:2], ("notice", "Every stage"))
+            self.assertIn("macOS: 26.7\n[failed] Suite, one: two (", notice[2])
+            self.assertIn("[skipped] left out (0 s) no package", notice[2])
+            self.assertEqual({error[:2] for error in errors}, {("error", "Suite%2C one%3A two")})
+            text = "".join(error[2] for error in errors)
+            self.assertIn("exit code 3", errors[0][2].splitlines()[0])
+            self.assertIn("start x", text)
+            self.assertIn("100% of a: b, c", text)
+            # Ten in all, and every failure keeps the end of its log.
+            found = announced(*(Stage(f"s{number}", "suite", [long], 60) for number in range(4)))
+            self.assertEqual([kind for kind, _, _ in found].count("error"), 8)
+            for number in range(4):
+                self.assertTrue(any(title == f"s{number}" and "100% of a" in message for _, title, message in found))
+            self.assertEqual([kind for kind, _, _ in announced(Stage("fine", "suite", [python("pass")], 60))], ["notice"])
+        self.assertNotIn("::error", self.job(Stage("bad", "suite", [python("raise SystemExit(3)")], 60))[1])
 
     def test_all_passed(self):
         self.assertEqual(self.job(Stage("only", "suite", [python("pass")], 60))[0], 0)
@@ -161,6 +190,23 @@ class StagesTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "no/such/file"}), \
                 self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY names a file that does not exist"):
             mac_check.tool("rbx_query")
+
+    def test_the_check_tells_why_each_native_test_failed(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "tests").mkdir()
+        (folder / "tests/broken.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_a(self): self.assertEqual('launchd', 'systemd')\n"
+            "    def test_b(self): open('no-such-file')\n    def test_c(self): pass\n", encoding="utf-8")
+        (folder / "tests/unreadable.py").write_text("import no_such_module\n", encoding="utf-8")
+        check = SimpleNamespace(left=lambda: 60)
+        with mock.patch.object(mac_check, "ROOT", folder):
+            with self.assertRaises(RuntimeError) as caught:
+                mac_check.unit_tests(check, "broken")
+            for part in ("Ran 3 tests", "test_a (", "'launchd' != 'systemd'", "test_b (", "no-such-file"):
+                self.assertIn(part, str(caught.exception))
+            with self.assertRaisesRegex(RuntimeError, "no_such_module"):
+                mac_check.unit_tests(check, "unreadable")
 
     def test_only_a_missing_file_means_that_the_package_is_not_published(self):
         from studioworkflow import __version__, prebuilt

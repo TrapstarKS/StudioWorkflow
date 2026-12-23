@@ -139,7 +139,10 @@ def unit_tests(check, module):
                             capture_output=True, text=True, timeout=min(90, check.left()))
     summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*|Owner of launchd.*)$", result.stderr, re.M)
     if result.returncode:
-        raise RuntimeError("; ".join(summary) + " " + "; ".join(re.findall(r"^(?:FAIL|ERROR): (\S+)", result.stderr, re.M)))
+        # The end of each block has the line that failed and its message. This run can be the only one on such a Mac.
+        blocks = re.split(r"^={70}\n", re.split(r"^-{70}\nRan ", result.stderr, flags=re.M)[0], flags=re.M)[1:]
+        blocks = [f"{block.splitlines()[0]}\n{block.strip()[-900:]}" for block in blocks[:10]] or [result.stderr[-2000:]]
+        raise RuntimeError("; ".join(summary) + "\n" + "\n\n".join(blocks))
     return summary
 
 
