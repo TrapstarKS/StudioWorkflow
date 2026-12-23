@@ -570,18 +570,24 @@ def _package_root():
 
 def _daemon_alive(deadline, *, replace=False):
     from . import code_identity
-    try:
-        info = _control({"action": "ping"}, min(deadline, time.monotonic() + 0.3))
-    except (OSError, ValueError):
-        return False
-    if not info["ok"]:
-        return False
-    if (info.get("fingerprint") == code_identity()["fingerprint"]
-            and info.get("package") == str(_package_root())):
-        return True
-    if (not replace or info.get("listeners") != 0
-            or not _control({"action": "retire", "pid": info.get("pid")}, deadline)["ok"]):
-        raise _DaemonOutdated("Another installation is using the daemon")
+    # A listener that stops gives back its lock just before the daemon stops counting it.
+    leaving = min(deadline, time.monotonic() + 1)
+    while True:
+        try:
+            info = _control({"action": "ping"}, min(deadline, time.monotonic() + 0.3))
+        except (OSError, ValueError):
+            return False
+        if not info["ok"]:
+            return False
+        if (info.get("fingerprint") == code_identity()["fingerprint"]
+                and info.get("package") == str(_package_root())):
+            return True
+        if (replace and info.get("listeners") == 0
+                and _control({"action": "retire", "pid": info.get("pid")}, deadline)["ok"]):
+            break
+        if not replace or "listeners" not in info or time.monotonic() >= leaving:
+            raise _DaemonOutdated("Another installation is using the daemon")
+        time.sleep(0.05)
     with _election(_private_dir() / "daemon.lock", deadline):
         return False
 

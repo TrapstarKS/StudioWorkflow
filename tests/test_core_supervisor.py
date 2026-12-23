@@ -606,6 +606,31 @@ class ResourceBudget(Fixture):
             self.assertEqual(call.call_count, 2)
 
 
+class OutdatedDaemon(unittest.TestCase):
+    """The daemon of a replaced package, seen by the first listener of the new one."""
+
+    def alive(self, *replies):
+        self.clock = Mock(monotonic=Mock(side_effect=lambda: self.clock.sleep.call_count * 0.05))
+        with patch.object(supervisor, "_control", side_effect=replies) as self.control, \
+                patch.object(supervisor, "time", self.clock), patch.object(supervisor, "_private_dir", return_value=Path()), \
+                patch.object(supervisor, "_election") as self.election:
+            return supervisor._daemon_alive(20, replace=True)
+
+    def ping(self, listeners):
+        return {"ok": True, "pid": 7, "package": "old", "fingerprint": "old", "listeners": listeners}
+
+    def test_a_listener_that_is_just_leaving_does_not_keep_it(self):
+        self.assertFalse(self.alive(self.ping(1), self.ping(0), {"ok": False}, self.ping(0), {"ok": True}))
+        self.election.assert_called_once()
+        self.assertEqual(self.control.call_args.args[0], {"action": "retire", "pid": 7})
+
+    def test_one_that_stays_keeps_it_after_a_second(self):
+        with self.assertRaises(supervisor._DaemonOutdated):
+            self.alive(*[self.ping(1)] * 30)
+        self.assertEqual(self.clock.sleep.call_count, 20)
+        self.election.assert_not_called()
+
+
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
 class Daemon(Fixture):
     def test_recovery_drains_only_the_requested_registration(self):
