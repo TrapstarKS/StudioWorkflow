@@ -1714,13 +1714,19 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
     return {**result, "state": "restart_requested"}
 
 
-def launch_ages():
-    """Diagnostic hints only. Never use a launch argument to select or control a window."""
-    return _launch_ages(int(time.monotonic() // 2)).copy()
+_launches = -math.inf, {}  # (when they were read, their ages)
 
 
-@lru_cache(maxsize=1)
-def _launch_ages(_interval):
+def launch_ages(oldest=2):
+    """Diagnostic hints only. Never use a launch argument to select or control a window. Reading every process of
+    the PC costs 40 ms, so an answer up to `oldest` seconds old is given again."""
+    global _launches
+    if time.monotonic() - _launches[0] >= oldest:
+        _launches = time.monotonic(), _launch_ages()
+    return _launches[1].copy()
+
+
+def _launch_ages():
     ages = {}
     try:
         if os.name == "nt":
