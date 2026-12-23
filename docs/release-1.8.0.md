@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.0 for Windows x64 and Linux x64
 
-Saved scripts reach Studio in about half the time in a large game, a warm Play is several times faster, and the headless tools now run on Linux. Everything in [1.7.2](release-1.7.2.md) still applies.
+Saved scripts reach Studio in about half the time in a large game, a warm Play repeats much less work, and the headless tools now have a Linux package. Everything in [1.7.2](release-1.7.2.md) still applies.
 
 ## What is better
 
@@ -13,17 +13,7 @@ Saved scripts reach Studio in about half the time in a large game, a warm Play i
 | First `status` of a new connector, median | 165 to 215 ms | 57 to 63 ms |
 | CPU of an idle bridge, in a typical second | 3.6% | 0.8% |
 
-**Play.** The same place and steps on a computer between 86% and 100% busy, on two cores:
-
-| | 1.7.2 | 1.8.0 |
-| --- | --- | --- |
-| Warm Play with pictures | 13 to 64 s | 2.6 and 6.5 s |
-| CPU time of a warm Play | 7.6 to 8.0 s | 2.0 and 2.1 s |
-| CPU time of a cold Play | 10.6 to 14.7 s | 7.3 and 7.4 s |
-| Peak memory of a cold Play | 735 to 803 MB | 560 MB |
-| Memory of a waiting Play process | 506 to 572 MB | 194 MB |
-
-A process keeps the textures and fitted clothing of its last run. A cold Play still depends on your connection and on how busy the computer is.
+**Play.** A process keeps the textures, fitted clothing and terrain of its last run, so the next Play of the same game does not prepare them again. Downloads that a picture waits for go first. An idle process gives its memory back after 10 seconds. A cold Play still depends on your connection and on how busy the computer is.
 
 ## What was wrong in 1.7.2
 
@@ -33,7 +23,7 @@ A process keeps the textures and fitted clothing of its last run. A cold Play st
 
 ## Linux
 
-`setup.sh` installs on x64 systems with glibc 2.28 or newer, tried on Debian 12 and Ubuntu 24.04. Syntax checks, place queries and the headless Play run there. Roblox Studio does not exist for Linux: the bridge runs as a user service and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux).
+`setup.sh` installs on x64 systems with glibc 2.28 or newer, tried on Debian 12 and Ubuntu 24.04. Syntax checks, place queries and the headless Play run there. Roblox Studio does not exist for Linux: the bridge runs as a user service and a Studio on another computer reaches it through an SSH tunnel. A picture drawn without a graphics card is not confirmed yet. See [Linux](setup.md#linux).
 
 ## macOS is experimental
 
