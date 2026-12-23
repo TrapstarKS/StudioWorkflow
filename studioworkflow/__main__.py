@@ -612,8 +612,8 @@ def initialize(args):
             else "Start or restart studioworkflow run, or connect the MCP server"))
         try:
             play_binary()
-        except (OSError, RuntimeError, ValueError) as error:
-            result["play_test"] = str(error)
+        except (OSError, RuntimeError, ValueError):
+            result["play_test"] = "Not installed. See Native tools in docs/setup.md."
         if problem := linux.vulkan_problem():
             result["pictures"] = problem
     return result
