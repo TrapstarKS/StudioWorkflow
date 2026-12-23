@@ -38,6 +38,7 @@ def _start_stamp(pid):
     fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rpartition(")")[2].split()
     if fields[0] in "ZX":
         return None
+    # btime moves only when the clock is set by hand or in a jump. The process then no longer matches its record.
     with open("/proc/stat", encoding="ascii") as source:
         boot = next(int(line.split()[1]) for line in source if line.startswith("btime "))
     return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
