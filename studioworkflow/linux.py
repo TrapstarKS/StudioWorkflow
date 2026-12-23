@@ -71,7 +71,8 @@ def unit_source(root, arguments, environment):
              "ExecStart=" + " ".join([_quoted(executable, command=False), *map(_quoted, rest)]),
              "WorkingDirectory=" + str(root).replace("%", "%%"),
              *("Environment=" + _quoted(f"{name}={value}", command=False) for name, value in environment.items()),
-             "Restart=always", "RestartSec=10", "", "[Install]", "WantedBy=default.target"]
+             # The supervisor exits with 0 when `stop` asks it to.
+             "Restart=on-failure", "RestartSec=10", "", "[Install]", "WantedBy=default.target"]
     return "\n".join(lines) + "\n"
 
 
