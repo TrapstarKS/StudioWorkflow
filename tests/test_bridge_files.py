@@ -74,13 +74,14 @@ class Search(FilesCase):
         self.assertEqual(self.found("beta"), [FIRST])
 
     def test_a_file_read_right_after_its_save_is_not_trusted_yet(self):
-        self.file(FIRST).write_text("local early = 1\n", encoding="utf-8")
+        same = self.sources[FIRST].encode()  # what the place has, so only the time could send a search to the file
+        self.file(FIRST).write_bytes(same)
         self.scan()
         info = self.file(FIRST).stat()
         # The same size, and the time that a coarse clock would leave behind.
-        self.file(FIRST).write_text("local later = 1\n", encoding="utf-8")
+        self.file(FIRST).write_bytes(same.replace(b"alpha", b"later"))
         os.utime(self.file(FIRST), ns=(info.st_mtime_ns, info.st_mtime_ns))
-        self.assertEqual((self.found("later"), self.found("early")), ([FIRST], []))
+        self.assertEqual((self.found("later"), self.found("alpha")), ([FIRST], []))
 
     def test_one_file_that_cannot_be_read_does_not_end_the_search(self):
         self.file(FIRST).write_bytes(b"return '\xff'\n")
