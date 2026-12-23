@@ -127,4 +127,26 @@ jobs:
           python-version: |
             3.11
             3.14
+      - name: Read the compiler version for the cache key
+        id: rust
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      # Saved after a failure too, so the run that checks the fix does not compile the dependencies again.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: cargo-mac-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/Cargo.lock', 'core/Cargo.lock') }}
       - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
