@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import base64
 import binascii
@@ -37,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import bridge_files, sync_requires
 from .bridge_live import FolderWatch, LiveSync, ROUTES, SaveClock
+from .turns import yield_turns
 from .websocket_wakeup import Wakeups
 from .config import read_config
 from .config import RESERVED_NAMES
@@ -1527,6 +1527,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         writing them, so no two paths may name the same file. All writes finish before the transaction commits."""
         if not prevalidated:
             records = self.validate_records(connection, place, records, snapshot=True)
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
             writes = []
 
@@ -3871,6 +3872,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
         matching, differing, missing_local, groups = 0, [], [], {}
         identified = 0
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
             texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
         for row, local in zip(rows, texts):
@@ -4309,30 +4311,6 @@ def report_due(now, last, changed, save_due):
     if save_due < math.inf and now - last < REPORT_DELAY_SECONDS:
         return False
     return bool(changed) or now - last >= 1
-
-
-def ask_for_turns():
-    """Windows only: a little above normal. On a PC with every core busy, a normal process can wait more than two
-    seconds for its next turn, and a saved script waits with it. One started below normal stays there."""
-    if os.name == "nt":
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32")
-        kernel.GetCurrentProcess.restype = ctypes.c_void_p
-        kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
-        kernel.SetPriorityClass.argtypes = ctypes.c_void_p, ctypes.c_uint32
-        process = kernel.GetCurrentProcess()
-        if kernel.GetPriorityClass(process) == 0x20:  # NORMAL_PRIORITY_CLASS
-            kernel.SetPriorityClass(process, 0x8000)  # ABOVE_NORMAL_PRIORITY_CLASS
-
-
-def yield_turns():
-    """Takes this thread back to what it would have without ask_for_turns: nobody waits for what it does."""
-    if os.name == "nt":
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32")
-        kernel.GetCurrentThread.restype = ctypes.c_void_p
-        kernel.SetThreadPriority.argtypes = ctypes.c_void_p, ctypes.c_int
-        kernel.SetThreadPriority(kernel.GetCurrentThread(), -2)  # THREAD_PRIORITY_LOWEST
 
 
 class _Checkpoints:

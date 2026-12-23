@@ -5,6 +5,19 @@ Run: python -m studioworkflow.mcp --root GAME_FOLDER (a projects catalog folder 
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__":
+    if "--worker" not in sys.argv:
+        # The client starts this process, which only relays to a worker: it needs none of what is below.
+        from . import mcp_transport
+        mcp_transport.main()
+        sys.exit()
+    import threading
+    from . import prebuilt, turns
+    turns.ask_for_turns()
+    threading.Thread(target=prebuilt.probe_installed, name="installed tools", daemon=True).start()
+
 import atexit
 import collections
 import contextlib
@@ -20,7 +33,6 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -5708,7 +5720,7 @@ def warm_up():
     """What the first calls would otherwise wait for."""
     load_tool_modules()
     with contextlib.suppress(Exception):  # status reports it
-        mcp_health.fingerprint()
+        mcp_health.versions(None, [])
 
 
 def lane_places(target, place, *, studio=False):
@@ -5802,14 +5814,11 @@ def serve(root: Path | None):
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    root = Path(arguments[arguments.index("--root") + 1]) if "--root" in arguments else None
-    if "--tools" in arguments:
-        os.environ[mcp_tools.LIST] = arguments[arguments.index("--tools") + 1]
+    if "--worker" not in arguments:
+        return mcp_transport.main(arguments)
     sys.stdin.reconfigure(encoding="utf-8")
-    if "--worker" in arguments:
-        serve(root)
-    else:
-        mcp_transport.serve(root)
+    root = mcp_transport.options(arguments)
+    serve(None if root is None else Path(root))
 
 
 if __name__ == "__main__":

@@ -169,6 +169,8 @@ studioworkflow --root GAME_FOLDER init --place lobby=123456 --no-auto-sync --deb
 
 Each installation gets a plugin with its own name. Different games use separate folders, ports and plugins. Keep one bridge in charge of a place on each computer: a second observer for the same place is rejected.
 
+On Windows the bridge and the MCP server run a little above normal priority, so a busy PC does not hold a saved script or a call. What they start runs at normal priority, and a bridge started below normal stays there.
+
 Setup looks at the other StudioWorkflow plugins in the plugins folder, the older plugin format included. It refuses a Place ID or an explicitly chosen port that another installation already uses, even when that bridge is stopped. Automatic port selection avoids them. To clear a conflict, uninstall the other installation through its own game folder.
 
 For new Windows workspaces the allocator uses the system IPv4 TCP dynamic range when available (fallback 49152–65535). It prefers ports 20000–40000 outside that range and probes loopback availability. Existing configurations retain their port across upgrades. A probe cannot reserve the port after setup.

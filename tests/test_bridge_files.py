@@ -105,7 +105,7 @@ class Search(FilesCase):
 
         for path in paths[1:]:
             edit(path)
-        with patch.object(bridge_files, "ThreadPoolExecutor", side_effect=RuntimeError("a pool")):
+        with patch("concurrent.futures.ThreadPoolExecutor", side_effect=RuntimeError("a pool")):
             self.assertEqual(self.found("fresh"), paths[1:])
             edit(paths[0])
             with self.assertRaisesRegex(RuntimeError, "a pool"):
@@ -216,7 +216,7 @@ class Workers(unittest.TestCase):
 
     def test_closing_ends_every_thread(self):
         started, start = [], threading.Thread.start
-        with patch.object(threading.Thread, "start", lambda thread: (start(thread), started.append(thread))):
+        with patch.object(threading.Thread, "start", lambda thread: (started.append(thread), start(thread))):
             self.workers.start()
             done = threading.Semaphore(0)
             for _ in range(10):
@@ -238,7 +238,7 @@ class Turns(unittest.TestCase):
 kernel = ctypes.WinDLL("kernel32"); kernel.GetCurrentProcess.restype = ctypes.c_void_p
 kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
 if len(sys.argv) < 2:
-    from studioworkflow.bridge import ask_for_turns
+    from studioworkflow.turns import ask_for_turns
     ask_for_turns()
     subprocess.run([sys.executable, "-c", sys.stdin.read(), "child"], check=True)
 print(hex(kernel.GetPriorityClass(kernel.GetCurrentProcess())))"""
