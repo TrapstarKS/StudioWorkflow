@@ -318,13 +318,15 @@ class Checkpoint(FilesCase):
         self.post("/changes", scripts=[self.record("local fresh = 1\n", FIRST)])
         with patch.object(bridge, "atomic_write", side_effect=OSError("disk full")), self.assertRaises(OSError):
             self.ws.checkpoint("main", self.known)
-        self.assertNotEqual(self.ws.checkpoint("main", self.known)["commit"], self.first["commit"])
+        again = self.ws.checkpoint("main", self.known)
+        self.assertIsNotNone(again, "The copy that failed was taken for a finished one")
+        self.assertNotEqual(again["commit"], self.first["commit"])
 
     def test_the_maintenance_thread_does_not_wait_for_it(self):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         checkpoints = bridge._Checkpoints(self.ws)
-        with patch.object(self.ws, "checkpoint", side_effect=lambda *_: (entered.set(), release.wait(20))) as made:
+        with patch.object(self.ws, "checkpoint", side_effect=lambda *_: (entered.set(), release.wait(6))) as made:
             checkpoints.start(["main"])
             self.assertTrue(entered.wait(5))
             checkpoints.start(["main"])  # one at a time
