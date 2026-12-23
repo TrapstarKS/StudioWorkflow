@@ -19,6 +19,8 @@ mod visual;
 pub(crate) mod avatar;
 #[path = "video.rs"]
 mod video;
+#[path = "play_pace.rs"]
+pub(crate) mod pace;
 
 use crate::engine::{self, Finished};
 use kiu_core::{Doc, LogKind, LogLine, Model};
@@ -47,6 +49,8 @@ const SCRIPTED_SECONDS: f64 = 300.0;
 // callers stop waiting at about a minute, so stay under it
 const REAL_SECONDS: f64 = 45.0;
 pub const MAX_REAL_SECONDS: f64 = 600.0;
+// what a run without its own real_seconds may add while its downloads advance. playtest.py gives the process 180 s more than the run
+const DOWNLOAD_SECONDS: f64 = 90.0;
 pub const MAX_PLAYERS: usize = 8;
 // chunk name for the caller's Luau (run, conditions, watch, probe)
 const CHUNK_NAME: &str = "step";
@@ -179,6 +183,8 @@ pub struct Plan {
     speed: Option<f64>,
     seconds: f64,
     real: f64,
+    // real time added to it while downloads advance
+    more: f64,
     watch: Vec<(String, String)>,
     devices: Vec<Option<Device>>,
     side: Side,
@@ -489,10 +495,16 @@ impl Plan {
         };
         let scripted = !steps.is_empty() || until.is_some();
         let seconds = if request["seconds"].is_null() { if scripted { SCRIPTED_SECONDS } else { FREE_SECONDS } } else { number_of(&request["seconds"], "seconds (the most game time the run takes)", 0.5, MAX_SECONDS)? };
-        let real = if request["real_seconds"].is_null() {
-            if steps.iter().any(|step| step.video.is_some()) { MAX_REAL_SECONDS } else { REAL_SECONDS }
+        let (real, more) = if request["real_seconds"].is_null() {
+            let waits: f64 = steps.iter().filter_map(|step| match &step.action {
+                Action::Capture(shot) => shot.asked_wait(),
+                _ => None,
+            }).map(|wait| wait.as_secs_f64()).sum();
+            let video = steps.iter().any(|step| step.video.is_some());
+            let real = if video { MAX_REAL_SECONDS } else { (REAL_SECONDS + waits).min(MAX_REAL_SECONDS) };
+            (real, DOWNLOAD_SECONDS.min(MAX_REAL_SECONDS - real))
         } else {
-            number_of(&request["real_seconds"], "real_seconds (the most real time the run takes)", 1.0, MAX_REAL_SECONDS)?
+            (number_of(&request["real_seconds"], "real_seconds (the most real time the run takes)", 1.0, MAX_REAL_SECONDS)?, 0.0)
         };
         let watch: Vec<(String, String)> = match &request["watch"] {
             Value::Null => Vec::new(),
@@ -556,6 +568,7 @@ impl Plan {
             speed,
             seconds,
             real,
+            more,
             watch,
             devices,
             limit_given: !request["limit"].is_null(),
@@ -1520,6 +1533,10 @@ struct Run<'a> {
     watched: Vec<Watched>,
     // `watch` values right before the current step acted, after it found its target
     base: Option<Vec<Watched>>,
+    allowance: visual::Allowance,
+    clock: pace::Clock,
+    // a step waits for a condition
+    waiting: bool,
 }
 
 // On Roblox a kicked player is gone; the engine keeps playing, so the run has to report it.
@@ -2163,7 +2180,7 @@ impl<'a> Run<'a> {
     }
 
     fn time_left(&self) -> Duration {
-        Duration::from_secs_f64(self.plan.real).saturating_sub(self.started.elapsed())
+        (Duration::from_secs_f64(self.plan.real) + self.allowance.used()).saturating_sub(self.started.elapsed())
     }
 
     fn running(&mut self) -> bool {
@@ -2195,6 +2212,13 @@ impl<'a> Run<'a> {
         // Keep paced batches within the one-second sleep below, including long holds.
         let batch = self.plan.speed.map_or(600, |speed| (speed / FRAME).clamp(1.0, 600.0) as u32);
         let frames = frames.clamp(1, self.remaining().min(batch));
+        let began = Instant::now();
+        // The profiler times the engine, not the network.
+        let brake = if self.perf.is_some() { None } else {
+            let others = || if self.waiting { kiu_engine::assets::queue_size(&self.shared) } else { 0 };
+            self.clock.brake(others)
+        };
+        let frames = if brake.is_some() { 1 } else { frames };
         if let Some(session) = &mut self.perf {
             session.before_step();
         }
@@ -2224,8 +2248,13 @@ impl<'a> Run<'a> {
             }
         }
         self.drain();
+        if self.stop.is_none() && let Some(each) = brake {
+            let paced = self.plan.speed.map_or(0.0, |speed| f64::from(frames) * FRAME / speed);
+            self.clock.rest(began, each, Duration::from_secs_f64(paced));
+        }
         if self.stop.is_none() && let Some(speed) = self.plan.speed {
-            let elapsed = self.started.elapsed().as_secs_f64();
+            // Time held for a download is not time the game has to catch up.
+            let elapsed = (self.started.elapsed() - self.clock.held).as_secs_f64();
             let ahead = (self.now() / speed).min(self.plan.real) - elapsed;
             if ahead > 0.0 {
                 std::thread::sleep(Duration::from_secs_f64(ahead.min(1.0)));
@@ -2626,8 +2655,15 @@ impl<'a> Run<'a> {
         outcome
     }
 
-    // the error carries the condition's last value
     fn until(&mut self, code: &str, side: Side, player: usize, timeout: f64) -> Result<f64, String> {
+        self.waiting = true;
+        let result = self.watch_for(code, side, player, timeout);
+        self.waiting = false;
+        result
+    }
+
+    // the error carries the condition's last value
+    fn watch_for(&mut self, code: &str, side: Side, player: usize, timeout: f64) -> Result<f64, String> {
         let token = engine::token();
         let chunk = format!("local function swCheck() {}{}\nend\n{}", self.env(player), engine::body(code), WATCHER.replace("@TOKEN@", &luau_string(&token)).replace("@TIMEOUT@", &timeout.to_string()));
         if self.eval(side, player, "", &chunk, 2.0)? == true {
@@ -3008,6 +3044,8 @@ struct Played {
     visual: Option<Value>,
     device: Option<String>,
     ok: bool,
+    // the scenario alone, without the picture
+    steps_ok: bool,
     steps: Vec<Value>,
     failed: Option<(usize, String)>,
     skipped: usize,
@@ -3056,6 +3094,17 @@ fn reconcile_comparisons(
             *stopped = if stopped.as_str() == "steps done" { message } else { format!("{stopped}; {message}") };
         }
     }
+}
+
+/// Whether no step failed, once the comparisons that `undecided` leaves open have failed theirs.
+fn steps_passed(
+    shots: Option<&mut [Value]>, steps: &mut [Value], failed: &mut Option<(usize, String)>, stopped: &mut String,
+    undecided: Option<&str>,
+) -> bool {
+    if let (Some(shots), Some(reason)) = (shots, undecided) {
+        reconcile_comparisons(shots, steps, failed, stopped, reason);
+    }
+    failed.is_none()
 }
 
 pub(crate) fn shared(doc: Doc, run: Option<&AssetRun>, drawing: bool) -> Arc<Shared> {
@@ -3141,6 +3190,7 @@ fn play_once(
     })?;
     let play_ms = startup.elapsed().as_millis();
     let mut visual = plan.session(device, startup);
+    let allowance = visual.as_ref().map_or_else(|| plan.allowance(), |session| session.allowance.clone());
     if let Some(session) = &mut visual {
         session.avatar = media.identity.as_ref().and_then(|id| id.avatar.clone()).map(avatar::Camera::new);
         session.assets = media.run.cloned();
@@ -3164,6 +3214,9 @@ fn play_once(
         stop: None,
         watched: vec![Watched::default(); plan.watch.len()],
         base: None,
+        clock: pace::Clock::new(allowance.clone(), plan.real),
+        allowance,
+        waiting: false,
     };
     run.drain();
     run.pass(WARM_UP);
@@ -3246,7 +3299,10 @@ fn play_once(
     let mut stopped = match (&failed, &until, &run.stop) {
         (Some((index, _)), _, _) => format!("step {index} failed"),
         _ if !run.log.kicked.is_empty() && (skipped > 0 || plan.until.is_some()) => run.log.kicked[0].text(),
-        (_, _, Some(Stop::Budget)) => format!("real-time budget ({} s)", plan.real),
+        (_, _, Some(Stop::Budget)) => match run.allowance.used().as_secs_f64() {
+            0.0 => format!("real-time budget ({} s)", plan.real),
+            more => format!("real-time budget ({} s, and {more:.0} s for downloads)", plan.real),
+        },
         (_, _, Some(Stop::Engine(error))) => format!("engine stopped: {error}"),
         (_, _, Some(Stop::Log)) => "lost output or replies".to_string(),
         (_, Some(Err(_)), _) => format!("until was not true in {} s", plan.seconds),
@@ -3257,18 +3313,21 @@ fn play_once(
     };
     // Asked once the Play is over: an asset can fail at any point of it.
     let incomplete_assets = assets_failed();
+    // A missing image is not a failed step. A comparison it leaves undecided is one.
+    let mut undecided = None;
     if let Some(visual) = &mut run.visual {
         visual.incomplete_assets = incomplete_assets;
         let incomplete = incomplete_assets || run.log.assets > 0 || visual.shots.iter().any(|s| !visual::complete(s));
         if incomplete || run.log.incomplete() {
-            let reason = if incomplete { "candidate_assets" } else { "incomplete_log" };
-            reconcile_comparisons(&mut visual.shots, &mut steps, &mut failed, &mut stopped, reason);
+            undecided = Some(if incomplete { "candidate_assets" } else { "incomplete_log" });
         }
     }
-    let snapshot = kiu_engine::gaps::snapshot(&shared);
-    let ok = failed.is_none() && skipped == 0 && run.log.kicked.is_empty() && !run.log.incomplete()
-        && run.visual.as_ref().is_none_or(|v| !incomplete_assets && run.log.assets == 0 && v.shots.iter().all(visual::complete))
+    let steps_ok = steps_passed(run.visual.as_mut().map(|v| &mut v.shots[..]), &mut steps, &mut failed, &mut stopped, undecided)
+        && skipped == 0 && run.log.kicked.is_empty() && !run.log.incomplete()
         && !matches!(until, Some(Err(_))) && run.stop.is_none();
+    let snapshot = kiu_engine::gaps::snapshot(&shared);
+    let ok = steps_ok
+        && run.visual.as_ref().is_none_or(|v| !incomplete_assets && run.log.assets == 0 && v.shots.iter().all(visual::complete));
     let diagnostics = plan.strict_apis.then(|| {
         let complete = ok && probe.as_ref().is_none_or(api_diagnostics::probe_complete);
         api_diagnostics::inspect(&snapshot, Some(HELPER), complete, plan.limit)
@@ -3282,6 +3341,7 @@ fn play_once(
         visual: run.visual.map(|v| plan.visual_report(v, play_ms)),
         device: device.map(|d| d.label.clone()),
         ok,
+        steps_ok,
         steps,
         failed,
         skipped,
@@ -3370,10 +3430,16 @@ fn summary(plan: &Plan, played: &Played, errors: u64) -> String {
     if errors > 0 {
         parts.push(format!("{errors} error{} in the output", if errors == 1 { "" } else { "s" }));
     }
-    if plan.output.is_some() && played.log.assets > 0 {
-        parts.push(format!("capture incomplete: {} asset failures", played.log.assets));
+    let missing = if plan.output.is_some() && played.log.assets > 0 {
+        format!("{} asset failures", played.log.assets)
     } else if played.visual.as_ref().is_some_and(|v| v["render_incomplete"] == true) {
-        parts.push("capture incomplete: assets missing or pending".into());
+        "assets missing or pending".into()
+    } else {
+        String::new()
+    };
+    if !missing.is_empty() {
+        let only = if played.steps_ok { ". No step failed" } else { "" };
+        parts.push(format!("capture incomplete: {missing}{only}"));
     }
     parts.join("; ")
 }
@@ -3390,6 +3456,9 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
         out.insert("device".into(), json!(device));
     }
     out.insert("ok".into(), json!(played.ok));
+    if played.visual.is_some() {
+        out.insert("steps_ok".into(), json!(played.steps_ok));
+    }
     if let Some(visual) = &mut played.visual && (assets > 0 || visual["render_incomplete"] == true) {
         visual["render_incomplete"] = json!(true);
         out.insert("render_incomplete".into(), json!(true));
@@ -3701,11 +3770,16 @@ impl Plan {
         report
     }
 
+    fn allowance(&self) -> visual::Allowance {
+        visual::Allowance::new(Duration::from_secs_f64(self.more))
+    }
+
     fn session(&self, device: Option<&Device>, started: Instant) -> Option<visual::Session> {
         let dir = self.output.clone()?;
         let size = device.map_or([1280,720], |d| d.view.map(|v| v as u32));
         let insets = device.map_or([0.;4], |d| d.emulation.insets);
         let mut session = visual::Session::new(dir, size, insets, started + Duration::from_secs_f64(self.real));
+        session.allowance = self.allowance();
         session.prefetch_hud = self.steps.iter().any(|s| matches!(&s.action, Action::Capture(shot) if shot.draws_hud()));
         session.recording = self.video.map(|_| video::Recording::default());
         Some(session)
@@ -3745,7 +3819,7 @@ impl Plan {
         }
         let visual = self.visual_report(session, load_ms);
         let unrendered = visual::unrendered(&visual);
-        let mut report = json!({"ok":failed.is_none() && !incomplete,"stopped":reason,"summary":reason,"failed_step":failed,
+        let mut report = json!({"ok":failed.is_none() && !incomplete,"steps_ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
             "render_incomplete":incomplete,
             "not_covered":["visuals: Kiu renderer. ForceField may appear flat. Confirm material fidelity in Studio."],
             "time":{"real":round(started.elapsed().as_secs_f64()),"played":0},
@@ -4117,7 +4191,7 @@ mod log_tests {
             log.record(&item, &scripted());
         }
         let mut played = Played {
-            perf: None, diagnostics: None, visual: None, device: None, ok: true,
+            perf: None, diagnostics: None, visual: None, device: None, ok: true, steps_ok: true,
             steps: vec![], failed: None, skipped: 0, until: None, watched: vec![],
             stopped: "steps done".into(), played: 2.0, real: 0.0, log,
             gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![],
@@ -4135,8 +4209,14 @@ mod log_tests {
 }
 
 // Studio resource discovery is cached at the first engine startup in this test process.
+// One test at a time holds the engine's clock.
 #[cfg(test)]
-fn seal_test_engine() {
+pub(crate) fn perf_gate() -> std::sync::MutexGuard<'static, ()> {
+    perf::TEST_GATE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn seal_test_engine() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         std::env::set_var("KIU_LOCAL_STORES", "1");
@@ -4213,7 +4293,7 @@ mod perf_tests {
     }
 
     fn blank(request: Value) -> Value {
-        let _gate = perf::TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let _gate = perf_gate();
         let temp = std::env::temp_dir().join(format!("sw-clock-{}", std::process::id()));
         std::fs::create_dir(&temp).unwrap();
         let stage = Stage {
@@ -4280,6 +4360,60 @@ mod perf_tests {
         assert_eq!(complete["steps"][1]["ok"], true);
         assert_eq!(complete["perf"]["frames"], 96);
         assert_eq!(complete["probe"]["finished"], true);
+    }
+
+    #[test]
+    fn a_missing_image_and_a_failed_step_are_told_apart() {
+        let _gate = perf_gate();
+        seal_test_engine();
+        let temp = std::env::temp_dir().join(format!("sw-steps-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let stage = Stage {
+            data_dir: temp.join("data"), temp: temp.clone(), allow_http: false,
+            players: vec![Player { name: "Player1".into(), user_id: -1 }],
+        };
+        for (step, passed) in [(json!({"wait":0.1}), true), (json!({"click":[-1,0]}), false)] {
+            let plan = Plan::parse(&json!({"seconds":2, "steps":[step]}), 1).unwrap();
+            let media = Media { run: None, identity: None, persist: false, seed: None };
+            let doc = Doc::new(kiu_core::io::new_place(true));
+            let mut played = play_once(&plan, None, doc, &stage.data_dir, &stage, &|| false, &media).unwrap();
+            assert_eq!((played.steps_ok, played.ok), (passed, passed));
+            // The picture of the same run, taken while an image was still on its way.
+            played.visual = Some(json!({"render_incomplete":true, "captures":[]}));
+            played.ok = false;
+            let report = run_json(&plan, &mut played, &stage);
+            assert_eq!(report["steps_ok"], passed, "{report}");
+            assert_eq!((&report["ok"], &report["render_incomplete"]), (&json!(false), &json!(true)));
+            let summary = report["summary"].as_str().unwrap();
+            assert!(summary.contains("capture incomplete") && summary.ends_with("No step failed") == passed, "{summary}");
+        }
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn a_comparison_left_undecided_by_a_missing_asset_is_a_failed_step() {
+        let judged = |shot: Value, undecided| {
+            let (mut shots, mut steps) = ([shot], [json!({"i":1, "capture":true, "ok":true})]);
+            let (mut failed, mut stopped) = (None, "steps done".to_owned());
+            let passed = steps_passed(Some(&mut shots), &mut steps, &mut failed, &mut stopped, undecided);
+            assert_eq!(passed, failed.is_none() && steps[0]["ok"] == true);
+            passed
+        };
+        let compared = json!({"step":1, "comparison":{"status":"pass", "reference":"run-1"}});
+        assert!(judged(compared.clone(), None));
+        assert!(!judged(compared, Some("candidate_assets")));
+        assert!(judged(json!({"step":1}), Some("candidate_assets")), "a missing image alone fails no step");
+    }
+
+    #[test]
+    fn a_run_without_its_own_limit_may_wait_longer_for_downloads() {
+        let limits = |request: Value| Plan::parse(&request, 1).map(|plan| (plan.real, plan.more)).unwrap();
+        assert_eq!(limits(json!({"steps":[{"wait":1}]})), (45.0, 90.0));
+        assert_eq!(limits(json!({"steps":[{"wait":1}], "real_seconds":45})), (45.0, 0.0), "an explicit limit is a promise");
+        let shot = json!({"capture":{"wait_assets":true}});
+        assert_eq!(limits(json!({"steps":[shot, shot], "capture_dir":"unused"})), (105.0, 90.0));
+        let video = json!({"capture":{"video":true,"fps":30,"duration":1}});
+        assert_eq!(limits(json!({"steps":[video], "capture_dir":"unused"})), (600.0, 0.0));
     }
 
     #[test]
@@ -4449,7 +4583,7 @@ mod perf_tests {
 
     #[test]
     fn capped_step_finishes_the_session_and_keeps_the_failure_in_the_visual_report() {
-        let _gate = perf::TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let _gate = perf_gate();
         let plan = Plan::parse(&json!({
             "perf":true, "strict_apis":true, "seconds":0.75, "steps":[{"wait":3},{"wait":1}]
         }), 1).unwrap();

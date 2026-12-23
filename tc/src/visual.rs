@@ -44,11 +44,18 @@ pub struct Shot {
     scale: Option<f32>,
     #[serde(skip)]
     wait_assets: Option<Duration>,
+    // wait_assets false: the picture as it is, however many assets are on their way.
+    #[serde(skip)]
+    at_once: bool,
     #[serde(skip)]
     compare: Option<compare::Request>,
 }
 
 impl Shot {
+    pub(super) fn asked_wait(&self) -> Option<Duration> {
+        self.wait_assets
+    }
+
     pub(super) fn draws_hud(&self) -> bool {
         self.hud.unwrap_or(true)
     }
@@ -60,6 +67,7 @@ impl Shot {
             let mut options = value.clone();
             let compare = options.as_object_mut().ok_or("capture needs true or camera options")?
                 .remove("compare").map(compare::Request::parse).transpose()?;
+            let at_once = options["wait_assets"] == false;
             let wait = match options.as_object_mut().unwrap().remove("wait_assets") {
                 None | Some(Value::Bool(false)) => None,
                 Some(Value::Bool(true)) => Some(Duration::from_secs(30)),
@@ -71,6 +79,7 @@ impl Shot {
             let mut shot: Self = serde_json::from_value(options).map_err(|e| format!("capture needs true or camera options: {e}"))?;
             shot.compare = compare;
             shot.wait_assets = wait;
+            shot.at_once = at_once;
             shot
         };
         if spec.from.is_some() != spec.at.is_some() || spec.from.is_some() && spec.focus.is_some() {
@@ -325,6 +334,43 @@ fn reuse_frame_assets(missing: &mut Value, shots: &[Value]) {
 }
 
 const RESERVE: Duration = Duration::from_millis(250);
+// Of the allowance, what a picture that waited to its ceiling keeps for drawing what it has.
+const FINISH: Duration = Duration::from_secs(15);
+/// Real time a run may take beyond real_seconds: while its downloads advance, and to finish a picture that waited for them.
+#[derive(Clone, Default)]
+pub(super) struct Allowance(Arc<std::sync::Mutex<[Duration; 2]>>);
+
+impl Allowance {
+    pub(super) fn new(most: Duration) -> Self {
+        Self(Arc::new(std::sync::Mutex::new([most, Duration::ZERO])))
+    }
+
+    fn read(&self) -> [Duration; 2] {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn left(&self) -> Duration {
+        self.read()[0]
+    }
+
+    pub(super) fn used(&self) -> Duration {
+        self.read()[1]
+    }
+
+    /// Until when a picture may wait past `soft`, and when it has to be done. Without an allowance
+    /// neither moves: the rest of the run's own time belongs to its other steps.
+    fn reach(&self, soft: Instant, deadline: Instant) -> (Instant, Instant) {
+        let left = self.left();
+        (soft + left.saturating_sub(FINISH), deadline + left)
+    }
+
+    pub(super) fn spend(&self, time: Duration) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let time = time.min(state[0]);
+        state[0] -= time;
+        state[1] += time;
+    }
+}
 
 /// Opening the GPU and dressing the avatar come before the images of a picture. Neither uses up their wait.
 fn postponed(until: Instant, spent: Duration, deadline: Instant) -> Instant {
@@ -404,6 +450,7 @@ pub struct Session {
     insets: [f32; 4],
     dir: PathBuf,
     deadline: Instant,
+    pub(super) allowance: Allowance,
     cache: PathBuf,
     driver: driver::Driver<Option<Box<Gpu>>>,
     pub(super) model_blocked: bool,
@@ -427,6 +474,7 @@ impl Session {
             insets,
             dir,
             deadline,
+            allowance: Allowance::default(),
             cache: kiu_mesh::fetch::cache_root(),
             driver: driver::Driver::default(),
             model_blocked: false,
@@ -436,6 +484,17 @@ impl Session {
             early_images: Vec::new(),
             effects: Arc::default(),
         }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.deadline + self.allowance.used()
+    }
+
+    // A picture that is almost done takes what it still needs from the allowance.
+    fn expired(&self) -> bool {
+        let (over, left) = (Instant::now().saturating_duration_since(self.deadline()), self.allowance.left());
+        self.allowance.spend(over);
+        over > left
     }
 
     pub(super) fn collect_effects(&mut self, shared: &kiu_engine::Shared, time: f64) {
@@ -483,7 +542,8 @@ impl Session {
             Source::Edit(_) => (None, None),
         };
         let start = Instant::now();
-        if start >= self.deadline {
+        let deadline = self.deadline();
+        if start >= deadline {
             return Err("real_seconds expired before capture".into());
         }
         let comparison = spec.compare.as_ref().map(|request| request.at_round(round)).transpose()?;
@@ -500,7 +560,13 @@ impl Session {
         let video_round = video_tick.map(|_| round);
         let video_time = if self.recording.is_some() { time } else { None };
         let frame = self.frames + 1;
-        let until = asset_cutoff(start, self.deadline, wait, video_round, self.shots.last());
+        let soft = asset_cutoff(start, deadline, wait, video_round, self.shots.last());
+        // The frames of a video keep its rate.
+        let (hard, end) = if spec.at_once || video_tick.is_some() { (soft, deadline) } else {
+            self.allowance.reach(soft, deadline)
+        };
+        let patience = ready::Patience::new(soft, hard, super::pace::arrivals).ending(end)
+            .while_working(|| kiu_render::layered::pending() > 0);
         let mut actor = self.avatar.as_mut();
         let mut outfit = super::avatar::Frame::default();
         let input = match source {
@@ -510,9 +576,9 @@ impl Session {
         let mut retried = false;
         let mut first_draw = true;
         let (init, build, mut missing, composed, cam, gpu) = loop {
-            let generation = match kiu_render::headless_gpu(self.deadline) {
+            let generation = match kiu_render::headless_gpu(patience.end(deadline)) {
                 Ok(generation) => generation,
-                Err(kiu_render::GpuError::Lost) if !retried && Instant::now() < self.deadline => {
+                Err(kiu_render::GpuError::Lost) if !retried && Instant::now() < patience.end(deadline) => {
                     retried = true;
                     continue;
                 }
@@ -529,17 +595,17 @@ impl Session {
             };
             let in_view = visible.is_some();
             let warm = visible.zip(actor.as_ref().filter(|a| !a.load.settled()).map(|a| a.load.clone()));
-            let allowed = if warm.is_some() { until } else { start };
+            let allowed = if warm.is_some() { patience.clone() } else { patience.without_wait(start) };
+            let dressing = patience.clone();
             let worker = generation.clone();
             let shared = shared.cloned();
             let assets = self.assets.clone();
             let insets = self.insets;
             let cache = self.cache.clone();
             let access = driver::ModelAccess::default();
-            let deadline = self.deadline;
             let fixed = wait.is_some() || video_round.is_some();
             let reader = access.clone();
-            let initialized = self.driver.run(self.deadline, allowed, retried, || generation.discard(), move |slot, limit| {
+            let initialized = self.driver.run(deadline, allowed, retried, || generation.discard(), move |slot, limit| {
                 if slot.as_ref().is_none_or(|gpu| !Arc::ptr_eq(&gpu.generation, &worker)) {
                     let stores = assets.as_ref().map(|run| run.stores().as_ref());
                     let mut gpu = Gpu::in_cache(insets, shared.as_deref(), stores, &cache, worker)
@@ -553,25 +619,27 @@ impl Session {
                 let waited = if let (Some((cam, load)), Some(shared)) = (warm, shared) {
                     let _reading = reader.enter()?;
                     // The driver gives up on this job at `limit`.
-                    gpu.wait_for_avatar(&shared, &cam, size, &load, postponed(until, init, limit))
+                    dressing.postpone(|at| postponed(at, init, limit));
+                    gpu.wait_for_avatar(&shared, &cam, size, &load, &dressing)
                 } else {
                     Duration::ZERO
                 };
                 let spent = if fixed { init } else { init + waited };
-                Ok((init.as_millis(), waited, postponed(until, spent, deadline)))
+                Ok((init.as_millis(), waited, spent))
             });
-            let (init, waited, until) = match initialized {
+            let (init, waited, spent) = match initialized {
                 Ok(times) => times,
                 Err(error) if access.close_while_reading() => {
                     self.model_blocked = true;
                     return Err(error);
                 }
-                Err(_) if !retried && Instant::now() < self.deadline => {
+                Err(_) if !retried && Instant::now() < patience.end(deadline) => {
                     retried = true;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
+            patience.postpone(|at| postponed(at, spent, deadline));
             if let (Some(avatar), Source::Play(shared, engine, at)) = (actor.take(), source)
                 && in_view
             {
@@ -586,7 +654,8 @@ impl Session {
             let reader = access.clone();
             let drain = std::mem::take(&mut first_draw);
             let device = self.insets;
-            let drawn = self.driver.draw(self.deadline, until, retried, || generation.discard(), move |slot, submit| {
+            let waiting = patience.clone();
+            let drawn = self.driver.draw(deadline, patience.clone(), retried, || generation.discard(), move |slot, submit| {
                 let gpu = slot.as_mut().ok_or("missing GPU worker state")?;
                 picture.freeze(&mut gpu.scene, &reader)?;
                 let (doc, cam, containers, changes) = match picture.frame(&shot, aspect, hud, drain) {
@@ -599,7 +668,7 @@ impl Session {
                 } else if gpu.frames.has_world() || !gpu.gui.viewport_textures.is_empty() {
                     gpu.viewports(doc, shot.scale.unwrap_or(1.), false);
                 }
-                let mut missing = gpu.world(doc, &cam, size, time, until, video_tick.is_some(), changes, &effects);
+                let mut missing = gpu.world(doc, &cam, size, time, waiting.clone(), video_tick.is_some(), changes, &effects);
                 let build = start.elapsed().as_millis();
                 let limit = submit();
                 if Instant::now() >= limit || gpu.generation.is_lost() {
@@ -611,7 +680,7 @@ impl Session {
                 if gpu.generation.is_lost() {
                     return Err(kiu_render::GpuError::Lost.to_string());
                 }
-                let composed = gpu.compose(doc, view, area, size, &containers, &shot, until, video_time);
+                let composed = gpu.compose(doc, view, area, size, &containers, &shot, waiting.clone(), video_time);
                 let (mut composed, read) = match composed {
                     Ok(frame) => frame,
                     Err(error) => return Ok(Err((error, true))),
@@ -621,6 +690,7 @@ impl Session {
                     let scale = shot.scale.unwrap_or(1.);
                     composed.missing_ui = gpu.missing_ui(doc, &containers, area, device, composed.region, scale);
                 }
+                let limit = limit.max(driver::cutoff(waiting.until(), waiting.end(deadline), retried));
                 gpu.read_pixels(read, &mut pixels, limit)?;
                 gpu.frames.append_ids(&mut missing);
                 Ok(Ok((build, missing, composed, cam, gpu.stats(), pixels)))
@@ -640,11 +710,12 @@ impl Session {
                     self.model_blocked = true;
                     return Err(error);
                 }
-                Err(_) if !retried && Instant::now() < self.deadline => retried = true,
+                Err(_) if !retried && Instant::now() < patience.end(deadline) => retried = true,
                 Err(error) => return Err(error),
             }
         };
         drop(input);
+        self.allowance.spend(patience.late());
         if self.recording.is_none() {
             self.frames = frame;
         }
@@ -665,7 +736,7 @@ impl Session {
         let read = start.elapsed().as_millis();
         let [x, y, width, height] = region;
         if video_tick.is_some() {
-            if Instant::now() >= self.deadline {
+            if Instant::now() >= self.deadline() {
                 return Err("real_seconds expired before writing video frame".into());
             }
             self.recording.as_mut().ok_or("missing Play video schedule")?.accept_size([width, height])?;
@@ -738,7 +809,7 @@ impl Session {
         // Retain the entire PNG sequence. Any incomplete frame disqualifies the run.
         let mut failure = None;
         if let Some(request) = comparison {
-            let result = request.evaluate(&self.dir, &self.shots, &info, &self.pixels, self.deadline);
+            let result = request.evaluate(&self.dir, &self.shots, &info, &self.pixels, self.deadline() + self.allowance.left());
             let total = start.elapsed().as_millis();
             info["ms"]["compare"] = json!(total - elapsed);
             info["ms"]["total"] = json!(total);
@@ -754,7 +825,7 @@ impl Session {
         if let Some(error) = failure {
             return Err(error);
         }
-        if Instant::now() > self.deadline {
+        if self.expired() {
             return Err("real_seconds expired during capture".into());
         }
         Ok(json!(self.frames))
@@ -1136,11 +1207,11 @@ impl Gpu {
 
     fn wait_for_avatar(
         &mut self, shared: &kiu_engine::Shared, cam: &Camera, size: [u32; 2],
-        load: &kiu_engine::AvatarLoad, until: Instant,
+        load: &kiu_engine::AvatarLoad, patience: &ready::Patience,
     ) -> Duration {
         self.visible(shared.model.read().active(), cam, size);
         let start = Instant::now();
-        if start >= until || load.settled() {
+        if start >= patience.until() || load.settled() {
             return Duration::ZERO;
         }
         let manifest = self.manifest.as_mut().unwrap();
@@ -1151,23 +1222,23 @@ impl Gpu {
         };
         let (progress, retry) = request_scene(manifest, shared.model.read().active(), &source);
         if progress.settled() {
-            load.wait_until(until);
+            ready::Wake::dressed(load, patience);
             return start.elapsed();
         }
-        // One deadline for both sources. Keep transient scene requests moving while dressing.
+        // One limit for both sources. Keep transient scene requests moving while dressing.
         std::thread::scope(|scope| {
             let wake = &self.wake;
             let waiter = std::thread::Builder::new().name("play-appearance".into()).spawn_scoped(scope, move || {
-                load.wait_until(until);
+                ready::Wake::dressed(load, patience);
                 wake.signal();
             });
             if waiter.is_err() {
-                let remaining = until.saturating_duration_since(Instant::now());
+                let remaining = patience.until().saturating_duration_since(Instant::now());
                 let delay = retry.unwrap_or(remaining).min(remaining);
-                load.wait_until((Instant::now() + delay).min(until));
+                load.wait_until(Instant::now() + delay);
                 return;
             }
-            wake.settle_with_retry(until, || {
+            wake.settle_with_retry(patience.clone(), || {
                 let model = shared.model.read();
                 let (_, retry) = request_scene(manifest, model.active(), &source);
                 ((), !load.settled(), retry)
@@ -1191,9 +1262,10 @@ impl Gpu {
     }
 
     fn world(
-        &mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: Option<f64>, until: Instant,
+        &mut self, doc: &Doc, cam: &Camera, size: [u32; 2], time: Option<f64>, patience: impl Into<ready::Patience>,
         video: bool, mut changes: scene::Changes, effects: &effects::History,
     ) -> Value {
+        let patience = patience.into();
         self.visible(doc, cam, size);
         let now = time.unwrap_or_default() as f32;
         self.params = scene::scene_params(&doc.dom);
@@ -1212,7 +1284,7 @@ impl Gpu {
         let mut unchanged = video && self.previous == Some(key);
         let scene = &mut self.scene;
         frame.step = Some(self.playback.advance(doc, time, effects, |r, call, age| scene.call_effect(r, call, age)));
-        let ((pending, outside_view, blocked), waited) = self.wake.settle_with_retry(until, || {
+        let ((pending, outside_view, blocked), waited) = self.wake.settle_with_retry(patience.clone(), || {
             let source = scene::Drawn { stores, fits: scene.fits(), world: &*gpu.renderer };
             let (progress, retry) = request_scene(manifest, doc, &source);
             let changed = scene.update(doc, &changes, &frame, stores, &mut gpu);
@@ -1225,6 +1297,7 @@ impl Gpu {
             let visible = scene.waiting_visible();
             let pending = visible.max(progress.coming);
             let outside_view = scene.waiting().saturating_sub(visible);
+            let until = patience.until();
             let blocked = retry.is_some() && !scene.fonts_pending() && Instant::now() < until
                 && self.assets.upgrade().is_some_and(|run| {
                     retries_too_late(manifest.visible(), visible, until, |key| run.request(key, Priority::Visible))
@@ -1272,16 +1345,17 @@ impl Gpu {
         size: [u32; 2],
         containers: &[Ref],
         spec: &Shot,
-        until: Instant,
+        patience: impl Into<ready::Patience>,
         video_time: Option<f64>,
     ) -> Result<(Composed, Readback), String> {
+        let patience = patience.into();
         let id = self.painter.register_native_texture(self.generation.device(), &view, wgpu::FilterMode::Linear);
         let scale = spec.scale.unwrap_or(1.);
         self.ctx.set_pixels_per_point(scale);
         let layers = !containers.is_empty() || self.frames.has_world();
         let mut watch: Option<HudWatch> = None;
         let mut painted = None;
-        let (_, waited) = self.wake.clone().settle(until, || {
+        let (_, waited) = self.wake.clone().settle(patience.clone(), || {
             let stores = self.generations();
             let faces = kiu_gui2d::measure::face_generation();
             let images = self.gui.images().generation();
@@ -1309,7 +1383,7 @@ impl Gpu {
                 let can_upload = shown.as_ref().is_some_and(|ids| ids.iter().any(|&key|
                     matches!(self.textures.get(key), Some(kiu_texture::TextureState::Ready(_)))
                 ));
-                if Instant::now() < until && local_pass(previous, pending, fonts_pending, can_upload) {
+                if Instant::now() < patience.until() && local_pass(previous, pending, fonts_pending, can_upload) {
                     previous = Some((pending, fonts_pending));
                     pass = self.pass(doc, area, containers, Some(id), video_time);
                     continue;
@@ -1540,6 +1614,43 @@ impl BuildPass {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_takes_no_time_from_the_other_steps_and_leaves_some_to_be_drawn() {
+        let soft = Instant::now() + Duration::from_secs(2);
+        let deadline = soft + Duration::from_secs(43);
+        assert_eq!(Allowance::default().reach(soft, deadline), (soft, deadline), "the run's own limit is a promise");
+        let allowance = Allowance::new(Duration::from_secs(90));
+        let (hard, end) = allowance.reach(soft, deadline);
+        assert_eq!((hard - soft, end - deadline), (Duration::from_secs(75), Duration::from_secs(90)));
+        allowance.spend(Duration::from_secs(80));
+        assert_eq!(allowance.reach(soft, deadline).0, soft);
+    }
+
+    #[test]
+    fn a_picture_that_waits_for_the_avatar_and_its_clothes_pays_for_both_once() {
+        let zero = Instant::now();
+        let at = |ms| zero + Duration::from_millis(ms);
+        // The run ends at 45 s. Times in ms: the picture, its avatar and its clothes.
+        let paid = |shot, avatar, clothes, asked: Option<Duration>| {
+            let (deadline, allowance) = (at(45_000), Allowance::new(Duration::from_secs(90)));
+            let soft = asset_cutoff(at(shot), deadline, asked, None, None);
+            let (hard, end) = allowance.reach(soft, deadline);
+            let patience = ready::Patience::new(soft, hard, || 0).ending(end);
+            patience.waited_until(at(avatar));
+            let spent = if asked.is_some() { Duration::ZERO } else { Duration::from_millis(avatar - shot) };
+            patience.postpone(|until| postponed(until, spent, deadline));
+            patience.waited_until(at(clothes));
+            allowance.spend(patience.late());
+            allowance.used().as_millis()
+        };
+        assert_eq!(paid(5000, 26_800, 50_000, None), 20_000 + 21_400);
+        // Close to the end of the run the second limit is before the avatar came.
+        assert_eq!(paid(40_000, 48_000, 50_000, None), 50_000 - 41_800);
+        // An asked wait is one limit for both.
+        assert_eq!(paid(5000, 26_800, 50_000, Some(Duration::from_secs(5))), 50_000 - 10_000);
+        assert_eq!(paid(5000, 6000, 7000, None), 0);
+    }
+
     use super::*;
 
     #[test]

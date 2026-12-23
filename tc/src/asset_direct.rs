@@ -2,6 +2,7 @@
 use super::{Broker, CHANNEL, EXPIRED, KEPT, Kind, LIMITED, NETWORK, SLOW, Source, TIMEOUT,
     cache, http_code};
 use kiu_mesh::fetch::{AssetBytes, AssetFailure, AssetKind, AssetRequest, AssetSource, Priority};
+use crate::play::pace;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -93,6 +94,7 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
         let mut ids = Vec::with_capacity(requests.len());
         let mut files = Vec::with_capacity(requests.len());
         let mut visible = Vec::new();
+        let mut awaited = Vec::new();
         for request in requests {
             let id = request.key.id;
             broker.register(id);
@@ -100,12 +102,16 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
             files.push(request.key.kind == AssetKind::Other);
             if request.priority == Priority::Visible {
                 visible.push(id);
+                if request.key.kind == AssetKind::Other {
+                    awaited.push(id);
+                }
             }
         }
         if !visible.is_empty() {
             broker.show(&visible);
         }
 
+        let mut awaited = pace::Asked::new(awaited, deadline);
         // Only the caller can invoke emit. Dropping the receiver stops late workers from
         // publishing into a closed run and bounds the number of bodies waiting in memory.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -140,6 +146,7 @@ impl<S: Source + 'static> AssetSource for Direct<S> {
                     Err(error) => Err(*error),
                 };
                 pending[index] = false;
+                awaited.answered(requests[index].key.id, matches!(answer, Err(AssetFailure::Temporary { .. })));
                 if !emit(index, answer) {
                     return;
                 }

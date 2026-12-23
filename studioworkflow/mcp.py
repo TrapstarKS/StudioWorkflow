@@ -3295,8 +3295,10 @@ UNSPLIT_RECORDING_NOTE = (" Rendering a video is not real time and can take minu
                           "video: video.requested_frames is the video's alone, and video.png_files (when present) "
                           "counts every PNG out of video.requested_png_files.")
 FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
+PICTURE_ONLY_HINT = ("steps_ok is true: no step failed. ok is false because the picture lacks assets, listed under missing in each "
+                     "capture. Do not treat it as a game failure, nor the picture as complete.")
 PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
-                  "last_step", "failed_step", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
+                  "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
                   "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
                   "asset_failures_truncated", "asset_access",
@@ -3379,6 +3381,8 @@ def play_hints(report, preload_steps=()):
                      'from_run=asset_failure_run. Only authorized assets in scope are eligible.')
     if report.get("asset_failures_truncated"):
         hints.append("The failure log is partial. Only recorded recoverable failures can be retried.")
+    if report.get("steps_ok") is True and report.get("render_incomplete") is True:
+        hints.append(PICTURE_ONLY_HINT)
     if isinstance(report.get("visual"), dict) and report["visual"].get("first_frame_complete") is False:
         visual = report["visual"]
         if play_assets.waited_for_assets(visual):
@@ -5113,7 +5117,8 @@ TOOLS = {
                   "dropped or interpolated. Video steps are adjacent, share one fps and take one device, mode play and "
                   "no compare (a comparison is its own run, against frame 1 to 100 of its reference). With a video "
                   "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default unless "
-                  "wait_assets adds a first-frame wait. Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
+                  "wait_assets adds a first-frame wait. A picture waits longer while its assets keep arriving. steps_ok tells "
+                  "a failed step from an incomplete picture (render_incomplete). Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
                   "by default) is how long this call waits, not a limit of the run. A render can outlast wait: poll "
                   "the run_id, whose "
                   "video.png_files counts the frames written so far. In a run that also takes ordinary PNGs that "
@@ -5201,6 +5206,7 @@ TOOLS = {
                    "real_seconds": {**N, "description": "scripted run: the most real time each run takes (default 45, also "
                                                         "for PNG-only captures, or 600 when a step records video; max 600). "
                                                         "Explicit wait_assets extends the PNG default up to that cap. "
+                                                        "Without it a run may add up to 90 s while its downloads advance. "
                                                         "Poll by run_id if it outlasts wait."},
                    "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
                             "description": "seconds this call waits for the report before answering run_id (default 45, "

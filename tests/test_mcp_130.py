@@ -330,6 +330,15 @@ class HintTests(unittest.TestCase):
         for said in ('asset_auth="studio"', "seed_assets", "the player stays a guest"):
             self.assertIn(said, mcp.ASSET_GUEST_HINT)
 
+    def test_an_incomplete_picture_is_not_reported_as_a_failed_step(self):
+        report = {"ok": False, "steps_ok": True, "render_incomplete": True, "asset_auth": "studio"}
+        self.assertEqual(self.hints(dict(report)), [mcp.PICTURE_ONLY_HINT])
+        self.assertEqual(self.hints(dict(report, steps_ok=False)), [])
+        self.assertEqual(self.hints({"ok": True, "steps_ok": True, "asset_auth": "studio"}), [])
+        for told in (mcp.play_preview(dict(report)), playtest.verdict(dict(report))):
+            self.assertIs(told["steps_ok"], True)
+            self.assertIs(told["render_incomplete"], True)
+
     def test_an_authorized_run_reads_its_own_access_report(self):
         reasons = {"http_403": {"count": 5, "samples": [], "truncated": False}}
         report = {"asset_auth": "studio", "asset_access": {"reasons": reasons}, "render_incomplete": True,

@@ -41,6 +41,10 @@ MAX_SCRIPTED_SECONDS = 3600
 # Same default as the binary. Most MCP clients give up on a call after a minute.
 REAL_SECONDS = 45
 MAX_REAL_SECONDS = 600
+# DOWNLOAD_SECONDS in tc/src/play.rs.
+DOWNLOAD_SECONDS = 90
+# To load and close the place, which real_seconds does not count.
+LOADING_SECONDS = 90
 ASSET_OVERHEAD = 45
 ASSET_FIELDS = ("asset_auth", "asset_limit", "reset_failed_assets", *play_assets.OPTIONS)
 UPDATE_PLAY = ("Update the binary after approval by calling update with binaries=true and confirm=true "
@@ -98,6 +102,13 @@ def default_real_seconds(request):
     return min(MAX_REAL_SECONDS, REAL_SECONDS + extra)
 
 
+def download_seconds(request):
+    """What each run may take past its real_seconds while its downloads advance."""
+    if "real_seconds" in request:
+        return 0
+    return min(DOWNLOAD_SECONDS, MAX_REAL_SECONDS - default_real_seconds(request))
+
+
 def time_limit(request: dict) -> float:
     """Real seconds the binary may take."""
     if "replication" in request:
@@ -119,7 +130,8 @@ def time_limit(request: dict) -> float:
         raise ValueError(f"real_seconds must be between 1 and {MAX_REAL_SECONDS}")
     devices = request.get("device")
     runs = len(devices) if isinstance(devices, list) and devices else 1
-    return runs * real + 180
+    # Never less than 180 s past the runs, also with a real_seconds of the request.
+    return runs * real + max(runs * download_seconds(request) + LOADING_SECONDS, 180)
 
 
 class Cancelled(RuntimeError):
@@ -1335,7 +1347,7 @@ def _short_visual(visual, folder):
 def verdict(report):
     """Compact only after publication, validation, redaction and performance accounting."""
     result = {"ok": report.get("ok") is True}
-    for key in ("mode", "failed_step", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
+    for key in ("mode", "failed_step", "steps_ok", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
                 "assets_failed", "asset_failure_count", "asset_failure_run", "asset_retry_count", "reused",
                 "place_cache_hit", "perf_id", "log", "cancelled"):
         if report.get(key) is not None:
@@ -1443,9 +1455,9 @@ def _play(request, job):
     if video:
         request["mode"] = "play"
     if plan:
-        budget = default_real_seconds(request)
-        if budget > REAL_SECONDS:
-            request.setdefault("real_seconds", budget)
+        # Only a video is told its cap: a cap the request carries leaves no more time for downloads.
+        if video:
+            request.setdefault("real_seconds", default_real_seconds(request))
     if "asset_auth" in request:
         request["file"], _ = _replication_file(request["file"], "asset_auth")
         play_assets.wire(request, job)
@@ -1479,7 +1491,11 @@ def _play(request, job):
         command += ["--asset-auth", "studio"]
     if "capture_dir" in request:
         request["report"] = "full"
-        timeout = float(request.get("real_seconds", REAL_SECONDS)) + 10
+        # The guest ends the picture by itself and tells what it lacks. This is for a guest that hangs.
+        if "real_seconds" in request:
+            timeout = float(request["real_seconds"]) + 10
+        else:
+            timeout = default_real_seconds(request) + download_seconds(request) + LOADING_SECONDS
     if "asset_auth" in request:
         timeout += request.get("asset_timeout", play_assets.DEFAULT_TIMEOUT) + ASSET_OVERHEAD
     with tempfile.TemporaryDirectory(prefix="sw-play-") as scratch, contextlib.ExitStack() as stack:
@@ -1556,7 +1572,7 @@ def _play(request, job):
         result["binary"] = str(binary)
         captures.publish(log, json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"), job)
         if not full:
-            fields = ("ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
+            fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
                       "visual", "video", "assets_failed", "asset_counts",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
                       "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",

@@ -252,6 +252,28 @@ class Host(unittest.TestCase):
         self.assertTrue(play_assets.positive_id(2**63 - 1))
         self.assertFalse(play_assets.positive_id(2**63))
 
+    def host_limit(self, **request):
+        (self.root / "pictures").mkdir(exist_ok=True)
+        self.run.side_effect = subprocess.TimeoutExpired("play_test", 0)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            playtest.play_test({"file": str(self.file), "mode": "play", "capture_dir": str(self.root / "pictures"), **request})
+        limit = self.run.call_args.kwargs["timeout"]
+        self.run.side_effect = None
+        return limit
+
+    def test_the_host_outlasts_the_guest_of_a_picture(self):
+        # The guest counts its time after it loads the place.
+        loading = 60
+        guest = loading + playtest.REAL_SECONDS + playtest.DOWNLOAD_SECONDS
+        plain, waits = [{"capture": True}], [{"capture": {"wait_assets": True}}]
+        self.assertGreater(self.host_limit(steps=plain), guest)
+        self.assertGreater(self.host_limit(steps=waits), guest + 30)
+        self.assertGreater(self.host_limit(steps=waits, asset_timeout=5, **AUTH), guest + 30)
+        # A limit of the request leaves the guest no more time for downloads, and a hung guest still ends.
+        self.assertEqual(self.host_limit(steps=waits, real_seconds=45), 55)
+        devices = {"steps": [{"wait": 1}], "device": ["pc", "phone"]}
+        self.assertGreater(playtest.time_limit(devices), 2 * guest - loading)
+
     def test_capture_plan_budget_and_compact_summary(self):
         shot = {"video": True, "preview": True, "duration": 2, "wait_assets": True}
         options = {"file": self.file.name, "steps": [{"capture": shot}]}
@@ -261,6 +283,9 @@ class Host(unittest.TestCase):
         self.assertEqual(playtest.default_real_seconds(options), 600)
         options["steps"] = [{"capture": {"wait_assets": True}}]
         self.assertEqual(playtest.default_real_seconds(options), 75)
+        self.assertEqual(playtest.time_limit(options), 75 + 180)
+        # What the host really gives the guest of a picture.
+        self.assertGreater(self.host_limit(steps=options["steps"]), 75 + playtest.DOWNLOAD_SECONDS)
         for invalid in ({"wait_assets": None}, {"wait_assets": 0}, {"wait_assets": 31}, {"preview": True},
                         {"video": True, "preview": 1}):
             with self.assertRaises(mcp.ToolError):

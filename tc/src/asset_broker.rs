@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PAUSE: Duration = Duration::from_secs(30);
+// Of the whole computer.
+pub(in super::super) const TRANSFERS: usize = 16;
 static LOCAL: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_TRANSFERS: AtomicUsize = AtomicUsize::new(0);
 
 pub(in super::super) struct Permit {
     slot: Option<File>,
@@ -46,6 +49,74 @@ fn pending(dir: &Directory) -> Checked<Duration> {
     let remaining = Duration::from_millis(u64::from_le_bytes(bytes).saturating_sub(now_ms()));
     // A wall-clock jump must not block an entire workspace.
     Ok(if remaining > MAX_PAUSE { Duration::ZERO } else { remaining })
+}
+
+/// The transfers of every Play on this computer share these slots, whatever the workspace. Two games
+/// divide the connection instead of adding their downloads up.
+pub(in super::super) struct Transfers {
+    dir: Option<Arc<Directory>>,
+    next: AtomicUsize,
+}
+
+pub(in super::super) struct Transfer {
+    slot: Option<File>,
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if self.slot.is_none() {
+            LOCAL_TRANSFERS.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl Transfers {
+    pub(super) fn new(dir: Option<Arc<Directory>>) -> Self {
+        Self { dir, next: AtomicUsize::new(std::process::id() as usize / 4) }
+    }
+
+    /// The folder of this account, beside the installed tools. None leaves the limit to this process.
+    #[cfg(not(test))]
+    pub(super) fn of_computer() -> Self {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
+        let dir = home.filter(|home| home.is_absolute()).and_then(|home| super::private(&home));
+        Self::new(dir.map(Arc::new))
+    }
+
+    #[cfg(test)]
+    pub(super) fn of_computer() -> Self {
+        Self::new(None)
+    }
+
+    pub(in super::super) fn acquire(&self, until: Instant) -> Checked<Transfer> {
+        let mut index = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut polls = 0u64;
+        loop {
+            let now = Instant::now();
+            if now >= until {
+                return Err(TIMEOUT);
+            }
+            let slot = index % TRANSFERS;
+            // A folder that stops working must not stop the downloads.
+            let taken = self.dir.as_ref().map(|dir| lock(dir, &dir.path.join(format!("cdn-{slot}.lock")), now, Duration::ZERO));
+            match taken {
+                Some(Ok(Some(file))) => return Ok(Transfer { slot: Some(file) }),
+                Some(Ok(None)) => {}
+                None | Some(Err(_)) => {
+                    let free = |n| (n < TRANSFERS).then_some(n + 1);
+                    if LOCAL_TRANSFERS.try_update(Ordering::AcqRel, Ordering::Acquire, free).is_ok() {
+                        return Ok(Transfer { slot: None });
+                    }
+                }
+            }
+            index = index.wrapping_add(1);
+            polls += 1;
+            if polls.is_multiple_of(4) {
+                let backoff = Duration::from_millis((polls / 2).min(20) + slot as u64);
+                std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));
+            }
+        }
+    }
 }
 
 impl Network {

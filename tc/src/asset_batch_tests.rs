@@ -847,3 +847,56 @@ fn a_lost_session_during_renewal_drops_every_ready_entry() {
     assert!(held(&broker.grants.ready).is_empty());
     assert_eq!(broker.deliver(2), Err(CHANGED));
 }
+
+#[test]
+fn a_wait_does_not_expire_while_the_file_a_script_asked_for_is_on_its_way() {
+    use kiu_core::{Doc, InstanceBuilder, Variant, io};
+    use kiu_engine::assets::{AssetBudget, AssetScope, AssetStores};
+    fn shirt(items: &[Value], _: usize) -> (u16, Value) {
+        (200, Value::Array(items.iter().map(|item| {
+            let mut row = ok(item);
+            row["assetTypeId"] = json!(11);
+            row
+        }).collect()))
+    }
+    let home = Folder::new();
+    let mut broker = home.open(7, None, shirt);
+    broker.direct = true;
+    broker.scope = Scope::default();
+    broker.source.files.insert(1, (11, br#"<roblox version="4"><Item class="Shirt" referent="RBX0"><Properties><Content name="ShirtTemplate"><url>rbxassetid://2</url></Content></Properties></Item></roblox>"#.to_vec()));
+    let (arrive, gate) = std::sync::mpsc::channel();
+    broker.source.first_body = Some(Mutex::new(gate));
+    let broker = Arc::new(broker);
+    let scope = AssetScope { account_id: 7, workspace: [3; 32], place_id: 1, universe_id: 0 };
+    let pool = AssetStores::new(scope, home.0.join("engine"), AssetBudget { ram_bytes: 1 << 20, disk_bytes: 0 });
+    let run = Arc::new(pool.begin(scope, Some(direct::source(&broker))).unwrap());
+
+    let load = || {
+        let mut doc = Doc::new(io::new_place(true));
+        let scripts = doc.service("ServerScriptService").unwrap();
+        let source = "local look = Instance.new('HumanoidDescription') look.Shirt = 1 \
+            game.Players:CreateHumanoidModelFromDescription(look, Enum.HumanoidRigType.R6).Parent = workspace \
+            workspace:SetAttribute('Ready', true)";
+        doc.dom.insert(scripts, InstanceBuilder::new("Script").with_property("Source", Variant::String(source.into())));
+        Ok(doc)
+    };
+    let _gate = crate::play::perf_gate();
+    crate::play::seal_test_engine();
+    let stage = crate::play::Stage {
+        data_dir: home.0.join("data"), temp: home.0.clone(), allow_http: false,
+        players: vec![crate::play::Player { name: "Player1".into(), user_id: -1 }],
+    };
+    let request = json!({"mode":"play", "steps":[{"wait":"workspace:GetAttribute('Ready') == true", "timeout":5}]});
+    // Far more than the engine needs to step five seconds of game.
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        arrive.send(()).unwrap();
+    });
+    let session = crate::play::avatar::Session { account: 0, run: &run };
+    let report = crate::play::scripted_with(&request, &load, &stage, &|| false, Some(session), false).unwrap();
+    sender.join().unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    let played = report["time"]["played"].as_f64().unwrap();
+    assert!(played < 3.0, "the game ran {played} s while one file was on its way");
+    run.close();
+}

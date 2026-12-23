@@ -81,6 +81,20 @@ class CheckContracts(unittest.TestCase):
             self.assertEqual(payload, {"private_guest_v1": request})
 
 
+class WorkerClose(unittest.TestCase):
+    def test_a_second_close_never_closes_the_job_handle_again(self):
+        worker = play_pool._Worker(None)
+        tree = worker.close_tree = mock.Mock()
+        process = worker.process = mock.Mock(returncode=None)
+        process.wait.side_effect = subprocess.TimeoutExpired("play_test", 0)
+        with self.assertRaisesRegex(RuntimeError, "cleanup"):
+            worker.close()
+        process.returncode = 1
+        worker.close()
+        tree.assert_called_once_with()
+        self.assertIsNone(worker.process)
+
+
 class PoolContracts(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -114,6 +128,31 @@ class PoolContracts(unittest.TestCase):
         worker.process = mock.Mock()
         worker.process.poll.return_value = None
         return True
+
+    def test_a_process_that_ends_slowly_does_not_take_its_report_back(self):
+        short = {"ok": False, "asset_auth": "studio", "render_incomplete": True}
+        frames = [{"seq": 1, "prepared": True}, {"seq": 1, "retire": False, "result": short}]
+        reaped = threading.Event()
+        tries = [RuntimeError("cleanup"), RuntimeError("cleanup"), None]
+
+        def close(*_):
+            error = tries.pop(0)
+            if error:
+                raise error
+            reaped.set()
+
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange", side_effect=frames), \
+                mock.patch.object(play_pool._Worker, "close", side_effect=close):
+            self.assertEqual(self.studio()[1], short)
+            self.assertTrue(reaped.wait(5))
+        self.assertFalse(play_pool._workers)
+        # Without a report the failure is still told.
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange", side_effect=play_process.MissingReport("none", 1)), \
+                mock.patch.object(play_pool._Worker, "close", side_effect=RuntimeError("cleanup")):
+            with self.assertRaisesRegex(RuntimeError, "cleanup"):
+                self.studio()
 
     def test_silent_studio_binary_is_skipped_until_replaced(self):
         with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \

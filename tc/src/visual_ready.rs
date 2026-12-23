@@ -4,6 +4,121 @@ use std::time::{Duration, Instant};
 
 type Signal = (Mutex<u64>, Condvar);
 
+/// Past its time, a picture still waits this long for the next asset to arrive.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// How long a picture waits for its assets: until `soft`, and past it while they keep arriving or are
+/// still being put together, never past `hard`. The picture itself is over by `end`. The clones share
+/// what they learn, so the GPU driver follows the wait.
+#[derive(Clone)]
+pub(super) struct Patience(Arc<Mutex<Limits>>);
+
+struct Limits {
+    from: [Instant; 2],
+    soft: Instant,
+    hard: Instant,
+    end: Instant,
+    quiet: Duration,
+    // Grows with every download. It never goes back.
+    arrivals: fn() -> u64,
+    // Whether work goes on with what is already here. On a busy computer it outlasts the last download.
+    working: fn() -> bool,
+    seen: u64,
+    last: Option<Instant>,
+    late: Duration,
+    // Up to here `late` is complete. The waits of one picture may overlap.
+    counted: Option<Instant>,
+}
+
+impl From<Instant> for Patience {
+    fn from(until: Instant) -> Self {
+        Self::new(until, until, || 0)
+    }
+}
+
+impl Patience {
+    pub(super) fn new(soft: Instant, hard: Instant, arrivals: fn() -> u64) -> Self {
+        let hard = hard.max(soft);
+        Self(Arc::new(Mutex::new(Limits {
+            from: [soft, hard], soft, hard, end: hard, quiet: QUIET, arrivals, working: || false, seen: arrivals(),
+            last: None, late: Duration::ZERO, counted: None,
+        })))
+    }
+
+    pub(super) fn while_working(self, working: fn() -> bool) -> Self {
+        self.limits().working = working;
+        self
+    }
+
+    /// The time left to draw after the last wait.
+    pub(super) fn ending(self, end: Instant) -> Self {
+        self.limits().end = end;
+        self
+    }
+
+    /// For a job of the same picture that waits for no asset, also when it comes after the run's own time.
+    pub(super) fn without_wait(&self, start: Instant) -> Self {
+        Self::from(start).ending(self.end(start))
+    }
+
+    #[cfg(test)]
+    pub(super) fn quiet_after(self, quiet: Duration) -> Self {
+        self.limits().quiet = quiet;
+        self
+    }
+
+    fn limits(&self) -> std::sync::MutexGuard<'_, Limits> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn arrived(&self) {
+        self.limits().last = Some(Instant::now());
+    }
+
+    /// Where the wait ends, as far as is known now.
+    pub(super) fn until(&self) -> Instant {
+        let mut limits = self.limits();
+        let count = (limits.arrivals)();
+        if count != limits.seen || (limits.working)() {
+            limits.seen = count;
+            limits.last = Some(Instant::now());
+        }
+        limits.last.map_or(limits.soft, |at| (at + limits.quiet).clamp(limits.soft, limits.hard))
+    }
+
+    /// The real time the waits of this picture took past their limits.
+    pub(super) fn late(&self) -> Duration {
+        self.limits().late
+    }
+
+    /// When a run that ends at `deadline` has to be done with this picture.
+    pub(super) fn end(&self, deadline: Instant) -> Instant {
+        let limits = self.limits();
+        deadline.max(limits.end).max(limits.hard)
+    }
+
+    fn waited(&self) {
+        self.waited_until(Instant::now());
+    }
+
+    pub(super) fn waited_until(&self, now: Instant) {
+        let mut limits = self.limits();
+        let now = now.min(limits.hard);
+        let from = limits.counted.map_or(limits.soft, |at| at.max(limits.soft));
+        if now > from {
+            limits.late += now - from;
+            limits.counted = Some(now);
+        }
+    }
+
+    /// Moves both limits from where they began. Every call replaces the one before.
+    pub(super) fn postpone(&self, by: impl Fn(Instant) -> Instant) {
+        let mut limits = self.limits();
+        limits.soft = by(limits.from[0]);
+        limits.hard = if limits.from[0] == limits.from[1] { limits.soft } else { limits.from[1].max(limits.soft) };
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Wake(Arc<Signal>);
 
@@ -84,7 +199,7 @@ impl Wake {
 
     /// Read the epoch before looking in the stores. A concurrent completion cannot slip
     /// between the last read and sleeping, and no store lock is taken under this lock.
-    pub(super) fn settle<T>(&self, until: Instant, mut probe: impl FnMut() -> (T, bool)) -> (T, Duration) {
+    pub(super) fn settle<T>(&self, until: impl Into<Patience>, mut probe: impl FnMut() -> (T, bool)) -> (T, Duration) {
         self.settle_with_retry(until, || {
             let (snapshot, pending) = probe();
             (snapshot, pending, None)
@@ -93,8 +208,9 @@ impl Wake {
 
     /// A transient failure may become eligible for another request without a store event.
     pub(super) fn settle_with_retry<T>(
-        &self, until: Instant, mut probe: impl FnMut() -> (T, bool, Option<Duration>),
+        &self, until: impl Into<Patience>, mut probe: impl FnMut() -> (T, bool, Option<Duration>),
     ) -> (T, Duration) {
+        let patience = until.into();
         let (epoch, changed) = &*self.0;
         let mut waited = Duration::ZERO;
         loop {
@@ -104,16 +220,44 @@ impl Wake {
             if !pending {
                 return (snapshot, waited);
             }
-            let latest = epoch.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if now >= until {
+            let mut latest = epoch.lock().unwrap_or_else(|e| e.into_inner());
+            if *latest != before {
+                patience.arrived();
+            }
+            let asleep = Instant::now();
+            let mut until = patience.until();
+            if asleep >= until {
                 return (snapshot, waited);
             }
             // Scene construction consumes part of the retry interval too.
-            let delay = retry_delay(retry, now - began, until - now);
-            let _result = changed.wait_timeout_while(latest, delay, |n| *n == before)
-                .unwrap_or_else(|e| e.into_inner());
-            waited += now.elapsed();
+            let due = retry.map(|_| asleep + retry_delay(retry, asleep - began, until - asleep));
+            while *latest == before {
+                let now = Instant::now();
+                // An asset still on its way moves the limit without a store event.
+                until = until.max(patience.until());
+                let left = due.map_or(until, |at| at.min(until)).saturating_duration_since(now);
+                if left.is_zero() {
+                    break;
+                }
+                latest = changed.wait_timeout(latest, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if *latest != before {
+                patience.arrived();
+            }
+            patience.waited();
+            waited += asleep.elapsed();
+        }
+    }
+
+    /// `load` tells nothing while its pieces arrive: the limit is read again every half second.
+    pub(super) fn dressed(load: &kiu_engine::AvatarLoad, patience: &Patience) {
+        while !load.settled() {
+            let (now, until) = (Instant::now(), patience.until());
+            if now >= until {
+                break;
+            }
+            load.wait_until(until.min(now + Duration::from_millis(500)));
+            patience.waited();
         }
     }
 }
@@ -136,6 +280,100 @@ mod tests {
         status.record("mesh", 17, state);
         let pending = status.coming > 0;
         (status, pending)
+    }
+
+    fn arriving(wake: &Wake, every: u64, count: u64) -> (Arc<std::sync::atomic::AtomicU64>, std::thread::JoinHandle<()>) {
+        let here = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (seen, wake) = (Arc::clone(&here), wake.clone());
+        (here, std::thread::spawn(move || for _ in 0..count {
+            std::thread::sleep(Duration::from_millis(every));
+            seen.fetch_add(1, Ordering::SeqCst);
+            wake.signal();
+        }))
+    }
+
+    #[test]
+    fn a_picture_keeps_waiting_while_its_assets_arrive() {
+        let ms = Duration::from_millis;
+        let wake = Wake::default();
+        let start = Instant::now();
+        let patience = Patience::new(start + ms(60), start + ms(20_000), || 0).quiet_after(ms(2000));
+        let (here, sender) = arriving(&wake, 40, 8);
+        let (count, _) = wake.settle(patience.clone(), || {
+            let count = here.load(Ordering::SeqCst);
+            (count, count < 8)
+        });
+        assert_eq!(count, 8, "the picture was taken at its first limit, with assets still arriving");
+        assert!(patience.late() >= ms(200) && patience.late() < ms(2000));
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn a_picture_stops_at_its_ceiling_and_when_nothing_arrives() {
+        let ms = Duration::from_millis;
+        let wake = Wake::default();
+        let start = Instant::now();
+        let (_, sender) = arriving(&wake, 10, 60);
+        let endless = Patience::new(start + ms(30), start + ms(200), || 0).quiet_after(ms(2000));
+        wake.settle(endless.clone(), || ((), true));
+        assert!((ms(200)..ms(550)).contains(&start.elapsed()), "{:?}", start.elapsed());
+        assert!((ms(150)..=ms(170)).contains(&endless.late()));
+        sender.join().unwrap();
+
+        let start = Instant::now();
+        let quiet = Patience::new(start + ms(40), start + ms(20_000), || 0).quiet_after(ms(100));
+        wake.settle(quiet.clone(), || ((), true));
+        assert!(start.elapsed() < ms(1000) && quiet.late() < ms(500), "no asset arrived: the first limit holds");
+        let start = Instant::now();
+        let (_, sender) = arriving(&wake, 20, 3);
+        let stalled = Patience::new(start + ms(30), start + ms(20_000), || 0).quiet_after(ms(100));
+        wake.settle(stalled, || ((), true));
+        assert!((ms(150)..ms(1500)).contains(&start.elapsed()), "{:?}", start.elapsed());
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn a_picture_waits_for_what_is_still_being_put_together() {
+        static WORKING: AtomicBool = AtomicBool::new(true);
+        let ms = Duration::from_millis;
+        let wake = Wake::default();
+        let worker = wake.clone();
+        // The last download came long ago, and the clothes take 400 ms more on a busy computer.
+        let dresser = std::thread::spawn(move || {
+            std::thread::sleep(ms(400));
+            WORKING.store(false, Ordering::SeqCst);
+            worker.signal();
+        });
+        let now = Instant::now();
+        let patience = Patience::new(now + ms(30), now + ms(5000), || 0).quiet_after(ms(60))
+            .while_working(|| WORKING.load(Ordering::SeqCst));
+        let (dressed, _) = wake.settle(patience, || {
+            let working = WORKING.load(Ordering::SeqCst);
+            (!working, working)
+        });
+        dresser.join().unwrap();
+        assert!(dressed);
+        // Work that never ends still meets the ceiling.
+        let now = Instant::now();
+        let patience = Patience::new(now + ms(20), now + ms(200), || 0).quiet_after(ms(50)).while_working(|| true);
+        wake.settle(patience, || ((), true));
+        assert!((ms(200)..ms(2000)).contains(&now.elapsed()));
+    }
+
+    #[test]
+    fn a_download_still_transferring_counts_as_an_arrival() {
+        static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let patience = Patience::new(start + ms(100), start + ms(20_000), || BYTES.load(Ordering::SeqCst)).quiet_after(ms(300));
+        let sender = std::thread::spawn(move || for _ in 0..10 {
+            std::thread::sleep(ms(50));
+            BYTES.fetch_add(1, Ordering::SeqCst);
+        });
+        // No store event at all: one large file is on its way.
+        Wake::default().settle(patience, || ((), true));
+        assert!(start.elapsed() >= ms(500), "{:?}", start.elapsed());
+        sender.join().unwrap();
     }
 
     #[test]
