@@ -8,7 +8,7 @@ elif [ -t 0 ]; then printf "Game folder [%s]: " "$HOME/Roblox/MyGame"; read -r r
 else echo "usage: ./setup.sh GAME_FOLDER --place alias=PLACE_ID [--agent codex|claude|both] [--startup]"; exit 2; fi
 mkdir -p "$root"; root=$(cd "$root" && pwd)
 cd "$(dirname "$0")"
-command -v git >/dev/null || { echo "Install Git before setup; it is required for conflict merges and checkpoints" >&2; exit 1; }
+git --version >/dev/null 2>&1 || { echo "Install Git before setup; it is required for conflict merges and checkpoints" >&2; exit 1; }
 # A venv without pip is what a system lacking its venv package leaves behind.
 if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
     for python in python3 python3.14 python3.13 python3.12 python3.11 ""; do
