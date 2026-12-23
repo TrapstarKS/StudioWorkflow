@@ -295,6 +295,45 @@ class Report(unittest.TestCase):
         self.assertTrue(bridge.report_due(100, 97, {1}, 100.3))
 
 
+class Checkpoint(FilesCase):
+    def setUp(self):
+        super().setUp()
+        self.known = {}
+        self.first = self.ws.checkpoint("main", self.known)
+        self.copy = Path(self.first["repository"])
+
+    def test_only_the_scripts_that_changed_are_compared(self):
+        self.assertEqual((self.first["scripts"], set(self.known)), (3, set(self.sources)))
+        with patch.object(bridge.subprocess, "run", side_effect=AssertionError):
+            self.assertIsNone(self.ws.checkpoint("main", self.known))
+        self.post("/changes", scripts=[self.record("local fresh = 1\n", FIRST)], deleted=[THIRD])
+        with patch.object(bridge, "atomic_write", wraps=bridge.atomic_write) as written:
+            second = self.ws.checkpoint("main", self.known)
+        self.assertEqual([call.args[0].name for call in written.call_args_list], ["First.luau"])
+        self.assertNotEqual(second["commit"], self.first["commit"])
+        self.assertEqual((second["scripts"], (self.copy / FIRST).read_text(), (self.copy / THIRD).exists()),
+                         (2, "local fresh = 1\n", False))
+
+    def test_one_that_failed_is_made_again(self):
+        self.post("/changes", scripts=[self.record("local fresh = 1\n", FIRST)])
+        with patch.object(bridge, "atomic_write", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.ws.checkpoint("main", self.known)
+        self.assertNotEqual(self.ws.checkpoint("main", self.known)["commit"], self.first["commit"])
+
+    def test_the_maintenance_thread_does_not_wait_for_it(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        checkpoints = bridge._Checkpoints(self.ws)
+        with patch.object(self.ws, "checkpoint", side_effect=lambda *_: (entered.set(), release.wait(20))) as made:
+            checkpoints.start(["main"])
+            self.assertTrue(entered.wait(5))
+            checkpoints.start(["main"])  # one at a time
+            self.assertEqual(made.call_count, 1)
+            release.set()
+            checkpoints.thread.join(5)
+        self.assertFalse(checkpoints.thread.is_alive())
+
+
 class PackageOnDisk(unittest.TestCase):
     def test_the_package_is_hashed_again_only_after_it_changed(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -393,7 +432,7 @@ class WrongRequests(FilesCase):
 def load_tests(loader, tests, pattern):
     """Only the cases of this file. Route inherits the server of test_bridge_live, and not its tests."""
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)
-                               for case in (Search, OtherProcesses, Watched, WrongRequests, Report,
+                               for case in (Search, OtherProcesses, Watched, WrongRequests, Checkpoint, Report,
                                             PackageOnDisk))
     suite.addTest(Route("test_search_over_http_and_the_client_that_falls_back"))
     return suite

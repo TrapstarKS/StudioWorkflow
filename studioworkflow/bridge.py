@@ -3893,14 +3893,22 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         atomic_write(output, row["source"])
         return {"exported": str(output), "hash": source_hash}
 
-    def checkpoint(self, place):
+    def checkpoint(self, place, known=None):
+        """`known` is {path: hash} of the last checkpoint this process made, updated here. With it only the scripts
+        that changed are compared, and None is returned when there is none."""
         if place not in self.config["places"]:
             raise ValueError("Unknown place")
         with (self.state / f"checkpoint-{place}.lock").open("a+b") as lockfile:
             lock_file(lockfile)
             with self.connect() as connection:
                 self.require_ready(connection, place)
-                rows = connection.execute("SELECT path,source FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall()
+                connection.execute("BEGIN")
+                current = dict(connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall())
+                if known and known == current:
+                    return None
+                changed = [path for path, source_hash in current.items() if not known or known.get(path) != source_hash]
+                rows = [connection.execute("SELECT path,source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+                        for path in changed]
             repository = self.state / "git" / place
             repository.mkdir(parents=True, exist_ok=True)
             hooks = self.state / "git-empty-hooks"
@@ -3916,19 +3924,22 @@ class Workspace(LiveSync, bridge_files.FileSearch):
 
             if not (repository / ".git").exists():
                 git("init", "-q")
-            current = {row["path"] for row in rows}
             for path in git("ls-files", "-z").stdout.split("\0"):
                 if path and path not in current:
                     inside(repository, path).unlink(missing_ok=True)
             for row in rows:
                 path = inside(repository, row["path"])
                 if read_text(path) != row["source"]:
-                    atomic_write(path, row["source"], 0o600)
+                    # The next process compares every copy again.
+                    atomic_write(path, row["source"], 0o600, durable=False)
             git("add", "--all", "--", ".")
             if git("diff", "--cached", "--quiet", check=False).returncode:
                 git("-c", "user.name=Studio Workflow", "-c", "user.email=studio-workflow@localhost", "commit", "-q", "-m", "Studio source checkpoint")
             head = git("rev-parse", "HEAD", check=False)
-            return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(rows)}
+            if known is not None:
+                known.clear()
+                known.update(current)
+            return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(current)}
 
 
 def make_server(workspace: Workspace, wake=None):
@@ -4184,6 +4195,28 @@ def report_due(now, last, changed, save_due):
     return bool(changed) or now - last >= 1
 
 
+class _Checkpoints:
+    """Copies the places to their local Git history on a thread of its own: it takes seconds on a large place, and
+    saves wait for the maintenance thread."""
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.known = {}
+        self.thread = None
+
+    def start(self, places):
+        if places and not (self.thread and self.thread.is_alive()):
+            self.thread = threading.Thread(target=self._run, args=(places,), daemon=True, name="checkpoint")
+            self.thread.start()
+
+    def _run(self, places):
+        for place in places:
+            try:
+                self.workspace.checkpoint(place, self.known.setdefault(place, {}))
+            except Exception as error:
+                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+
+
 class _RecoverySchedule:
     """Coalesce committed changes per place. Optional short checks never drive disk scans."""
 
@@ -4247,6 +4280,7 @@ def serve(workspace: Workspace):
         except (OSError, sqlite3.Error) as error:
             print("Maintenance: " + str(error), file=sys.stderr, flush=True)
         saves = SaveClock(workspace)
+        checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
         last_checkpoint = 0
         last_full_scan = 0
@@ -4279,9 +4313,7 @@ def serve(workspace: Workspace):
                 if time.monotonic() - last_checkpoint > 300:
                     last_checkpoint = time.monotonic()
                     workspace.compact_index(time.time())
-                    for place, status in workspace.status().items():
-                        if status["state"] == "ready":
-                            workspace.checkpoint(place)
+                    checkpoints.start([place for place, status in workspace.status().items() if status["state"] == "ready"])
                 # Nothing can be delivered without Studio, so tick slowly until the plugin calls in.
                 with workspace.connect() as connection:
                     live = bool(connection.execute("SELECT 1 FROM sessions WHERE heartbeat > ?",
