@@ -458,6 +458,7 @@ class Watched(FilesCase):
         self.assertEqual(self.scan(), set())
         self.assertIs(self.ws.quiet_scan[2]["main"], files["main"])
         self.file(FIRST).write_text("local fresh = 1\n", encoding="utf-8")
+        self.assertTrue(self.watch.settle())  # its notice wakes the scan of the bridge
         self.assertEqual(self.scan(), {FIRST})
 
     def test_an_idle_scan_does_not_read_the_finished_operations(self):
