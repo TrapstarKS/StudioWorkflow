@@ -293,6 +293,19 @@ class PackageTest(unittest.TestCase):
         with self.assertRaisesRegex(package.Refused, "Expected one tool"):
             package.collect(files, [built], self.root / "three")
 
+    def test_an_executable_that_names_the_home_folder_is_refused(self):
+        home = "C:\\Users\\Some One"
+        for written in (rb"C:\Users\Some One\x\out/bindings.rs", rb"c:/users/some one/x", rb"C:\\Users\\Some One\\x",
+                        "C:\\Users\\Some One\\x".encode("utf-16-le")):
+            with self.subTest(written=written):
+                self.assertTrue(package.personal(b"\0code\0" + written + b"\0", home))
+        self.assertFalse(package.personal(b"\0D:/build/ci/target/out/bindings.rs\0", home))
+        built = self.root / "built"
+        built.mkdir()
+        (built / "tool").write_bytes(b"\0" + str(Path.home() / "ci").encode() + b"\0")
+        with self.assertRaisesRegex(package.Refused, "STUDIOWORKFLOW_CI_FOLDER"):
+            package.collect({"tool": package.digest(built / "tool")}, [built], self.root / "one")
+
     def test_new_checksums_enter_the_module_once_and_are_read_back(self):
         def manifest(target, value):
             return prebuilt.Manifest("9.8.7", target, value * 64,

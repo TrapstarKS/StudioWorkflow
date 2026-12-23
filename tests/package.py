@@ -60,6 +60,13 @@ def tested(commit, *, native=False):
     return report
 
 
+def personal(content, home=None):
+    """Whether these bytes name the home folder of whoever built them, in any of the ways a compiler writes it."""
+    home, content = str(home or Path.home()), content.lower()
+    return any(name.lower().encode(encoding) in content for encoding in ("utf-8", "utf-16-le")
+               for name in (home, home.replace("\\", "/"), home.replace("\\", "\\\\")))
+
+
 def collect(files, folders, output):
     """Copy the executables named in `files`, and only the bytes that were tested or recorded."""
     output.mkdir(parents=True)
@@ -71,6 +78,9 @@ def collect(files, folders, output):
         os.chmod(output / name, 0o755)
         if digest(output / name) != expected:
             raise Refused(f"{name} changed after its test. Run local_ci.py again")
+        if personal((output / name).read_bytes()):
+            raise Refused(f"{name} has the path of your home folder in it. Set STUDIOWORKFLOW_CI_FOLDER to a folder "
+                          "outside it and run local_ci.py again")
 
 
 def constant(manifest):

@@ -188,7 +188,7 @@ python tests/local_ci.py --engine              # test that commit; an unchanged 
 python tests/package.py --legal TEXTS          # build/release/<version>/public, with SHA256SUMS
 ```
 
-`TEXTS` holds the reviewed `LICENSE` and `THIRD-PARTY-NOTICES.txt`. `package.py` refuses a checkout with changes, a commit that `local_ci.py` did not pass with every step and both Pythons, executables that changed after their test and a package that differs from its pins. `local_ci.py --cross linux-x64` also builds another system's executables, and `package.py --untested linux-x64` includes them although nobody ran them here.
+`TEXTS` holds the reviewed `LICENSE` and `THIRD-PARTY-NOTICES.txt`. A release executable keeps the path of the folder it was built in: set `STUDIOWORKFLOW_CI_FOLDER` to one outside your home folder for every command above. `package.py` refuses an executable that names your home folder, a checkout with changes, a commit that `local_ci.py` did not pass with every step and both Pythons, executables that changed after their test and a package that differs from its pins. `local_ci.py --cross linux-x64` also builds another system's executables, and `package.py --untested linux-x64` includes them although nobody ran them here.
 
 Then run this sequence on **native Windows x64 and then native macOS arm64**, using ordinary user permissions. Intel Mac requires its own evidence. Record host architecture, Python, engine revision, build options, hashes, skips and failures. Mock results and the public CI matrix cannot verify native Studio automation, private engine behavior or rendering.
 

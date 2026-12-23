@@ -31,7 +31,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 import edit_cycle
 from studioworkflow import binaries, prebuilt
 
-WORK = ROOT / "build" / "ci"
+# A release executable keeps the path of its build folder in it. Name one outside your home folder for a release.
+WORK = Path(os.environ.get("STUDIOWORKFLOW_CI_FOLDER") or ROOT / "build" / "ci").resolve()
 PYTHONS = ("3.11", "3.14")
 CRATES = ("tools", "core")
 # What the tests of a crate read outside its folder, besides the scripts that run them.
