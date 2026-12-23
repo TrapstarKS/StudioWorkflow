@@ -292,9 +292,14 @@ class StagesTest(unittest.TestCase):
     def test_the_workflow_runs_it_on_both_processors_and_nowhere_twice(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
         mac = workflow[workflow.index("\n  mac:"):]
-        self.assertIn("os: [macos-latest, macos-26-intel]", mac)
+        # A manual run may name other machines. Every other run takes one of each processor.
+        self.assertIn("      machines:\n", workflow[:workflow.index("\njobs:")])
+        machines = re.search(r"os: \$\{\{ fromJSON\(inputs\.machines \|\| '(.*)'\) \}\}", mac)[1]
+        self.assertEqual(json.loads(machines), ["macos-latest", "macos-26-intel"])
         self.assertIn("tests/mac_job.py --python python3.14 --python python3.11", mac)
-        self.assertEqual(workflow.count("macos-"), 2)
+        self.assertNotIn("macos-", workflow[workflow.index("\njobs:"):workflow.index("\n  mac:")])
+        # The picture of the Play outlives the machine.
+        self.assertIn("path: " + mac_job.OUTPUT.relative_to(ROOT).as_posix() + "\n", mac)
 
 
 if __name__ == "__main__":
