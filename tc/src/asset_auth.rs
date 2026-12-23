@@ -51,6 +51,8 @@ const REVERIFY: Duration = Duration::from_secs(10);
 const WORKERS: usize = 8;
 // Sends of one request while Roblox answers HTTP 429: 1, 2, 4 and 8 s apart.
 const ATTEMPTS: u32 = 5;
+// Sends of one CDN transfer: 0.25, 0.5, 1, 2 and then 4 s apart, about 16 s in all.
+const TRANSFER_TRIES: u32 = 8;
 const SAMPLES: usize = 8;
 // Rows of asset_report.failed. asset_failures lists every id.
 const LISTED: usize = 20;
@@ -401,6 +403,30 @@ fn location(text: &str, kind: impl Into<Option<Kind>>) -> Checked<(Location, Kin
     }, actual))
 }
 
+// Every asset comes from one host: a connection is kept for each transfer, or most would open their own.
+fn cdn_agent() -> ureq::Agent {
+    ureq::Agent::config_builder().proxy(None).max_redirects(0)
+        .max_idle_connections(cache::TRANSFERS).max_idle_connections_per_host(cache::TRANSFERS)
+        .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into()
+}
+
+// Tells who waits that a large file is still on its way.
+struct Arriving<R>(R);
+
+impl<R: Read> Read for Arriving<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(buf)?;
+        crate::play::pace::arrived();
+        Ok(read)
+    }
+}
+
+// ureq hands its own time limit over as an error of kind Other.
+fn ran_out(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::TimedOut
+        || matches!(error.get_ref().and_then(|inner| inner.downcast_ref()), Some(ureq::Error::Timeout(_)))
+}
+
 // No cookie, proxy or redirect: the signature reaches the validated host and nothing else.
 fn download(agent: &ureq::Agent, location: &Location, limit: usize, deadline: Instant) -> Checked<Vec<u8>> {
     let left = deadline.saturating_duration_since(Instant::now()).min(TRANSFER);
@@ -418,11 +444,11 @@ fn download(agent: &ureq::Agent, location: &Location, limit: usize, deadline: In
         return Err(INVALID);
     }
     let mut bytes = Vec::new();
-    let read = response.body_mut().as_reader().take(limit as u64 + 1).read_to_end(&mut bytes);
+    let read = Arriving(response.body_mut().as_reader()).take(limit as u64 + 1).read_to_end(&mut bytes);
     if bytes.len() > limit {
         return Err(BYTE_LIMIT);
     }
-    read.map_err(|error| if error.kind() == std::io::ErrorKind::TimedOut { SLOW } else { NETWORK })?;
+    read.map_err(|error| if ran_out(&error) { SLOW } else { NETWORK })?;
     Ok(bytes)
 }
 
@@ -842,9 +868,7 @@ fn studio(file: &Path, place: Option<u64>, policy: cache::Policy, until: Instant
         return Err(CHANGED);
     }
     // The session owns its transport. The CDN client never receives credentials.
-    let cdn: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0)
-        .http_status_as_error(false).timeout_global(Some(TRANSFER)).build().into();
-    Ok((Studio { session, unindexed, principal, cdn, seen: Mutex::new(None), edits: Mutex::new(None) }, store))
+    Ok((Studio { session, unindexed, principal, cdn: cdn_agent(), seen: Mutex::new(None), edits: Mutex::new(None) }, store))
 }
 
 fn connect(file: &Path, options: &Options, pinned: Option<u64>, previous: Option<Arc<Session>>,
@@ -1193,6 +1217,31 @@ impl<S: Source> Broker<S> {
         Err(LIMITED)
     }
 
+    // The CDN answers 503 in bursts of a second or more. The signed address is still good, so the same
+    // transfer is asked for again here. The slot stays taken through the pause: a strained CDN then gets
+    // fewer requests at once.
+    fn receive(&self, found: &Location, limit: usize, until: Instant) -> Checked<Vec<u8>> {
+        let until = until.min(found.expires);
+        let mut pause = self.pace / 4;
+        for attempt in 1.. {
+            let _slot = self.store.transfers.acquire(until)?;
+            if let Some(error) = self.fatal() {
+                return Err(error);
+            }
+            self.source.check(false)?;
+            let error = match self.source.content(found, limit, until) {
+                Err(error @ (NETWORK | SLOW | LIMITED)) => error,
+                other => return other,
+            };
+            if attempt == TRANSFER_TRIES || pause >= until.saturating_duration_since(Instant::now()) {
+                return Err(error);
+            }
+            drop(self.freed.wait_timeout_while(held(&self.bytes), pause, |_| self.fatal().is_none()));
+            pause = (pause * 2).min(self.pace * 4);
+        }
+        unreachable!()
+    }
+
     // Reserved whole, so parallel downloads cannot pass the total together. A lazy asset leaves
     // what is still kept for the chosen and the visible. What a download does not use comes
     // back: a request that finds too little waits for those in flight, and is refused only when
@@ -1425,10 +1474,7 @@ impl<S: Source> Broker<S> {
                 let found = found.as_ref().ok_or(EVICTED)?;
                 let (tier, reserved) = self.reserve(id, delivered.limit(), until)?;
                 *served = tier;
-                let received = self.retry(fetch, |_| {
-                    self.source.check(false)?;
-                    self.source.content(found, reserved, until)
-                });
+                let received = self.receive(found, reserved, until);
                 // Content cut at the limit was transferred too.
                 let over = received.as_ref().is_err_and(|&error| error == BYTE_LIMIT);
                 let used = if over { reserved } else { received.as_ref().map_or(0, Vec::len).min(reserved) };
@@ -2607,6 +2653,84 @@ mod tests {
         assert_eq!(report["asset_report"]["broker"]["grant_requests"], 0);
         drop(broker);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_strained_cdn_is_asked_again_before_the_asset_counts_as_failed() {
+        let root = workspace();
+        let sent = AtomicUsize::new(0);
+        let content = |_: &Location, _: usize| {
+            // Several refusals in a row, and then the file.
+            if sent.fetch_add(1, Ordering::SeqCst) < 5 { Err(NETWORK) } else { Ok(SOUND.to_vec()) }
+        };
+        let grants = AtomicUsize::new(0);
+        let grant = |_: u64| { grants.fetch_add(1, Ordering::SeqCst); Ok(reply()) };
+        let broker = open(Fake { check: signed_in, grant, content }, &root.join("a.rbxl"), 7, assets(), false, soon());
+        // A request that may not wait for a service limit still rides out a strained CDN.
+        let found = broker.fetch_with(12, Fetch { until: soon(), wait: false }, None, &mut |_, _| true);
+        assert_eq!(found.map(|(_, bytes)| bytes), Ok(SOUND.to_vec()));
+        drop(broker);
+        assert_eq!((sent.load(Ordering::SeqCst), grants.load(Ordering::SeqCst)), (6, 1));
+
+        let refused = open(Fake { check: signed_in, grant: granted, content: |_: &Location, _: usize| Err(NETWORK) },
+            &root.join("b.rbxl"), 7, assets(), false, soon());
+        assert_eq!(refused.fetch(12, soon()), Err(NETWORK), "it gives up, and says so");
+        drop(refused);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Answers `count` requests on each connection with a body of five bytes, or only its first two.
+    fn cdn(whole: bool) -> (String, Arc<AtomicUsize>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", listener.local_addr().unwrap());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&opened);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut input = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut output = stream;
+                    let mut line = String::new();
+                    while input.read_line(&mut line).is_ok_and(|n| n > 0) {
+                        if line == "\r\n" {
+                            let body = if whole { "bytes" } else { "by" };
+                            let _ = write!(output, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{body}");
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        (url, opened)
+    }
+
+    fn at(url: String) -> Location {
+        Location { url, content: HASH.into(), expires: soon() }
+    }
+
+    #[test]
+    fn a_transfer_that_stalls_is_a_timeout_and_not_a_lost_connection() {
+        let (url, _) = cdn(false);
+        let until = Instant::now() + Duration::from_millis(300);
+        assert_eq!(download(&cdn_agent(), &at(url), 64, until), Err(SLOW));
+    }
+
+    #[test]
+    fn parallel_transfers_reuse_their_connections() {
+        let (url, opened) = cdn(true);
+        let (agent, location) = (cdn_agent(), at(url));
+        let together = std::sync::Barrier::new(WORKERS);
+        std::thread::scope(|threads| {
+            for _ in 0..WORKERS {
+                threads.spawn(|| for _ in 0..5 {
+                    together.wait();
+                    assert_eq!(download(&agent, &location, 64, soon()).unwrap(), b"bytes");
+                });
+            }
+        });
+        assert!(opened.load(Ordering::SeqCst) <= WORKERS, "{} connections for {WORKERS} workers", opened.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub(super) fn display(request: &Value, report: Value) -> Value {
         return report;
     }
     let mut result = json!({"ok":report["ok"]});
-    for key in ["mode", "failed_step", "render_incomplete", "assets_failed", "asset_auth", "error",
+    for key in ["mode", "failed_step", "steps_ok", "render_incomplete", "assets_failed", "asset_auth", "error",
                 "reused", "place_cache_hit", "partial"] {
         if let Some(value) = report.get(key) {
             result[key] = value.clone();

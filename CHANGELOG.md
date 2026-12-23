@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.7.2 · Windows x64
+
+See [what 1.7.2 corrects](docs/release-1.7.2.md).
+
+- The first Play of a heavy game no longer fails because game time ran ahead of its downloads.
+- A capture keeps waiting while its assets arrive or clothes are being fitted, up to a clear limit, and still lists what it lacks.
+- `steps_ok` in the report tells a failed step from an incomplete picture.
+- A report is no longer lost when the process of a Play takes long to end.
+- Two games playing at once share one limit of downloads, and a temporary error of the asset servers is asked again before an asset counts as missing.
+
 ## 1.7.1 · Windows x64
 
 See [what 1.7.1 corrects](docs/release-1.7.1.md).

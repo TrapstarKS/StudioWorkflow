@@ -1,7 +1,7 @@
 //! Fixed-size workspace cache. Every lookup requires a current grant.
 #[path = "asset_broker.rs"]
 mod broker;
-pub(super) use broker::Permit;
+pub(super) use broker::{Permit, TRANSFERS};
 use super::{Checked, INVALID, Kind, LARGE_BYTES, MAX_BYTES, TIMEOUT, held};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, TryLockError};
@@ -210,6 +210,7 @@ impl Directory {
 pub(super) struct Cache {
     dir: Option<Arc<Directory>>,
     pub(super) network: broker::Network,
+    pub(super) transfers: broker::Transfers,
     wrote: AtomicBool,
     closed: AtomicBool,
     scope: blake3::Hasher,
@@ -228,6 +229,30 @@ fn workspace(file: &Path) -> Option<PathBuf> {
         .or_else(|| file.parent().map(|p| p.join(".studio-workflow")).filter(|p| p.exists()))
         .or_else(|| file.ancestors().skip(2).find(|p| plain_file(&p.join("studio-workflow.json")))
             .map(|p| p.join(".studio-workflow")).filter(|p| p.exists()))
+}
+
+// One folder only this account opens. The parent must exist and be a real folder.
+fn made_in(parent: &Path, name: &str) -> Checked<Directory> {
+    let dir = parent.join(name);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(e) = builder.create(&dir) && e.kind() != ErrorKind::AlreadyExists {
+        return Err(IO);
+    }
+    if !direct_directory(&dir) {
+        return Err(UNSAFE);
+    }
+    Directory::pin(dir)
+}
+
+fn private(home: &Path) -> Option<Directory> {
+    let ours = direct_directory(home).then(|| made_in(home, ".studioworkflow").ok()).flatten()?;
+    made_in(&ours.path, "network").ok()
 }
 
 pub(super) fn require_workspace(file: &Path) -> Checked<()> {
@@ -259,6 +284,7 @@ impl Cache {
             let dir = dir.map(Arc::new);
             Self {
                 network: broker::Network::new(dir.clone()),
+                transfers: broker::Transfers::of_computer(),
                 dir, scope, seed: false, policy: Policy::Use, wrote: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 known: Mutex::new(BTreeMap::new()), limit: DISK_BYTES,
@@ -270,21 +296,7 @@ impl Cache {
         if !direct_directory(&state) {
             return Err(UNSAFE);
         }
-        let dir = state.join(FOLDER);
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if let Err(e) = builder.create(&dir) && e.kind() != ErrorKind::AlreadyExists {
-            return Err(IO);
-        }
-        if !direct_directory(&dir) {
-            return Err(UNSAFE);
-        }
-        Ok(made(Some(Directory::pin(dir)?)))
+        made_in(&state, FOLDER).map(|dir| made(Some(dir)))
     }
 
     pub(super) fn close(&self) {
@@ -700,6 +712,32 @@ mod tests {
         drop(writer);
         drop(cache);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn games_of_different_workspaces_divide_the_transfer_slots_of_the_computer() {
+        let home = crate::scratch().unwrap();
+        #[cfg(unix)]
+        let home = home.canonicalize().unwrap();
+        let open = || broker::Transfers::new(Some(Arc::new(private(&home).unwrap())));
+        // Each stands for the process of one game.
+        let (first, second) = (open(), open());
+        let brief = || Instant::now() + Duration::from_millis(60);
+        // A free slot is always found, however busy the computer is.
+        let free = || Instant::now() + Duration::from_secs(10);
+        let mut one: Vec<_> = (0..TRANSFERS / 2).map(|_| first.acquire(free()).unwrap()).collect();
+        let two: Vec<_> = (0..TRANSFERS / 2).map(|_| second.acquire(free()).unwrap()).collect();
+        assert!(first.acquire(brief()).is_err() && second.acquire(brief()).is_err(), "together they never pass the limit");
+        one.pop();
+        let taken = second.acquire(free()).unwrap();
+        assert!(first.acquire(brief()).is_err());
+        drop((one, two, taken));
+        // A game alone has them all.
+        let alone: Vec<_> = (0..TRANSFERS).map(|_| first.acquire(free()).unwrap()).collect();
+        assert_eq!(alone.len(), TRANSFERS);
+        drop((alone, first, second));
+        assert!(private(&home.join("absent")).is_none(), "without a home the limit is the process's own");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! A blocked submission cannot enforce its own timeout.
+use super::ready::Patience;
 use std::sync::{Arc, Weak, mpsc};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ pub(super) struct Driver<S> {
     workers: Vec<Weak<()>>,
 }
 
-fn cutoff(now: Instant, deadline: Instant, retry: bool) -> Instant {
+pub(super) fn cutoff(now: Instant, deadline: Instant, retry: bool) -> Instant {
     if retry || now >= deadline {
         deadline
     } else {
@@ -72,30 +73,42 @@ impl<S: Default + 'static> Driver<S> {
     }
 
     pub(super) fn run<T: Send + 'static>(
-        &mut self, deadline: Instant, assets_until: Instant, retry: bool, discard: impl FnOnce(),
+        &mut self, deadline: Instant, assets_until: impl Into<Patience>, retry: bool, discard: impl FnOnce(),
         task: impl FnOnce(&mut S, Instant) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         self.draw(deadline, assets_until, retry, discard, move |state, submit| task(state, submit()))
     }
 
     pub(super) fn draw<T: Send + 'static>(
-        &mut self, deadline: Instant, assets_until: Instant, retry: bool, discard: impl FnOnce(),
+        &mut self, deadline: Instant, assets_until: impl Into<Patience>, retry: bool, discard: impl FnOnce(),
         task: impl FnOnce(&mut S, Box<dyn FnOnce() -> Instant>) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         if self.sender.is_none() {
             self.start()?;
         }
         let now = Instant::now();
-        if now >= deadline {
+        let patience = assets_until.into();
+        // The wait before this job, such as the avatar's, may have gone past the run's own time.
+        if now >= patience.end(deadline) {
             return Err("real_seconds expired before GPU submission".into());
         }
         // Scene assembly may itself upload buffers. Bound a stuck upload separately.
-        let mut until = deadline.min(assets_until.clamp(now, deadline) + Duration::from_secs(12));
+        let assembly = {
+            let patience = patience.clone();
+            move || patience.end(deadline).min(patience.until().max(now) + Duration::from_secs(12))
+        };
+        // Assets that keep arriving move the limit of the whole attempt with them.
+        let submission = {
+            let patience = patience.clone();
+            move || cutoff(patience.until(), patience.end(deadline), retry)
+        };
+        let mut until = assembly();
+        let mut submitted = false;
         let (tx, rx) = mpsc::sync_channel(2);
         let job = Box::new(move |state: &mut S| {
             let notice = tx.clone();
             let submit = Box::new(move || {
-                let limit = cutoff(Instant::now().max(assets_until), deadline, retry);
+                let limit = cutoff(Instant::now().max(patience.until()), patience.end(deadline), retry);
                 if notice.send(Progress::Submitting(limit)).is_err() {
                     return Instant::now();
                 }
@@ -109,10 +122,16 @@ impl<S: Default + 'static> Driver<S> {
         }
         let error = loop {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Progress::Submitting(limit)) => until = limit,
+                Ok(Progress::Submitting(limit)) => (until, submitted) = (limit, true),
                 Ok(Progress::Done(Ok(value))) => return Ok(value),
                 Ok(Progress::Done(Err(error))) => break error,
-                Err(mpsc::RecvTimeoutError::Timeout) => break "GPU timed out".to_owned(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let moved = if submitted { submission() } else { assembly() };
+                    if moved <= Instant::now() {
+                        break "GPU timed out".to_owned();
+                    }
+                    until = moved;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break "GPU worker stopped".to_owned(),
             }
         };
@@ -168,6 +187,53 @@ mod tests {
         assert!(limit <= deadline);
         let heavy = now + Duration::from_secs(10);
         assert_eq!(cutoff(heavy, deadline, false), heavy + Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn assets_that_keep_arriving_do_not_make_the_gpu_look_stuck() {
+        let mut driver = Driver::<()>::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        // The run ends at 300 ms, and the job waits 600 ms for its assets, one every 50 ms.
+        let patience = Patience::new(now + ms(100), now + ms(5000), || 0).quiet_after(ms(1000));
+        let waiting = patience.clone();
+        let wake = super::super::ready::Wake::default();
+        let drawn = driver.run(now + ms(300), patience, false, || panic!(), move |_, _| {
+            let sender = wake.clone();
+            let feeder = std::thread::spawn(move || for _ in 0..12 {
+                std::thread::sleep(ms(50));
+                sender.signal();
+            });
+            wake.settle(waiting, || ((), !feeder.is_finished()));
+            Ok(3)
+        });
+        assert_eq!(drawn, Ok(3));
+    }
+
+    #[test]
+    fn a_picture_whose_avatar_came_after_the_runs_own_time_is_still_drawn() {
+        let mut driver = Driver::<()>::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let deadline = now + ms(60);
+        let patience = Patience::new(now + ms(30), now + ms(5000), || 0).while_working(|| true);
+        let (waiting, wake) = (patience.clone(), super::super::ready::Wake::default());
+        driver.run(deadline, patience.clone(), false, || panic!(), move |_, _| {
+            let (sender, here) = (wake.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let ready = here.clone();
+            let avatar = std::thread::spawn(move || {
+                std::thread::sleep(ms(200));
+                ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                sender.signal();
+            });
+            wake.settle(waiting, || ((), !here.load(std::sync::atomic::Ordering::SeqCst)));
+            avatar.join().unwrap();
+            Ok(())
+        }).unwrap();
+        assert!(Instant::now() > deadline);
+        assert_eq!(driver.draw(deadline, patience.clone(), false, || panic!(), |_, submit| Ok(submit() > Instant::now())), Ok(true));
+        // The second attempt opens the GPU again, with nothing left to wait for.
+        assert_eq!(driver.run(deadline, patience.without_wait(now), true, || panic!(), |_, limit| Ok(limit > Instant::now())), Ok(true));
     }
 
     #[test]

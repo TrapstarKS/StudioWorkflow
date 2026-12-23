@@ -22,6 +22,8 @@ MAX_SECONDS = 300
 MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
 MAX_RESIDENT = 1024 << 20
+# Each waits up to play_process.CLEANUP_SECONDS.
+REAP_TRIES = 30
 RETRY_SECONDS = 15
 HANDSHAKE_BACKOFF = 10 * 60
 
@@ -200,7 +202,9 @@ class _Worker:
         try:
             if self.process is not None:
                 workers = {"stdout": self.io} if self.io else {}
-                play_process._cleanup(self.process, workers, self.stop, None, self.close_tree)
+                # The job handle closes once, also when a slow process is reaped again.
+                close_tree, self.close_tree = self.close_tree, None
+                play_process._cleanup(self.process, workers, self.stop, None, close_tree)
                 self.process = None
         finally:
             self.leases.close()
@@ -348,7 +352,14 @@ def _take(key):
     return worker
 
 
-def _release(worker, keep):
+def _reap(worker):
+    for _ in range(REAP_TRIES):
+        with contextlib.suppress(RuntimeError, OSError):
+            worker.close()
+            return
+
+
+def _release(worker, keep, reported=False):
     with _lock:
         now = time.monotonic()
         worker.used = now
@@ -361,7 +372,13 @@ def _release(worker, keep):
             worker.timer.start()
             return
         _workers.remove(worker)
-    worker.close()
+    try:
+        worker.close()
+    except RuntimeError:
+        # The report is whole. A process that ends slowly on a busy computer does not take it back.
+        if not reported:
+            raise
+        threading.Thread(target=_reap, args=(worker,), daemon=True, name="play_test reaper").start()
 
 
 def close_idle(workspace=None):
@@ -417,7 +434,7 @@ def run(job, command, request, text, deadline, environment):
     worker = _take(key)
     if worker is None:
         return None
-    keep = False
+    keep = reported = False
     try:
         job.raise_if_cancelled()
         if worker.process is None:
@@ -462,6 +479,7 @@ def run(job, command, request, text, deadline, environment):
                 type(frame.get("retire")) is not bool or not isinstance(report, dict) or
                 type(report.get("ok")) is not bool and not isinstance(report.get("error"), str)):
             raise play_process.MissingReport("Invalid play_test worker frame.", worker.process.poll())
+        reported = True
         job.raise_if_cancelled()
         if (report.get("ok") is True and not frame["retire"] and not report.get("error")
                 and (not studio or report.get("asset_auth") == "studio")):
@@ -470,7 +488,7 @@ def run(job, command, request, text, deadline, environment):
         return (1 if report.get("error") else 0), report, ""
     finally:
         if worker is not None:
-            _release(worker, keep)
+            _release(worker, keep, reported)
         with job.lock:
             job.raise_if_cancelled()
             job._io_ready.clear()

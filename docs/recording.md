@@ -1,6 +1,6 @@
 # Record a local Play
 
-These examples target **1.7.1**. Check [qualification requirements](release-1.7.1.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.7.2**. Check [qualification requirements](release-1.7.2.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 
@@ -117,7 +117,11 @@ For scene reuse, compare `scene_reused_frames`, `items_reused` and timings on ma
 
 For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"video":true,"preview":true,"duration":1,"wait_assets":5}}]}`. Preview defaults to 15 fps and scale 0.5. Explicit cadence and scale take precedence. For a production clip set the desired options directly. Check MCP `status.encoder` or the [setup diagnostic](setup.md#optional-recording-tools) first. Discovery alone cannot establish codec support.
 
-`capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` for the default: one capture waits at most 1.8 seconds in all for its images, counted once the GPU is open and the player's avatar is dressed, and each following frame of a video at most 250 ms. `missing.assets` groups the IDs that were not there by kind and reason, and `missing_visible` still names those of the visible HUD. An explicit wait applies to the first round of each capture step within the real-time deadline. Only that round reports `waited_ms` (time spent waiting) and `wait_timed_out` (work still pending). A refused image can remain missing even when the wait ends early with `wait_timed_out: false`.
+`capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` for the default: one capture waits at most 1.8 seconds in all for its images, counted once the GPU is open and the player's avatar is dressed, and each following frame of a video at most 250 ms. `missing.assets` groups the IDs that were not there by kind and reason, and `missing_visible` still names those of the visible HUD. An explicit wait applies to the first round of each capture step. Only that round reports `waited_ms` (time spent waiting) and `wait_timed_out` (work still pending). A refused image can remain missing even when the wait ends early with `wait_timed_out: false`.
+
+While the assets of a picture keep arriving or a character's clothes are still being fitted, it waits past that time. It stops 10 seconds after the last sign of progress. The frames of a video do not, and neither does a capture with `wait_assets: false`. This extra time comes out of the 90 seconds a run without its own `real_seconds` may add for downloads, and 15 of them are kept to draw the picture. The other steps keep their time. A run with `real_seconds` keeps that limit.
+
+At the limit the picture is delivered as it is, never as complete: `ok` is false, `render_incomplete` is true and `missing` lists what it lacks. `steps_ok` tells the two apart. With `steps_ok: true` no step failed and only the picture is short of assets. With `steps_ok: false` the scenario itself failed.
 
 `visual.first_frame_complete` measures tracked asset readiness for the first video frame when recording, otherwise the first capture. It can be true with undrawn 3D previews. Check [missing content](#investigate-missing-content) separately. The renderer does not reproduce the Roblox client's texture streaming delays. In `visual.video_cost_ms`, compare `scene`, `draw_read` and `png` totals and `mean_after_first` when available at the same resolution and frame rate before attributing a slowdown to encoding.
 
