@@ -24,6 +24,10 @@ TARGETS = {"macos-arm64": "aarch64-apple-darwin", "macos-x64": "x86_64-apple-dar
 TOOLS = {"tc": ("studioworkflow-tc", "play_test"), "tools": ("rbx_query", "luau_check"), "core": ("sw_core",)}
 FRAMEWORKS = ("AppKit", "AudioToolbox", "AVFAudio", "AVFoundation", "CoreAudio", "CoreFoundation", "CoreGraphics",
               "Foundation", "IOSurface", "Metal", "QuartzCore", "Security")
+# What those frameworks and the Objective-C runtime export starts like this.
+SYSTEM_SYMBOLS = ("_objc_", "_OBJC_", "__objc_", "___CFConstantString", "_CF", "_kCF", "_CG", "_kCG", "_CA", "_kCA", "_MTL",
+                  "_NS", "_Audio", "_kAudio", "_AU", "_kAU", "_AV", "_IOSurface", "_kIOSurface", "_Sec", "_kSec")
+LC_DYLD_INFO = 0x22
 LC_CODE_SIGNATURE = 0x1D
 LC_LOAD_DYLIB = 0xC
 SUPERBLOB, CODE_DIRECTORY = 0xFADE0CC0, 0xFADE0C02
@@ -55,6 +59,35 @@ def libraries(data):
             start = offset + struct.unpack_from("<I", data, offset + 8)[0]
             names.append(data[start:data.index(b"\0", start)].decode())
     return names
+
+
+def deferred(data):
+    """Symbols the macOS loader looks for in every library. Read from its own bind table: Zig leaves the library
+    number of these at 0 in the symbol table."""
+    names = set()
+    for command, offset in commands(data):
+        if command & 0x7FFFFFFF != LC_DYLD_INFO:
+            continue
+        tables = struct.unpack_from("<10I", data, offset + 8)
+        for start, size in (tables[2:4], tables[6:8]):  # bind and lazy bind
+            position, end, anywhere, name = start, start + size, False, ""
+            while position < end:
+                operation, value = data[position] & 0xF0, data[position] & 0x0F
+                position += 1
+                if operation in (0x10, 0x20):  # a library by number
+                    anywhere = False
+                elif operation == 0x30:  # a special place: -2 is every library
+                    anywhere = value == 0x0E
+                elif operation == 0x40:
+                    stop = data.index(b"\0", position)
+                    name, position = data[position:stop].decode(), stop + 1
+                elif 0x90 <= operation <= 0xC0 and anywhere:  # bind what was set so far, in any order
+                    names.add(name)
+                for _ in range({0x20: 1, 0x60: 1, 0x70: 1, 0x80: 1, 0xA0: 1, 0xC0: 2}.get(operation, 0)):
+                    while data[position] & 0x80:  # ULEB128 operands
+                        position += 1
+                    position += 1
+    return sorted(names)
 
 
 def verify_signature(data):
@@ -128,6 +161,9 @@ def finish(source, destination, native):
     foreign = [name for name in libraries(data) if not name.startswith(("/usr/lib/", "/System/Library/"))]
     if foreign:
         raise ValueError(f"{destination.name} needs libraries that another Mac may not have: {', '.join(foreign)}")
+    missing = [name for name in deferred(data) if not name.startswith(SYSTEM_SYMBOLS)]
+    if missing:
+        raise ValueError(f"{destination.name} would not start: nothing defines {', '.join(missing[:20])}")
     print(f"{hashlib.sha256(data).hexdigest()}  {destination.name}  {len(data)} bytes")
 
 

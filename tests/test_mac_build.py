@@ -25,8 +25,14 @@ def signature(body, flags):
     return struct.pack(">IIIII", 0xFADE0CC0, 20 + len(directory), 1, 0, 20) + directory
 
 
-def executable(*, libraries=("/usr/lib/libSystem.B.dylib",), signed=True, flags=0x20002):
+def executable(*, libraries=("/usr/lib/libSystem.B.dylib",), signed=True, flags=0x20002, symbols=()):
+    """symbols: (name, library) as the loader binds them, in the second page. -2 is any library."""
     loads = []
+    # Segment and a long offset, then per symbol: name, library, type and "bind", in the order Zig writes them.
+    table = b"\x72\x90\x80\x04" + b"".join(
+        b"\x40" + name.encode() + bytes([0, 0x30 | library & 15 if library < 0 else 0x10 | library, 0x51, 0x90])
+        for name, library in symbols) + b"\0"
+    loads.append(struct.pack("<II10I", 0x80000022, 48, 0, 0, 0, 0, 0, 0, PAGE, len(table), 0, 0))
     for name in libraries:
         text = name.encode() + b"\0"
         text += bytes(-(24 + len(text)) % 8)
@@ -36,7 +42,7 @@ def executable(*, libraries=("/usr/lib/libSystem.B.dylib",), signed=True, flags=
     if signed:
         loads.append(struct.pack("<IIII", 0x1D, 16, total, size))
     header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(loads), sum(map(len, loads)), 0, 0)
-    body = (header + b"".join(loads)).ljust(total, b"\x90")
+    body = ((header + b"".join(loads)).ljust(PAGE, b"\x90") + table).ljust(total, b"\x90")
     return body + (signature(body, flags) if signed else b"")
 
 
@@ -96,6 +102,13 @@ class Finish(unittest.TestCase):
         for name in ("/opt/homebrew/lib/libssl.3.dylib", "@rpath/libc++.1.dylib"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "another Mac"):
                 self.finish(executable(libraries=(name,)))
+
+    def test_only_framework_symbols_may_wait_for_the_loader(self):
+        fine = [("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2)]
+        self.finish(executable(symbols=fine))
+        self.assertEqual(build.deferred(executable(symbols=fine)), ["_MTLCreateSystemDefaultDevice", "_objc_msgSend"])
+        with self.assertRaisesRegex(ValueError, "nothing defines ___cxa_throw$"):
+            self.finish(executable(symbols=[*fine, ("___cxa_throw", -2)]))
 
     def test_a_mac_signs_after_stripping_and_verifies(self):
         self.assertEqual(self.finish(executable(), native=True),
