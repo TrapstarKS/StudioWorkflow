@@ -246,7 +246,8 @@ def _record_matches(record, root, identity):
         raise ValueError("Installation record belongs to another workspace")
 
 
-def _owned_plugin(record, root, identity):
+def _owned_plugin(record, root, identity, written=None):
+    """`written` is the hash of the plugin about to be installed. A setup killed before its record left it there."""
     _record_matches(record, root, identity)
     if not record.get("plugin"):
         return None
@@ -259,7 +260,7 @@ def _owned_plugin(record, root, identity):
         raise ValueError("Plugin path differs from its recorded installation destination")
     if plugin.exists():
         actual = hashlib.sha256(plugin.read_bytes()).hexdigest()
-        if actual != record.get("plugin_sha256"):
+        if actual not in (record.get("plugin_sha256"), written):
             raise ValueError("Installed plugin was replaced or changed; refusing to overwrite or delete it")
     return plugin
 
@@ -283,13 +284,17 @@ def _agent_files(root, agent):
             continue
         directory = root / (".agents" if name == "codex" else ".claude") / "skills/studioworkflow"
         marker = directory / ".studioworkflow-owned"
-        if directory.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
+        # A setup that failed leaves empty folders, and a killed one the temporary file of its first write.
+        found = directory.exists() and any(not path.is_dir() and not path.name.startswith(".workflow-")
+                                           for path in directory.rglob("*"))
+        if found and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
             raise ValueError(f"An unrelated skill already exists at {directory}")
         if any(folder.is_symlink() or not folder.resolve().is_relative_to(root)
                for folder in (directory, directory / "pages")):
             raise ValueError("Agent skill directory escapes the workspace")
-        changes.update({directory / name: text for name, text in skill.items()})
+        # First: without it, a setup killed halfway would find an unrelated skill here when repeated.
         changes[marker] = SKILL_MARKER
+        changes.update({directory / name: text for name, text in skill.items()})
         path = root / document
         if path.is_symlink():
             raise ValueError("Agent instructions must be a workspace file")
@@ -499,14 +504,18 @@ def configure(root, places, *, port=None, plugins_dir=None, auto_sync=None, debo
     record_path = state / "installation.json"
     temporary_workspace = SimpleNamespace(root=root, state=state)
     record = _read_record(temporary_workspace)
-    owned = _owned_plugin(record, root, config["installation_id"])
+    written = hashlib.sha256(_plugin_xml(config, key).encode("utf-8")).hexdigest()
+    owned = _owned_plugin(record, root, config["installation_id"], written)
     directory = Path(plugins_dir) if plugins_dir is not None else (
         owned.parent if owned is not None else plugin_directory())
     directory = directory.expanduser().resolve()
     if directory.exists() and not directory.is_dir():
         raise ValueError("Plugin destination must be a directory")
     plugin = directory / _plugin_name(config["installation_id"])
-    if plugin.exists() and plugin != owned:
+
+    def unowned():
+        return plugin.exists() and plugin != owned and hashlib.sha256(plugin.read_bytes()).hexdigest() != written
+    if unowned():
         raise ValueError("Plugin destination already contains an unowned file")
     changes = _agent_files(root, agent)
     changes[root / ".gitignore"] = _gitignore_content(root, plugin)
@@ -517,13 +526,13 @@ def configure(root, places, *, port=None, plugins_dir=None, auto_sync=None, debo
             raise ValueError("Workspace installation changed during setup; run init again")
         if key_path.exists() and key_path.read_text(encoding="utf-8").strip() != key:
             raise ValueError("Workspace authentication changed during setup; run init again")
-        _owned_plugin(record, root, config["installation_id"])
-        if plugin.exists() and plugin != owned:
+        _owned_plugin(record, root, config["installation_id"], written)
+        if unowned():
             raise ValueError("Plugin destination already contains an unowned file")
         reserved_ports = set()
         place_ids = {place["place_id"] for place in places.values()}
         for existing in sorted(directory.glob("StudioWorkflow-*.rbxmx")):
-            if existing == owned:
+            if existing in (owned, plugin):
                 continue
             metadata = _installed_plugin_metadata(existing)
             if metadata is None:
@@ -658,9 +667,9 @@ def _launcher_text(path):
         raise ValueError("Startup destination contains an unrecognized file") from None
 
 
-def _verified_launcher(path, record):
+def _verified_launcher(path, record, written=None):
     text = _launcher_text(path)
-    if text is not None and hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256"):
+    if text is not None and text != written and hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256"):
         raise ValueError("Startup launcher was replaced or changed; refusing to overwrite or delete it")
     return text
 
@@ -751,9 +760,12 @@ def _startup_plan(workspace, *, refresh=False):
                    "startup": str(destination), "startup_platform": sys.platform,
                    "startup_sha256": hashlib.sha256(source.encode()).hexdigest()}
     changes = {destination: source, record_path: json.dumps(next_record, indent=2) + "\n"}
+    if not prior:
+        # A launcher without a record belongs to nobody, so a setup killed in between could not be repeated.
+        changes = dict(reversed(changes.items()))
     expected = {record_path: record_text}
     if prior == destination:
-        expected[destination] = _verified_launcher(destination, record)
+        expected[destination] = _verified_launcher(destination, record, source)
         if refresh and expected[destination] is None:
             raise ValueError("Recorded login launcher is missing. Use init --startup to explicitly enable login again.")
     else:
@@ -1151,6 +1163,16 @@ def _restart_error(phase, error):
     return f"{phase} failed ({detail})"
 
 
+def _stopped_by_update(workspace):
+    """An earlier update was killed after it stopped the bridge and before it started it again."""
+    try:
+        heartbeat = json.loads(read_text(workspace.state / "supervisor.heartbeat"))
+        command = read_text(workspace.state / "supervisor.origin").split()[3]
+        return (heartbeat["state"], heartbeat["reason"], command) == ("stopped", "stop_requested", "update")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return False
+
+
 def restart_bridge(workspace, timeout=20):
     from . import code_fingerprint
     from .supervisor import core_status, helper_busy, request_stop
@@ -1208,7 +1230,7 @@ def restart_bridge(workspace, timeout=20):
         if record.get("startup"):
             # Commit the launcher, record and migration under rollback before requesting a stop.
             install_startup(workspace, before_launch=stop, after_launch=verify)
-        elif running:
+        elif running or _stopped_by_update(workspace):
             stop()
             phase = "Direct bridge launch"
             _start_direct(workspace)

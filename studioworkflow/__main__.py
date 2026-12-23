@@ -528,6 +528,21 @@ def unknown_place(place, places):
     return error
 
 
+def can_ask():
+    """On Windows the null device also says that it is a terminal, and a question to it ends the setup."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+    try:
+        console = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError):
+        return False
+    return bool(ctypes.WinDLL("kernel32").GetConsoleMode(console, ctypes.byref(ctypes.c_uint32())))
+
+
 def ask(question, default):
     return input(f"{question} [{default}]: ").strip() or default
 
@@ -562,7 +577,7 @@ def initialize(args):
         places = parse_places(args.place)
     elif (args.root / "studio-workflow.json").exists():
         places = read_config(args.root)["places"]
-    elif sys.stdin.isatty():
+    elif can_ask():
         print("StudioWorkflow guided setup. Place IDs come from print(game.PlaceId) in Studio (not the Universe ID).")
         values = input("Places, separated by commas (lobby=123456, arena=987654): ")
         places = parse_places(values.split(","))
@@ -572,7 +587,7 @@ def initialize(args):
             args.startup = ask("Start the bridge now and at login? (y/n)", "y").lower().startswith("y")
     else:
         raise ValueError("Non-interactive setup needs --place alias=PLACE_ID")
-    if not args.place and sys.stdin.isatty() and not args.package_key_file and not (
+    if not args.place and can_ask() and not args.package_key_file and not (
             (args.root / "studio-workflow.json").exists() and read_config(args.root).get("package_api_key_file")):
         args.package_key_file = ask_key(args.root)
     workspace, plugin = configure(args.root, places, port=args.port, plugins_dir=args.plugins_dir,

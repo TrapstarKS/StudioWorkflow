@@ -308,6 +308,8 @@ When the recorded path is in a legacy Startup folder, migration requires a match
 
 The MCP server starts a bridge that stopped, once per workspace however many calls notice it. `status`, `wait_synced`, `apply`, `hold`, `change`, `changes`, `verify_sync` and `checkpoint` wait up to 5 seconds for it and carry `bridge_start`. The other tools go on meanwhile. Nothing is resent. It stays stopped, and `bridge_start.reason` says why, when someone stopped it on purpose, when an update is under way, when another program has its port, when the configuration changed or when an edit was sent and its result is unknown. `connect` starts it after you check. A folder where no bridge ever ran is left alone.
 
+An `init` or `update` that was cut off, by a crash or a power loss, can be run again with the same version. It recognizes the files it had already written and starts a bridge it had stopped. Finish it before going back to 1.7.2 or older, which refuses a plugin that its record does not list.
+
 For a coordinated update, inspect JSON even after a successful process exit. The plugin and skills may already have changed when the launcher fails. Check `ok: false`, `error`, `bridge.restarted`, `bridge.current` and `bridge.status`.
 
 | Bridge status | Next action |

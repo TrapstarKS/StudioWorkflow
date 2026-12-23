@@ -288,6 +288,9 @@ class RestartTests(BridgeCase):
             first, second = mcp_bridge.ensure(self.game), mcp_bridge.ensure(self.game)
         self.assertEqual((first["state"], first), ("stopped", second))
         self.launch.assert_called_once()
+        self.locked.return_value = True  # someone else started it, such as an update that ended
+        self.assertIsNone(mcp_bridge.ensure(self.game))
+        self.launch.assert_called_once()
 
     def test_a_bridge_that_is_slow_to_start_is_looked_at_again_soon(self):
         slow = {"ok": False, "state": "starting", "reason": "startup_timeout"}
