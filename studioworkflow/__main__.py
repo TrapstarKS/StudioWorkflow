@@ -766,7 +766,8 @@ def workspace_command(args, resources, read_only, waiting):
     if args.command == "uninstall":
         from .installation import uninstall
         uninstall(workspace)
-        return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved. Reopen Studio to unload the plugin."}
+        return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved."
+                + ("" if sys.platform == "linux" else " Reopen Studio to unload the plugin.")}
     if args.command == "status":
         from . import edit_owner, mcp, observer_save
         result = workspace.status(args.place)
