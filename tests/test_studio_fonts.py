@@ -1,4 +1,4 @@
-"""The fonts of Studio on Linux: asked for, checked and extracted. The servers and the fonts here are synthetic."""
+"""The fonts and the sky of Studio on Linux: asked for, checked and extracted. The servers and the files here are synthetic."""
 
 import hashlib
 import io
@@ -14,6 +14,7 @@ from studioworkflow import __main__ as cli, linux, mcp, play_assets, playtest, s
 
 VERSION = "version-0123456789abcdef"
 FONTS = {"One-Regular.ttf": b"one" * 500, "families\\One.json": b'{"faces":[]}', "families\\Two.json": b"{}"}
+SKY = {"sky\\sky512_bk.tex": b"back" * 90, "spawn.tex": b"spawn"}
 
 
 def archive(files, folders=("\\", "families\\"), links=()):
@@ -48,13 +49,17 @@ class StudioFontsTest(unittest.TestCase):
         self.serve(archive(FONTS))
 
     def serve(self, package, *, size=None, digest=None, unpacked=None):
-        if unpacked is None:
-            with zipfile.ZipFile(io.BytesIO(package)) as bundle:
-                unpacked = sum(item.file_size for item in bundle.infolist())
-        rows = ["v0", "Other.zip", "0" * 32, "1", "2", "content-fonts.zip", digest or hashlib.md5(package).hexdigest(),
-                str(size or len(package)), str(unpacked)]
+        def row(name, data, size=None, digest=None, unpacked=None):
+            if unpacked is None:
+                with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+                    unpacked = sum(item.file_size for item in bundle.infolist())
+            return [name, digest or hashlib.md5(data).hexdigest(), str(size or len(data)), str(unpacked)]
+        sky = archive(SKY, folders=("sky\\",))
+        rows = ["v0", *row("content-textures3.zip", sky), "Other.zip", "0" * 32, "1", "2",
+                *row("content-fonts.zip", package, size, digest, unpacked)]
         self.pages = {studio_fonts.CURRENT: json.dumps({"clientVersionUpload": VERSION}).encode(),
                       f"{studio_fonts.FILES}/{VERSION}-rbxPkgManifest.txt": "\r\n".join(rows).encode(),
+                      f"{studio_fonts.FILES}/{VERSION}-content-textures3.zip": sky,
                       f"{studio_fonts.FILES}/{VERSION}-content-fonts.zip": package}
 
     def open(self, url, timeout):
@@ -65,11 +70,13 @@ class StudioFontsTest(unittest.TestCase):
         self.assertIsNone(linux.studio_fonts())
         self.assertFalse((self.home / "studioworkflow").is_dir() and os.listdir(self.home / "studioworkflow"))
 
-    def test_without_confirm_it_says_the_size_and_the_folder_and_downloads_no_font(self):
+    def test_without_confirm_it_says_the_size_and_the_folder_and_downloads_no_file(self):
         plan = studio_fonts.fetch()
-        package = self.pages[f"{studio_fonts.FILES}/{VERSION}-content-fonts.zip"]
+        packages = {url: data for url, data in self.pages.items() if url.endswith(".zip")}
         self.assertEqual((plan["state"], plan["download_bytes"], plan["unpacked_bytes"], plan["destination"]),
-                         ("dry_run", len(package), sum(map(len, FONTS.values())), str(linux.studio_directory())))
+                         ("dry_run", sum(map(len, packages.values())), sum(map(len, [*FONTS.values(), *SKY.values()])),
+                          str(linux.studio_directory())))
+        self.assertEqual(set(plan["sources"]), set(packages))
         self.assertIn("belong to Roblox", plan["note"])
         self.assertFalse(any(url.endswith(".zip") for url in self.asked))
         self.assertFalse(list(self.home.iterdir()))
@@ -77,11 +84,12 @@ class StudioFontsTest(unittest.TestCase):
     def test_the_files_arrive_where_play_looks_for_them(self):
         self.assertEqual(linux.text_problem(), linux.NO_FONTS)
         done = studio_fonts.fetch(confirm=True)
-        self.assertEqual((done["state"], done["installed"], done["files"]), ("installed", True, 3))
+        self.assertEqual((done["state"], done["installed"], done["files"]), ("installed", True, 5))
         folder = linux.studio_directory()
-        found = {str(path.relative_to(folder / "content/fonts")).replace(os.sep, "\\"): path.read_bytes()
-                 for path in folder.rglob("*") if path.is_file()}
-        self.assertEqual(found, FONTS)
+        found = {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+        self.assertEqual(found, {f"{place}/{name}".replace("\\", "/"): data
+                                 for place, files in (("content/fonts", FONTS), ("PlatformContent/pc/textures", SKY))
+                                 for name, data in files.items()})
         self.assertEqual(os.listdir(folder.parent), ["studio"])
         self.assertIsNone(linux.text_problem())
         with mock.patch.object(playtest.sys, "platform", "linux"):
@@ -110,6 +118,13 @@ class StudioFontsTest(unittest.TestCase):
             studio_fonts.fetch(confirm=True)
         self.assertEqual([path.name for path in fonts.rglob("*.*")], ["New.json"])
         self.assertEqual(os.listdir(linux.data_directory()), ["studio"])
+
+    def test_a_sky_that_differs_from_the_list_leaves_no_fonts_either(self):
+        address = f"{studio_fonts.FILES}/{VERSION}-content-textures3.zip"
+        self.pages[address] = self.pages[address][:-1] + b"x"
+        with self.assertRaisesRegex(ValueError, "content-textures3.zip does not match the sum"):
+            studio_fonts.fetch(confirm=True)
+        self.nothing_installed()
 
     def test_no_file_leaves_the_destination(self):
         for name in ("..\\out.ttf", "families\\..\\..\\..\\out.ttf", "/etc/out.ttf", "\\out.ttf", "C:\\out.ttf",
@@ -151,6 +166,7 @@ class StudioFontsTest(unittest.TestCase):
                           (studio_fonts.CURRENT, b'{"clientVersionUpload":"../../x"}'),
                           (studio_fonts.CURRENT, b'{"clientVersionUpload":7}'), (manifest, b"v0\r\nOther.zip\r\n"),
                           (manifest, good[manifest].replace(b"v0", b"v1")), (manifest, b"v0\r\ncontent-fonts.zip"),
+                          (manifest, good[manifest].replace(b"content-textures3", b"content-textures4")),
                           (manifest, good[manifest][:-1] + b"x")):
             with self.subTest(page=page[:40]):
                 self.pages, self.asked = {**good, url: page}, []
@@ -212,6 +228,17 @@ class TextlessPictureTest(unittest.TestCase):
                     mock.patch.object(linux, "text_problem", return_value=problem):
                 mcp.play_hints(report)
             self.assertEqual(report["hints"], [hint, mcp.PICTURE_ONLY_HINT])
+
+    def test_the_hint_names_the_command_for_a_missing_default_sky(self):
+        for system, problem, named in (("linux", linux.NO_FONTS, True), ("linux", None, False),
+                                       ("win32", linux.NO_FONTS, False)):
+            report = {"steps_ok": True, "render_incomplete": True,
+                      "visual": {"captures": [{"complete": False, "sky_missing": True}], "first_frame_complete": False}}
+            with self.subTest(system=system, problem=problem), mock.patch.object(mcp.sys, "platform", system), \
+                    mock.patch.object(linux, "text_problem", return_value=problem):
+                mcp.play_hints(report)
+            self.assertEqual(report["hints"] == [linux.NO_FONTS, mcp.PICTURE_ONLY_HINT], named)
+            self.assertEqual(linux.NO_FONTS in report["hints"], named)
 
 
 if __name__ == "__main__":

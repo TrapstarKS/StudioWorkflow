@@ -474,8 +474,8 @@ def parser():
                                    'Bool, String, Int32 or Float64 (safe integer expected).')
     studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
-    fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts of Roblox Studio from Roblox, so "
-                                                     "pictures show interface text (dry run without --confirm)")
+    fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts and the default sky of Roblox Studio from "
+                                                     "Roblox for pictures (dry run without --confirm)")
     fonts.add_argument("--confirm", action="store_true")
     commands.add_parser("key-check", help="check the Open Cloud key: scopes and access to every configured place")
     studio_close = commands.add_parser(

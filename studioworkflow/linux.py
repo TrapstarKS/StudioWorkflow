@@ -9,8 +9,9 @@ import subprocess
 
 NO_STUDIO = ("Roblox Studio has no Linux version. play_test, search, check_syntax and rbxl_query work without it. "
              "To sync files with a Studio on another computer, see the Linux section of docs/setup.md.")
-NO_FONTS = ("Pictures have no interface text: Play draws it with the fonts of Roblox Studio, and this computer has none. "
-            "studioworkflow studio-fonts tells what it downloads from Roblox and where to. Add --confirm to do it.")
+NO_FONTS = ("Pictures have no interface text and no default sky: Play draws them with files of Roblox Studio, and this "
+            "computer has none. studioworkflow studio-fonts tells what it downloads from Roblox and where to. "
+            "Add --confirm to do it.")
 NO_SERVICE = ("This Linux session has no systemd user manager, so the bridge cannot start at login. It is running now "
               "and an MCP client starts it again when needed.")
 NO_LINGER = ("The bridge stops when your last login session ends. To keep it after logout, run once: "
