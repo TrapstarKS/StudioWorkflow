@@ -128,6 +128,10 @@ def closed_after(state, place, heartbeat):
         return False
 
 
+UNSAVED_EDIT = ("Studio took this edit and was closed without saving the place, which now has an older text. The file keeps "
+                "the edit: apply sends it again, and rebase with keep=studio takes the text of the place")
+
+
 def _span(seconds):
     for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
         if seconds >= 2 * size:
@@ -561,6 +565,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         self.busy_activity_lock = threading.Lock()
         self.busy_activity = {}
         self.reconnect_status = {}
+        self.after_crash = {}  # place -> the session that follows one that never said goodbye
         self.inventory_summaries = {}
         self.maintenance_wake = threading.Event()
         self.recovery_lock = threading.Lock()
@@ -735,6 +740,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             connection.execute("CREATE INDEX IF NOT EXISTS operations_completed ON operations(completed_at)")
             connection.execute("CREATE INDEX IF NOT EXISTS autosync_operation ON autosync(operation_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS console_recent ON console(place,seq)")
+            # Events are never deleted, and a reopened place asks about each file it shows with an older text.
+            connection.execute("CREATE INDEX IF NOT EXISTS events_path ON events(place,path)")
             # apply_record checks every incoming path for a case-insensitive collision.
             connection.execute("CREATE INDEX IF NOT EXISTS scripts_path_nocase ON scripts(place,path COLLATE NOCASE)")
             connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
@@ -1456,6 +1463,38 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             self._check_record_size(record)
         return record
 
+    @staticmethod
+    def _edit_never_saved(connection, place, session, record, local):
+        """Whether the file holds an edit that an earlier session took, and this one opened with a text the place had
+        before. Studio left without saving the place."""
+        if record["source"] == local:
+            return False
+        taken = connection.execute("""SELECT baseline FROM operations WHERE place=? AND path=? AND session<>?
+            AND state='applied' AND source=? AND (local_base_hash IS NULL OR local_base_hash=source_hash)
+            ORDER BY rowid DESC LIMIT 1""", (place, record["path"], session, local)).fetchone()
+        return bool(taken) and (taken["baseline"] == record["source"] or connection.execute(
+            """SELECT 1 FROM events WHERE place=? AND path=? AND kind IN ('added','changed')
+               AND json_extract(details,'$.hash')=? LIMIT 1""",
+            (place, record["path"], digest(record["source"]))).fetchone() is not None)
+
+    def _keep_unsaved_edit(self, connection, place, session, record, local):
+        """The edit is pending again. After a crash it is sent by itself. Whoever closed the place without saving may
+        have wanted to drop it, so then it waits for an answer."""
+        path, now, source_hash = record["path"], time.time(), digest(local)
+        self.set_file_base(connection, place, path, record["source"], session, record["metadata"].get("instance_id"))
+        resend = self.after_crash.get(place) == session
+        connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,NULL)",
+                           (place, path, source_hash, now, "waiting" if resend else "blocked", "" if resend else UNSAVED_EDIT))
+        if not resend:
+            connection.execute("""INSERT OR REPLACE INTO deferred_edits(place,path,base_hash,source_hash,created,state,detail)
+                VALUES(?,?,?,?,?,'conflict',?)""", (place, path, digest(record["source"]), source_hash, now, UNSAVED_EDIT))
+        self.event(connection, place, path, "edit_not_saved", {"hash": source_hash, "sent_again": resend})
+
+    @staticmethod
+    def _waits_for_answer(connection, place, path, source_hash):
+        return connection.execute("""SELECT 1 FROM deferred_edits WHERE place=? AND path=? AND source_hash=?
+            AND state='conflict' AND detail=?""", (place, path, source_hash, UNSAVED_EDIT)).fetchone() is not None
+
     def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True, prevalidated=False,
                      write=atomic_write, local=UNREAD, mirrored=UNREAD):
         """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
@@ -1493,7 +1532,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                  or identity["instance_id"] != record["metadata"]["instance_id"])
         if isinstance(local, str) and local != record["source"]:
             self.archive(connection, local)
-        if not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
+        if (snapshot and base and session and not held and not replaced_identity and local == base["source"]
+                and self._edit_never_saved(connection, place, session["session"], record, local)):
+            self._keep_unsaved_edit(connection, place, session["session"], record, local)
+        elif not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
             if local != record["source"]:
                 write(work_file, record["source"], 0o644, previous=local)
             self.set_file_base(connection, place, record["path"], record["source"],
@@ -1951,6 +1993,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     if accepted := self.session_capabilities(current):
                         answer["capabilities"] = accepted
                     return reply(answer)
+                if current and current["session"] != session_id:
+                    self.after_crash.pop(place, None)
+                    if current["heartbeat"] and not (current["session"] + session_id).startswith("tc"):
+                        self.after_crash[place] = session_id
                 if current and current["protocol_version"] == 3 and current["session"] != session_id:
                     connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, current["session"]))
                 self.invalidate_inventory(connection, place, "Observer started a fresh snapshot", keep_queue=bool(
@@ -2524,6 +2570,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 issue["hint"] = f"rebase --place {place} --path {path}"
                 if diagnostic["direction"] == "diverged":
                     issue["hint"] += " (if it conflicts, compare both versions, then rebase --keep local or --keep studio)"
+            elif issue["detail"] == UNSAVED_EDIT:
+                issue["hint"] = f"apply --place {place} --path {path}"
             issue.update({key: value for key, value in diagnostic.items() if key != "detail"})
         for row in self._deferred(connection, place):
             if row["state"] == "conflict" and len(issues) < limit:
@@ -3474,6 +3522,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         state, detail = "held", "Checkout is holding this file; apply or release when ready"
                     elif row["remote"] != base:
                         state, detail = "blocked", source_diagnostic(base, local, row["remote"])["detail"]
+                    elif self._waits_for_answer(connection, place, path, observed_hash):
+                        state, detail = "blocked", UNSAVED_EDIT
                     elif metadata.get("ambiguous") or not metadata.get("instance_id"):
                         state, detail = "blocked", "Ambiguous or unidentified instance; refresh or inspect in Studio"
                     elif self.package_delivery_block(place, metadata):
