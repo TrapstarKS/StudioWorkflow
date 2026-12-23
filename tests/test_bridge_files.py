@@ -264,6 +264,12 @@ class Watched(FilesCase):
         self.scan()
         self.assertEqual(bridge.read_text(self.file(FIRST)), "local delta = 4\n")
 
+    def test_a_caller_that_forgets_the_files_has_them_read_again(self):
+        self.assertEqual(self.scan(), set())
+        self.assertIsNotNone(self.ws.quiet_scan)
+        self.fingerprints.clear()
+        self.assertEqual(self.scan(), set(self.sources))
+
     def test_a_full_pass_still_finds_the_edit_nobody_reported(self):
         self.file(FIRST).write_text("local fresh = 1\n", encoding="utf-8")
         self.ws.auto_sync()

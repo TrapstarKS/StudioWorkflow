@@ -3488,7 +3488,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         with self.connect() as connection:
             versions = self._inventory_versions(connection)
             quiet = self.quiet_scan
-            if (quiet and versions and quiet[0] is fingerprints and quiet[1] == versions and not doubtful
+            if (quiet and versions and quiet[0] is fingerprints and quiet[3] == len(fingerprints)
+                    and quiet[1] == versions and not doubtful
                     and all(quiet[2].get(place) is files for place, files in seen.items())
                     and not any(now - since > bridge_files.RACY_NS for since in self.unsettled_files.values())):
                 return set()
@@ -3564,7 +3565,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         if changed or again:
             self.file_records += 1
         if not (changed or again or locked or followed):
-            self.quiet_scan = fingerprints, versions, seen
+            self.quiet_scan = fingerprints, versions, seen, len(fingerprints)
         return locked.union((place, name) for place, name, _, _ in changed)
 
     def _forget_files(self, paths, doubtful, now):
