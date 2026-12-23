@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -32,6 +33,10 @@ TOTAL_LIMIT = 512 * 1024 * 1024
 MANIFEST_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST"
 PIN_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256"
 ZIP_ENV = "STUDIOWORKFLOW_PREBUILT_ZIP"
+# Built on another system, and not confirmed on their own yet. Setup says so.
+UNPROVEN = ("macos-arm64", "macos-x64")
+# In a tools folder: this system does not start them, so installed() answers as if there were none.
+REFUSED = "does-not-start.txt"
 
 
 def tool_names(target, tools=TOOLS):
@@ -298,6 +303,8 @@ def installed(filename, *, fresh=False):
             if os.environ.get(MANIFEST_ENV):
                 raise ValueError(f"Local tools have not been installed in {folder}")
             return None
+        if os.path.lexists(folder / REFUSED):
+            return None
         _verify(folder, release, [filename], fresh=fresh)
         return folder / filename
     except (OSError, ValueError) as error:
@@ -434,6 +441,27 @@ def install(release, archive=None):
     return folder
 
 
+def refusal(folder, release):
+    """Why this system does not start one of the tools, or None. Each only answers that it got no request."""
+    for name in release.names:
+        try:
+            answer = subprocess.run([str(folder / name), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return f"{name}: {error}"
+        # A loader that misses a library or a symbol ends the program with a signal, or with 1 where glibc is too old.
+        if answer.returncode not in (0, 1, 2) or b"GLIBC_" in answer.stderr:
+            lines = answer.stderr.decode("utf-8", "replace").strip().splitlines()
+            return f"{name}: {lines[0][:300] if lines else f'exit code {answer.returncode}'}"
+    return None
+
+
+def translated():
+    """An Intel Python on Apple Silicon."""
+    answer = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"], capture_output=True)
+    return answer.stdout.strip() == b"1"
+
+
 def configured_archive():
     value = os.environ.get(ZIP_ENV)
     if not value:
@@ -456,14 +484,28 @@ def main(argv=None):
             reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."
             if archive or (target == "windows-x64" and _requires_pins(__version__)):
                 raise ValueError(reason + " See docs/prebuilt.md for local verification.")
-            print(reason + " Skipping native tools. Plugin setup and explicit local builds remain available.",
-                  file=sys.stderr)
+            guide = "docs/mac.md" if sys.platform == "darwin" else "docs/prebuilt.md"
+            print(f"{reason} Skipping native tools. Editing, sync and Studio control work without them. Headless Play, "
+                  f"syntax checks and place file queries need a local build: see {guide}.", file=sys.stderr)
             return
         folder = install(release, archive)
+        if target != "windows-x64":
+            (folder / REFUSED).unlink(missing_ok=True)
+            why = refusal(folder, release)
+            if why:
+                (folder / REFUSED).write_text(why + "\n", encoding="utf-8")
+                print(f"This computer does not start the {target} tools ({why}). Setup goes on without them: editing, "
+                      "sync and Studio control work, and headless Play, syntax checks and place file queries do not. "
+                      "Please report it at https://github.com/TrapstarKS/StudioWorkflow/issues.", file=sys.stderr)
+                return
     except (OSError, http.client.HTTPException, ValueError, zipfile.BadZipFile, zlib.error) as error:
         parser.exit(1, f"Native tools: {error}\nSet STUDIOWORKFLOW_SKIP_BINARIES=1 for plugin-only setup.\n")
     label = "Windows" if target == "windows-x64" else target
     print(f"{label} tools ready in {folder}", file=sys.stderr)
+    if target in UNPROVEN:
+        print("They are experimental: built on another system and not confirmed on a Mac yet.", file=sys.stderr)
+    if target == "macos-x64" and translated():
+        print("This Python is the Intel one on an Apple Silicon Mac. An arm64 Python gets faster tools.", file=sys.stderr)
 
 
 if __name__ == "__main__":
