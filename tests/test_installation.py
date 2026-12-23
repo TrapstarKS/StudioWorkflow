@@ -506,6 +506,29 @@ class InstallationTests(unittest.TestCase):
             installation.install_startup(workspace)
         self.assertEqual(commands, ["print", "bootout", "print", "print", "bootstrap"])
 
+    def test_macos_bootout_waits_while_the_supervisor_still_closes_the_bridge(self):
+        service = "gui/501/local.studioworkflow.x"
+        for answer, loaded, removed in ((36, [0, 0, 0, 1], True), (3, [0, 1], True), (0, [1], True),
+                                        (5, [0, 0], False), (36, [0] * 400, False)):
+            clock, tried, printed = [0.0], [], iter(loaded)
+
+            def launchctl(arguments, **options):
+                tried.append(arguments[1])
+                return SimpleNamespace(returncode=next(printed) if arguments[1] == "print" else answer, stderr="")
+
+            with self.subTest(answer=answer, loaded=len(loaded)), \
+                    patch.object(installation.subprocess, "run", side_effect=launchctl), \
+                    patch.object(installation.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(installation.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                if removed:
+                    installation._bootout(service)
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError) as caught:
+                        installation._bootout(service)
+                    self.assertEqual(caught.exception.returncode, answer)
+                self.assertEqual(tried.count("bootout"), int(loaded[0] == 0))
+                self.assertLess(clock[0], 31)
+
     def test_macos_bootstrap_is_repeated_only_while_launchd_removes_the_old_service(self):
         workspace, _ = self.configure()
         for codes, tried, installed in (([125], 1, False), ([5, 5, 5], 3, False), ([5, 37, 0], 3, True)):

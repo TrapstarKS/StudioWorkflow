@@ -763,6 +763,21 @@ def _startup_plan(workspace, *, refresh=False):
     return destination, changes, expected
 
 
+def _bootout(service):
+    """Take a loaded service out of launchd and wait until it is gone. launchd answers 36, or 3 once it is gone, while
+    the supervisor still closes the bridge."""
+    def loaded():
+        return subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+    if not loaded():
+        return
+    answer = subprocess.run(["launchctl", "bootout", service], capture_output=True, text=True)
+    deadline = time.monotonic() + (30 if answer.returncode in (0, 3, 36) else 0)
+    while loaded():
+        if time.monotonic() >= deadline:
+            raise subprocess.CalledProcessError(answer.returncode or 36, "launchctl bootout", stderr=answer.stderr)
+        time.sleep(0.2)
+
+
 def install_startup(workspace, *, before_launch=None, after_launch=None):
     destination, changes, expected = _startup_plan(workspace, refresh=before_launch is not None)
 
@@ -776,12 +791,7 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
         if sys.platform == "darwin":
             domain = f"gui/{os.getuid()}"
             service = domain + f"/local.studioworkflow.{workspace.config['installation_id']}"
-            if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
-                subprocess.run(["launchctl", "bootout", service], check=True)
-                deadline = time.monotonic() + 10
-                while (subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
-                       and time.monotonic() < deadline):
-                    time.sleep(0.2)
+            _bootout(service)
             for delay in (0.5, 2, None):
                 loaded = subprocess.run(["launchctl", "bootstrap", domain, str(destination)])
                 # 5 and 37: launchd is still removing the previous copy of this service.
@@ -811,9 +821,7 @@ def remove_startup(workspace):
     _verified_launcher(destination, record)
     request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="uninstall")
     if sys.platform == "darwin":
-        service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
-        if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
-            subprocess.run(["launchctl", "bootout", service], check=True)
+        _bootout(f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}")
     destination.unlink(missing_ok=True)
     for name in ("startup", "startup_platform", "startup_sha256"):
         record.pop(name, None)
