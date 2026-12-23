@@ -3,7 +3,7 @@ of a bridge that stopped."""
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 import http.client
 import json
 import sqlite3
@@ -212,6 +212,10 @@ def ensure(workspace):
     watch = _watch(workspace)
     with watch.lock:
         if time.monotonic() < watch.until:
+            if watch.answer and watch.answer["state"] == "stopped":  # an update or a person may have started it since
+                with suppress(OSError):
+                    if bridge_ports.bridge_locked(workspace):
+                        watch.answer, watch.until = None, time.monotonic() + RUNNING_SECONDS
             return watch.answer
         watch.answer = None
         try:
