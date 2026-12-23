@@ -338,7 +338,9 @@ def atomic_write(path: Path, content: str, mode: int = 0o600, *, durable: bool =
         if os.name == "nt" and path.exists():
             os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
         os.replace(temporary, path)
-        os.chmod(path, mode)
+        # Whoever waited for this file may have taken it away already.
+        if os.name == "nt" and not mode & stat.S_IWRITE:
+            os.chmod(path, mode)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
