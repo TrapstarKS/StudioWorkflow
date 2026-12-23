@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -145,6 +146,13 @@ def guest_support(key, environment):
 
 
 def _large(process):
+    if sys.platform == "darwin":
+        from . import mac_process
+        try:
+            resident = mac_process.resident_bytes(process.pid)
+        except (OSError, AttributeError):
+            return True
+        return resident is None or resident > MAX_RESIDENT
     if os.name != "nt":
         if os.path.isfile("/proc/self/statm"):
             try:
@@ -278,7 +286,7 @@ class _Worker:
         if os.name == "nt":
             self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30)
         else:
-            self.close_tree = lambda: play_process._kill_group(self.process)
+            self.close_tree = play_process.own_group(self.process)
         handshake = time.monotonic() + 2
         try:
             reply = self.exchange(job, None, min(deadline, handshake))
