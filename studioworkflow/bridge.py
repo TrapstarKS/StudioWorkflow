@@ -18,6 +18,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import select
@@ -583,6 +584,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         self.unsettled_files = {}
         self.equal_bases = {}
         self.quiet_scan = None
+        self.scans_live = False  # whether scans already come every second because Studio is connected
         self.shelves = {}
         self.file_records = 0  # rises after this process records files
         self.inherited = deque()
@@ -3159,12 +3161,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             return connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
 
         active = set(only)
+        # A save that waits for a closed Studio stays as recorded until its file changes or Studio calls in.
         active.update(tuple(row) for row in connection.execute("""
-            SELECT place,path FROM autosync WHERE state NOT IN ('synced','blocked','package')
+            SELECT place,path FROM autosync a WHERE state NOT IN ('synced','blocked','package')
                 AND (:scope IS NULL OR place=:scope)
+                AND (state<>'waiting' OR EXISTS(SELECT 1 FROM sessions s WHERE s.place=a.place AND s.heartbeat>:alive))
             UNION ALL SELECT place,path FROM operations
             WHERE (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))
-                AND (:scope IS NULL OR place=:scope)""", {"scope": pending_place}))
+                AND (:scope IS NULL OR place=:scope)""",
+            {"scope": pending_place, "alive": time.time() - self.config["heartbeat_timeout_seconds"]}))
         paths = []
         pending = iter(sorted(active))
         while batch := list(islice(pending, MAINTENANCE_BATCH_SIZE)):
@@ -3525,28 +3530,30 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         seen = self.local_files.look(self.config["places"], settle=False)
         doubtful = self.local_files.read_again()
         now = time.time_ns()
+        overdue = {identity for identity, since in self.unsettled_files.items() if now - since > bridge_files.RACY_NS}
         with self.connect() as connection:
             versions = self._inventory_versions(connection)
-            quiet = self.quiet_scan
-            if (quiet and versions and quiet[0] is fingerprints and quiet[3] == len(fingerprints)
-                    and quiet[1] == versions and not doubtful
-                    and all(quiet[2].get(place) is files for place, files in seen.items())
-                    and not any(now - since > bridge_files.RACY_NS for since in self.unsettled_files.values())):
+            whole, moved = self._moved_files(fingerprints, versions, seen)
+            moved.update(identity for identity in overdue.union(doubtful) if identity[0] not in whole)
+            if not whole and not moved:
                 return set()
             self.quiet_scan = None
-            paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
-        followed = False  # a file that only its own path shows, which no listing or watch follows
+            paths = []
+            for place in sorted(whole):
+                paths += connection.execute("SELECT place,path FROM file_bases WHERE place=? ORDER BY path", (place,))
+            for identity in sorted(moved):
+                paths += connection.execute("SELECT place,path FROM file_bases WHERE place=? AND path=?", identity)
+        unfollowed = False  # a file that no listing or watch shows, or that did not open: every scan looks at it
         changed = []
         again = []
         locked = set()
-        known = 0
         for place, name in paths:  # the database is reopened only on a change
             key = self._file_key(place, name)
             file = seen.get(place, {}).get(name)
             try:
                 if file is None:  # not there, behind a link, or spelled in another case
                     file = bridge_files.seen_file(os.stat(key))
-                    followed = True
+                    unfollowed = True
                 elif file == bridge_files.HIDDEN:  # it is there, and whatever holds it may be saving it
                     raise PermissionError
             except (FileNotFoundError, NotADirectoryError):
@@ -3558,19 +3565,14 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 fingerprints.pop(key, None)
                 locked.add((place, name))
                 continue
-            previous = fingerprints.get(key)
-            if previous is not None:
-                known += 1
-            fingerprint = file[:2]
-            if previous != fingerprint:
+            if fingerprints.get(key) != file[:2]:
                 changed.append((place, name, key, file))
-            elif (place, name) in doubtful or now - self.unsettled_files.get((place, name), now) > bridge_files.RACY_NS:
+            elif (place, name) in doubtful or (place, name) in overdue:
                 again.append((place, name, key, file))
-        if known < len(fingerprints):
-            # Avoid copying all cache keys on an idle tick.
-            stale = set(fingerprints)
-            stale.difference_update(self._file_key(*row) for row in paths)
-            for key in stale:
+        if whole:
+            folders = tuple(self._file_key(place, "") for place in whole)
+            for key in {key for key in fingerprints if key.startswith(folders)}.difference(
+                    self._file_key(*row) for row in paths):
                 del fingerprints[key]
         changed = self._rewritten(again, doubtful) + changed
         for offset in range(0, len(changed), MAINTENANCE_BATCH_SIZE):
@@ -3585,8 +3587,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         archived[key] = file[:2]
                         continue
                     except (OSError, ValueError):
-                        fingerprints.pop(key, None)
-                        continue
+                        source = None
                     if source is not None:
                         self.archive(connection, source)
                         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, name)).fetchone()
@@ -3596,21 +3597,33 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         archived[key] = file[:2]
                     else:
                         fingerprints.pop(key, None)
+                        unfollowed = True
             fingerprints.update(archived)
             for place, name, key, _ in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
                 if key in archived:
                     self.local_files.trusted((place, name), doubtful.get((place, name)))
             time.sleep(0)
-        self._forget_files(paths, doubtful, now)
+        self._forget_files(paths, doubtful, overdue)
         if changed or again:
             self.file_records += 1
-        if not (changed or again or locked or followed):
+        if not (locked or unfollowed):
             self.quiet_scan = fingerprints, versions, seen, len(fingerprints)
         return locked.union((place, name) for place, name, _, _ in changed)
 
-    def _forget_files(self, paths, doubtful, now):
+    def _moved_files(self, fingerprints, versions, seen):
+        """(places to scan whole, {(place, path)} to look at in the others) since the last scan that left nothing
+        open. Every change of a base raises the version of its place."""
+        if (self.quiet_scan is None or self.quiet_scan[0] is not fingerprints
+                or self.quiet_scan[3] != len(fingerprints)):
+            return set(seen), set()
+        _, before, files, _ = self.quiet_scan
+        whole = {place for place in seen if versions.get(place) is None or versions[place] != before.get(place)
+                 or place not in files}
+        return whole, {(place, name) for place in seen.keys() - whole if files[place] is not seen[place]
+                       for name, _ in files[place].items() ^ seen[place].items()}
+
+    def _forget_files(self, paths, doubtful, overdue):
         """Files without a base are not scanned, so nothing recorded about them may be believed."""
-        overdue = {identity for identity, since in self.unsettled_files.items() if now - since > bridge_files.RACY_NS}
         if not (doubtful or overdue):
             return
         based = {tuple(row) for row in paths}
@@ -3982,8 +3995,60 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(current)}
 
 
+class _Workers:
+    """Threads that answer requests, kept for the next one. On a busy PC a new thread can take a second or more to
+    get its first turn, and a server that starts one per request accepts nothing meanwhile."""
+    READY = 4
+    KEPT = 16
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests = queue.SimpleQueue()
+        self.free = 0  # threads without a request, less the requests without a thread
+        self.short = threading.Semaphore(0)
+        self.closed = False
+
+    def start(self):
+        threading.Thread(target=self._grow, daemon=True, name="request threads").start()
+
+    def submit(self, answer):
+        with self.lock:
+            self.free -= 1
+            short = self.free < 1
+        self.requests.put(answer)
+        if short:
+            self.short.release()
+
+    def _grow(self):
+        for _ in range(self.READY):
+            threading.Thread(target=self._run, daemon=True, name="request").start()
+        while True:
+            self.short.acquire()
+            if self.closed:
+                return
+            threading.Thread(target=self._run, daemon=True, name="request").start()
+
+    def _run(self):
+        while True:
+            with self.lock:
+                if self.free >= self.KEPT:
+                    return
+                self.free += 1
+            answer = self.requests.get()
+            if answer is None:
+                self.requests.put(None)  # for the next thread
+                return
+            answer()
+
+    def close(self):
+        self.closed = True
+        self.short.release()
+        self.requests.put(None)
+
+
 def make_server(workspace: Workspace, wake=None):
     wakeups = Wakeups(workspace)
+    workers = _Workers()
     from . import code_identity
     code = code_identity()
 
@@ -3999,6 +4064,9 @@ def make_server(workspace: Workspace, wake=None):
             # half a minute. Nothing reads server_name.
             TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address[:2]
+
+        def process_request(self, request, client_address):
+            workers.submit(functools.partial(self.process_request_thread, request, client_address))
 
     class IPv6Loopback(Loopback):
         address_family = socket.AF_INET6
@@ -4041,6 +4109,7 @@ def make_server(workspace: Workspace, wake=None):
                 raise
 
         def serve_forever(self, poll_interval=0.5):
+            workers.start()
             if self.ipv6 is None:
                 return super().serve_forever(poll_interval)
             worker = threading.Thread(target=self.ipv6.serve_forever, args=(poll_interval,), daemon=True)
@@ -4059,6 +4128,7 @@ def make_server(workspace: Workspace, wake=None):
 
         def server_close(self):
             wakeups.stopped.set()
+            workers.close()
             try:
                 if self.ipv6 is not None:
                     self.ipv6.server_close()
@@ -4167,7 +4237,8 @@ def make_server(workspace: Workspace, wake=None):
                 except (OSError, sqlite3.Error) as error:
                     self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
                 return
-            if wake is not None:
+            # A heartbeat brings nothing to scan for, except the first one after a time without Studio.
+            if wake is not None and not (path == "/heartbeat" and workspace.scans_live):
                 wake.set()
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -4221,6 +4292,11 @@ def maintenance_timeout(live, settling, now, tick=1):
     return tick if settling is None else min(tick, max(settling - now, SCAN_PAUSE_SECONDS))
 
 
+def scan_pause(spent):
+    """Before a save can start another scan. A burst never keeps the scans busy more than a fifth of the time."""
+    return min(SCAN_PAUSE_SECONDS, 4 * spent)
+
+
 def next_scan_at(now, timeout, due):
     """`due` is when the next save is ready. One already in the past was missed by a scan that failed, so it
     waits for the shortest pause instead of repeating that scan without rest."""
@@ -4233,6 +4309,30 @@ def report_due(now, last, changed, save_due):
     if save_due < math.inf and now - last < REPORT_DELAY_SECONDS:
         return False
     return bool(changed) or now - last >= 1
+
+
+def ask_for_turns():
+    """Windows only: a little above normal. On a PC with every core busy, a normal process can wait more than two
+    seconds for its next turn, and a saved script waits with it. One started below normal stays there."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+        kernel.SetPriorityClass.argtypes = ctypes.c_void_p, ctypes.c_uint32
+        process = kernel.GetCurrentProcess()
+        if kernel.GetPriorityClass(process) == 0x20:  # NORMAL_PRIORITY_CLASS
+            kernel.SetPriorityClass(process, 0x8000)  # ABOVE_NORMAL_PRIORITY_CLASS
+
+
+def yield_turns():
+    """Takes this thread back to what it would have without ask_for_turns: nobody waits for what it does."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentThread.restype = ctypes.c_void_p
+        kernel.SetThreadPriority.argtypes = ctypes.c_void_p, ctypes.c_int
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), -2)  # THREAD_PRIORITY_LOWEST
 
 
 class _Checkpoints:
@@ -4250,6 +4350,7 @@ class _Checkpoints:
             self.thread.start()
 
     def _run(self, places):
+        yield_turns()
         for place in places:
             try:
                 self.workspace.checkpoint(place, self.known.setdefault(place, {}))
@@ -4334,7 +4435,7 @@ def serve(workspace: Workspace):
             if time.monotonic() < next_scan:
                 wake.wait(recovery.timeout(next_scan))
                 continue
-            settling = None
+            settling, started = None, time.monotonic()
             try:
                 if saves.due() == math.inf:
                     workspace.verify_inherited(INHERITED_BATCH if live else 10 * INHERITED_BATCH)
@@ -4344,6 +4445,7 @@ def serve(workspace: Workspace):
                 # Hashing every script each second takes about a CPU core on large games. Changed and
                 # unfinished files are scanned every tick, everything every 30 s while Studio is connected.
                 if live and time.monotonic() - last_full_scan >= FULL_SCAN_SECONDS:
+                    workspace.quiet_scan = None  # the next look goes over every file too
                     settling = workspace.auto_sync()
                     last_full_scan = time.monotonic()
                 else:
@@ -4359,12 +4461,13 @@ def serve(workspace: Workspace):
                 with workspace.connect() as connection:
                     live = bool(connection.execute("SELECT 1 FROM sessions WHERE heartbeat > ?",
                                                    (time.time() - workspace.config["heartbeat_timeout_seconds"],)).fetchone())
+                workspace.scans_live = live
             except Exception as error:
                 print("Maintenance: " + str(error), file=sys.stderr, flush=True)
             if not live:
                 last_full_scan = 0  # full scan as soon as Studio reconnects
             now = time.monotonic()
-            earliest_scan = now + SCAN_PAUSE_SECONDS
+            earliest_scan = now + scan_pause(now - started)
             tick = 1 if watch.active else UNWATCHED_TICK_SECONDS
             next_scan = next_scan_at(now, maintenance_timeout(live, settling, time.time(), tick), saves.due())
             wake.wait(recovery.timeout(next_scan))

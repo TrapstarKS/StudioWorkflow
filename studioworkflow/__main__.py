@@ -741,9 +741,10 @@ def workspace_command(args, resources, read_only, waiting):
             resources.close()
             workspace = open_index(False)
     if args.command == "serve":
-        from .bridge import serve
+        from .bridge import ask_for_turns, serve
         from .supervisor import end_with_supervisor
         end_with_supervisor()
+        ask_for_turns()
         serve(workspace)
         return
     if args.command == "run":

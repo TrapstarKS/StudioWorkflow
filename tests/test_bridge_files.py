@@ -5,6 +5,8 @@ import os
 import random
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -132,6 +134,120 @@ class Search(FilesCase):
                     expected.append(path)
             with self.subTest(terms=terms):
                 self.assertEqual(self.found(" ".join(terms)), expected[:50])  # the most a search answers
+
+
+class Scan(FilesCase):
+    """What one save costs. The index has thousands of scripts, and only the saved one is news."""
+
+    def looked_at(self, ws=None):
+        """(the changed files, the files the scan looked at)"""
+        looked, file_key = [], self.ws._file_key
+        with patch.object(self.ws, "_file_key", side_effect=lambda *names: looked.append(names[1]) or file_key(*names)):
+            return self.scan(), {name for name in looked if name}
+
+    def test_a_save_looks_only_at_the_saved_file(self):
+        self.scan()
+        self.assertEqual(self.looked_at(), (set(), set()))
+        self.file(FIRST).write_text("local saved = 1\n", encoding="utf-8")
+        self.assertEqual(self.looked_at(), ({FIRST}, {FIRST}))
+        self.file(SECOND).write_text("local other = 1\n", encoding="utf-8")
+        self.file(THIRD).unlink()
+        self.assertEqual(self.looked_at(), ({SECOND}, {SECOND, THIRD}))
+        self.assertEqual(self.looked_at(), (set(), set()))
+
+    def test_a_script_changed_in_the_place_has_its_files_looked_at_again(self):
+        self.scan()
+        self.post("/changes", scripts=[self.record("local studio = 1\n", FIRST)])
+        self.assertEqual(self.looked_at()[1], set(self.sources))
+        self.assertEqual(self.looked_at(), (set(), set()))
+
+    def test_a_file_that_did_not_open_is_tried_again(self):
+        self.scan()
+        self.file(FIRST).write_text("local saved = 1\n", encoding="utf-8")
+        with patch.object(bridge, "read_text", side_effect=PermissionError("held")):
+            self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), {("main", FIRST)})
+        self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), set())
+        self.assertEqual(self.scan(), set())
+
+    def test_edits_that_wait_for_a_closed_studio_are_not_read_at_every_scan(self):
+        self.file(FIRST).write_bytes(b"local saved = 1\n")
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=0")
+        self.ws.auto_sync(only={("main", FIRST)})
+        with patch.object(self.ws, "work_file", side_effect=AssertionError("read again")):
+            self.ws.auto_sync(only=set())
+        self.open(*(self.record(source, path) for path, source in self.sources.items()))
+        self.ws.ready_saves["main", FIRST] = bridge.digest("local saved = 1\n")
+        self.ws.auto_sync(only=set())
+        self.assertEqual([job["path"] for job in self.post("/heartbeat")["operations"]], [FIRST])
+
+
+class Workers(unittest.TestCase):
+    """The threads that answer requests."""
+
+    def setUp(self):
+        self.workers = bridge._Workers()
+        self.addCleanup(self.workers.close)
+
+    def test_the_thread_that_accepts_never_starts_one(self):
+        started_by, start = set(), threading.Thread.start
+
+        def record(thread):
+            started_by.add(threading.current_thread().name)
+            start(thread)
+
+        self.workers.start()
+        together = threading.Barrier(41)
+        with patch.object(threading.Thread, "start", record):
+            for _ in range(40):  # each one holds its thread until all of them run
+                self.workers.submit(lambda: together.wait(30))
+            together.wait(30)
+        self.assertEqual(started_by, {"request threads"})
+
+    def test_the_next_request_uses_a_thread_that_is_ready(self):
+        self.workers.start()
+        threads, done = set(), threading.Semaphore(0)
+        for _ in range(60):
+            self.workers.submit(lambda: (threads.add(threading.get_ident()), done.release()))
+            self.assertTrue(done.acquire(timeout=30))
+        self.assertLessEqual(len(threads), self.workers.KEPT)
+
+    def test_closing_ends_every_thread(self):
+        started, start = [], threading.Thread.start
+        with patch.object(threading.Thread, "start", lambda thread: (start(thread), started.append(thread))):
+            self.workers.start()
+            done = threading.Semaphore(0)
+            for _ in range(10):
+                self.workers.submit(done.release)
+            for _ in range(10):
+                self.assertTrue(done.acquire(timeout=30))
+            self.workers.close()
+            started[0].join(30)  # the one that starts the others
+        self.assertGreater(len(started), self.workers.READY)
+        for thread in started:
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+
+
+@unittest.skipUnless(os.name == "nt", "Windows priority classes")
+class Turns(unittest.TestCase):
+    def test_the_bridge_goes_a_little_above_normal_and_what_it_starts_does_not(self):
+        code = """import ctypes, subprocess, sys
+kernel = ctypes.WinDLL("kernel32"); kernel.GetCurrentProcess.restype = ctypes.c_void_p
+kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+if len(sys.argv) < 2:
+    from studioworkflow.bridge import ask_for_turns
+    ask_for_turns()
+    subprocess.run([sys.executable, "-c", sys.stdin.read(), "child"], check=True)
+print(hex(kernel.GetPriorityClass(kernel.GetCurrentProcess())))"""
+        for given, kept in ((subprocess.NORMAL_PRIORITY_CLASS, "0x8000"), (subprocess.BELOW_NORMAL_PRIORITY_CLASS, "0x4000")):
+            with self.subTest(given=given):
+                run = subprocess.run([sys.executable, "-c", code], input=code, capture_output=True, text=True, timeout=60,
+                                     creationflags=given, cwd=Path(bridge.__file__).parents[1])
+                self.assertEqual(run.stdout.split(), ["0x4000" if given != subprocess.NORMAL_PRIORITY_CLASS else "0x20", kept],
+                                 run.stderr)
 
 
 class IndexRows(FilesCase):
