@@ -149,6 +149,11 @@ def studio_pids():
     return named_pids(STUDIO)
 
 
+def studio_updating():
+    """Whether Studio's installer runs. It closes Studio, replaces it and opens it again."""
+    return bool(named_pids(STUDIO + "Installer"))
+
+
 def _loopback(version, raw):
     # An IPv4 address sits in the last 4 of the 16 bytes. A socket on every interface counts.
     if version & 1:

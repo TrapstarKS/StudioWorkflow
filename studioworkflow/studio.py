@@ -357,7 +357,7 @@ def _watch_mac_launch(existing, *, heartbeat, progress, limit=90, settle=20, app
     """Studio starts hidden there, so there is no focus to guard. Ends as soon as the plugin answers, the new
     process is gone or its window asks for a login. Without Accessibility the windows stay unread."""
     begun = time.monotonic()
-    next_scan, seen, opened_at, code = begun + 1, False, None, None
+    begun_waiting, next_scan, seen, opened_at, code = begun, begun + 1, False, None, None
     while code is None:
         plugin = heartbeat()
         now = time.monotonic()
@@ -369,10 +369,13 @@ def _watch_mac_launch(existing, *, heartbeat, progress, limit=90, settle=20, app
             next_scan = now + 2
             try:
                 fresh = set(_mac_commands(names_only=True)) - existing
+                updating = not fresh and mac_process.studio_updating()
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 continue
             if not fresh:
-                if seen or now - begun > appear:
+                if updating:
+                    seen, begun_waiting = False, now
+                elif seen or now - begun_waiting > appear:
                     code = "launch_failed"
                 continue
             seen = True

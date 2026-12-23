@@ -630,6 +630,21 @@ class Launch(MacCase):
         self.assertEqual(self.watch()["code"], "launch_failed")
         self.assertLess(self.now, 10)
 
+    def test_an_update_at_launch_is_not_a_failed_launch(self):
+        def update():
+            """Studio runs for 4 s, its installer for 40 s, then the new Studio."""
+            self.running = {7: APP, 40: APP} if self.now < 4 else {7: APP, 50: APP} if self.now > 46 else {7: APP}
+            self.lib.processes = {1: ("/sbin/launchd", 1, {})}
+            if 4 <= self.now < 44:
+                self.lib.processes[45] = APP + "Installer", 1, {}
+
+        self.step = update
+        self.assertEqual(self.watch(lambda: "ready" if self.now > 50 else None)["plugin"], "ready")
+        # The new Studio never comes.
+        self.step = lambda: (update(), self.running.pop(50, None))
+        self.assertEqual(self.watch()["code"], "launch_failed")
+        self.assertLess(self.now, 80)
+
     def test_login_and_a_silent_plugin(self):
         self.running = {7: APP, 40: APP}
         self.titles = ["Log In"]
