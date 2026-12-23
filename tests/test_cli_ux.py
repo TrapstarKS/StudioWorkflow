@@ -43,6 +43,7 @@ class WorkspaceCase(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
+        self.enterContext(mock.patch.object(diagnostics, "HEALTH_TIMEOUT", 30))  # this one does answer
 
     def invoke(self, *arguments):
         stdout, stderr = io.StringIO(), io.StringIO()
