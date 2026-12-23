@@ -8,7 +8,7 @@ The headless Play, syntax checks and place file queries now have a package for L
 
 The headless Play draws pictures there without a graphics card. On a small virtual machine an earlier build took 13 to 40 seconds for each, and 3 of 7 ran out of time. This version waits longer, which is not confirmed yet.
 
-Interface text and the default sky need files of Roblox Studio. `studioworkflow studio-fonts` tells what it downloads from Roblox and does it with `--confirm`. It now brings the sun and the moon too: without them the sky was not drawn. Without these files the report of a picture says that it is incomplete.
+Interface text and the default sky need files of Roblox Studio. `studioworkflow studio-fonts` tells what it downloads from Roblox and does it with `--confirm`. It now brings the sun and the moon too, without which the sky was not drawn, and the face of the default character. Without these files the report of a picture says that it is incomplete.
 
 Roblox Studio does not exist for Linux. The bridge runs as a user service, and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux).
 
