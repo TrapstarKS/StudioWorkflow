@@ -78,7 +78,7 @@ For MP4, `brew install ffmpeg` is enough: the Homebrew and MacPorts folders are 
 .venv/bin/python tests/mac_check.py --workspace "$HOME/Roblox/Test" --place test
 ```
 
-It takes under five minutes and writes `build/mac-check.json` without personal paths. A step that this Mac cannot run is skipped with the reason. The first form uses a temporary workspace and needs no Studio. The second also opens and closes a **disposable** place, and closing can ask Studio to save it.
+It takes under five minutes and writes `build/mac-check.json` without personal paths, and the picture of its headless Play beside it, in `build/mac-check.png`: a red brick block, a blue ball and a character on a gray floor with studs, under a sky and a line of text. A step that this Mac cannot run is skipped with the reason. The first form uses a temporary workspace and needs no Studio. The second also opens and closes a **disposable** place, and closing can ask Studio to save it.
 
 ## What was tested, and how
 
@@ -86,10 +86,11 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 | --- | --- |
 | Simulated system answers, on every system | Which Studio process owns a place, open, save and close, dialogs, the login item, the Play helper, file events |
 | A real Apple Silicon Mac of GitHub, without Studio | For 1.7.2: the Python suite, and `tools/` and `core/` built and tested |
+| A real Intel Mac of GitHub, macOS 26.7, without Studio | For 1.8.0: installation in one command, the login item and its new start after a crash, `tools/` built and tested, `core/` built and its Rust tests |
 | `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | From 1.8.0 on: installation in one command, the login item, the suites above and the macOS calls against the real system |
 | Files inspected without running them | Tools built on another system: header, linked libraries, and the signature on Apple Silicon |
 
-The third row says what the job checks, not that it passed: the result is in the summary of the latest **Tests** run on GitHub.
+The fourth row says what the job checks, not that it passed: the result is in the summary of the latest **Tests** run on GitHub.
 
 ## What still needs a person with a Mac
 

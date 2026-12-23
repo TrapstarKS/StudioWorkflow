@@ -154,7 +154,7 @@ A stopped or failed run continues where it was: run the command again. `--native
 
 A pull request runs Linux only on GitHub, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
 
-macOS runs in the GitHub job `mac`, on Apple Silicon and Intel. It is one script, `python3 tests/mac_job.py`, that installs StudioWorkflow like a user, runs both suites and the Rust tests, never stops at the first failure and writes `build/mac-job/summary.md`. A test that needs something a Mac may lack (Accessibility, a login session, Metal, FFmpeg) skips with the reason written, and never fails because of the machine.
+macOS runs in the GitHub job `mac`, on Apple Silicon and Intel. It is one script, `python3 tests/mac_job.py`, that installs StudioWorkflow like a user, runs both suites and the Rust tests, never stops at the first failure and writes `build/mac-job/summary.md`. The run keeps that folder as an artifact, with the picture of the published package's Play. A test that needs something a Mac may lack (Accessibility, a login session, Metal, FFmpeg) skips with the reason written, and never fails because of the machine.
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
 - `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol`, `tests.test_core_supervisor` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.

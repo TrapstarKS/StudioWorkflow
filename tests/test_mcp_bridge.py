@@ -1,7 +1,7 @@
 """The MCP server's requests to the sync bridge, against a loopback server. No real bridge is started."""
 
 import contextlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import tempfile
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import loopback
 from studioworkflow import bridge, bridge_ports, edit_owner, installation, mcp, mcp_bridge, supervisor
 
 
@@ -31,7 +32,7 @@ def reply(*files, state="ready", done=None):
 class BridgeCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        self.server = loopback.Server(("127.0.0.1", 0), self.handler())
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
