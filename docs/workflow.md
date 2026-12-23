@@ -105,7 +105,7 @@ Use per-workspace login startup or group execution for a given workspace. `proje
 
 ## Read several scripts
 
-Paths start under `studio/<place>/Files/`. Only use `paths` when the loaded `read` or `read_script` schema supports it. Otherwise use `read_script` with one `path`, `start` and `lines` per range. A batch can look like this.
+Paths start under `studio/<place>/Files/`. A full path such as `studio/lobby/Files/ReplicatedStorage/Config.luau` works too, in every tool that takes a script file: `place` may then be left out, and one that names another place is refused. Only use `paths` when the loaded `read` or `read_script` schema supports it. Otherwise use `read_script` with one `path`, `start` and `lines` per range. A batch can look like this.
 
 ```json
 {"place":"lobby","paths":["ReplicatedStorage/Config.luau",{"path":"ServerScriptService/Main.server.luau","start":12,"lines":20}]}

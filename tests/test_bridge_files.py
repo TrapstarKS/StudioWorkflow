@@ -473,13 +473,88 @@ class WrongRequests(FilesCase):
         self.assertIn("studio/main/Files/ReplicatedStorage/New.luau, so read it there", text)
 
 
+class NamedPlace(unittest.TestCase):
+    """A full path says which place it is in, and the same script exists in both places."""
+    SAME = "ServerStorage/Same.luau"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace(self.root)
+        self.game = mcp.Game(self.root)
+        self.asked = []
+        self.game.cli = lambda *arguments: self.asked.append(arguments) or {}
+
+    def workspace(self, root):
+        (root / "studio-workflow.json").write_text(json.dumps(
+            {"version": 1, "installation_id": "0" * 16, "port": 47999,
+             "places": {"lobby": {"place_id": 1}, "arena": {"place_id": 2}}}), encoding="utf-8")
+        bridge.Workspace(root).close()
+        for place in ("lobby", "arena"):
+            for path in (self.SAME, "ServerStorage/Files/Config.luau"):
+                file = root / "studio" / place / "Files" / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(f"return '{place}'\n", encoding="utf-8")
+
+    def tools(self, path, **arguments):
+        """Every tool that takes a script file, with the place and path it asked the bridge for."""
+        waited = []
+        with patch.object(mcp, "wait_synced", side_effect=lambda game, a, place, paths: waited.append((place, paths)) or ([], 0, None)):
+            for tool, extra in ((mcp.tool_read_script, {"path": path}), (mcp.tool_apply, {"path": path}),
+                                (mcp.tool_hold, {"path": path, "action": "checkout"}), (mcp.tool_history, {"path": path}),
+                                (mcp.tool_check_syntax, {"paths": [path]}), (mcp.tool_wait_synced, {"paths": [path]}),
+                                (mcp.tool_read_script, {"paths": [path]})):
+                self.asked.clear()
+                waited.clear()
+                try:
+                    tool(self.game, {**arguments, **extra})
+                except (mcp.ToolError, ValueError) as error:
+                    # The batch reads by itself, and no place was ever observed here.
+                    unread = re.search(r"inventory: (\S+) in (\w+)\.", str(error))
+                    yield tool.__name__, (unread[2], unread[1]) if unread else str(error)
+                    continue
+                if waited:
+                    [(place, [found])] = waited
+                else:
+                    named = dict(zip(self.asked[0][1::2], self.asked[0][2::2]))
+                    place, found = named["--place"], named["--path"]
+                yield tool.__name__, (place, found)
+
+    def test_the_place_comes_from_the_path(self):
+        for path in (f"studio/arena/Files/{self.SAME}", f"arena/Files/{self.SAME}", f"studio\\arena\\Files\\{self.SAME}",
+                     str(self.root / "studio/arena/Files" / self.SAME)):
+            for arguments in ({}, {"place": "arena"}):
+                for tool, asked in self.tools(path, **arguments):
+                    self.assertEqual(asked, ("arena", self.SAME), (tool, path, arguments))
+
+    def test_a_path_of_another_place_is_refused_and_runs_nothing(self):
+        for tool, answer in self.tools(f"studio/arena/Files/{self.SAME}", place="lobby"):
+            self.assertIn("is in place arena, not lobby. Nothing was run", answer, tool)
+            self.assertEqual(self.asked, [], tool)
+        with self.assertRaisesRegex(ValueError, "several places .lobby, arena."):
+            mcp.tool_wait_synced(self.game, {"paths": [f"studio/{place}/Files/{self.SAME}" for place in ("lobby", "arena")]})
+        for path in (f"studio/gone/Files/{self.SAME}", self.SAME):
+            for tool, answer in self.tools(path):
+                self.assertRegex(answer, "Unknown place 'gone'|Choose a place: lobby, arena", tool)
+
+    def test_a_path_of_another_workspace_is_refused(self):
+        other = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace(other)
+        for tool, answer in self.tools(str(other / "studio/arena/Files" / self.SAME)):
+            self.assertIn("is in another workspace", answer, tool)
+
+    def test_a_folder_named_files_is_part_of_the_path(self):
+        inner = "ServerStorage/Files/Config.luau"
+        for path in (inner, f"studio/lobby/Files/{inner}"):
+            for tool, asked in self.tools(path, place="lobby"):
+                self.assertEqual(asked, ("lobby", inner), tool)
+
+
 def load_tests(loader, tests, pattern):
-    """Only the cases of this file. Route inherits the server of test_bridge_live, and not its tests."""
-    suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)
-                               for case in (Search, OtherProcesses, Watched, WrongRequests, Checkpoint, Report,
-                                            PackageOnDisk))
-    suite.addTest(Route("test_search_over_http_and_the_client_that_falls_back"))
-    return suite
+    """The classes written here, without the cases of the base classes that come with the import."""
+    own = [kind for kind in globals().values()
+           if isinstance(kind, type) and issubclass(kind, unittest.TestCase) and kind.__module__ == __name__]
+    return unittest.TestSuite(kind(name) for kind in own for name in loader.getTestCaseNames(kind)
+                              if name in vars(kind))
 
 
 if __name__ == "__main__":

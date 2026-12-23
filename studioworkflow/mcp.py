@@ -1148,13 +1148,6 @@ def observer_binary():
         raise ToolError(str(error)) from error
 
 
-def relative_path(path):
-    if not isinstance(path, str) or not path:
-        raise ToolError("path is required (relative to studio/<place>/Files)")
-    path = path.replace("\\", "/")
-    return path.split("/Files/", 1)[1] if "/Files/" in path else path
-
-
 def flag(arguments, field):
     value = arguments.get(field, False)
     if type(value) is not bool:
@@ -1752,7 +1745,7 @@ def saved_proof(game, place, a):
         except ValueError as error:
             raise ToolError(str(error)) from None
     else:
-        paths = list(dict.fromkeys(map(relative_path, paths)))
+        paths = list(dict.fromkeys(mcp_reads.scripts(game, {"place": place}, paths)[1]))
     arguments = ["studio-saved", "--place", place, *(f"--path={path}" for path in paths)]
     if "targets" in a:
         arguments.append("--targets=" + encoded)
@@ -1976,7 +1969,8 @@ def wait_for_change(game, a):
 def tool_read_script(game, a):
     if "paths" in a:
         return mcp_reads.batch(game, a)
-    return game.cli("read", "--place", game.place(a.get("place")), "--path", relative_path(a.get("path")),
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
+    return game.cli("read", "--place", place, "--path", path,
                     "--start", int(a.get("start", 1)), "--lines", int(a.get("lines", 80)))
 
 
@@ -2040,8 +2034,7 @@ def with_next(result):
 
 
 def tool_apply(game, a):
-    place = game.place(a.get("place"))
-    path = relative_path(a.get("path"))
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
     if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
     arguments = ["apply", "--place", place, "--path", path, "--wait", float(a.get("wait", 30))]
@@ -2064,8 +2057,7 @@ def tool_hold(game, a):
     action = a.get("action")
     if action not in ("checkout", "release", "rebase", "resume"):
         raise ToolError("action must be checkout, release, rebase or resume")
-    path = relative_path(a.get("path"))
-    place = game.place(a.get("place"))
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
     if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
     arguments = [action, "--place", place, "--path", path]
@@ -2105,11 +2097,11 @@ def offline_wait_seconds(a):
 
 def tool_wait_synced(game, a, *, owns_files=False):
     offline_wait_seconds(a)
-    place = game.place(a.get("place"))
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
-    paths = list(dict.fromkeys(relative_path(path) for path in ([a["path"]] if a.get("path") else []) + (many or [])))
+    place, paths = mcp_reads.scripts(game, a, ([a["path"]] if a.get("path") else []) + (many or []))
+    paths = list(dict.fromkeys(paths))
     if not paths:  # no path given means every file the bridge lists as differing
         reply = game.cli("changes", "--place", place)
         listed = differing_files(reply)
@@ -2655,10 +2647,10 @@ def tool_console(game, a):
 
 
 def tool_check_syntax(game, a):
-    arguments = ["syntax", "--place", game.place(a.get("place")), "--limit", int(a.get("limit", 50))]
-    paths = a.get("paths") or ([a["path"]] if a.get("path") else [])
+    place, paths = mcp_reads.scripts(game, a, a.get("paths") or ([a["path"]] if a.get("path") else []))
+    arguments = ["syntax", "--place", place, "--limit", int(a.get("limit", 50))]
     for path in paths:
-        arguments += ["--path", relative_path(path)]
+        arguments += ["--path", path]
     return game.cli(*arguments)
 
 
@@ -2728,7 +2720,8 @@ def tool_rbxl_query(game, a):
 def tool_history(game, a):
     if a.get("operation"):
         return game.cli("operation", a["operation"])
-    return game.cli("history", "--place", game.place(a.get("place")), "--path", relative_path(a.get("path")))
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
+    return game.cli("history", "--place", place, "--path", path)
 
 
 def tool_pause_sync(game, a):
