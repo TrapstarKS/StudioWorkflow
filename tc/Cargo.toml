@@ -18,17 +18,17 @@ test = false
 # kiu-net speaks the Team Create protocol (see https://github.com/kiuindu/kiustudio).
 # Keep all crates and patches on the same tested revision.
 [dependencies]
-kiu-net = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-kiu-core = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
+kiu-net = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+kiu-core = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
 # The Roblox-compatible Luau engine: Edit-context `run` on the live DataModel and the headless
 # Play of `studioworkflow-play`.
-kiu-engine = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-kiu-audio = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-kiu-render = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5", features = ["scene"] }
-kiu-gui2d = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-kiu-mesh = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-kiu-texture = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-kiu-csg = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
+kiu-engine = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+kiu-audio = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+kiu-render = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56", features = ["scene"] }
+kiu-gui2d = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+kiu-mesh = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+kiu-texture = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+kiu-csg = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
 blake3 = "1"
 crc32fast = "1"
 egui = "0.37"
@@ -45,16 +45,17 @@ rbx_reflection = "7"
 xml = "1"
 
 [dev-dependencies]
-kiu-avatar = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
+kiu-avatar = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # kiustudio vendors patched crates; the Team Create transport needs its rustls patch.
 [patch.crates-io]
-rustls = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-rbx_dom_weak = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
-luau0-src = { git = "https://github.com/kiuindu/kiustudio", rev = "43560419582e4cf961f98f77121bb6a81bee1cb5" }
+rustls = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+rbx_dom_weak = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+luau0-src = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
+rbx_binary = { git = "https://github.com/kiuindu/kiustudio", rev = "f74ef8fc0206924eb6244b1b08ba8520a3cc9b56" }
 
 [profile.release]
 opt-level = 3
