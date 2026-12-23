@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.0 for Windows x64
 
-Saved scripts reach Studio in about half the time in a large game, and a warm Play repeats much less work. This package is for Windows x64. Linux and Mac come in 1.8.1. Everything in [1.7.2](release-1.7.2.md) still applies.
+Saved scripts reach Studio in about half the time in a large game, and a warm Play repeats much less work. This package is for Windows x64. Use [1.8.1](release-1.8.1.md), which also has Linux and Mac. Everything in [1.7.2](release-1.7.2.md) still applies.
 
 ## What is better
 
@@ -26,7 +26,7 @@ Saved scripts reach Studio in about half the time in a large game, and a warm Pl
 
 ## Linux and macOS
 
-The native tools of this version are for Windows x64. Those for Linux x64 and Apple Silicon come in 1.8.1. Until then setup says that this version has none for your system and installs the rest: the bridge and syncing work, and headless Play, syntax checks and place file queries do not.
+The native tools of this version are for Windows x64. Those for Linux x64 and Apple Silicon came in 1.8.1. On other systems the setup of 1.8.0 says that it has none for yours and installs the rest: the bridge and syncing work, and headless Play, syntax checks and place file queries do not.
 
 Roblox Studio does not exist for Linux. The bridge runs there as a user service, and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux). macOS stays [experimental](mac.md): nobody has confirmed this version yet on a Mac with Studio open.
 

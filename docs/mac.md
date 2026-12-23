@@ -56,7 +56,7 @@ Setup downloads the tools when the version you install has a package for your pr
 - **No package for this Mac.** Setup finishes without them. The first four rows of the table above need none.
 - **This Mac refuses to start them.** Setup finishes without them and prints the reason. Please [report it](https://github.com/TrapstarKS/StudioWorkflow/issues). A later setup tries again.
 
-Version 1.8.0 has no package for a Mac. The one for Apple Silicon comes in 1.8.1, built and signed on another system. There is none for Intel.
+Version 1.8.1 has a package for Apple Silicon and none for Intel. It was built and signed on another system, and nobody has confirmed it on a Mac with Studio open yet.
 
 `tools/` and `core/` build from public crates. `tc/`, with the headless Play, also needs read access to a private repository. One command builds, signs and checks them on a Mac with Rust and the Xcode command line tools:
 
