@@ -4156,6 +4156,7 @@ CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit cop
 FULL_SCAN_SECONDS = 30
 IDLE_TICK_SECONDS = 10
 SCAN_PAUSE_SECONDS = 0.25
+REPORT_DELAY_SECONDS = 3
 BUSY_RETRY_SECONDS = 5
 UNWATCHED_TICK_SECONDS = 0.5  # nothing but the scan notices a save there
 OPEN_ROUTES = frozenset({"/console", "/poll", "/wait", "/wake"})  # no receipt, and no answer waits for the index lock
@@ -4172,6 +4173,14 @@ def next_scan_at(now, timeout, due):
     """`due` is when the next save is ready. One already in the past was missed by a scan that failed, so it
     waits for the shortest pause instead of repeating that scan without rest."""
     return min(now + timeout, due if due > now else now + SCAN_PAUSE_SECONDS)
+
+
+def report_due(now, last, changed, save_due):
+    """It reads every script's metadata, so scans closer than a second share one report, and a save about to be
+    sent goes first. Saves that never stop hold it for REPORT_DELAY_SECONDS at most."""
+    if save_due < math.inf and now - last < REPORT_DELAY_SECONDS:
+        return False
+    return bool(changed) or now - last >= 1
 
 
 class _RecoverySchedule:
@@ -4263,8 +4272,7 @@ def serve(workspace: Workspace):
                     last_full_scan = time.monotonic()
                 else:
                     settling = workspace.auto_sync(only=changed)
-                # It reads every script's metadata, so scans closer than a second share one report.
-                if changed or time.monotonic() - last_report >= 1:
+                if report_due(time.monotonic(), last_report, changed, saves.due()):
                     workspace.write_sync_status()
                     last_report = time.monotonic()
                 if time.monotonic() - last_checkpoint > 300:

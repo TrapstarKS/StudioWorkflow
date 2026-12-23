@@ -277,6 +277,16 @@ class Watched(FilesCase):
             self.assertEqual(self.found("fresh"), [FIRST])
 
 
+class Report(unittest.TestCase):
+    def test_a_save_about_to_be_sent_goes_before_the_report(self):
+        never = float("inf")
+        self.assertTrue(bridge.report_due(100, 99.9, {1}, never))
+        self.assertTrue(bridge.report_due(100, 99, set(), never))
+        self.assertFalse(bridge.report_due(100, 99.5, set(), never))
+        self.assertFalse(bridge.report_due(100, 98.5, {1}, 100.3))
+        self.assertTrue(bridge.report_due(100, 97, {1}, 100.3))
+
+
 class Route(fixtures.Routes):
     def test_search_over_http_and_the_client_that_falls_back(self):
         self.open()
@@ -359,7 +369,7 @@ class WrongRequests(FilesCase):
 def load_tests(loader, tests, pattern):
     """Only the cases of this file. Route inherits the server of test_bridge_live, and not its tests."""
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)
-                               for case in (Search, OtherProcesses, Watched, WrongRequests))
+                               for case in (Search, OtherProcesses, Watched, WrongRequests, Report))
     suite.addTest(Route("test_search_over_http_and_the_client_that_falls_back"))
     return suite
 
