@@ -71,6 +71,7 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `publish-history [--place DEST] [--limit N] [--offset N]` | Read workspace publication receipts and the last cloud version observed by this workspace. |
 | `studio-open`, `studio-save`, `studio-saved`, `studio-close` | [Studio control and save status](studio.md#open-save-and-close). `studio-save` requests a version in an eligible Edit session. `studio-saved --version N --path PATH` [compares saved script bytes](#verify-a-saved-script). |
 | `servers-restart --place lobby [--confirm]` | Dry run by default; `--confirm` restarts the live servers. |
+| `studio-fonts` | On [Linux](setup.md#linux), download the fonts of Roblox Studio from Roblox so pictures show interface text. A dry run without `--confirm`. |
 | `key-check` | Check the Open Cloud key: scopes and access to every configured place. |
 | `claude-plugin [--install] [--config-dir DIR ...]` | Generate, and with `--install` install, the Claude Code plugin. |
 | `uninstall` | Remove owned plugin/startup and preserve workspace data. |

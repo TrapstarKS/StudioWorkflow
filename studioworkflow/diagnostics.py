@@ -116,6 +116,8 @@ def doctor(root):
           "Run StudioWorkflow on Windows, macOS or Linux")
     if on_linux and (problem := linux.vulkan_problem()):
         result["pictures"] = problem
+    if on_linux and (problem := linux.text_problem()):
+        result["interface_text"] = problem
     try:
         config = read_config(root)
     except (ValueError, OSError) as error:

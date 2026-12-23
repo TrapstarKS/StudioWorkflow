@@ -474,6 +474,9 @@ def parser():
                                    'Bool, String, Int32 or Float64 (safe integer expected).')
     studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
+    fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts of Roblox Studio from Roblox, so "
+                                                     "pictures show interface text (dry run without --confirm)")
+    fonts.add_argument("--confirm", action="store_true")
     commands.add_parser("key-check", help="check the Open Cloud key: scopes and access to every configured place")
     studio_close = commands.add_parser(
         "studio-close", help="save if needed, then cleanly quit that place's Studio (never forced)",
@@ -617,6 +620,8 @@ def initialize(args):
             result["play_test"] = "Not installed. See Native tools in docs/setup.md."
         if problem := linux.vulkan_problem():
             result["pictures"] = problem
+        if problem := linux.text_problem():
+            result["interface_text"] = problem
     return result
 
 
@@ -689,6 +694,9 @@ def execute(args):
     if args.command == "doctor":
         from .diagnostics import doctor
         return doctor(args.root)
+    if args.command == "studio-fonts":
+        from .studio_fonts import fetch
+        return fetch(confirm=args.confirm)
     if args.command == "rbxl":
         return rbxl_command(args)
     if args.command in ("play-test", "seed-assets", "seed_assets"):
