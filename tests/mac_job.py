@@ -121,6 +121,12 @@ def tail(log):
     return "\n".join(text(log).splitlines()[-TAIL_LINES:])[-TAIL_CHARACTERS:]
 
 
+def login_session():
+    """Whether this user has a session on the screen. Without one macOS starts no login item."""
+    return sys.platform == "darwin" and subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"],
+                                                       capture_output=True).returncode == 0
+
+
 def facts():
     values = {"macOS": platform.mac_ver()[0] or platform.platform(), "machine": platform.machine(),
               "Python": platform.python_version()}
@@ -131,14 +137,12 @@ def facts():
             from studioworkflow import mac_windows
             return mac_windows.trusted()
 
-        def session():
-            return subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}"], capture_output=True).returncode == 0
 
         def encoder():
             from studioworkflow import play_video
             return play_video.encoder_status(ROOT)["status"]
 
-        for name, read in (("Accessibility granted", accessibility), ("login session", session), ("FFmpeg", encoder),
+        for name, read in (("Accessibility granted", accessibility), ("login session", login_session), ("FFmpeg", encoder),
                            ("Studio", Path("/Applications/RobloxStudio.app").exists)):
             try:
                 values[name] = read()
@@ -209,15 +213,17 @@ def stages(pythons, scratch):
     setup = {} if found else {"STUDIOWORKFLOW_SKIP_BINARIES": "1"}
     installed = copy / ".venv/bin/python"
     command = [installed, "-I", "-m", "studioworkflow", "--root", game]
-    plugins = [] if os.environ.get("GITHUB_ACTIONS") else ["--plugins-dir", scratch / "plugins"]
-    yield Stage("StudioWorkflow installed like a user", "install", [
-        ["git", "clone", "--quiet", "--no-hardlinks", ROOT, copy],
-        ["sh", copy / "setup.sh", game, "--place", "lobby=123456", "--agent", "both", "--startup", *plugins],
-        [installed, "-I", copy / "tests/check_install.py"],
-        healthy(command), [*command, "status"],
-        ["sh", copy / "setup.sh", game, "--place", "lobby=123456", "--startup", *plugins],
-        healthy(command),
-    ], 420, env=setup, after=[[*command, "uninstall"]])
+    options = ["--place", "lobby=123456"]
+    options += [] if os.environ.get("GITHUB_ACTIONS") else ["--plugins-dir", scratch / "plugins"]
+    session = login_session()
+    options += ["--startup"] if session else []
+    running = [healthy(command), [*command, "status"]] if session else []
+    yield Stage("StudioWorkflow installed like a user" + ("" if session else ", with no login session to start it in"),
+                "install", [["git", "clone", "--quiet", "--no-hardlinks", ROOT, copy],
+                            ["sh", copy / "setup.sh", game, "--agent", "both", *options],
+                            [installed, "-I", copy / "tests/check_install.py"], *running,
+                            ["sh", copy / "setup.sh", game, *options], *running],
+                420, env=setup, after=[[*command, "uninstall"]])
     for python in pythons:
         yield Stage(f"Python suite on {python}", "suite",
                     [[python, "tests/run.py", "-j", "4", "--slowest", "10",

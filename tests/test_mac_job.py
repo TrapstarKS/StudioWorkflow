@@ -99,8 +99,9 @@ class FactsTest(unittest.TestCase):
 
 
 class StagesTest(unittest.TestCase):
-    def stages(self, found, **environment):
+    def stages(self, found, session=True, **environment):
         with (mock.patch.object(mac_job, "published", return_value=found),
+              mock.patch.object(mac_job, "login_session", return_value=session),
               mock.patch.dict(os.environ, environment)):
             return list(mac_job.stages(["python3.14", "python3.11"], Path("scratch")))
 
@@ -121,6 +122,15 @@ class StagesTest(unittest.TestCase):
             install = self.stages((None, "not yet"), GITHUB_ACTIONS=github)[0]
             with self.subTest(github=github):
                 self.assertIs("--plugins-dir" in install.commands[1], inside)
+
+    def test_without_a_login_session_setup_runs_and_no_bridge_is_expected(self):
+        for session in (True, False):
+            install = self.stages((None, "not yet"), session)[0]
+            setups = [command for command in install.commands if not callable(command) and command[0] == "sh"]
+            with self.subTest(session=session):
+                self.assertEqual(["--startup" in command for command in setups], [session] * 2)
+                self.assertEqual(sum(map(callable, install.commands)), 2 if session else 0)
+                self.assertEqual("no login session" in install.name, not session)
 
     def test_doctor_may_only_miss_studio(self):
         def answer(*wrong):
