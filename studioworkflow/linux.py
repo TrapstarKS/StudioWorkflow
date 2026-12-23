@@ -75,6 +75,8 @@ def unit_source(root, arguments, environment):
              "ExecStart=/bin/sh -c " + " ".join(map(_quoted, ['exec "$0" "$@"', *arguments])),
              "WorkingDirectory=" + str(root).replace("%", "%%"),
              *("Environment=" + _quoted(f"{name}={value}", command=False) for name, value in environment.items()),
+             # sw_core serves every game folder and outlives the service that started it.
+             "KillMode=process",
              # The supervisor exits with 0 when `stop` asks it to.
              "Restart=on-failure", "RestartSec=10", "", "[Install]", "WantedBy=default.target"]
     return "\n".join(lines) + "\n"

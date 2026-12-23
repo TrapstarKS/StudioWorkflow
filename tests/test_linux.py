@@ -77,7 +77,7 @@ class UnitSourceTest(unittest.TestCase):
 
     def test_a_stop_holds_and_a_crash_restarts(self):
         source = linux.unit_source("/home/a", ["/usr/bin/python3"], {})
-        self.assertIn("Restart=on-failure\n", source)
+        self.assertIn("KillMode=process\nRestart=on-failure\n", source)
 
     def test_a_path_cannot_add_lines_to_the_unit(self):
         for path in ("/home/a\nExecStartPre=/bin/x", "/home/a\x1b"):
