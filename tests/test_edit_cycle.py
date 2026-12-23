@@ -269,7 +269,7 @@ class RustTestsTest(unittest.TestCase):
         self.assertEqual(self.run_all(), (41, 1))
         ran = [(executable, name) for executable, _, tests in self.calls for name in tests]
         self.assertCountEqual(ran, [("lib", f"a::t{number}") for number in range(40)] + [("tool", "a::one")])
-        self.assertLessEqual(len(self.calls), 9)
+        self.assertLessEqual(len(self.calls), 17)
         self.assertEqual(len({scratch for _, scratch, _ in self.calls}), len(self.calls))
         self.assertIn("41 passed; 0 failed; 1 ignored", self.output.getvalue())
 

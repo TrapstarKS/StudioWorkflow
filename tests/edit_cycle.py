@@ -150,12 +150,10 @@ def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
     total = sum(len(tests) for _, _, tests in found)
     if not total:
         raise RuntimeError("Cargo built no Rust test")
-    size = min(100, -(-total // (jobs * 4)))  # a Windows command line holds 32,767 characters
-    batches = []
-    for target, executable, tests in found:
-        count = -(-len(tests) // size)
-        # Neighbours tend to cost the same, so a batch takes one test of every `count`.
-        batches += [(target, executable, tests[index::count]) for index in range(count)]
+    size = min(100, -(-total // (jobs * 8)))  # a Windows command line holds 32,767 characters
+    # Neighbours stay together, as in Cargo's own run: what one kind of test leaves behind can slow another kind.
+    batches = [(target, executable, tests[start:start + size]) for target, executable, tests in found
+               for start in range(0, len(tests), size)]
 
     def run(target, executable, tests):
         """(seconds of each test, output of each failure)"""
