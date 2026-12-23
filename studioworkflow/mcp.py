@@ -3415,13 +3415,13 @@ def play_hints(report, preload_steps=()):
     excluded = False
     visual = report.get("visual")
     shots = visual.get("captures") if isinstance(visual, dict) else None
-    textless = any(map(play_assets.text_not_drawn, shots if isinstance(shots, list) else ()))
-    if textless:
-        no_fonts = None
-        if sys.platform == "linux":
-            from .linux import text_problem
-            no_fonts = text_problem()
-        hints.append(no_fonts or TEXT_HINT)
+    shots = [shot for shot in shots if isinstance(shot, dict)] if isinstance(shots, list) else []
+    no_files = TEXT_HINT if any(map(play_assets.text_not_drawn, shots)) else None
+    if sys.platform == "linux" and (no_files or any(shot.get("sky_missing") for shot in shots)):
+        from .linux import text_problem
+        no_files = text_problem() or no_files
+    if no_files:
+        hints.append(no_files)
     if report.get("asset_auth") == "studio":
         reasons = report.get("asset_access", {}).get("reasons", {})
         scope = report.get("asset_scope", {})
@@ -3448,7 +3448,7 @@ def play_hints(report, preload_steps=()):
             hints.append(ASSET_403_HINT.format(count=refused["403"]))
         if refused["401"]:
             hints.append(ASSET_401_HINT.format(count=refused["401"]))
-    elif any(refused.values()) or report.get("render_incomplete") is True and not textless or (
+    elif any(refused.values()) or report.get("render_incomplete") is True and not no_files or (
             report.get("assets_failed") and isinstance(report.get("visual"), dict)):
         hints.append(ASSET_GUEST_HINT)
     if retry and report.get("asset_auth") != "studio":
@@ -3464,8 +3464,8 @@ def play_hints(report, preload_steps=()):
             from .linux import vulkan_problem
             hints.append(vulkan_problem() or "The installed Vulkan driver does not start here. The error of the failed "
                          "step names the packages that work without a graphics card.")
-        elif textless:
-            pass  # Said above, and waiting brings no font.
+        elif no_files:
+            pass  # Said above, and waiting does not bring them.
         elif play_assets.waited_for_assets(visual):
             hints.append("The first frame stayed incomplete after waiting. Inspect missing_visible and asset_scope "
                          "for pending downloads, exclusions, access errors or exhausted budgets.")
