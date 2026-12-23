@@ -31,6 +31,7 @@ VERSION, REMOTE_ADDRESS, LOCAL_ADDRESS, TCP_STATE = 288, 296, 312, 344
 KIND_TCP = 2
 LISTENING = 1
 TASK_INFO_BYTES = 96
+SHORT_INFO_BYTES, OWNER = 64, 36  # struct proc_bsdshortinfo and its pbsi_uid
 MAX_FDS = 65536
 MAX_ARGUMENTS = 1024 * 1024
 STUDIO = "RobloxStudio"
@@ -94,11 +95,9 @@ def process_identity(pid: int) -> tuple[str | None, float | None] | None:
         stamp = _start_stamp(lib, pid)
         if stamp is None:
             return None, None
+        # proc_pidpath also answers ESRCH for a live process whose file cannot be found. Only the start time tells.
         path = ctypes.create_string_buffer(4096)
-        ctypes.set_errno(0)
         length = lib.proc_pidpath(pid, path, len(path))
-        if length <= 0 and ctypes.get_errno() == errno.ESRCH:
-            return None
         name = os.path.basename(os.fsdecode(path.value)) if length > 0 else _kernel_name(lib, pid)
         # A PID can change owners during proc_pidpath. Compare the native timestamps.
         if _start_stamp(lib, pid) != stamp:
@@ -134,15 +133,26 @@ def pids():
 
 def _name(lib, pid):
     path = ctypes.create_string_buffer(4096)
+    ctypes.set_errno(0)
     if lib.proc_pidpath(pid, path, len(path)) > 0:
         return os.path.basename(os.fsdecode(path.value))
+    if ctypes.get_errno() == errno.EPERM:  # only a sandbox refuses this, and then no name here means anything
+        raise PermissionError(errno.EPERM, "macOS does not let this program see the other processes")
     return _kernel_name(lib, pid)
 
 
+def owner(pid):
+    """The user ID a process runs as, or None. macOS tells it for the processes of other users too."""
+    info = ctypes.create_string_buffer(SHORT_INFO_BYTES)
+    if _libproc().proc_pidinfo(pid, 13, 0, info, SHORT_INFO_BYTES) != SHORT_INFO_BYTES:  # PROC_PIDT_SHORTBSDINFO
+        return None
+    return struct.unpack_from("=I", info.raw, OWNER)[0]
+
+
 def named_pids(name):
-    """Processes whose executable file has exactly this name."""
+    """Processes whose executable file has exactly this name, except those known to belong to another user."""
     lib = _libproc()
-    return [pid for pid in pids() if _name(lib, pid) == name]
+    return [pid for pid in pids() if _name(lib, pid) == name and owner(pid) in (os.getuid(), None)]
 
 
 def studio_pids():

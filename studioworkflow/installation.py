@@ -627,6 +627,8 @@ def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
             "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
             "RunAtLoad": True, "KeepAlive": keep_alive, "ThrottleInterval": 10,
+            # Without it launchd slows the CPU and the disk of the bridge down. True is the file of 1.7.2 and older.
+            **({} if keep_alive is True else {"ProcessType": "Interactive"}),
             "EnvironmentVariables": {"PYTHONPATH": module_environment()["PYTHONPATH"], "PYTHONUNBUFFERED": "1"},
             "StandardOutPath": str(workspace.state / "launcher.log"),
             "StandardErrorPath": str(workspace.state / "launcher-error.log"),
@@ -770,6 +772,22 @@ def _startup_plan(workspace, *, refresh=False):
     return destination, changes, expected
 
 
+def _unloaded(service):
+    """Take a service out of launchd. False when it stays there. bootout answers 36, or 3 once the service is gone,
+    while the supervisor still closes the bridge."""
+    def loaded():
+        return subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+    if not loaded():
+        return True
+    answer = subprocess.run(["launchctl", "bootout", service], capture_output=True)
+    deadline = time.monotonic() + (30 if answer.returncode in (0, 3, 36) else 0)
+    while loaded():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def install_startup(workspace, *, before_launch=None, after_launch=None):
     destination, changes, expected = _startup_plan(workspace, refresh=before_launch is not None)
 
@@ -783,12 +801,8 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
         if sys.platform == "darwin":
             domain = f"gui/{os.getuid()}"
             service = domain + f"/local.studioworkflow.{workspace.config['installation_id']}"
-            if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+            if not _unloaded(service):
                 subprocess.run(["launchctl", "bootout", service], check=True)
-                deadline = time.monotonic() + 10
-                while (subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
-                       and time.monotonic() < deadline):
-                    time.sleep(0.2)
             for delay in (0.5, 2, None):
                 loaded = subprocess.run(["launchctl", "bootstrap", domain, str(destination)])
                 # 5 and 37: launchd is still removing the previous copy of this service.
@@ -825,7 +839,7 @@ def remove_startup(workspace):
     request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="uninstall")
     if sys.platform == "darwin":
         service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
-        if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+        if not _unloaded(service):
             subprocess.run(["launchctl", "bootout", service], check=True)
     elif sys.platform == "linux":
         linux.deactivate(destination)

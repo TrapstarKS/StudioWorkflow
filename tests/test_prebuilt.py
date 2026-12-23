@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -444,7 +445,8 @@ class PrebuiltTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "have not been installed"):
             prebuilt.installed("play_test")
         os.environ[prebuilt.ZIP_ENV] = str(self.archive)
-        prebuilt.main([])
+        with self.answers():
+            prebuilt.main([])
         folder = prebuilt.directory(release)
         for name in release.names:
             self.assertEqual(prebuilt.installed(name), folder / name)
@@ -574,6 +576,48 @@ class PrebuiltTest(unittest.TestCase):
             search.assert_not_called()
         self.download.assert_not_called()
 
+    def answers(self, **wrong):
+        """Each tool reports its usage, except those in `wrong`."""
+        def run(command, **_):
+            answer = wrong.get(Path(command[0]).name.replace("-", "_"), (1, b"no request"))
+            if isinstance(answer, Exception):
+                raise answer
+            return subprocess.CompletedProcess(command, answer[0], b"", answer[1])
+        return mock.patch.object(prebuilt.subprocess, "run", side_effect=run)
+
+    def test_mac_tools_are_started_once_before_setup_says_they_are_ready(self):
+        self.trust(self.bundle("macos-arm64"))
+        with self.answers() as run:
+            prebuilt.main([str(self.archive)])
+        self.assertEqual([Path(call.args[0][0]).name for call in run.call_args_list], list(prebuilt.TOOLS))
+        self.assertIn("macos-arm64 tools ready", self.stderr.getvalue())
+        self.assertIn("experimental", self.stderr.getvalue())
+        self.assertEqual(prebuilt.installed("rbx_query").name, "rbx_query")
+
+    def test_tools_that_this_mac_does_not_start_leave_setup_running_without_them(self):
+        self.trust(self.bundle("macos-arm64"))
+        for wrong in ((-6, b"dyld[7]: Symbol not found: _MTLNew\n  Referenced from: x"), (-9, b""), (101, b"panicked"),
+                      (1, b"tool: version `GLIBC_2.39' not found"), OSError(86, "Bad CPU type in executable")):
+            with self.subTest(wrong=wrong), self.answers(play_test=wrong):
+                prebuilt.main([str(self.archive)])
+                self.assertIsNone(prebuilt.installed("rbx_query"))
+                message = self.stderr.getvalue()
+                self.assertNotIn("tools ready", message)
+                self.assertIn("play_test: ", message)
+                self.assertIn("Setup goes on without them", message)
+        self.assertIn("play_test: dyld[7]: Symbol not found: _MTLNew)", message)
+        with self.answers():  # a later setup tries again, for example after a macOS update
+            prebuilt.main([str(self.archive)])
+        self.assertIsNotNone(prebuilt.installed("rbx_query"))
+
+    def test_an_intel_python_on_apple_silicon_is_named(self):
+        self.trust(self.bundle("macos-x64"))
+        for native in (False, True):
+            with self.subTest(native=native), self.answers(), mock.patch.object(prebuilt, "translated", return_value=not native):
+                self.stderr.truncate(0)
+                prebuilt.main([str(self.archive)])
+                self.assertIs("arm64 Python" in self.stderr.getvalue(), not native)
+
     def test_unpublished_target_warns_and_continues_but_explicit_archive_fails(self):
         windows_only = {("1.1.0", "windows-x64"): prebuilt.WINDOWS_110}
         self.download.side_effect = AssertionError("unexpected download for a different target")
@@ -582,6 +626,7 @@ class PrebuiltTest(unittest.TestCase):
                 self.host.return_value = target
                 prebuilt.main([])
                 self.assertIn(f"No pinned tools for {target}", self.stderr.getvalue())
+                self.assertIn("Editing, sync and Studio control work without them", self.stderr.getvalue())
                 with self.assertRaises(SystemExit):
                     prebuilt.main([str(self.archive)])
         self.download.assert_not_called()

@@ -1,5 +1,6 @@
 # Windows is tested before the push with `python tests/local_ci.py`, on both Pythons and with the built tools.
 # A pull request runs Linux only, so it never waits for a macOS machine. main runs all three systems.
+# macOS has one job of its own, `mac`, which runs every check and reports all of them, whatever fails.
 name: Tests
 
 on:
@@ -13,6 +14,9 @@ on:
       - '*.md'
       - 'docs/**'
   workflow_dispatch:
+    inputs:
+      mac:
+        description: 'Only these stages of the mac job, such as "build check" (empty: all)'
 
 # A new push to a pull request replaces its running tests. Every commit on main keeps its own run.
 concurrency:
@@ -32,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python: ["3.11", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -59,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         crate: [tools, core]
     runs-on: ${{ matrix.os }}
     steps:
@@ -106,23 +110,48 @@ jobs:
           echo "$RUNNER_TEMP/lune/bin" >> "$GITHUB_PATH"
       - run: python -m unittest discover -s tests -v
 
-  # The one command a person runs on a Mac, without Studio. tc needs a private repository, so its Play step is skipped.
+  # tests/mac_job.py runs each stage with its own limit, writes the summary as it goes and fails at the end.
+  # tc needs a private repository, so a Play runs here only from the published package.
   mac:
+    name: mac (${{ matrix.os }})
     if: github.event_name != 'pull_request'
-    timeout-minutes: 30
-    runs-on: macos-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
-          python-version: "3.14"
-      - run: python tc/mac/build.py "$RUNNER_TEMP/tools" --crate tools --crate core
-      - run: python tests/mac_check.py
+          python-version: |
+            3.11
+            3.14
+      - name: Read the compiler version for the cache key
+        id: rust
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      # Saved after a failure too, so the run that checks the fix does not compile the dependencies again.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: cargo-mac-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/Cargo.lock', 'core/Cargo.lock') }}
+      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11 ${STAGES:+--only $STAGES}
         env:
-          STUDIOWORKFLOW_RBX_QUERY: ${{ runner.temp }}/tools/rbx_query
-          STUDIOWORKFLOW_LUAU_CHECK: ${{ runner.temp }}/tools/luau_check
-          STUDIOWORKFLOW_CORE: ${{ runner.temp }}/tools/sw_core
-      - run: cat build/mac-check.json
-        if: always()
+          STAGES: ${{ inputs.mac }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}

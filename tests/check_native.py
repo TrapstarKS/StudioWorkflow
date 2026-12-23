@@ -1,4 +1,4 @@
-"""Run the Python tests of one public crate on its release build, and fail if any of them skips.
+"""Run the Python tests of one public crate on its release build. All of them run, and any failure or skip fails.
 
     python -I tests/check_native.py tools"""
 
@@ -23,7 +23,10 @@ for name in names:
     if not expected.is_absolute() or not built or built[0] != expected or LOOKUPS[name]() != expected:
         sys.exit(f"Expected the release build of {name}")
     os.environ.update(dict.fromkeys(edit_cycle.variables(name), str(expected)))
+incomplete = []
 for suite in (suite for name in names for suite in edit_cycle.SUITES[name]):
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(suite))
     if not result.testsRun or result.skipped or not result.wasSuccessful():
-        sys.exit(f"Incomplete or failed integration tests in {suite}")
+        incomplete.append(suite)
+if incomplete:
+    sys.exit(f"Incomplete or failed integration tests in {', '.join(incomplete)}")

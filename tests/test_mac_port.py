@@ -50,7 +50,8 @@ class LibProc:
     def __init__(self, processes):
         self.processes = processes
         self.resident = {}
-        self.closing, self.deleted = set(), set()
+        self.closing, self.deleted = set(), {}
+        self.others = {}  # {pid: user ID} of processes this user does not own
 
     def proc_listallpids(self, buffer, size):
         if buffer is not None:
@@ -60,7 +61,7 @@ class LibProc:
 
     def proc_pidpath(self, pid, buffer, size):
         if pid in self.deleted:
-            ctypes.set_errno(errno.ENOENT)
+            ctypes.set_errno(self.deleted[pid])
             return 0
         buffer.value = self.processes[pid][0].encode() if pid in self.processes else b""
         return len(buffer.value)
@@ -68,6 +69,12 @@ class LibProc:
     def proc_pidinfo(self, pid, flavor, argument, buffer, size):
         if pid not in self.processes:
             ctypes.set_errno(errno.ESRCH)
+            return 0
+        if flavor == 13:
+            struct.pack_into("=I", buffer, 36, self.others.get(pid, 501))
+            return size
+        if pid in self.others:
+            ctypes.set_errno(errno.EPERM)
             return 0
         if flavor == 3:
             info = buffer._obj
@@ -100,6 +107,7 @@ class MacCase(unittest.TestCase):
     def setUp(self):
         self.lib = LibProc(self.processes())
         self.enterContext(patch.object(mac_process, "_libproc", return_value=self.lib))
+        self.enterContext(patch.object(mac_process.os, "getuid", return_value=501, create=True))
         for module in (mac_process, bridge_ports, recovery, mcp, studio_lifecycle, studio):
             self.enterContext(patch.object(module, "sys", SimpleNamespace(platform="darwin")))
         for module in (bridge_ports, recovery, studio):
@@ -152,10 +160,27 @@ class Processes(MacCase):
         self.assertIsNone(bridge_ports.studio_client(50001, 8647))
 
     def test_a_studio_whose_file_was_replaced_by_an_update_is_still_open(self):
-        self.lib.deleted = {40}
-        self.assertEqual(mac_process.studio_pids(), [40, 41])
-        self.assertEqual(mac_process.process_identity(40), ("RobloxStudio", 100.5))
-        self.assertEqual(studio._started(40), 100.5)
+        for error in (errno.ENOENT, errno.ESRCH):  # macOS gives both for a live process whose file is gone
+            self.lib.deleted = {40: error}
+            with self.subTest(error=error):
+                self.assertEqual(mac_process.studio_pids(), [40, 41])
+                self.assertEqual(mac_process.process_identity(40), ("RobloxStudio", 100.5))
+                self.assertEqual(studio._started(40), 100.5)
+        self.assertIsNone(mac_process.process_identity(999))
+
+    def test_a_studio_of_another_user_is_not_this_users(self):
+        self.lib.others = {41: 502}
+        self.assertEqual(mac_process.studio_pids(), [40])
+        self.assertEqual(mac_process.process_identity(41), (None, None))
+        with patch.object(mac_process, "owner", return_value=None):  # not told: it may be this user's
+            self.assertEqual(mac_process.studio_pids(), [40, 41])
+
+    def test_a_sandbox_that_hides_the_processes_is_not_an_empty_list(self):
+        self.lib.deleted = dict.fromkeys(self.lib.processes, errno.EPERM)
+        with self.assertRaises(PermissionError):
+            mac_process.studio_pids()
+        with patch.object(studio.subprocess, "run", side_effect=PermissionError), self.assertRaises(PermissionError):
+            studio._mac_commands()
 
     def test_open_studios_are_listed_without_starting_a_process(self):
         line = APP + " -protocolString roblox-studio:1+placeId:77"
@@ -189,6 +214,7 @@ class PlayRepair(unittest.TestCase):
     def setUp(self):
         self.lib = LibProc({40: (APP, 100, {}), 60: ("/usr/bin/curl", 95, {})})
         self.enterContext(patch.object(mac_process, "_libproc", return_value=self.lib))
+        self.enterContext(patch.object(mac_process.os, "getuid", return_value=501, create=True))
         self.enterContext(patch.object(bridge_repair, "sys", SimpleNamespace(platform="darwin")))
         self.enterContext(patch.object(binaries, "file_name", side_effect=str))
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -219,6 +245,13 @@ class PlayRepair(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"old")
         self.assertEqual({path.name for path in self.target.parent.iterdir()},
                          {"play_test", "new", "play_test.update.lock"})
+
+
+    def test_a_system_whose_processes_nobody_reads_is_refused(self):
+        with (patch.object(bridge_repair, "sys", SimpleNamespace(platform="freebsd14")),
+              patch.object(bridge_repair, "os", SimpleNamespace(name="posix")),
+              self.assertRaisesRegex(ValueError, "Automatic repair")):
+            bridge_repair._idle()
 
 
 class CommandLine(unittest.TestCase):
@@ -521,6 +554,25 @@ class StudioWindows(MacCase):
         self.assertEqual(studio.studio_pids(77, TITLE), [40])
         self.assertEqual(studio.studio_pids(77), [])
 
+    def test_a_studio_that_may_have_the_place_without_showing_it_stops_a_second_copy(self):
+        self.launched = {41: APP + " -protocolString roblox-studio:1+placeId:88"}
+        for trusted, shown, error in ((False, [], studio._NeedsAccessibility), (True, [], studio._StudioUnsafe),
+                                      (True, OSError("busy"), studio._StudioUnsafe)):
+            self.trusted.return_value, self.shown[40] = trusted, shown
+            with self.subTest(trusted=trusted, shown=shown), self.assertRaises(error) as caught:
+                studio.studio_pids(77, TITLE)
+            self.assertIn("(PID 40)", str(caught.exception))
+        self.trusted.return_value = False
+        with patch.object(studio, "_has_other_place", side_effect=lambda pid, place: pid == 40):
+            self.assertEqual(studio.studio_pids(77, TITLE), [])  # its own bridge says that it has another place
+        self.launched[40] = APP + " -protocolString roblox-studio:1+placeId:77"
+        self.assertEqual(studio.studio_pids(77, TITLE), [40])
+
+    def test_a_studio_that_closed_during_the_lookup_stops_nothing(self):
+        self.trusted.return_value = False
+        with patch.object(studio, "_mac_commands", return_value={99: APP}):
+            self.assertEqual(studio.studio_pids(77, TITLE), [])
+
     def test_the_menu_saves_only_the_identified_place(self):
         with patch.object(mac_windows, "press_menu_item", return_value=True) as press:
             self.shown[40].append(mac_windows.Window("Output", False))
@@ -694,10 +746,14 @@ class Files(unittest.TestCase):
         self.addCleanup(self.stopped.set)
         self.assertTrue(self.opened.acquire(timeout=30))
         self.assertEqual(self.streams[0].folders, names[:1])
+        self.assertTrue(self.wake.wait(30), "saves made before the stream need a scan")
+        self.wake.clear()
         self.streams[0].changed()
         self.assertTrue(self.wake.wait(30))
+        self.wake.clear()
         self.folders[1].mkdir()
         self.assertTrue(self.opened.acquire(timeout=30))
+        self.assertTrue(self.wake.wait(30), "saves made in the new folder before its stream need a scan")
         self.assertEqual((self.streams[0].open, self.streams[1].folders), (False, names))
         self.stopped.set()
         thread.join(30)
@@ -747,6 +803,16 @@ class PlayGuard(unittest.TestCase):
         self.assertEqual(self.helpers[1].sent, b"+100\n+200\n")
         self.guard.close()
         self.helpers[1].stdin.close.assert_called_once_with()
+
+    def test_a_play_is_known_to_the_helper_from_its_start_until_it_was_killed(self):
+        process = SimpleNamespace(pid=300)
+        with patch.object(play_process, "_guard", self.guard), patch.object(play_process, "_kill_group") as kill:
+            kill.side_effect = lambda _: self.assertEqual(self.helpers[0].sent, b"+300\n")
+            close = play_process.own_group(process)
+            self.assertEqual(self.helpers[0].sent, b"+300\n")
+            close()
+        kill.assert_called_once_with(process)
+        self.assertEqual(self.helpers[0].sent, b"+300\n-300\n")
 
     def test_a_play_still_runs_when_the_helper_cannot_start(self):
         self.spawn.side_effect = OSError()

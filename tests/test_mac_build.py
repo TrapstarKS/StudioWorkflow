@@ -56,6 +56,11 @@ class Signature(unittest.TestCase):
             with self.subTest(position=position), self.assertRaisesRegex(build.Unsigned, "changed after"):
                 build.verify_signature(bytes(changed))
 
+    def test_a_signature_of_only_the_first_page_is_refused(self):
+        data, end = executable(), PAGE * 2 + 100
+        with self.assertRaisesRegex(build.Unsigned, "whole file"):
+            build.verify_signature(data[:end] + signature(data[:PAGE], 0x20002).ljust(len(data) - end, b"\0"))
+
     def test_missing_or_other_signatures_are_refused(self):
         for data in (executable(signed=False), executable(flags=0)):
             with self.assertRaises(build.Unsigned):
@@ -75,9 +80,10 @@ class Stubs(unittest.TestCase):
         self.assertIn("install-name: '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'\n", metal)
         self.assertNotIn("symbols", metal)
 
-    def test_only_tc_away_from_a_mac_uses_them(self):
+    def test_only_the_crates_with_frameworks_use_them_and_only_away_from_a_mac(self):
         with mock.patch.object(build.subprocess, "run") as run, mock.patch.object(build, "stubs", return_value=["STUBS"]):
-            for crate, native, expected in (("tc", False, True), ("tc", True, False), ("tools", False, False)):
+            for crate, native, expected in (("tc", False, True), ("tc", True, False), ("core", False, True),
+                                            ("core", True, False), ("tools", False, False)):
                 build.build(crate, "aarch64-apple-darwin", "release", native)
                 with self.subTest(crate=crate, native=native):
                     self.assertIs("STUBS" in run.call_args.args[0], expected)
@@ -89,11 +95,11 @@ class Finish(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch("builtins.print"))
 
-    def finish(self, data, native=False):
+    def finish(self, data, native=False, target="macos-arm64"):
         source = self.folder / "source"
         source.write_bytes(data)
         with mock.patch.object(build.subprocess, "run") as run:
-            build.finish(source, self.folder / "tool", native)
+            build.finish(source, self.folder / "tool", native, target)
         return [call.args[0][:4] for call in run.call_args_list]
 
     def test_only_system_libraries(self):
@@ -103,10 +109,18 @@ class Finish(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "another Mac"):
                 self.finish(executable(libraries=(name,)))
 
+    def test_only_intel_runs_a_program_without_a_signature(self):
+        self.finish(executable(signed=False), target="macos-x64")
+        for native, target in ((True, "macos-x64"), (False, "macos-arm64")):
+            with self.subTest(target=target), self.assertRaises(build.Unsigned):
+                self.finish(executable(signed=False), native, target)
+
     def test_only_framework_symbols_may_wait_for_the_loader(self):
-        fine = [("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2)]
+        fine = [("_FSEventStreamCreate", -2), ("_MTLCreateSystemDefaultDevice", -2), ("_malloc", 1), ("_objc_msgSend", -2),
+                ("_sel_registerName", -2)]
         self.finish(executable(symbols=fine))
-        self.assertEqual(build.deferred(executable(symbols=fine)), ["_MTLCreateSystemDefaultDevice", "_objc_msgSend"])
+        self.assertEqual(build.deferred(executable(symbols=fine)),
+                         ["_FSEventStreamCreate", "_MTLCreateSystemDefaultDevice", "_objc_msgSend", "_sel_registerName"])
         with self.assertRaisesRegex(ValueError, "nothing defines ___cxa_throw$"):
             self.finish(executable(symbols=[*fine, ("___cxa_throw", -2)]))
 

@@ -314,6 +314,12 @@ class OwnerTests(unittest.TestCase):
         pids.assert_called_once_with(1, None)
         self.assertEqual(edit_owner.read(self.game, "main").public()["connection"], "none")
 
+    def test_a_studio_that_hides_its_place_stops_the_join_and_is_named(self):
+        with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              patch.object(studio, "studio_pids", side_effect=studio._NeedsAccessibility("hidden (PID 40)")),
+              self.assertRaisesRegex(mcp.ToolError, r"hidden \(PID 40\)")):
+            self.connect(rebuild=False)
+
     def test_the_window_title_can_veto_a_join_on_macos(self):
         title = "Game - Roblox Studio"
         with (patch.object(mcp, "observer_binary", return_value=Path("synthetic")),

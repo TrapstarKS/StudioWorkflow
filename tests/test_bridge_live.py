@@ -548,6 +548,7 @@ class Folders(LiveCase):
         self.assertTrue(watch.start())
         self.addCleanup(time.sleep, 1.2)  # the handles close before the folder is removed
         self.addCleanup(watch.stopped.set)
+        self.assertTrue(wake.wait(30))  # set once the folders are watched
         time.sleep(0.2)
         wake.clear()
         self.local("return 2\n")

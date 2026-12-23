@@ -1,0 +1,199 @@
+"""tests/mac_job.py with small commands in place of its real stages."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+from urllib.error import HTTPError, URLError
+
+import mac_check
+import mac_job
+from mac_job import Stage
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def python(code):
+    return [sys.executable, "-c", code]
+
+
+class JobTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(mac_job, "OUTPUT", self.folder / "out"))
+        self.enterContext(mock.patch.object(mac_job, "facts", return_value={"macOS": "26.7"}))
+        self.github = self.folder / "github.md"
+        self.enterContext(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.github)}))
+
+    def job(self, *stages, arguments=()):
+        output = io.StringIO()
+        with mock.patch.object(mac_job, "stages", return_value=stages), contextlib.redirect_stdout(output):
+            code = mac_job.main(arguments)
+        return code, output.getvalue(), self.github.read_text(encoding="utf-8")
+
+    def test_every_stage_runs_and_the_summary_tells_all_of_them(self):
+        after = self.folder / "after"
+        code, output, summary = self.job(
+            Stage("first", "suite", [python("print('the reason'); raise SystemExit(3)"), python("print('never')")], 60,
+                  after=[python(f"open({str(after)!r}, 'w').close()")]),
+            Stage("missing", "rust", [["no-such-program-here"]], 60),
+            Stage("left out", "play", [], 60, skip="no package | yet"),
+            Stage("last", "check", [python("import os; print(os.environ['SPECIAL'])")], 60, env={"SPECIAL": "seen"}))
+        self.assertEqual(code, 1)
+        self.assertTrue(after.exists())
+        self.assertEqual(re.findall(r"^\| (\S+) \| ([^|]+) \|", summary, re.M)[1:],
+                         [("❌", "first"), ("❌", "missing"), ("⚪", "left out"), ("✅", "last")])
+        self.assertIn("exit code 3", summary)
+        self.assertIn("the reason", summary)
+        self.assertIn("no package \\| yet", summary)
+        self.assertIn("seen", summary)
+        self.assertNotIn("never\n", summary)
+        self.assertIn("===== first:", output)  # the end of the plain log tells the failures again
+        self.assertIn("[     ok] last: passed", output)
+
+    def test_a_failure_shows_the_logs_of_the_bridge_before_they_are_removed(self):
+        logs = self.folder / "state"
+        logs.mkdir()
+        (logs / "supervisor.log").write_text("port in use\n", encoding="utf-8")
+        remove = python(f"import shutil; shutil.rmtree({str(logs)!r})")
+        for code, shown in ((0, False), (3, True)):
+            summary = self.job(Stage("install", "install", [python(f"raise SystemExit({code})")], 60, logs=logs,
+                                     after=[remove] if code else None))[2]
+            with self.subTest(code=code):
+                self.assertIs("--- supervisor.log\nport in use" in summary, shown)
+        self.assertFalse(logs.exists())
+
+    def test_a_stage_that_hangs_is_ended_and_the_next_one_runs(self):
+        begun = time.monotonic()
+        code, _, summary = self.job(Stage("stuck", "suite", [python("import time; time.sleep(600)")], 1),
+                                    Stage("last", "check", [python("pass")], 60))
+        self.assertLess(time.monotonic() - begun, 300)
+        self.assertEqual(code, 1)
+        self.assertIn("no end after 1 s", summary)
+        self.assertIn("| ✅ | last |", summary)
+
+    def test_a_job_cut_short_leaves_what_it_knew(self):
+        def cut(log, deadline):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.job(Stage("done", "suite", [python("pass")], 60), Stage("cut", "check", [cut], 60))
+        summary = self.github.read_text(encoding="utf-8")
+        self.assertIn("| ✅ | done |", summary)
+        self.assertIn("| ⏳ | cut |", summary)
+
+    def test_a_second_run_can_repeat_only_what_failed(self):
+        chosen = [Stage(kind, kind, [python("pass")], 30) for kind in ("build", "check", "suite")]
+        for arguments in (["--only", "build", "check"], ["--only", "build", "--only", "check"]):
+            with self.subTest(arguments=arguments):
+                code, _, summary = self.job(*chosen, arguments=arguments)
+                self.assertEqual((code, re.findall(r"^\| \S+ \| (\w+) \| \d", summary, re.M)), (0, ["build", "check"]))
+
+    def test_all_passed(self):
+        self.assertEqual(self.job(Stage("only", "suite", [python("pass")], 60))[0], 0)
+
+
+class FactsTest(unittest.TestCase):
+    def test_a_fact_that_cannot_be_read_does_not_stop_the_job(self):
+        with (mock.patch.object(mac_job.sys, "platform", "darwin"),
+              mock.patch.object(mac_job.os, "getuid", return_value=501, create=True),
+              mock.patch.object(mac_job.subprocess, "run", side_effect=OSError),
+              mock.patch("studioworkflow.mac_windows.trusted", side_effect=AttributeError),
+              mock.patch("studioworkflow.play_video.encoder_status", return_value={"status": "missing"})):
+            found = mac_job.facts()
+        self.assertEqual((found["Accessibility granted"], found["login session"], found["FFmpeg"]),
+                         ("unknown (AttributeError)", "unknown (OSError)", "missing"))
+
+
+class StagesTest(unittest.TestCase):
+    def stages(self, found, session=True, **environment):
+        with (mock.patch.object(mac_job, "published", return_value=found),
+              mock.patch.object(mac_job, "login_session", return_value=session),
+              mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", **environment})):
+            return list(mac_job.stages(["python3.14", "python3.11"], Path("scratch")))
+
+    def test_an_unpublished_package_leaves_the_rest_of_setup(self):
+        stages = self.stages((None, "not yet"))
+        self.assertEqual({stage.kind for stage in stages},
+                         {"install", "suite", "build", "check", "rust", "native", "play"})
+        self.assertEqual([stage.kind for stage in stages if stage.skip], ["play"])
+        self.assertEqual(stages[0].env, {"STUDIOWORKFLOW_SKIP_BINARIES": "1"})
+        published = self.stages(("https://example.invalid/tools.zip", None))
+        self.assertEqual((published[0].env, [stage for stage in published if stage.skip]), ({}, []))
+
+    def test_every_kind_of_stage_can_be_chosen(self):
+        self.assertEqual({stage.kind for stage in self.stages((None, "not yet"))}, set(mac_job.KINDS))
+
+    def test_only_github_uses_the_plugin_folder_of_the_user(self):
+        for github, inside in (("", True), ("true", False)):
+            install = self.stages((None, "not yet"), GITHUB_ACTIONS=github)[0]
+            with self.subTest(github=github):
+                self.assertIs("--plugins-dir" in install.commands[1], inside)
+
+    def test_without_a_login_session_setup_runs_and_no_bridge_is_expected(self):
+        for session in (True, False):
+            install = self.stages((None, "not yet"), session)[0]
+            setups = [command for command in install.commands if not callable(command) and command[0] == "sh"]
+            with self.subTest(session=session):
+                self.assertEqual(["--startup" in command for command in setups], [session] * 2)
+                self.assertEqual(sum(map(callable, install.commands)), 2 if session else 0)
+                self.assertEqual("no login session" in install.name, not session)
+
+    def test_a_mac_without_rust_skips_what_it_cannot_build_but_github_does_not(self):
+        with mock.patch.object(mac_job.shutil, "which", return_value=None):
+            for github, skipped in (("", {"build", "rust", "native"}), ("true", set())):
+                stages = self.stages(("https://example.invalid/tools.zip", None), GITHUB_ACTIONS=github)
+                with self.subTest(github=github):
+                    self.assertEqual({stage.kind for stage in stages if stage.skip}, skipped)
+                    # The check then looks for installed tools instead of files that nobody built.
+                    check, = (stage for stage in stages if stage.kind == "check")
+                    self.assertEqual(bool(check.env), not skipped)
+
+    def test_the_check_refuses_a_named_executable_that_does_not_exist(self):
+        with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "no/such/file"}), \
+                self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY names a file that does not exist"):
+            mac_check.tool("rbx_query")
+
+    def test_only_a_missing_file_means_that_the_package_is_not_published(self):
+        from studioworkflow import __version__, prebuilt
+        release = SimpleNamespace(url="https://example.invalid/tools.zip")
+        for answer, found in ((HTTPError(release.url, 404, "", None, None), None), (URLError("offline"), release.url),
+                              (HTTPError(release.url, 503, "", None, None), release.url)):
+            with self.subTest(answer=answer), mock.patch.object(prebuilt, "host_target", return_value="macos-arm64"), \
+                    mock.patch.dict(prebuilt.RELEASES, {(__version__, "macos-arm64"): release}), \
+                    mock.patch.object(mac_job, "urlopen", side_effect=answer):
+                self.assertEqual(mac_job.published()[0], found)
+
+    def test_doctor_may_only_miss_studio(self):
+        def answer(*wrong):
+            checks = [{"name": name, "ok": name not in wrong} for name in ("git", "service", "studio")]
+            return subprocess.CompletedProcess([], 1, json.dumps({"checks": checks}).encode(), b"")
+        log = io.BytesIO()
+        check = mac_job.healthy(["studioworkflow"])
+        with mock.patch.object(mac_job.time, "sleep"), mock.patch.object(mac_job.subprocess, "run") as run:
+            run.side_effect = [answer("service", "studio"), answer("studio")]
+            self.assertIsNone(check(log, time.monotonic() + 600))
+            run.side_effect = None
+            run.return_value = answer("service", "studio")
+            self.assertEqual(check(log, 0), "doctor: service, studio")
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"broken")
+            self.assertEqual(check(log, 0), "doctor: no answer")
+
+    def test_the_workflow_runs_it_on_both_processors_and_nowhere_twice(self):
+        workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
+        mac = workflow[workflow.index("\n  mac:"):]
+        self.assertIn("os: [macos-latest, macos-26-intel]", mac)
+        self.assertIn("tests/mac_job.py --python python3.14 --python python3.11", mac)
+        self.assertEqual(workflow.count("macos-"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

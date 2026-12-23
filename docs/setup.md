@@ -81,7 +81,7 @@ From the checkout, choose one command. With a matching published pin the first r
 
 ### macOS tools
 
-Run `.venv/bin/python -I -m studioworkflow.prebuilt` to check availability. With no published pin, use the local qualification procedure below for a trusted native build.
+Run `.venv/bin/python -I -m studioworkflow.prebuilt` to check availability. After installing them, setup starts each tool once. When macOS refuses one, setup prints the reason, leaves the whole package out and goes on: sync and Studio control work without it. A later run tries again. With no published pin, use the local qualification procedure below for a trusted native build.
 
 Mac tools must be native executables on a volume that permits execution. The installer sets mode `0755`. For permission failures check the selected architecture, execute access and OS approval. Obtain trusted artifacts through the normal platform approval process. Do not disable security controls.
 

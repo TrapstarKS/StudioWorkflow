@@ -277,7 +277,7 @@ def open_place(workspace, place, *, progress=None):
                     "note": "Studio may already have this place open. No second session was launched.",
                     "next": _next(place)}
         return _launch_place(workspace, place, place_id, progress, title=title, owner=owner)
-    except _INSPECTION_ERRORS as error:
+    except (_StudioUnsafe, *_INSPECTION_ERRORS) as error:
         phase = studio_lifecycle.status(workspace, place).get("phase", "open")
         return {"place": place, "place_id": place_id, "state": "failed", **_problem(error, phase)}
 
@@ -1768,7 +1768,9 @@ def launch_places(command):
 
 
 def studio_pids(place_id, title=None):
-    """Read-only launch hints. A command line alone never authorizes a save or quit."""
+    """Read-only launch hints. A command line alone never authorizes a save or quit.
+
+    macOS can hide the titles. It refuses to answer while an open Studio may have this place without showing it."""
     place_argument = re.compile(rf"\bplaceId[:\s]+{place_id}\b", re.I)
 
     def matches(titles, command):
@@ -1779,8 +1781,19 @@ def studio_pids(place_id, title=None):
 
     if os.name == "nt":
         return [pid for pid, titles, command in windows_studio_processes() if matches(titles, command)]
-    windows = mac_studio_windows() if title else None
-    return [pid for pid, command in _mac_commands().items() if matches((windows or {}).get(pid, ()), command)]
+    windows, commands = mac_studio_windows(), _mac_commands()
+    titles = windows or {}
+    found = [pid for pid, command in commands.items() if matches(titles.get(pid, ()), command)]
+    hidden = [] if found else [pid for pid, command in commands.items() if not titles.get(pid)
+                               and not _elsewhere(pid, int(place_id), command) and not _exited(pid)]
+    if hidden:
+        message = (f"An open Studio does not show which place it has (PID {', '.join(map(str, hidden))}), and a second "
+                   "copy of the same place would end one of the sessions. ")
+        if windows is None:
+            raise _NeedsAccessibility(message + "Allow Accessibility for this program in System Settings > Privacy & "
+                                      "Security, or close that Studio.")
+        raise _StudioUnsafe(message + "Bring its window to this Space and let it load, or close it.")
+    return found
 
 
 def _mac_commands(*, names_only=False, timeout=4):
@@ -1789,7 +1802,8 @@ def _mac_commands(*, names_only=False, timeout=4):
     with suppress(OSError, AttributeError):
         return {pid: "" if names_only else mac_process.command_line(pid) for pid in mac_process.studio_pids()}
     columns = "pid=,comm=" if names_only else "pid=,command="
-    listing = subprocess.run(["/bin/ps", "-axww", "-o", columns], capture_output=True, text=True,
+    # Without -a: another user's Studio is not this user's.
+    listing = subprocess.run(["/bin/ps", "-xww", "-o", columns], capture_output=True, text=True,
                              timeout=timeout, check=True).stdout
     commands = {}
     for line in listing.splitlines():
@@ -2173,8 +2187,8 @@ def _studio_windows(title=None, place_id=None):
     return result
 
 
-def _elsewhere(pid, place_id):
-    launched = launch_places(mac_process.command_line(pid))
+def _elsewhere(pid, place_id, command=None):
+    launched = launch_places(mac_process.command_line(pid) if command is None else command)
     return bool(launched) and place_id not in launched or _has_other_place(pid, place_id)
 
 

@@ -428,6 +428,8 @@ class MacPidTest(unittest.TestCase):
         studio_app = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
         listing = f"101 {studio_app} +placeId:50\n102 {studio_app} +placeId:5\n"
         with mock.patch.object(studio.os, "name", "posix"), \
+                mock.patch.object(studio.mac_process, "studio_pids", side_effect=OSError), \
+                mock.patch.object(studio, "mac_studio_windows", return_value=None), \
                 mock.patch.object(studio.subprocess, "run", return_value=SimpleNamespace(stdout=listing)):
             self.assertEqual(studio.studio_pids(5), [102])
 
@@ -439,6 +441,7 @@ class MacPidTest(unittest.TestCase):
                   f"103 {studio_app} +placeId:5\n104 /usr/bin/other +placeId:5\n"
         windows = {101: ["Other - Roblox Studio"], 102: ["Game - Roblox Studio"]}
         with mock.patch.object(studio.os, "name", "posix"), \
+                mock.patch.object(studio.mac_process, "studio_pids", side_effect=OSError), \
                 mock.patch.object(studio, "mac_studio_windows", return_value=windows), \
                 mock.patch.object(studio.subprocess, "run", return_value=SimpleNamespace(stdout=listing)):
             self.assertEqual(studio.studio_pids(5, "Game - Roblox Studio"), [102, 103])
