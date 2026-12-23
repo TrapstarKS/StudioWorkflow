@@ -291,6 +291,9 @@ class Run:
             self.failures.append(name)
             print(f"\n{message['outcome'].upper()}: {name}\n{message['detail']}{printed}", flush=True)
             message["entered"] = None
+        elif message["outcome"] == "skipped":
+            # Most skips are for an executable that is not built, and nothing the test ran says so.
+            message["extra"] = [*message["extra"], ("", impact.NATIVE)]
         previous = self.results.get(name)
         if previous and previous["entered"] is None:
             return

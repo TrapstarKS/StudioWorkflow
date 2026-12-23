@@ -151,6 +151,31 @@ class RunTest(unittest.TestCase):
             """)
         self.assertEqual(self.run_tests("--changed")[0], {"New.test_new": "passed"})
 
+    @unittest.skipUnless(impact.Recorder.available, "the map of each test needs Python 3.12")
+    def test_a_test_skipped_for_a_missing_executable_runs_once_it_is_built(self):
+        self.write("studioworkflow/binaries.py", """
+            from pathlib import Path
+
+            OVERRIDES = {"tool": "NO_SUCH_VARIABLE"}
+
+            def built(name):
+                path = Path(__file__).parents[1] / "target" / name
+                return (path,) if path.is_file() else None
+            """)
+        self.write("tests/test_sums.py", """
+            import unittest
+            from studioworkflow import binaries
+
+            @unittest.skipUnless(binaries.built("tool"), "tool is not built")
+            class Tool(unittest.TestCase):
+                def test_tool(self):
+                    pass
+            """)
+        self.assertEqual(self.run_tests()[0], {"Tool.test_tool": "skipped"})
+        self.assertEqual(self.run_tests("--changed")[0], {})
+        self.write("target/tool", "built")
+        self.assertEqual(self.run_tests("--changed")[0], {"Tool.test_tool": "passed"})
+
     def test_a_crash_a_bad_module_and_a_broken_fixture_are_failures_and_the_rest_still_runs(self):
         self.write("tests/test_bad.py", "import nothing_with_this_name\n")
         self.write("tests/test_crash.py", """
