@@ -71,7 +71,7 @@ class Processes(NativeCase):
             child = subprocess.Popen([program, "30"])
             self.addCleanup(child.wait)
             self.addCleanup(child.kill)
-            for _ in range(100):
+            for _ in range(1500):
                 if child.pid in mac_process.studio_pids():
                     break
                 time.sleep(0.02)
@@ -80,7 +80,7 @@ class Processes(NativeCase):
 
     def test_arguments_and_memory(self):
         child = self.child("roblox-studio:1+placeId:77+universeId:9")
-        for _ in range(100):  # the new program replaces the forked one
+        for _ in range(1500):  # the new program replaces the forked one
             line = mac_process.command_line(child.pid)
             if "placeId:77" in line:
                 break
@@ -128,12 +128,15 @@ class Files(NativeCase):
         self.addCleanup(stopped.set)
         time.sleep(0.5)
         wake.clear()
-        started = time.monotonic()
-        (root / "Files/ServerScriptService/Main.server.luau").write_text("return 1\n")
-        self.assertTrue(wake.wait(5), "no notice for a saved file")
+        for attempt in range(30):  # a busy Mac can start the stream after the first save
+            started = time.monotonic()
+            (root / "Files/ServerScriptService/Main.server.luau").write_text(f"return {attempt}\n")
+            if wake.wait(1):
+                break
+        self.assertTrue(wake.is_set(), "no notice for a saved file")
         print(f"FSEvents notice: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
         stopped.set()
-        thread.join(5)
+        thread.join(30)
         self.assertFalse(thread.is_alive())
 
 

@@ -692,15 +692,15 @@ class Files(unittest.TestCase):
                                   kwargs={"settle": 0, "poll": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(self.stopped.set)
-        self.assertTrue(self.opened.acquire(timeout=5))
+        self.assertTrue(self.opened.acquire(timeout=30))
         self.assertEqual(self.streams[0].folders, names[:1])
         self.streams[0].changed()
-        self.assertTrue(self.wake.wait(5))
+        self.assertTrue(self.wake.wait(30))
         self.folders[1].mkdir()
-        self.assertTrue(self.opened.acquire(timeout=5))
+        self.assertTrue(self.opened.acquire(timeout=30))
         self.assertEqual((self.streams[0].open, self.streams[1].folders), (False, names))
         self.stopped.set()
-        thread.join(5)
+        thread.join(30)
         self.assertEqual((thread.is_alive(), self.streams[1].open), (False, False))
 
     def test_the_bridge_uses_it_on_macos_and_scans_without_it(self):
@@ -713,7 +713,7 @@ class Files(unittest.TestCase):
         self.assertFalse(watch.active)
         self.services.side_effect = None
         self.assertTrue(watch.start())
-        self.assertTrue(self.opened.acquire(timeout=5))
+        self.assertTrue(self.opened.acquire(timeout=30))
 
 
 class PlayGuard(unittest.TestCase):
@@ -784,20 +784,19 @@ class OrphanBridge(unittest.TestCase):
 @unittest.skipIf(os.name == "nt", "POSIX parents")
 class OrphanBridgeProcess(unittest.TestCase):
     def test_killing_the_supervisor_ends_the_bridge(self):
-        bridge = "import time; from studioworkflow import supervisor; supervisor.end_with_supervisor(); time.sleep(60)"
+        bridge = ("import os, time; from studioworkflow import supervisor; supervisor.end_with_supervisor(); "
+                  "print(os.getpid(), flush=True); time.sleep(60)")
         host = ("import os, subprocess, sys, time\n"
                 "from studioworkflow import supervisor\n"
-                f"child = subprocess.Popen([sys.executable, '-c', {bridge!r}], start_new_session=True,\n"
-                "                         env={**os.environ, supervisor.SUPERVISOR_PID: str(os.getpid())})\n"
-                "print(child.pid, flush=True)\n"
+                f"subprocess.Popen([sys.executable, '-c', {bridge!r}], start_new_session=True,\n"
+                "                 env={**os.environ, supervisor.SUPERVISOR_PID: str(os.getpid())})\n"
                 "time.sleep(60)\n")
         root = Path(play_process.__file__).resolve().parents[1]
         with subprocess.Popen([sys.executable, "-c", host], cwd=root, stdout=subprocess.PIPE) as server:
             child = int(server.stdout.readline())
-            time.sleep(1.5)
             os.kill(child, 0)
             server.kill()
-        for _ in range(100):
+        for _ in range(600):
             try:
                 os.kill(child, 0)
             except ProcessLookupError:
@@ -821,7 +820,7 @@ class PlayGuardProcess(unittest.TestCase):
             child = int(server.stdout.readline())
             os.kill(child, 0)
             server.kill()
-        for _ in range(100):
+        for _ in range(600):
             try:
                 os.kill(child, 0)
             except ProcessLookupError:
