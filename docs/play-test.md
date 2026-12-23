@@ -110,7 +110,7 @@ Check that the loaded `seed_assets` and `play_test` schemas and native tool impl
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216}
 ```
 
-Then request one frame with `play_test` on a GPU-capable host. Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
+Then request one frame with `play_test` on a GPU-capable host. Linux needs no graphics card, only [the Vulkan packages](setup.md#linux). Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
 
 ```json
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216,"mode":"play","steps":[{"capture":{"wait_assets":5}}]}
