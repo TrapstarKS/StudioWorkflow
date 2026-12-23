@@ -200,16 +200,20 @@ def suite(report, version, source, dist, env, native, jobs):
         outcomes = Counter(outcome for outcome, _ in found["tests"].values())
         report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
                                           "outcomes": dict(outcomes), "skipped": found["skipped"]}
-        needed = {name for tool in native for name in edit_cycle.SUITES[tool]}
-        left_out = sorted({name for name, (outcome, _) in found["tests"].items()
-                           if outcome == "skipped" and name.split(".", 1)[0] in STRICT & needed})
-        ran = {name.split(".", 1)[0] for name in found["tests"]}
-        if left_out or not needed <= ran:
-            raise Failed(f"Tests of a built executable did not run: {', '.join(left_out) or sorted(needed - ran)}")
+        if left_out := unproved(found["tests"], native):
+            raise Failed(f"Tests of a built executable did not run: {', '.join(left_out)}")
 
 
 # Suites of the public executables. With those built, none of their tests has a reason to skip.
 STRICT = {name for tool in ("luau_check", "rbx_query", "sw_core") for name in edit_cycle.SUITES[tool]}
+
+
+def unproved(tests, native):
+    """Tests of the built executables that skipped, and their suites that are missing from the results."""
+    needed = {name for tool in native for name in edit_cycle.SUITES[tool]}
+    skipped = {name for name, (outcome, _) in tests.items()
+               if outcome == "skipped" and name.split(".", 1)[0] in STRICT & needed}
+    return sorted(skipped | (needed - {name.split(".", 1)[0] for name in tests}))
 
 
 def main(argv=None):

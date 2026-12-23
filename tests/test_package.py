@@ -70,6 +70,15 @@ class LocalCiTest(unittest.TestCase):
                 local_ci.fetch("lune", self.root)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_a_skip_in_the_suite_of_a_built_executable_is_not_a_pass(self):
+        suites = edit_cycle.SUITES["rbx_query"]
+        tests = {f"{suite}.A.test_one": ["passed", 0.1] for suite in suites}
+        self.assertEqual(local_ci.unproved(tests, {"rbx_query": "path"}), [])
+        self.assertEqual(local_ci.unproved({}, {"rbx_query": "path"}), sorted(suites))
+        tests[f"{suites[0]}.A.test_two"] = ["skipped", 0]
+        self.assertEqual(local_ci.unproved(tests, {"rbx_query": "path"}), [f"{suites[0]}.A.test_two"])
+        self.assertEqual(local_ci.unproved(tests, {}), [], "it was not built, so the skip has a reason")
+
     def test_the_local_run_covers_what_github_runs_on_windows(self):
         workflow = local_ci.ROOT / ".github/workflows/test.yml"
         if not workflow.is_file():
