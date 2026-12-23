@@ -14,7 +14,9 @@ Roblox Studio does not exist for Linux. The bridge runs as a user service, and a
 
 ## macOS is experimental
 
-Nobody has confirmed this version yet on a Mac with Studio open. The Apple Silicon tools were built and signed on another system. Setup starts each one once and goes on without them if macOS refuses. There is no package for Intel. [Install on a Mac](mac.md) lists what still needs a person to check. Please report what you see.
+The Apple Silicon tools were built and signed on another system. When this page was written, the ones in this package had been checked without running them. An earlier build did not start on a Mac: `studioworkflow-tc` asked for the Foundation framework in a folder that macOS does not have, and `play_test` had the same mistake. Both now have the right path. Nobody has confirmed this version with Studio open either.
+
+Setup starts each tool once and goes on without them if macOS refuses. There is no package for Intel. [Install on a Mac](mac.md) lists what still needs a person to check. Please report what you see.
 
 On a Mac the bridge now reads only the files that macOS says were saved. Before, each save cost a look at every file of the place.
 

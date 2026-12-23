@@ -5,7 +5,7 @@ Both setup scripts verify or download the tools of the new version in the checko
 | Package target | 1.8.1 setup |
 | --- | --- |
 | `windows-x64` | [1.8.1](release-1.8.1.md). Require matching SHA-256 pins for the ZIP and all four executables. |
-| `macos-arm64` | 1.8.1, experimental: built and signed on another system, and nobody has run it on a Mac with Studio open yet. Setup starts each tool once and goes on without them if macOS refuses. [Build it on a Mac](mac.md#native-tools) |
+| `macos-arm64` | 1.8.1, experimental: built and signed on another system, and checked without running it on a Mac. Setup starts each tool once and goes on without them if macOS refuses. [Build it on a Mac](mac.md#native-tools) |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
 | `linux-x64` | 1.8.1. Needs glibc 2.28 or newer. [Build it on any system](#build-for-linux) |
 

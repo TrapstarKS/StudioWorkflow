@@ -5,7 +5,7 @@
 See [what 1.8.1 changes](docs/release-1.8.1.md).
 
 - The headless Play, syntax checks and place file queries run on Linux x64.
-- Apple Silicon has an experimental package, not confirmed yet on a Mac with Studio open.
+- Apple Silicon has an experimental package, checked without running it on a Mac.
 - On a Mac the bridge reads only the files that were saved.
 - `studio-fonts` also brings the sun and the moon, without which the default sky was not drawn.
 - A script renamed only in case is one file.
