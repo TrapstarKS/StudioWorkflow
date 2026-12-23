@@ -2,7 +2,7 @@
 
     python tests/local_ci.py --engine --native       build and test the executables of the new version
     python tests/package.py --legal DIR --pin        write their checksums into the checkout, to review and commit
-    python tests/local_ci.py --engine                test that commit completely
+    python tests/local_ci.py --engine                test that commit; an unchanged crate is not built again
     python tests/package.py --legal DIR              the files, in build/release/VERSION/public
 
 DIR holds the reviewed LICENSE and THIRD-PARTY-NOTICES.txt. See CONTRIBUTING.md."""

@@ -1,5 +1,6 @@
 """The local release commands. No compiler, package build or upload."""
 
+import contextlib
 from contextlib import redirect_stdout
 import io
 import json
@@ -61,6 +62,76 @@ class LocalCiTest(unittest.TestCase):
         saved = json.loads((self.root / f"{COMMIT}.json").read_text(encoding="utf-8"))
         self.assertEqual([(step["name"], step["passed"]) for step in saved["steps"]], [("one thing", False)])
         self.assertFalse(saved["passed"])
+
+    def report(self, commit=COMMIT, *, engine=True, fresh=False):
+        with redirect_stdout(io.StringIO()):
+            return local_ci.Report(self.root, commit, "tree", "1.0.0", engine, fresh)
+
+    def quiet(self, call, *arguments):
+        with redirect_stdout(io.StringIO()):
+            return call(*arguments)
+
+    def test_another_run_continues_the_commit_and_drops_only_what_failed(self):
+        first = self.report()
+        for name, code in (("one", 0), ("two", 3)):
+            with redirect_stdout(io.StringIO()), contextlib.suppress(local_ci.Failed), first.step(name) as run:
+                run([os.sys.executable, "-c", f"raise SystemExit({code})"])
+        # Nothing called save(): the run was stopped here.
+        second = self.report()
+        self.assertEqual([step["name"] for step in second.data["steps"]], ["one"])
+        self.assertFalse(second.data["passed"])
+        with redirect_stdout(io.StringIO()), second.step("one"):
+            pass
+        self.assertEqual([step["name"] for step in second.data["steps"]], ["one"])
+        self.assertEqual(self.report(fresh=True).data["steps"], [])
+
+    def test_a_crate_counts_again_only_with_the_same_sources_and_bytes(self):
+        folder = self.root / "release"
+        folder.mkdir()
+        tool = folder / "tool.exe"
+        tool.write_bytes(b"tested")
+        found = {"key": "sources", "commit": COMMIT, "files": {"tool.exe": local_ci.digest(tool)}}
+        self.report().keep("tools", found)
+        for commit in (COMMIT, "b" * 40):  # the same commit, and one that changed something else
+            report = self.report(commit)
+            self.assertEqual(report.data["rust"], {}, "nothing counts before it was compared")
+            self.assertTrue(self.quiet(report.crate, "tools", "sources", folder))
+            self.assertEqual(report.data["files"], found["files"])
+        self.assertFalse(self.quiet(self.report("c" * 40).crate, "tools", "other sources", folder))
+        self.assertFalse(self.quiet(self.report("c" * 40).crate, "core", "sources", folder))
+        self.assertFalse(self.quiet(self.report("c" * 40, fresh=True).crate, "tools", "sources", folder))
+        tool.write_bytes(b"built again")
+        self.assertFalse(self.quiet(self.report("c" * 40).crate, "tools", "sources", folder))
+        tool.unlink()
+        self.assertFalse(self.quiet(self.report("c" * 40).crate, "tools", "sources", folder))
+
+    def test_a_suite_counts_only_for_the_files_it_ran_with(self):
+        first = self.report()
+        first.data["python"] = {"3.11": {"files": {"a.whl": "1"}}, "3.14": {"files": {"a.whl": "2"}}}
+        first.save()
+        second = self.report()
+        second.data["files"] = {"a.whl": "2"}
+        second.suites()
+        self.assertEqual(list(second.data["python"]), ["3.14"])
+        self.assertEqual(self.report("b" * 40).data["python"], {}, "another commit")
+
+    def test_the_sources_of_a_crate_include_what_its_tests_read(self):
+        head = local_ci.git("rev-parse", "HEAD")
+        asked = []
+
+        def git(*arguments, **options):
+            asked.extend(arguments[1:])
+            return "ids"
+
+        with mock.patch.object(local_ci, "git", git), \
+                mock.patch.object(local_ci.subprocess, "run", return_value=mock.Mock(stdout=b"rustc")):
+            keys = {crate: local_ci.sources(head, crate) for crate in ("tools", "core", "tc")}
+        self.assertEqual(asked, [f"{head}:{path}" for path in ("tools", "core", "studioworkflow", "tc", "tests/fixtures")])
+        self.assertTrue(all(keys.values()))
+        for crate, folders in local_ci.INPUTS.items():
+            text = "".join(path.read_text(encoding="utf-8") for path in (local_ci.ROOT / crate / "src").rglob("*.rs"))
+            for outside in re.findall(r'include_(?:str|bytes)!\("(?:\.\./)+([^"]+)"\)', text):
+                self.assertTrue(outside.startswith(folders), f"{crate} reads {outside}")
 
     def test_a_download_with_other_bytes_is_refused(self):
         answer = mock.MagicMock()

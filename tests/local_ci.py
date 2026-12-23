@@ -3,7 +3,8 @@
     python tests/local_ci.py              the public jobs: wheel, tools/, core/ and the suite on both Pythons
     python tests/local_ci.py --engine     also tc/, which needs access to the private engine
 
-The commit is tested in a clean copy, so the working tree can be edited meanwhile. See CONTRIBUTING.md."""
+The commit is tested in a clean copy, so the working tree can be edited meanwhile. Another run continues the result of
+the commit, and a crate tested with the same sources counts while its executables keep their bytes. See CONTRIBUTING.md."""
 
 import argparse
 from collections import Counter
@@ -33,6 +34,8 @@ from studioworkflow import binaries, prebuilt
 WORK = ROOT / "build" / "ci"
 PYTHONS = ("3.11", "3.14")
 CRATES = ("tools", "core")
+# What the tests of a crate read outside its folder, besides the scripts that run them.
+INPUTS = {"tools": (), "core": ("studioworkflow",), "tc": ("tests/fixtures",)}
 # Scripts that build another system's executables here: SCRIPT --profile release OUTPUT. They cannot run here.
 CROSS = {"linux-x64": ["tc/linux/build.py"], "macos-arm64": ["tc/mac/build.py", "--target", "macos-arm64"],
          "macos-x64": ["tc/mac/build.py", "--target", "macos-x64"]}
@@ -51,26 +54,70 @@ class Failed(RuntimeError):
     pass
 
 
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def unchanged(files, folder):
+    """Whether `folder` still has these files with these SHA-256 values."""
+    return bool(files) and all((folder / name).is_file() and digest(folder / name) == value
+                               for name, value in files.items())
+
+
 class Report:
     """What ran, for one commit. package.py reads it and refuses a commit without a complete pass."""
 
-    def __init__(self, folder, commit, tree, version, engine):
+    def __init__(self, folder, commit, tree, version, engine, fresh=False):
         self.path = folder / f"{commit}.json"
         self.logs = folder / commit[:12]
-        shutil.rmtree(self.logs, ignore_errors=True)
-        self.logs.mkdir(parents=True)
-        self.path.unlink(missing_ok=True)
+        self.crates = folder / "crates"
+        self.fresh = fresh
         self.data = {"commit": commit, "tree": tree, "version": version, "target": prebuilt.host_target(),
                      "host": platform.platform(), "engine": engine, "passed": False, "seconds": 0,
-                     "steps": [], "python": {}, "rust": {}, "files": {}, "cross": {}}
-        self.began = time.monotonic()
+                     "steps": [], "python": {}, "rust": {}, "files": {}, "dist": {}, "cross": {}}
+        earlier = None if fresh else self.read(self.path)
+        if earlier and all(earlier.get(name) == self.data[name] for name in ("tree", "version", "target", "host")):
+            self.data.update({name: earlier.get(name, {}) for name in ("python", "dist", "cross")})
+            self.data["steps"] = [step for step in earlier["steps"] if step["passed"]]
+            self.data["engine"] = engine or "tc" in earlier["rust"]
+        else:
+            shutil.rmtree(self.logs, ignore_errors=True)
+        for path in (self.logs, self.crates):
+            path.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def read(path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def crate(self, name, key, folder):
+        """Take over an earlier pass of these sources, if the executables in `folder` are still the tested ones."""
+        found = None if self.fresh else self.read(self.crates / f"{name}-{key[:16]}.json")
+        if not found or found["key"] != key or not unchanged(found["files"], folder):
+            return False
+        self.keep(name, found)
+        print(f"kept          {name}, tested in {found['commit'][:12]}", flush=True)
+        return True
+
+    def keep(self, name, found):
+        self.data["rust"][name] = found
+        self.data["files"].update(found["files"])
+        self.write(self.crates / f"{name}-{found['key'][:16]}.json", found)
+
+    def suites(self):
+        """Forget the suites that ran with another wheel or other executables."""
+        self.data["python"] = {name: found for name, found in self.data["python"].items()
+                               if found["files"] == self.data["files"]}
 
     @contextmanager
     def step(self, name):
         """Its output goes to a log. Only a failure prints it."""
-        log = self.logs / f"{len(self.data['steps']) + 1:02}-{name.replace(' ', '-')}.log"
+        log = self.logs / f"{len(list(self.logs.glob('*.log'))) + 1:02}-{name.replace(' ', '-')}.log"
         started, entry = time.monotonic(), {"name": name, "passed": False}
-        self.data["steps"].append(entry)
+        self.data["steps"] = [step for step in self.data["steps"] if step["name"] != name] + [entry]
         with log.open("w", encoding="utf-8", errors="replace") as stream:
             def run(command, **options):
                 stream.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
@@ -88,14 +135,19 @@ class Report:
                 raise Failed(str(error)) from error
             finally:
                 entry["seconds"] = round(time.monotonic() - started, 1)
-                self.data["seconds"] = round(time.monotonic() - self.began, 1)
+                self.data["seconds"] = round(sum(step["seconds"] for step in self.data["steps"]), 1)
                 stream.flush()
+                self.save()  # a run that is stopped keeps the steps before
                 print(f"{'ok  ' if entry['passed'] else 'FAIL'} {entry['seconds']:6.1f}s {name}", flush=True)
                 if not entry["passed"]:
                     print(log.read_text(encoding="utf-8", errors="replace")[-8000:], flush=True)
 
+    @staticmethod
+    def write(path, data):
+        path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+
     def save(self):
-        self.path.write_text(json.dumps(self.data, indent=1) + "\n", encoding="utf-8")
+        self.write(self.path, self.data)
 
 
 def git(*arguments, cwd=ROOT):
@@ -156,13 +208,27 @@ def program(environment, name):
     return scripts(environment) / binaries.file_name(name)
 
 
+def sources(commit, crate):
+    """Changes with anything that can change the executables of a crate or the result of its tests."""
+    found = hashlib.sha256(git("rev-parse", *(f"{commit}:{path}" for path in (crate, *INPUTS[crate]))).encode())
+    for script in (__file__, edit_cycle.__file__):
+        found.update(Path(script).read_bytes())
+    found.update(os.environ.get("RUSTFLAGS", "").encode())
+    found.update(subprocess.run(["rustc", "-Vv"], cwd=ROOT / crate, capture_output=True, check=True).stdout)
+    return found.hexdigest()
+
+
 def rust(report, crate, source, target, env, names, jobs):
     """The tests and the release build of one crate, and the path of each executable."""
+    built = {name: target / "release" / binaries.file_name(name) for name in names}
+    key = sources(report.data["commit"], crate)
+    if report.crate(crate, key, target / "release"):
+        return built
     manifest = source / crate / "Cargo.toml"
     common = ["--locked", "-j", str(jobs), "--manifest-path", str(manifest), "--target-dir", str(target)]
     options = ["--release", *common]
     with report.step(f"{crate} release build") as run:
-        run(["cargo", "build", *options], cwd=source, env=env)
+        run(["cargo", "build", "--timings", *options], cwd=source, env=env)
     if crate == "tc":
         # Each of its harnesses would optimise the whole engine again. The suite tests the release executables.
         options = ["--profile", "edit", *common]
@@ -172,17 +238,19 @@ def rust(report, crate, source, target, env, names, jobs):
     with report.step(f"{crate} tests") as run:
         with redirect_stdout(run.stream):
             passed, ignored = edit_cycle.run_rust_tests(harnesses, manifest.parent, env, jobs)
-        report.data["rust"][crate] = {"passed": passed, "ignored": ignored}
-    built = {name: target / "release" / binaries.file_name(name) for name in names}
-    for name, path in built.items():
-        report.data["files"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    report.keep(crate, {"passed": passed, "ignored": ignored, "key": key, "commit": report.data["commit"],
+                        "files": {path.name: digest(path) for path in built.values()}})
     return built
 
 
 def suite(report, version, source, dist, env, native, jobs):
     """Install the wheel in a new environment and run every test of the checkout with it."""
     python = interpreter(version)
-    environment = WORK / f"venv-{version if not Path(version).is_file() else 'given'}"
+    version, wanted = version if not Path(version).is_file() else python.parent.name, version
+    if version in report.data["python"]:
+        print(f"kept          python {version}", flush=True)
+        return
+    environment = WORK / f"venv-{version if version == wanted else 'given'}"
     wheel, = dist.glob("*.whl")
     with report.step(f"python {version} install") as run:
         shutil.rmtree(environment, ignore_errors=True)
@@ -190,18 +258,19 @@ def suite(report, version, source, dist, env, native, jobs):
         run([program(environment, "python"), "-I", "-m", "pip", "install", "-q", "--no-index", "--no-deps", wheel])
         run([program(environment, "studioworkflow"), "--version"], cwd=WORK)
         run([program(environment, "python"), "-I", source / "tests" / "check_install.py"], cwd=WORK)
-    version = version if not Path(version).is_file() else python.parent.name
     results = report.logs / f"python-{version}.json"
     with report.step(f"python {version} tests") as run:
         run([program(environment, "python"), "tests/run.py", "-j", jobs, "--slowest", 15, "--report", results,
              "--memory", WORK / f"memory-{version}.json"],
             cwd=source, env=env)
         found = json.loads(results.read_text(encoding="utf-8"))
-        outcomes = Counter(outcome for outcome, _ in found["tests"].values())
-        report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
-                                          "outcomes": dict(outcomes), "skipped": found["skipped"]}
         if left_out := unproved(found["tests"], native):
             raise Failed(f"Tests of a built executable did not run: {', '.join(left_out)}")
+    outcomes = Counter(outcome for outcome, _ in found["tests"].values())
+    report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
+                                      "outcomes": dict(outcomes), "skipped": found["skipped"],
+                                      "files": dict(report.data["files"])}
+    report.save()
 
 
 # Suites of the public executables. With those built, none of their tests has a reason to skip.
@@ -224,6 +293,7 @@ def main(argv=None):
     parser.add_argument("--cross", action="append", default=[], choices=CROSS, metavar="TARGET",
                         help=f"also build, without running, {', '.join(CROSS)}")
     parser.add_argument("--python", action="append", help=f"version or path, repeatable (default {', '.join(PYTHONS)})")
+    parser.add_argument("--fresh", action="store_true", help="run every step again, whatever passed before")
     parser.add_argument("-j", "--jobs", type=int, default=6, help="compiler jobs and tests at the same time")
     args = parser.parse_args(argv)
 
@@ -233,7 +303,7 @@ def main(argv=None):
     if git("status", "--porcelain"):
         print("Uncommitted changes in this checkout are not part of the test.")
     version = tomllib.loads(git("show", f"{commit}:pyproject.toml"))["project"]["version"]
-    report = Report(WORK / "results", commit, git("rev-parse", f"{commit}^{{tree}}"), version, args.engine)
+    report = Report(WORK / "results", commit, git("rev-parse", f"{commit}^{{tree}}"), version, args.engine, args.fresh)
     print(f"Testing {commit[:12]}, version {version}", flush=True)
     source, dist = WORK / "source", WORK / "dist"
     env = {name: value for name, value in os.environ.items()
@@ -242,44 +312,49 @@ def main(argv=None):
     try:
         with report.step("clean copy"):
             clean_copy(commit, source)
-        with report.step("wheel and source archive") as run:
-            shutil.rmtree(dist, ignore_errors=True)
-            builder = WORK / "venv-build"
-            if not program(builder, "pyproject-build").is_file():
-                run([interpreter(PYTHONS[-1]), "-I", "-m", "venv", "--clear", builder])
-                run([program(builder, "python"), "-I", "-m", "pip", "install", "-q", "build==1.3.0", "setuptools==80.9.0"])
-            run([program(builder, "python"), "-I", "-m", "build", "--no-isolation", "--outdir", dist, source])
-            for path in dist.iterdir():
-                report.data["files"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if not unchanged(report.data["dist"], dist):
+            with report.step("wheel and source archive") as run:
+                shutil.rmtree(dist, ignore_errors=True)
+                builder = WORK / "venv-build"
+                if not program(builder, "pyproject-build").is_file():
+                    run([interpreter(PYTHONS[-1]), "-I", "-m", "venv", "--clear", builder])
+                    run([program(builder, "python"), "-I", "-m", "pip", "install", "-q", "build==1.3.0",
+                         "setuptools==80.9.0"])
+                run([program(builder, "python"), "-I", "-m", "build", "--no-isolation", "--outdir", dist, source])
+            report.data["dist"] = {path.name: digest(path) for path in dist.iterdir()}
+        report.data["files"].update(report.data["dist"])
         native = {}
-        for crate in (*CRATES, *(("tc",) if args.engine else ())):
+        for crate in (*CRATES, *(("tc",) if report.data["engine"] else ())):
             names = [name for name, owner in binaries.CRATES.items() if owner == crate]
             native.update(rust(report, crate, source, WORK / "target" / crate, env, names, args.jobs))
         for name, path in native.items():
             env.update(dict.fromkeys(edit_cycle.variables(name), str(path)))
+        report.suites()
         for target in args.cross:
             output = WORK / "cross" / target
+            if unchanged(report.data["cross"].get(target), output):
+                print(f"kept          {target} build", flush=True)
+                continue
             shutil.rmtree(output, ignore_errors=True)
             with report.step(f"{target} build") as run:
                 script, *options = CROSS[target]
                 run([sys.executable, script, "--profile", "release", *options, output], cwd=source,
                     env=dict(env, CARGO_TARGET_DIR=str(WORK / "target" / "cross")))
-            report.data["cross"][target] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                                            for path in sorted(output.iterdir())}
+            report.data["cross"][target] = {path.name: digest(path) for path in sorted(output.iterdir())}
         archive, = dist.glob("*.tar.gz")
         env.update(STUDIOWORKFLOW_TEST_WHEEL=str(next(dist.glob("*.whl"))), STUDIOWORKFLOW_TEST_SDIST=str(archive))
         if os.name == "nt":
             env["PATH"] = str(fetch("lune", WORK / "downloads")) + os.pathsep + env["PATH"]
         for wanted in () if args.native else args.python or PYTHONS:
             suite(report, wanted, source, dist, env, native, args.jobs)
-        report.data["passed"] = not args.native
+        report.data["passed"] = bool(report.data["python"])
     except (Failed, OSError, subprocess.CalledProcessError, ValueError) as error:
         report.data["error"] = str(error)
         print(f"Stopped: {error}", file=sys.stderr)
     report.save()
     for name, found in report.data["python"].items():
         print(f"python {name}: {found['outcomes']}")
-    fine = report.data["passed"] or args.native and "error" not in report.data
+    fine = "error" not in report.data
     print(f"{'PASSED' if fine else 'FAILED'} {commit[:12]} in {report.data['seconds']:.0f}s, "
           f"summary in {report.path}")
     return 0 if fine else 1
