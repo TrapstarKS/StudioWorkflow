@@ -7,6 +7,7 @@ import math
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 
@@ -358,8 +359,8 @@ class SaveClock:
 
 
 class FolderWatch:
-    """Sets `wake` as soon as something under the folders is written. Windows only. Everywhere else, and for
-    a folder that cannot be watched, the timed scan still finds the save."""
+    """Sets `wake` as soon as something under the folders is written. Windows and macOS. Everywhere else, and
+    for a folder that cannot be watched, the timed scan still finds the save."""
 
     HANDLES = 64  # WaitForMultipleObjects takes no more
 
@@ -370,15 +371,29 @@ class FolderWatch:
         self.stopped = threading.Event()
 
     def start(self):
-        if os.name != "nt":
+        mac = sys.platform == "darwin"
+        if os.name != "nt" and not mac:
             return False
         try:
-            self.api = self._load()
+            if mac:
+                from . import mac_events
+                mac_events._services()
+            else:
+                self.api = self._load()
         except (OSError, AttributeError, ImportError):
             return False
         self.active = True
-        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._run_mac if mac else self._run, daemon=True).start()
         return True
+
+    def _run_mac(self):
+        from . import mac_events
+        try:
+            mac_events.watch(self.folders, self.wake, self.stopped)
+        except (OSError, AttributeError, ValueError):
+            pass  # the timed scan takes over
+        finally:
+            self.active = False
 
     @staticmethod
     def _load():
