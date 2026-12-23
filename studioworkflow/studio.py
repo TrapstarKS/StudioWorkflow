@@ -2224,8 +2224,9 @@ def _locate(title, client=None, place_id=None):
     if (not matches and place_id is not None
             and all(_has_other_place(pid, place_id) for pid in windows)):
         return None
-    if matches and client and os.name == "nt":
-        matches = [match for match in matches if match[0] == client[0]]
+    if matches and client:
+        # On macOS _mac_client_window has just found that process gone, so a match is always another Studio.
+        matches = [match for match in matches if match[0] == client[0] and os.name == "nt"]
         if not matches or abs(_started(client[0]) / 1e7 - 11644473600 - client[1]) >= 0.001:
             raise _StudioUnsafe("The window with this title is not the Studio that reported this place. "
                                 "Check other sessions and wait for the plugin to connect.")

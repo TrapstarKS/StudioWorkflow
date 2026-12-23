@@ -4,6 +4,7 @@ The doubles write the same bytes and hand out the same references as the C APIs,
 reference or a Windows-only branch fails here. They cannot show that a real macOS agrees."""
 
 import ctypes
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -62,6 +63,7 @@ class LibProc:
 
     def proc_pidinfo(self, pid, flavor, argument, buffer, size):
         if pid not in self.processes:
+            ctypes.set_errno(errno.ESRCH)
             return 0
         if flavor == 3:
             info = buffer._obj
@@ -428,6 +430,15 @@ class StudioWindows(MacCase):
         self.lib.processes[40] = (APP, 300, {})
         self.trusted.return_value = False
         self.refused(self.CLIENT)
+
+    def test_another_studio_with_the_same_title_never_replaces_one_that_closed(self):
+        del self.lib.processes[40]
+        self.shown[41] = [mac_windows.Window(TITLE, False)]
+        self.assertIn("not the Studio that reported this place", str(self.refused(self.CLIENT)))
+        # The PID in use again by a Studio with this very title.
+        self.lib.processes[40] = (APP, 300, {})
+        del self.lib.processes[41]
+        self.assertIn("not the Studio that reported this place", str(self.refused(self.CLIENT)))
 
     def test_quit_goes_once_to_the_identified_process(self):
         with patch.object(mac_windows, "quit_application", return_value=True) as quit_application:
