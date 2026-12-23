@@ -116,7 +116,6 @@ class LocalCiTest(unittest.TestCase):
         self.assertEqual(self.report("b" * 40).data["python"], {}, "another commit")
 
     def test_the_sources_of_a_crate_include_what_its_tests_read(self):
-        head = local_ci.git("rev-parse", "HEAD")
         asked = []
 
         def git(*arguments, **options):
@@ -125,8 +124,8 @@ class LocalCiTest(unittest.TestCase):
 
         with mock.patch.object(local_ci, "git", git), \
                 mock.patch.object(local_ci.subprocess, "run", return_value=mock.Mock(stdout=b"rustc")):
-            keys = {crate: local_ci.sources(head, crate) for crate in ("tools", "core", "tc")}
-        self.assertEqual(asked, [f"{head}:{path}" for path in ("tools", "core", "studioworkflow", "tc", "tests/fixtures")])
+            keys = {crate: local_ci.sources(COMMIT, crate) for crate in ("tools", "core", "tc")}
+        self.assertEqual(asked, [f"{COMMIT}:{path}" for path in ("tools", "core", "studioworkflow", "tc", "tests/fixtures")])
         self.assertTrue(all(keys.values()))
         for crate, folders in local_ci.INPUTS.items():
             text = "".join(path.read_text(encoding="utf-8") for path in (local_ci.ROOT / crate / "src").rglob("*.rs"))
