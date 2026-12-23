@@ -180,7 +180,7 @@ class Game:
         if (status["state"] in LIVE_STATES or "pid" in status) and not valid_process_record(status):
             raise ToolError("Invalid observer process identity. Check the state file and PID before reconnecting.")
         if status["state"] in LIVE_STATES:
-            if write_target is not None and (os.name == "nt" or sys.platform == "darwin"):
+            if write_target is not None and (os.name == "nt" or sys.platform in ("darwin", "linux")):
                 fields = ("pid", "started", "process_started", "exe", "api_port")
                 if (any(write_target.get(k) != status.get(k) for k in fields)
                         or not process_matches(status, require_identity=True)):
@@ -855,17 +855,15 @@ def process_identity(pid):
     if sys.platform == "darwin":
         from . import mac_process
         return mac_process.process_identity(pid)
+    if sys.platform == "linux":
+        from . import linux
+        return linux.process_identity(pid)
     alive = _pid_state(pid)
     if alive is None:
         return None, None
     if not alive:
         return None
-    if os.name == "nt":
-        return _windows_identity(pid)
-    try:
-        return os.path.basename(os.readlink(f"/proc/{pid}/exe")), None
-    except OSError:
-        return None, None
+    return _windows_identity(pid) if os.name == "nt" else (None, None)
 
 
 # Observer status and legacy leases can record wall time after launch.
@@ -910,7 +908,7 @@ def process_matches(record, *, require_identity=False):
         return not require_identity
     if require_identity and (not exe or not record.get("started") or created > record["started"]):
         return False
-    if require_identity and sys.platform == "darwin" and name != exe:
+    if require_identity and sys.platform in ("darwin", "linux") and name != exe:
         return False
     if isinstance(exe, str) and exe and name and name.lower() != exe.lower():
         return False

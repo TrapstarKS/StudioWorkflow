@@ -1332,8 +1332,11 @@ def _observer_started(record, port):
                 return ticks / 1e7 - 11644473600
         except _StudioUnsafe:
             return None
-    if sys.platform == "darwin":
-        from .mac_process import process_identity
+    if sys.platform in ("darwin", "linux"):
+        if sys.platform == "darwin":
+            from .mac_process import process_identity
+        else:
+            from .linux import process_identity
         name, created = process_identity(pid) or (None, None)
         if name == record.get("exe") == "studioworkflow-tc":
             return created

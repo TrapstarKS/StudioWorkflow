@@ -63,7 +63,7 @@ class ObserverIdentityTests(WorkspaceTest):
             self.assertFalse(mcp.process_matches({"pid": 42, "started": 90}))
             self.assertFalse(mcp.process_matches({"pid": 42, "exe": "other"}))
 
-    def test_windows_and_linux_still_check_liveness_before_querying_the_name(self):
+    def test_windows_checks_liveness_before_the_name_and_linux_reads_both_at_once(self):
         with mock.patch.object(mcp.sys, "platform", "win32"), mock.patch.object(mcp, "os") as system, \
                 mock.patch.object(mcp, "_windows_identity", return_value=("tc.exe", 100)) as windows:
             system.name = "nt"
@@ -71,14 +71,12 @@ class ObserverIdentityTests(WorkspaceTest):
                 self.assertIsNone(mcp.process_identity(42))
                 self.assertEqual(mcp.process_identity(42), ("tc.exe", 100))
                 windows.assert_called_once_with(42)
-        with mock.patch.object(mcp.sys, "platform", "linux"), mock.patch.object(mcp, "os") as system:
-            system.name, system.path = "posix", os.path
-            system.kill.side_effect = [ProcessLookupError(), None, PermissionError()]
-            system.readlink.side_effect = ["/tmp/tc", PermissionError()]
+        with mock.patch.object(mcp.sys, "platform", "linux"), mock.patch.object(mcp, "_pid_state") as probe, \
+                mock.patch("studioworkflow.linux.process_identity", side_effect=[None, ("tc", 100.25)]) as native:
             self.assertIsNone(mcp.process_identity(42))
-            self.assertEqual(mcp.process_identity(42), ("tc", None))
-            self.assertEqual(mcp.process_identity(42), (None, None))
-            self.assertEqual(system.readlink.call_count, 2)
+            self.assertEqual(mcp.process_identity(42), ("tc", 100.25))
+            self.assertEqual(native.call_count, 2)
+            probe.assert_not_called()
 
     def test_unreadable_state_is_not_evidence_of_exit(self):
         with mock.patch.object(Path, "read_text", side_effect=PermissionError()), mock.patch.object(mcp, "spawn") as spawn:
