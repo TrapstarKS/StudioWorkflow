@@ -283,7 +283,7 @@ class LifecycleProgressTest(unittest.TestCase):
 
     def mac_action(self, action, target=None):
         if action == "inspect":
-            return json.dumps([[w.pid, w.token, w.title] for w in self.windows.values()])
+            return [[w.pid, w.token, [w.title], False] for w in self.windows.values()]
         self.assertEqual(action, "quit")
         self.assertEqual(target, self.windows[target.pid])
         self.quit(target)
