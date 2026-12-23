@@ -137,6 +137,12 @@ class WindowsProcesses(unittest.TestCase):
         import ctypes
         kernel = ctypes.WinDLL("kernel32")
         kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+                              creationflags=subprocess.ABOVE_NORMAL_PRIORITY_CLASS) as process:
+            highest = kernel.GetPriorityClass(int(process._handle))  # a job object may hold every process of a run lower
+            process.communicate(b"\n")
+        self.assertIn(highest, (subprocess.ABOVE_NORMAL_PRIORITY_CLASS, subprocess.NORMAL_PRIORITY_CLASS,
+                                subprocess.BELOW_NORMAL_PRIORITY_CLASS, subprocess.IDLE_PRIORITY_CLASS))
         for worker in ([], ["--worker"]):
             with self.subTest(worker=worker), tempfile.TemporaryDirectory() as folder:
                 process = subprocess.Popen([sys.executable, "-m", "studioworkflow.mcp", *worker, "--root", folder], cwd=ROOT,
@@ -146,7 +152,7 @@ class WindowsProcesses(unittest.TestCase):
                     process.stdin.write(INITIALIZE)
                     process.stdin.flush()
                     self.assertEqual(json.loads(process.stdout.readline())["id"], 1)
-                    self.assertEqual(kernel.GetPriorityClass(int(process._handle)), subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+                    self.assertEqual(kernel.GetPriorityClass(int(process._handle)), highest)
                     process.stdin.close()
                     process.wait(30)
 
