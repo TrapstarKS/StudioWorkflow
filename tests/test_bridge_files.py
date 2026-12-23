@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import test_bridge_live as fixtures
 from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge, mcp_health, studio
+from test_bridge_performance import link_directory
 
 FIRST, SECOND, THIRD = (f"ReplicatedStorage/{name}.luau" for name in ("First", "Second", "Third"))
 OLD = 60  # seconds
@@ -567,6 +568,21 @@ class Checkpoint(FilesCase):
         self.assertNotEqual(second["commit"], self.first["commit"])
         self.assertEqual((second["scripts"], (self.copy / FIRST).read_text(), (self.copy / THIRD).exists()),
                          (2, "local fresh = 1\n", False))
+
+    def test_the_first_one_of_a_bridge_does_not_resolve_the_path_of_each_copy(self):
+        with patch.object(Path, "resolve", autospec=True, side_effect=AssertionError):
+            again = self.ws.checkpoint("main", {})
+        self.assertEqual(again["commit"], self.first["commit"])
+
+    def test_a_folder_of_the_copy_that_leads_outside_is_refused(self):
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = (self.copy / FIRST).parent
+        shutil.rmtree(folder)
+        link_directory(folder, outside)
+        self.addCleanup(lambda: folder.unlink() if folder.is_symlink() else os.rmdir(folder))
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            self.ws.checkpoint("main", {})
+        self.assertEqual(list(outside.iterdir()), [])
 
     def test_one_that_failed_is_made_again(self):
         self.post("/changes", scripts=[self.record("local fresh = 1\n", FIRST)])
