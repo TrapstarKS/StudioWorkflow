@@ -62,11 +62,11 @@ class DoctorTest(WorkspaceCase):
         self.assertFalse(configuration["ok"])
         self.assertEqual(configuration["fix"], diagnostics.command(self.base, "init", "--place", "NAME=PLACE_ID"))
         platform = check(result, "platform")
-        if sys.platform in ("darwin", "win32"):
+        if sys.platform in ("darwin", "win32", "linux"):
             self.assertNotIn("fix", platform)
             self.assertEqual(result["next"], configuration["fix"])
         else:
-            # Roblox Studio does not run here: the first step is moving to a computer where it does.
+            # StudioWorkflow does not run here: the first step is moving to a computer where it does.
             self.assertEqual(result["next"], platform["fix"])
         self.assertEqual(sorted(path.name for path in self.base.iterdir()), [])
 
@@ -78,7 +78,10 @@ class DoctorTest(WorkspaceCase):
         self.assertFalse(service["ok"])
         self.assertIn("No bridge is listening", service["detail"])
         self.assertIn(diagnostics.command(self.root, "run"), service["fix"])
-        self.assertIn(diagnostics.command(self.root, "studio-open", "--place", "main"), check(result, "studio")["fix"])
+        if sys.platform == "linux":
+            self.assertTrue(check(result, "studio")["ok"], "no Studio can open here")
+        else:
+            self.assertIn(diagnostics.command(self.root, "studio-open", "--place", "main"), check(result, "studio")["fix"])
         self.assertEqual(result["latency"], {"health_round_trip_ms": None, "heartbeat_age_seconds": {"main": None}})
         opener.assert_not_called()
 

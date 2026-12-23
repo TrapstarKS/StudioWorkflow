@@ -372,6 +372,14 @@ impl Allowance {
     }
 }
 
+/// A Linux server often has no Vulkan driver, and the fix needs no graphics card.
+fn gpu_failure(error: kiu_render::GpuError) -> String {
+    let install = cfg!(target_os = "linux") && error == kiu_render::GpuError::Unavailable;
+    let help = ". No Vulkan driver works here. No graphics card is required: install libvulkan1 and mesa-vulkan-drivers \
+        (Debian, Ubuntu) or vulkan-loader and mesa-vulkan-drivers (Fedora, RHEL)";
+    format!("{error}{}", if install { help } else { "" })
+}
+
 /// Opening the GPU and dressing the avatar come before the images of a picture. Neither uses up their wait.
 fn postponed(until: Instant, spent: Duration, deadline: Instant) -> Instant {
     (until + spent).min(deadline.checked_sub(RESERVE).unwrap_or(deadline)).max(until)
@@ -582,7 +590,7 @@ impl Session {
                     retried = true;
                     continue;
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(gpu_failure(error)),
             };
             let visible = if let (Some(avatar), Source::Play(shared, _, _)) = (&actor, source) {
                 let model = shared.model.read();

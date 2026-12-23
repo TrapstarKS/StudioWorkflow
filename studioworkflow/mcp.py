@@ -194,7 +194,7 @@ class Game:
         if (status["state"] in LIVE_STATES or "pid" in status) and not valid_process_record(status):
             raise ToolError("Invalid observer process identity. Check the state file and PID before reconnecting.")
         if status["state"] in LIVE_STATES:
-            if write_target is not None and (os.name == "nt" or sys.platform == "darwin"):
+            if write_target is not None and (os.name == "nt" or sys.platform in ("darwin", "linux")):
                 fields = ("pid", "started", "process_started", "exe", "api_port")
                 if (any(write_target.get(k) != status.get(k) for k in fields)
                         or not process_matches(status, require_identity=True)):
@@ -290,7 +290,7 @@ class Game:
             if CALLS.gave_up():
                 raise ToolError("StudioMCP request cancelled")
             if not command:
-                raise ToolError(f"Cannot find StudioMCP. {recovery}")
+                raise ToolError(studio_absent() or f"Cannot find StudioMCP. {recovery}")
             proxy = StudioMCP(command, timeout=120)
             CALLS.on_give_up(proxy.close)
             self._studio = proxy.__enter__()
@@ -591,8 +591,9 @@ def tool_setup(target, a):
         result["team_create_observer"] = "ready"
     except ToolError as error:
         result["team_create_observer"] = str(error)
-    result["next"] = ("Call status, then connect to work without Studio. If Roblox Studio is running, restart it once so "
-                      "the StudioWorkflow plugin loads (it syncs while Studio has the place open).")
+    if not studio_absent():
+        result["next"] = ("Call status, then connect to work without Studio. If Roblox Studio is running, restart it once "
+                          "so the StudioWorkflow plugin loads (it syncs while Studio has the place open).")
     return result
 
 
@@ -882,17 +883,15 @@ def process_identity(pid):
     if sys.platform == "darwin":
         from . import mac_process
         return mac_process.process_identity(pid)
+    if sys.platform == "linux":
+        from . import linux
+        return linux.process_identity(pid)
     alive = _pid_state(pid)
     if alive is None:
         return None, None
     if not alive:
         return None
-    if os.name == "nt":
-        return _windows_identity(pid)
-    try:
-        return os.path.basename(os.readlink(f"/proc/{pid}/exe")), None
-    except OSError:
-        return None, None
+    return _windows_identity(pid) if os.name == "nt" else (None, None)
 
 
 # Observer status and legacy leases can record wall time after launch.
@@ -937,7 +936,7 @@ def process_matches(record, *, require_identity=False):
         return not require_identity
     if require_identity and (not exe or not record.get("started") or created > record["started"]):
         return False
-    if require_identity and sys.platform == "darwin" and name != exe:
+    if require_identity and sys.platform in ("darwin", "linux") and name != exe:
         return False
     if isinstance(exe, str) and exe and name and name.lower() != exe.lower():
         return False
@@ -1154,6 +1153,8 @@ def pause(delays, deadline, spent=0.0):
 
 
 def observer_binary():
+    if studio_absent():  # The observer signs in with the session that Studio keeps on the same computer.
+        raise ToolError(f"The Team Create observer needs Studio signed in on this computer. {studio_absent()}")
     try:
         return binaries.cargo_binary("studioworkflow-tc", REPOSITORY, shutil.which)
     except RuntimeError as error:
@@ -4083,6 +4084,14 @@ def require_studio(proxy, game):
         raise ToolError("StudioMCP disconnected. Check Studio and refresh studio_tools before trying again.")
 
 
+def studio_absent():
+    """Why no Studio can open here, or None where one could."""
+    if sys.platform != "linux":
+        return None
+    from . import linux
+    return linux.NO_STUDIO
+
+
 def tool_studio_tools(game, a):
     with mcp_route.studio_turn(game):
         tools = game.studio_tools(refresh=True)
@@ -4094,7 +4103,8 @@ def tool_studio_tools(game, a):
                 return {"tools": [tool]}
         raise ToolError("Studio does not advertise this tool. Refresh studio_tools with names_only.")
     if not tools:
-        return {"tools": [], "note": "Studio is not running or not connected to StudioMCP. Use studio(action=open) first."}
+        return {"tools": [], "note": studio_absent() or
+                "Studio is not running or not connected to StudioMCP. Use studio(action=open) first."}
     if a.get("names_only"):
         return {"tools": [t["name"] for t in tools]}
     return {"tools": [{"name": t["name"], "description": (t.get("description") or "")[:300],
@@ -4449,7 +4459,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
         if name in tools:
             break
     else:
-        raise ToolError(f"Studio has no tool {name!r}. Available: {', '.join(tools) or 'none (open Studio first)'}")
+        raise ToolError(not tools and studio_absent() or
+                        f"Studio has no tool {name!r}. Available: {', '.join(tools) or 'none (open Studio first)'}")
     properties, required = studio_session.schema(tools[name])
     plugin_action = studio_session.policy(tools[name])
     selectors = studio_session.MODEL_FIELDS & arguments.keys()

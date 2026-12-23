@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import stat
 import sys
 import tempfile
@@ -23,6 +24,8 @@ def sha(data):
 PE = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86" + bytes(16) + b"\x02\0\x0b\x02"
 ARM = b"\xcf\xfa\xed\xfe\x0c\0\0\x01" + bytes(4) + b"\x02" + bytes(19)
 INTEL = ARM[:4] + b"\x07" + ARM[5:]
+ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\0\x3e\0" + bytes(44)
+ARM_ELF = ELF[:18] + b"\xb7\0" + ELF[20:]
 
 
 class PrebuiltTest(unittest.TestCase):
@@ -44,7 +47,7 @@ class PrebuiltTest(unittest.TestCase):
     def bundle(self, target="windows-x64", *, header=None, extra=(), omit=None, link=None, core=False):
         self.host.return_value = target
         if header is None:
-            header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL}[target]
+            header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL, "linux-x64": ELF}[target]
         release = prebuilt.Manifest(prebuilt.__version__, target, "", None)
         names = release.names + (prebuilt.tool_names(target, prebuilt.OPTIONAL) if core else ())
         hashes = {}
@@ -487,7 +490,8 @@ class PrebuiltTest(unittest.TestCase):
     def test_invalid_members_and_wrong_architecture(self):
         for options in (dict(omit="play_test.exe"), dict(link="play_test.exe"),
                         dict(extra=["PLAY_TEST.EXE"]), dict(header=b""), dict(header=ARM),
-                        dict(target="macos-arm64", header=INTEL), dict(target="macos-x64", header=ARM)):
+                        dict(target="macos-arm64", header=INTEL), dict(target="macos-x64", header=ARM),
+                        dict(target="linux-x64", header=PE), dict(target="linux-x64", header=ARM_ELF)):
             with self.subTest(options=options):
                 release = self.bundle(**options)
                 with self.assertRaises(ValueError):
@@ -587,7 +591,14 @@ class TargetTest(unittest.TestCase):
     def test_architecture_is_part_of_target(self):
         for system, machine, target in (("win32", "AMD64", "windows-x64"), ("win32", "ARM64", None),
                                         ("darwin", "arm64", "macos-arm64"), ("darwin", "x86_64", "macos-x64"),
-                                        ("linux", "x86_64", None)):
+                                        ("linux", "x86_64", "linux-x64"), ("linux", "aarch64", None)):
             with self.subTest(machine=machine, system=system), mock.patch.object(sys, "platform", system), \
+                    mock.patch.object(platform, "libc_ver", return_value=("glibc", "2.39")), \
                     mock.patch.object(prebuilt, "_machine", return_value=machine.lower()):
                 self.assertEqual(prebuilt.host_target(), target)
+
+    def test_linux_without_glibc_has_no_package(self):
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(prebuilt, "_machine", return_value="x86_64"), \
+                mock.patch.object(platform, "libc_ver", return_value=("", "")):
+            self.assertIsNone(prebuilt.host_target())

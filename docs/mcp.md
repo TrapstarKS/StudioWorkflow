@@ -25,7 +25,7 @@ Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md`, w
 
 | Setting | Value |
 | --- | --- |
-| Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS |
+| Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS and Linux |
 | Argument list | `["-m","studioworkflow.mcp"]`, or `["-m","studioworkflow.mcp","--tools","short"]` for [the short list](#the-short-list) |
 | Environment | `STUDIOWORKFLOW_ROOT` set to the absolute game folder or projects catalog |
 
@@ -486,7 +486,7 @@ For a preview, call MCP `update` with `{"binaries":true}`. Omit `confirm` and `r
 
 After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. The CLI equivalent is `studioworkflow update --binaries --confirm`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs every tool of the package. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
 
-On Windows and macOS, when the only blocker is the [workspace Play copy](#workspace-specific-play-binary), this authorization can replace it with the verified package executable. Confirm permission to replace that copy first. The installer checks for active Play processes, stages the replacement, keeps a verified `.bak` for changed bytes and rechecks selection and hashes. Look for `replaced[].backup`, `previous_sha256` and `sha256`. An identical verified copy can yield an empty replacement list.
+When the only blocker is the [workspace Play copy](#workspace-specific-play-binary), this authorization can replace it with the verified package executable. Confirm permission to replace that copy first. The installer checks for active Play processes, stages the replacement, keeps a verified `.bak` for changed bytes and rechecks selection and hashes. Look for `replaced[].backup`, `previous_sha256` and `sha256`. An identical verified copy can yield an empty replacement list.
 
 For `binary_in_use`, let jobs and idle workers exit and check permissions. For `binary_shadowed`, review effective paths and overrides. For `binary_update_failed` verify the package and destination before proceeding. If verification after replacement fails, restoration is attempted only while the files remain safe to replace. For `binary_rollback_failed`, preserve the backup and inspect both hashes before manual recovery. Never overwrite another user's executable or an active process.
 

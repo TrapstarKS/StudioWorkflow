@@ -22,7 +22,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 
-from . import bridge_ports
+from . import bridge_ports, linux
 from .bridge import Workspace, atomic_write, lock_file, read_text
 from .bridge_ports import bind_failure, preflight, windows_port
 from .config import CONFIG_NAME, read_config, validate_config, validate_places
@@ -87,6 +87,9 @@ def plugin_directory():
             raise ValueError("LOCALAPPDATA is unavailable; provide --plugins-dir")
         settings = Path(local_data) / "Roblox/GlobalSettings_13.xml"
         fallback = Path(local_data) / "Roblox/Plugins"
+    elif sys.platform == "linux":
+        # No Studio reads this folder. It keeps the port and Place ID of each installation apart, as on other systems.
+        return linux.data_directory() / "plugins"
     else:
         raise ValueError("Studio plugin discovery supports macOS and Windows; provide --plugins-dir")
     if settings.exists():
@@ -589,7 +592,9 @@ def _startup_path(workspace):
         return Path.home() / "Library/LaunchAgents" / f"local.studioworkflow.{identity}.plist"
     if sys.platform == "win32":
         return _windows_startup_folder() / f"StudioWorkflow-{identity}.vbs"
-    raise ValueError("Login startup supports macOS and Windows")
+    if sys.platform == "linux":
+        return linux.unit_path(identity)
+    raise ValueError("Login startup supports Windows, macOS and Linux")
 
 
 def _vbs_string(value):
@@ -626,6 +631,9 @@ def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive
             "StandardOutPath": str(workspace.state / "launcher.log"),
             "StandardErrorPath": str(workspace.state / "launcher-error.log"),
         }).decode("utf-8")
+    if sys.platform == "linux":
+        return linux.unit_source(workspace.root, arguments, {
+            "PYTHONPATH": str(python_path or PACKAGE_ROOT.parent), "PYTHONUNBUFFERED": "1"})
     command = subprocess.list2cmdline(arguments)
     return ("Set shell = CreateObject(\"WScript.Shell\")\n"
             f"shell.CurrentDirectory = {_vbs_string(workspace.root)}\n"
@@ -671,6 +679,8 @@ def _launcher_module(workspace, record, text):
         venv = Path(executable).parent.parent
         if venv.name == ".venv" and Path(executable).parent.name.lower() == "scripts":
             paths.extend([venv.parent, venv / "Lib/site-packages"])
+        elif venv.name == ".venv" and sys.platform == "linux":
+            paths.extend([venv.parent, *venv.glob("lib/python3.*/site-packages")])
         for module in paths:
             if not module.is_absolute():
                 continue
@@ -787,11 +797,17 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
                 time.sleep(delay)
             if loaded.returncode:
                 raise subprocess.CalledProcessError(loaded.returncode, "launchctl bootstrap")
+        elif sys.platform == "linux":
+            if not before_launch:
+                _stop_supervisor(workspace)
+            linux.activate(destination, fresh=expected[destination] is None)
         else:
             subprocess.run(["wscript.exe", "//B", str(destination)], check=True, timeout=10)
         if after_launch:
             after_launch()
     _write_transaction(changes, after=activate, expected=expected)
+    if sys.platform == "linux":
+        linux.outlive_logout()
     return destination
 
 
@@ -811,6 +827,8 @@ def remove_startup(workspace):
         service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
         if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
             subprocess.run(["launchctl", "bootout", service], check=True)
+    elif sys.platform == "linux":
+        linux.deactivate(destination)
     destination.unlink(missing_ok=True)
     for name in ("startup", "startup_platform", "startup_sha256"):
         record.pop(name, None)
@@ -1073,6 +1091,19 @@ def _supervisor_running(workspace):
         except BlockingIOError:
             return True
     return False
+
+
+def _stop_supervisor(workspace, timeout=50):
+    """A service that finds another supervisor running exits at once and stays stopped."""
+    from .supervisor import request_stop
+    if not _supervisor_running(workspace):
+        return
+    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+    deadline = time.monotonic() + timeout
+    while _supervisor_running(workspace):
+        if time.monotonic() >= deadline:
+            raise ValueError("The running bridge did not stop. Run studioworkflow stop, then init --startup again")
+        time.sleep(0.2)
 
 
 def _start_direct(workspace):

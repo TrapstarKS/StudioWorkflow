@@ -39,6 +39,8 @@ class Loading(unittest.TestCase):
         run = python("-c", "import sys, studioworkflow.mcp; print(*sys.modules, sep='\\n')")
         loaded = set(run.stdout.split())
         self.assertIn("studioworkflow.mcp", loaded, run.stderr[-2000:])
+        if sys.platform == "linux":  # there uuid.py of Python 3.11 and 3.12 imports it
+            loaded.discard("platform")
         self.assertFalse(loaded & {"argparse", "gettext", "zipfile", "platform", "plistlib", "logging",
                                    "concurrent.futures", "importlib.metadata"})
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -284,6 +285,27 @@ class SnapshotWriteTest(WorkspaceCase):
         with self.workspace.connect() as connection:
             base = connection.execute("SELECT source FROM file_bases WHERE path=?", (self.path,)).fetchone()[0]
         self.assertEqual(base, "return 1\n")
+
+    def test_a_file_taken_away_as_soon_as_it_appears_was_written(self):
+        target, replace, taken = self.workspace.state / "request.json", os.replace, []
+
+        def take(temporary, path):
+            replace(temporary, path)
+            taken.append((read_text(path), stat.S_IMODE(path.stat().st_mode)))
+            path.unlink()
+        with patch("studioworkflow.bridge.os.replace", side_effect=take):
+            atomic_write(target, "{}")
+        (text, mode), = taken
+        self.assertEqual(text, "{}")
+        if os.name != "nt":
+            self.assertEqual(mode, 0o600)
+
+    def test_a_mirror_file_stays_read_only(self):
+        target = self.workspace.state / "mirror.luau"
+        for text in ("return 1\n", "return 2\n"):
+            atomic_write(target, text, mode=0o444)
+            self.assertEqual((read_text(target), target.stat().st_mode & 0o222), (text, 0))
+        target.chmod(0o600)
 
     def test_names_that_one_file_system_may_equate_are_applied_in_order(self):
         records = [self.record("return 1\n", "Folder/i.luau"), self.record("return 2\n", "Folder/ı.luau")]

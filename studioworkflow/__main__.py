@@ -552,7 +552,9 @@ def ask_key(root):
 
 def initialize(args):
     from .config import read_config
-    from .installation import configure, install_startup, parse_places
+    from . import linux
+    from .installation import _start_direct as start_direct, configure, install_startup, parse_places
+    from .playtest import play_binary
 
     if not shutil.which("git"):
         raise ValueError("Install Git before setup; it is required for conflict merges and checkpoints")
@@ -596,10 +598,25 @@ def initialize(args):
     else:
         result["api_key"] = {"ok": False, "problem": "No Open Cloud key configured (only needed for packages, "
                              "studio-close/publish and servers-restart)"}
-    if args.startup:
+    if args.startup and sys.platform == "linux" and not linux.service_available():
+        start_direct(workspace)
+        result["startup"], result["startup_note"] = None, linux.NO_SERVICE
+    elif args.startup:
         result["startup"] = str(install_startup(workspace))
+        if sys.platform == "linux" and (note := linux.service_note()):
+            result["startup_note"] = note
     else:
         result["next"] = "Start or restart studioworkflow run, reopen Studio, then run doctor"
+    if sys.platform == "linux":
+        result.update(restart_studio_required=False, studio=linux.NO_STUDIO, next=(
+            "Connect the MCP server" if args.startup
+            else "Start or restart studioworkflow run, or connect the MCP server"))
+        try:
+            play_binary()
+        except (OSError, RuntimeError, ValueError):
+            result["play_test"] = "Not installed. See Native tools in docs/setup.md."
+        if problem := linux.vulkan_problem():
+            result["pictures"] = problem
     return result
 
 
@@ -760,7 +777,8 @@ def workspace_command(args, resources, read_only, waiting):
     if args.command == "uninstall":
         from .installation import uninstall
         uninstall(workspace)
-        return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved. Reopen Studio to unload the plugin."}
+        return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved."
+                + ("" if sys.platform == "linux" else " Reopen Studio to unload the plugin.")}
     if args.command == "status":
         from . import edit_owner, mcp, observer_save
         result = workspace.status(args.place)

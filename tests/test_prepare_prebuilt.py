@@ -16,9 +16,9 @@ import zipfile
 from studioworkflow import binaries, prebuilt
 
 if __package__:
-    from .test_prebuilt import ARM, INTEL, PE, sha
+    from .test_prebuilt import ARM, ELF, INTEL, PE, sha
 else:
-    from test_prebuilt import ARM, INTEL, PE, sha
+    from test_prebuilt import ARM, ELF, INTEL, PE, sha
 
 SPEC = importlib.util.spec_from_file_location("prepare_prebuilt", Path(__file__).with_name("prepare_prebuilt.py"))
 pack = importlib.util.module_from_spec(SPEC)
@@ -102,7 +102,7 @@ class PreparePrebuiltTest(unittest.TestCase):
 
     def inputs(self, target="windows-x64"):
         self.host.return_value = target
-        header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL}[target]
+        header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL, "linux-x64": ELF}[target]
         release = prebuilt.Manifest(prebuilt.__version__, target, "", None)
         source = Path(tempfile.mkdtemp(prefix="Cópias ", dir=self.root))
         for name in reversed(release.names):
@@ -114,7 +114,7 @@ class PreparePrebuiltTest(unittest.TestCase):
 
     def test_every_target_round_trips_through_selected_and_install(self):
         pins = prebuilt.RELEASES.copy()
-        for target in ("windows-x64", "macos-arm64", "macos-x64"):
+        for target in ("windows-x64", "macos-arm64", "macos-x64", "linux-x64"):
             with self.subTest(target=target):
                 args = self.inputs(target)
                 source, output = args["source"], args["output"]
@@ -151,7 +151,7 @@ class PreparePrebuiltTest(unittest.TestCase):
                     self.assertEqual({p.name for p in folder.iterdir()}, set(release.names))
                     for name in release.names:
                         self.assertEqual(prebuilt.installed(name).read_bytes(), (source / name).read_bytes())
-                        if os.name != "nt" and target.startswith("macos-"):
+                        if os.name != "nt" and target != "windows-x64":
                             self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o755)
 
     def test_the_core_enters_the_package_only_when_supplied_with_its_exact_name(self):

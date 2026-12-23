@@ -261,6 +261,11 @@ def open_place(workspace, place, *, progress=None):
         owner = _opening_session(workspace, place)
         if owner and owner.ready:
             return {"place": place, "place_id": place_id, "pids": [], "state": "already_open", **owner.public()}
+        if platform.system() == "Linux" and not plugin_connected(workspace, place):
+            from .linux import NO_STUDIO
+            return {"place": place, "place_id": place_id, "state": "failed", "code": "studio_unavailable",
+                    "phase": "open", "message": NO_STUDIO, "retryable": False,
+                    "action": "Use play_test, or Studio on another computer."}
         cached = _cached_title(workspace, place_id)
         title = place_window_title(workspace, place_id)
         pids = studio_pids(place_id, title)
@@ -1390,8 +1395,11 @@ def _observer_started(record, port):
                 return ticks / 1e7 - 11644473600
         except _StudioUnsafe:
             return None
-    if sys.platform == "darwin":
-        from .mac_process import process_identity
+    if sys.platform in ("darwin", "linux"):
+        if sys.platform == "darwin":
+            from .mac_process import process_identity
+        else:
+            from .linux import process_identity
         name, created = process_identity(pid) or (None, None)
         if name == record.get("exe") == "studioworkflow-tc" and bridge_ports._owner(port).get("pid") == pid:
             return created

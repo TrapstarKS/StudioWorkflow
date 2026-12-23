@@ -28,6 +28,8 @@ class Checkout(unittest.TestCase):
 
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # The lookup is the same on every system. Linux refuses the observer before it.
+        self.enterContext(mock.patch.object(mcp, "studio_absent", return_value=None))
         self.installed = self.enterContext(mock.patch.object(binaries.prebuilt, "installed", return_value=None))
         self.enterContext(mock.patch.object(binaries.prebuilt, "host_target", return_value=None))
         self.enterContext(mock.patch.object(mcp.subprocess, "Popen", side_effect=AssertionError("unexpected process")))
