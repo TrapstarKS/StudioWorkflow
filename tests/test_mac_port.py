@@ -567,8 +567,11 @@ class StudioWindows(MacCase):
             self.assertEqual(studio.studio_pids(77, TITLE), [])  # its own bridge says that it has another place
         self.launched[40] = APP + " -protocolString roblox-studio:1+placeId:77"
         self.assertEqual(studio.studio_pids(77, TITLE), [40])
-        del self.lib.processes[40]
-        self.assertEqual(studio.studio_pids(77, TITLE), [])
+
+    def test_a_studio_that_closed_during_the_lookup_stops_nothing(self):
+        self.trusted.return_value = False
+        with patch.object(studio, "_mac_commands", return_value={99: APP}):
+            self.assertEqual(studio.studio_pids(77, TITLE), [])
 
     def test_the_menu_saves_only_the_identified_place(self):
         with patch.object(mac_windows, "press_menu_item", return_value=True) as press:
