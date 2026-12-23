@@ -171,7 +171,9 @@ class Processes(MacCase):
     def test_a_studio_of_another_user_is_not_this_users(self):
         self.lib.others = {41: 502}
         self.assertEqual(mac_process.studio_pids(), [40])
-        self.assertEqual(mac_process.process_identity(41), (None, None))
+        for answer, identity in ((PermissionError, (None, None)), (ProcessLookupError, None)):
+            with patch.object(mac_process.os, "kill", side_effect=answer):
+                self.assertEqual(mac_process.process_identity(41), identity)
         with patch.object(mac_process, "owner", return_value=None):  # not told: it may be this user's
             self.assertEqual(mac_process.studio_pids(), [40, 41])
 
