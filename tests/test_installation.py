@@ -528,6 +528,18 @@ class InstallationTests(unittest.TestCase):
                             installation.install_startup(workspace)
                 self.assertEqual(commands.count("bootstrap"), tried)
 
+    def test_launchd_tries_again_only_while_a_bridge_has_no_supervisor(self):
+        from studioworkflow import __main__ as cli
+        workspace, _ = self.configure()
+        for service, supervised, locked, expected in (
+                ("local.studioworkflow.x", False, True, True), ("local.studioworkflow.x", True, True, False),
+                ("local.studioworkflow.x", False, False, False), ("0", False, True, False)):
+            with self.subTest(service=service, supervised=supervised, locked=locked), \
+                    patch.dict(os.environ, {"XPC_SERVICE_NAME": service}), \
+                    patch.object(installation, "_supervisor_running", return_value=supervised), \
+                    patch.object(bridge_ports, "bridge_locked", return_value=locked):
+                self.assertIs(cli._left_by_a_crash(workspace), expected)
+
     def test_macos_launcher_of_an_older_version_is_recognized_and_asks_for_an_update(self):
         workspace, _ = self.configure()
         older = partial(installation._launcher_source, keep_alive=True)
