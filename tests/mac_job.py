@@ -311,6 +311,8 @@ def main(argv=None):
             stage = waiting.pop(0)
             print(f"::group::{stage.name}", flush=True)
             result = run(stage, OUTPUT, len(results) + 1)
+            if args.only and result.state == "skipped":  # Asked for by name, it has to run.
+                result.state = "failed"
             results.append(result)
             print(text(result.log)[-200_000:])
             print("::endgroup::")

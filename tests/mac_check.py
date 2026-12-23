@@ -9,6 +9,7 @@ Studio to save it. Results go to build/mac-check.json, without personal paths.""
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import tempfile
 import time
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
+import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -370,6 +372,25 @@ def offline(check, folder):
     return checked
 
 
+def fonts(folder):
+    """Play draws text with the fonts of Studio. A Mac without Studio, as in a CI, gets them for this check alone."""
+    apps = [base / "RobloxStudio.app" for base in (Path("/Applications"), Path.home() / "Applications")]
+    if os.environ.get("KIUSTUDIO_STUDIO_DIR") or sys.platform == "darwin" and any(app.exists() for app in apps):
+        return "of the installed Studio"
+    from studioworkflow import studio_fonts
+    deadline = time.monotonic() + 60
+    url, digest, size, unpacked = studio_fonts.available(deadline)
+    with tempfile.TemporaryFile() as data:
+        studio_fonts._download(url, data, size, deadline)
+        data.seek(0)
+        if hashlib.file_digest(data, lambda: hashlib.md5(usedforsecurity=False)).hexdigest() != digest:
+            raise RuntimeError("the fonts do not match the sum Roblox lists")
+        with zipfile.ZipFile(data) as bundle:
+            count = studio_fonts._extract(bundle, folder / "studio/content/fonts", unpacked)
+    os.environ["KIUSTUDIO_STUDIO_DIR"] = str(folder / "studio")
+    return f"{count} files from Roblox"
+
+
 def metal():
     device = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal").MTLCreateSystemDefaultDevice
     device.argtypes, device.restype = [], ctypes.c_void_p
@@ -389,18 +410,20 @@ def play(check, folder, picture=True):
     # A failed Play exits with 1 and still reports.
     report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "20", "--steps", steps,
                                        timeout=90, codes=(0, 1)))
+    shots = (report.get("visual") or {}).get("captures") or []
+    kept = check.options.output.with_suffix(".png")  # somebody has to look at it: colors do not tell a right picture
+    if picture and shots and shots[0].get("path"):
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(shots[0]["path"], kept)
     if report.get("ok") is not True:
-        raise RuntimeError("the Play failed: " + json.dumps(report)[:1500])
+        why = {key: report[key] for key in ("summary", "error", "asset_note", "asset_summary") if key in report}
+        raise RuntimeError("the Play failed: " + json.dumps({**why, **report})[:1500])
     if not picture:
         return {"seconds": round(time.monotonic() - begun, 1)}
     if "mac-check 42" not in Path(report["log"]).read_text(encoding="utf-8"):
         raise RuntimeError("the script of the place did not print")
-    shots = (report.get("visual") or {}).get("captures") or []
     if len(shots) != 1:
         raise RuntimeError(f"expected one picture, found {len(shots)}")
-    kept = check.options.output.with_suffix(".png")  # somebody has to look at it: colors do not tell a right picture
-    kept.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(shots[0]["path"], kept)
     width, height, color = pixels(kept)
     if missing(color):
         raise RuntimeError("the picture does not show " + ", ".join(missing(color)))
@@ -439,7 +462,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=ROOT / "build/mac-check.json",
                         help="the report. The picture of the Play goes beside it, as .png")
     parser.add_argument("--tools", action="store_true", help="every native tool has to be installed and work: "
-                        "a skipped check of them is a failure")
+                        "a skipped check of them is a failure. Without Studio, its fonts come from Roblox for the picture")
     options = parser.parse_args(argv)
     if (options.workspace is None) != (options.place is None):
         parser.error("give --workspace and --place together")
@@ -451,6 +474,8 @@ def main(argv=None):
         check.step("macOS modules against the system", unit_tests, check, "test_mac_native")
         check.step("macOS paths with doubles", unit_tests, check, "test_mac_port")
         before = len(check.steps)
+        if options.tools:
+            check.step("fonts for the picture", fonts, folder)
         check.step("signatures of the native tools", signatures, check)
         check.step("offline tools", offline, check, folder)
         check.step("Play without a picture", play, check, folder, False)
