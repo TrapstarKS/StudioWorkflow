@@ -2620,12 +2620,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     result[name]["reason"] += f". Last plugin transport error reported {_span(since)} ago: {code}"
         return result
 
-    def status(self, place: str | None = None, *, compact: bool = False) -> dict:
+    def status(self, place: str | None = None, *, compact: bool = False, launches: float = 2) -> dict:
+        """`launches`: how old, in seconds, the list of open Studio programs may be."""
         with self.connect() as connection:
             result = self._status(connection, place, compact=compact)
         if not compact and any(item["state"] == "offline" for item in result.values()):
             from .studio import launch_ages
-            ages = launch_ages()
+            ages = launch_ages(launches)
             for name, item in result.items():
                 age = ages.get(str(self.config["places"][name]["place_id"]))
                 if item["state"] == "offline" and age is not None:
@@ -3727,7 +3728,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 if str(self.root / "studio" / place / "Files" / name) not in fingerprints}
 
     def write_sync_status(self):
-        report = self.status()
+        report = self.status(launches=REPORT_LAUNCH_SECONDS)
         for entry in report.values():
             entry.pop("heartbeat_age_seconds", None)
         destination = self.root / "studio/sync-status.json"
@@ -4279,6 +4280,8 @@ CONSOLE_TEXT_LIMIT = 4000
 CONSOLE_KEEP = 5000  # newest lines kept per place
 CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit copy
 FULL_SCAN_SECONDS = 30
+WATCHED_FULL_SCAN_SECONDS = 120  # the watch names each change, and says when it lost one
+REPORT_LAUNCH_SECONDS = 15
 IDLE_TICK_SECONDS = 10
 SCAN_PAUSE_SECONDS = 0.25
 REPORT_DELAY_SECONDS = 3
@@ -4303,6 +4306,10 @@ def next_scan_at(now, timeout, due):
     """`due` is when the next save is ready. One already in the past was missed by a scan that failed, so it
     waits for the shortest pause instead of repeating that scan without rest."""
     return min(now + timeout, due if due > now else now + SCAN_PAUSE_SECONDS)
+
+
+def full_scan_due(now, last, watching):
+    return now - last >= (WATCHED_FULL_SCAN_SECONDS if watching else FULL_SCAN_SECONDS)
 
 
 def report_due(now, last, changed, save_due):
@@ -4402,7 +4409,7 @@ def serve(workspace: Workspace):
         checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
         last_checkpoint = 0
-        last_full_scan = 0
+        last_full_scan = -math.inf
         last_report = 0
         live = False
         while True:
@@ -4420,9 +4427,9 @@ def serve(workspace: Workspace):
                 changed = workspace.archive_local_changes(fingerprints)
                 saves.tick(changed, time.monotonic(), workspace.unread_files(changed, fingerprints))
                 workspace.deliver_deferred()
-                # Hashing every script each second takes about a CPU core on large games. Changed and
-                # unfinished files are scanned every tick, everything every 30 s while Studio is connected.
-                if live and time.monotonic() - last_full_scan >= FULL_SCAN_SECONDS:
+                # Changed and unfinished files are scanned every tick. Looking at every script takes 0.3 s on a
+                # large game, so everything is scanned seldom, and only while Studio is connected.
+                if live and full_scan_due(time.monotonic(), last_full_scan, watch.active):
                     workspace.quiet_scan = None  # the next look goes over every file too
                     settling = workspace.auto_sync()
                     last_full_scan = time.monotonic()
@@ -4443,7 +4450,7 @@ def serve(workspace: Workspace):
             except Exception as error:
                 print("Maintenance: " + str(error), file=sys.stderr, flush=True)
             if not live:
-                last_full_scan = 0  # full scan as soon as Studio reconnects
+                last_full_scan = -math.inf  # full scan as soon as Studio reconnects
             now = time.monotonic()
             earliest_scan = now + scan_pause(now - started)
             tick = 1 if watch.active else UNWATCHED_TICK_SECONDS

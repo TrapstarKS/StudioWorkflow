@@ -12,10 +12,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_bridge_live as fixtures
-from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge, mcp_health
+from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge, mcp_health, studio
 
 FIRST, SECOND, THIRD = (f"ReplicatedStorage/{name}.luau" for name in ("First", "Second", "Third"))
 OLD = 60  # seconds
@@ -471,6 +471,32 @@ class Report(unittest.TestCase):
         self.assertFalse(bridge.report_due(100, 99.5, set(), never))
         self.assertFalse(bridge.report_due(100, 98.5, {1}, 100.3))
         self.assertTrue(bridge.report_due(100, 97, {1}, 100.3))
+
+    def test_everything_is_looked_at_seldom_while_the_watch_names_each_change(self):
+        for watching, seconds in ((False, 30), (True, 120)):
+            self.assertFalse(bridge.full_scan_due(500 + seconds - 1, 500, watching))
+            self.assertTrue(bridge.full_scan_due(500 + seconds, 500, watching))
+
+
+class IdleReport(FilesCase):
+    launch_ages = staticmethod(studio.launch_ages)  # the fixture replaces it
+
+    def test_the_programs_of_the_pc_are_not_listed_for_each_report(self):
+        self.ws.config["places"]["closed"] = {"place_id": 2}
+        clock = Mock(return_value=1000.0)
+        self.enterContext(patch.object(studio, "time", Mock(monotonic=clock)))
+        self.enterContext(patch.object(studio, "launch_ages", self.launch_ages))
+        self.enterContext(patch.object(studio, "_launches", (-float("inf"), {})))
+        listed = self.enterContext(patch.object(studio, "_launch_ages", return_value={"2": 40}))
+        self.assertEqual(self.ws.status()["closed"]["plugin_no_contact_seconds"], 40)
+        for clock.return_value in range(1001, 1015):
+            self.ws.write_sync_status()
+        self.assertEqual(listed.call_count, 1)
+        self.ws.status()  # somebody asked
+        self.assertEqual(listed.call_count, 2)
+        clock.return_value = 1014 + bridge.REPORT_LAUNCH_SECONDS
+        self.ws.write_sync_status()
+        self.assertEqual(listed.call_count, 3)
 
 
 class Checkpoint(FilesCase):
