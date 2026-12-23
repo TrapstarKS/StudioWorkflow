@@ -136,7 +136,7 @@ To build `tc/` with a local engine checkout, keep a Cargo configuration outside 
 `python tests/local_ci.py` tests one commit the way GitHub does, on this machine:
 
 1. It copies the commit to `build/ci`, without the changes of the working tree, so you can keep editing.
-2. It builds the wheel and the source archive, then `tools/` and `core/` in release mode, and runs their tests. `--engine` adds `tc/`.
+2. It builds the wheel and the source archive, then `tools/` and `core/` in release mode, and runs their tests. `--engine` adds `tc/`, whose own tests use the `edit` profile.
 3. It installs that wheel for Python 3.11 and 3.14, compares it with the checkout and runs the whole suite on each with the built executables. The suites of a public executable may not skip. On Windows it downloads the pinned official Python and Lune builds it does not find.
 4. It writes `build/ci/results/<commit>.json` with the steps, counts, skips and the SHA-256 of every file it built.
 

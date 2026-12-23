@@ -159,9 +159,13 @@ def program(environment, name):
 def rust(report, crate, source, target, env, names, jobs):
     """The tests and the release build of one crate, and the path of each executable."""
     manifest = source / crate / "Cargo.toml"
-    options = ["--release", "--locked", "-j", str(jobs), "--manifest-path", str(manifest), "--target-dir", str(target)]
+    common = ["--locked", "-j", str(jobs), "--manifest-path", str(manifest), "--target-dir", str(target)]
+    options = ["--release", *common]
     with report.step(f"{crate} release build") as run:
         run(["cargo", "build", *options], cwd=source, env=env)
+    if crate == "tc":
+        # Each of its harnesses would optimise the whole engine again. The suite tests the release executables.
+        options = ["--profile", "edit", *common]
     with report.step(f"{crate} tests build") as run:
         run(["cargo", "test", "--no-run", *options], cwd=source, env=env)
         harnesses = edit_cycle.compile_tests(["cargo", "test", "--no-run", *options], env)
