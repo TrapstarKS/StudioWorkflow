@@ -364,6 +364,7 @@ def main(argv=None):
     parser.add_argument("--repeat", type=int, default=1, help="run each selected test this many times")
     parser.add_argument("--slowest", type=int, default=0, metavar="N", help="show the N slowest tests")
     parser.add_argument("--report", type=Path, help="write the result of every test to this JSON file")
+    parser.add_argument("--memory", type=Path, help="keep times and what each test touches here, not in build/")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.worker:
@@ -376,7 +377,7 @@ def main(argv=None):
         parser.error("choose --changed or names")
 
     began = monotonic()
-    tree, memory = impact.Tree(), impact.Memory()
+    tree, memory = impact.Tree(), impact.Memory(args.memory)
     folder = Path(tempfile.mkdtemp(prefix="swt")).resolve()
     run = Run(max(1, args.jobs), folder, memory, repeat=args.repeat)
     try:

@@ -27,8 +27,7 @@ class SuiteListTest(unittest.TestCase):
         tests = SCRIPT.parent
         needed = {path.stem for path in tests.glob("test_*.py") if skips.search(path.read_text(encoding="utf-8"))}
         self.assertIn("test_core_supervisor", needed)
-        workflow = (tests.parent / ".github/workflows/test.yml").read_text(encoding="utf-8")
-        self.assertEqual(set(re.findall(r'"(test_\w+)\.py"', workflow)), needed)
+        # check_native.py refuses skips in these, on GitHub and in local_ci.py.
         self.assertEqual({suite for name in ("luau_check", "rbx_query", "sw_core") for suite in edit.SUITES[name]}, needed)
 
 

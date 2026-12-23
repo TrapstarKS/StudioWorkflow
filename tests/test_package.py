@@ -1,0 +1,154 @@
+"""The local release commands. No compiler, package build or upload."""
+
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+import edit_cycle
+import local_ci
+import package
+from studioworkflow import prebuilt
+
+COMMIT = "a" * 40
+
+
+class LocalCiTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments],
+                              cwd=self.root / "repo", check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_the_copy_has_the_commit_and_nothing_of_the_working_tree(self):
+        repo, copy = self.root / "repo", self.root / "copy"
+        repo.mkdir()
+        self.git("init", "-q")
+        (repo / "kept.txt").write_text("one")
+        self.git("add", ".")
+        self.git("commit", "-qm", "one")
+        first = self.git("rev-parse", "HEAD")
+        (repo / "new.txt").write_text("two")
+        self.git("add", ".")
+        self.git("commit", "-qm", "two")
+        second = self.git("rev-parse", "HEAD")
+        (repo / "kept.txt").write_text("edited")
+        with mock.patch.object(local_ci, "ROOT", repo):
+            local_ci.clean_copy(second, copy)
+            self.assertEqual((copy / "kept.txt").read_text(), "one")
+            dated = (copy / "kept.txt").stat().st_mtime_ns
+            (copy / "left over.txt").write_text("from the last run")
+            local_ci.clean_copy(first, copy)
+        self.assertEqual({path.name for path in copy.iterdir()}, {".git", "kept.txt"})
+        self.assertEqual((copy / "kept.txt").stat().st_mtime_ns, dated, "Cargo would build it again")
+
+    def test_a_failed_step_shows_its_log_and_is_kept(self):
+        report = local_ci.Report(self.root, COMMIT, "tree", "1.0.0", False)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(local_ci.Failed, "code 3"):
+            with report.step("one thing") as run:
+                run([os.sys.executable, "-c", "print('the reason'); raise SystemExit(3)"])
+        report.save()
+        self.assertIn("the reason", output.getvalue())
+        saved = json.loads((self.root / f"{COMMIT}.json").read_text(encoding="utf-8"))
+        self.assertEqual([(step["name"], step["passed"]) for step in saved["steps"]], [("one thing", False)])
+        self.assertFalse(saved["passed"])
+
+    def test_a_download_with_other_bytes_is_refused(self):
+        answer = mock.MagicMock()
+        answer.__enter__.return_value.read.return_value = b"other"
+        with mock.patch.object(local_ci.urllib.request, "urlopen", return_value=answer):
+            with self.assertRaisesRegex(local_ci.Failed, "Unexpected bytes"):
+                local_ci.fetch("lune", self.root)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_the_local_run_covers_what_github_runs_on_windows(self):
+        workflow = local_ci.ROOT / ".github/workflows/test.yml"
+        if not workflow.is_file():
+            self.skipTest("the workflow is not in the source archive")
+        text = workflow.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(re.search(r"python: (\[.*\])", text)[1]), list(local_ci.PYTHONS))
+        self.assertEqual(re.search(r"crate: \[(.*)\]", text)[1].split(", "), list(local_ci.CRATES))
+        for command in ("tests/run.py", "tests/check_install.py", "tests/check_native.py", "studioworkflow --version"):
+            self.assertIn(command, text)
+        self.assertEqual(local_ci.STRICT, {suite for name in ("luau_check", "rbx_query", "sw_core")
+                                           for suite in edit_cycle.SUITES[name]})
+
+
+class PackageTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.object(local_ci, "WORK", self.root))
+        (self.root / "results").mkdir()
+        self.report = {"commit": COMMIT, "passed": True, "engine": True, "steps": [{"name": "x", "passed": True}],
+                       "python": {"3.11": {}, "3.14": {}}, "version": "9.8.7"}
+
+    def tested(self, **changes):
+        path = self.root / "results" / f"{COMMIT}.json"
+        path.write_text(json.dumps({**self.report, **changes}), encoding="utf-8")
+        return package.tested(COMMIT)
+
+    def test_only_a_complete_pass_of_the_same_commit_can_be_packaged(self):
+        with self.assertRaisesRegex(package.Refused, "never tested"):
+            package.tested(COMMIT)
+        self.assertEqual(self.tested()["version"], "9.8.7")
+        for changes, reason in (({"passed": False}, "did not pass"), ({"commit": "b" * 40}, "did not pass"),
+                                ({"steps": [{"name": "x", "passed": False}]}, "did not pass"),
+                                ({"engine": False}, "without tc/"), ({"python": {"3.14": {}}}, "Python 3.11")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(package.Refused, reason):
+                self.tested(**changes)
+
+    def test_only_the_tested_bytes_are_collected(self):
+        built = self.root / "built"
+        built.mkdir()
+        (built / "tool").write_bytes(b"tested")
+        files = {"tool": package.digest(built / "tool")}
+        package.collect(files, [built, self.root / "missing"], self.root / "one")
+        self.assertEqual((self.root / "one/tool").read_bytes(), b"tested")
+        (built / "tool").write_bytes(b"built again")
+        with self.assertRaisesRegex(package.Refused, "changed after its test"):
+            package.collect(files, [built], self.root / "two")
+        (built / "tool").unlink()
+        with self.assertRaisesRegex(package.Refused, "Expected one tool"):
+            package.collect(files, [built], self.root / "three")
+
+    def test_new_checksums_enter_the_module_once_and_are_read_back(self):
+        def manifest(target, value):
+            return prebuilt.Manifest("9.8.7", target, value * 64,
+                                     dict.fromkeys(prebuilt.tool_names(target), value * 64))
+
+        before = package.PINS.read_text(encoding="utf-8")
+        first = package.pinned(before, [manifest("windows-x64", "1"), manifest("linux-x64", "2")])
+        wanted = [manifest("windows-x64", "3"), manifest("linux-x64", "2"), manifest("macos-arm64", "4")]
+        text = package.pinned(first, wanted)
+        self.assertEqual(package.pinned(text, wanted).count("LINUX_987 = "), 1)
+        module = types.ModuleType("studioworkflow.again")
+        module.__package__ = "studioworkflow"
+        with mock.patch.dict(package.sys.modules, {module.__name__: module}):
+            exec(compile(text, "again", "exec"), module.__dict__)
+        self.assertEqual(len(module.RELEASES), len(prebuilt.RELEASES) + 3)
+        for item in wanted:
+            found = module.RELEASES["9.8.7", item.target]
+            self.assertEqual((found.sha256, found.files), (item.sha256, item.files))
+        self.assertLessEqual(max(map(len, text.splitlines())), max(120, *map(len, before.splitlines())))
+
+    def test_a_dirty_checkout_or_an_untested_commit_makes_no_package(self):
+        for status in (" M file", ""):
+            with self.subTest(status=status), mock.patch.object(local_ci, "git", side_effect=[status, COMMIT]), \
+                    mock.patch.object(package, "build") as build, redirect_stdout(io.StringIO()), \
+                    mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                package.main(["--legal", str(self.root)])
+            self.assertEqual(stopped.exception.code, 1)
+            build.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
