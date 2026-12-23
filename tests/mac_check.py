@@ -170,6 +170,19 @@ def until(condition, seconds, message):
     raise RuntimeError(message)
 
 
+def children(pid):
+    listing = subprocess.run(["/usr/bin/pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=10)
+    return [int(line) for line in listing.stdout.split()]
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def login_service(check, folder):
     """Install the LaunchAgent, let launchd restart it after a crash, check that stop holds, then remove it."""
     mac_only()
@@ -193,13 +206,17 @@ def login_service(check, folder):
         first = service_pid()
         if not first:
             raise RuntimeError("launchd does not show the process of the service")
+        orphans = children(first)
+        if not orphans:
+            raise RuntimeError("the supervisor shows no bridge process")
         begun = time.monotonic()
         os.kill(first, signal.SIGKILL)
-        until(lambda: service_pid() not in (None, first), 30, "launchd did not restart a crashed supervisor")
+        until(lambda: not any(running(pid) for pid in orphans), 15, "the bridge outlived its supervisor")
+        until(lambda: service_pid() not in (None, first) and children(service_pid()) and health(game), 45,
+              "launchd did not start a new supervisor and bridge after a crash")
         timings["restart_after_crash"] = round(time.monotonic() - begun, 1)
-        until(lambda: health(game), 30, "the bridge did not answer after the restart")
         check.workflow(game, "stop")
-        until(lambda: not service_pid(), 25, "stop did not end the service")
+        until(lambda: not service_pid() and not health(game), 25, "stop did not end the service")
         time.sleep(12)  # launchd waits 10 s between starts
         if service_pid():
             raise RuntimeError("launchd started the service again after a stop")
