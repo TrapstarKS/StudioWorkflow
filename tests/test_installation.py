@@ -50,6 +50,16 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         ask.assert_not_called()
 
+    def test_setup_asks_nothing_when_its_input_is_the_null_device(self):
+        self.configure()
+        port = json.loads((self.root / "studio-workflow.json").read_text())["port"] + 1
+        for root, code, words in ((self.root, 0, str(port)), (self.directory / "new", 1, "needs --place")):
+            with self.subTest(root=root.name), open(os.devnull) as nothing, patch("sys.stdin", nothing), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as problem:
+                self.assertEqual(main(["--root", str(root), "init", "--port", str(port), "--plugins-dir",
+                                       str(self.plugins)]), code)
+            self.assertIn(words, output.getvalue() + problem.getvalue())
+
     def test_plugin_state_detects_an_outdated_plugin_and_update_refreshes_it(self):
         self.configure()
         self.assertEqual(installation.plugin_state(self.root)["current"], True)
