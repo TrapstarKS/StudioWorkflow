@@ -29,6 +29,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 BUDGET_SECONDS = 290
+PICTURE_FILES = {"content-fonts.zip": "content/fonts", "content-textures3.zip": "PlatformContent/pc/textures"}
 PLACE = """<roblox version="4">
   <Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
     <Item class="Part" referent="B"><Properties><string name="Name">Floor</string><bool name="Anchored">true</bool>
@@ -372,22 +373,36 @@ def offline(check, folder):
     return checked
 
 
-def fonts(folder):
-    """Play draws text with the fonts of Studio. A Mac without Studio, as in a CI, gets them for this check alone."""
+def studio_files(folder):
+    """The fonts, the sky and the surfaces of a picture are files of Studio. A Mac without it, as in a CI, gets them from
+    Roblox for this check alone."""
     apps = [base / "RobloxStudio.app" for base in (Path("/Applications"), Path.home() / "Applications")]
     if os.environ.get("KIUSTUDIO_STUDIO_DIR") or sys.platform == "darwin" and any(app.exists() for app in apps):
         return "of the installed Studio"
     from studioworkflow import studio_fonts
-    deadline = time.monotonic() + 60
-    url, digest, size, unpacked = studio_fonts.available(deadline)
-    with tempfile.TemporaryFile() as data:
-        studio_fonts._download(url, data, size, deadline)
-        data.seek(0)
-        if hashlib.file_digest(data, lambda: hashlib.md5(usedforsecurity=False)).hexdigest() != digest:
-            raise RuntimeError("the fonts do not match the sum Roblox lists")
-        with zipfile.ZipFile(data) as bundle:
-            count = studio_fonts._extract(bundle, folder / "studio/content/fonts", unpacked)
-    os.environ["KIUSTUDIO_STUDIO_DIR"] = str(folder / "studio")
+    root, deadline, count = (folder / "studio").resolve(), time.monotonic() + 60, 0
+    version = json.loads(studio_fonts._text(studio_fonts.CURRENT, 65536, deadline))["clientVersionUpload"]
+    address = f"{studio_fonts.FILES}/{version}-"
+    listed = studio_fonts._text(address + "rbxPkgManifest.txt", 1024 * 1024, deadline).splitlines()
+    for package, place in PICTURE_FILES.items():
+        digest, size = listed[listed.index(package) + 1:][:2]
+        with tempfile.TemporaryFile() as data:
+            studio_fonts._download(address + package, data, int(size), deadline)
+            data.seek(0)
+            if hashlib.file_digest(data, lambda: hashlib.md5(usedforsecurity=False)).hexdigest() != digest.lower():
+                raise RuntimeError(f"{package} does not match the sum Roblox lists")
+            with zipfile.ZipFile(data) as bundle:
+                for item in bundle.infolist():
+                    name = item.orig_filename.replace("\\", "/")
+                    if name.endswith("/"):
+                        continue
+                    path = (root / place / name).resolve()
+                    if not path.is_relative_to(root):
+                        raise RuntimeError(f"unsafe file in {package}")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(bundle.read(item))
+                    count += 1
+    os.environ["KIUSTUDIO_STUDIO_DIR"] = str(root)
     return f"{count} files from Roblox"
 
 
@@ -462,7 +477,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=ROOT / "build/mac-check.json",
                         help="the report. The picture of the Play goes beside it, as .png")
     parser.add_argument("--tools", action="store_true", help="every native tool has to be installed and work: "
-                        "a skipped check of them is a failure. Without Studio, its fonts come from Roblox for the picture")
+                        "a skipped check of them is a failure. Without Studio, its fonts and sky come from Roblox for the picture")
     options = parser.parse_args(argv)
     if (options.workspace is None) != (options.place is None):
         parser.error("give --workspace and --place together")
@@ -475,7 +490,7 @@ def main(argv=None):
         check.step("macOS paths with doubles", unit_tests, check, "test_mac_port")
         before = len(check.steps)
         if options.tools:
-            check.step("fonts for the picture", fonts, folder)
+            check.step("files of Studio for the picture", studio_files, folder)
         check.step("signatures of the native tools", signatures, check)
         check.step("offline tools", offline, check, folder)
         check.step("Play without a picture", play, check, folder, False)
