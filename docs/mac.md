@@ -99,7 +99,8 @@ No automatic machine has Roblox Studio with an account, or a person to answer ma
 4. **Two Studio windows.** Closing one place leaves the other open.
 5. **Login.** After a restart of the Mac, `doctor` finds the bridge without any command.
 6. **Headless Play.** With the native tools installed, the check passes "Play with a picture", and the picture looks right.
-7. **Downloaded tools.** macOS starts them with no warning about an unknown developer.
+7. **Game assets.** A Play with `asset_auth: "studio"` finds the account signed in to Studio and shows the images of a disposable place that has some.
+8. **Downloaded tools.** macOS starts them with no warning about an unknown developer.
 
 Send `build/mac-check.json` with the macOS version and the processor in an [issue](https://github.com/TrapstarKS/StudioWorkflow/issues), whether it passed or not.
 
