@@ -2,7 +2,7 @@
 
 Roblox scripts as local files, kept in sync with Roblox Studio.
 
-[Install](#install) · [Setup and configuration](docs/setup.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[Install](#install) · [Setup and configuration](docs/setup.md) · [Install on a Mac](docs/mac.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 StudioWorkflow mirrors observed scripts as local `.luau` files. Its Python bridge works with either the Studio plugin or the [Team Create observer](docs/mcp.md#team-create-observer). **With Studio closed, the observer already joins Team Create and exchanges edits directly.** It uses the signed-in Studio account. Automatic sync can send eligible files when the bridge has a fresh Edit inventory.
 
