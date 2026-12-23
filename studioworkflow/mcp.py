@@ -1551,7 +1551,7 @@ def connect_locked(game, a):
         place_id = game.place_id(place)
         # A launch hint can veto a new join. It cannot select a session or replace an observer.
         try:
-            title = studio._cached_title(game, place_id) if os.name == "nt" else None
+            title = studio._cached_title(game, place_id) if os.name == "nt" or sys.platform == "darwin" else None
             possible_studio = studio.studio_pids(place_id, title)
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             raise ToolError("Cannot verify Studio for this place. " + edit_owner.WAIT) from error

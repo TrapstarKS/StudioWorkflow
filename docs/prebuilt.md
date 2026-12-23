@@ -5,7 +5,7 @@ Both setup scripts verify or download the tools of the new version in the checko
 | Package target | 1.7.2 setup |
 | --- | --- |
 | `windows-x64` | [1.7.2 for Windows x64](release-1.7.2.md). Require matching SHA-256 pins for the ZIP and all four executables. |
-| `macos-arm64` | Local qualification only. No published pin or native validation yet |
+| `macos-arm64` | Local qualification only, with [one command on a Mac](mac.md#native-tools). No published pin yet |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
 | `linux-x64` | No published pin yet. Needs glibc 2.28 or newer. [Build it on any system](#build-for-linux) |
 

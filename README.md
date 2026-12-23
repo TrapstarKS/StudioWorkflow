@@ -2,7 +2,7 @@
 
 Roblox scripts as local files, kept in sync with Roblox Studio.
 
-[Install](#install) · [Setup and configuration](docs/setup.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[Install](#install) · [Setup and configuration](docs/setup.md) · [Install on a Mac](docs/mac.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 StudioWorkflow mirrors observed scripts as local `.luau` files. Its Python bridge works with either the Studio plugin or the [Team Create observer](docs/mcp.md#team-create-observer). **With Studio closed, the observer already joins Team Create and exchanges edits directly.** It uses the signed-in Studio account. Automatic sync can send eligible files when the bridge has a fresh Edit inventory.
 
@@ -130,7 +130,7 @@ Start with `status` for your place. Use `{"mode":"health"}` where supported or C
 
 If the owner opens or closes this place, [follow the verified session](docs/studio.md#work-alongside-the-owner). [Automatic recovery](docs/studio.md#after-a-manual-close) requires a verified handoff and proof that the identified Studio process exited. A possible conflict with any place in the same universe stops the observer even on the first rejoin. During Play or uncertainty, preserve queues and holds, label cached reads and work outside the mirror. After a handoff or Play, require matching identity, place, session, epoch and a new complete Edit inventory. Never take over, force a disconnect or rejoin on heartbeat loss.
 
-On Windows, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` allows 20 seconds of uncertainty across join attempts. After `studio_unidentified` (exit 5), retry once Studio opens a place or closes and the previous owner has fully exited. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
+On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` allows 20 seconds of uncertainty across join attempts. After `studio_unidentified` (exit 5), retry once Studio opens a place or closes and the previous owner has fully exited. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
 
 Read and edit the files under `studio/<alias>/Files/` with any tool. With automatic sync and a ready Edit inventory, the bridge normally sends a saved file about a second and a half later. Changes from Studio arrive in the same files.
 

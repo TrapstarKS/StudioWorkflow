@@ -62,7 +62,7 @@ Both scripts verify or download the native tools inside the setup venv before pi
 | Host | What to expect |
 | --- | --- |
 | Windows x64 | For 1.7.2 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet. |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet: see [Install on a Mac](mac.md). |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 | Linux x64 | Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). No pin yet. See [Linux](#linux). |
 
@@ -122,7 +122,7 @@ Setup reports encoder status on stderr. In MCP, inspect `status.encoder` from th
 
 1. `STUDIOWORKFLOW_FFMPEG` in the process environment. An unusable override, even an empty one, returns `invalid_override` and ends the search. Unset it to allow the next sources.
 2. Workspace `video.ffmpeg`. The resolved executable must be named `ffmpeg.exe` on Windows or `ffmpeg` elsewhere. An unusable path sets `video_ffmpeg: "ignored"` and permits PATH discovery. Malformed configuration can also fail workspace validation.
-3. Trusted absolute PATH directories. If the search fails, expect `invalid_config` after an ignored workspace setting or `missing` otherwise.
+3. Trusted absolute PATH directories. On macOS also `/opt/homebrew/bin`, `/usr/local/bin` and `/opt/local/bin`, because apps start with a short PATH. If the search fails, expect `invalid_config` after an ignored workspace setting or `missing` otherwise.
 
 Check `source` even with `status: "found"`. Discovery leaves `libx264` null. Codec verification runs only for a requested recording.
 
@@ -335,4 +335,4 @@ studioworkflow --root GAME_FOLDER uninstall
 
 `uninstall` removes the Studio plugin and the login startup that this installation owns. It keeps your source, configuration, key and history, and the skill and instruction block in the game folder: delete those marked entries yourself if you no longer want them. Files that were modified or that it does not own are left alone. You can run `init` in the same folder again later.
 
-`stop` asks a running supervisor to exit. It does not remove login startup, which may start it again, and it does not stop a `serve` process you launched yourself.
+`stop` asks a running supervisor to exit. It does not remove login startup, which starts it again at the next login, and it does not stop a `serve` process you launched yourself.

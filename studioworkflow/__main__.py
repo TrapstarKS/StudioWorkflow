@@ -7,6 +7,7 @@ import getpass
 from http.client import RemoteDisconnected
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -758,16 +759,19 @@ def workspace_command(args, resources, read_only, waiting):
             workspace = open_index(False)
     if args.command == "serve":
         from .bridge import serve
+        from .supervisor import end_with_supervisor
+        end_with_supervisor()
         serve(workspace)
         return
     if args.command == "run":
         from .supervisor import run
-        run(workspace)
+        if run(workspace) is False and _left_by_a_crash(workspace):
+            raise SystemExit(75)  # launchd tries again, and takes over once that bridge ends
         return
     if args.command == "stop":
         from .supervisor import request_stop
         request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
-        return {"stop_requested": True, "note": "Use uninstall to remove login startup; a configured service manager may restart the server"}
+        return {"stop_requested": True, "note": "Use uninstall to remove login startup; it starts the server again at the next login"}
     if args.command == "uninstall":
         from .installation import uninstall
         uninstall(workspace)
@@ -888,6 +892,14 @@ def workspace_command(args, resources, read_only, waiting):
     if getattr(args, "path", None) is not None:
         return method(args.place, args.path)
     return method(args.place)
+
+
+def _left_by_a_crash(workspace):
+    """Started by launchd, and the bridge that already runs has no supervisor."""
+    from .bridge_ports import bridge_locked
+    from .installation import _supervisor_running
+    return (os.environ.get("XPC_SERVICE_NAME", "").startswith("local.studioworkflow.")
+            and not _supervisor_running(workspace) and bridge_locked(workspace))
 
 
 def main(argv=None):

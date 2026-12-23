@@ -617,13 +617,17 @@ def _vbs_string(value):
     return " & ".join(fragments)
 
 
-def _launcher_source(workspace, *, python_path=None, executable=None):
+# launchd restarts a supervisor that crashed. One that a stop request ended stays ended until the next login.
+MAC_KEEP_ALIVE = {"SuccessfulExit": False}
+
+
+def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive=MAC_KEEP_ALIVE):
     arguments = [executable or sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
     if sys.platform == "darwin":
         return plistlib.dumps({
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
             "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
-            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,
+            "RunAtLoad": True, "KeepAlive": keep_alive, "ThrottleInterval": 10,
             "EnvironmentVariables": {"PYTHONPATH": module_environment()["PYTHONPATH"], "PYTHONUNBUFFERED": "1"},
             "StandardOutPath": str(workspace.state / "launcher.log"),
             "StandardErrorPath": str(workspace.state / "launcher-error.log"),
@@ -663,7 +667,8 @@ def _verified_launcher(path, record):
 def _launcher_module(workspace, record, text):
     # Match generated launchers byte for byte without evaluating VBScript or importing their modules.
     if sys.platform == "darwin":
-        if text == _launcher_source(workspace):
+        # Up to 1.7.2 KeepAlive was simply true.
+        if text in (_launcher_source(workspace), _launcher_source(workspace, keep_alive=True)):
             return PACKAGE_ROOT.parent
         return None
     for executable in {sys.executable, record.get("python_executable")}:
@@ -785,7 +790,14 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
                 while (subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
                        and time.monotonic() < deadline):
                     time.sleep(0.2)
-            subprocess.run(["launchctl", "bootstrap", domain, str(destination)], check=True)
+            for delay in (0.5, 2, None):
+                loaded = subprocess.run(["launchctl", "bootstrap", domain, str(destination)])
+                # 5 and 37: launchd is still removing the previous copy of this service.
+                if loaded.returncode not in (5, 37) or delay is None:
+                    break
+                time.sleep(delay)
+            if loaded.returncode:
+                raise subprocess.CalledProcessError(loaded.returncode, "launchctl bootstrap")
         elif sys.platform == "linux":
             if not before_launch:
                 _stop_supervisor(workspace)

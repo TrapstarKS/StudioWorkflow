@@ -27,6 +27,7 @@ from .installation import module_environment
 
 
 MAX_LOG_BYTES = 5_000_000
+SUPERVISOR_PID = "STUDIOWORKFLOW_SUPERVISOR_PID"
 RESTART_DELAY = 5
 POLL_INTERVAL = 0.5
 CHILD_WAIT = 8
@@ -385,7 +386,8 @@ def _run_python(workspace, *, stopped=None):
                 launched_at = datetime.now(timezone.utc).timestamp()
                 launched = time.monotonic()
                 try:
-                    child = subprocess.Popen(command, cwd=workspace.root, env=module_environment(),
+                    child = subprocess.Popen(command, cwd=workspace.root,
+                                             env={**module_environment(), SUPERVISOR_PID: str(os.getpid())},
                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              start_new_session=os.name != "nt", creationflags=creation_flags)
                 except OSError as error:
@@ -438,8 +440,26 @@ def _run_python(workspace, *, stopped=None):
     return True
 
 
+def end_with_supervisor():
+    """POSIX, where a bridge has its own session. If its supervisor is killed, the bridge would keep its lock with
+    nobody reading its output, and no login service could take over. So it ends, as a stop would end it."""
+    parent = os.environ.pop(SUPERVISOR_PID, "")
+    if os.name == "nt" or not parent.isdigit():
+        return
+
+    def watch():
+        while os.getppid() == int(parent):
+            time.sleep(1)
+        if os.getpgrp() == os.getpid():
+            os.killpg(os.getpid(), signal.SIGTERM)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=watch, daemon=True, name="supervisor watch").start()
+
+
 def _serve_fallback(root):
     from .bridge import Workspace, serve
+    end_with_supervisor()
 
     class FallbackWorkspace(Workspace):
         def _status(self, connection, place=None, *, compact=False):

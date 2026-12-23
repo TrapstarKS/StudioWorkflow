@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 import uuid
@@ -50,6 +51,9 @@ class InvalidState(ValueError):
 
 @lru_cache(maxsize=4)
 def _owner_started(pid):
+    if sys.platform == "darwin":
+        from .mac_process import process_identity
+        return (process_identity(pid) or (None, None))[1]
     if os.name == "nt":
         from .studio import _win32
         api = _win32()

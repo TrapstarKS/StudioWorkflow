@@ -1,5 +1,6 @@
 import hashlib
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import io
 import json
 import os
@@ -470,15 +471,20 @@ class InstallationTests(unittest.TestCase):
 
     def test_macos_startup_uses_module_and_clone_environment(self):
         workspace, plugin = self.configure()
+        def launchctl(arguments, **options):
+            return SimpleNamespace(returncode=0 if arguments[1] == "bootstrap" else 1)
+
         with patch.object(installation.sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.directory), \
                 patch.object(installation.os, "getuid", return_value=501, create=True), \
-                patch.object(installation.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as execute:
+                patch.object(installation.subprocess, "run", side_effect=launchctl) as execute:
             path = installation.install_startup(workspace)
             definition = plistlib.loads(path.read_bytes())
             self.assertEqual(definition["ProgramArguments"], [installation.sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"])
             self.assertEqual(definition["WorkingDirectory"], str(self.root))
             self.assertIn(str(self.resources.parent), definition["EnvironmentVariables"]["PYTHONPATH"])
             self.assertEqual(execute.call_args.args[0][:2], ["launchctl", "bootstrap"])
+            # A crash restarts the supervisor. A stop request ends it with exit code 0 and must hold.
+            self.assertEqual((definition["RunAtLoad"], definition["KeepAlive"]), (True, {"SuccessfulExit": False}))
             installation.remove_startup(workspace)
             self.assertFalse(path.exists())
         self.assertTrue(plugin.exists())
@@ -498,6 +504,60 @@ class InstallationTests(unittest.TestCase):
                 patch.object(installation.time, "sleep"):
             installation.install_startup(workspace)
         self.assertEqual(commands, ["print", "bootout", "print", "print", "bootstrap"])
+
+    def test_macos_bootstrap_is_repeated_only_while_launchd_removes_the_old_service(self):
+        workspace, _ = self.configure()
+        for codes, tried, installed in (([125], 1, False), ([5, 5, 5], 3, False), ([5, 37, 0], 3, True)):
+            with self.subTest(codes=codes):
+                answers = iter(codes)
+                commands = []
+
+                def launchctl(arguments, **options):
+                    commands.append(arguments[1])
+                    return SimpleNamespace(returncode=next(answers) if arguments[1] == "bootstrap" else 1)
+
+                with patch.object(installation.sys, "platform", "darwin"), \
+                        patch.object(Path, "home", return_value=self.directory), \
+                        patch.object(installation.os, "getuid", return_value=501, create=True), \
+                        patch.object(installation.subprocess, "run", side_effect=launchctl), \
+                        patch.object(installation.time, "sleep"):
+                    if installed:
+                        self.assertTrue(installation.install_startup(workspace).is_file())
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            installation.install_startup(workspace)
+                self.assertEqual(commands.count("bootstrap"), tried)
+
+    def test_launchd_tries_again_only_while_a_bridge_has_no_supervisor(self):
+        from studioworkflow import __main__ as cli
+        workspace, _ = self.configure()
+        for service, supervised, locked, expected in (
+                ("local.studioworkflow.x", False, True, True), ("local.studioworkflow.x", True, True, False),
+                ("local.studioworkflow.x", False, False, False), ("0", False, True, False)):
+            with self.subTest(service=service, supervised=supervised, locked=locked), \
+                    patch.dict(os.environ, {"XPC_SERVICE_NAME": service}), \
+                    patch.object(installation, "_supervisor_running", return_value=supervised), \
+                    patch.object(bridge_ports, "bridge_locked", return_value=locked):
+                self.assertIs(cli._left_by_a_crash(workspace), expected)
+
+    def test_macos_launcher_of_an_older_version_is_recognized_and_asks_for_an_update(self):
+        workspace, _ = self.configure()
+        older = partial(installation._launcher_source, keep_alive=True)
+
+        def launchctl(arguments, **options):
+            return SimpleNamespace(returncode=0 if arguments[1] == "bootstrap" else 1)
+
+        with patch.object(installation.sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.directory), \
+                patch.object(installation.os, "getuid", return_value=501, create=True), \
+                patch.object(installation.subprocess, "run", side_effect=launchctl):
+            with patch.object(installation, "_launcher_source", older):
+                path = installation.install_startup(workspace)
+            self.assertIs(plistlib.loads(path.read_bytes())["KeepAlive"], True)
+            status = installation.startup_status(workspace)
+            self.assertEqual(status["python_path"], str(installation.PACKAGE_ROOT.parent))
+            self.assertIn("different", status["warning"])
+            installation.install_startup(workspace, before_launch=lambda: None)
+            self.assertEqual(plistlib.loads(path.read_bytes())["KeepAlive"], installation.MAC_KEEP_ALIVE)
 
     def test_startup_failure_rolls_back_files_and_record(self):
         workspace, plugin = self.configure()
