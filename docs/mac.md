@@ -54,7 +54,7 @@ Setup downloads the tools when the version you install has a package for your pr
 - **No package for this Mac.** Setup finishes without them. The first four rows of the table above need none.
 - **This Mac refuses to start them.** Setup finishes without them and prints the reason. Please [report it](https://github.com/TrapstarKS/StudioWorkflow/issues). A later setup tries again.
 
-Version 1.7.2 has no macOS package.
+Version 1.8.0 has a package for Apple Silicon and none for Intel. It was built and signed on another system, and nobody has confirmed it on a Mac yet.
 
 `tools/` and `core/` build from public crates. `tc/`, with the headless Play, also needs read access to a private repository. One command builds, signs and checks them on a Mac with Rust and the Xcode command line tools:
 
@@ -86,7 +86,7 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 | --- | --- |
 | Simulated system answers, on every system | Which Studio process owns a place, open, save and close, dialogs, the login item, the Play helper, file events |
 | A real Apple Silicon Mac of GitHub, without Studio | For 1.7.2: the Python suite, and `tools/` and `core/` built and tested |
-| `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | Newer than 1.7.2: installation in one command, the login item, the suites above and the macOS calls against the real system |
+| `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | From 1.8.0 on: installation in one command, the login item, the suites above and the macOS calls against the real system |
 | Files inspected without running them | Tools built on another system: header, linked libraries, and the signature on Apple Silicon |
 
 The third row says what the job checks, not that it passed: the result is in the summary of the latest **Tests** run on GitHub.

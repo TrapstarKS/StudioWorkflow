@@ -1,6 +1,6 @@
 # Record a local Play
 
-These examples target **1.7.2**. Check [qualification requirements](release-1.7.2.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.8.0**. Check [qualification requirements](release-1.8.0.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 

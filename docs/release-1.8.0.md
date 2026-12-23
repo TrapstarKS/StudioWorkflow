@@ -1,0 +1,54 @@
+# StudioWorkflow 1.8.0 for Windows x64 and Linux x64
+
+Saved scripts reach Studio in about half the time in a large game, a warm Play is several times faster, and the headless tools now run on Linux. Everything in [1.7.2](release-1.7.2.md) still applies.
+
+## What is better
+
+**Editing.** Measured with a simulated game of 8 places and 9,000 scripts, two simulated Studio windows and a computer at 99% CPU:
+
+| | 1.7.2 | 1.8.0 |
+| --- | --- | --- |
+| One saved script reaches Studio, median | 838 ms | 400 ms |
+| Slowest one | 3,043 ms | 525 ms |
+| First `status` of a new connector, median | 165 to 215 ms | 57 to 63 ms |
+| CPU of an idle bridge, in a typical second | 3.6% | 0.8% |
+
+**Play.** The same place and steps on a computer between 86% and 100% busy, on two cores:
+
+| | 1.7.2 | 1.8.0 |
+| --- | --- | --- |
+| Warm Play with pictures | 13 to 64 s | 2.6 and 6.5 s |
+| CPU time of a warm Play | 7.6 to 8.0 s | 2.0 and 2.1 s |
+| CPU time of a cold Play | 10.6 to 14.7 s | 7.3 and 7.4 s |
+| Peak memory of a cold Play | 735 to 803 MB | 560 MB |
+| Memory of a waiting Play process | 506 to 572 MB | 194 MB |
+
+A process keeps the textures and fitted clothing of its last run. A cold Play still depends on your connection and on how busy the computer is.
+
+## What was wrong in 1.7.2
+
+- An edit could disappear from its file. When Studio received it and then closed without saving the place, the older text came back over the file at the next opening, and only the history kept the edit. Now the file stays. After a crash the edit is sent again. After a normal close it waits, and `status` says how to send or discard it.
+- `rebase` could undo such an edit without a word.
+- A file could be read while it was being replaced and before it had its permissions, on Linux.
+
+## Linux
+
+`setup.sh` installs on x64 systems with glibc 2.28 or newer, tried on Debian 12 and Ubuntu 24.04. Syntax checks, place queries and the headless Play run there. Roblox Studio does not exist for Linux: the bridge runs as a user service and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux).
+
+## macOS is experimental
+
+Nobody has confirmed this version yet on a Mac with Studio open. The Apple Silicon tools were built and signed on another system. Setup starts each one once and goes on without them if macOS refuses. There is no package for Intel. [Install on a Mac](mac.md) lists what still needs a person to check. Please report what you see.
+
+## Known limits
+
+- The editing measurements used a simulated Studio.
+- If Studio crashes and, before it opens again, someone in Team Create returns a script to exactly an older text, your pending edit is sent over it. Their text stays in the history.
+- An asset that never arrives can still hold a warm Play for up to 10 seconds.
+
+## Updating
+
+1. Finish active jobs and review pending edits. Install the 1.8.0 package and its matching tools. The 1.7.2 tools are rejected.
+2. Run `studioworkflow update` in each workspace. When it is safe to interrupt your session, close and reopen Studio to load the updated plugin.
+3. Restart the MCP connector and check `status`.
+
+Coming from 1.6.1, read [updating to 1.7.0](release-1.7.0.md#updating-from-161) first.
