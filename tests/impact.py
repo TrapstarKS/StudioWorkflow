@@ -17,6 +17,7 @@ SOURCES = ("studioworkflow", "tests")
 IGNORED = {".git", "build", "dist", "target", "__pycache__", ".venv", "venv"}
 RUNNER = {"tests/run.py", "tests/impact.py"}  # present in every test, tested only by the modules that import them
 FORMAT = 1
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 MODULE = ""          # code outside every function
 TREE = "*tree"       # any file of the package, for a child Python
 NATIVE = "*native"   # the built executables
@@ -43,43 +44,47 @@ class Scan:
 
     def __init__(self, name, source):
         self.name = name
-        self.spans, self.imports, self.classes = [], {MODULE: set()}, {}
+        self.spans, self.outside, self.imports, self.classes = [], set(), {MODULE: set()}, {}
         lines = source.splitlines(keepends=True)
         self._visit(ast.parse(source), "")
         self.spans.sort()
         self.starts = [first for first, _, _ in self.spans]
-        outside, end = hashlib.blake2b(digest_size=9), 0
-        self.blocks = {}
-        for first, last, block in self.spans:
-            outside.update(b"".join(lines[end:first - 1]))
-            self.blocks[block] = digest(b"".join(lines[first - 1:last]))
-            end = max(end, last)
-        outside.update(b"".join(lines[end:]))
+        self.blocks = {block: digest(b"".join(lines[first - 1:last])) for first, last, block in self.spans}
+        for first, last, _ in self.spans:
+            self.outside.difference_update(range(first, last + 1))
         # A second function with the same name replaces the first when the module is imported.
-        outside.update(" ".join(block for _, _, block in self.spans if "#" in block).encode())
-        self.blocks[MODULE] = outside.hexdigest()
+        again = " ".join(block for block in self.blocks if "#" in block).encode()
+        self.blocks[MODULE] = digest(b"".join(lines[line - 1] for line in sorted(self.outside)) + again)
         # A method added to a class can replace an inherited one that a test ran.
         for owner, names in self.classes.items():
             self.blocks[owner] = digest(" ".join(sorted(names)).encode())
 
     def _visit(self, node, prefix):
+        """Comments and blank lines between statements belong to nothing, so an edit there reaches no test."""
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(child, FUNCTIONS):
                 block, copies = prefix + child.name, 1
                 while block in self.imports:
                     copies += 1
                     block = f"{prefix}{child.name}#{copies}"
-                first = min([child.lineno, *(item.lineno for item in child.decorator_list)])
-                self.spans.append((first, child.end_lineno, block))
+                self.spans.append((self._first(child), child.end_lineno, block))
                 self.imports[block] = {found for inner in ast.walk(child) for found in self._imported(inner)}
                 if prefix:
                     self.classes[prefix].add(child.name)
             elif isinstance(child, ast.ClassDef):
+                self.outside.update(range(self._first(child), child.body[0].lineno))
                 self.classes.setdefault(f"{prefix}{child.name}.", set())
                 self._visit(child, f"{prefix}{child.name}.")
-            else:
-                self.imports[MODULE].update(self._imported(child))
-                self._visit(child, prefix)
+            elif isinstance(child, ast.stmt):
+                self.outside.update(range(child.lineno, child.end_lineno + 1))
+                inner = list(ast.walk(child))
+                self.imports[MODULE].update(found for item in inner for found in self._imported(item))
+                if any(isinstance(item, (*FUNCTIONS, ast.ClassDef)) for item in inner):
+                    self._visit(child, prefix)
+
+    @staticmethod
+    def _first(node):
+        return min([node.lineno, *(item.lineno for item in node.decorator_list)])
 
     def _imported(self, node):
         if isinstance(node, ast.Import):
