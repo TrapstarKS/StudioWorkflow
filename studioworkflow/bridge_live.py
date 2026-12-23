@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
+from pathlib import Path
 import secrets
 import sqlite3
 import sys
@@ -359,16 +361,27 @@ class SaveClock:
 
 
 class FolderWatch:
-    """Sets `wake` as soon as something under the folders is written. Windows and macOS. Everywhere else, and
-    for a folder that cannot be watched, the timed scan still finds the save."""
+    """Tells which files under studio/<place>/Files were written, and sets `wake` for each save. macOS only sets
+    `wake`. Everywhere else, and whenever this watch cannot tell, take() says that anything may have changed."""
 
-    HANDLES = 64  # WaitForMultipleObjects takes no more
+    BUFFER = 65536  # bytes, the most a network folder accepts
+    WRITTEN = 0.02  # editors truncate and then write: the second half lands before the scan reads it
+    MODIFIED = 3
+    EVERYTHING = None
+    MISSES = 3  # marks in a row that never came back: this drive does not report changes
 
     def __init__(self, folders, wake):
-        self.folders = [str(folder) for folder in folders][:self.HANDLES]
+        self.folders = [str(folder) for folder in folders]
+        self.root = Path(folders[0]).parents[1]
+        self.places = {Path(folder).parent.name.lower(): str(folder) for folder in folders}
         self.wake = wake
         self.active = False
         self.stopped = threading.Event()
+        self.lock = threading.Lock()
+        self.changed = {}  # names per folder, or EVERYTHING when some were lost. Empty while nothing is watched.
+        self.marks = {}
+        self.numbers = itertools.count()
+        self.missed = 0
 
     def start(self):
         mac = sys.platform == "darwin"
@@ -383,7 +396,8 @@ class FolderWatch:
         except (OSError, AttributeError, ImportError):
             return False
         self.active = True
-        threading.Thread(target=self._run_mac if mac else self._run, daemon=True).start()
+        threading.Thread(target=self._run_mac if mac else self._run, daemon=True,
+                         name="folder watch").start()
         return True
 
     def _run_mac(self):
@@ -395,52 +409,178 @@ class FolderWatch:
         finally:
             self.active = False
 
+    def take(self, folder):
+        """The names written since the last call, relative to the folder. EVERYTHING when this watch cannot tell."""
+        folder = str(folder)
+        with self.lock:
+            if folder not in self.changed:
+                return self.EVERYTHING
+            names, self.changed[folder] = self.changed[folder], set()
+            return names
+
+    def settle(self, timeout=0.5):
+        """Whether take() already knows every change made before this call. Windows reports changes in order but
+        not at once, so this makes one of its own and waits for it to come back."""
+        with self.lock:
+            if not self.changed:
+                return False
+            name = f".workflow-mark-{os.getpid()}-{next(self.numbers)}"
+            seen = self.marks[name] = threading.Event()
+        try:
+            os.close(os.open(self.root / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TEMPORARY))
+            settled = seen.wait(timeout)
+        except OSError:
+            settled = False
+        with self.lock:
+            del self.marks[name]
+            self.missed = 0 if settled else self.missed + 1
+            if self.missed >= self.MISSES:
+                self.stopped.set()
+        return settled
+
     @staticmethod
     def _load():
         import ctypes
-        from ctypes import wintypes
+        from ctypes import wintypes as w
         api = ctypes.WinDLL("kernel32", use_last_error=True)
-        api.FindFirstChangeNotificationW.argtypes = wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD
-        api.FindFirstChangeNotificationW.restype = wintypes.HANDLE
-        for function in (api.FindNextChangeNotification, api.FindCloseChangeNotification):
-            function.argtypes = (wintypes.HANDLE,)
-            function.restype = wintypes.BOOL
-        api.WaitForMultipleObjects.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL,
-                                               wintypes.DWORD)
-        api.WaitForMultipleObjects.restype = wintypes.DWORD
+        for name, result, *arguments in (
+                ("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE),
+                ("CreateEventW", w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR),
+                ("ReadDirectoryChangesW", w.BOOL, w.HANDLE, w.LPVOID, w.DWORD, w.BOOL, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID),
+                ("GetOverlappedResult", w.BOOL, w.HANDLE, w.LPVOID, ctypes.POINTER(w.DWORD), w.BOOL),
+                ("CancelIoEx", w.BOOL, w.HANDLE, w.LPVOID), ("CloseHandle", w.BOOL, w.HANDLE),
+                ("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)):
+            function = getattr(api, name)
+            function.restype, function.argtypes = result, arguments
         return api
 
-    def _open(self, folder):
-        # Names, sizes and write times, in the whole tree. The first change signals the handle.
-        handle = self.api.FindFirstChangeNotificationW(folder, True, 0x1 | 0x2 | 0x8 | 0x10)
-        return None if handle in (None, 0, 2 ** 64 - 1, 2 ** 32 - 1) else handle
-
     def _run(self):
-        from ctypes import wintypes
-        handles = {}
+        opened, wake_at = None, math.inf
         try:
             while not self.stopped.is_set():
-                for folder in self.folders:
-                    if folder not in handles and (handle := self._open(folder)) is not None:
-                        handles[folder] = handle
-                if not handles:
-                    self.stopped.wait(1)
-                    continue
-                names = list(handles)
-                array = (wintypes.HANDLE * len(names))(*(handles[name] for name in names))
-                # One second, so a folder created later is picked up and a stop is noticed.
-                signalled = self.api.WaitForMultipleObjects(len(names), array, False, 1000)
-                if signalled == 0x102:
-                    continue
-                if not 0 <= signalled < len(names):
-                    break
-                # Editors truncate and then write: let the second half land before the scan reads it.
-                time.sleep(0.02)
-                name = names[signalled]
-                if not self.api.FindNextChangeNotification(handles[name]):
-                    self.api.FindCloseChangeNotification(handles.pop(name))
-                self.wake.set()
+                if opened is None:
+                    opened = _Folder.open(self.api, str(self.root), self.BUFFER)
+                    if opened is None:  # the folder may be created later
+                        self.stopped.wait(1)
+                        continue
+                    with self.lock:
+                        self.changed = dict.fromkeys(self.places.values(), self.EVERYTHING)
+                    wake_at = time.monotonic()
+                # One second, so that a stop is noticed. Rounded up: a wait cut to 0 ms would spin until the time comes.
+                seconds = min(1, max(0, wake_at - time.monotonic()))
+                if self.api.WaitForSingleObject(opened.signal, math.ceil(seconds * 1000)) == 0:
+                    names = opened.read()
+                    # Listening again first, so that the next changes are kept by Windows while these are sorted.
+                    alive = names is not _Folder.CLOSED and opened.listen()
+                    if self._sort(names if alive else None) or not alive:
+                        wake_at = min(wake_at, time.monotonic() + self.WRITTEN)
+                    if not alive:
+                        with self.lock:
+                            self.changed = {}
+                        opened.close()
+                        opened = None
+                if time.monotonic() >= wake_at:
+                    wake_at = math.inf
+                    self.wake.set()
         finally:
             self.active = False
-            for handle in handles.values():
-                self.api.FindCloseChangeNotification(handle)
+            with self.lock:
+                self.changed = {}
+                for seen in self.marks.values():
+                    seen.set()
+            if opened is not None:
+                opened.close()
+
+    def _sort(self, names):
+        """Files each name under its place. True when a place has something new."""
+        news = False
+        with self.lock:
+            if names is None:
+                self.changed = dict.fromkeys(self.changed, self.EVERYTHING)
+                names, news = self.marks, True
+                names = [(0, name) for name in names]
+            for action, name in names:
+                if name in self.marks:
+                    self.marks[name].set()
+                    continue
+                last = name.rpartition("\\")[2]
+                script = last.lower().endswith(".luau")
+                # A folder is reported as modified whenever something in it is, and that says nothing new.
+                if last.startswith(".workflow-") or action == self.MODIFIED and not script:
+                    continue
+                place, _, rest = name.partition("\\")
+                folder = self.places.get(place.lower())
+                if folder not in self.changed:
+                    continue
+                inner, _, relative = rest.partition("\\")
+                if not rest or not relative and inner.lower() == "files":
+                    self.changed[folder] = self.EVERYTHING  # the folder itself came, went or was replaced
+                elif inner.lower() == "files" and self.changed[folder] is not self.EVERYTHING:
+                    self.changed[folder].add(relative)
+                elif inner.lower() != "files":
+                    continue
+                news = True
+        return news
+
+
+class _Folder:
+    """One folder tree under ReadDirectoryChangesW. Changes made between two reads are kept by Windows."""
+
+    CLOSED = object()
+
+    @classmethod
+    def open(cls, api, path, size):
+        import ctypes
+        # Listed and shared in every way, so that nobody is kept from renaming or deleting it.
+        handle = api.CreateFileW(path, 0x1, 0x7, None, 3, 0x02000000 | 0x40000000, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            return None
+        folder = cls()
+        folder.api, folder.handle, folder.signal = api, handle, api.CreateEventW(None, True, False, None)
+        folder.size, folder.buffer = size, (ctypes.c_uint32 * (size // 4))()  # Windows wants it aligned
+        folder.overlapped = None
+        if folder.signal and folder.listen():
+            return folder
+        folder.close()
+        return None
+
+    def listen(self):
+        import ctypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [("internal", ctypes.c_size_t * 2), ("offset", ctypes.c_uint32 * 2), ("event", ctypes.c_void_p)]
+
+        overlapped = Overlapped(event=self.signal)
+        # Names, sizes and write times, in the whole tree.
+        started = self.api.ReadDirectoryChangesW(self.handle, self.buffer, self.size, True, 0x1 | 0x2 | 0x8 | 0x10,
+                                                 None, ctypes.byref(overlapped), None)
+        self.overlapped = overlapped if started else None
+        return bool(started)
+
+    def read(self):
+        """[(action, name)], None when Windows dropped changes, or CLOSED when it stopped reporting."""
+        import ctypes
+        import struct
+        from ctypes import wintypes as w
+        count = w.DWORD()
+        if not self.api.GetOverlappedResult(self.handle, ctypes.byref(self.overlapped), ctypes.byref(count), True):
+            return None if ctypes.get_last_error() == 1022 else self.CLOSED  # ERROR_NOTIFY_ENUM_DIR
+        if not count.value:
+            return None
+        data, offset, names = ctypes.string_at(self.buffer, count.value), 0, []
+        while True:
+            following, action, length = struct.unpack_from("<III", data, offset)
+            names.append((action, data[offset + 12:offset + 12 + length].decode("utf-16-le", "surrogatepass")))
+            if not following:
+                return names
+            offset += following
+
+    def close(self):
+        import ctypes
+        from ctypes import wintypes as w
+        if self.overlapped is not None and self.api.CancelIoEx(self.handle, ctypes.byref(self.overlapped)):
+            # The buffer belongs to Windows until the read ends.
+            self.api.GetOverlappedResult(self.handle, ctypes.byref(self.overlapped), ctypes.byref(w.DWORD()), True)
+        self.api.CloseHandle(self.handle)
+        if self.signal:
+            self.api.CloseHandle(self.signal)

@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import sync_requires
+from . import bridge_files, sync_requires
 from .bridge_live import FolderWatch, LiveSync, ROUTES, SaveClock
 from .websocket_wakeup import Wakeups
 from .config import read_config
@@ -56,6 +56,7 @@ MAX_BODY = 768 * 1024
 REFUSED_BODY_SECONDS = 1.0  # time a refused request gets to send the body it announced
 OPERATION_CHUNK_CHARACTERS = 32000
 MAINTENANCE_BATCH_SIZE = 16
+INHERITED_BATCH = 40  # files per scan, ten times that while no Studio waits for a save
 REQUIRE_SCAN_CHARACTERS = 2_000_000  # a larger source is not searched for requires
 SNAPSHOT_WRITERS = 8
 OPERATION_TIMEOUT_SECONDS = 30
@@ -257,19 +258,35 @@ def inside(root: Path, relative: str, directories: dict | None = None) -> Path:
     if directories is None:
         contained = path.resolve().is_relative_to(root.resolve())
     else:
-        base = directories.get(str(root))
-        if base is None:
-            base = directories[str(root)] = root.resolve()
-        key = (str(root), relative.rpartition("/")[0])
-        state = directories.get(key)
-        if state is None:
-            state = directories[key] = (path.parent.resolve().is_relative_to(base), contains_link(path.parent))
-        contained, linked = state
+        contained, linked = directory_state(root, relative.rpartition("/")[0], directories)
         if linked and is_link(path):
-            contained = path.resolve().is_relative_to(base)
+            contained = path.resolve().is_relative_to(root.resolve())
     if not contained:
         raise ValueError("Symlink escapes configured directory")
     return path
+
+
+def directory_state(root: Path, relative: str, directories: dict) -> tuple[bool, bool]:
+    """Whether a directory resolves inside root and whether it holds any link."""
+    base = str(root)
+    state = directories.get((base, relative))
+    if state is not None:
+        return state
+    if (base, "") not in directories:
+        directories[base, ""] = (True, contains_link(root))
+    state, directory = directories[base, ""], root
+    end = 0
+    while relative and end != -1:
+        end = relative.find("/", end + 1)
+        prefix = relative if end == -1 else relative[:end]
+        directory = root / prefix
+        known = directories.get((base, prefix))
+        if known is None:
+            # A directory of a contained one without links is not a link, so it is contained too.
+            contained = state == (True, False) or directory.resolve().is_relative_to(root.resolve())
+            known = directories[base, prefix] = (contained, contains_link(directory))
+        state = known
+    return state
 
 
 def contains_link(directory: Path) -> bool:
@@ -534,7 +551,7 @@ def batch_paths(method):
     return batched
 
 
-class Workspace(LiveSync):
+class Workspace(LiveSync, bridge_files.FileSearch):
     def __init__(self, root: Path = PROJECT, *, read_only: bool = False):
         self.root = root.resolve()
         self.config = read_config(self.root)
@@ -562,6 +579,13 @@ class Workspace(LiveSync):
         self.pool_size = 0
         self.idle_connections = []
         self.batch = threading.local()
+        self.local_files = bridge_files.LocalFiles(self.root)
+        self.unsettled_files = {}
+        self.equal_bases = {}
+        self.quiet_scan = None
+        self.shelves = {}
+        self.file_records = 0  # rises after this process records files
+        self.inherited = deque()
         self._start_live()
 
         if self.read_only:
@@ -712,6 +736,9 @@ class Workspace(LiveSync):
             # apply_record checks every incoming path for a case-insensitive collision.
             connection.execute("CREATE INDEX IF NOT EXISTS scripts_path_nocase ON scripts(place,path COLLATE NOCASE)")
             connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
+            connection.execute(bridge_files.SCHEMA)
+            connection.execute("""CREATE TABLE IF NOT EXISTS inventory_summaries (
+                place TEXT PRIMARY KEY, version INTEGER NOT NULL, session TEXT, summary TEXT NOT NULL)""")
             # A version that rises with every write to the inventory, whichever process or release makes it.
             connection.execute("CREATE TABLE IF NOT EXISTS inventory_versions (place TEXT PRIMARY KEY, version INTEGER NOT NULL)")
             # A random start: an index created again never repeats a version that a running process still keeps.
@@ -813,10 +840,23 @@ class Workspace(LiveSync):
     def work_file(self, place: str, relative: str) -> Path:
         if place not in self.config["places"]:
             raise ValueError("Unknown place")
-        return inside(self.root.joinpath("studio", place, "Files"), relative, getattr(self.batch, "directories", None))
+        return self._place_file(place, "Files", relative)
 
     def source_file(self, place: str, relative: str) -> Path:
-        return inside(self.root.joinpath("studio", place, "Source"), relative, getattr(self.batch, "directories", None))
+        return self._place_file(place, "Source", relative)
+
+    def _place_file(self, place: str, folder: str, relative: str) -> Path:
+        directories = getattr(self.batch, "directories", None)
+        if directories is None or not isinstance(relative, str):
+            return inside(self.root.joinpath("studio", place, folder), relative)
+        key = (place, folder, relative)
+        path = directories.get(key)
+        if path is None:
+            root = self.root.joinpath("studio", place, folder)
+            path = inside(root, relative, directories)
+            if not directory_state(root, relative.rpartition("/")[0], directories)[1]:
+                directories[key] = path
+        return path
 
     def package_owner_conflict(self, place, metadata):
         owner = self.config.get("package_owner")
@@ -1464,8 +1504,8 @@ class Workspace(LiveSync):
                                session["session"], record["metadata"].get("instance_id"), current=(base, identity))
         source_file = self.source_file(place, record["path"])
         if not old or old["hash"] != source_hash or (read_mirror(source_file) if mirrored is UNREAD else mirrored) != record["source"]:
-            if old:  # search rows match scripts rows one to one; an FTS5 delete scans the whole table
-                connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, record["path"]))
+            if old:  # search rows match scripts rows one to one
+                self._unindex(connection, place, record["path"])
             connection.execute("INSERT INTO search VALUES(?,?,?)", (place, record["path"], record["source"]))
             # A mirror copy torn by a power loss differs, so it gets rewritten here.
             write(source_file, record["source"], 0o444, durable=False)
@@ -1501,6 +1541,17 @@ class Workspace(LiveSync):
             for pending in writes:
                 pending.result()
 
+    @staticmethod
+    def _unindex(connection, place, path):
+        """Finds the row by the words of its path: comparing the columns reads every script of the game."""
+        phrase = 'path:"' + path.replace('"', '""') + '"'
+        rows = [row[0] for row in connection.execute("SELECT rowid,place,path FROM search WHERE search MATCH ?", (phrase,))
+                if (row[1], row[2]) == (place, path)]
+        if rows:
+            connection.executemany("DELETE FROM search WHERE rowid=?", [(row,) for row in rows])
+        else:  # a path without any word
+            connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, path))
+
     def remove_record(self, connection, place, path):
         old = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
         if not old:
@@ -1519,7 +1570,7 @@ class Workspace(LiveSync):
             connection.execute("DELETE FROM file_identities WHERE place=? AND path=?", (place, path))
             connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
         connection.execute("DELETE FROM scripts WHERE place=? AND path=?", (place, path))
-        connection.execute("DELETE FROM search WHERE place=? AND path=?", (place, path))
+        self._unindex(connection, place, path)
         snapshot = self.source_file(place, path)
         if os.name == "nt" and snapshot.exists():
             snapshot.chmod(stat.S_IWRITE | stat.S_IREAD)
@@ -2371,8 +2422,8 @@ class Workspace(LiveSync):
             ORDER BY b.path LIMIT ?""", (place, limit))]
 
     def _inventory_summary(self, connection, place, session):
-        """Script counts and known conflicts. It reads every script, so the answer is kept until a write
-        raises the version of this place."""
+        """Script counts and known conflicts. It reads every script, so the answer is kept, in the index too,
+        until a write raises the version of this place."""
         version = None
         if not connection.in_transaction:  # a rollback would give the same version to other contents
             try:
@@ -2385,6 +2436,9 @@ class Workspace(LiveSync):
         kept = self.inventory_summaries.get(place)
         if version is not None and kept and kept[0] == key:
             return kept[1]
+        if version is not None and (summary := self._stored_summary(connection, place, key)):
+            self.inventory_summaries[place] = key, summary
+            return summary
         scripts = editable = guid = 0
         for row in connection.execute("SELECT metadata FROM scripts WHERE place=?", (place,)):
             metadata = json.loads(row["metadata"])
@@ -2395,7 +2449,38 @@ class Workspace(LiveSync):
         summary = {"scripts": scripts, "editable": editable, "guid": guid, "differing": self._differing(connection, place, 20)}
         if version is not None:
             self.inventory_summaries[place] = key, summary
+            self._store_summary(place, key, summary)
         return summary
+
+    @staticmethod
+    def _stored_summary(connection, place, key):
+        try:
+            row = connection.execute("SELECT summary FROM inventory_summaries WHERE place=? AND version=? AND session IS ?",
+                                     (place, *key)).fetchone()
+            summary = json.loads(row["summary"]) if row else None
+        except sqlite3.OperationalError as error:  # read-only open of an index not yet migrated
+            if "no such table" not in str(error):
+                raise
+            return None
+        except ValueError:
+            return None
+        return summary if isinstance(summary, dict) and summary.keys() == {"scripts", "editable", "guid", "differing"} else None
+
+    def _store_summary(self, place, key, summary):
+        """Only a saving of time for the next process, so it never waits for the index."""
+        if self.read_only:
+            return
+        try:
+            with self.connect(durable=False) as connection:
+                connection.execute("PRAGMA busy_timeout=0")
+                try:
+                    connection.execute("INSERT OR REPLACE INTO inventory_summaries VALUES(?,?,?,?)",
+                                       (place, *key, json.dumps(summary)))
+                    connection.commit()
+                finally:
+                    connection.execute("PRAGMA busy_timeout=3000")
+        except sqlite3.OperationalError:
+            pass
 
     def counters(self, place, connection=None):
         """How many scripts this place has, how many can receive edits and how many are identified by a GUID."""
@@ -2588,47 +2673,36 @@ class Workspace(LiveSync):
 
     @batch_paths
     def query_files(self, terms, place, limit, *, full=False):
+        results, unread, wanted = [], [], max(1, min(limit, 50))
         with self.connect() as connection:
             status = self._status(connection, place, compact=not full)
-            rows = connection.execute(
-                "SELECT place,path,instance_path,hash,native_path,metadata FROM scripts WHERE (? IS NULL OR place=?) ORDER BY place,path",
-                (place, place)).fetchall() if terms else []
-        if place is None:
-            rows = [row for row in rows if not self.package_owner_conflict(row["place"], json.loads(row["metadata"]))]
-        patterns = [re.compile(r"\b" + re.escape(term), re.IGNORECASE) for term in terms]
-        results = []
-        for row in rows:
-            matches = [bool(pattern.search(row["path"])) for pattern in patterns]
-            excerpt = ""
-            try:
-                with self.work_file(row["place"], row["path"]).open(encoding="utf-8", newline="") as stream:
-                    for line in stream:
-                        if not excerpt:
-                            excerpt = line[:500].rstrip("\r\n")
-                        for index, pattern in enumerate(patterns):
-                            match = pattern.search(line)
-                            if match and not matches[index]:
-                                offset = max(0, match.start() - 80)
-                                excerpt = line[offset:offset + 500].rstrip("\r\n")
-                                matches[index] = True
-                        if all(matches):
-                            break
-            except FileNotFoundError:
-                continue
-            if not all(matches):
-                continue
-            item = {"place": row["place"], "path": row["path"], "excerpt": excerpt}
-            if full:
-                item.update({key: row[key] for key in ("instance_path", "hash", "native_path")})
-                item["source_file"] = str(self.root / "studio" / row["place"] / "Source" / row["path"])
-                item["edit_file"] = str(self.work_file(row["place"], row["path"]))
-            else:
-                item["source_file"] = f"studio/{row['place']}/Source/{row['path']}"
-                item["edit_file"] = f"studio/{row['place']}/Files/{row['path']}"
-            results.append(item)
-            if len(results) >= max(1, min(limit, 50)):
-                break
-        return {"status": status, "search_tree": "Files", "results": results}
+            places = [place] if place is not None else list(self.config["places"])
+            owned = place is None and self.config.get("package_owner")
+
+            def hidden(row):
+                return owned and self.package_owner_conflict(row["place"], json.loads(row["metadata"]))
+
+            for row, excerpt in self._file_matches(connection, terms, places, unread) if terms else ():
+                if hidden(row):
+                    continue
+                item = {"place": row["place"], "path": row["path"], "excerpt": excerpt}
+                if full:
+                    item.update({key: row[key] for key in ("instance_path", "hash", "native_path")})
+                    item["source_file"] = str(self.root / "studio" / row["place"] / "Source" / row["path"])
+                    item["edit_file"] = str(self.work_file(row["place"], row["path"]))
+                else:
+                    item["source_file"] = f"studio/{row['place']}/Source/{row['path']}"
+                    item["edit_file"] = f"studio/{row['place']}/Files/{row['path']}"
+                results.append(item)
+                if len(results) >= wanted:
+                    break
+            unread = [identity for row, identity in unread if not hidden(row)]
+        answer = {"status": status, "search_tree": "Files", "results": results}
+        if unread:
+            answer["unread"] = {"count": len(unread), "paths": [f"studio/{name}/Files/{path}" for name, path in
+                                                                unread[:bridge_files.SHOWN_UNREAD]],
+                                "reason": "Not searched: in use by another program, or not valid UTF-8"}
+        return answer
 
     def read_source(self, place, path, start=1, lines=60, max_chars=16000):
         path = safe_relative(path)
@@ -2643,7 +2717,7 @@ class Workspace(LiveSync):
         with self.connect() as connection:
             record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             if not record:
-                raise ValueError("Script not found in the observed inventory")
+                raise ValueError(self._no_script(place, path))
             status = self._status(connection, place, compact=True)
         output = []
         characters = 0
@@ -2673,6 +2747,19 @@ class Workspace(LiveSync):
         if partial_line is not None:
             result["partial_line"] = partial_line
         return result
+
+    def _no_script(self, place, path):
+        """Starts with the sentence that callers of earlier releases look for."""
+        text = f"Script not found in the observed inventory: {path[:200]} in {place}. "
+        try:
+            there = self.work_file(place, path).is_file()
+        except (OSError, ValueError):
+            there = False
+        if there:
+            return text + (f"The file is at studio/{place}/Files/{path[:200]}, so read it there. The place does not have "
+                           "this script yet.")
+        return text + ("Paths are relative to Files/ and keep the ending of the file, such as "
+                       "ReplicatedStorage/Inventory.luau. search finds the path.")
 
     def require_ready(self, connection, place):
         session, info = self._readiness(connection, place)
@@ -3128,25 +3215,6 @@ class Workspace(LiveSync):
             folder = folder / part
         return True
 
-    def _local_scripts(self, place):
-        """Relative paths of the .luau files under Files/. Links are left out: work_file refuses them."""
-        root = self.root / "studio" / place / "Files"
-        found, folders = [], [root]
-        while folders:
-            try:
-                with os.scandir(folders.pop()) as entries:
-                    for entry in entries:
-                        if entry.is_symlink() or (os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
-                                                  & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            folders.append(entry.path)
-                        elif entry.name.endswith(".luau"):
-                            found.append(Path(entry.path).relative_to(root).as_posix())
-            except OSError:
-                continue
-        return sorted(found)
-
     def _inventory(self, connection, place, session, readiness):
         """Whether the recorded place sources are being observed now. If not, `age_seconds` counts from
         the last heartbeat of a complete inventory, else from the last full snapshot."""
@@ -3311,6 +3379,10 @@ class Workspace(LiveSync):
         debounce = self.config.get("sync_debounce_seconds", 1.5)
         with self.connect() as connection:
             paths = self._sync_paths(connection, only, pending_place)
+            # Only where every write leaves a trace: a working watch, or the change time of POSIX.
+            if only is None and (os.name != "nt" or self.local_files.watching):
+                clean = self._clean_files(connection)
+                paths = [identity for identity in paths if tuple(identity) not in clean]
         for offset in range(0, len(paths), MAINTENANCE_BATCH_SIZE):
             # A settled file needs no write, so scanning an idle workspace never takes the index write lock.
             with self.connect() as connection:
@@ -3443,51 +3515,74 @@ class Workspace(LiveSync):
             waiting = [file for file in waiting if file[:2] not in sent]
         return settling
 
+    def _file_key(self, place, path):
+        return os.path.join(self.root, "studio", place, "Files", path.replace("/", os.sep))
+
     @batch_paths
     def archive_local_changes(self, fingerprints):
         """Returns the (place, path) pairs whose file changed since the last call. A file that cannot be read
         holds no other: auto_sync reports it as blocked, and a locked one counts as changed until it opens."""
+        seen = self.local_files.look(self.config["places"], settle=False)
+        doubtful = self.local_files.read_again()
+        now = time.time_ns()
         with self.connect() as connection:
+            versions = self._inventory_versions(connection)
+            quiet = self.quiet_scan
+            if (quiet and versions and quiet[0] is fingerprints and quiet[3] == len(fingerprints)
+                    and quiet[1] == versions and not doubtful
+                    and all(quiet[2].get(place) is files for place, files in seen.items())
+                    and not any(now - since > bridge_files.RACY_NS for since in self.unsettled_files.values())):
+                return set()
+            self.quiet_scan = None
             paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
-
-        def local_path(row):
-            return self.root / "studio" / row["place"] / "Files" / row["path"]
-
+        followed = False  # a file that only its own path shows, which no listing or watch follows
         changed = []
+        again = []
         locked = set()
         known = 0
-        for row in paths:  # stat only; the database is reopened only on a change
-            path = local_path(row)
+        for place, name in paths:  # the database is reopened only on a change
+            key = self._file_key(place, name)
+            file = seen.get(place, {}).get(name)
             try:
-                info = os.stat(path)
+                if file is None:  # not there, behind a link, or spelled in another case
+                    file = bridge_files.seen_file(os.stat(key))
+                    followed = True
+                elif file == bridge_files.HIDDEN:  # it is there, and whatever holds it may be saving it
+                    raise PermissionError
             except (FileNotFoundError, NotADirectoryError):
-                fingerprints.pop(str(path), None)
+                fingerprints.pop(key, None)
+                self.unsettled_files.pop((place, name), None)
+                self.local_files.trusted((place, name), doubtful.get((place, name)))
                 continue
-            except OSError:  # the file is there, and whatever holds it may be saving it
-                fingerprints.pop(str(path), None)
-                locked.add((row["place"], row["path"]))
+            except OSError:
+                fingerprints.pop(key, None)
+                locked.add((place, name))
                 continue
-            key = str(path)
             previous = fingerprints.get(key)
             if previous is not None:
                 known += 1
-            fingerprint = (info.st_mtime_ns, info.st_size)
+            fingerprint = file[:2]
             if previous != fingerprint:
-                changed.append((row["place"], row["path"], key, fingerprint))
+                changed.append((place, name, key, file))
+            elif (place, name) in doubtful or now - self.unsettled_files.get((place, name), now) > bridge_files.RACY_NS:
+                again.append((place, name, key, file))
         if known < len(fingerprints):
             # Avoid copying all cache keys on an idle tick.
             stale = set(fingerprints)
-            stale.difference_update(str(local_path(row)) for row in paths)
+            stale.difference_update(self._file_key(*row) for row in paths)
             for key in stale:
                 del fingerprints[key]
+        changed = self._rewritten(again, doubtful) + changed
         for offset in range(0, len(changed), MAINTENANCE_BATCH_SIZE):
             archived = {}
             with self.lock, self.connect() as connection:
-                for place, name, key, fingerprint in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
+                for place, name, key, file in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
                     try:
+                        checked = time.time_ns()
                         source = read_text(self.work_file(place, name))
                     except UnicodeDecodeError:
-                        archived[key] = fingerprint
+                        connection.execute("DELETE FROM local_files WHERE place=? AND path=?", (place, name))
+                        archived[key] = file[:2]
                         continue
                     except (OSError, ValueError):
                         fingerprints.pop(key, None)
@@ -3497,12 +3592,120 @@ class Workspace(LiveSync):
                         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, name)).fetchone()
                         if base and source != base["source"]:
                             self.event(connection, place, name, "local_saved", {"hash": digest(source)})
-                        archived[key] = fingerprint
+                        self._record_file(connection, place, name, file, source, checked)
+                        archived[key] = file[:2]
                     else:
                         fingerprints.pop(key, None)
             fingerprints.update(archived)
+            for place, name, key, _ in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
+                if key in archived:
+                    self.local_files.trusted((place, name), doubtful.get((place, name)))
             time.sleep(0)
+        self._forget_files(paths, doubtful, now)
+        if changed or again:
+            self.file_records += 1
+        if not (changed or again or locked or followed):
+            self.quiet_scan = fingerprints, versions, seen, len(fingerprints)
         return locked.union((place, name) for place, name, _, _ in changed)
+
+    def _forget_files(self, paths, doubtful, now):
+        """Files without a base are not scanned, so nothing recorded about them may be believed."""
+        overdue = {identity for identity, since in self.unsettled_files.items() if now - since > bridge_files.RACY_NS}
+        if not (doubtful or overdue):
+            return
+        based = {tuple(row) for row in paths}
+        if gone := [identity for identity in doubtful if identity not in based]:
+            with self.lock, self.connect() as connection:
+                connection.executemany("DELETE FROM local_files WHERE place=? AND path=?", gone)
+            for identity in gone:
+                self.local_files.trusted(identity, doubtful[identity])
+        for identity in overdue - based:
+            self.unsettled_files.pop(identity, None)
+
+    @staticmethod
+    def _inventory_versions(connection):
+        try:
+            return dict(connection.execute("SELECT place,version FROM inventory_versions").fetchall())
+        except sqlite3.OperationalError as error:
+            if "no such table" not in str(error):
+                raise
+            return {}
+
+    def _clean_files(self, connection):
+        """{(place, path): seen_file} of the files that hold the source of their base and of the place, with nothing
+        recorded or on its way. Told by the record of each file, without opening one."""
+        seen = self.local_files.look(self.config["places"])
+        doubtful = self.local_files.read_again()
+        versions = self._inventory_versions(connection)
+        clean = {}
+        for place, files in seen.items():
+            session = connection.execute("SELECT session FROM sessions WHERE place=?", (place,)).fetchone()
+            key = versions.get(place), session["session"] if session else None
+            kept = self.equal_bases.get(place)
+            if key[0] is None or not kept or kept[0] != key:
+                kept = key, dict(connection.execute("""SELECT s.path,s.hash FROM file_bases b
+                    JOIN scripts s ON s.place=b.place AND s.path=b.path
+                    LEFT JOIN file_identities i ON i.place=b.place AND i.path=b.path
+                    LEFT JOIN sessions c ON c.place=b.place
+                    WHERE b.place=? AND b.source=s.source AND (i.session IS NULL OR c.session IS NULL OR
+                        (i.session=c.session AND i.instance_id=COALESCE(json_extract(s.metadata,'$.instance_id'),'')))""",
+                    (place,)).fetchall())
+                self.equal_bases[place] = kept
+            known = self.known_files(connection, place)
+            for path, source_hash in kept[1].items():
+                file = known.get(path)
+                if file and file.hash == source_hash and file.settled and file.seen == files.get(path):
+                    clean[place, path] = file.seen
+        for row in connection.execute("""SELECT place,path FROM autosync UNION SELECT place,path FROM operations
+                WHERE state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)"""):
+            clean.pop(tuple(row), None)
+        for identity in doubtful:
+            clean.pop(identity, None)
+        return clean
+
+    def known_fingerprints(self):
+        """What archive_local_changes would hold after reading every file that is as this index last saw it. The
+        contents are still read once, a few at a time: see `inherited`."""
+        with self.connect() as connection:
+            clean = self._clean_files(connection)
+        self.inherited = deque(clean)
+        return {self._file_key(*identity): file[:2] for identity, file in clean.items()}
+
+    def verify_inherited(self, count=INHERITED_BATCH):
+        """Has the next scan read some of the files taken from the record of an earlier process."""
+        for _ in range(min(count, len(self.inherited))):
+            place, path = self.inherited.popleft()
+            self.local_files.touch(place, [path])
+
+    def _record_file(self, connection, place, name, file, source, checked):
+        known = bridge_files.record(connection, place, name, file, source, digest(source), checked)
+        if known.settled or known.mtime > checked:
+            self.unsettled_files.pop((place, name), None)
+        else:
+            self.unsettled_files[place, name] = known.mtime
+
+    def _rewritten(self, files, doubtful):
+        """Of these files, reported as written or read right after their save, the ones that hold another text
+        under the same time and size."""
+        rewritten = []
+        for offset in range(0, len(files), MAINTENANCE_BATCH_SIZE):
+            same = []
+            with self.lock, self.connect() as connection:
+                for place, name, key, file in files[offset:offset + MAINTENANCE_BATCH_SIZE]:
+                    checked = time.time_ns()
+                    try:
+                        source = read_text(self.work_file(place, name))
+                    except (OSError, ValueError):
+                        source = None
+                    row = connection.execute("SELECT hash FROM local_files WHERE place=? AND path=?", (place, name)).fetchone()
+                    if source is None or not row or row["hash"] != digest(source):
+                        rewritten.append((place, name, key, file))
+                        continue
+                    self._record_file(connection, place, name, file, source, checked)
+                    same.append((place, name))
+            for identity in same:
+                self.local_files.trusted(identity, doubtful.get(identity))
+        return rewritten
 
     def unread_files(self, changed, fingerprints):
         """The files archive_local_changes returned without reading them."""
@@ -3596,9 +3799,22 @@ class Workspace(LiveSync):
             inventory = self._inventory(connection, place, session, readiness)
             current = inventory["state"] == "current"
             based = set()
-            for row in connection.execute("SELECT b.path,b.source,s.source AS remote FROM file_bases b LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=?", (place,)):
-                based.add(row["path"])
-                local = read_text(self.work_file(place, row["path"]))
+            seen = self.local_files.look([place])[place]
+            known = self.known_files(connection, place)
+            doubtful = self.local_files.read_again()
+            for row in connection.execute("""SELECT b.path,s.hash,b.source=s.source AS same FROM file_bases b
+                    LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=?""", (place,)).fetchall():
+                path = row["path"]
+                based.add(path)
+                file = known.get(path)
+                if (row["same"] and file and file.hash == row["hash"] and file.settled and file.seen == seen.get(path)
+                        and (place, path) not in doubtful):
+                    continue
+                row = connection.execute("""SELECT b.path,b.source,s.source AS remote FROM file_bases b LEFT JOIN scripts s
+                    ON b.place=s.place AND b.path=s.path WHERE b.place=? AND b.path=?""", (place, path)).fetchone()
+                if row is None:
+                    continue
+                local = read_text(self.work_file(place, path))
                 if local == row["source"] == row["remote"]:
                     continue
                 if local != row["source"]:
@@ -3610,7 +3826,7 @@ class Workspace(LiveSync):
                                 "baseline_hash": digest(row["source"]),
                                 "studio_changed": (row["remote"] != row["source"]) if current else "unknown"})
             observed = {row["path"] for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))}
-            for path in self._local_scripts(place):
+            for path in sorted(seen):
                 if path in based:
                     continue
                 try:
@@ -3642,7 +3858,9 @@ class Workspace(LiveSync):
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
         matching, differing, missing_local, groups = 0, [], [], {}
         identified = 0
-        for row in rows:
+        with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
+            texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
+        for row, local in zip(rows, texts):
             metadata = json.loads(row["metadata"]) if row["metadata"] else {}
             if metadata.get("script_guid"):
                 identified += 1
@@ -3658,11 +3876,7 @@ class Workspace(LiveSync):
                 group = groups.setdefault((parent, name), {"name": name, "parent": parent, "category": category,
                                                           "scripts": []})
                 group["scripts"].append(row["path"])
-            try:
-                local = read_text(self.work_file(place, row["path"]))
-            except (OSError, UnicodeError, ValueError):
-                local = None
-            if local is None:
+            if local is None or local is False:
                 missing_local.append(row["path"])
             elif local == row["source"]:
                 matching += 1
@@ -3672,8 +3886,7 @@ class Workspace(LiveSync):
                 state = state or ("not_scanned" if row["path"] in based else "unbased")
                 differing.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
-        local_only = sorted(path.relative_to(files).as_posix() for path in files.rglob("*.luau")
-                            if path.is_file() and path.relative_to(files).as_posix() not in observed) if files.is_dir() else []
+        local_only = sorted(path for path in bridge_files.listing(files) if path not in observed)
         categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
         ambiguous = []
         for category, totals in categories.items():
@@ -3720,14 +3933,22 @@ class Workspace(LiveSync):
         atomic_write(output, row["source"])
         return {"exported": str(output), "hash": source_hash}
 
-    def checkpoint(self, place):
+    def checkpoint(self, place, known=None):
+        """`known` is {path: hash} of the last checkpoint this process made, updated here. With it only the scripts
+        that changed are compared, and None is returned when there is none."""
         if place not in self.config["places"]:
             raise ValueError("Unknown place")
         with (self.state / f"checkpoint-{place}.lock").open("a+b") as lockfile:
             lock_file(lockfile)
             with self.connect() as connection:
                 self.require_ready(connection, place)
-                rows = connection.execute("SELECT path,source FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall()
+                connection.execute("BEGIN")
+                current = dict(connection.execute("SELECT path,hash FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall())
+                if known and known == current:
+                    return None
+                changed = [path for path, source_hash in current.items() if not known or known.get(path) != source_hash]
+                rows = [connection.execute("SELECT path,source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
+                        for path in changed]
             repository = self.state / "git" / place
             repository.mkdir(parents=True, exist_ok=True)
             hooks = self.state / "git-empty-hooks"
@@ -3743,19 +3964,22 @@ class Workspace(LiveSync):
 
             if not (repository / ".git").exists():
                 git("init", "-q")
-            current = {row["path"] for row in rows}
             for path in git("ls-files", "-z").stdout.split("\0"):
                 if path and path not in current:
                     inside(repository, path).unlink(missing_ok=True)
             for row in rows:
                 path = inside(repository, row["path"])
                 if read_text(path) != row["source"]:
-                    atomic_write(path, row["source"], 0o600)
+                    # The next process compares every copy again.
+                    atomic_write(path, row["source"], 0o600, durable=False)
             git("add", "--all", "--", ".")
             if git("diff", "--cached", "--quiet", check=False).returncode:
                 git("-c", "user.name=Studio Workflow", "-c", "user.email=studio-workflow@localhost", "commit", "-q", "-m", "Studio source checkpoint")
             head = git("rev-parse", "HEAD", check=False)
-            return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(rows)}
+            if known is not None:
+                known.clear()
+                known.update(current)
+            return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(current)}
 
 
 def make_server(workspace: Workspace, wake=None):
@@ -3878,6 +4102,17 @@ def make_server(workspace: Workspace, wake=None):
                     self.respond(400, {"error": "Unknown place"})
                 else:
                     self.respond(200, {"ok": True, "status": workspace.status(place, compact=query.get("compact") == "1")})
+            elif url.path == "/search":
+                try:
+                    limit = int(query.get("limit", "8"))
+                    text, place = query.get("query", ""), query.get("place")
+                    if place is not None and place not in workspace.config["places"]:
+                        raise ValueError("Unknown place")
+                    self.respond(200, workspace.query(text, place, limit, observed=query.get("observed") == "1"))
+                except ValueError as error:
+                    self.respond(400, {"error": str(error)})
+                except (OSError, sqlite3.Error) as error:
+                    self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
             else:
                 self.respond(404, {"error": "Not found"})
 
@@ -3973,6 +4208,7 @@ CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit cop
 FULL_SCAN_SECONDS = 30
 IDLE_TICK_SECONDS = 10
 SCAN_PAUSE_SECONDS = 0.25
+REPORT_DELAY_SECONDS = 3
 BUSY_RETRY_SECONDS = 5
 UNWATCHED_TICK_SECONDS = 0.5  # nothing but the scan notices a save there
 OPEN_ROUTES = frozenset({"/console", "/poll", "/wait", "/wake"})  # no receipt, and no answer waits for the index lock
@@ -3989,6 +4225,36 @@ def next_scan_at(now, timeout, due):
     """`due` is when the next save is ready. One already in the past was missed by a scan that failed, so it
     waits for the shortest pause instead of repeating that scan without rest."""
     return min(now + timeout, due if due > now else now + SCAN_PAUSE_SECONDS)
+
+
+def report_due(now, last, changed, save_due):
+    """It reads every script's metadata, so scans closer than a second share one report, and a save about to be
+    sent goes first. Saves that never stop hold it for REPORT_DELAY_SECONDS at most."""
+    if save_due < math.inf and now - last < REPORT_DELAY_SECONDS:
+        return False
+    return bool(changed) or now - last >= 1
+
+
+class _Checkpoints:
+    """Copies the places to their local Git history on a thread of its own: it takes seconds on a large place, and
+    saves wait for the maintenance thread."""
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.known = {}
+        self.thread = None
+
+    def start(self, places):
+        if places and not (self.thread and self.thread.is_alive()):
+            self.thread = threading.Thread(target=self._run, args=(places,), daemon=True, name="checkpoint")
+            self.thread.start()
+
+    def _run(self, places):
+        for place in places:
+            try:
+                self.workspace.checkpoint(place, self.known.setdefault(place, {}))
+            except Exception as error:
+                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
 
 
 class _RecoverySchedule:
@@ -4044,11 +4310,17 @@ def serve(workspace: Workspace):
     server = make_server(workspace, wake)
     workspace.pool_connections()
     watch = FolderWatch([workspace.root / "studio" / place / "Files" for place in workspace.config["places"]], wake)
-    watch.start()
+    if watch.start():
+        workspace.local_files.watch = watch
 
     def maintenance():
         fingerprints = {}
+        try:
+            fingerprints = workspace.known_fingerprints()
+        except (OSError, sqlite3.Error) as error:
+            print("Maintenance: " + str(error), file=sys.stderr, flush=True)
         saves = SaveClock(workspace)
+        checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
         last_checkpoint = 0
         last_full_scan = 0
@@ -4064,6 +4336,8 @@ def serve(workspace: Workspace):
                 continue
             settling = None
             try:
+                if saves.due() == math.inf:
+                    workspace.verify_inherited(INHERITED_BATCH if live else 10 * INHERITED_BATCH)
                 changed = workspace.archive_local_changes(fingerprints)
                 saves.tick(changed, time.monotonic(), workspace.unread_files(changed, fingerprints))
                 workspace.deliver_deferred()
@@ -4074,16 +4348,13 @@ def serve(workspace: Workspace):
                     last_full_scan = time.monotonic()
                 else:
                     settling = workspace.auto_sync(only=changed)
-                # It reads every script's metadata, so scans closer than a second share one report.
-                if changed or time.monotonic() - last_report >= 1:
+                if report_due(time.monotonic(), last_report, changed, saves.due()):
                     workspace.write_sync_status()
                     last_report = time.monotonic()
                 if time.monotonic() - last_checkpoint > 300:
                     last_checkpoint = time.monotonic()
                     workspace.compact_index(time.time())
-                    for place, status in workspace.status().items():
-                        if status["state"] == "ready":
-                            workspace.checkpoint(place)
+                    checkpoints.start([place for place, status in workspace.status().items() if status["state"] == "ready"])
                 # Nothing can be delivered without Studio, so tick slowly until the plugin calls in.
                 with workspace.connect() as connection:
                     live = bool(connection.execute("SELECT 1 FROM sessions WHERE heartbeat > ?",
