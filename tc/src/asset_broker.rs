@@ -5,12 +5,12 @@ use super::super::{LIMITED, WORKERS};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 // Of the whole computer.
-pub(in super::super) const TRANSFERS: usize = 16;
+pub(in super::super) const TRANSFERS: usize = 64;
 static LOCAL: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_TRANSFERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,23 +56,53 @@ fn pending(dir: &Directory) -> Checked<Duration> {
 pub(in super::super) struct Transfers {
     dir: Option<Arc<Directory>>,
     next: AtomicUsize,
+    line: Waiting,
 }
 
+/// A download's slot among those of the computer: the file it locks, and since when.
+type Slot = (File, Instant);
+
+/// The downloads of this process that wait for a slot.
+#[derive(Default)]
+struct Line {
+    waiting: usize,
+    // One of them looks for a free slot. The others sleep: looking opens and locks files.
+    looking: bool,
+    // Slots of downloads that ended here, for those that wait.
+    free: Vec<Slot>,
+}
+
+type Waiting = Arc<(Mutex<Line>, Condvar)>;
+
+/// How long a process may pass a slot on before the other games can have it.
+const TURN: Duration = Duration::from_secs(1);
+
 pub(in super::super) struct Transfer {
-    slot: Option<File>,
+    slot: Option<Slot>,
+    line: Waiting,
 }
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if self.slot.is_none() {
-            LOCAL_TRANSFERS.fetch_sub(1, Ordering::Release);
+        let (line, changed) = &*self.line;
+        match self.slot.take() {
+            Some(slot) => {
+                let mut line = held(line);
+                if line.waiting > line.free.len() && slot.1.elapsed() < TURN {
+                    line.free.push(slot);
+                }
+            }
+            None => {
+                LOCAL_TRANSFERS.fetch_sub(1, Ordering::Release);
+            }
         }
+        changed.notify_one();
     }
 }
 
 impl Transfers {
     pub(super) fn new(dir: Option<Arc<Directory>>) -> Self {
-        Self { dir, next: AtomicUsize::new(std::process::id() as usize / 4) }
+        Self { dir, next: AtomicUsize::new(std::process::id() as usize / 4), line: Waiting::default() }
     }
 
     /// The folder of this account, beside the installed tools. None leaves the limit to this process.
@@ -88,34 +118,66 @@ impl Transfers {
         Self::new(None)
     }
 
-    pub(in super::super) fn acquire(&self, until: Instant) -> Checked<Transfer> {
-        let mut index = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut polls = 0u64;
-        loop {
+    /// Tries a few slots, from where the last search stopped. Some(None) is one of this process's own.
+    fn look(&self) -> Option<Option<Slot>> {
+        for _ in 0..8 {
+            let slot = self.next.fetch_add(1, Ordering::Relaxed) % TRANSFERS;
             let now = Instant::now();
-            if now >= until {
-                return Err(TIMEOUT);
-            }
-            let slot = index % TRANSFERS;
             // A folder that stops working must not stop the downloads.
-            let taken = self.dir.as_ref().map(|dir| lock(dir, &dir.path.join(format!("cdn-{slot}.lock")), now, Duration::ZERO));
-            match taken {
-                Some(Ok(Some(file))) => return Ok(Transfer { slot: Some(file) }),
+            match self.dir.as_ref().map(|dir| lock(dir, &dir.path.join(format!("cdn-{slot}.lock")), now, Duration::ZERO)) {
+                Some(Ok(Some(file))) => return Some(Some((file, now))),
                 Some(Ok(None)) => {}
                 None | Some(Err(_)) => {
                     let free = |n| (n < TRANSFERS).then_some(n + 1);
                     if LOCAL_TRANSFERS.try_update(Ordering::AcqRel, Ordering::Acquire, free).is_ok() {
-                        return Ok(Transfer { slot: None });
+                        return Some(None);
                     }
                 }
             }
-            index = index.wrapping_add(1);
-            polls += 1;
-            if polls.is_multiple_of(4) {
-                let backoff = Duration::from_millis((polls / 2).min(20) + slot as u64);
-                std::thread::sleep(backoff.min(until.saturating_duration_since(Instant::now())));
-            }
         }
+        None
+    }
+
+    pub(in super::super) fn acquire(&self, until: Instant) -> Checked<Transfer> {
+        let (shared, changed) = &*self.line;
+        let mut line = held(shared);
+        line.waiting += 1;
+        let (mut looks, mut rest) = (false, 5);
+        let found = loop {
+            if let Some(slot) = line.free.pop() {
+                break Ok(Some(slot));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(TIMEOUT);
+            }
+            if !looks && !line.looking {
+                (looks, line.looking) = (true, true);
+            }
+            let pause = if looks {
+                drop(line);
+                let found = self.look();
+                line = held(shared);
+                if let Some(slot) = found {
+                    break Ok(slot);
+                }
+                rest = (rest * 2).min(20);
+                Duration::from_millis(rest)
+            } else {
+                Duration::from_millis(250)
+            };
+            line = changed.wait_timeout(line, pause.min(left)).unwrap_or_else(|e| e.into_inner()).0;
+        };
+        line.waiting -= 1;
+        if looks {
+            line.looking = false;
+        }
+        // Whoever gave up leaves no slot taken for nobody.
+        let waiting = line.waiting;
+        line.free.truncate(waiting);
+        drop(line);
+        changed.notify_one();
+        found.map(|slot| Transfer { slot, line: self.line.clone() })
     }
 }
 

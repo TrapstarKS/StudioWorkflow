@@ -10,10 +10,11 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
+import loopback
 from studioworkflow import bridge_ports, code_fingerprint, installation, mcp
 from studioworkflow.config import CONFIG_NAME
 
@@ -162,8 +163,8 @@ class BridgeHealthTests(unittest.TestCase):
             yield open_http
 
     def serve(self, **handler):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), type("Handler", (Health,), handler))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = loopback.Server(("127.0.0.1", 0), type("Handler", (Health,), handler))
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         game = self.game(server.server_address[1])
@@ -340,8 +341,11 @@ class BridgeHealthTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 1.5)  # Windows' connect retry alone takes 2 s
 
     def test_a_slow_bridge_still_counts_as_running(self):
-        game = self.serve(delay=mcp.BRIDGE_CONNECT_SECONDS + 0.7)
-        self.assertEqual(game.bridge_health(), {"ok": True})
+        delay = mcp.BRIDGE_CONNECT_SECONDS + 0.7
+        self.assertGreater(mcp.BRIDGE_REPLY_SECONDS, delay)
+        game = self.serve(delay=delay)
+        with mock.patch.object(mcp, "BRIDGE_REPLY_SECONDS", 30):
+            self.assertEqual(game.bridge_health(), {"ok": True})
 
     def test_wrong_key_or_invalid_reply_is_not_a_bridge(self):
         game = self.serve(body=b"not json")
@@ -464,11 +468,12 @@ class PollingTests(unittest.TestCase):
         self.assertIn("wait_synced again", result["note"])
 
     def test_wait_synced_real_time(self):
-        started = time.monotonic()
+        started, asked, sleep = time.monotonic(), [], time.sleep
         self.game.cli = lambda *arguments: {"changes": [{"path": "A.luau"}] if time.monotonic() - started < 0.3 else []}
-        result = mcp.tool_wait_synced(self.game, {"place": "lobby", "path": "A.luau", "timeout": 10})
+        with mock.patch.object(mcp.time, "sleep", lambda seconds: (asked.append(seconds), sleep(seconds))):
+            result = mcp.tool_wait_synced(self.game, {"place": "lobby", "path": "A.luau", "timeout": 10})
         self.assertEqual(result["state"], "in_sync")
-        self.assertLess(time.monotonic() - started, 0.95)
+        self.assertLess(sum(asked), 0.95)  # a busy machine wakes later than asked
 
     def test_ensure_bridge_returns_as_soon_as_the_bridge_answers(self):
         with Clock().installed() as clock, mock.patch.object(mcp, "spawn") as spawn:

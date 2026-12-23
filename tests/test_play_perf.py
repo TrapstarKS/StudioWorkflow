@@ -745,7 +745,7 @@ class PlayPerformanceTests(unittest.TestCase):
         with mock.patch.object(performance, "finish", side_effect=hold) as callback:
             try:
                 run = self.play(file="p.rbxl", perf={"baseline": baseline}, report="full", wait=0)["run_id"]
-                self.assertTrue(entered.wait(5))
+                self.assertTrue(entered.wait(30))
                 for fields in ({"perf": {}}, {"perf": True, "cancel": True}, {"perf": None}, {"strict_apis": True}):
                     with self.assertRaisesRegex(mcp.ToolError, "new play_test"):
                         self.play(run_id=run, **fields)
@@ -805,7 +805,7 @@ class PlayPerformanceTests(unittest.TestCase):
             with self.subTest(committed=committed), mock.patch.object(performance, "finish", side_effect=hold):
                 try:
                     run = self.play(source="live", perf=True, wait=0)["run_id"]
-                    self.assertTrue(entered.wait(5))
+                    self.assertTrue(entered.wait(30))
                     pending = self.play(run_id=run, cancel=True, wait=0)
                     self.assertTrue(pending["running"])
                     self.assertEqual(pending.get("cancelling", False), not committed)

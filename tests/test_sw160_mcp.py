@@ -399,12 +399,12 @@ class WorkspaceCase(unittest.TestCase):
         def opened(game, args):
             mcp_jobs.callback()({"phase": "waiting_for_plugin"})
             started.set()
-            gate.wait(3)
+            gate.wait(30)
             return {"state": "ready"}
         with mock.patch.object(mcp, "studio_locked", side_effect=opened) as launch:
             result = mcp.tool_studio(self.game, {"action": "open", "background": True})
             try:
-                self.assertTrue(started.wait(2))
+                self.assertTrue(started.wait(30))
                 args = {"action": "wait", "job_id": result["job_id"], "wait": 0}
                 self.assertEqual(mcp.tool_studio(self.game, args)["phase"], "waiting_for_plugin")
             finally:

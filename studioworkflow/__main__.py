@@ -7,6 +7,7 @@ import getpass
 from http.client import RemoteDisconnected
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -473,6 +474,9 @@ def parser():
                                    'Bool, String, Int32 or Float64 (safe integer expected).')
     studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
+    fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts and the default sky of Roblox Studio from "
+                                                     "Roblox for pictures (dry run without --confirm)")
+    fonts.add_argument("--confirm", action="store_true")
     commands.add_parser("key-check", help="check the Open Cloud key: scopes and access to every configured place")
     studio_close = commands.add_parser(
         "studio-close", help="save if needed, then cleanly quit that place's Studio (never forced)",
@@ -527,6 +531,21 @@ def unknown_place(place, places):
     return error
 
 
+def can_ask():
+    """On Windows the null device also says that it is a terminal, and a question to it ends the setup."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+    try:
+        console = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+    except (OSError, ValueError):
+        return False
+    return bool(ctypes.WinDLL("kernel32").GetConsoleMode(console, ctypes.byref(ctypes.c_uint32())))
+
+
 def ask(question, default):
     return input(f"{question} [{default}]: ").strip() or default
 
@@ -551,7 +570,9 @@ def ask_key(root):
 
 def initialize(args):
     from .config import read_config
-    from .installation import configure, install_startup, parse_places
+    from . import linux
+    from .installation import _start_direct as start_direct, configure, install_startup, parse_places
+    from .playtest import play_binary
 
     if not shutil.which("git"):
         raise ValueError("Install Git before setup; it is required for conflict merges and checkpoints")
@@ -559,7 +580,7 @@ def initialize(args):
         places = parse_places(args.place)
     elif (args.root / "studio-workflow.json").exists():
         places = read_config(args.root)["places"]
-    elif sys.stdin.isatty():
+    elif can_ask():
         print("StudioWorkflow guided setup. Place IDs come from print(game.PlaceId) in Studio (not the Universe ID).")
         values = input("Places, separated by commas (lobby=123456, arena=987654): ")
         places = parse_places(values.split(","))
@@ -569,7 +590,7 @@ def initialize(args):
             args.startup = ask("Start the bridge now and at login? (y/n)", "y").lower().startswith("y")
     else:
         raise ValueError("Non-interactive setup needs --place alias=PLACE_ID")
-    if not args.place and sys.stdin.isatty() and not args.package_key_file and not (
+    if not args.place and can_ask() and not args.package_key_file and not (
             (args.root / "studio-workflow.json").exists() and read_config(args.root).get("package_api_key_file")):
         args.package_key_file = ask_key(args.root)
     workspace, plugin = configure(args.root, places, port=args.port, plugins_dir=args.plugins_dir,
@@ -595,10 +616,27 @@ def initialize(args):
     else:
         result["api_key"] = {"ok": False, "problem": "No Open Cloud key configured (only needed for packages, "
                              "studio-close/publish and servers-restart)"}
-    if args.startup:
+    if args.startup and sys.platform == "linux" and not linux.service_available():
+        start_direct(workspace)
+        result["startup"], result["startup_note"] = None, linux.NO_SERVICE
+    elif args.startup:
         result["startup"] = str(install_startup(workspace))
+        if sys.platform == "linux" and (note := linux.service_note()):
+            result["startup_note"] = note
     else:
         result["next"] = "Start or restart studioworkflow run, reopen Studio, then run doctor"
+    if sys.platform == "linux":
+        result.update(restart_studio_required=False, studio=linux.NO_STUDIO, next=(
+            "Connect the MCP server" if args.startup
+            else "Start or restart studioworkflow run, or connect the MCP server"))
+        try:
+            play_binary()
+        except (OSError, RuntimeError, ValueError):
+            result["play_test"] = "Not installed. See Native tools in docs/setup.md."
+        if problem := linux.vulkan_problem():
+            result["pictures"] = problem
+        if problem := linux.text_problem():
+            result["interface_text"] = problem
     return result
 
 
@@ -671,6 +709,9 @@ def execute(args):
     if args.command == "doctor":
         from .diagnostics import doctor
         return doctor(args.root)
+    if args.command == "studio-fonts":
+        from .studio_fonts import fetch
+        return fetch(confirm=args.confirm)
     if args.command == "rbxl":
         return rbxl_command(args)
     if args.command in ("play-test", "seed-assets", "seed_assets"):
@@ -741,20 +782,26 @@ def workspace_command(args, resources, read_only, waiting):
             workspace = open_index(False)
     if args.command == "serve":
         from .bridge import serve
+        from .turns import ask_for_turns
+        from .supervisor import end_with_supervisor
+        end_with_supervisor()
+        ask_for_turns()
         serve(workspace)
         return
     if args.command == "run":
         from .supervisor import run
-        run(workspace)
+        if run(workspace) is False and _left_by_a_crash(workspace):
+            raise SystemExit(75)  # launchd tries again, and takes over once that bridge ends
         return
     if args.command == "stop":
         from .supervisor import request_stop
         request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
-        return {"stop_requested": True, "note": "Use uninstall to remove login startup; a configured service manager may restart the server"}
+        return {"stop_requested": True, "note": "Use uninstall to remove login startup; it starts the server again at the next login"}
     if args.command == "uninstall":
         from .installation import uninstall
         uninstall(workspace)
-        return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved. Reopen Studio to unload the plugin."}
+        return {"uninstalled": True, "note": "Plugin and login startup removed; local files and history preserved."
+                + ("" if sys.platform == "linux" else " Reopen Studio to unload the plugin.")}
     if args.command == "status":
         from . import edit_owner, mcp, observer_save
         result = workspace.status(args.place)
@@ -870,6 +917,14 @@ def workspace_command(args, resources, read_only, waiting):
     if getattr(args, "path", None) is not None:
         return method(args.place, args.path)
     return method(args.place)
+
+
+def _left_by_a_crash(workspace):
+    """Started by launchd, and the bridge that already runs has no supervisor."""
+    from .bridge_ports import bridge_locked
+    from .installation import _supervisor_running
+    return (os.environ.get("XPC_SERVICE_NAME", "").startswith("local.studioworkflow.")
+            and not _supervisor_running(workspace) and bridge_locked(workspace))
 
 
 def main(argv=None):

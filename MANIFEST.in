@@ -4,13 +4,15 @@ include core/Cargo.toml core/Cargo.lock core/README.md
 recursive-include core/src *.rs *.py *.sql
 include tc/Cargo.toml tc/Cargo.lock tc/src/*.rs tc/src/bin/play_test.rs
 include tc/src/replication/*.rs tc/src/replication/bridge.luau
+include tc/linux/asound.c tc/linux/build.py tc/mac/build.py
 
 # Native integration scenarios. Cargo tests also embed api_parity/scheduler.luau.
 include tests/fixtures/api_parity/compare.py tests/fixtures/api_parity/*.luau
 include tests/fixtures/replication/scenarios.py tests/fixtures/replication/*.luau
 
 # Files loaded by tests outside setuptools' default tests/test*.py pattern.
-include tests/measure_play.py tests/prepare_prebuilt.py
+include tests/measure_play.py tests/prepare_prebuilt.py tests/run.py tests/impact.py tests/edit_cycle.py tests/local_ci.py tests/package.py
+include tests/loopback.py tests/mac_check.py tests/mac_job.py tests/check_native.py tests/check_install.py
 include setup.sh setup.ps1
 include tests/observer_lifecycle.luau tests/operation_chunks.luau
 
@@ -19,4 +21,4 @@ include CONTRIBUTING.md docs/setup.md docs/prebuilt.md docs/workflow.md docs/stu
 include docs/mcp.md docs/play-test.md docs/api-diagnostics.md docs/visual-comparison.md
 include docs/performance.md docs/measure-play.md docs/recording.md docs/release-1.3.0.md
 include docs/release-1.4.0.md docs/release-1.5.0.md
-include CHANGELOG.md docs/release-1.6.0.md docs/release-1.6.1.md docs/release-1.7.0.md docs/release-1.7.1.md docs/release-1.7.2.md
+include CHANGELOG.md docs/release-1.6.0.md docs/release-1.6.1.md docs/release-1.7.0.md docs/release-1.7.1.md docs/release-1.7.2.md docs/release-1.8.0.md

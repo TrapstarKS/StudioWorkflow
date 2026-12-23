@@ -5,12 +5,27 @@ Run: python -m studioworkflow.mcp --root GAME_FOLDER (a projects catalog folder 
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__":
+    if "--worker" not in sys.argv:
+        # The client starts this process, which only relays to a worker: it needs none of what is below.
+        from . import mcp_transport
+        mcp_transport.main()
+        sys.exit()
+    import threading
+    from . import prebuilt, turns
+    turns.ask_for_turns()
+    threading.Thread(target=prebuilt.probe_installed, name="installed tools", daemon=True).start()
+
 import atexit
+import collections
 import contextlib
 import functools
 import http.client
 import importlib
 import json
+import math
 import os
 import queue
 import re
@@ -18,7 +33,6 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -180,7 +194,7 @@ class Game:
         if (status["state"] in LIVE_STATES or "pid" in status) and not valid_process_record(status):
             raise ToolError("Invalid observer process identity. Check the state file and PID before reconnecting.")
         if status["state"] in LIVE_STATES:
-            if write_target is not None and (os.name == "nt" or sys.platform == "darwin"):
+            if write_target is not None and (os.name == "nt" or sys.platform in ("darwin", "linux")):
                 fields = ("pid", "started", "process_started", "exe", "api_port")
                 if (any(write_target.get(k) != status.get(k) for k in fields)
                         or not process_matches(status, require_identity=True)):
@@ -276,7 +290,7 @@ class Game:
             if CALLS.gave_up():
                 raise ToolError("StudioMCP request cancelled")
             if not command:
-                raise ToolError(f"Cannot find StudioMCP. {recovery}")
+                raise ToolError(studio_absent() or f"Cannot find StudioMCP. {recovery}")
             proxy = StudioMCP(command, timeout=120)
             CALLS.on_give_up(proxy.close)
             self._studio = proxy.__enter__()
@@ -577,9 +591,20 @@ def tool_setup(target, a):
         result["team_create_observer"] = "ready"
     except ToolError as error:
         result["team_create_observer"] = str(error)
-    result["next"] = ("Call status, then connect to work without Studio. If Roblox Studio is running, restart it once so "
-                      "the StudioWorkflow plugin loads (it syncs while Studio has the place open).")
+    if not studio_absent():
+        result["next"] = ("Call status, then connect to work without Studio. If Roblox Studio is running, restart it once "
+                          "so the StudioWorkflow plugin loads (it syncs while Studio has the place open).")
     return result
+
+
+def is_number(value):
+    """Also a number written as text, which was always accepted, and null, which each tool answers for itself."""
+    if value is None or isinstance(value, bool):
+        return value is None
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def call_tool(target, name, arguments):
@@ -596,6 +621,9 @@ def call_tool(target, name, arguments):
     for field, schema in TOOLS[name][2].items():
         if schema.get("type") == "boolean" and field in arguments:
             flag(arguments, field)
+        elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
+            raise ToolError(f"{field} must be a number, not "
+                            f"{json.dumps(arguments[field], ensure_ascii=False, default=str)[:80]}. Nothing was run.")
     if isinstance(target, Unconfigured) and target.resolved is not None:
         target = target.resolved
     if name == "setup":
@@ -855,17 +883,15 @@ def process_identity(pid):
     if sys.platform == "darwin":
         from . import mac_process
         return mac_process.process_identity(pid)
+    if sys.platform == "linux":
+        from . import linux
+        return linux.process_identity(pid)
     alive = _pid_state(pid)
     if alive is None:
         return None, None
     if not alive:
         return None
-    if os.name == "nt":
-        return _windows_identity(pid)
-    try:
-        return os.path.basename(os.readlink(f"/proc/{pid}/exe")), None
-    except OSError:
-        return None, None
+    return _windows_identity(pid) if os.name == "nt" else (None, None)
 
 
 # Observer status and legacy leases can record wall time after launch.
@@ -910,7 +936,7 @@ def process_matches(record, *, require_identity=False):
         return not require_identity
     if require_identity and (not exe or not record.get("started") or created > record["started"]):
         return False
-    if require_identity and sys.platform == "darwin" and name != exe:
+    if require_identity and sys.platform in ("darwin", "linux") and name != exe:
         return False
     if isinstance(exe, str) and exe and name and name.lower() != exe.lower():
         return False
@@ -1127,17 +1153,12 @@ def pause(delays, deadline, spent=0.0):
 
 
 def observer_binary():
+    if studio_absent():  # The observer signs in with the session that Studio keeps on the same computer.
+        raise ToolError(f"The Team Create observer needs Studio signed in on this computer. {studio_absent()}")
     try:
         return binaries.cargo_binary("studioworkflow-tc", REPOSITORY, shutil.which)
     except RuntimeError as error:
         raise ToolError(str(error)) from error
-
-
-def relative_path(path):
-    if not isinstance(path, str) or not path:
-        raise ToolError("path is required (relative to studio/<place>/Files)")
-    path = path.replace("\\", "/")
-    return path.split("/Files/", 1)[1] if "/Files/" in path else path
 
 
 def flag(arguments, field):
@@ -1550,8 +1571,10 @@ def connect_locked(game, a):
         place_id = game.place_id(place)
         # A launch hint can veto a new join. It cannot select a session or replace an observer.
         try:
-            title = studio._cached_title(game, place_id) if os.name == "nt" else None
+            title = studio._cached_title(game, place_id) if os.name == "nt" or sys.platform == "darwin" else None
             possible_studio = studio.studio_pids(place_id, title)
+        except studio._StudioUnsafe as error:
+            raise ToolError(str(error)) from error
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             raise ToolError("Cannot verify Studio for this place. " + edit_owner.WAIT) from error
         final = edit_owner.read(game, place, observer=current, for_connect=True)
@@ -1737,7 +1760,7 @@ def saved_proof(game, place, a):
         except ValueError as error:
             raise ToolError(str(error)) from None
     else:
-        paths = list(dict.fromkeys(map(relative_path, paths)))
+        paths = list(dict.fromkeys(mcp_reads.scripts(game, {"place": place}, paths)[1]))
     arguments = ["studio-saved", "--place", place, *(f"--path={path}" for path in paths)]
     if "targets" in a:
         arguments.append("--targets=" + encoded)
@@ -1928,9 +1951,18 @@ def studio_closed(result, place):
 # --- source tools ---
 
 def tool_search(game, a):
-    arguments = ["search", "--limit", int(a.get("limit", 8))]
-    if a.get("place"):
-        arguments += ["--place", game.place(a["place"])]
+    if not re.search(r"\w", str(a.get("query") or "")):
+        raise ToolError("search needs a query with at least one word (letters, digits or _), such as a function name. "
+                        "For punctuation use your own search on studio/<place>/Files.")
+    place, limit = game.place(a["place"]) if a.get("place") else None, int(a.get("limit", 8))
+    if isinstance(a["query"], str) and hasattr(game, "state"):
+        # The bridge follows the folders, so it opens only the files that changed.
+        answer = mcp_bridge.search(game, a["query"], place, limit, bool(a.get("observed")), on_open=CALLS.on_give_up)
+        if answer is not None:
+            return answer
+    arguments = ["search", "--limit", limit]
+    if place:
+        arguments += ["--place", place]
     if a.get("observed"):
         arguments.append("--observed")
     return game.cli(*arguments, "--", a["query"])
@@ -1952,7 +1984,8 @@ def wait_for_change(game, a):
 def tool_read_script(game, a):
     if "paths" in a:
         return mcp_reads.batch(game, a)
-    return game.cli("read", "--place", game.place(a.get("place")), "--path", relative_path(a.get("path")),
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
+    return game.cli("read", "--place", place, "--path", path,
                     "--start", int(a.get("start", 1)), "--lines", int(a.get("lines", 80)))
 
 
@@ -1975,17 +2008,34 @@ def differing_files(reply):
     return {row["path"]: row for row in rows}
 
 
+WHOLE_CHANGES = 50
+CHANGES_PAGE = 200
+
+
 def tool_changes(game, a):
     reply = game.cli("changes", "--place", game.place(a.get("place")))
     if differing_files(reply) is None:
         raise ToolError("Incomplete answer about the files that differ from the place, so nothing is known in sync. "
                         "Call status and, if it warns about versions, update.")
     inventory = reply.get("inventory")
+    listed = changes_page(reply["changes"], int(a.get("offset") or 0))
     if not isinstance(inventory, dict):
-        return {"changes": reply["changes"], "note": UNDATED_NOTE}
-    result = {"inventory": inventory, "changes": reply["changes"]}
+        return {**listed, "note": UNDATED_NOTE}
+    result = {"inventory": inventory, **listed}
     if inventory.get("state") != "current":
         result["note"] = STALE_INVENTORY_NOTE
+    return result
+
+
+def changes_page(rows, offset):
+    """A short list whole. A long one, such as after a formatter ran, by pages and without the hashes."""
+    if len(rows) <= WHOLE_CHANGES and not offset:
+        return {"changes": rows}
+    page = [{key: row[key] for key in ("path", "state", "studio_changed") if row.get(key) not in (None, False, "unknown")}
+            for row in rows[max(0, offset):][:CHANGES_PAGE]]
+    result = {"total": len(rows), "by_state": dict(collections.Counter(str(row.get("state")) for row in rows)), "changes": page}
+    if max(0, offset) + len(page) < len(rows):
+        result["next_offset"] = max(0, offset) + len(page)
     return result
 
 
@@ -1999,8 +2049,7 @@ def with_next(result):
 
 
 def tool_apply(game, a):
-    place = game.place(a.get("place"))
-    path = relative_path(a.get("path"))
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
     if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
     arguments = ["apply", "--place", place, "--path", path, "--wait", float(a.get("wait", 30))]
@@ -2023,8 +2072,7 @@ def tool_hold(game, a):
     action = a.get("action")
     if action not in ("checkout", "release", "rebase", "resume"):
         raise ToolError("action must be checkout, release, rebase or resume")
-    path = relative_path(a.get("path"))
-    place = game.place(a.get("place"))
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
     if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
     arguments = [action, "--place", place, "--path", path]
@@ -2064,11 +2112,11 @@ def offline_wait_seconds(a):
 
 def tool_wait_synced(game, a, *, owns_files=False):
     offline_wait_seconds(a)
-    place = game.place(a.get("place"))
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
-    paths = list(dict.fromkeys(relative_path(path) for path in ([a["path"]] if a.get("path") else []) + (many or [])))
+    place, paths = mcp_reads.scripts(game, a, ([a["path"]] if a.get("path") else []) + (many or []))
+    paths = list(dict.fromkeys(paths))
     if not paths:  # no path given means every file the bridge lists as differing
         reply = game.cli("changes", "--place", place)
         listed = differing_files(reply)
@@ -2104,9 +2152,21 @@ def tool_wait_synced(game, a, *, owns_files=False):
                 result[state] = True
         if any(item["state"] == "waiting_for_editor" for item in results):
             result["offline"] = True
-        notes = {item["note"] for item in results if item.get("note")}
+        notes = {}
+        for item in results:
+            if item.get("note"):
+                notes.setdefault(item["note"], []).append(item)
         if notes:
             result["note"] = " | ".join(sorted(notes))
+        if len(results) > REPEATED_NOTES and notes:
+            # One line for many files: the text is said once above, under the state it belongs to.
+            if len(notes) > 1:
+                result["note"] = " | ".join(sorted(f"{'/'.join(sorted({item['state'] for item in items}))}: {note}"
+                                                   for note, items in notes.items()))
+            for items in notes.values():
+                if len(items) > 1:
+                    for item in items:
+                        del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
     if syntax is not None:
@@ -2116,6 +2176,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
             result["note"] = " | ".join(filter(None, ("The file does not compile (loadstring would return nil): fix the "
                                                       "syntax error and save again", result.get("note"))))
     return result
+
+
+REPEATED_NOTES = 8  # files in one answer
 
 
 # What a save alone never sends, by the state the bridge gives the file. Each is final while the place is observed.
@@ -2599,10 +2662,10 @@ def tool_console(game, a):
 
 
 def tool_check_syntax(game, a):
-    arguments = ["syntax", "--place", game.place(a.get("place")), "--limit", int(a.get("limit", 50))]
-    paths = a.get("paths") or ([a["path"]] if a.get("path") else [])
+    place, paths = mcp_reads.scripts(game, a, a.get("paths") or ([a["path"]] if a.get("path") else []))
+    arguments = ["syntax", "--place", place, "--limit", int(a.get("limit", 50))]
     for path in paths:
-        arguments += ["--path", relative_path(path)]
+        arguments += ["--path", path]
     return game.cli(*arguments)
 
 
@@ -2672,7 +2735,8 @@ def tool_rbxl_query(game, a):
 def tool_history(game, a):
     if a.get("operation"):
         return game.cli("operation", a["operation"])
-    return game.cli("history", "--place", game.place(a.get("place")), "--path", relative_path(a.get("path")))
+    place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
+    return game.cli("history", "--place", place, "--path", path)
 
 
 def tool_pause_sync(game, a):
@@ -3295,8 +3359,10 @@ UNSPLIT_RECORDING_NOTE = (" Rendering a video is not real time and can take minu
                           "video: video.requested_frames is the video's alone, and video.png_files (when present) "
                           "counts every PNG out of video.requested_png_files.")
 FRAME_FILE = re.compile(r"frame-[0-9]{3,4}\.png")
-PICTURE_ONLY_HINT = ("steps_ok is true: no step failed. ok is false because the picture lacks assets, listed under missing in each "
-                     "capture. Do not treat it as a game failure, nor the picture as complete.")
+PICTURE_ONLY_HINT = ("steps_ok is true: no step failed. ok is false because the picture lacks what missing and missing_ui list in "
+                     "each capture. Do not treat it as a game failure, nor the picture as complete.")
+TEXT_HINT = ("The picture has no interface text: no font for it was found. missing_ui names each one. Text is drawn "
+             "with the fonts of the Roblox Studio installed on this computer.")
 PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
                   "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
@@ -3347,6 +3413,15 @@ def play_hints(report, preload_steps=()):
     refused = refused_assets(report)
     retry = report.get("asset_failure_run") and report.get("asset_retry_count")
     excluded = False
+    visual = report.get("visual")
+    shots = visual.get("captures") if isinstance(visual, dict) else None
+    shots = [shot for shot in shots if isinstance(shot, dict)] if isinstance(shots, list) else []
+    no_files = TEXT_HINT if any(map(play_assets.text_not_drawn, shots)) else None
+    if sys.platform == "linux" and (no_files or any(shot.get("sky_missing") for shot in shots)):
+        from .linux import text_problem
+        no_files = text_problem() or no_files
+    if no_files:
+        hints.append(no_files)
     if report.get("asset_auth") == "studio":
         reasons = report.get("asset_access", {}).get("reasons", {})
         scope = report.get("asset_scope", {})
@@ -3373,7 +3448,7 @@ def play_hints(report, preload_steps=()):
             hints.append(ASSET_403_HINT.format(count=refused["403"]))
         if refused["401"]:
             hints.append(ASSET_401_HINT.format(count=refused["401"]))
-    elif any(refused.values()) or report.get("render_incomplete") is True or (
+    elif any(refused.values()) or report.get("render_incomplete") is True and not no_files or (
             report.get("assets_failed") and isinstance(report.get("visual"), dict)):
         hints.append(ASSET_GUEST_HINT)
     if retry and report.get("asset_auth") != "studio":
@@ -3385,7 +3460,13 @@ def play_hints(report, preload_steps=()):
         hints.append(PICTURE_ONLY_HINT)
     if isinstance(report.get("visual"), dict) and report["visual"].get("first_frame_complete") is False:
         visual = report["visual"]
-        if play_assets.waited_for_assets(visual):
+        if any("No Vulkan driver works here" in text for text in failed):
+            from .linux import vulkan_problem
+            hints.append(vulkan_problem() or "The installed Vulkan driver does not start here. The error of the failed "
+                         "step names the packages that work without a graphics card.")
+        elif no_files:
+            pass  # Said above, and waiting does not bring them.
+        elif play_assets.waited_for_assets(visual):
             hints.append("The first frame stayed incomplete after waiting. Inspect missing_visible and asset_scope "
                          "for pending downloads, exclusions, access errors or exhausted budgets.")
         elif excluded or any(refused.values()):
@@ -4022,6 +4103,14 @@ def require_studio(proxy, game):
         raise ToolError("StudioMCP disconnected. Check Studio and refresh studio_tools before trying again.")
 
 
+def studio_absent():
+    """Why no Studio can open here, or None where one could."""
+    if sys.platform != "linux":
+        return None
+    from . import linux
+    return linux.NO_STUDIO
+
+
 def tool_studio_tools(game, a):
     with mcp_route.studio_turn(game):
         tools = game.studio_tools(refresh=True)
@@ -4033,7 +4122,8 @@ def tool_studio_tools(game, a):
                 return {"tools": [tool]}
         raise ToolError("Studio does not advertise this tool. Refresh studio_tools with names_only.")
     if not tools:
-        return {"tools": [], "note": "Studio is not running or not connected to StudioMCP. Use studio(action=open) first."}
+        return {"tools": [], "note": studio_absent() or
+                "Studio is not running or not connected to StudioMCP. Use studio(action=open) first."}
     if a.get("names_only"):
         return {"tools": [t["name"] for t in tools]}
     return {"tools": [{"name": t["name"], "description": (t.get("description") or "")[:300],
@@ -4388,7 +4478,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
         if name in tools:
             break
     else:
-        raise ToolError(f"Studio has no tool {name!r}. Available: {', '.join(tools) or 'none (open Studio first)'}")
+        raise ToolError(not tools and studio_absent() or
+                        f"Studio has no tool {name!r}. Available: {', '.join(tools) or 'none (open Studio first)'}")
     properties, required = studio_session.schema(tools[name])
     plugin_action = studio_session.policy(tools[name])
     selectors = studio_session.MODEL_FIELDS & arguments.keys()
@@ -4728,8 +4819,8 @@ def tool_packages(game, a):
 # --- tool catalog ---
 
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
-PLACE = {"place": {**S, "description": "place alias (optional with one place); with a projects catalog: project/alias"}}
-CONFIRM = {"confirm": {**B, "description": "true only when the user explicitly asked for this action"}}
+PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
+CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
@@ -4926,8 +5017,9 @@ TOOLS = {
                 "deleted_in_studio, unbased (differs and never sent), local_only (a new file: not in the place) or "
                 "unknown. inventory says whether the place is observed now (state current) and how old the last "
                 "observation is; when it is not current, studio_changed is unknown and nothing is proven in sync. An "
-                "empty list proves no file either: wait_synced with paths compares each one.",
-                {**PLACE}),
+                "empty list proves no file either: wait_synced with paths compares each one. More than 50 files come "
+                "with total and by_state, 200 at a time: pass next_offset as offset for the rest.",
+                {**PLACE, "offset": {**N, "minimum": 0}}),
     "apply": (tool_apply, "Send one held or pending script file now and wait for confirmation (auto-sync normally does "
               "this). force overwrites a place-side change and needs confirm. confirmed=false means the place was not "
               "seen holding the source yet; state=busy with retry_after means the index was locked after queueing: "
@@ -5075,28 +5167,22 @@ TOOLS = {
                   '({"mode":"isolated","clients":2}) and steps (run or numeric wait only). Only in a projects catalog, '
                   'add place="project/alias" to route the launch and polls to the same workspace. Requires a compatible '
                   "binary. No fallback to shared Play. Check replication counters, steps, errors and not_covered. "
-                  "Shared Play uses the live place (needs connect), or "
-                  'with source="saved" the version last saved to Roblox (no connect: works while Roblox Studio has the '
-                  'place open), source="last" the copy the last live run exported, or file = a local place file. '
-                  "local_scripts=true plays the workspace's script files (studio/<place>/Files) over that place's own "
-                  'scripts: with source="saved" it tests script edits Roblox has not saved yet, without connect (only '
-                  "scripts; instances and properties stay as that version has them; local_scripts in the report lists "
-                  "what changed). A list of paths instead of true plays only those files, leaving out other unsent "
-                  "edits. "
-                  "PLAIN RUN: plays seconds of game time at real speed (default 10, max 300); the time the place takes to "
-                  "start is not counted (real_seconds in the report; stopped when a slow place used up the real time "
-                  "allowed before playing them). probe (Luau returning a value) starts "
+                  'Shared Play uses the live place (needs connect), source="saved" (no connect: works while Roblox '
+                  'Studio has the place open), source="last" or a local place file. '
+                  'local_scripts=true with source="saved" tests script edits Roblox has not saved yet (only scripts: '
+                  "instances and properties stay as that version has them; local_scripts in the report lists what "
+                  "changed). A list of paths instead of true leaves out other unsent edits. "
+                  "PLAIN RUN: plays seconds of game time at real speed, not counting the time the place takes to start "
+                  "(stopped says when a slow place used up the real time). probe (Luau returning a value) starts "
                   "with the run and its return ENDS the run: to look at the game later, wait inside it (task.wait). "
                   "Returns grouped problems, output, engine gaps (APIs not emulated) and the probe result. Isolated per "
                   "run: local DataStores only, HTTP off unless allow_http (public internet only), never saves or "
                   "publishes. profile keeps one player's local saves between runs (reset_profile wipes it; another user "
-                  "needs another profile); user = Roblox username or UserId to simulate (nobody is signed in). "
-                  'asset_auth="studio" checks saved assets with the local Studio account. Use asset_paths to prioritize '
-                  'a screen. Inspect asset_report, missing_visible and engine_gaps for rendering limitations. '
-                  "The player stays the guest or that simulated user. This option refuses allow_http and "
-                  'seeds (asset_account="studio" is the same option; give one). Without it assets load without an '
-                  "account and private ones are refused: asset_note, asset_access and hints say what was missing and "
-                  "what to do. seed_from_real (with profile + user) first "
+                  "needs another profile). "
+                  'asset_auth="studio" checks saved assets with the local Studio account; without it private ones are '
+                  "refused, and asset_note, asset_access and hints say what was missing and what to do. Use asset_paths "
+                  "to prioritize a screen. Inspect asset_report, missing_visible and engine_gaps for rendering "
+                  "limitations. seed_from_real (with profile + user) first "
                   "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
                   "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
                   "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
@@ -5117,7 +5203,7 @@ TOOLS = {
                   "dropped or interpolated. Video steps are adjacent, share one fps and take one device, mode play and "
                   "no compare (a comparison is its own run, against frame 1 to 100 of its reference). With a video "
                   "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default unless "
-                  "wait_assets adds a first-frame wait. A picture waits longer while its assets keep arriving. steps_ok tells "
+                  "wait_assets adds a first-frame wait. steps_ok tells "
                   "a failed step from an incomplete picture (render_incomplete). Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
                   "by default) is how long this call waits, not a limit of the run. A render can outlast wait: poll "
                   "the run_id, whose "
@@ -5136,7 +5222,7 @@ TOOLS = {
                   '{"wait": s | Luau condition} {"run": Luau}; options: times, every (s), expect (Luau condition), '
                   "timeout (s), on, optional. A step waits for its target or condition up to timeout (default 5 s of "
                   "game time) before it fails, optional or not: give a short timeout to a target that may not exist. "
-                  "seconds = game-time cap (default 300 with steps or until, otherwise 10, max 3600). "
+                  "seconds = game-time cap. "
                   "real_seconds = real-time cap (default 45 s, or 600 s when a step records video; max 600). "
                   "watch = {name: Luau} "
                   "says what changed. Luau sees player, gui, character; here probe runs after the steps. "
@@ -5145,11 +5231,10 @@ TOOLS = {
                   "device = phone|tablet|pc|laptop|console|WxH [portrait] or a list (one run each), with a GUI audit outside visual runs: "
                   'cut off screen, text that does not fit, overlaps ({"layout": true} audits at a step). '
                   'players = how many or which users; "as": 2 in a step acts as the second, Luau sees p1..pN. '
-                  "LONG RUNS: the call waits up to wait s and then answers running + run_id while the run goes on; call "
-                  'again with the exact run_id and the same catalog route if any. Add cancel=true to stop it. '
+                  "LONG RUNS: after wait s the call answers running + run_id while the run goes on; call "
+                  'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
                   f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
-                  "answered while one waits. Keep every run_id: it is the only handle to that run, and one caller's run "
-                  "is not read or cancelled without it. "
+                  "answered while one waits. Keep every run_id: it is the only handle to that run. "
                   "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each step "
                   "(why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
                   "http_off count assets that did not load and web calls refused), not_covered (what still needs "
@@ -5654,6 +5739,13 @@ def load_tool_modules():
             LOADED_MODULES.update(TOOL_MODULES)
 
 
+def warm_up():
+    """What the first calls would otherwise wait for."""
+    load_tool_modules()
+    with contextlib.suppress(Exception):  # status reports it
+        mcp_health.versions(None, [])
+
+
 def lane_places(target, place, *, studio=False):
     """(project, alias or None, aliases) that a call can change. Without an alias, every place of the project."""
     if isinstance(target, Catalog):
@@ -5734,7 +5826,7 @@ def serve(root: Path | None):
             channel.flush()
 
     threading.Thread(target=read_messages, args=(sys.stdin, inbox), name="stdin", daemon=True).start()
-    threading.Thread(target=load_tool_modules, name="tool modules", daemon=True).start()
+    threading.Thread(target=warm_up, name="tool modules", daemon=True).start()
     try:
         answer_requests(game, inbox, send)
     finally:
@@ -5745,14 +5837,11 @@ def serve(root: Path | None):
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    root = Path(arguments[arguments.index("--root") + 1]) if "--root" in arguments else None
-    if "--tools" in arguments:
-        os.environ[mcp_tools.LIST] = arguments[arguments.index("--tools") + 1]
+    if "--worker" not in arguments:
+        return mcp_transport.main(arguments)
     sys.stdin.reconfigure(encoding="utf-8")
-    if "--worker" in arguments:
-        serve(root)
-    else:
-        mcp_transport.serve(root)
+    root = mcp_transport.options(arguments)
+    serve(None if root is None else Path(root))
 
 
 if __name__ == "__main__":

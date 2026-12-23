@@ -434,6 +434,13 @@ def _first_frame(visual):
     return shots[0] if isinstance(shots[0], dict) else {}
 
 
+def text_not_drawn(frame):
+    """A font row that names nothing in its place: the text is not in the picture at all."""
+    rows = frame.get("missing_ui") if isinstance(frame, dict) else None
+    return isinstance(rows, list) and any(
+        isinstance(row, dict) and row.get("kind") == "font" and "drawn" not in row for row in rows)
+
+
 def waited_for_assets(visual):
     first = _first_frame(visual)
     return visual.get("wait_assets_requested") is True or any(
@@ -463,6 +470,7 @@ def capture_details(report, visual, request):
         visual["wait_assets_requested"] = True
     visible = {}
     viewports = None
+    textless = False
     for frame in [visual, *shots]:
         if not isinstance(frame, dict):
             continue
@@ -482,9 +490,13 @@ def capture_details(report, visual, request):
                 or type(frame.get("missing_ui_omitted", 0)) is not int
                 or not 0 <= frame.get("missing_ui_omitted", 0) <= 2**32 - 1):
             raise ValueError("Invalid capture asset diagnostics")
-        # Not the place's assets: told, and no reason to fail the run.
+        # Not the place's assets: told, and no reason to fail the run. Text that is not there is one.
         for row in frame.get("missing_ui", []):
             _ui_row(row)
+        if text_not_drawn(frame):
+            textless = True
+            if "complete" in frame:
+                frame["complete"] = False
         if "viewport_frames_not_rendered" in frame:
             viewports = max(viewports or 0, count)
         for row in rows:
@@ -495,6 +507,12 @@ def capture_details(report, visual, request):
             frame["missing_visible"] = rows[:32]
             frame["missing_visible_omitted"] = frame.get("missing_visible_omitted", 0) + len(rows) - 32
     first = _first_frame(visual)
+    if text_not_drawn(first):
+        visual["first_frame_complete"] = False
+    if textless:
+        report["asset_note"] = ("Interface text is missing from the picture: no font for it was found. See missing_ui. "
+                                + report.get("asset_note", "")).strip()
+        visual["render_incomplete"] = True
     for key in ("waited_ms", "wait_timed_out"):
         if key in first:
             visual[key] = first[key]

@@ -145,18 +145,21 @@ class PoolContracts(unittest.TestCase):
                 mock.patch.object(play_pool._Worker, "exchange", side_effect=frames), \
                 mock.patch.object(play_pool._Worker, "close", side_effect=close):
             self.assertEqual(self.studio()[1], short)
-            self.assertTrue(reaped.wait(5))
+            self.assertTrue(reaped.wait(30))
         self.assertFalse(play_pool._workers)
-        # Without a report the failure is still told.
+        # Without a report the failure is still told. The thread that tries again has to end with this test.
+        reaped.clear()
+        tries += [RuntimeError("cleanup"), None]
         with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
                 mock.patch.object(play_pool._Worker, "exchange", side_effect=play_process.MissingReport("none", 1)), \
-                mock.patch.object(play_pool._Worker, "close", side_effect=RuntimeError("cleanup")):
+                mock.patch.object(play_pool._Worker, "close", side_effect=close):
             with self.assertRaisesRegex(RuntimeError, "cleanup"):
                 self.studio()
+            self.assertTrue(reaped.wait(30))
 
     def test_silent_studio_binary_is_skipped_until_replaced(self):
         with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
-                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_process, "_windows_job"), mock.patch.object(play_process, "own_group"), \
                 mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
                 mock.patch.object(subprocess, "Popen") as launch, \
                 mock.patch.object(play_pool._Worker, "exchange", side_effect=subprocess.TimeoutExpired("play_test", 2)):
@@ -172,7 +175,7 @@ class PoolContracts(unittest.TestCase):
 
     def test_slow_start_expires_after_ten_minutes_but_an_old_protocol_does_not(self):
         with mock.patch.object(play_pool, "_windows_slot", return_value=lambda: None), \
-                mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_process, "_windows_job"), mock.patch.object(play_process, "own_group"), \
                 mock.patch.object(play_pool.tempfile, "TemporaryDirectory", return_value=SimpleNamespace(name=str(self.root))), \
                 mock.patch.object(subprocess, "Popen") as launch, \
                 mock.patch.object(play_pool.time, "monotonic", return_value=50) as clock, \
@@ -438,7 +441,7 @@ class NativeResidentCheck(_NativePlay):
                             "seconds": 1, **options}, workspace=self.root)
         if not job.wait(90):
             job.cancel()
-            self.assertTrue(job.wait(5))
+            self.assertTrue(job.wait(30))
             self.fail("resident check did not finish")
         self.assertIsNone(job.error)
         self.assertTrue(job.result["ok"], job.result)

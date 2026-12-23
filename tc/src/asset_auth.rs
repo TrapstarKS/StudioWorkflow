@@ -39,6 +39,9 @@ const TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MOST_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 // Without paths, what the lazy assets leave for the images of the interface.
 const VISIBLE_BYTES: usize = 32 * 1024 * 1024;
+// Reserved for a download until its size is known. Nearly every asset is smaller, and most of a
+// download is the wait for that answer: reserving the most there can be would let few run at once.
+const GUESS: usize = 1024 * 1024;
 // Without asset_timeout, a seed stops asking here and lists the rest as time_limit, and a Play
 // stops fetching ahead. Callers give the process 45 s more.
 const DEADLINE: Duration = Duration::from_secs(270);
@@ -61,6 +64,8 @@ const BYTE_LIMIT: &str = "asset_auth: authorized content exceeds the byte limit"
 const SPENT: &str = "asset_auth: the byte budget of this request is spent, nothing more is downloaded";
 // Not the end of the budget: what is left is kept for what the request chose and for the interface.
 const KEPT: &str = "asset_auth: the bytes left are kept for the chosen and the visible assets";
+// Never leaves the download: it starts over once there is room for its size.
+const LARGER: &str = "asset_auth: the content is larger than what was reserved for it";
 const EMPTY: &str = "asset_auth: empty asset";
 const UNAVAILABLE: &str = "asset_auth: HTTP 404, asset unavailable";
 const REDIRECT: &str = "asset_auth: redirect refused";
@@ -428,13 +433,10 @@ fn ran_out(error: &std::io::Error) -> bool {
 }
 
 // No cookie, proxy or redirect: the signature reaches the validated host and nothing else.
-fn download(agent: &ureq::Agent, location: &Location, limit: usize, deadline: Instant) -> Checked<Vec<u8>> {
+fn download(agent: &ureq::Agent, location: &Location, deadline: Instant, size: Size) -> Checked<Vec<u8>> {
     let left = deadline.saturating_duration_since(Instant::now()).min(TRANSFER);
     if left.is_zero() {
         return Err(TIMEOUT);
-    }
-    if limit == 0 {
-        return Err(BYTE_LIMIT);
     }
     let mut response = agent.get(location.url.as_str()).header("Accept-Encoding", "identity")
         .config().timeout_global(Some(left)).build().call()
@@ -443,7 +445,12 @@ fn download(agent: &ureq::Agent, location: &Location, limit: usize, deadline: In
     if response.headers().contains_key("Content-Encoding") {
         return Err(INVALID);
     }
-    let mut bytes = Vec::new();
+    let coming = response.body().content_length().and_then(|length| usize::try_from(length).ok());
+    let limit = size(coming.unwrap_or(usize::MAX))?;
+    if limit == 0 {
+        return Err(BYTE_LIMIT);
+    }
+    let mut bytes = Vec::with_capacity(coming.unwrap_or(0).min(limit));
     let read = Arriving(response.body_mut().as_reader()).take(limit as u64 + 1).read_to_end(&mut bytes);
     if bytes.len() > limit {
         return Err(BYTE_LIMIT);
@@ -654,6 +661,8 @@ fn verify_principal(code: u16, text: &str, principal: u64) -> Checked<()> {
     Ok(())
 }
 
+type Size<'a> = &'a mut dyn FnMut(usize) -> Checked<usize>;
+
 trait Source: Send + Sync {
     const BATCH: bool = false;
     fn post(&self, _body: &[u8], _place: Option<u64>, _timeout: Duration) -> Checked<(u16, String)> {
@@ -676,6 +685,10 @@ trait Source: Send + Sync {
     /// `place` puts the request in the context of a place `context` confirmed.
     fn grant(&self, id: u64, budget: Duration, place: Option<u64>, turn: &Arc<cache::Permit>) -> Checked<String>;
     fn content(&self, location: &Location, limit: usize, deadline: Instant) -> Checked<Vec<u8>>;
+    /// `content`, asking `size` how much it may take once it is known how much is coming.
+    fn sized_content(&self, location: &Location, deadline: Instant, size: Size) -> Checked<Vec<u8>> {
+        self.content(location, size(usize::MAX)?, deadline)
+    }
 }
 
 struct Studio {
@@ -804,7 +817,11 @@ impl Source for Studio {
     }
 
     fn content(&self, location: &Location, limit: usize, deadline: Instant) -> Checked<Vec<u8>> {
-        download(&self.cdn, location, limit, deadline)
+        download(&self.cdn, location, deadline, &mut |_| Ok(limit))
+    }
+
+    fn sized_content(&self, location: &Location, deadline: Instant, size: Size) -> Checked<Vec<u8>> {
+        download(&self.cdn, location, deadline, size)
     }
 }
 
@@ -894,6 +911,17 @@ struct Bytes {
     first: usize,
     // Read from the private cache.
     read: usize,
+}
+
+// What one download may take of the budget: `bytes` are reserved for it.
+struct Reservation {
+    tier: Tier,
+    bytes: usize,
+    // The budget had no more to reserve.
+    partial: bool,
+    // The most an asset of its kind may have, and what this one needs.
+    limit: usize,
+    size: usize,
 }
 
 // Where a delivery stopped and what it downloaded, for its report.
@@ -1220,7 +1248,7 @@ impl<S: Source> Broker<S> {
     // The CDN answers 503 in bursts of a second or more. The signed address is still good, so the same
     // transfer is asked for again here. The slot stays taken through the pause: a strained CDN then gets
     // fewer requests at once.
-    fn receive(&self, found: &Location, limit: usize, until: Instant) -> Checked<Vec<u8>> {
+    fn receive(&self, found: &Location, share: &mut Reservation, until: Instant) -> Checked<Vec<u8>> {
         let until = until.min(found.expires);
         let mut pause = self.pace / 4;
         for attempt in 1.. {
@@ -1229,7 +1257,7 @@ impl<S: Source> Broker<S> {
                 return Err(error);
             }
             self.source.check(false)?;
-            let error = match self.source.content(found, limit, until) {
+            let error = match self.source.sized_content(found, until, &mut |size| self.fit(share, size)) {
                 Err(error @ (NETWORK | SLOW | LIMITED)) => error,
                 other => return other,
             };
@@ -1242,7 +1270,7 @@ impl<S: Source> Broker<S> {
         unreachable!()
     }
 
-    // Reserved whole, so parallel downloads cannot pass the total together. A lazy asset leaves
+    // Reserved first, so parallel downloads cannot pass the total together. A lazy asset leaves
     // what is still kept for the chosen and the visible. What a download does not use comes
     // back: a request that finds too little waits for those in flight, and is refused only when
     // none of them can give it more.
@@ -1271,6 +1299,29 @@ impl<S: Source> Broker<S> {
             }
             bytes = self.freed.wait_timeout(bytes, wait).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
+    }
+
+    // The size of a download is known: its share becomes that. What is missing is only taken when it is
+    // free, since a download that waited here would hold what others wait for. It starts over instead.
+    fn fit(&self, share: &mut Reservation, size: usize) -> Checked<usize> {
+        let size = size.clamp(1, share.limit);
+        let mut bytes = held(&self.bytes);
+        if size > share.bytes {
+            if share.partial {
+                return Ok(share.bytes);
+            }
+            let kept = if share.tier == Tier::Lazy { self.keep.saturating_sub(bytes.first) } else { 0 };
+            if bytes.left.saturating_sub(kept) < size - share.bytes {
+                share.size = size;
+                return Err(LARGER);
+            }
+        }
+        bytes.left = bytes.left + share.bytes - size;
+        bytes.out = bytes.out + size - share.bytes;
+        share.bytes = size;
+        drop(bytes);
+        self.freed.notify_all();
+        Ok(size)
     }
 
     // Whether the whole budget is gone with it.
@@ -1472,17 +1523,26 @@ impl<S: Source> Broker<S> {
             let (stage, fetched, served) = (&mut trace.stage, &mut trace.bytes, &mut trace.tier);
             let read = self.store.content(source, delivered, &grant.content, until, || {
                 let found = found.as_ref().ok_or(EVICTED)?;
-                let (tier, reserved) = self.reserve(id, delivered.limit(), until)?;
-                *served = tier;
-                let received = self.receive(found, reserved, until);
-                // Content cut at the limit was transferred too.
-                let over = received.as_ref().is_err_and(|&error| error == BYTE_LIMIT);
-                let used = if over { reserved } else { received.as_ref().map_or(0, Vec::len).min(reserved) };
-                let gone = self.settle(tier, reserved, used);
-                *fetched += used;
-                // Under a partial reservation it is the request's budget that ended, not the asset's.
-                let ended = if gone { SPENT } else { KEPT };
-                let data = received.map_err(|error| if over && reserved < delivered.limit() { ended } else { error })?;
+                let limit = delivered.limit();
+                let mut size = limit.min(GUESS);
+                let data = loop {
+                    let (tier, reserved) = self.reserve(id, size, until)?;
+                    let mut share = Reservation { tier, bytes: reserved, partial: reserved < size, limit, size };
+                    *served = tier;
+                    let received = self.receive(found, &mut share, until);
+                    // Content cut at the limit was transferred too.
+                    let over = received.as_ref().is_err_and(|&error| error == BYTE_LIMIT);
+                    let used = if over { share.bytes } else { received.as_ref().map_or(0, Vec::len).min(share.bytes) };
+                    let gone = self.settle(tier, share.bytes, used);
+                    *fetched += used;
+                    if matches!(received, Err(LARGER)) {
+                        size = share.size;
+                        continue;
+                    }
+                    // Under a partial reservation it is the request's budget that ended, not the asset's.
+                    let ended = if gone { SPENT } else { KEPT };
+                    break received.map_err(|error| if over && share.partial { ended } else { error })?;
+                };
                 // An account that changed during the download must not publish.
                 self.source.check(false)?;
                 if let Some(error) = self.fatal() {
@@ -2714,7 +2774,7 @@ mod tests {
     fn a_transfer_that_stalls_is_a_timeout_and_not_a_lost_connection() {
         let (url, _) = cdn(false);
         let until = Instant::now() + Duration::from_millis(300);
-        assert_eq!(download(&cdn_agent(), &at(url), 64, until), Err(SLOW));
+        assert_eq!(download(&cdn_agent(), &at(url), until, &mut |_| Ok(64)), Err(SLOW));
     }
 
     #[test]
@@ -2726,7 +2786,13 @@ mod tests {
             for _ in 0..WORKERS {
                 threads.spawn(|| for _ in 0..5 {
                     together.wait();
-                    assert_eq!(download(&agent, &location, 64, soon()).unwrap(), b"bytes");
+                    let mut coming = None;
+                    let mut size = |size: usize| -> Checked<usize> {
+                        coming = Some(size);
+                        Ok(64)
+                    };
+                    assert_eq!(download(&agent, &location, soon(), &mut size).unwrap(), b"bytes");
+                    assert_eq!(coming, Some(5));
                 });
             }
         });
@@ -2889,6 +2955,142 @@ mod tests {
         {
             let bytes = held(&broker.bytes);
             assert_eq!((bytes.left, bytes.out, bytes.spent), (0, 0, 3 * SOUND.len()));
+        }
+        drop(broker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A source that says how much is coming. The first `together` downloads only end side by side.
+    struct Told {
+        size: usize,
+        together: usize,
+        begun: AtomicUsize,
+        asked: AtomicUsize,
+    }
+
+    impl Told {
+        fn new(size: usize, together: usize) -> Self {
+            Self { size, together, begun: AtomicUsize::new(0), asked: AtomicUsize::new(0) }
+        }
+    }
+
+    impl Source for Told {
+        fn check(&self, _: bool) -> Checked<()> {
+            Ok(())
+        }
+
+        fn grant(&self, id: u64, _: Duration, _: Option<u64>, _: &Arc<cache::Permit>) -> Checked<String> {
+            granted(id)
+        }
+
+        fn content(&self, _: &Location, _: usize, _: Instant) -> Checked<Vec<u8>> {
+            Err(INVALID)
+        }
+
+        fn sized_content(&self, _: &Location, _: Instant, size: Size) -> Checked<Vec<u8>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let limit = size(self.size)?;
+            assert_eq!(limit, self.size);
+            self.begun.fetch_add(1, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.begun.load(Ordering::SeqCst) < self.together {
+                if Instant::now() > until {
+                    return Err(INVALID);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut sound = SOUND.to_vec();
+            sound.resize(self.size, 0);
+            Ok(sound)
+        }
+    }
+
+    #[test]
+    fn a_download_holds_only_its_own_size_once_the_server_tells_it() {
+        let root = workspace();
+        let run = |source: Told, left: usize, count: u64, name: &str| {
+            let size = source.size;
+            let mut broker = open(source, &root.join(name), 7, sounds(1..=count), true, soon());
+            // Two ids may share a lock of the disk cache, and here they download side by side.
+            broker.store = broker.store.with(cache::Policy::Off);
+            *held(&broker.bytes) = Bytes { left, ..Bytes::default() };
+            let access = broker.batch().unwrap();
+            let all = count as usize * size;
+            assert_eq!((access.total, access.failed, access.bytes), (count as usize, 0, all));
+            {
+                let bytes = held(&broker.bytes);
+                assert_eq!((bytes.left, bytes.out, bytes.spent), (left - all, 0, all));
+            }
+            broker.source.asked.load(Ordering::SeqCst)
+        };
+        // Room for one to begin, and not for two: the second begins when the first tells its size.
+        assert_eq!(run(Told::new(SOUND.len(), 2), GUESS + SOUND.len(), 2, "small.rbxl"), 2);
+        // Larger than the guess, with room: it grows where it is.
+        assert_eq!(run(Told::new(2 * GUESS, 2), 4 * GUESS, 2, "large.rbxl"), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A large sound and a small one that begin together. The small one tells its size after the large
+    // one found no room.
+    #[derive(Default)]
+    struct Crowded {
+        asked: AtomicUsize,
+        refused: std::sync::atomic::AtomicBool,
+    }
+
+    impl Source for Crowded {
+        fn check(&self, _: bool) -> Checked<()> {
+            Ok(())
+        }
+
+        fn grant(&self, id: u64, _: Duration, _: Option<u64>, _: &Arc<cache::Permit>) -> Checked<String> {
+            granted(id)
+        }
+
+        fn content(&self, _: &Location, _: usize, _: Instant) -> Checked<Vec<u8>> {
+            Err(INVALID)
+        }
+
+        fn sized_content(&self, _: &Location, _: Instant, size: Size) -> Checked<Vec<u8>> {
+            let until = Instant::now() + Duration::from_secs(5);
+            let wait = |ready: &dyn Fn() -> bool| while !ready() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            let turn = self.asked.fetch_add(1, Ordering::SeqCst);
+            wait(&|| self.asked.load(Ordering::SeqCst) >= 2);
+            let mut sound = SOUND.to_vec();
+            match turn {
+                0 => {
+                    let refused = size(3 * GUESS).unwrap_err();
+                    self.refused.store(true, Ordering::SeqCst);
+                    return Err(refused);
+                }
+                1 => {
+                    wait(&|| self.refused.load(Ordering::SeqCst));
+                    assert_eq!(size(sound.len()), Ok(sound.len()));
+                }
+                _ => {
+                    assert_eq!(size(3 * GUESS), Ok(3 * GUESS));
+                    sound.resize(3 * GUESS, 0);
+                }
+            }
+            Ok(sound)
+        }
+    }
+
+    #[test]
+    fn a_download_that_finds_no_room_for_its_size_starts_over_and_holds_nothing_meanwhile() {
+        let root = workspace();
+        let mut broker = open(Crowded::default(), &root.join("one.rbxl"), 7, sounds(1..=2), true, soon());
+        broker.store = broker.store.with(cache::Policy::Off);
+        let all = 3 * GUESS + SOUND.len();
+        *held(&broker.bytes) = Bytes { left: all, ..Bytes::default() };
+        let access = broker.batch().unwrap();
+        assert_eq!((access.total, access.failed, access.bytes), (2, 0, all));
+        assert_eq!(broker.source.asked.load(Ordering::SeqCst), 3);
+        {
+            let bytes = held(&broker.bytes);
+            assert_eq!((bytes.left, bytes.out, bytes.spent), (0, 0, all));
         }
         drop(broker);
         fs::remove_dir_all(root).unwrap();

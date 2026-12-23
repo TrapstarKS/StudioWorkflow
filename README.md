@@ -2,7 +2,7 @@
 
 Roblox scripts as local files, kept in sync with Roblox Studio.
 
-[Install](#install) · [Setup and configuration](docs/setup.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[Install](#install) · [Setup and configuration](docs/setup.md) · [Install on a Mac](docs/mac.md) · [Commands and recovery](docs/workflow.md) · [Agent tools](docs/mcp.md) · [Headless Play tests](docs/play-test.md) · [Studio, packages and publishing](docs/studio.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 StudioWorkflow mirrors observed scripts as local `.luau` files. Its Python bridge works with either the Studio plugin or the [Team Create observer](docs/mcp.md#team-create-observer). **With Studio closed, the observer already joins Team Create and exchanges edits directly.** It uses the signed-in Studio account. Automatic sync can send eligible files when the bridge has a fresh Edit inventory.
 
@@ -36,13 +36,13 @@ For several games, the experimental [shared Rust service](docs/setup.md#shared-b
 
 Both setup scripts look for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Require verified SHA-256 pins for the ZIP and all four executables. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. See [installation and repair](docs/setup.md#native-tools).
 
-[1.7.2 targets Windows x64](docs/release-1.7.2.md). Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. Use a separately qualified build on macOS. Only source builds of `tc/` need the private kiustudio repository.
+[1.8.0](docs/release-1.8.0.md) has native tools for Windows x64. Those for Linux x64 and Apple Silicon come in 1.8.1: until then setup says so and installs the rest. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Coordinate any MCP reload after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
 ## Install
 
-Use Git and Python 3.11 or newer on Windows or macOS. Install Roblox Studio for the Studio plugin. Local Play on a disposable file needs a compatible binary and a configured workspace, with no Studio session or Open Cloud key required.
+Use Git and Python 3.11 or newer on Windows, macOS or [Linux](docs/setup.md#linux). Install Roblox Studio for the Studio plugin. Studio has no Linux version: there, Play runs headless and files sync with a Studio on another computer. Local Play on a disposable file needs a compatible binary and a configured workspace, with no Studio session or Open Cloud key required.
 
 ### Let your agent do it
 
@@ -62,9 +62,9 @@ When you finish, tell me what I still have to do in Roblox Studio.
 
 ### Install steps for agents
 
-Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS). Replace `GAME_FOLDER` with the user's game folder.
+Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS and Linux). Replace `GAME_FOLDER` with the user's game folder.
 
-1. Check `git --version` and Python 3.11 or newer (`py -3 --version` on Windows, `python3 --version` on macOS). If one is missing, stop and tell the user what to install.
+1. Check `git --version` and Python 3.11 or newer (`py -3 --version` on Windows, `python3 --version` on macOS and Linux). If one is missing, stop and tell the user what to install.
 2. Ask the user for two things:
    - The game folder. A local folder for this game's files, one per game, outside OneDrive, iCloud and other synced folders. Setup creates it.
    - The places, as `alias=PLACE_ID`. The Place ID is the number in `roblox.com/games/<id>/...`, or what `print(game.PlaceId)` prints in Studio's command bar. It is not the Universe ID. An alias is a short lowercase name such as `lobby` or `arena`.
@@ -86,7 +86,7 @@ Replace `PYTHON` with the setup interpreter in the checkout (`.\.venv\Scripts\py
    ```
 
    Replace the example mapping and repeat `--place` per place. Check `place_ids` and `port` in the final JSON. Quote the real folder and key file paths wherever you substitute them.
-5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
+5. Check setup's native tools message on stderr. `Windows tools ready` identifies the verified installation directory. On macOS, `Skipping native tools` or `does not start` means that setup finished without them: continue, and tell the user that headless Play, syntax checks and place file queries are missing. For an unpublished Windows candidate, use a [reviewed local manifest](docs/setup.md#qualify-an-offline-package). For integrity errors, stop and follow [repair](docs/setup.md#native-tools). Never substitute a different platform or assume a successful install supports new requests.
 6. For a requested Claude Code plugin install, use the setup interpreter. The plugin brings the MCP server, the skill and the `/studioworkflow:setup` command.
 
    ```sh
@@ -130,7 +130,7 @@ Start with `status` for your place. Use `{"mode":"health"}` where supported or C
 
 If the owner opens or closes this place, [follow the verified session](docs/studio.md#work-alongside-the-owner). [Automatic recovery](docs/studio.md#after-a-manual-close) requires a verified handoff and proof that the identified Studio process exited. A possible conflict with any place in the same universe stops the observer even on the first rejoin. During Play or uncertainty, preserve queues and holds, label cached reads and work outside the mirror. After a handoff or Play, require matching identity, place, session, epoch and a new complete Edit inventory. Never take over, force a disconnect or rejoin on heartbeat loss.
 
-On Windows, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` allows 20 seconds of uncertainty across join attempts. After `studio_unidentified` (exit 5), retry once Studio opens a place or closes and the previous owner has fully exited. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
+On Windows and macOS, the bridge stops process-based recovery after 90 seconds of uncertainty with `studio_identification_timeout`. Restarting the bridge preserves the deadline and any decision to stop. Keep pending edits and wait for a verified session. A manual `connect` allows 20 seconds of uncertainty across join attempts. After `studio_unidentified` (exit 5), retry once Studio opens a place or closes and the previous owner has fully exited. Let the new Edit inventory reconcile uncertain deliveries. Never resend them.
 
 Read and edit the files under `studio/<alias>/Files/` with any tool. With automatic sync and a ready Edit inventory, the bridge normally sends a saved file about a second and a half later. Changes from Studio arrive in the same files.
 
@@ -240,7 +240,7 @@ Inspect the full report at `log` for each `visual.captures[].path`. A large shor
 
 For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.7.2 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.0 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 

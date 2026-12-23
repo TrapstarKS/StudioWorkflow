@@ -10,6 +10,7 @@ import os
 from unittest import mock
 from pathlib import Path
 
+import loopback
 from studioworkflow import mcp
 from studioworkflow.installation import _plugin_disabled, claude_plugin
 
@@ -105,7 +106,7 @@ class McpProtocolTests(unittest.TestCase):
                 game.live("lobby", "tree")
 
     def test_live_calls_the_observer_directly_even_with_a_proxy_configured(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
 
         class Observer(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -120,8 +121,8 @@ class McpProtocolTests(unittest.TestCase):
             def log_message(self, *arguments):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Observer)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = loopback.Server(("127.0.0.1", 0), Observer)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         with tempfile.TemporaryDirectory() as directory:
@@ -414,7 +415,9 @@ class ToolAnswerTests(unittest.TestCase):
         self.assertEqual((described[0]["name"], described[0]["arguments"], len(described[0]["description"])),
                          ("run_code", ["code"], 300))
         game.studio_tools.return_value = []
-        self.assertIn("not running", mcp.tool_studio_tools(game, {"names_only": True})["note"])
+        for absent, note in ((None, "not running"), ("no Linux version", "no Linux version")):
+            with mock.patch.object(mcp, "studio_absent", return_value=absent):
+                self.assertIn(note, mcp.tool_studio_tools(game, {"names_only": True})["note"])
 
     def test_descriptions_say_what_the_feedback_found_missing(self):
         described = {tool["name"]: tool for tool in mcp.describe()}

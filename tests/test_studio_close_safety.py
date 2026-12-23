@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from studioworkflow import studio
+from studioworkflow import mac_windows, studio
 
 
 TITLE = "Ilha do Céu - Roblox Studio"
@@ -385,10 +385,19 @@ class NativeBoundaryTest(IsolatedTest):
         api.user32.PostMessageW.assert_called_once_with(11, 0x10, 0, 0)
 
     def test_mac_process_listing_requires_matching_accessibility_results(self):
-        studio.subprocess.run.side_effect = [
-            SimpleNamespace(stdout="42 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n"),
-            SimpleNamespace(stdout="[]")]
-        with self.assertRaises(studio._StudioUnsafe):
+        studio.subprocess.run.return_value = SimpleNamespace(
+            stdout="42 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n")
+        self.enterContext(mock.patch.object(studio.mac_process, "studio_pids", side_effect=OSError))
+        started = self.patch("_started", return_value=10)
+        native = self.enterContext(mock.patch.object(mac_windows, "windows"))
+        for answer in (mac_windows.NotTrusted(), OSError("busy"), []):
+            with self.subTest(answer=answer):
+                native.side_effect = [answer]
+                with self.assertRaises(studio._StudioUnsafe):
+                    studio._studio_windows()
+        started.side_effect = studio._StudioUnsafe("unreadable")
+        with mock.patch("studioworkflow.bridge_recovery._identity", return_value=("RobloxStudio", None)), \
+                self.assertRaises(studio._StudioUnsafe):
             studio._studio_windows()
         for call in studio.subprocess.run.call_args_list:
             self.assertTrue(call.kwargs["check"])
@@ -448,6 +457,12 @@ class MenuSafetyTest(IsolatedTest):
         self.assertEqual(self.save()["state"], "unconfirmed")
         self.menu.assert_called_once_with("save", WINDOW)
         self.version.assert_called_once()
+
+    def test_a_menu_refused_before_the_press_is_not_an_unconfirmed_save(self):
+        self.menu.side_effect = studio._StudioUnsafe("Dismiss the dialog.")
+        result = self.save()
+        self.assertEqual((result["state"], result["note"]), ("needs_user_action", "Dismiss the dialog."))
+        self.menu.assert_called_once_with("save", WINDOW)
 
     def test_no_new_version_and_new_place_after_click_are_inconclusive(self):
         self.assertEqual(self.save()["state"], "unconfirmed")

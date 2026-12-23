@@ -48,6 +48,17 @@ TITLE_SECONDS = 60
 
 
 def _titles(pids):
+    """Window titles by PID. "" stands for a window whose title cannot be read."""
+    if sys.platform == "darwin":
+        from . import mac_windows
+        titles = {}
+        for pid in pids:
+            try:
+                # A window on another Space is not listed, so an empty answer is not proof of no window.
+                titles[pid] = [window.title for window in mac_windows.windows(pid)] or [""]
+            except OSError:
+                titles[pid] = [""]
+        return titles
     from .studio import windows_window_titles
     return windows_window_titles(pids) if pids else {}
 
@@ -55,7 +66,11 @@ def _titles(pids):
 def _launch_places(pid):
     """Place IDs in the launch arguments, or None when they cannot be read. Never log the rest of the line."""
     from . import studio
-    command = studio.windows_command_line(studio._win32(), pid)
+    if sys.platform == "darwin":
+        from . import mac_process
+        command = mac_process.command_line(pid)
+    else:
+        command = studio.windows_command_line(studio._win32(), pid)
     return studio.launch_places(command) if command else None
 
 
@@ -112,8 +127,8 @@ def _supported():
 
 def _studios():
     if sys.platform == "darwin":
-        # ucomm is the kernel process name, without arguments or environment.
-        listing = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ucomm="], capture_output=True,
+        # ucomm is the kernel process name, without arguments or environment. Without -a: only this user's.
+        listing = subprocess.run(["/bin/ps", "-xww", "-o", "pid=,ucomm="], capture_output=True,
                                  timeout=1, check=True)
         if not listing.stdout.strip() or listing.stderr:
             raise OSError("Cannot verify Studio process list")
@@ -578,7 +593,7 @@ class Recovery:
             return self._observe_tc(place, row, now)
         if place in self.joining:
             return
-        if sys.platform == "win32" and row["client_pid"] and row["client_started"]:
+        if _supported() and row["client_pid"] and row["client_started"]:
             return self._tick_bound(place, row, now)
         watch = self.watches.get(place) or self.suspended.get(place) or self._arm(place, row, now)
         if not watch:

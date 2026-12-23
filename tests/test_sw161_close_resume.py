@@ -922,7 +922,7 @@ class ProcessList(unittest.TestCase):
         listing = SimpleNamespace(stdout=b"  1 launchd\n 40 RobloxStudio\n 42 RobloxStudioLau\n", stderr=b"")
         with patch.object(recovery, "sys", platform="darwin"), patch.object(subprocess, "run", return_value=listing) as run:
             self.assertEqual(recovery._studios(), {40, 42})
-        run.assert_called_once_with(["/bin/ps", "-axww", "-o", "pid=,ucomm="], capture_output=True,
+        run.assert_called_once_with(["/bin/ps", "-xww", "-o", "pid=,ucomm="], capture_output=True,
                                     timeout=1, check=True)
 
     def test_incomplete_mac_listing_is_not_absence(self):

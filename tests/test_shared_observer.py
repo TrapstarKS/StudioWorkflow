@@ -71,9 +71,12 @@ class SharedObserverTests(unittest.TestCase):
 
     def other_session(self):
         """A real live process stands in for another MCP server holding a lease."""
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        child = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"],
+                                 stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        child.stdout.readline()  # On a Mac python3 replaces itself with Python.app, and the name of the process changes.
         name, created = mcp.process_identity(child.pid) or (None, None)
         record = {"pid": child.pid, "started": created or time.time(), "exe": name}
         directory = mcp.lease_directory(self.game, "lobby")

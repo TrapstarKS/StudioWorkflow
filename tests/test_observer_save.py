@@ -38,12 +38,16 @@ class ReceiptTests(unittest.TestCase):
         from studioworkflow import mac_process
         record = dict(pid=42, exe="studioworkflow-tc")
         with patch.object(studio, "os", Mock()) as system, patch.object(studio.sys, "platform", "darwin"), \
+                patch.object(studio.bridge_ports, "_owner", return_value={"pid": 42}) as owner, \
                 patch.object(mac_process, "process_identity", return_value=("RobloxStudio", 2)) as process:
             system.name = "posix"
             self.assertIsNone(studio._observer_started(record, 30901))
             process.return_value = ("studioworkflow-tc", 2)
             self.assertEqual(studio._observer_started(record, 30901), 2)
             process.assert_called_with(42)
+            for other in ({"pid": 77}, {}):
+                owner.return_value = other
+                self.assertIsNone(studio._observer_started(record, 30901))
 
     def test_windows_port_and_observer_pid_must_match(self):
         record = dict(pid=42, exe="studioworkflow-tc.exe")
@@ -93,8 +97,13 @@ class ReceiptTests(unittest.TestCase):
                 self.assertNotIn("version", answer)
 
 
+QUEUE_SECONDS, FRESH_SECONDS = observer_save._QUEUE_SECONDS, observer_save._FRESH_SECONDS
+
+
 class ObserverCase(unittest.TestCase):
     def setUp(self):
+        # A busy machine can stop for longer than these. Only the tests of a limit keep it.
+        self.enterContext(patch.multiple(observer_save, _QUEUE_SECONDS=60, _FRESH_SECONDS=60))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = dict(version=1, installation_id="0123456789abcdef", port=30900, places={"main": {"place_id": 1}})
         (self.root / "studio-workflow.json").write_text(json.dumps(config), encoding="utf-8")
@@ -212,6 +221,19 @@ class SaveTests(ObserverCase):
         self.assertIn("Update", result["action"])
         self.assertEqual(result["code"], "observer_update_required")
 
+    @patch.object(observer_save, "_FRESH_SECONDS", FRESH_SECONDS)
+    def test_a_sign_of_life_older_than_five_seconds_blocks_the_save(self):
+        self.write_status(updated=time.time() - 5)
+        result = self.save()
+        self.assert_blocked(result)
+        self.assertEqual(result["code"], "observer_not_ready")
+        with self.ws.connect() as db:
+            db.execute("UPDATE sessions SET heartbeat=heartbeat-5,last_snapshot=last_snapshot-5")
+        self.write_status(updated=time.time())
+        result = self.save()
+        self.assert_blocked(result)
+        self.assertEqual(result["code"], "session_changed")
+
     def test_unready_or_mismatched_status(self):
         for bad in (dict(place_id=True), dict(place_id=2), dict(alias="other"), dict(epoch=True), dict(epoch=-1),
                     dict(epoch=1), dict(pid=11), dict(process_started=2), dict(session="tc2a1234-s2"),
@@ -323,6 +345,7 @@ class SaveTests(ObserverCase):
         self.transport.connect.side_effect = lambda: setattr(self.process, "return_value", 1.5)
         self.assert_blocked(self.save())
 
+    @patch.object(observer_save, "_QUEUE_SECONDS", QUEUE_SECONDS)
     def test_elapsed_queue_budget_blocks_before_post(self):
         with patch.object(observer_save, "time", wraps=time) as clock:
             clock.monotonic.return_value = 100
@@ -332,6 +355,7 @@ class SaveTests(ObserverCase):
         self.assertEqual(result["code"], "queue_expired")
         self.assertFalse(studio_lifecycle.status(self.ws, "main").get("unconfirmed_receipt"))
 
+    @patch.object(observer_save, "_QUEUE_SECONDS", QUEUE_SECONDS)
     def test_send_uses_remaining_queue_budget_and_read_covers_native_http(self):
         with patch.object(time, "monotonic", return_value=100) as clock:
             self.transport.connect.side_effect = lambda: setattr(clock, "return_value", 100.25)

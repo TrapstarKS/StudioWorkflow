@@ -72,6 +72,9 @@ def profile_folder(root, key, profile):
 def studio_folder():
     """The engine measures text with Studio's fonts. It looks under LOCALAPPDATA and Program Files on its own,
     which a host that redirects those folders hides, so pass the registered install along."""
+    if sys.platform == "linux":
+        from .linux import studio_fonts
+        return studio_fonts()
     if os.name != "nt":
         return None
     try:
@@ -1716,10 +1719,11 @@ def resolve_user_id(user) -> int:
     if text.lstrip("-").isdigit():
         return int(text)
     import urllib.request
+    from .packages import tls_context
     request = urllib.request.Request("https://users.roblox.com/v1/usernames/users", method="POST",
                                      data=json.dumps({"usernames": [text], "excludeBannedUsers": False}).encode(),
                                      headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with urllib.request.urlopen(request, timeout=15, context=tls_context()) as response:
         found = json.load(response).get("data") or []
     if not found:
         raise ValueError(f"No Roblox user named {text!r}")

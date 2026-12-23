@@ -1,6 +1,6 @@
 [package]
 name = "studioworkflow-tools"
-version = "1.7.2"
+version = "1.8.0"
 edition = "2024"
 description = "Offline tools of StudioWorkflow: a Luau syntax check and a reader for Roblox place and model files"
 license = "MIT"
@@ -27,4 +27,4 @@ strip = true
 # Same `--profile edit` as ../tc: release code without the whole-program link. Never ship it.
 [profile.edit]
 inherits = "release"
-lto = false
+lto = "off"

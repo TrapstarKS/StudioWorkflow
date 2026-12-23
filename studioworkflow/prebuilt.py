@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import argparse
+import contextlib
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
@@ -10,14 +10,14 @@ import http.client
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
-import zipfile
 import zlib
 
 from . import __version__
@@ -29,9 +29,15 @@ LIMIT = 128 * 1024 * 1024
 DOWNLOAD_SECONDS = 300
 MEMBER_LIMIT = 256 * 1024 * 1024
 TOTAL_LIMIT = 512 * 1024 * 1024
+READ_BYTES = 8 * 1024 * 1024
+_PROBING = threading.Lock()
 MANIFEST_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST"
 PIN_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256"
 ZIP_ENV = "STUDIOWORKFLOW_PREBUILT_ZIP"
+# Built on another system, and not confirmed on their own yet. Setup says so.
+UNPROVEN = ("macos-arm64", "macos-x64")
+# In a tools folder: this system does not start them, so installed() answers as if there were none.
+REFUSED = "does-not-start.txt"
 
 
 def tool_names(target, tools=TOOLS):
@@ -125,14 +131,39 @@ WINDOWS_172 = Manifest("1.7.2", "windows-x64",
                            "rbx_query.exe": "a3179913f8e7b87e4127c1f1d4b7e2a61efe18914774235f72954b71a89d2718",
                            "studioworkflow-tc.exe": "0f9e56c74c98eaac32e4ac3993225cde5e4fdf1d22c328aa382ee994cf941c46",
                        })
-# A new version adds its reviewed manifest here after the final build. Until then its Windows setup stops.
+WINDOWS_180 = Manifest("1.8.0", "windows-x64",
+                       "77c3d8a8ebd147708d01a91293911c10a2dec34a8b4d1544d02c5b257b8b9ebe", {
+                           "luau_check.exe": "32f1d232d6c9001106fa43cd3ebd5e1449e338d574c2c7ce1ddc950c85f425d3",
+                           "play_test.exe": "9fab17c2e35c9ca09c3552957f558e1109d572431413215bcc923cd98cb94170",
+                           "rbx_query.exe": "58971e8670167e1ef640dc9931575ad449c208401b72f8510af0122fadfc0fb9",
+                           "studioworkflow-tc.exe": "fd37e93eb3499d608d430d3222417ad549af066ed00c5f239ab411924b418a78",
+                       })
+# tests/package.py adds the manifests of a new version here after its final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
-            WINDOWS_170, WINDOWS_171, WINDOWS_172)
-RELEASES = {(release.version, release.target): release for release in _WINDOWS}
+            WINDOWS_170, WINDOWS_171, WINDOWS_172, WINDOWS_180)
+_PORTABLE = ()
+RELEASES = {(release.version, release.target): release for release in (*_WINDOWS, *_PORTABLE)}
+
+
+@lru_cache(maxsize=1)
+def _machine():
+    if os.name == "nt":  # platform.machine() asks WMI: 60 ms, and seconds while that service is busy
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        process, native = ctypes.c_ushort(), ctypes.c_ushort()
+        with contextlib.suppress(AttributeError):  # Windows before 10
+            kernel.IsWow64Process2.argtypes = ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            if kernel.IsWow64Process2(kernel.GetCurrentProcess(), ctypes.byref(process), ctypes.byref(native)):
+                known = {0x8664: "amd64", 0xAA64: "arm64"}.get(native.value)
+                if known:
+                    return known
+    import platform
+    return platform.machine().lower()
 
 
 def host_target():
-    machine = platform.machine().lower()
+    machine = _machine()
     if sys.platform == "win32" and machine in ("amd64", "x86_64"):
         return "windows-x64"
     if sys.platform == "darwin":
@@ -140,6 +171,11 @@ def host_target():
             return "macos-arm64"
         if machine == "x86_64":
             return "macos-x64"
+    # The Linux executables need glibc. A musl system such as Alpine has none.
+    if sys.platform == "linux" and machine in ("x86_64", "amd64"):
+        import platform
+        if platform.libc_ver()[0] == "glibc":
+            return "linux-x64"
     return None
 
 
@@ -242,8 +278,12 @@ def _present(folder):
 
 
 def _file_hash(path):
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+    # In large pieces: next to a busy thread, each piece waits for its turn on the interpreter twice.
+    digest, piece = hashlib.sha256(), memoryview(bytearray(READ_BYTES))
+    with path.open("rb", buffering=0) as source:
+        while size := source.readinto(piece):
+            digest.update(piece[:size])
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=8)
@@ -256,7 +296,15 @@ def probe_hash(path, info):
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEMBER_LIMIT:
         raise ValueError("Invalid file for checksum probe")
     fingerprint = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    return _probe_hash(path, fingerprint)
+    with _PROBING:  # a second caller waits for the answer instead of reading the same file
+        return _probe_hash(path, fingerprint)
+
+
+def probe_installed():
+    """Reads ahead what the first status shows: the observer and play_test have 80 MB together."""
+    for name in ("studioworkflow-tc", "play_test"):
+        with contextlib.suppress(RuntimeError):  # status reports it
+            installed(f"{name}.exe" if os.name == "nt" else name)
 
 
 def _verify(folder, release, names, *, fresh=True):
@@ -273,7 +321,7 @@ def _verify(folder, release, names, *, fresh=True):
         info = _stat(path)
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEMBER_LIMIT:
             raise ValueError(f"Invalid installed file: {name}")
-        if release.target.startswith("macos-") and not os.access(path, os.X_OK):
+        if release.target != "windows-x64" and not os.access(path, os.X_OK):
             raise ValueError(f"Tool lacks execute permission: {path}")
         actual = _file_hash(path) if fresh else probe_hash(path, info)
         if actual != files[name]:
@@ -288,7 +336,7 @@ def installed(filename, *, fresh=False):
         if not release:
             return None
         # Older MCP callers probe the observer with the Windows suffix on every platform.
-        if filename == "studioworkflow-tc.exe" and release.target.startswith("macos-"):
+        if filename == "studioworkflow-tc.exe" and release.target != "windows-x64":
             filename = "studioworkflow-tc"
         if filename not in release.names:
             return None
@@ -296,6 +344,8 @@ def installed(filename, *, fresh=False):
         if not _present(folder):
             if os.environ.get(MANIFEST_ENV):
                 raise ValueError(f"Local tools have not been installed in {folder}")
+            return None
+        if os.path.lexists(folder / REFUSED):
             return None
         _verify(folder, release, [filename], fresh=fresh)
         return folder / filename
@@ -313,6 +363,11 @@ def _check_header(path, target):
                 if (len(pe) == 26 and pe[:6] == b"PE\0\0\x64\x86" and pe[24:26] == b"\x0b\x02"
                         and int.from_bytes(pe[22:24], "little") & 0x2002 == 2):
                     return
+        elif target == "linux-x64":
+            # 64-bit little-endian ELF, an executable or position-independent one, for x86-64.
+            if (len(header) == 64 and header[:6] == b"\x7fELF\x02\x01"
+                    and header[16:18] in (b"\x02\0", b"\x03\0") and header[18:20] == b"\x3e\0"):
+                return
         else:
             cpu = {"macos-arm64": 0x0100000C, "macos-x64": 0x01000007}[target]
             if (len(header) >= 32 and header[:4] == b"\xcf\xfa\xed\xfe"
@@ -347,6 +402,7 @@ def _copy(source, dest, limit, *, deadline=None):
 
 
 def _extract(bundle, release, staging):
+    import zipfile
     members = bundle.infolist()
     if len(members) > 256 or sum(item.file_size for item in members) > TOTAL_LIMIT:
         raise ValueError("Too many ZIP entries or excessive uncompressed size")
@@ -368,7 +424,7 @@ def _extract(bundle, release, staging):
         if release.files is not None and hashes[name] != release.files[name]:
             raise ValueError(f"SHA-256 mismatch for {name}")
         _check_header(path, release.target)
-        if release.target.startswith("macos-"):
+        if release.target != "windows-x64":
             path.chmod(0o755)
             if not os.access(path, os.X_OK):
                 raise ValueError(f"Cannot execute tools under {staging.parent}")
@@ -415,8 +471,9 @@ def install(release, archive=None):
         staging.mkdir()
         with tempfile.TemporaryFile(dir=tmp) as data:
             if archive is None:
+                from .packages import tls_context
                 deadline = time.monotonic() + DOWNLOAD_SECONDS
-                with urllib.request.urlopen(release.url, timeout=60) as source:
+                with urllib.request.urlopen(release.url, timeout=60, context=tls_context()) as source:
                     digest = _copy(source, data, LIMIT, deadline=deadline)
                 _check_download_time(deadline)
             else:
@@ -424,6 +481,7 @@ def install(release, archive=None):
                     digest = _copy(source, data, LIMIT)
             if digest != release.sha256:
                 raise ValueError(f"SHA-256 mismatch for {release.asset}. No tools installed.")
+            import zipfile
             with zipfile.ZipFile(data) as bundle:
                 hashes = _extract(bundle, release, staging)
         if not _present(folder):
@@ -431,6 +489,27 @@ def install(release, archive=None):
         else:
             _verify(folder, replace(release, files=hashes), release.names)
     return folder
+
+
+def refusal(folder, release):
+    """Why this system does not start one of the tools, or None. Each only answers that it got no request."""
+    for name in release.names:
+        try:
+            answer = subprocess.run([str(folder / name), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return f"{name}: {error}"
+        # A loader that misses a library or a symbol ends the program with a signal, or with 1 where glibc is too old.
+        if answer.returncode not in (0, 1, 2) or b"GLIBC_" in answer.stderr:
+            lines = answer.stderr.decode("utf-8", "replace").strip().splitlines()
+            return f"{name}: {lines[0][:300] if lines else f'exit code {answer.returncode}'}"
+    return None
+
+
+def translated():
+    """An Intel Python on Apple Silicon."""
+    answer = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"], capture_output=True)
+    return answer.stdout.strip() == b"1"
 
 
 def configured_archive():
@@ -444,6 +523,8 @@ def configured_archive():
 
 
 def main(argv=None):
+    import argparse
+    import zipfile
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", type=Path, help="local ZIP matching the selected manifest")
     args = parser.parse_args(argv)
@@ -455,14 +536,28 @@ def main(argv=None):
             reason = f"No pinned tools for {target or sys.platform} in StudioWorkflow {__version__}."
             if archive or (target == "windows-x64" and _requires_pins(__version__)):
                 raise ValueError(reason + " See docs/prebuilt.md for local verification.")
-            print(reason + " Skipping native tools. Plugin setup and explicit local builds remain available.",
-                  file=sys.stderr)
+            guide = "docs/mac.md" if sys.platform == "darwin" else "docs/prebuilt.md"
+            print(f"{reason} Skipping native tools. Editing, sync and Studio control work without them. Headless Play, "
+                  f"syntax checks and place file queries need a local build: see {guide}.", file=sys.stderr)
             return
         folder = install(release, archive)
+        if target != "windows-x64":
+            (folder / REFUSED).unlink(missing_ok=True)
+            why = refusal(folder, release)
+            if why:
+                (folder / REFUSED).write_text(why + "\n", encoding="utf-8")
+                print(f"This computer does not start the {target} tools ({why}). Setup goes on without them: editing, "
+                      "sync and Studio control work, and headless Play, syntax checks and place file queries do not. "
+                      "Please report it at https://github.com/TrapstarKS/StudioWorkflow/issues.", file=sys.stderr)
+                return
     except (OSError, http.client.HTTPException, ValueError, zipfile.BadZipFile, zlib.error) as error:
         parser.exit(1, f"Native tools: {error}\nSet STUDIOWORKFLOW_SKIP_BINARIES=1 for plugin-only setup.\n")
     label = "Windows" if target == "windows-x64" else target
     print(f"{label} tools ready in {folder}", file=sys.stderr)
+    if target in UNPROVEN:
+        print("They are experimental: built on another system and not confirmed on a Mac yet.", file=sys.stderr)
+    if target == "macos-x64" and translated():
+        print("This Python is the Intel one on an Apple Silicon Mac. An arm64 Python gets faster tools.", file=sys.stderr)
 
 
 if __name__ == "__main__":

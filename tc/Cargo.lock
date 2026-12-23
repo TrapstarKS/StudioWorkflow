@@ -1140,7 +1140,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kiu-anim"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "crossbeam-channel",
  "glam 0.34.3",
@@ -1156,7 +1156,7 @@ dependencies = [
 [[package]]
 name = "kiu-audio"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "crossbeam-channel",
  "glam 0.34.3",
@@ -1170,7 +1170,7 @@ dependencies = [
 [[package]]
 name = "kiu-avatar"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "glam 0.34.3",
  "kiu-core",
@@ -1185,7 +1185,7 @@ dependencies = [
 [[package]]
 name = "kiu-core"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1204,7 +1204,7 @@ dependencies = [
 [[package]]
 name = "kiu-csg"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "crossbeam-channel",
  "kiu-core",
@@ -1219,7 +1219,7 @@ dependencies = [
 [[package]]
 name = "kiu-engine"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1262,7 +1262,7 @@ dependencies = [
 [[package]]
 name = "kiu-gui2d"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "crossbeam-channel",
  "egui",
@@ -1283,7 +1283,7 @@ dependencies = [
 [[package]]
 name = "kiu-mesh"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1291,6 +1291,8 @@ dependencies = [
  "flate2",
  "kiu-paths",
  "parking_lot 0.13.0",
+ "rbx_binary",
+ "rbx_dom_weak",
  "serde_json",
  "ureq",
  "windows-sys 0.61.2",
@@ -1300,7 +1302,7 @@ dependencies = [
 [[package]]
 name = "kiu-nav"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "glam 0.34.3",
 ]
@@ -1308,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "kiu-net"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1336,7 +1338,7 @@ dependencies = [
 [[package]]
 name = "kiu-paths"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -1344,7 +1346,7 @@ dependencies = [
 [[package]]
 name = "kiu-render"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "ahash",
  "blake3",
@@ -1367,7 +1369,7 @@ dependencies = [
 [[package]]
 name = "kiu-terrain"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "glam 0.34.3",
  "kiu-paths",
@@ -1378,7 +1380,7 @@ dependencies = [
 [[package]]
 name = "kiu-texture"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -1392,7 +1394,7 @@ dependencies = [
 [[package]]
 name = "kiu-types"
 version = "0.1.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "glam 0.34.3",
  "libc",
@@ -1519,7 +1521,7 @@ dependencies = [
 [[package]]
 name = "luau0-src"
 version = "0.24.1+luau748"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "cc",
 ]
@@ -2399,8 +2401,7 @@ checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 [[package]]
 name = "rbx_binary"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f57d390e10fc236919088e9d973774bf006dcab137b443d1341a39317ebee4a"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "ahash",
  "log",
@@ -2416,7 +2417,7 @@ dependencies = [
 [[package]]
 name = "rbx_dom_weak"
 version = "4.2.0"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "ahash",
  "rbx_types",
@@ -2610,7 +2611,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/kiuindu/kiustudio?rev=43560419582e4cf961f98f77121bb6a81bee1cb5#43560419582e4cf961f98f77121bb6a81bee1cb5"
+source = "git+https://github.com/kiuindu/kiustudio?rev=53e2e800f77c4584d9555654b0b02579b23d1288#53e2e800f77c4584d9555654b0b02579b23d1288"
 dependencies = [
  "log",
  "once_cell",
@@ -2878,9 +2879,10 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "studioworkflow-tc"
-version = "1.7.2"
+version = "1.8.0"
 dependencies = [
  "blake3",
+ "crc32fast",
  "egui",
  "egui-wgpu",
  "glam 0.34.3",

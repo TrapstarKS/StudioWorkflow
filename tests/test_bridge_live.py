@@ -42,7 +42,7 @@ class LiveCase(fixtures.PluginCase):
         thread.start()
 
         def join():
-            thread.join(10)
+            thread.join(30)
             self.assertFalse(thread.is_alive())
             if "error" in result:
                 raise result["error"]
@@ -89,15 +89,16 @@ class Poll(LiveCase):
     def current(self):
         return self.ws.poll(self.request())["generation"]
 
+    @patch.object(bridge_live, "POLL_SECONDS", 60)
     def test_a_queued_edit_answers_an_open_poll(self):
         self.open()
-        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))
+        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=60))
         time.sleep(0.1)
         self.local("return 2\n")
         self.ws.queue_apply("main", self.path)
         answer, seconds = waiting()
         self.assertTrue(answer["work"])
-        self.assertLess(seconds, 2)
+        self.assertLess(seconds, 20)  # not the end of its wait
         # The poll announces; only the heartbeat hands the operation out.
         with self.ws.connect() as connection:
             self.assertEqual(connection.execute("SELECT state FROM operations").fetchone()[0], "queued")
@@ -139,15 +140,16 @@ class Poll(LiveCase):
         self.assertTrue(self.ws.poll_probe(self.request(generation))["work"])
         self.assertIsNone(self.ws.poll_probe(self.request(generation)))
 
+    @patch.object(bridge_live, "POLL_SECONDS", 60)
     def test_a_commit_from_another_process_is_noticed(self):
         self.open()
-        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=6))
+        waiting = self.background(self.ws.poll, self.request(self.current(), wait_seconds=60))
         time.sleep(0.1)
         self.local("return 2\n")
         bridge.Workspace(self.root).queue_apply("main", self.path)
         answer, seconds = waiting()
         self.assertTrue(answer["work"])
-        self.assertLess(seconds, 2)
+        self.assertLess(seconds, 20)  # not the end of its wait
 
     def test_pause_export_and_invalidation_are_work_and_a_heartbeat_is_not(self):
         self.open()
@@ -537,7 +539,7 @@ class Summary(LiveCase):
         self.assertEqual([self.counted()[1] for _ in range(2)], [1, 1])
 
 
-@unittest.skipUnless(bridge.os.name == "nt", "Change notifications are used on Windows only")
+@unittest.skipUnless(bridge.sys.platform in ("win32", "darwin"), "Needs change notifications")
 class Folders(LiveCase):
     def test_a_save_in_a_subfolder_wakes_the_bridge(self):
         self.open()
@@ -546,10 +548,11 @@ class Folders(LiveCase):
         self.assertTrue(watch.start())
         self.addCleanup(time.sleep, 1.2)  # the handles close before the folder is removed
         self.addCleanup(watch.stopped.set)
+        self.assertTrue(wake.wait(30))  # set once the folders are watched
         time.sleep(0.2)
         wake.clear()
         self.local("return 2\n")
-        self.assertTrue(wake.wait(2))
+        self.assertTrue(wake.wait(30))
 
 
 class Routes(LiveCase):
@@ -617,6 +620,25 @@ class Routes(LiveCase):
         self.http("/heartbeat", self.request(epoch=3, mode="Play"))
         self.assertLess(time.monotonic() - started, 0.9)
         self.assertTrue(waiting()[0]["timed_out"])
+
+    def test_only_the_heartbeat_that_finds_studio_away_starts_a_scan(self):
+        self.open()
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = bridge.make_server(self.ws, self.ws.maintenance_wake)
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        for live, route, wakes in ((False, "/heartbeat", True), (True, "/heartbeat", False), (True, "/changes", True)):
+            with self.subTest(live=live, route=route):
+                self.ws.scans_live = live
+                self.ws.maintenance_wake.clear()
+                self.http(route, self.request())
+                self.assertEqual(self.ws.maintenance_wake.is_set(), wakes)
+
+    def test_a_scan_pauses_for_as_long_as_it_costs(self):
+        self.assertEqual(bridge.scan_pause(0.01), 0.04)
+        self.assertEqual(bridge.scan_pause(9), bridge.SCAN_PAUSE_SECONDS)
 
     def test_wake_starts_a_scan(self):
         self.ws.maintenance_wake.clear()

@@ -9,6 +9,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+from . import linux
 from .bridge import Workspace
 from .config import CONFIG_NAME, read_config
 
@@ -109,8 +110,14 @@ def doctor(root):
 
     check("git", bool(shutil.which("git")), "Git is required for three-way merges and checkpoints",
           "Install Git (https://git-scm.com/downloads), then open a new terminal so it is on PATH")
-    check("platform", sys.platform in ("darwin", "win32"), "Roblox Studio runs on macOS and Windows",
-          "Run StudioWorkflow on the Windows or macOS computer where Roblox Studio is installed")
+    on_linux = sys.platform == "linux"
+    check("platform", on_linux or sys.platform in ("darwin", "win32"),
+          linux.NO_STUDIO if on_linux else "Roblox Studio runs on macOS and Windows",
+          "Run StudioWorkflow on Windows, macOS or Linux")
+    if on_linux and (problem := linux.vulkan_problem()):
+        result["pictures"] = problem
+    if on_linux and (problem := linux.text_problem()):
+        result["interface_text"] = problem
     try:
         config = read_config(root)
     except (ValueError, OSError) as error:
@@ -164,8 +171,11 @@ def doctor(root):
     places = result.get("places", {})
     if places:
         ready = any(item["state"] == "ready" for item in places.values())
-        check("studio", ready, "Open a configured place in Edit mode and accept the plugin's localhost/script permissions; ready means an inventory is complete",
-              studio_fix(root, places))
+        if on_linux and not ready:
+            check("studio", True, "No Studio on another computer is connected to this bridge, which is optional on Linux")
+        else:
+            check("studio", ready, "Open a configured place in Edit mode and accept the plugin's localhost/script permissions; ready means an inventory is complete",
+                  studio_fix(root, places))
     result["latency"] = {"health_round_trip_ms": round_trip,
                          "heartbeat_age_seconds": {name: item.get("heartbeat_age_seconds")
                                                    for name, item in places.items()}}

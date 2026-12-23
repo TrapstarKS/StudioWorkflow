@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path
-import plistlib
 import re
 import secrets
 import socket
@@ -21,10 +20,9 @@ import time
 from types import SimpleNamespace
 import uuid
 import xml.etree.ElementTree as ET
-import zipfile
 import zlib
 
-from . import bridge_ports
+from . import bridge_ports, linux
 from .bridge import Workspace, atomic_write, lock_file, read_text
 from .bridge_ports import bind_failure, preflight, windows_port
 from .config import CONFIG_NAME, read_config, validate_config, validate_places
@@ -89,6 +87,9 @@ def plugin_directory():
             raise ValueError("LOCALAPPDATA is unavailable; provide --plugins-dir")
         settings = Path(local_data) / "Roblox/GlobalSettings_13.xml"
         fallback = Path(local_data) / "Roblox/Plugins"
+    elif sys.platform == "linux":
+        # No Studio reads this folder. It keeps the port and Place ID of each installation apart, as on other systems.
+        return linux.data_directory() / "plugins"
     else:
         raise ValueError("Studio plugin discovery supports macOS and Windows; provide --plugins-dir")
     if settings.exists():
@@ -245,7 +246,8 @@ def _record_matches(record, root, identity):
         raise ValueError("Installation record belongs to another workspace")
 
 
-def _owned_plugin(record, root, identity):
+def _owned_plugin(record, root, identity, written=None):
+    """`written` is the hash of the plugin about to be installed. A setup killed before its record left it there."""
     _record_matches(record, root, identity)
     if not record.get("plugin"):
         return None
@@ -258,7 +260,7 @@ def _owned_plugin(record, root, identity):
         raise ValueError("Plugin path differs from its recorded installation destination")
     if plugin.exists():
         actual = hashlib.sha256(plugin.read_bytes()).hexdigest()
-        if actual != record.get("plugin_sha256"):
+        if actual not in (record.get("plugin_sha256"), written):
             raise ValueError("Installed plugin was replaced or changed; refusing to overwrite or delete it")
     return plugin
 
@@ -282,13 +284,17 @@ def _agent_files(root, agent):
             continue
         directory = root / (".agents" if name == "codex" else ".claude") / "skills/studioworkflow"
         marker = directory / ".studioworkflow-owned"
-        if directory.exists() and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
+        # A setup that failed leaves empty folders, and a killed one the temporary file of its first write.
+        found = directory.exists() and any(not path.is_dir() and not path.name.startswith(".workflow-")
+                                           for path in directory.rglob("*"))
+        if found and (not marker.is_file() or marker.read_text(encoding="utf-8") != SKILL_MARKER):
             raise ValueError(f"An unrelated skill already exists at {directory}")
         if any(folder.is_symlink() or not folder.resolve().is_relative_to(root)
                for folder in (directory, directory / "pages")):
             raise ValueError("Agent skill directory escapes the workspace")
-        changes.update({directory / name: text for name, text in skill.items()})
+        # First: without it, a setup killed halfway would find an unrelated skill here when repeated.
         changes[marker] = SKILL_MARKER
+        changes.update({directory / name: text for name, text in skill.items()})
         path = root / document
         if path.is_symlink():
             raise ValueError("Agent instructions must be a workspace file")
@@ -498,14 +504,18 @@ def configure(root, places, *, port=None, plugins_dir=None, auto_sync=None, debo
     record_path = state / "installation.json"
     temporary_workspace = SimpleNamespace(root=root, state=state)
     record = _read_record(temporary_workspace)
-    owned = _owned_plugin(record, root, config["installation_id"])
+    written = hashlib.sha256(_plugin_xml(config, key).encode("utf-8")).hexdigest()
+    owned = _owned_plugin(record, root, config["installation_id"], written)
     directory = Path(plugins_dir) if plugins_dir is not None else (
         owned.parent if owned is not None else plugin_directory())
     directory = directory.expanduser().resolve()
     if directory.exists() and not directory.is_dir():
         raise ValueError("Plugin destination must be a directory")
     plugin = directory / _plugin_name(config["installation_id"])
-    if plugin.exists() and plugin != owned:
+
+    def unowned():
+        return plugin.exists() and plugin != owned and hashlib.sha256(plugin.read_bytes()).hexdigest() != written
+    if unowned():
         raise ValueError("Plugin destination already contains an unowned file")
     changes = _agent_files(root, agent)
     changes[root / ".gitignore"] = _gitignore_content(root, plugin)
@@ -516,13 +526,13 @@ def configure(root, places, *, port=None, plugins_dir=None, auto_sync=None, debo
             raise ValueError("Workspace installation changed during setup; run init again")
         if key_path.exists() and key_path.read_text(encoding="utf-8").strip() != key:
             raise ValueError("Workspace authentication changed during setup; run init again")
-        _owned_plugin(record, root, config["installation_id"])
-        if plugin.exists() and plugin != owned:
+        _owned_plugin(record, root, config["installation_id"], written)
+        if unowned():
             raise ValueError("Plugin destination already contains an unowned file")
         reserved_ports = set()
         place_ids = {place["place_id"] for place in places.values()}
         for existing in sorted(directory.glob("StudioWorkflow-*.rbxmx")):
-            if existing == owned:
+            if existing in (owned, plugin):
                 continue
             metadata = _installed_plugin_metadata(existing)
             if metadata is None:
@@ -591,7 +601,9 @@ def _startup_path(workspace):
         return Path.home() / "Library/LaunchAgents" / f"local.studioworkflow.{identity}.plist"
     if sys.platform == "win32":
         return _windows_startup_folder() / f"StudioWorkflow-{identity}.vbs"
-    raise ValueError("Login startup supports macOS and Windows")
+    if sys.platform == "linux":
+        return linux.unit_path(identity)
+    raise ValueError("Login startup supports Windows, macOS and Linux")
 
 
 def _vbs_string(value):
@@ -612,17 +624,27 @@ def _vbs_string(value):
     return " & ".join(fragments)
 
 
-def _launcher_source(workspace, *, python_path=None, executable=None):
+# launchd restarts a supervisor that crashed. One that a stop request ended stays ended until the next login.
+MAC_KEEP_ALIVE = {"SuccessfulExit": False}
+
+
+def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive=MAC_KEEP_ALIVE):
     arguments = [executable or sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
     if sys.platform == "darwin":
+        import plistlib
         return plistlib.dumps({
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
             "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
-            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,
+            "RunAtLoad": True, "KeepAlive": keep_alive, "ThrottleInterval": 10,
+            # Without it launchd slows the CPU and the disk of the bridge down. True is the file of 1.7.2 and older.
+            **({} if keep_alive is True else {"ProcessType": "Interactive"}),
             "EnvironmentVariables": {"PYTHONPATH": module_environment()["PYTHONPATH"], "PYTHONUNBUFFERED": "1"},
             "StandardOutPath": str(workspace.state / "launcher.log"),
             "StandardErrorPath": str(workspace.state / "launcher-error.log"),
         }).decode("utf-8")
+    if sys.platform == "linux":
+        return linux.unit_source(workspace.root, arguments, {
+            "PYTHONPATH": str(python_path or PACKAGE_ROOT.parent), "PYTHONUNBUFFERED": "1"})
     command = subprocess.list2cmdline(arguments)
     return ("Set shell = CreateObject(\"WScript.Shell\")\n"
             f"shell.CurrentDirectory = {_vbs_string(workspace.root)}\n"
@@ -645,9 +667,9 @@ def _launcher_text(path):
         raise ValueError("Startup destination contains an unrecognized file") from None
 
 
-def _verified_launcher(path, record):
+def _verified_launcher(path, record, written=None):
     text = _launcher_text(path)
-    if text is not None and hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256"):
+    if text is not None and text != written and hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256"):
         raise ValueError("Startup launcher was replaced or changed; refusing to overwrite or delete it")
     return text
 
@@ -655,7 +677,8 @@ def _verified_launcher(path, record):
 def _launcher_module(workspace, record, text):
     # Match generated launchers byte for byte without evaluating VBScript or importing their modules.
     if sys.platform == "darwin":
-        if text == _launcher_source(workspace):
+        # Up to 1.7.2 KeepAlive was simply true.
+        if text in (_launcher_source(workspace), _launcher_source(workspace, keep_alive=True)):
             return PACKAGE_ROOT.parent
         return None
     for executable in {sys.executable, record.get("python_executable")}:
@@ -667,6 +690,8 @@ def _launcher_module(workspace, record, text):
         venv = Path(executable).parent.parent
         if venv.name == ".venv" and Path(executable).parent.name.lower() == "scripts":
             paths.extend([venv.parent, venv / "Lib/site-packages"])
+        elif venv.name == ".venv" and sys.platform == "linux":
+            paths.extend([venv.parent, *venv.glob("lib/python3.*/site-packages")])
         for module in paths:
             if not module.is_absolute():
                 continue
@@ -735,9 +760,12 @@ def _startup_plan(workspace, *, refresh=False):
                    "startup": str(destination), "startup_platform": sys.platform,
                    "startup_sha256": hashlib.sha256(source.encode()).hexdigest()}
     changes = {destination: source, record_path: json.dumps(next_record, indent=2) + "\n"}
+    if not prior:
+        # A launcher without a record belongs to nobody, so a setup killed in between could not be repeated.
+        changes = dict(reversed(changes.items()))
     expected = {record_path: record_text}
     if prior == destination:
-        expected[destination] = _verified_launcher(destination, record)
+        expected[destination] = _verified_launcher(destination, record, source)
         if refresh and expected[destination] is None:
             raise ValueError("Recorded login launcher is missing. Use init --startup to explicitly enable login again.")
     else:
@@ -756,6 +784,22 @@ def _startup_plan(workspace, *, refresh=False):
     return destination, changes, expected
 
 
+def _unloaded(service):
+    """Take a service out of launchd. False when it stays there. bootout answers 36, or 3 once the service is gone,
+    while the supervisor still closes the bridge."""
+    def loaded():
+        return subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+    if not loaded():
+        return True
+    answer = subprocess.run(["launchctl", "bootout", service], capture_output=True)
+    deadline = time.monotonic() + (30 if answer.returncode in (0, 3, 36) else 0)
+    while loaded():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def install_startup(workspace, *, before_launch=None, after_launch=None):
     destination, changes, expected = _startup_plan(workspace, refresh=before_launch is not None)
 
@@ -769,18 +813,27 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
         if sys.platform == "darwin":
             domain = f"gui/{os.getuid()}"
             service = domain + f"/local.studioworkflow.{workspace.config['installation_id']}"
-            if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+            if not _unloaded(service):
                 subprocess.run(["launchctl", "bootout", service], check=True)
-                deadline = time.monotonic() + 10
-                while (subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
-                       and time.monotonic() < deadline):
-                    time.sleep(0.2)
-            subprocess.run(["launchctl", "bootstrap", domain, str(destination)], check=True)
+            for delay in (0.5, 2, None):
+                loaded = subprocess.run(["launchctl", "bootstrap", domain, str(destination)])
+                # 5 and 37: launchd is still removing the previous copy of this service.
+                if loaded.returncode not in (5, 37) or delay is None:
+                    break
+                time.sleep(delay)
+            if loaded.returncode:
+                raise subprocess.CalledProcessError(loaded.returncode, "launchctl bootstrap")
+        elif sys.platform == "linux":
+            if not before_launch:
+                _stop_supervisor(workspace)
+            linux.activate(destination, fresh=expected[destination] is None)
         else:
             subprocess.run(["wscript.exe", "//B", str(destination)], check=True, timeout=10)
         if after_launch:
             after_launch()
     _write_transaction(changes, after=activate, expected=expected)
+    if sys.platform == "linux":
+        linux.outlive_logout()
     return destination
 
 
@@ -798,8 +851,10 @@ def remove_startup(workspace):
     request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"], command="uninstall")
     if sys.platform == "darwin":
         service = f"gui/{os.getuid()}/local.studioworkflow.{workspace.config['installation_id']}"
-        if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
+        if not _unloaded(service):
             subprocess.run(["launchctl", "bootout", service], check=True)
+    elif sys.platform == "linux":
+        linux.deactivate(destination)
     destination.unlink(missing_ok=True)
     for name in ("startup", "startup_platform", "startup_sha256"):
         record.pop(name, None)
@@ -1064,6 +1119,19 @@ def _supervisor_running(workspace):
     return False
 
 
+def _stop_supervisor(workspace, timeout=50):
+    """A service that finds another supervisor running exits at once and stays stopped."""
+    from .supervisor import request_stop
+    if not _supervisor_running(workspace):
+        return
+    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+    deadline = time.monotonic() + timeout
+    while _supervisor_running(workspace):
+        if time.monotonic() >= deadline:
+            raise ValueError("The running bridge did not stop. Run studioworkflow stop, then init --startup again")
+        time.sleep(0.2)
+
+
 def _start_direct(workspace):
     flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
     command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
@@ -1093,6 +1161,16 @@ def _restart_error(phase, error):
     if getattr(error, "__notes__", None):
         detail += ". Check files after incomplete rollback"
     return f"{phase} failed ({detail})"
+
+
+def _stopped_by_update(workspace):
+    """An earlier update was killed after it stopped the bridge and before it started it again."""
+    try:
+        heartbeat = json.loads(read_text(workspace.state / "supervisor.heartbeat"))
+        command = read_text(workspace.state / "supervisor.origin").split()[3]
+        return (heartbeat["state"], heartbeat["reason"], command) == ("stopped", "stop_requested", "update")
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return False
 
 
 def restart_bridge(workspace, timeout=20):
@@ -1152,7 +1230,7 @@ def restart_bridge(workspace, timeout=20):
         if record.get("startup"):
             # Commit the launcher, record and migration under rollback before requesting a stop.
             install_startup(workspace, before_launch=stop, after_launch=verify)
-        elif running:
+        elif running or _stopped_by_update(workspace):
             stop()
             phase = "Direct bridge launch"
             _start_direct(workspace)
@@ -1218,6 +1296,7 @@ def binary_update_plan(root):
 
 def update_binaries(root) -> dict:
     """Native-only repair. The MCP caller must require binaries=true and confirm=true."""
+    import zipfile
     from . import binaries, bridge_repair, prebuilt
     try:
         archive = prebuilt.configured_archive()

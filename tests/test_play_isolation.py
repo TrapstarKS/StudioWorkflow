@@ -169,7 +169,7 @@ class PlayIsolationTest(unittest.TestCase):
         self.run.side_effect = run
         profile = str(self.root / "profile")
         job = playtest.Job(dict(self.request, asset_auth="studio", profile_dir=profile))
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertIsNone(job.error)
         self.assertEqual(job.result["player"]["user_id"], -2)
         self.assertEqual(calls[1]["profile_dir"], profile)
@@ -249,7 +249,7 @@ class PlayIsolationTest(unittest.TestCase):
             raise RuntimeError("download failed")
 
         job = playtest.Job(dict(self.request, local_scripts=str(folder)), prepare=fail)
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertEqual(str(job.error), "download failed")
         self.assertFalse(snapshots[0].exists())
         with mock.patch.object(play_inputs, "MAX_BYTES", 1), self.assertRaisesRegex(ValueError, "snapshot limit"):
@@ -337,6 +337,7 @@ class PlayTreeTest(unittest.TestCase):
         self.spawn = self.enterContext(mock.patch.object(subprocess, "Popen", return_value=child))
         self.system = self.enterContext(mock.patch.object(play_process, "os"))
         self.attach = self.enterContext(mock.patch.object(play_process, "_windows_job"))
+        self.guard = self.enterContext(mock.patch.object(play_process, "_guard"))
 
     def invoke(self):
         return play_process.run(["play_test"], input="{}", timeout=0, env={"TMPDIR": "private"}, creationflags=0)
@@ -348,6 +349,7 @@ class PlayTreeTest(unittest.TestCase):
         self.assertTrue(self.spawn.call_args.kwargs["start_new_session"])
         self.assertEqual(self.spawn.call_args.kwargs["cwd"], "private")
         self.system.killpg.assert_called_once_with(321, 9)
+        self.assertEqual(self.guard.method_calls, [mock.call.add(321), mock.call.remove(321)])
         self.child.wait.assert_called_once()
         self.child.kill.assert_not_called()
         self.attach.assert_not_called()

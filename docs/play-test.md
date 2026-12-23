@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.7.2 host and native Play for these options. See [release scope](release-1.7.2.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.8.0 host and native Play for these options. See [release scope](release-1.8.0.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -14,7 +14,7 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 
 ## Check a local file
 
-Use a trusted disposable file and the matching 1.7.2 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+Use a trusted disposable file and the matching 1.8.0 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
 
 ```json
 {"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
@@ -74,7 +74,7 @@ With `asset_auth: "studio"`, `asset_limit` accepts a JSON integer from 1 to 16,3
 
 Private cache entries live under `.studio-workflow/private-play-assets-v2/`. The older `private-play-assets-v1/` stays untouched and private. The native tool looks for an existing state directory containing the file, beside it or in an enclosing configured workspace with `studio-workflow.json`. Without one, ordinary Play skips persistent reuse and `seed_assets` refuses preparation. Within a workspace, trusted `source: "saved"` downloads can reuse content across versions of one place under the same Studio account. The host supplies the configured place identity. An ordinary file stays isolated by absolute path, even when its name resembles a downloaded save. A cache hit never grants access. Each new run must authorize saved references again. This gives scripts no account credentials or general asset access. Jobs needing the same entry can contend. Treat the cached bytes as private even after sign-out. Exclude them from version control, shared backups and diagnostic bundles. Avoid deleting them during active runs.
 
-Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. The workspace broker coordinates up to eight concurrent transfers and a shared HTTP 429 pause even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
+Within one authorized run the broker can share a successful grant for matching content. A missing or damaged entry can require another grant. Preparing with `seed_assets` can warm the byte cache for a later Play. It grants no permission to that Play. Keep `asset_auth: "studio"` explicit on each authorized request. All Plays of one computer share up to 64 concurrent transfers. The jobs of a workspace also share an HTTP 429 pause, even with `asset_cache: "off"`. Without shared state, expect only process-local coordination. Let the cooldown pass before retrying a small selection.
 
 | Evidence | Interpretation |
 | --- | --- |
@@ -92,7 +92,7 @@ When present, `hints` can point to failed authorization, unsupported `Script.Sou
 
 ### Run from the command line
 
-With the intended venv active on Windows or macOS, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
+With the intended venv active, use `play-test`. Substitute the absolute workspace path for `WORKSPACE`. The second command requires permission for assets. The third additionally needs authorized access to the saved place and a configured alias.
 
 ```sh
 studioworkflow --root "WORKSPACE" play-test --file sample.rbxl --seconds 3
@@ -110,7 +110,7 @@ Check that the loaded `seed_assets` and `play_test` schemas and native tool impl
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216}
 ```
 
-Then request one frame with `play_test` on a GPU-capable host. Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
+Then request one frame with `play_test` on a GPU-capable host. Linux needs no graphics card, only [the Vulkan packages](setup.md#linux). Use the same saved document and account. A file cannot supply authenticated place identity. For a configured, authorized saved version, replace `file` with `"source":"saved","place":"demo"` in both requests and check the version.
 
 ```json
 {"file":"sample.rbxl","asset_auth":"studio","asset_paths":["StarterGui/Menu","ReplicatedStorage/UI"],"asset_rest":"skip","asset_bytes":16777216,"mode":"play","steps":[{"capture":{"wait_assets":5}}]}
@@ -176,9 +176,9 @@ For a Part or Model already in the file, this call frames it in Edit.
 - `visual.frames` counts rendered world frames, also reported after each Play step. `failed_step` is one-based. Large [short replies](recording.md#keep-other-sessions-independent) can omit frame details. Read the JSON at `log` for the selected binary and all `visual.captures` with PNG paths, dimensions, phase times in milliseconds and missing or pending assets. Request `report: "full"` at launch to include details in the response. Images and reports stay under `.studio-workflow/captures/run-*`. Keep the reference run while comparing. Remove only disposable runs you own when done.
 - Kiu renders the scene and game ScreenGuis. Roblox CoreGui, audio and exact particle history remain outside this check. A burst that a script emitted shortly before the picture appears at its age, dated to about a tenth of a second.
 
-An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. The wait covers only what the camera sees: `missing.outside_view` counts what still loads elsewhere and does not fail the picture. Without an account Roblox refuses the textures of its own materials, such as Wood or Grass. Parts then show the plain color, `missing.plain_materials` lists the IDs and the picture does not fail for them. Use `asset_auth: "studio"` to see the textures. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
+An incomplete frame can fail a capture even when the PNG exists. Inspect `missing`, `assets_pending`, `ui_pending`, `fonts_pending` and `sky_missing`. On Linux `sky_missing` in a place without a `Sky` object means that the [files of Studio](setup.md#linux) are not installed. The wait covers only what the camera sees: `missing.outside_view` counts what still loads elsewhere and does not fail the picture. Without an account Roblox refuses the textures of its own materials, such as Wood or Grass. Parts then show the plain color, `missing.plain_materials` lists the IDs and the picture does not fail for them. Use `asset_auth: "studio"` to see the textures. For failed loads check `assets_failed_why` and `assets_failed_why_dropped` when available in the full report. Keep the counts separate from authorization errors during preparation.
 
-`missing_ui` lists what the interface asks for and the picture is drawn without. It informs and never fails the picture. The place's own image assets stay in `missing_visible` and `missing`, except those of a `BillboardGui` or `SurfaceGui`, which are listed here.
+`missing_ui` lists what the interface asks for and the picture is drawn without. It informs without failing the picture, with one exception: a `font` row without `drawn` means text that is not in the picture at all, so the picture is not complete. On Linux [install the fonts](setup.md#linux). The place's own image assets stay in `missing_visible` and `missing`, except those of a `BillboardGui` or `SurfaceGui`, which are listed here.
 
 - A row has `kind` (`image`, `font` or `video`), the content `asked` for, the `screen`, the object in `where` and the `reason`. `drawn` names what takes its place, when something does. `others` counts the other objects asking for the same.
 - `asked` keeps only public content addresses: asset ids, the documented `rbxthumb://` fields and `rbxasset://` files. `(other text omitted)` marks an address with more in it. `a web address` and `(redacted)` stand for text a report does not repeat, names in `screen` and `where` included. The object itself has the original.
@@ -445,7 +445,7 @@ A device sets `Camera.ViewportSize`, the safe-area insets, `TouchEnabled`, `Pref
 
 With a `device` and no captures, a completed run ends with a layout audit of what is on screen then (a `layout` step audits at that point instead). It lists GUI **cut** by the screen's edge, **text** that does not fit its object (`TextFits`), and buttons or texts that **overlap**, counting only what the player can see.
 
-Text is measured with the fonts of the Roblox Studio installed on the machine. Without one the text checks are skipped and the report says so. Findings that repeat (the cells of a list) come once with a count, Roblox's own controls are left out, and images that run past the edge are only counted (`images_cut`). `layout_caution` names what the game read that the engine does not emulate, when a GUI sized from it may be laid out differently on Roblox.
+Text is measured with the fonts of the Roblox Studio installed on the machine, or those of [`studio-fonts`](setup.md#linux) on Linux. Without them the text checks are skipped and the report says so. Findings that repeat (the cells of a list) come once with a count, Roblox's own controls are left out, and images that run past the edge are only counted (`images_cut`). `layout_caution` names what the game read that the engine does not emulate, when a GUI sized from it may be laid out differently on Roblox.
 
 ## What a headless run does not cover
 

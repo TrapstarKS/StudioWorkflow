@@ -6,14 +6,16 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 import zipfile
 
-from studioworkflow import binaries, prebuilt
+from studioworkflow import binaries, packages, prebuilt
 
 
 def sha(data):
@@ -23,6 +25,8 @@ def sha(data):
 PE = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86" + bytes(16) + b"\x02\0\x0b\x02"
 ARM = b"\xcf\xfa\xed\xfe\x0c\0\0\x01" + bytes(4) + b"\x02" + bytes(19)
 INTEL = ARM[:4] + b"\x07" + ARM[5:]
+ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\0\x3e\0" + bytes(44)
+ARM_ELF = ELF[:18] + b"\xb7\0" + ELF[20:]
 
 
 class PrebuiltTest(unittest.TestCase):
@@ -35,7 +39,9 @@ class PrebuiltTest(unittest.TestCase):
         self.clock = self.enterContext(mock.patch.object(prebuilt, "time")).monotonic
         self.clock.return_value = 1000
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError("unexpected process")))
-        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        # Without SYSTEMROOT the OpenSSL of Python 3.14 has no random numbers on Windows.
+        kept = {name: value for name, value in os.environ.items() if name.upper() == "SYSTEMROOT"}
+        self.enterContext(mock.patch.dict(os.environ, kept, clear=True))
         self.enterContext(mock.patch.object(sys, "prefix", str(self.root / ".venv")))
         self.enterContext(mock.patch.object(prebuilt, "__version__", "1.1.0"))
         self.host = self.enterContext(mock.patch.object(prebuilt, "host_target", return_value="windows-x64"))
@@ -44,7 +50,7 @@ class PrebuiltTest(unittest.TestCase):
     def bundle(self, target="windows-x64", *, header=None, extra=(), omit=None, link=None, core=False):
         self.host.return_value = target
         if header is None:
-            header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL}[target]
+            header = {"windows-x64": PE, "macos-arm64": ARM, "macos-x64": INTEL, "linux-x64": ELF}[target]
         release = prebuilt.Manifest(prebuilt.__version__, target, "", None)
         names = release.names + (prebuilt.tool_names(target, prebuilt.OPTIONAL) if core else ())
         hashes = {}
@@ -98,7 +104,7 @@ class PrebuiltTest(unittest.TestCase):
         response = self.download.return_value
         read = response.read
 
-        def connect(url, timeout):
+        def connect(url, timeout, context):
             self.clock.return_value += opening
             return response
 
@@ -151,7 +157,16 @@ class PrebuiltTest(unittest.TestCase):
             prebuilt.main([])
         names = ("studioworkflow-tc.exe", "play_test.exe", "rbx_query.exe", "luau_check.exe")
         self.assertCountEqual(digest.call_args_list, [mock.call(folder / name) for name in names])
-        self.download.assert_called_once_with(release.url, timeout=60)
+        self.download.assert_called_once_with(release.url, timeout=60, context=mock.ANY)
+
+    def test_a_python_without_certificates_downloads_with_those_of_the_system(self):
+        release = self.publish("9.0.0")
+        with mock.patch("ssl.create_default_context") as create, \
+                mock.patch.object(packages, "Path", return_value=mock.Mock(is_file=lambda: True)):
+            create.return_value.get_ca_certs.return_value = []
+            prebuilt.main([])
+        create.return_value.load_verify_locations.assert_called_once_with("/etc/ssl/cert.pem")
+        self.download.assert_called_once_with(release.url, timeout=60, context=create.return_value)
 
     def test_new_installation_with_the_core_needs_one_download_and_no_build(self):
         release = self.publish("9.0.0", core=True)
@@ -163,7 +178,7 @@ class PrebuiltTest(unittest.TestCase):
             self.assertEqual(binaries.core_binary(self.root), (folder / "sw_core.exe", "prebuilt"))
             self.assertEqual(binaries.cargo_binary("play_test", self.root), folder / "play_test.exe")
         prebuilt.main([])
-        self.download.assert_called_once_with(release.url, timeout=60)
+        self.download.assert_called_once_with(release.url, timeout=60, context=mock.ANY)
         (folder / "sw_core.exe").write_bytes(PE + b"damaged")
         with self.assertRaisesRegex(RuntimeError, "SHA-256"):
             binaries.core_binary(self.root)
@@ -441,7 +456,8 @@ class PrebuiltTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "have not been installed"):
             prebuilt.installed("play_test")
         os.environ[prebuilt.ZIP_ENV] = str(self.archive)
-        prebuilt.main([])
+        with self.answers():
+            prebuilt.main([])
         folder = prebuilt.directory(release)
         for name in release.names:
             self.assertEqual(prebuilt.installed(name), folder / name)
@@ -487,7 +503,8 @@ class PrebuiltTest(unittest.TestCase):
     def test_invalid_members_and_wrong_architecture(self):
         for options in (dict(omit="play_test.exe"), dict(link="play_test.exe"),
                         dict(extra=["PLAY_TEST.EXE"]), dict(header=b""), dict(header=ARM),
-                        dict(target="macos-arm64", header=INTEL), dict(target="macos-x64", header=ARM)):
+                        dict(target="macos-arm64", header=INTEL), dict(target="macos-x64", header=ARM),
+                        dict(target="linux-x64", header=PE), dict(target="linux-x64", header=ARM_ELF)):
             with self.subTest(options=options):
                 release = self.bundle(**options)
                 with self.assertRaises(ValueError):
@@ -570,6 +587,48 @@ class PrebuiltTest(unittest.TestCase):
             search.assert_not_called()
         self.download.assert_not_called()
 
+    def answers(self, **wrong):
+        """Each tool reports its usage, except those in `wrong`."""
+        def run(command, **_):
+            answer = wrong.get(Path(command[0]).name.replace("-", "_"), (1, b"no request"))
+            if isinstance(answer, Exception):
+                raise answer
+            return subprocess.CompletedProcess(command, answer[0], b"", answer[1])
+        return mock.patch.object(prebuilt.subprocess, "run", side_effect=run)
+
+    def test_mac_tools_are_started_once_before_setup_says_they_are_ready(self):
+        self.trust(self.bundle("macos-arm64"))
+        with self.answers() as run:
+            prebuilt.main([str(self.archive)])
+        self.assertEqual([Path(call.args[0][0]).name for call in run.call_args_list], list(prebuilt.TOOLS))
+        self.assertIn("macos-arm64 tools ready", self.stderr.getvalue())
+        self.assertIn("experimental", self.stderr.getvalue())
+        self.assertEqual(prebuilt.installed("rbx_query").name, "rbx_query")
+
+    def test_tools_that_this_mac_does_not_start_leave_setup_running_without_them(self):
+        self.trust(self.bundle("macos-arm64"))
+        for wrong in ((-6, b"dyld[7]: Symbol not found: _MTLNew\n  Referenced from: x"), (-9, b""), (101, b"panicked"),
+                      (1, b"tool: version `GLIBC_2.39' not found"), OSError(86, "Bad CPU type in executable")):
+            with self.subTest(wrong=wrong), self.answers(play_test=wrong):
+                prebuilt.main([str(self.archive)])
+                self.assertIsNone(prebuilt.installed("rbx_query"))
+                message = self.stderr.getvalue()
+                self.assertNotIn("tools ready", message)
+                self.assertIn("play_test: ", message)
+                self.assertIn("Setup goes on without them", message)
+        self.assertIn("play_test: dyld[7]: Symbol not found: _MTLNew)", message)
+        with self.answers():  # a later setup tries again, for example after a macOS update
+            prebuilt.main([str(self.archive)])
+        self.assertIsNotNone(prebuilt.installed("rbx_query"))
+
+    def test_an_intel_python_on_apple_silicon_is_named(self):
+        self.trust(self.bundle("macos-x64"))
+        for native in (False, True):
+            with self.subTest(native=native), self.answers(), mock.patch.object(prebuilt, "translated", return_value=not native):
+                self.stderr.truncate(0)
+                prebuilt.main([str(self.archive)])
+                self.assertIs("arm64 Python" in self.stderr.getvalue(), not native)
+
     def test_unpublished_target_warns_and_continues_but_explicit_archive_fails(self):
         windows_only = {("1.1.0", "windows-x64"): prebuilt.WINDOWS_110}
         self.download.side_effect = AssertionError("unexpected download for a different target")
@@ -578,6 +637,7 @@ class PrebuiltTest(unittest.TestCase):
                 self.host.return_value = target
                 prebuilt.main([])
                 self.assertIn(f"No pinned tools for {target}", self.stderr.getvalue())
+                self.assertIn("Editing, sync and Studio control work without them", self.stderr.getvalue())
                 with self.assertRaises(SystemExit):
                     prebuilt.main([str(self.archive)])
         self.download.assert_not_called()
@@ -587,7 +647,14 @@ class TargetTest(unittest.TestCase):
     def test_architecture_is_part_of_target(self):
         for system, machine, target in (("win32", "AMD64", "windows-x64"), ("win32", "ARM64", None),
                                         ("darwin", "arm64", "macos-arm64"), ("darwin", "x86_64", "macos-x64"),
-                                        ("linux", "x86_64", None)):
+                                        ("linux", "x86_64", "linux-x64"), ("linux", "aarch64", None)):
             with self.subTest(machine=machine, system=system), mock.patch.object(sys, "platform", system), \
-                    mock.patch.object(prebuilt.platform, "machine", return_value=machine):
+                    mock.patch.object(platform, "libc_ver", return_value=("glibc", "2.39")), \
+                    mock.patch.object(prebuilt, "_machine", return_value=machine.lower()):
                 self.assertEqual(prebuilt.host_target(), target)
+
+    def test_linux_without_glibc_has_no_package(self):
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(prebuilt, "_machine", return_value="x86_64"), \
+                mock.patch.object(platform, "libc_ver", return_value=("", "")):
+            self.assertIsNone(prebuilt.host_target())

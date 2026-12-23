@@ -1,4 +1,4 @@
-"""Repair only the effective, user-local Windows Play copy from a verified package."""
+"""Repair only the effective, user-local Play copy from a verified package."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 
-from . import prebuilt
+from . import binaries, linux, mac_process, prebuilt
 from .bridge import is_link, lock_file
 from .bridge_ports import _file_identity, _matches_descriptor
 from .bridge_recovery import windows_pids
@@ -104,6 +105,8 @@ def _copy(path, folder, suffix, expected):
             actual = prebuilt._copy(source, dest, prebuilt.MEMBER_LIMIT)
         dest.flush()
         os.fsync(dest.fileno())
+        if os.name != "nt":
+            os.fchmod(dest.fileno(), 0o755)
     # Only a finished copy with known identity and contents may be discarded.
     saved = _plain(target)
     if not os.path.samestat(created, saved):
@@ -115,10 +118,15 @@ def _copy(path, folder, suffix, expected):
 
 
 def _idle():
-    if os.name != "nt":
-        raise ValueError("Automatic repair requires Windows process verification")
+    if os.name != "nt" and sys.platform not in ("darwin", "linux"):
+        raise ValueError("Automatic repair cannot list the processes of this system")
     try:
-        pids = windows_pids("play_test.exe")
+        if sys.platform == "darwin":
+            pids = set(mac_process.named_pids("play_test"))
+        elif sys.platform == "linux":
+            pids = linux.named_pids("play_test")
+        else:
+            pids = windows_pids("play_test.exe")
         if not isinstance(pids, set):
             raise InUse("Cannot verify Play process state")
         if pids:
@@ -132,7 +140,7 @@ def replace_play(root, row, source, expected):
     from .playtest import workspace_binary
     target = workspace_binary(root)
     lock = target.with_name("play_test.update.lock")
-    if (str(target) != row.get("path") or target.name != "play_test.exe" or target.drive.startswith("\\\\")
+    if (str(target) != row.get("path") or target.name != binaries.file_name("play_test") or target.drive.startswith("\\\\")
             or target.resolve(strict=True) != target
             or any(is_link(folder) for folder in target.parents) or is_link(lock)
             or lock.exists() and (not lock.is_file() or lock.stat().st_nlink != 1)):

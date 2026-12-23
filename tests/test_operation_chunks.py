@@ -34,7 +34,7 @@ class OperationChunksTest(unittest.TestCase):
         self.now = clock.return_value
         baseline, source = self.prepare()
         server = make_server(self.workspace)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         url = f'http://127.0.0.1:{server.server_port}'
@@ -44,7 +44,7 @@ class OperationChunksTest(unittest.TestCase):
             body = json.dumps(dict(place_id=1, session='a', mode='Edit', **payload)).encode()
             headers = {'X-Studio-Workflow-Key': self.workspace.key} if authenticated else {}
             try:
-                with client.open(Request(url + route, data=body, headers=headers), timeout=3) as response:
+                with client.open(Request(url + route, data=body, headers=headers), timeout=30) as response:
                     raw = response.read()
                     self.assertLess(len(raw), MAX_BODY)
                     return json.loads(raw)

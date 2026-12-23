@@ -2,18 +2,66 @@
 use super::{Broker, Checked, DENIED, Fetch, INVALID, Kind, LIMITED, Location, NETWORK, SLOW,
     MAX_ASSETS, Source, TIMEOUT, WORKERS, budget, held, location, status};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) const WIDTH: usize = 128;
+/// Downloads beside the ones a picture waits for.
+pub(super) const BEHIND: usize = 4;
 pub(super) type Answer = Checked<(Location, Kind)>;
 type Answers = BTreeMap<u64, Answer>;
 
 pub(super) enum Row {
     Result(Answer),
     InPlace(u64),
+}
+
+/// The ids of a batch that can download, for its workers.
+#[derive(Default)]
+pub(super) struct Line {
+    rows: Mutex<(VecDeque<(u64, Option<Row>)>, bool)>,
+    changed: Condvar,
+}
+
+impl Line {
+    pub(super) fn push(&self, id: u64, answer: Option<Row>) {
+        held(&self.rows).0.push_back((id, answer));
+        self.changed.notify_one();
+    }
+
+    /// What a picture waits for by now, then in order once `gives_way` lets it. None when no more will come.
+    pub(super) fn next(&self, shown: &Mutex<BTreeSet<u64>>, gives_way: impl Fn() -> bool) -> Option<(u64, Option<Row>)> {
+        let mut rows = held(&self.rows);
+        loop {
+            let first = {
+                let shown = held(shown);
+                rows.0.iter().position(|(id, _)| shown.contains(id))
+            };
+            if first.is_some() || !rows.0.is_empty() && !gives_way() {
+                return rows.0.remove(first.unwrap_or(0));
+            }
+            rows = if !rows.0.is_empty() {
+                // Nothing tells this batch when the picture has what it waits for from another.
+                self.changed.wait_timeout(rows, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0
+            } else if rows.1 {
+                return None;
+            } else {
+                self.changed.wait(rows).unwrap_or_else(|e| e.into_inner())
+            };
+        }
+    }
+}
+
+/// Lets the workers end, also when the lookup panics.
+pub(super) struct LastRow<'a>(pub(super) &'a Line);
+
+impl Drop for LastRow<'_> {
+    fn drop(&mut self) {
+        held(&self.0.rows).1 = true;
+        self.0.changed.notify_all();
+    }
 }
 
 fn body(ids: &[u64], place: Option<u64>, expected: impl Fn(u64) -> Option<Kind>) -> Checked<Vec<u8>> {
@@ -268,6 +316,14 @@ impl<S: Source> Broker<S> {
         }
     }
 
+    /// Whether what nobody sees yet has all the downloads it may take from a picture that waits for its own.
+    pub(super) fn gives_way(&self) -> bool {
+        let flying = held(&self.flying);
+        let shown = held(&self.shown);
+        let seen = flying.keys().filter(|id| shown.contains(id)).count();
+        seen > 0 && flying.len() - seen >= BEHIND
+    }
+
     /// Each id owns all its original indices. Workers can start cached items while
     /// permissions are pending, then authorized items before a second place lookup.
     pub(super) fn fetch_batch(&self, ids: &[u64], files: &[bool], fetch: Fetch,
@@ -295,11 +351,10 @@ impl<S: Source> Broker<S> {
                 }
                 continue;
             }
-            let (tx, rx) = std::sync::mpsc::sync_channel(chunk.len());
-            let queue = Mutex::new(rx);
+            let line = Line::default();
             let work = || {
                 while !stopped.load(Ordering::Acquire) {
-                    let Ok((id, answer)) = held(&queue).recv() else { break };
+                    let Some((id, answer)) = line.next(&self.shown, || self.gives_way()) else { break };
                     let indices = &positions[&id];
                     let mut remaining = None;
                     let result = self.fetch_with(id, fetch, answer, &mut |kind, wrapper| {
@@ -326,10 +381,17 @@ impl<S: Source> Broker<S> {
                 }
             };
             std::thread::scope(|threads| {
+                let last = LastRow(&line);
                 for _ in 1..WORKERS.min(chunk.len()) {
                     let _ = std::thread::Builder::new().spawn_scoped(threads, &work);
                 }
-                let send = |id, answer| !stopped.load(Ordering::Acquire) && tx.send((id, answer)).is_ok();
+                let send = |id, answer| {
+                    let going = !stopped.load(Ordering::Acquire);
+                    if going {
+                        line.push(id, answer);
+                    }
+                    going
+                };
                 let mut missing = Vec::new();
                 for &id in chunk {
                     let allowed = self.refusal(id).is_none();
@@ -348,7 +410,7 @@ impl<S: Source> Broker<S> {
                 if !stopped.load(Ordering::Acquire) && !missing.is_empty() {
                     self.permissions(&missing, fetch, send);
                 }
-                drop(tx);
+                drop(last);
                 work();
             });
         }

@@ -368,21 +368,21 @@ class WorkflowTest(unittest.TestCase):
 
     def test_http_auth_and_no_public_source_endpoint(self):
         server = make_server(self.workspace)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}"
         client = build_opener(ProxyHandler({}))
         with self.assertRaises(HTTPError) as error:
-            client.open(url + "/health", timeout=3)
+            client.open(url + "/health", timeout=30)
         self.assertEqual(error.exception.code, 401)
         error.exception.close()
         request = Request(url + "/health", headers={"X-Studio-Workflow-Key": self.workspace.key})
-        with client.open(request, timeout=3) as response:
+        with client.open(request, timeout=30) as response:
             self.assertTrue(json.loads(response.read())["ok"])
         with self.assertRaises(HTTPError) as error:
-            client.open(Request(url + "/source", headers={"X-Studio-Workflow-Key": self.workspace.key}), timeout=3)
+            client.open(Request(url + "/source", headers={"X-Studio-Workflow-Key": self.workspace.key}), timeout=30)
         self.assertEqual(error.exception.code, 404)
         error.exception.close()
 

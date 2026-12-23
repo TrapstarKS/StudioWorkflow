@@ -25,7 +25,7 @@ Codex discovers the project skill in `.agents/skills/studioworkflow/SKILL.md`, w
 
 | Setting | Value |
 | --- | --- |
-| Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS |
+| Command | Absolute path to the checkout's `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS and Linux |
 | Argument list | `["-m","studioworkflow.mcp"]`, or `["-m","studioworkflow.mcp","--tools","short"]` for [the short list](#the-short-list) |
 | Environment | `STUDIOWORKFLOW_ROOT` set to the absolute game folder or projects catalog |
 
@@ -470,7 +470,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target`, `core/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.7.2 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. The 1.7.2 native package targets Windows x64. macOS is deferred. Intel remains experimental. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.0 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.0 has a native package for Windows x64. Those for Linux x64 and Apple Silicon come in 1.8.1. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 
@@ -486,7 +486,7 @@ For a preview, call MCP `update` with `{"binaries":true}`. Omit `confirm` and `r
 
 After draining jobs and obtaining permission, call MCP `update` with `{"binaries":true,"confirm":true}`. Omit `restart`. The CLI equivalent is `studioworkflow update --binaries --confirm`. This leaves the plugin, bridge, skills and configuration alone. With a matching pin in a venv it verifies or installs every tool of the package. A damaged installation or invalid manifest requires [manual recovery](prebuilt.md#install-or-repair). With no usable pin or explicit package settings, a source checkout can use the shared [Cargo build](#source-builds) for both tc tools. A wheel alone cannot build them.
 
-On Windows, when the only blocker is the [workspace Play copy](#workspace-specific-play-binary), this authorization can replace it with the verified package executable. Confirm permission to replace that copy first. The installer checks for active Play processes, stages the replacement, keeps a verified `.bak` for changed bytes and rechecks selection and hashes. Look for `replaced[].backup`, `previous_sha256` and `sha256`. An identical verified copy can yield an empty replacement list.
+When the only blocker is the [workspace Play copy](#workspace-specific-play-binary), this authorization can replace it with the verified package executable. Confirm permission to replace that copy first. The installer checks for active Play processes, stages the replacement, keeps a verified `.bak` for changed bytes and rechecks selection and hashes. Look for `replaced[].backup`, `previous_sha256` and `sha256`. An identical verified copy can yield an empty replacement list.
 
 For `binary_in_use`, let jobs and idle workers exit and check permissions. For `binary_shadowed`, review effective paths and overrides. For `binary_update_failed` verify the package and destination before proceeding. If verification after replacement fails, restoration is attempted only while the files remain safe to replace. For `binary_rollback_failed`, preserve the backup and inspect both hashes before manual recovery. Never overwrite another user's executable or an active process.
 

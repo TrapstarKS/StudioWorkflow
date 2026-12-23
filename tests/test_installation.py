@@ -1,5 +1,6 @@
 import hashlib
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import io
 import json
 import os
@@ -49,6 +50,16 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         ask.assert_not_called()
 
+    def test_setup_asks_nothing_when_its_input_is_the_null_device(self):
+        self.configure()
+        port = json.loads((self.root / "studio-workflow.json").read_text())["port"] + 1
+        for root, code, words in ((self.root, 0, str(port)), (self.directory / "new", 1, "needs --place")):
+            with self.subTest(root=root.name), open(os.devnull) as nothing, patch("sys.stdin", nothing), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as problem:
+                self.assertEqual(main(["--root", str(root), "init", "--port", str(port), "--plugins-dir",
+                                       str(self.plugins)]), code)
+            self.assertIn(words, output.getvalue() + problem.getvalue())
+
     def test_plugin_state_detects_an_outdated_plugin_and_update_refreshes_it(self):
         self.configure()
         self.assertEqual(installation.plugin_state(self.root)["current"], True)
@@ -65,6 +76,22 @@ class InstallationTests(unittest.TestCase):
     def test_restart_bridge_leaves_a_stopped_bridge_alone(self):
         workspace, _ = self.configure()
         self.assertEqual(installation.restart_bridge(workspace)["restarted"], False)
+
+    def test_an_update_killed_with_the_bridge_stopped_starts_it_when_repeated(self):
+        workspace, _ = self.configure()
+        heartbeat, identity = workspace.state / "supervisor.heartbeat", workspace.config["installation_id"]
+        started = []
+        with patch.object(installation, "_start_direct", started.append), \
+                patch.object(installation, "bridge_health", lambda *_: {"ok": True} if started else None):
+            for command, state, reason, expected in (
+                    ("stop", "stopped", "stop_requested", False), ("update", "running", None, False),
+                    ("update", "stopped", "repeated_start_failure", False), ("update", "stopped", "stop_requested", True)):
+                supervisor.request_stop(workspace.state / "supervisor.stop", identity, command=command)
+                (workspace.state / "supervisor.stop").unlink()
+                heartbeat.write_text(json.dumps({"at": 1, "pid": 1, "state": state, "reason": reason}), encoding="utf-8")
+                with self.subTest(command=command, state=state, reason=reason):
+                    self.assertEqual(installation.restart_bridge(workspace)["restarted"], expected)
+                    self.assertEqual(len(started), expected)
 
     def test_parse_places_rejects_unsafe_or_duplicate_values(self):
         self.assertEqual(self.places, {"lobby": {"place_id": 123}, "arena": {"place_id": 456}})
@@ -349,12 +376,12 @@ class InstallationTests(unittest.TestCase):
                 worker = threading.Thread(target=configure_other, daemon=True)
                 worker.start()
                 try:
-                    self.assertTrue(reached_lock.wait(timeout=2))
+                    self.assertTrue(reached_lock.wait(timeout=30))
                     self.assertFalse(finished.is_set())
                     inspect.assert_not_called()
                 finally:
                     held.close()
-                    worker.join(timeout=5)
+                    worker.join(timeout=30)
         self.assertFalse(worker.is_alive())
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], ValueError)
@@ -405,6 +432,78 @@ class InstallationTests(unittest.TestCase):
         with patch.object(installation, "Workspace", side_effect=OSError("database failure")), self.assertRaises(OSError):
             self.configure(port=12003)
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
+    def killed(self, action, writes):
+        """Run `action` and end it after so many written files, with no rollback, as a killed process. True if it got there."""
+        real, unlink, done = installation.atomic_write, Path.unlink, []
+
+        def write(path, *arguments, **options):
+            if len(done) == writes:
+                raise SystemExit
+            real(path, *arguments, **options)
+            done.append(path)
+
+        def remove(path, **options):
+            if len(done) == writes:
+                raise SystemExit
+            unlink(path, **options)
+        with patch.object(installation, "atomic_write", write), patch.object(Path, "unlink", remove):
+            try:
+                action()
+            except SystemExit:
+                return True
+        return False
+
+    def test_an_update_killed_after_any_write_can_be_repeated(self):
+        self.configure(agent="both")
+        for writes in range(40):
+            for name in ("observer.luau", "skill/SKILL.md", "skill/pages/edit.md"):
+                path = self.resources / name
+                path.write_text(f"-- release {writes}\n" + path.read_text(encoding="utf-8").split("\n", writes > 0)[-1],
+                                encoding="utf-8")
+            killed = self.killed(lambda: installation.update(self.root, restart=False), writes)
+            with self.subTest(writes=writes):
+                installation.update(self.root, restart=False)
+                self.assertTrue(installation.plugin_state(self.root)["current"])
+            if not killed:
+                break
+        self.assertFalse(killed)
+        self.assertGreater(writes, 8)
+
+    def test_a_first_setup_killed_after_any_write_can_be_repeated(self):
+        for writes in range(40):
+            self.root, self.plugins = self.directory / f"workspace {writes}", self.directory / f"plugins {writes}"
+            killed = self.killed(lambda: self.configure(agent="both"), writes)
+            with self.subTest(writes=writes):
+                self.configure(agent="both")
+                self.assertTrue(installation.plugin_state(self.root)["current"])
+            if not killed:
+                break
+        self.assertFalse(killed)
+        self.assertGreater(writes, 8)
+
+    def test_a_setup_that_failed_can_be_repeated_and_an_unrelated_skill_is_kept(self):
+        with patch.object(installation, "Workspace", side_effect=OSError("database failure")), self.assertRaises(OSError):
+            self.configure(agent="both")
+        self.configure(agent="both")
+        self.assertTrue((self.root / ".claude/skills/studioworkflow/SKILL.md").is_file())
+        (self.root / ".claude/skills/studioworkflow/.studioworkflow-owned").unlink()
+        with self.assertRaisesRegex(ValueError, "unrelated skill"):
+            self.configure(agent="both")
+
+    def test_a_startup_change_killed_after_any_write_can_be_repeated(self):
+        workspace, _ = self.configure()
+        with patch.object(installation.sys, "platform", "win32"), patch.object(installation.subprocess, "run"), \
+                patch.object(installation, "_windows_startup_folder", return_value=self.directory / "Startup"):
+            for first, writes in ((True, 1), (False, 1), (False, 2)):
+                executable = str(self.directory / f"python {first} {writes}.exe")
+                with self.subTest(first=first, writes=writes), patch.object(installation.sys, "executable", executable):
+                    killed = self.killed(lambda: installation.install_startup(
+                        workspace, before_launch=None if first else lambda: None), writes)
+                    self.assertEqual(killed, writes == 1)
+                    path = installation.install_startup(workspace, before_launch=None if first else lambda: None)
+                    self.assertIn(executable, path.read_text())
+                    self.assertTrue(installation.startup_status(workspace)["configured"])
 
     def test_uninstall_preserves_workspace_and_refuses_changed_plugin(self):
         workspace, plugin = self.configure()
@@ -470,15 +569,21 @@ class InstallationTests(unittest.TestCase):
 
     def test_macos_startup_uses_module_and_clone_environment(self):
         workspace, plugin = self.configure()
+        def launchctl(arguments, **options):
+            return SimpleNamespace(returncode=0 if arguments[1] == "bootstrap" else 1)
+
         with patch.object(installation.sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.directory), \
                 patch.object(installation.os, "getuid", return_value=501, create=True), \
-                patch.object(installation.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as execute:
+                patch.object(installation.subprocess, "run", side_effect=launchctl) as execute:
             path = installation.install_startup(workspace)
             definition = plistlib.loads(path.read_bytes())
             self.assertEqual(definition["ProgramArguments"], [installation.sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"])
             self.assertEqual(definition["WorkingDirectory"], str(self.root))
             self.assertIn(str(self.resources.parent), definition["EnvironmentVariables"]["PYTHONPATH"])
             self.assertEqual(execute.call_args.args[0][:2], ["launchctl", "bootstrap"])
+            # A crash restarts the supervisor. A stop request ends it with exit code 0 and must hold.
+            self.assertEqual((definition["RunAtLoad"], definition["KeepAlive"]), (True, {"SuccessfulExit": False}))
+            self.assertEqual(definition["ProcessType"], "Interactive")
             installation.remove_startup(workspace)
             self.assertFalse(path.exists())
         self.assertTrue(plugin.exists())
@@ -498,6 +603,79 @@ class InstallationTests(unittest.TestCase):
                 patch.object(installation.time, "sleep"):
             installation.install_startup(workspace)
         self.assertEqual(commands, ["print", "bootout", "print", "print", "bootstrap"])
+
+    def test_macos_bootout_waits_while_the_supervisor_still_closes_the_bridge(self):
+        service = "gui/501/local.studioworkflow.x"
+        for answer, loaded, removed in ((36, [0, 0, 0, 1], True), (3, [0, 1], True), (0, [1], True),
+                                        (5, [0, 0], False), (36, [0] * 400, False)):
+            clock, tried, printed = [0.0], [], iter(loaded)
+
+            def launchctl(arguments, **options):
+                tried.append(arguments[1])
+                return SimpleNamespace(returncode=next(printed) if arguments[1] == "print" else answer)
+
+            with self.subTest(answer=answer, loaded=len(loaded)), \
+                    patch.object(installation.subprocess, "run", side_effect=launchctl), \
+                    patch.object(installation.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(installation.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+                self.assertIs(installation._unloaded(service), removed)
+                self.assertEqual(tried.count("bootout"), int(loaded[0] == 0))
+                self.assertLess(clock[0], 31)
+
+    def test_macos_bootstrap_is_repeated_only_while_launchd_removes_the_old_service(self):
+        workspace, _ = self.configure()
+        for codes, tried, installed in (([125], 1, False), ([5, 5, 5], 3, False), ([5, 37, 0], 3, True)):
+            with self.subTest(codes=codes):
+                answers = iter(codes)
+                commands = []
+
+                def launchctl(arguments, **options):
+                    commands.append(arguments[1])
+                    return SimpleNamespace(returncode=next(answers) if arguments[1] == "bootstrap" else 1)
+
+                with patch.object(installation.sys, "platform", "darwin"), \
+                        patch.object(Path, "home", return_value=self.directory), \
+                        patch.object(installation.os, "getuid", return_value=501, create=True), \
+                        patch.object(installation.subprocess, "run", side_effect=launchctl), \
+                        patch.object(installation.time, "sleep"):
+                    if installed:
+                        self.assertTrue(installation.install_startup(workspace).is_file())
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            installation.install_startup(workspace)
+                self.assertEqual(commands.count("bootstrap"), tried)
+
+    def test_launchd_tries_again_only_while_a_bridge_has_no_supervisor(self):
+        from studioworkflow import __main__ as cli
+        workspace, _ = self.configure()
+        for service, supervised, locked, expected in (
+                ("local.studioworkflow.x", False, True, True), ("local.studioworkflow.x", True, True, False),
+                ("local.studioworkflow.x", False, False, False), ("0", False, True, False)):
+            with self.subTest(service=service, supervised=supervised, locked=locked), \
+                    patch.dict(os.environ, {"XPC_SERVICE_NAME": service}), \
+                    patch.object(installation, "_supervisor_running", return_value=supervised), \
+                    patch.object(bridge_ports, "bridge_locked", return_value=locked):
+                self.assertIs(cli._left_by_a_crash(workspace), expected)
+
+    def test_macos_launcher_of_an_older_version_is_recognized_and_asks_for_an_update(self):
+        workspace, _ = self.configure()
+        older = partial(installation._launcher_source, keep_alive=True)
+
+        def launchctl(arguments, **options):
+            return SimpleNamespace(returncode=0 if arguments[1] == "bootstrap" else 1)
+
+        with patch.object(installation.sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.directory), \
+                patch.object(installation.os, "getuid", return_value=501, create=True), \
+                patch.object(installation.subprocess, "run", side_effect=launchctl):
+            with patch.object(installation, "_launcher_source", older):
+                path = installation.install_startup(workspace)
+            released = plistlib.loads(path.read_bytes())
+            self.assertEqual((released["KeepAlive"], "ProcessType" in released), (True, False))
+            status = installation.startup_status(workspace)
+            self.assertEqual(status["python_path"], str(installation.PACKAGE_ROOT.parent))
+            self.assertIn("different", status["warning"])
+            installation.install_startup(workspace, before_launch=lambda: None)
+            self.assertEqual(plistlib.loads(path.read_bytes())["KeepAlive"], installation.MAC_KEEP_ALIVE)
 
     def test_startup_failure_rolls_back_files_and_record(self):
         workspace, plugin = self.configure()
@@ -684,12 +862,12 @@ class SupervisorTests(unittest.TestCase):
         try:
             writer.write(b"short diagnostic\n")
             writer.flush()
-            self.assertTrue(observed.wait(timeout=2), "Diagnostic stayed buffered until EOF")
+            self.assertTrue(observed.wait(timeout=30), "Diagnostic stayed buffered until EOF")
             self.assertFalse(writer.closed)
             self.assertEqual(b"".join(received), b"short diagnostic\n")
         finally:
             writer.close()
-            thread.join(timeout=2)
+            thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
         self.assertTrue(reader.closed)
 

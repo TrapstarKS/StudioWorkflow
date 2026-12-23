@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -285,6 +286,27 @@ class SnapshotWriteTest(WorkspaceCase):
             base = connection.execute("SELECT source FROM file_bases WHERE path=?", (self.path,)).fetchone()[0]
         self.assertEqual(base, "return 1\n")
 
+    def test_a_file_taken_away_as_soon_as_it_appears_was_written(self):
+        target, replace, taken = self.workspace.state / "request.json", os.replace, []
+
+        def take(temporary, path):
+            replace(temporary, path)
+            taken.append((read_text(path), stat.S_IMODE(path.stat().st_mode)))
+            path.unlink()
+        with patch("studioworkflow.bridge.os.replace", side_effect=take):
+            atomic_write(target, "{}")
+        (text, mode), = taken
+        self.assertEqual(text, "{}")
+        if os.name != "nt":
+            self.assertEqual(mode, 0o600)
+
+    def test_a_mirror_file_stays_read_only(self):
+        target = self.workspace.state / "mirror.luau"
+        for text in ("return 1\n", "return 2\n"):
+            atomic_write(target, text, mode=0o444)
+            self.assertEqual((read_text(target), target.stat().st_mode & 0o222), (text, 0))
+        target.chmod(0o600)
+
     def test_names_that_one_file_system_may_equate_are_applied_in_order(self):
         records = [self.record("return 1\n", "Folder/i.luau"), self.record("return 2\n", "Folder/ı.luau")]
         with patch.object(self.workspace, "apply_snapshot") as overlapped:
@@ -324,6 +346,35 @@ class PathBatchTest(WorkspaceCase):
             self.assertEqual(self.workspace.work_file("main", "Folder/Plain.luau"), folder / "Plain.luau")
             with self.assertRaisesRegex(ValueError, "Symlink"):
                 self.workspace.work_file("main", "Folder/Escape.luau")
+
+    def test_directories_below_a_link_are_not_taken_for_contained(self):
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, True)
+        (outside / "Deep/Deeper").mkdir(parents=True)
+        files = self.root / "studio/main/Files"
+        (files / "Real/Inner").mkdir(parents=True)
+        (files / "Group").mkdir()
+        remove = os.rmdir if os.name == "nt" else os.unlink
+        for name, target in (("Out", outside), ("In", files / "Real")):
+            link_directory(files / "Group" / name, target)
+            self.addCleanup(remove, files / "Group" / name)
+        for _ in range(2):
+            with self.workspace.path_batch():
+                for path in ("Group/Out/Deep/Deeper/A.luau", "Group/Out/A.luau", "Group/Out/New/A.luau"):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, "Symlink"):
+                            self.workspace.work_file("main", path)
+                for path in ("Group/In/Inner/A.luau", "Real/Inner/A.luau", "Group/Plain/A.luau", "A.luau"):
+                    self.assertEqual(self.workspace.work_file("main", path), files / path)
+
+    def test_an_opening_place_checks_each_directory_once(self):
+        records = [self.record(f"return {number}\n", f"Folder{number % 3}/Inner/S{number}.luau") for number in range(30)]
+        self.snapshot(records)
+        with patch.object(bridge, "contains_link", side_effect=bridge.contains_link) as looked, \
+                patch.object(bridge.Path, "resolve", autospec=True, side_effect=bridge.Path.resolve) as resolved:
+            self.snapshot(records)
+        self.assertEqual(looked.call_count, 2 * (1 + 3 + 3))
+        self.assertLess(resolved.call_count, 10)
 
     def test_batch_cache_is_scoped_to_the_block_and_thread(self):
         seen = []

@@ -244,10 +244,16 @@ class MacEvidence(unittest.TestCase):
         self.lib.proc_pidpath.assert_not_called()
         self.info()
 
-        def gone(*args):
+        def no_path(*args):
             ctypes.set_errno(errno.ESRCH)
             return 0
 
+        def gone(*args):
+            self.lib.proc_pidinfo.side_effect = no_path
+            return no_path()
+
+        self.lib.proc_pidpath.side_effect = no_path  # macOS answers the same for a live process whose file is gone
+        self.assertEqual(recovery._identity(PID), (None, 100.125))
         self.lib.proc_pidpath.side_effect = gone
         self.assertIsNone(recovery._identity(PID))
 

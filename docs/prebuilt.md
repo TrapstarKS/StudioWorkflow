@@ -2,13 +2,16 @@
 
 Both setup scripts verify or download the tools of the new version in the checkout's virtual environment before pip replaces the installed one, so a failed download leaves the working version in place. They run `python -I -m studioworkflow.prebuilt` again after the upgrade and before initializing the workspace, which reuses the same files. The installer never invokes Cargo. Set `STUDIOWORKFLOW_SKIP_BINARIES=1` to skip this step for plugin-only setup. The [manual setup guide](setup.md) covers the plugin and workspace.
 
-| Package target | 1.7.2 setup |
+| Package target | 1.8.0 setup |
 | --- | --- |
-| `windows-x64` | [1.7.2 for Windows x64](release-1.7.2.md). Require matching SHA-256 pins for the ZIP and all four executables. |
-| `macos-arm64` | Local qualification only. No published pin or native validation yet |
+| `windows-x64` | [1.8.0](release-1.8.0.md). Require matching SHA-256 pins for the ZIP and all four executables. |
+| `macos-arm64` | None in 1.8.0: the package comes in 1.8.1. Setup says so and installs the rest. [Build it on a Mac](mac.md#native-tools) |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
+| `linux-x64` | None in 1.8.0: the package comes in 1.8.1 and needs glibc 2.28 or newer. Setup says so and installs the rest. [Build it on any system](#build-for-linux) |
 
-The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. For 1.7.2 on Windows x64, native setup stops if neither a matching release pin nor a trusted local manifest is available. Use a [reviewed manifest](#qualify-a-local-archive) and local ZIP until a published pin is available. The same rule applies to every later version. Both channels reject older registered Windows ZIPs, known older Play and Team Create executables, and all four executables from 1.6.0. On macOS, setup without a pin or supplied archive warns and continues with the plugin. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
+The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. For 1.8.0 on Windows x64, native setup stops if neither a matching release pin nor a trusted local manifest is available. Use a [reviewed manifest](#qualify-a-local-archive) and local ZIP until a published pin is available. The same rule applies to every later version. Both channels reject older registered Windows ZIPs, known older Play and Team Create executables, and all four executables from 1.6.0. On macOS, setup without a pin or supplied archive warns and continues with the plugin. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
+
+Except on Windows, setup starts each installed tool once, with no request. If the system refuses one, it writes `does-not-start.txt` beside them, prints the reason and goes on without the package. The next setup tries again. A macOS package is announced as experimental until someone confirms it on a Mac.
 
 ## Install or repair
 
@@ -24,7 +27,7 @@ Network downloads have a five-minute budget starting before the connection opens
 
 An install stages the archive and files on the same volume, then renames the completed folder into `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Rerun setup when upgrading from an older Windows installation. Each version has its own folder, so files in use by the old one are never replaced and going back needs no download. If an antivirus holds the new files, the installer retries for a few seconds, then stops without changing anything. The old directory without a target or checksum receipt stays untouched. Close the tools and move a damaged installation out of the way before retrying. Restart MCP after changing the installation or its environment.
 
-The installer limits downloads and local archives to 128 MiB and 256 entries, with 512 MiB total uncompressed and 256 MiB per tool. Put each tool at the ZIP root exactly once, stored or deflated. Use regular, unencrypted files. Include third-party notices in the release. Only the four named tools are extracted, plus `sw_core` when the manifest lists it. Header checks expect AMD64 PE32+ executables on Windows or thin 64-bit Mach-O executables of the selected architecture on macOS. Setup sets Mac tools to mode `0755` and checks execute access. Keep platform security controls enabled.
+The installer limits downloads and local archives to 128 MiB and 256 entries, with 512 MiB total uncompressed and 256 MiB per tool. Put each tool at the ZIP root exactly once, stored or deflated. Use regular, unencrypted files. Include third-party notices in the release. Only the four named tools are extracted, plus `sw_core` when the manifest lists it. Header checks expect AMD64 PE32+ executables on Windows thin 64-bit Mach-O executables of the selected architecture on macOS, or x86-64 ELF executables on Linux. Setup sets Mac and Linux tools to mode `0755` and checks execute access. Keep platform security controls enabled.
 
 The legacy Windows v1.1.0 pin covers only the ZIP. An installer that supports that pin and the target-specific layout derives `checksums.json` from the verified archive. Protect the venv as trusted application code. Replacing both the receipt and a tool would defeat this legacy corruption check. The v1.2.0, v1.3.0, v1.4.0, v1.5.0 and v1.6.0 Windows manifests pin the ZIP and each of the four tools independently. Setup checks all four on reuse. Status probes may reuse up to eight file hashes by filesystem identity, size and timestamps. Binary selection for execution rehashes the requested tool.
 
@@ -41,6 +44,16 @@ To migrate, replace a bare filename or relative path with the full path to a tru
 After the explicit override, both MCP `play_test` and CLI `play-test` check for a [workspace-specific Play binary](mcp.md#workspace-specific-play-binary). Verify both kinds of external selection independently. They take precedence over the venv package. At package lookup, setting either `STUDIOWORKFLOW_PREBUILT_MANIFEST` or `STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256` requires the setup venv, both settings and a verified local installation. An invalid selection or a missing local manifest installation stops discovery before builds and PATH. Unset both variables to return to the built-in pins. Empty values count as unset. `STUDIOWORKFLOW_PREBUILT_ZIP` affects installation only.
 
 A verified installation for the active package version and host target takes precedence over local builds, even if a build is newer. A failed integrity check stops lookup. With no explicit manifest and no matching installation, lookup checks the newest local release build, then absolute PATH directories in order. Use an absolute `CARGO_TARGET_DIR` when sharing builds. Relative target directories resolve against the repository used for discovery.
+
+## Build for Linux
+
+`tc/linux/build.py` builds the five Linux x64 executables on Windows, macOS or Linux. It needs Rust with the `x86_64-unknown-linux-gnu` target, [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and [Zig](https://ziglang.org/download/). `tc/` also needs read access to its private engine. Pass `--crate tools --crate core` to build only the public ones.
+
+```sh
+python tc/linux/build.py OUTPUT_FOLDER
+```
+
+The executables need only glibc 2.28 or newer. They have no sound library to install, because a headless Play never opens a sound device. The Vulkan loader is opened when a Play takes its first picture.
 
 ## Prepare one offline candidate
 
@@ -107,12 +120,12 @@ export STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256="${TRUSTED_MANIFEST_SHA256:?trust
 
 Keep the manifest available and both manifest variables set for the trial CLI and MCP server. Restart the trial server. Before any smoke test, confirm that all four effective paths are under `<venv>/studioworkflow-bin/<target>/<ZIP SHA-256>/` and that each file's SHA-256 matches the approved manifest. Stop on any mismatch. A missing local installation must fail lookup. Use a temporary `--plugins-dir` for setup tests, never Studio's actual plugins folder. The ZIP is only needed during installation. Unset both manifest variables to return to published pins.
 
-For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.6.1 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.7.2 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
+For a [migration trial](setup.md#stage-a-separate-installation), leave the 1.6.1 environment and any legacy `<venv>/studioworkflow-bin/<ZIP SHA-256>/` directories intact. StudioWorkflow 1.8.0 requires a matching version and host target. Confirm that an older ZIP fails installation and that neither launcher resolves an old workspace copy, build or PATH entry.
 
 ## Preparing a release
 
 1. Build and validate each target in an authorized environment with access to the pinned private engine. Record the engine revision, package version, executable hashes, notices and final archive hash. Sign before hashing where applicable. Capture the reviewed source commit, hashes of sources, manifests and locks, target triple, profile, features, flags, compiler, Cargo, linker and exact output paths. Record hashes before and after signing. Compare the final outputs with staging, ZIP members and installed files. Exclude PATH overrides and stale outputs.
-2. Add a reviewed `Manifest` to `_WINDOWS` in `studioworkflow/prebuilt.py` with the verified ZIP and file hashes, copied from the approved `manifest.json`. Pin the version and the ZIP independently in `tests/test_binaries_140.py` as `CURRENT_VERSION` and `CURRENT_ZIP_SHA256`. The GitHub asset name is `StudioWorkflow-<target>.zip` under tag `v<version>`. Keep package versions and the installation guides in sync.
+2. Run `python tests/package.py --legal TEXTS --pin`. It adds the `Manifest` of each target to `studioworkflow/prebuilt.py` and writes `CURRENT_VERSION` and `CURRENT_ZIP_SHA256` in `tests/test_binaries_140.py`. Compare both with the reviewed ZIP before you commit them. The [release commands](../CONTRIBUTING.md#release-checks) give the whole order. The GitHub asset name is `StudioWorkflow-<target>.zip` under tag `v<version>`. Keep package versions and the installation guides in sync.
 3. On each target before releasing it, validate clean installs, upgrades, repair, paths with spaces and Unicode, permissions, CLI and MCP discovery, the four real tools, cancellation and cleanup. Use mocks or disposable places. Exercise visual capture separately with explicit GPU access. Verify installed and distributed bytes against the reviewed hashes before publishing.
 4. Run one heavy operation at a time on each computer. Public CI runs its Python, public Rust (`tools/` and `core/`) and mocked plugin jobs side by side on separate hosts. It provides no evidence of private engine builds or real Mac viewport capture. Require native evidence for each target before claiming support.
 

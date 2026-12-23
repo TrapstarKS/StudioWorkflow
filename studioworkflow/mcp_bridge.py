@@ -3,13 +3,14 @@ of a bridge that stopped."""
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 import http.client
 import json
 import sqlite3
 import subprocess
 import threading
 import time
+from urllib.parse import urlencode
 
 from . import bridge_ports, edit_owner
 from .config import read_config
@@ -18,6 +19,7 @@ from .config import read_config
 CONNECT_SECONDS = 0.3  # Windows retries a refused loopback connect for about 2 s
 REPLY_SECONDS = 5
 REPLY_LIMIT = 4 * 1024 * 1024
+SEARCH_SECONDS = 20  # the first one after an update opens every file
 WAIT_PATHS = 200
 # One /wait request. It answers as soon as the files settle, so a short one only lets a cancelled call end early.
 WAIT_SLICE_SECONDS = 5
@@ -58,6 +60,13 @@ def routes(workspace):
     answer = request(workspace, "GET", "/health?status=0")
     listed = answer.get("routes") if answer else None
     return frozenset(name for name in listed if isinstance(name, str)) if isinstance(listed, list) else frozenset()
+
+
+def search(workspace, query, place, limit, observed, *, on_open=None):
+    """The bridge's answer to a search, or None when this bridge has no /search or did not answer."""
+    fields = {"query": query, "limit": limit, **({"place": place} if place else {}), **({"observed": 1} if observed else {})}
+    answer = request(workspace, "GET", "/search?" + urlencode(fields), timeout=SEARCH_SECONDS, on_open=on_open)
+    return answer if answer is not None and isinstance(answer.get("results"), list) else None
 
 
 # --- waiting for saved files ---
@@ -203,6 +212,10 @@ def ensure(workspace):
     watch = _watch(workspace)
     with watch.lock:
         if time.monotonic() < watch.until:
+            if watch.answer and watch.answer["state"] == "stopped":  # an update or a person may have started it since
+                with suppress(OSError):
+                    if bridge_ports.bridge_locked(workspace):
+                        watch.answer, watch.until = None, time.monotonic() + RUNNING_SECONDS
             return watch.answer
         watch.answer = None
         try:

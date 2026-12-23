@@ -37,7 +37,7 @@ class MultiWorkspaceTest(unittest.TestCase):
         server = make_server(workspace)
         self.addCleanup(server.server_close)
         if start:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
             thread.start()
             self.addCleanup(thread.join, 2)
             self.addCleanup(server.shutdown)
@@ -47,7 +47,7 @@ class MultiWorkspaceTest(unittest.TestCase):
         headers = {"X-Studio-Workflow-Key": workspace.key if key is None else key}
         body = json.dumps(payload).encode() if payload is not None else None
         url = f"http://127.0.0.1:{server.server_port}{route}"
-        with self.client.open(Request(url, data=body, headers=headers), timeout=3) as response:
+        with self.client.open(Request(url, data=body, headers=headers), timeout=30) as response:
             return json.load(response)
 
     def post(self, server, workspace, route, **fields):

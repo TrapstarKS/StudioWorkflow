@@ -95,7 +95,7 @@ class ConsoleTest(unittest.TestCase):
     def test_http_endpoint_needs_the_key(self):
         server = make_server(self.workspace)
         self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
@@ -103,16 +103,16 @@ class ConsoleTest(unittest.TestCase):
         url = f"http://127.0.0.1:{server.server_port}/console"
         body = json.dumps({"place_id": 1, "source": "edit", "lines": [{"text": "hi"}]}).encode()
         with self.assertRaises(HTTPError) as denied:
-            client.open(Request(url, data=body, headers={"X-Studio-Workflow-Key": "wrong"}), timeout=3)
+            client.open(Request(url, data=body, headers={"X-Studio-Workflow-Key": "wrong"}), timeout=30)
         self.assertEqual(denied.exception.code, 401)
-        with client.open(Request(url, data=body, headers={"X-Studio-Workflow-Key": self.workspace.key}), timeout=3) as reply:
+        with client.open(Request(url, data=body, headers={"X-Studio-Workflow-Key": self.workspace.key}), timeout=30) as reply:
             self.assertTrue(json.load(reply)["ok"])
         self.assertEqual(self.workspace.console("main")["lines"][0]["text"], "hi")
 
     def served(self):
         server = make_server(self.workspace)
         self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
@@ -126,7 +126,7 @@ class ConsoleTest(unittest.TestCase):
         answers = set()
         for _ in range(150):
             with self.assertRaises(HTTPError) as denied:
-                client.open(Request(url, data=body, headers={"X-Studio-Workflow-Key": "wrong"}), timeout=3)
+                client.open(Request(url, data=body, headers={"X-Studio-Workflow-Key": "wrong"}), timeout=30)
             answers.add(denied.exception.code)
             denied.exception.close()
         self.assertEqual(answers, {401})
@@ -136,7 +136,7 @@ class ConsoleTest(unittest.TestCase):
         port = self.served()
         for length in (b"50", b"many", b"-5"):
             with self.subTest(length=length), patch("studioworkflow.bridge.REFUSED_BODY_SECONDS", 0.2), \
-                    socket.create_connection(("127.0.0.1", port), timeout=3) as held:
+                    socket.create_connection(("127.0.0.1", port), timeout=30) as held:
                 held.sendall(b"POST /console HTTP/1.0\r\nX-Studio-Workflow-Key: wrong\r\nContent-Length: " + length
                              + b"\r\n\r\n")
                 answer = held.recv(200)

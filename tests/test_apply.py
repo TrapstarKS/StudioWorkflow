@@ -54,7 +54,7 @@ class ApplyTest(unittest.TestCase):
         self.post("/operation/result", id=operation["id"], outcome="applied")
         with patch("studioworkflow.bridge.time.sleep", side_effect=lambda _: self.post(
                 "/changes", scripts=[self.record("return 2\n")])) as sleep:
-            result = self.workspace.wait_operation(operation["id"], 1)
+            result = self.workspace.wait_operation(operation["id"], 30)
         sleep.assert_called_once()
         self.assertEqual((result["state"], result["observed"]), ("applied", 1))
         self.assertEqual(result["confirmed_sha256"], digest("return 2\n"))
@@ -329,16 +329,16 @@ class ApplyProtocolTest(unittest.TestCase):
 
         def wait():
             waiting.set()
-            results.append(self.workspace.wait_operation(operation["id"], 3))
+            results.append(self.workspace.wait_operation(operation["id"], 60))
             finished.set()
 
         worker = threading.Thread(target=wait, daemon=True)
         worker.start()
-        self.addCleanup(worker.join, 4)
-        self.assertTrue(waiting.wait(1))
+        self.addCleanup(worker.join, 61)
+        self.assertTrue(waiting.wait(30))
         self.assertFalse(finished.wait(0.05))
         self.post("/changes", protocol=3, scripts=[self.record("return 2\n")])
-        self.assertTrue(finished.wait(2))
+        self.assertTrue(finished.wait(30))
         self.assertEqual(results[0]["confirmed_sha256"], digest("return 2\n"))
 
     def test_foreign_identity_cannot_supply_hash_confirmation(self):

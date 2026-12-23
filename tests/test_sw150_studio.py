@@ -102,7 +102,7 @@ class LocalBridge(unittest.TestCase):
             try:
                 for host in hosts:
                     for key, expected in (("wrong", 401), (self.workspace.key, 200)):
-                        client = HTTPConnection(host, server.server_port, timeout=2)
+                        client = HTTPConnection(host, server.server_port, timeout=30)
                         try:
                             client.request("GET", "/health", headers={"X-Studio-Workflow-Key": key})
                             response = client.getresponse()
@@ -112,5 +112,5 @@ class LocalBridge(unittest.TestCase):
                             client.close()
             finally:
                 server.shutdown()
-                thread.join(2)
+                thread.join(30)
             self.assertFalse(thread.is_alive())

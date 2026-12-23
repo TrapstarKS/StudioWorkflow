@@ -24,6 +24,10 @@ pub(super) enum Kind {
     FontFace = 74,
 }
 
+/// What a body or a garment hides of the mesh under it. The engine asks for it as a mesh, and `Enum.AssetType` does
+/// not list it.
+const HIDDEN_SURFACE: u64 = 75;
+
 impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -44,6 +48,7 @@ impl Kind {
         [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation, Self::Union,
             Self::TexturePack, Self::FontFamily, Self::FontFace, Self::TShirt, Self::Shirt, Self::Pants]
             .into_iter().find(|&kind| kind as u64 == type_id)
+            .or_else(|| (type_id == HIDDEN_SURFACE).then_some(Self::Mesh))
             .or_else(|| match kiu_core::reflect::enum_item_name("AssetType", u32::try_from(type_id).ok()?)? {
                 "Face" => Some(Self::Decal),
                 "Head" | "DynamicHead" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg" => Some(Self::Body),
@@ -98,7 +103,7 @@ impl Kind {
             Self::Body | Self::Accessory => avatar::wearable(self, bytes),
             Self::AnimationPack => avatar::animation_pack(bytes),
             Self::Decal | Self::Shirt | Self::Pants | Self::TShirt => image_id(self, bytes).is_some(),
-            Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit(),
+            Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit() || avatar::hidden_surface(bytes),
             Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))
                 .with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
                 .is_some_and(|(w,h)| (1..=4096).contains(&w) && (1..=4096).contains(&h)),
@@ -121,6 +126,10 @@ impl Kind {
         if !(16..=self.limit()).contains(&bytes.len()) {
             return false;
         }
+        // The engine decodes the image next. Its own checksums tell a damaged file without doing that twice.
+        if whole_png(bytes) && self.accepts(bytes) {
+            return true;
+        }
         let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else {
             return false;
         };
@@ -132,6 +141,26 @@ impl Kind {
         let Some(_turn) = DECODES.acquire(false, deadline) else { return false };
         reader.decode().is_ok_and(|image| image.width() > 0 && image.height() > 0)
     }
+}
+
+/// A PNG with all its chunks, each matching its checksum, from the header to the end mark.
+fn whole_png(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return false };
+    let mut pixels = false;
+    while let Some((size, after)) = rest.split_first_chunk::<4>() {
+        let end = 4 + u32::from_be_bytes(*size) as usize;
+        let (Some(chunk), Some(sum)) = (after.get(..end), after.get(end..end + 4)) else { return false };
+        if crc32fast::hash(chunk).to_be_bytes() != sum {
+            return false;
+        }
+        match &chunk[..4] {
+            b"IDAT" => pixels = true,
+            b"IEND" => return pixels,
+            _ => {}
+        }
+        rest = &after[end + 4..];
+    }
+    false
 }
 
 // Check the sfnt table directory before handing the file to the font decoder.
@@ -217,4 +246,37 @@ pub(super) fn image_id(kind: Kind, bytes: &[u8]) -> Option<u64> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_png_is_checked_by_its_own_sums_and_a_damaged_one_is_refused() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_fn(40, 30, |x, y| image::Rgba([x as u8, y as u8, 7, 255]))
+            .write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        assert!(whole_png(&png) && Kind::Texture.valid_download(&png));
+        // Cut anywhere, it is not whole, and decoding refuses it too while pixels are missing.
+        for end in [7, 8, 11, 33, 40, png.len() / 2, png.len() - 13, png.len() - 1] {
+            assert!(!whole_png(&png[..end]), "{end}");
+        }
+        assert!(!Kind::Texture.valid_download(&png[..png.len() / 2]));
+        // One changed bit in the pixels.
+        let mut damaged = png.clone();
+        damaged[60] ^= 1;
+        assert!(!whole_png(&damaged) && !Kind::Texture.valid_download(&damaged));
+        // A chunk that claims more than the file has, and a file without pixels.
+        let mut long = png.clone();
+        long[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(!whole_png(&long));
+        let empty = [&png[..33], &png[png.len() - 12..]].concat();
+        assert!(!whole_png(&empty) && !Kind::Texture.valid_download(&empty));
+        // Larger than the engine takes: whole, and still refused.
+        let mut wide = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(4097, 1).write_to(&mut wide, image::ImageFormat::Png).unwrap();
+        assert!(whole_png(wide.get_ref()) && !Kind::Texture.valid_download(wide.get_ref()));
+    }
 }

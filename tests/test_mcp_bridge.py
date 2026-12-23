@@ -1,7 +1,7 @@
 """The MCP server's requests to the sync bridge, against a loopback server. No real bridge is started."""
 
 import contextlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import tempfile
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import loopback
 from studioworkflow import bridge, bridge_ports, edit_owner, installation, mcp, mcp_bridge, supervisor
 
 
@@ -31,7 +32,7 @@ def reply(*files, state="ready", done=None):
 class BridgeCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        self.server = loopback.Server(("127.0.0.1", 0), self.handler())
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -287,6 +288,9 @@ class RestartTests(BridgeCase):
         with mock.patch.object(mcp_bridge, "START_SECONDS", 0.05):
             first, second = mcp_bridge.ensure(self.game), mcp_bridge.ensure(self.game)
         self.assertEqual((first["state"], first), ("stopped", second))
+        self.launch.assert_called_once()
+        self.locked.return_value = True  # someone else started it, such as an update that ended
+        self.assertIsNone(mcp_bridge.ensure(self.game))
         self.launch.assert_called_once()
 
     def test_a_bridge_that_is_slow_to_start_is_looked_at_again_soon(self):

@@ -1,3 +1,6 @@
+# Windows is tested before the push with `python tests/local_ci.py`, on both Pythons and with the built tools.
+# A pull request runs Linux only, so it never waits for a macOS machine. main runs all three systems.
+# macOS has one job of its own, `mac`, which runs every check and reports all of them, whatever fails.
 name: Tests
 
 on:
@@ -11,6 +14,11 @@ on:
       - '*.md'
       - 'docs/**'
   workflow_dispatch:
+    inputs:
+      mac:
+        description: 'Only these stages of the mac job, such as "build check" (empty: all)'
+      machines:
+        description: 'Other machines for the mac job, such as ["macos-15", "macos-26"] when no macos-latest is free'
 
 # A new push to a pull request replaces its running tests. Every commit on main keeps its own run.
 concurrency:
@@ -30,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python: ["3.11", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -41,29 +49,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install .
-      - run: python -m unittest discover -s tests -v
+      - run: python tests/run.py -j 4 --slowest 20
       - run: studioworkflow --version
       - name: Verify installed modules and wheel resources against the checkout
         working-directory: ${{ runner.temp }}
-        shell: python -I {0}
-        run: |
-          import os
-          from pathlib import Path
-          import tomllib
-          from studioworkflow import replication
-
-          source = Path(os.environ["GITHUB_WORKSPACE"]) / "studioworkflow"
-          installed = Path(replication.__file__).resolve().parent
-          if installed.samefile(source):
-              raise SystemExit("Expected an installed wheel, found the checkout")
-          modules = {p.name for p in source.glob("*.py")}
-          if modules != {p.name for p in installed.glob("*.py")}:
-              raise SystemExit("Installed Python modules differ from the checkout")
-          project = tomllib.loads((source.parent / "pyproject.toml").read_text(encoding="utf-8"))
-          resources = project["tool"]["setuptools"]["package-data"]["studioworkflow"]
-          for name in (*sorted(modules), *resources):
-              if (installed / name).read_bytes() != (source / name).read_bytes():
-                  raise SystemExit(f"Wheel differs from the checkout: {name}")
+        run: python -I "$GITHUB_WORKSPACE/tests/check_install.py"
+        shell: bash
 
   tools:
     name: ${{ matrix.crate }} (${{ matrix.os }})
@@ -74,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         crate: [tools, core]
     runs-on: ${{ matrix.os }}
     steps:
@@ -99,36 +90,7 @@ jobs:
       - run: cargo test --release --locked --manifest-path ${{ matrix.crate }}/Cargo.toml -- --test-threads=1
       - run: cargo build --release --locked --manifest-path ${{ matrix.crate }}/Cargo.toml
       - name: Require the release binaries and run their Python tests without skips
-        shell: python -I {0}
-        run: |
-          import os
-          from pathlib import Path
-          import sys
-          import unittest
-
-          sys.path.insert(0, str(Path.cwd()))
-          from studioworkflow import binaries, rbxl, syntax
-
-          tools, suites = {
-              "tools": ((("rbx_query", rbxl.query_binary), ("luau_check", syntax.checker_binary)),
-                        ("test_rbxl.py", "test_syntax.py")),
-              "core": ((("sw_core", lambda: binaries.core_binary()[0]),),
-                       ("test_core_protocol.py", "test_core_supervisor.py")),
-          }[os.environ["CRATE"]]
-          for name, lookup in tools:
-              expected = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / binaries.file_name(name)
-              built = binaries.built(name)
-              if not expected.is_absolute() or not built or built[0] != expected or lookup() != expected:
-                  raise SystemExit(f"Expected the release build of {name}")
-              os.environ[binaries.OVERRIDES[name]] = str(expected)
-              if name == "sw_core":
-                  os.environ["SW_CORE_TEST_BINARY"] = str(expected)
-
-          for pattern in suites:
-              suite = unittest.defaultTestLoader.discover("tests", pattern=pattern)
-              result = unittest.TextTestRunner(verbosity=2).run(suite)
-              if not result.testsRun or result.skipped or not result.wasSuccessful():
-                  raise SystemExit(f"Incomplete or failed integration tests in {pattern}")
+        run: python -I tests/check_native.py ${{ matrix.crate }}
 
   plugin:
     timeout-minutes: 30
@@ -149,3 +111,57 @@ jobs:
           chmod +x "$RUNNER_TEMP/lune/bin/lune"
           echo "$RUNNER_TEMP/lune/bin" >> "$GITHUB_PATH"
       - run: python -m unittest discover -s tests -v
+
+  # tests/mac_job.py runs each stage with its own limit, writes the summary as it goes and fails at the end.
+  # tc needs a private repository, so a Play runs here only from the published package.
+  mac:
+    name: mac (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.machines || '["macos-latest", "macos-26-intel"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: |
+            3.11
+            3.14
+      - name: Read the compiler version for the cache key
+        id: rust
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      # Saved after a failure too, so the run that checks the fix does not compile the dependencies again.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: cargo-mac-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/Cargo.lock', 'core/Cargo.lock') }}
+      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11 ${STAGES:+--only $STAGES}
+        env:
+          STAGES: ${{ inputs.mac }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # Every log, and the picture of the Play for somebody to look at.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-job-${{ matrix.os }}
+          path: build/mac-job
+          if-no-files-found: ignore
+          retention-days: 14

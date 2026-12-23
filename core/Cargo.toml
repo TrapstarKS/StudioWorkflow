@@ -1,6 +1,6 @@
 [package]
 name = "studioworkflow-core"
-version = "1.7.2"
+version = "1.8.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
@@ -27,7 +27,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Networking_WinSock"] }
 
 [profile.edit]
 inherits = "release"
-lto = false
+lto = "off"
 
 [profile.release]
 strip = true
