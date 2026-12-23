@@ -306,6 +306,10 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="sw-mac-job-", ignore_cleanup_errors=True) as scratch:
         waiting = [stage for stage in stages(args.python or [sys.executable], Path(scratch).resolve())
                    if not args.only or stage.kind in args.only]
+        if args.only and "build" not in args.only:
+            for stage in waiting:
+                if stage.kind == "check":
+                    stage.env = None  # It names what the build would have left.
         while waiting:
             write_summary(summary(results, waiting, host))
             stage = waiting.pop(0)

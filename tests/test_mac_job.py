@@ -102,6 +102,12 @@ class JobTest(unittest.TestCase):
                 code, _, summary = self.job(*chosen, arguments=arguments)
                 self.assertEqual((code, re.findall(r"^\| \S+ \| (\w+) \| \d", summary, re.M)), (0, ["build", "check"]))
 
+    def test_the_check_without_the_build_names_no_executable(self):
+        code = "import os, sys; sys.exit('STUDIOWORKFLOW_CORE' in os.environ)"
+        for only, expected in (["check"], 0), (["build", "check"], 1):
+            stage = Stage("check", "check", [python(code)], 30, env={"STUDIOWORKFLOW_CORE": "tools/sw_core"})
+            self.assertEqual(self.job(stage, arguments=["--only", *only])[0], expected)
+
     def test_a_stage_asked_for_by_name_has_to_run(self):
         stages = Stage("check", "check", [python("pass")], 30), Stage("play", "play", [], 30, skip="not published yet")
         self.assertEqual(self.job(*stages)[0], 0)
@@ -217,7 +223,7 @@ class StagesTest(unittest.TestCase):
         self.assertEqual(options, ["--tools", "--output", mac_job.OUTPUT / "mac-check-published.json"])
 
     def test_a_tool_that_was_not_checked_fails_only_where_every_tool_is_needed(self):
-        steps = {"signatures": [], "fonts": "", "offline": [], "play": {}, "login_service": {}, "unit_tests": []}
+        steps = {"signatures": [], "studio_files": "", "offline": [], "play": {}, "login_service": {}, "unit_tests": []}
         output = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out/check.json"
         for skipped, options, code in (((), ["--tools"], 0), (("play",), [], 0), (("play",), ["--tools"], 1),
                                        (("offline",), ["--tools"], 1), (("login_service",), ["--tools"], 0)):
@@ -231,32 +237,48 @@ class StagesTest(unittest.TestCase):
                 told = json.loads(output.read_text(encoding="utf-8"))
                 self.assertIs(told["ok"], not code)
                 # Nobody downloads anything by running the plain check.
-                self.assertEqual("fonts for the picture" in [step["step"] for step in told["steps"]], bool(options))
+                self.assertEqual("files of Studio for the picture" in [step["step"] for step in told["steps"]], bool(options))
 
-    def test_without_studio_its_fonts_are_used_only_when_they_match_the_sum(self):
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        data = io.BytesIO()
-        with zipfile.ZipFile(data, "w") as bundle:
-            bundle.writestr("families\\Arial.json", "{}")
-        packed, good = data.getvalue(), hashlib.md5(data.getvalue(), usedforsecurity=False).hexdigest()
+    def test_without_studio_its_files_are_used_only_when_they_match_the_sum(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        packages = {}
+        for package, name in (("content-fonts.zip", "families\\Arial.json"), ("content-textures3.zip", "sky\\up.tex"),
+                              ("unsafe", "..\\..\\..\\..\\up.tex")):
+            with zipfile.ZipFile(data := io.BytesIO(), "w") as bundle:
+                bundle.writestr("\\families\\", "")  # as Roblox writes a folder
+                bundle.writestr(name, "{}")
+            packages[package] = data.getvalue()
+
+        def listed(url, *_):
+            if url == studio_fonts.CURRENT:
+                return '{"clientVersionUpload": "version-1"}'
+            return "\n".join(["v0", *(str(part) for package in mac_check.PICTURE_FILES for part in (
+                package, sums.get(package) or hashlib.md5(packages[package]).hexdigest().upper(), len(packages[package]), 2))])
+
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("KIUSTUDIO_STUDIO_DIR", None)
         self.enterContext(mock.patch.object(mac_check.sys, "platform", "darwin"))
-        self.enterContext(mock.patch.object(mac_check, "Path", side_effect=lambda text: folder / text.strip("/"), home=lambda: folder))
-        self.enterContext(mock.patch.object(studio_fonts, "_download", side_effect=lambda url, dest, *_: dest.write(packed)))
-        for digest in ("0" * 32, good):
-            with mock.patch.object(studio_fonts, "available", return_value=("https://example.invalid", digest, len(packed), 2)):
-                if digest != good:
-                    with self.assertRaisesRegex(RuntimeError, "do not match the sum"):
-                        mac_check.fonts(folder)
-                    self.assertNotIn("KIUSTUDIO_STUDIO_DIR", os.environ)
-                else:
-                    self.assertEqual(mac_check.fonts(folder), "1 files from Roblox")
+        self.enterContext(mock.patch.object(mac_check, "Path", side_effect=lambda text: folder / text.strip("/"),
+                                            home=lambda: folder))
+        self.enterContext(mock.patch.object(studio_fonts, "_text", side_effect=listed))
+        self.enterContext(mock.patch.object(studio_fonts, "_download", side_effect=lambda url, dest, *_: dest.write(
+            packages[url.removeprefix(f"{studio_fonts.FILES}/version-1-")])))
+        good = packages["content-textures3.zip"]
+        for sums, second, wrong in (({"content-textures3.zip": "0" * 32}, good, "textures3.zip does not match the sum"),
+                                    ({}, packages["unsafe"], "unsafe file")):
+            packages["content-textures3.zip"] = second
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(RuntimeError, wrong):
+                mac_check.studio_files(folder)
+            self.assertNotIn("KIUSTUDIO_STUDIO_DIR", os.environ)
+        self.assertEqual(list(folder.rglob("up.tex")), [])
+        packages["content-textures3.zip"] = good
+        self.assertEqual(mac_check.studio_files(folder), "2 files from Roblox")
         self.assertTrue((folder / "studio/content/fonts/families/Arial.json").is_file())
+        self.assertTrue((folder / "studio/PlatformContent/pc/textures/sky/up.tex").is_file())
         self.assertEqual(os.environ.pop("KIUSTUDIO_STUDIO_DIR"), str(folder / "studio"))
         (folder / "Applications/RobloxStudio.app").mkdir(parents=True)
-        with mock.patch.object(studio_fonts, "available", side_effect=AssertionError("Studio is installed")):
-            self.assertEqual(mac_check.fonts(folder), "of the installed Studio")
+        with mock.patch.object(studio_fonts, "_text", side_effect=AssertionError("Studio is installed")):
+            self.assertEqual(mac_check.studio_files(folder), "of the installed Studio")
 
     def picture(self, path, *parts):
         """A PNG of 100 x 60 with a sky and the named parts of the sample place, one kind of filter after another."""
