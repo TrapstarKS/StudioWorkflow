@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import argparse
+import contextlib
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
@@ -10,14 +10,13 @@ import http.client
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
-import zipfile
 import zlib
 
 from . import __version__
@@ -29,6 +28,8 @@ LIMIT = 128 * 1024 * 1024
 DOWNLOAD_SECONDS = 300
 MEMBER_LIMIT = 256 * 1024 * 1024
 TOTAL_LIMIT = 512 * 1024 * 1024
+READ_BYTES = 8 * 1024 * 1024
+_PROBING = threading.Lock()
 MANIFEST_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST"
 PIN_ENV = "STUDIOWORKFLOW_PREBUILT_MANIFEST_SHA256"
 ZIP_ENV = "STUDIOWORKFLOW_PREBUILT_ZIP"
@@ -132,8 +133,25 @@ _PORTABLE = ()
 RELEASES = {(release.version, release.target): release for release in (*_WINDOWS, *_PORTABLE)}
 
 
+@lru_cache(maxsize=1)
+def _machine():
+    if os.name == "nt":  # platform.machine() asks WMI: 60 ms, and seconds while that service is busy
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        process, native = ctypes.c_ushort(), ctypes.c_ushort()
+        with contextlib.suppress(AttributeError):  # Windows before 10
+            kernel.IsWow64Process2.argtypes = ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            if kernel.IsWow64Process2(kernel.GetCurrentProcess(), ctypes.byref(process), ctypes.byref(native)):
+                known = {0x8664: "amd64", 0xAA64: "arm64"}.get(native.value)
+                if known:
+                    return known
+    import platform
+    return platform.machine().lower()
+
+
 def host_target():
-    machine = platform.machine().lower()
+    machine = _machine()
     if sys.platform == "win32" and machine in ("amd64", "x86_64"):
         return "windows-x64"
     if sys.platform == "darwin":
@@ -243,8 +261,12 @@ def _present(folder):
 
 
 def _file_hash(path):
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+    # In large pieces: next to a busy thread, each piece waits for its turn on the interpreter twice.
+    digest, piece = hashlib.sha256(), memoryview(bytearray(READ_BYTES))
+    with path.open("rb", buffering=0) as source:
+        while size := source.readinto(piece):
+            digest.update(piece[:size])
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=8)
@@ -257,7 +279,15 @@ def probe_hash(path, info):
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEMBER_LIMIT:
         raise ValueError("Invalid file for checksum probe")
     fingerprint = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    return _probe_hash(path, fingerprint)
+    with _PROBING:  # a second caller waits for the answer instead of reading the same file
+        return _probe_hash(path, fingerprint)
+
+
+def probe_installed():
+    """Reads ahead what the first status shows: the observer and play_test have 80 MB together."""
+    for name in ("studioworkflow-tc", "play_test"):
+        with contextlib.suppress(RuntimeError):  # status reports it
+            installed(f"{name}.exe" if os.name == "nt" else name)
 
 
 def _verify(folder, release, names, *, fresh=True):
@@ -348,6 +378,7 @@ def _copy(source, dest, limit, *, deadline=None):
 
 
 def _extract(bundle, release, staging):
+    import zipfile
     members = bundle.infolist()
     if len(members) > 256 or sum(item.file_size for item in members) > TOTAL_LIMIT:
         raise ValueError("Too many ZIP entries or excessive uncompressed size")
@@ -425,6 +456,7 @@ def install(release, archive=None):
                     digest = _copy(source, data, LIMIT)
             if digest != release.sha256:
                 raise ValueError(f"SHA-256 mismatch for {release.asset}. No tools installed.")
+            import zipfile
             with zipfile.ZipFile(data) as bundle:
                 hashes = _extract(bundle, release, staging)
         if not _present(folder):
@@ -445,6 +477,8 @@ def configured_archive():
 
 
 def main(argv=None):
+    import argparse
+    import zipfile
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", type=Path, help="local ZIP matching the selected manifest")
     args = parser.parse_args(argv)

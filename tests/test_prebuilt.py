@@ -589,5 +589,5 @@ class TargetTest(unittest.TestCase):
                                         ("darwin", "arm64", "macos-arm64"), ("darwin", "x86_64", "macos-x64"),
                                         ("linux", "x86_64", None)):
             with self.subTest(machine=machine, system=system), mock.patch.object(sys, "platform", system), \
-                    mock.patch.object(prebuilt.platform, "machine", return_value=machine):
+                    mock.patch.object(prebuilt, "_machine", return_value=machine.lower()):
                 self.assertEqual(prebuilt.host_target(), target)
