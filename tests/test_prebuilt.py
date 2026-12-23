@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from studioworkflow import binaries, prebuilt
+from studioworkflow import binaries, packages, prebuilt
 
 
 def sha(data):
@@ -102,7 +102,7 @@ class PrebuiltTest(unittest.TestCase):
         response = self.download.return_value
         read = response.read
 
-        def connect(url, timeout):
+        def connect(url, timeout, context):
             self.clock.return_value += opening
             return response
 
@@ -155,7 +155,16 @@ class PrebuiltTest(unittest.TestCase):
             prebuilt.main([])
         names = ("studioworkflow-tc.exe", "play_test.exe", "rbx_query.exe", "luau_check.exe")
         self.assertCountEqual(digest.call_args_list, [mock.call(folder / name) for name in names])
-        self.download.assert_called_once_with(release.url, timeout=60)
+        self.download.assert_called_once_with(release.url, timeout=60, context=mock.ANY)
+
+    def test_a_python_without_certificates_downloads_with_those_of_the_system(self):
+        release = self.publish("9.0.0")
+        with mock.patch("ssl.create_default_context") as create, \
+                mock.patch.object(packages, "Path", return_value=mock.Mock(is_file=lambda: True)):
+            create.return_value.get_ca_certs.return_value = []
+            prebuilt.main([])
+        create.return_value.load_verify_locations.assert_called_once_with("/etc/ssl/cert.pem")
+        self.download.assert_called_once_with(release.url, timeout=60, context=create.return_value)
 
     def test_new_installation_with_the_core_needs_one_download_and_no_build(self):
         release = self.publish("9.0.0", core=True)
@@ -167,7 +176,7 @@ class PrebuiltTest(unittest.TestCase):
             self.assertEqual(binaries.core_binary(self.root), (folder / "sw_core.exe", "prebuilt"))
             self.assertEqual(binaries.cargo_binary("play_test", self.root), folder / "play_test.exe")
         prebuilt.main([])
-        self.download.assert_called_once_with(release.url, timeout=60)
+        self.download.assert_called_once_with(release.url, timeout=60, context=mock.ANY)
         (folder / "sw_core.exe").write_bytes(PE + b"damaged")
         with self.assertRaisesRegex(RuntimeError, "SHA-256"):
             binaries.core_binary(self.root)

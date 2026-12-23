@@ -464,8 +464,9 @@ def install(release, archive=None):
         staging.mkdir()
         with tempfile.TemporaryFile(dir=tmp) as data:
             if archive is None:
+                from .packages import tls_context
                 deadline = time.monotonic() + DOWNLOAD_SECONDS
-                with urllib.request.urlopen(release.url, timeout=60) as source:
+                with urllib.request.urlopen(release.url, timeout=60, context=tls_context()) as source:
                     digest = _copy(source, data, LIMIT, deadline=deadline)
                 _check_download_time(deadline)
             else:

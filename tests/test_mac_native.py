@@ -118,6 +118,18 @@ class Processes(NativeCase):
         self.assertIsNone(mac_process.resident_bytes(2 ** 30))
 
 
+class Certificates(NativeCase):
+    def test_a_python_without_certificates_finds_those_of_macos(self):
+        """As the one of python.org before its Install Certificates runs."""
+        code = ("import ssl; from studioworkflow.packages import tls_context; "
+                "print(len(ssl.create_default_context().get_ca_certs()), len(tls_context().get_ca_certs()))")
+        answer = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True, env={
+            **os.environ, "PYTHONPATH": str(Path(studio.__file__).parents[1]), "SSL_CERT_FILE": "/missing", "SSL_CERT_DIR": "/missing"})
+        own, found = map(int, answer.stdout.split())
+        self.assertEqual(own, 0)
+        self.assertGreater(found, 50)
+
+
 class Windows(NativeCase):
     def test_permission_is_read_without_a_prompt_and_windows_never_look_empty_without_it(self):
         if not mac_windows.trusted():
