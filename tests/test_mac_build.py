@@ -14,6 +14,22 @@ build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
 PAGE = 4096
+# As each library names itself in Apple's SDKs from 11.3 to 26.5. macOS opens no other path.
+FRAMEWORKS = {
+    "AppKit": "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+    "AudioToolbox": "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox",
+    "AVFAudio": "/System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio",
+    "AVFoundation": "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation",
+    "CoreAudio": "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio",
+    "CoreFoundation": "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+    "CoreGraphics": "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+    "CoreServices": "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+    "Foundation": "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+    "IOSurface": "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface",
+    "Metal": "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+    "QuartzCore": "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
+    "Security": "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+}
 
 
 def signature(body, flags):
@@ -76,9 +92,37 @@ class Stubs(unittest.TestCase):
         key, flags = value.split("=", 1)
         self.assertEqual((option, key), ("--config", "target.aarch64-apple-darwin.rustflags"))
         self.assertEqual(json.loads(flags)[-2:], ["-Clink-arg=-undefined", "-Clink-arg=dynamic_lookup"])
-        metal = (folder / "Metal.framework/Metal.tbd").read_text()
-        self.assertIn("install-name: '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'\n", metal)
-        self.assertNotIn("symbols", metal)
+        self.assertEqual(set(build.FRAMEWORKS), set(FRAMEWORKS))
+        for name, library in {**FRAMEWORKS, "libobjc": "/usr/lib/libobjc.A.dylib"}.items():
+            with self.subTest(name=name):
+                text = (folder / (f"{name}.framework/{name}.tbd" if name in FRAMEWORKS else f"{name}.tbd")).read_text()
+                self.assertIn(f"install-name: '{library}'\n", text)
+                self.assertNotIn("symbols", text)
+
+    def test_a_changed_description_links_again(self):
+        target = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        release = target / "aarch64-apple-darwin/release"
+        linked = [release / name for name in ("play_test", "deps/studioworkflow_tc-0123456789abcdef",
+                                              "build/studioworkflow-tc/0123456789abcdef/out/play_test")]
+        kept = [release / name for name in ("play_test.d", "deps/libstudioworkflow_tc-0123456789abcdef.rlib",
+                                            "build/studioworkflow-tc/0123456789abcdef/out/play_test.d")]
+        kept += [release / "rbx_query", target / "release/build/play_test"]  # no framework, and another system
+        for path in linked + kept:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        def link():
+            for path in linked + kept:
+                path.write_bytes(b"")
+        def left():
+            return [path for path in linked + kept if path.exists()]
+        link()
+        build.stubs(target / "mac-stubs", "aarch64-apple-darwin")
+        self.assertEqual(left(), kept)
+        link()
+        build.stubs(target / "mac-stubs", "aarch64-apple-darwin")
+        self.assertEqual(left(), linked + kept)
+        with mock.patch.dict(build.FRAMEWORKS, Foundation="A"):
+            build.stubs(target / "mac-stubs", "aarch64-apple-darwin")
+        self.assertEqual(left(), kept)
 
     def test_only_the_crates_with_frameworks_use_them_and_only_away_from_a_mac(self):
         with mock.patch.object(build.subprocess, "run") as run, mock.patch.object(build, "stubs", return_value=["STUBS"]):
@@ -108,6 +152,13 @@ class Finish(unittest.TestCase):
         for name in ("/opt/homebrew/lib/libssl.3.dylib", "@rpath/libc++.1.dylib"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "another Mac"):
                 self.finish(executable(libraries=(name,)))
+
+    def test_a_framework_path_that_macos_does_not_have_is_refused(self):
+        self.finish(executable(libraries=tuple(FRAMEWORKS.values())))
+        for name in ("Foundation", "AppKit"):
+            path = FRAMEWORKS[name].replace("/C/", "/A/")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"macOS has no {path}$"):
+                self.finish(executable(libraries=(FRAMEWORKS["Metal"], path)))
 
     def test_only_intel_runs_a_program_without_a_signature(self):
         self.finish(executable(signed=False), target="macos-x64")

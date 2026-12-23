@@ -5,7 +5,7 @@ engine for tc/. With --notices it also writes the ZIP and its manifest.
 
 On another system: also needs the aarch64-apple-darwin target, cargo-zigbuild and Zig (CARGO_ZIGBUILD_ZIG_PATH, or
 `zig` in PATH). No Apple SDK takes part. Zig brings open headers and libSystem, and stubs() names the frameworks, whose
-symbols are only looked up when the program starts. Run the result on a Mac before you ship it."""
+symbols are only looked up on the Mac, some of them at the first call. Run the result on a Mac before you ship it."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -22,13 +23,24 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 MINIMUM_MACOS = "11.0"
 TARGETS = {"macos-arm64": "aarch64-apple-darwin", "macos-x64": "x86_64-apple-darwin"}
 TOOLS = {"tc": ("studioworkflow-tc", "play_test"), "tools": ("rbx_query", "luau_check"), "core": ("sw_core",)}
-FRAMEWORKS = ("AppKit", "AudioToolbox", "AVFAudio", "AVFoundation", "CoreAudio", "CoreFoundation", "CoreGraphics",
-              "CoreServices", "Foundation", "IOSurface", "Metal", "QuartzCore", "Security")
+# The version folder in each framework's own name. It is the same in Apple's SDKs from 11.3 to 26.5.
+FRAMEWORKS = {"AppKit": "C", "AudioToolbox": "A", "AVFAudio": "A", "AVFoundation": "A", "CoreAudio": "A",
+              "CoreFoundation": "A", "CoreGraphics": "A", "CoreServices": "A", "Foundation": "C", "IOSurface": "A",
+              "Metal": "A", "QuartzCore": "A", "Security": "A"}
 # What those frameworks and the Objective-C runtime export starts like this.
 SYSTEM_SYMBOLS = ("_objc_", "_OBJC_", "__objc_", "___CFConstantString", "_CF", "_kCF", "_CG", "_kCG", "_CA", "_kCA", "_MTL",
                   "_NS", "_Audio", "_kAudio", "_AU", "_kAU", "_AV", "_IOSurface", "_kIOSurface", "_Sec", "_kSec",
                   "_FSEvent", "_kFSEvent",
                   "_class_", "_imp_", "_ivar_", "_method_", "_object_", "_property_", "_protocol_", "_sel_")
+# A library's name and no symbols, for the linker.
+STUB = """--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '%s'
+current-version: 1
+compatibility-version: 1
+...
+"""
 LC_DYLD_INFO = 0x22
 LC_CODE_SIGNATURE = 0x1D
 LC_LOAD_DYLIB = 0xC
@@ -123,18 +135,28 @@ def verify_signature(data):
     raise Unsigned("No code directory")
 
 
-def stub(path, library):
-    """A library description with a name and no symbols, for the linker."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos, x86_64-macos ]\ninstall-name: '{library}'\n"
-                    "current-version: 1\ncompatibility-version: 1\n...\n", encoding="ascii", newline="\n")
+def framework(name):
+    return f"/System/Library/Frameworks/{name}.framework/Versions/{FRAMEWORKS[name]}/{name}"
+
+
+def forget_executables(folder):
+    """Make cargo link the tools with frameworks again: it does not notice that a library description changed."""
+    names = "|".join(name.replace("-", "[-_]") for name in (*TOOLS["tc"], *TOOLS["core"]))
+    for path in list(folder.glob("*-apple-darwin/**/*")):
+        if re.fullmatch(rf"(?:{names})(?:-[0-9a-f]{{16}})?", path.name) and path.is_file():
+            path.unlink()
 
 
 def stubs(folder, target):
     """Cargo options that link the system frameworks by path and leave their symbols to the macOS loader."""
-    for name in FRAMEWORKS:
-        stub(folder / f"{name}.framework/{name}.tbd", f"/System/Library/Frameworks/{name}.framework/Versions/A/{name}")
-    stub(folder / "libobjc.tbd", "/usr/lib/libobjc.A.dylib")
+    paths = {f"{name}.framework/{name}.tbd": framework(name) for name in FRAMEWORKS}
+    paths["libobjc.tbd"] = "/usr/lib/libobjc.A.dylib"
+    texts = {folder / path: STUB % library for path, library in paths.items()}
+    if any(not path.is_file() or path.read_text(encoding="ascii") != text for path, text in texts.items()):
+        forget_executables(folder.parent)
+        for path, text in texts.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="ascii", newline="\n")
     flags = [f"-L{folder.as_posix()}", f"-Clink-arg=-F{folder.as_posix()}", "-Clink-arg=-undefined",
              "-Clink-arg=dynamic_lookup"]
     return ["--config", f"target.{target}.rustflags={json.dumps(flags)}"]
@@ -166,6 +188,9 @@ def finish(source, destination, native, target):
     foreign = [name for name in libraries(data) if not name.startswith(("/usr/lib/", "/System/Library/"))]
     if foreign:
         raise ValueError(f"{destination.name} needs libraries that another Mac may not have: {', '.join(foreign)}")
+    wrong = [name for name in libraries(data) if (last := name.rsplit("/", 1)[-1]) in FRAMEWORKS and name != framework(last)]
+    if wrong:
+        raise ValueError(f"{destination.name} would not start: macOS has no {', '.join(wrong)}")
     missing = [name for name in deferred(data) if not name.startswith(SYSTEM_SYMBOLS)]
     if missing:
         raise ValueError(f"{destination.name} would not start: nothing defines {', '.join(missing[:20])}")
