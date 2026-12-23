@@ -76,6 +76,15 @@ def _start_stamp(lib, pid: int) -> tuple[int, int] | None:
     return info.seconds, info.microseconds
 
 
+def _kernel_name(lib, pid):
+    """The name a process started with. Its file can be gone, as when Studio updates itself while another is open."""
+    info = _BSDInfo()
+    if (lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info)
+            or info.pid != pid):
+        return None
+    return os.fsdecode(info.name) or None
+
+
 def process_identity(pid: int) -> tuple[str | None, float | None] | None:
     """None for an invalid/dead PID. Unknown fields preserve leases without proving identity."""
     if sys.platform != "darwin" or type(pid) is not int or not 0 < pid <= 0x7fffffff:
@@ -90,10 +99,10 @@ def process_identity(pid: int) -> tuple[str | None, float | None] | None:
         length = lib.proc_pidpath(pid, path, len(path))
         if length <= 0 and ctypes.get_errno() == errno.ESRCH:
             return None
+        name = os.path.basename(os.fsdecode(path.value)) if length > 0 else _kernel_name(lib, pid)
         # A PID can change owners during proc_pidpath. Compare the native timestamps.
         if _start_stamp(lib, pid) != stamp:
             return None, None
-        name = os.path.basename(os.fsdecode(path.value)) if length > 0 else None
         return name or None, stamp[0] + stamp[1] / 1_000_000
     except ProcessLookupError:
         return None
@@ -125,7 +134,9 @@ def pids():
 
 def _name(lib, pid):
     path = ctypes.create_string_buffer(4096)
-    return os.path.basename(os.fsdecode(path.value)) if lib.proc_pidpath(pid, path, len(path)) > 0 else None
+    if lib.proc_pidpath(pid, path, len(path)) > 0:
+        return os.path.basename(os.fsdecode(path.value))
+    return _kernel_name(lib, pid)
 
 
 def named_pids(name):

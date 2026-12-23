@@ -49,7 +49,7 @@ class LibProc:
     def __init__(self, processes):
         self.processes = processes
         self.resident = {}
-        self.closing = set()
+        self.closing, self.deleted = set(), set()
 
     def proc_listallpids(self, buffer, size):
         if buffer is not None:
@@ -58,6 +58,9 @@ class LibProc:
         return len(self.processes)
 
     def proc_pidpath(self, pid, buffer, size):
+        if pid in self.deleted:
+            ctypes.set_errno(errno.ENOENT)
+            return 0
         buffer.value = self.processes[pid][0].encode() if pid in self.processes else b""
         return len(buffer.value)
 
@@ -68,6 +71,7 @@ class LibProc:
         if flavor == 3:
             info = buffer._obj
             info.pid, info.status, info.seconds, info.microseconds = pid, 2, self.processes[pid][1], 500000
+            info.name = self.processes[pid][0].rpartition("/")[2].encode()
             return size
         if flavor == 4:
             struct.pack_into("=QQ", buffer, 0, 1 << 40, self.resident[pid])
@@ -145,6 +149,12 @@ class Processes(MacCase):
         self.lib.proc_listallpids = lambda *_: -1
         self.assertEqual(bridge_ports._owner(8647), {})
         self.assertIsNone(bridge_ports.studio_client(50001, 8647))
+
+    def test_a_studio_whose_file_was_replaced_by_an_update_is_still_open(self):
+        self.lib.deleted = {40}
+        self.assertEqual(mac_process.studio_pids(), [40, 41])
+        self.assertEqual(mac_process.process_identity(40), ("RobloxStudio", 100.5))
+        self.assertEqual(studio._started(40), 100.5)
 
     def test_open_studios_are_listed_without_starting_a_process(self):
         line = APP + " -protocolString roblox-studio:1+placeId:77"

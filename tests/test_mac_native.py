@@ -4,6 +4,7 @@ No Studio, no permission prompt and nothing outside a temporary folder."""
 
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -60,6 +61,22 @@ class Processes(NativeCase):
         self.assertIsInstance(studio._mac_commands(names_only=True), dict)
         print(f"Studio lookup: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
         self.assertEqual(list(mac_process.loopback_rows(1)), [])
+
+    def test_the_kernel_keeps_the_name_of_a_deleted_program(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "RobloxStudio"
+            shutil.copy("/bin/sleep", program)
+            # An arm64 copy of a system program runs only with a signature of its own.
+            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", program], check=True, capture_output=True)
+            child = subprocess.Popen([program, "30"])
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            for _ in range(100):
+                if child.pid in mac_process.studio_pids():
+                    break
+                time.sleep(0.02)
+        self.assertIn(child.pid, mac_process.studio_pids())
+        self.assertEqual(mac_process.process_identity(child.pid)[0], "RobloxStudio")
 
     def test_arguments_and_memory(self):
         child = self.child("roblox-studio:1+placeId:77+universeId:9")
