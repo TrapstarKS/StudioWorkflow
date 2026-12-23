@@ -774,6 +774,33 @@ mod tests {
     }
 
     #[test]
+    fn a_download_that_ends_leaves_its_slot_to_one_that_waits_in_the_same_game() {
+        let home = crate::scratch().unwrap();
+        #[cfg(unix)]
+        let home = home.canonicalize().unwrap();
+        let open = || broker::Transfers::new(Some(Arc::new(private(&home).unwrap())));
+        let (game, other) = (open(), open());
+        let brief = || Instant::now() + Duration::from_millis(60);
+        let free = || Instant::now() + Duration::from_secs(10);
+        let mut taken: Vec<_> = (0..TRANSFERS).map(|_| game.acquire(free()).unwrap()).collect();
+        // Many wait at once, and each gets one as they come back.
+        std::thread::scope(|threads| {
+            let waiting: Vec<_> = (0..12).map(|_| threads.spawn(|| game.acquire(free()).map(drop))).collect();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(waiting.iter().all(|thread| !thread.is_finished()));
+            taken.truncate(TRANSFERS - 2);
+            assert!(waiting.into_iter().all(|thread| thread.join().unwrap().is_ok()));
+        });
+        // Those that gave up, or are done, hold nothing back from the other game.
+        let rest: Vec<_> = (0..2).map(|_| other.acquire(free()).unwrap()).collect();
+        assert!(game.acquire(brief()).is_err() && other.acquire(brief()).is_err());
+        drop(taken);
+        let all: Vec<_> = (2..TRANSFERS).map(|_| other.acquire(free()).unwrap()).collect();
+        drop((rest, all, game, other));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn independent_workspace_handles_share_http_capacity_and_cooldown_even_when_cache_is_off() {
         let (root, cache) = fixture();
         let (other_root, other) = fixture();
