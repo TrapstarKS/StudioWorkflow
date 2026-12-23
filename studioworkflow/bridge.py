@@ -4046,11 +4046,12 @@ class Workspace(LiveSync, bridge_files.FileSearch):
 
             if not (repository / ".git").exists():
                 git("init", "-q")
+            directories = {}
             for path in git("ls-files", "-z").stdout.split("\0"):
                 if path and path not in current:
-                    inside(repository, path).unlink(missing_ok=True)
+                    inside(repository, path, directories).unlink(missing_ok=True)
             for row in rows:
-                path = inside(repository, row["path"])
+                path = inside(repository, row["path"], directories)
                 if read_text(path) != row["source"]:
                     # The next process compares every copy again.
                     atomic_write(path, row["source"], 0o600, durable=False)
