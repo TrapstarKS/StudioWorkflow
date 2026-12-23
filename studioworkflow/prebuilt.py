@@ -140,6 +140,9 @@ def host_target():
             return "macos-arm64"
         if machine == "x86_64":
             return "macos-x64"
+    # The Linux executables need glibc. A musl system such as Alpine has none.
+    if sys.platform == "linux" and machine in ("x86_64", "amd64") and platform.libc_ver()[0] == "glibc":
+        return "linux-x64"
     return None
 
 
@@ -273,7 +276,7 @@ def _verify(folder, release, names, *, fresh=True):
         info = _stat(path)
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEMBER_LIMIT:
             raise ValueError(f"Invalid installed file: {name}")
-        if release.target.startswith("macos-") and not os.access(path, os.X_OK):
+        if release.target != "windows-x64" and not os.access(path, os.X_OK):
             raise ValueError(f"Tool lacks execute permission: {path}")
         actual = _file_hash(path) if fresh else probe_hash(path, info)
         if actual != files[name]:
@@ -288,7 +291,7 @@ def installed(filename, *, fresh=False):
         if not release:
             return None
         # Older MCP callers probe the observer with the Windows suffix on every platform.
-        if filename == "studioworkflow-tc.exe" and release.target.startswith("macos-"):
+        if filename == "studioworkflow-tc.exe" and release.target != "windows-x64":
             filename = "studioworkflow-tc"
         if filename not in release.names:
             return None
@@ -313,6 +316,11 @@ def _check_header(path, target):
                 if (len(pe) == 26 and pe[:6] == b"PE\0\0\x64\x86" and pe[24:26] == b"\x0b\x02"
                         and int.from_bytes(pe[22:24], "little") & 0x2002 == 2):
                     return
+        elif target == "linux-x64":
+            # 64-bit little-endian ELF, an executable or position-independent one, for x86-64.
+            if (len(header) == 64 and header[:6] == b"\x7fELF\x02\x01"
+                    and header[16:18] in (b"\x02\0", b"\x03\0") and header[18:20] == b"\x3e\0"):
+                return
         else:
             cpu = {"macos-arm64": 0x0100000C, "macos-x64": 0x01000007}[target]
             if (len(header) >= 32 and header[:4] == b"\xcf\xfa\xed\xfe"
@@ -368,7 +376,7 @@ def _extract(bundle, release, staging):
         if release.files is not None and hashes[name] != release.files[name]:
             raise ValueError(f"SHA-256 mismatch for {name}")
         _check_header(path, release.target)
-        if release.target.startswith("macos-"):
+        if release.target != "windows-x64":
             path.chmod(0o755)
             if not os.access(path, os.X_OK):
                 raise ValueError(f"Cannot execute tools under {staging.parent}")

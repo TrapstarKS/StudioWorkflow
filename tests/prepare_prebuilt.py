@@ -19,7 +19,7 @@ if __name__ == "__main__":
 
 from studioworkflow import prebuilt
 
-TARGETS = ("windows-x64", "macos-arm64", "macos-x64")
+TARGETS = ("windows-x64", "macos-arm64", "macos-x64", "linux-x64")
 LICENSE = "LICENSE"
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 
@@ -135,7 +135,7 @@ def prepare(*, version, target, source, license_file, notices, output):
             raise ValueError("Empty input or uncompressed size limit exceeded")
         if path.name in names:
             prebuilt._check_header(path, target)
-            if target.startswith("macos-") and not os.access(path, os.X_OK):
+            if target != "windows-x64" and not os.access(path, os.X_OK):
                 raise ValueError(f"Missing execute permission for {path.name}")
         inputs[path] = info
 
