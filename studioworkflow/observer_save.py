@@ -29,6 +29,7 @@ _ACTIONS = {
 }
 _MAX_REPLY = 8192
 _QUEUE_SECONDS = 1.5
+_FRESH_SECONDS = 5  # The observer and its heartbeat report every second.
 _RESPONSE_SECONDS = 45  # Observer operation and HTTP limits are 35 s and 41 s from TCP accept.
 
 
@@ -186,7 +187,7 @@ def _inspect(ws, place, record, process_started):
     port = observer_port(record, ws.config["port"])
     if (not port or record.get("bridge_error") is not None or record.get("sync_issues") != []
             or record.get("last_error") is not None or (ws.state / f"tc-{place}.stop").exists()
-            or type(record.get("updated")) not in (int, float) or not 0 <= time.time() - record["updated"] < 5
+            or type(record.get("updated")) not in (int, float) or not 0 <= time.time() - record["updated"] < _FRESH_SECONDS
             or read_config(ws.root) != ws.config):
         raise _Blocked("observer_not_ready")
     created = process_started(record, port)
@@ -202,7 +203,7 @@ def _inspect(ws, place, record, process_started):
                 or current["session"] != record["session"] or current["epoch"] != record["epoch"]
                 or not re.fullmatch(re.escape(record["session"]) + r"-snap[1-9][0-9]{0,19}", current["snapshot_id"])
                 or not 0 < current["last_snapshot"] <= current["heartbeat"]
-                or not 0 <= time.time() - current["heartbeat"] < 5):
+                or not 0 <= time.time() - current["heartbeat"] < _FRESH_SECONDS):
             raise _Blocked("session_changed")
         if ws.outbound_pause(db, place)["paused"] or ws._sync_issues(db, place, limit=1) or db.execute("""
             SELECT 1 FROM operations WHERE place=?1 AND
@@ -261,7 +262,7 @@ def _bridge_ready(ws, place):
     info = ((health or {}).get("status") or {}).get(place) or {}
     age = info.get("heartbeat_age_seconds")
     if (not health or health.get("ok") is not True or info.get("state") != "ready" or info.get("place") != place
-            or type(age) not in (float, int) or not 0 <= age < 5 or info.get("protocol_version") != 3
+            or type(age) not in (float, int) or not 0 <= age < _FRESH_SECONDS or info.get("protocol_version") != 3
             or type(info.get("scripts")) is not int or info["scripts"] < 0
             or info.get("outbound_paused") is not False or info.get("restart_required") is not False
             or info.get("sync_issues") != [] or type(info.get("sync_pending")) is not int or info["sync_pending"]):
