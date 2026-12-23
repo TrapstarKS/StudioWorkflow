@@ -249,8 +249,11 @@ impl Events {
             }
         });
         let events = self.clone();
-        let prefix = folder.clone();
         std::fs::create_dir_all(&folder).map_err(notify::Error::io)?;
+        // macOS names a changed file by its real path, such as /private/var for /var.
+        #[cfg(unix)]
+        let folder = folder.canonicalize().map_err(notify::Error::io)?;
+        let prefix = folder.clone();
         let config = notify::Config::default().with_follow_symlinks(false);
         let mut watcher = notify::RecommendedWatcher::new(move |event| events.record(&prefix, event), config)?;
         watcher.watch(&folder, RecursiveMode::Recursive)?;
