@@ -4,7 +4,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import studio
+from studioworkflow import mac_windows, studio
 
 
 class RestartServersTest(unittest.TestCase):
@@ -443,10 +443,17 @@ class MacPidTest(unittest.TestCase):
                 mock.patch.object(studio.subprocess, "run", return_value=SimpleNamespace(stdout=listing)):
             self.assertEqual(studio.studio_pids(5, "Game - Roblox Studio"), [102, 103])
 
-    def test_reads_studio_windows_from_system_events(self):
-        output = "11\t\n11\tGame - Roblox Studio\n11\tmissing value\n12\t\n"
-        with mock.patch.object(studio.subprocess, "run",
-                               return_value=SimpleNamespace(returncode=0, stdout=output)):
+    def test_reads_studio_windows_through_accessibility(self):
+        shown = {11: [mac_windows.Window("Game - Roblox Studio", False), mac_windows.Window("", False)], 12: []}
+
+        def windows(pid):
+            if pid == 13:
+                raise OSError("busy")
+            return shown[pid]
+
+        with mock.patch.object(studio, "_mac_commands", return_value={11: "", 12: "", 13: ""}), \
+                mock.patch.object(mac_windows, "windows", side_effect=windows), \
+                mock.patch.object(mac_windows, "trusted", return_value=True) as trusted:
             self.assertEqual(studio.mac_studio_windows(), {11: ["Game - Roblox Studio"], 12: []})
-        with mock.patch.object(studio.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="")):
+            trusted.return_value = False
             self.assertIsNone(studio.mac_studio_windows())

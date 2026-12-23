@@ -31,7 +31,7 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 | `init --place trade-hub=456` | Add a place while preserving existing mappings; restart the game's bridge and Studio afterward. |
 | `run` | Supervise the bridge in the foreground; one supervisor per workspace. |
 | `serve` | Run only the HTTP bridge, useful with your own process manager. |
-| `stop` | Request supervisor shutdown; a login service may restart it. |
+| `stop` | Request supervisor shutdown; login startup starts it again at the next login. |
 | `doctor` | Read-only configuration, index, plugin and authenticated service diagnostics, with a `fix` for each failing check. |
 | `status [--place lobby]` | Full observed freshness, pending work and blocked-file details. |
 | `status --mode health [--place lobby]` | [Compact diagnostics](mcp.md#health-and-recovery). Use `--mode full` or `--tools` for MCP-style status and effective binaries. |
@@ -99,7 +99,7 @@ For cross-place publication, inspect `payload_diff.paths` in the dry run. Declar
 
 For `projects` commands, `--root` identifies the collection directory containing `studio-workflows.json`, not an individual game's source tree. `status`, `run` and `stop` require project names or `--all`, never both. A status failure for one project is reported alongside successful observations of the others and returns nonzero; an offline but valid project is still a successful observation. Group startup validates all selections before launching anything and rejects duplicate roots, installation identities, ports and Place IDs. Reassigned installations must be removed and registered again. Catalog mutation is serialized; adding or removing an entry never starts or stops a bridge.
 
-Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: a login service can restart the supervisor, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
+Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: login startup starts the supervisor again at the next login, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
 
 ## Read several scripts
 

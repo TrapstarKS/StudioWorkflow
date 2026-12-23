@@ -1,5 +1,6 @@
 import io
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import threading
@@ -246,6 +247,10 @@ class StopRequestTests(unittest.TestCase):
 
     def supervise(self):
         return supervisor.run(self.workspace, stopped=self.stopped)
+
+    def test_the_bridge_learns_who_supervises_it(self):
+        self.supervise()
+        self.assertEqual(self.spawn.call_args.kwargs["env"], {supervisor.SUPERVISOR_PID: str(os.getpid())})
 
     def test_startup_excludes_writer_only_until_stale_request_is_cleared(self):
         self.path.write_text(INSTALLATION_ID)

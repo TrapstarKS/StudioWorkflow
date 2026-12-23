@@ -11,6 +11,7 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import time
 
 from .bridge import atomic_write, is_link, lock_file
@@ -123,7 +124,18 @@ def _loopback_rows():
             break
 
 
+def _mac():
+    return os.name != "nt" and sys.platform == "darwin"
+
+
 def _owner(port):
+    if _mac():
+        from . import mac_process
+        try:
+            pid, name = mac_process.listener(port) or (None, None)
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return {"pid": pid, "name": name} if pid else {}
     if os.name != "nt":
         return {}
     try:
@@ -139,18 +151,24 @@ def studio_client(port, server_port):
     """(pid, creation time, exe name) of the Studio process behind an open loopback request, or None.
 
     Call it while the request is being answered: the row disappears with the connection."""
-    if os.name != "nt":
+    mac = _mac()
+    if os.name != "nt" and not mac:
         return None
     from .mcp import process_identity
     try:
-        found = {pid for local, remote, pid in _loopback_rows() if (local, remote) == (port, server_port) and pid}
+        if mac:
+            from . import mac_process
+            found = mac_process.studio_connection(port, server_port)
+        else:
+            found = {pid for local, remote, pid in _loopback_rows() if (local, remote) == (port, server_port) and pid}
         if len(found) != 1:
             return None
         pid, = found
         identity = process_identity(pid)
     except (OSError, ValueError, AttributeError):
         return None
-    if not identity or not identity[0] or not identity[1] or identity[0].casefold() != "robloxstudiobeta.exe":
+    image = "robloxstudio" if mac else "robloxstudiobeta.exe"
+    if not identity or not identity[0] or not identity[1] or identity[0].casefold() != image:
         return None
     return pid, identity[1], identity[0]
 
