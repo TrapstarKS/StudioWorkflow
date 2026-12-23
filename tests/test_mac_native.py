@@ -82,7 +82,14 @@ class Windows(NativeCase):
             return
         finder = subprocess.run(["/usr/bin/pgrep", "-x", "Finder"], capture_output=True, text=True).stdout.split()
         if finder:
-            self.assertTrue(all(isinstance(window.title, str) for window in mac_windows.windows(int(finder[0]))))
+            pid = int(finder[0])
+            self.assertTrue(all(isinstance(window.title, str) for window in mac_windows.windows(pid)))
+            with mac_windows._application(pid) as application:
+                bar = mac_windows._copy(application, "AXMenuBar")
+                roles = mac_windows._each(bar, "AXChildren", lambda item: mac_windows._text(item, "AXRole"))
+                mac_windows.core_foundation().CFRelease(bar)
+            self.assertIn("AXMenuBarItem", roles)
+            self.assertFalse(mac_windows.press_menu_item(pid, "File", "No such item"))
 
     def test_quit_refuses_what_is_not_studio(self):
         child = self.child()
