@@ -14,7 +14,8 @@ from studioworkflow import __main__ as cli, linux, mcp, play_assets, playtest, s
 
 VERSION = "version-0123456789abcdef"
 FONTS = {"One-Regular.ttf": b"one" * 500, "families\\One.json": b'{"faces":[]}', "families\\Two.json": b"{}"}
-SKY = {"sky\\sky512_bk.tex": b"back" * 90, "spawn.tex": b"spawn"}
+SKY = {"sky\\sky512_up.tex": b"up" * 90, "spawn.tex": b"spawn"}
+SUN = {"sun.jpg": b"sun" * 40, "moon.jpg": b"moon" * 30}
 
 
 def archive(files, folders=("\\", "families\\"), links=()):
@@ -54,12 +55,13 @@ class StudioFontsTest(unittest.TestCase):
                 with zipfile.ZipFile(io.BytesIO(data)) as bundle:
                     unpacked = sum(item.file_size for item in bundle.infolist())
             return [name, digest or hashlib.md5(data).hexdigest(), str(size or len(data)), str(unpacked)]
-        sky = archive(SKY, folders=("sky\\",))
-        rows = ["v0", *row("content-textures3.zip", sky), "Other.zip", "0" * 32, "1", "2",
+        sky, sun = archive(SKY, folders=("sky\\",)), archive(SUN, folders=())
+        rows = ["v0", *row("content-textures3.zip", sky), *row("content-sky.zip", sun), "Other.zip", "0" * 32, "1", "2",
                 *row("content-fonts.zip", package, size, digest, unpacked)]
         self.pages = {studio_fonts.CURRENT: json.dumps({"clientVersionUpload": VERSION}).encode(),
                       f"{studio_fonts.FILES}/{VERSION}-rbxPkgManifest.txt": "\r\n".join(rows).encode(),
                       f"{studio_fonts.FILES}/{VERSION}-content-textures3.zip": sky,
+                      f"{studio_fonts.FILES}/{VERSION}-content-sky.zip": sun,
                       f"{studio_fonts.FILES}/{VERSION}-content-fonts.zip": package}
 
     def open(self, url, timeout):
@@ -74,7 +76,7 @@ class StudioFontsTest(unittest.TestCase):
         plan = studio_fonts.fetch()
         packages = {url: data for url, data in self.pages.items() if url.endswith(".zip")}
         self.assertEqual((plan["state"], plan["download_bytes"], plan["unpacked_bytes"], plan["destination"]),
-                         ("dry_run", sum(map(len, packages.values())), sum(map(len, [*FONTS.values(), *SKY.values()])),
+                         ("dry_run", sum(map(len, packages.values())), sum(map(len, [*FONTS.values(), *SKY.values(), *SUN.values()])),
                           str(linux.studio_directory())))
         self.assertEqual(set(plan["sources"]), set(packages))
         self.assertIn("belong to Roblox", plan["note"])
@@ -84,11 +86,13 @@ class StudioFontsTest(unittest.TestCase):
     def test_the_files_arrive_where_play_looks_for_them(self):
         self.assertEqual(linux.text_problem(), linux.NO_FONTS)
         done = studio_fonts.fetch(confirm=True)
-        self.assertEqual((done["state"], done["installed"], done["files"]), ("installed", True, 5))
+        self.assertEqual((done["state"], done["installed"], done["files"]), ("installed", True, 7))
+        self.assertTrue(studio_fonts.fetch()["installed"])
         folder = linux.studio_directory()
         found = {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
         self.assertEqual(found, {f"{place}/{name}".replace("\\", "/"): data
-                                 for place, files in (("content/fonts", FONTS), ("PlatformContent/pc/textures", SKY))
+                                 for place, files in (("content/fonts", FONTS), ("PlatformContent/pc/textures", SKY),
+                                                       ("content/sky", SUN))
                                  for name, data in files.items()})
         self.assertEqual(os.listdir(folder.parent), ["studio"])
         self.assertIsNone(linux.text_problem())
@@ -120,11 +124,20 @@ class StudioFontsTest(unittest.TestCase):
         self.assertEqual(os.listdir(linux.data_directory()), ["studio"])
 
     def test_a_sky_that_differs_from_the_list_leaves_no_fonts_either(self):
-        address = f"{studio_fonts.FILES}/{VERSION}-content-textures3.zip"
-        self.pages[address] = self.pages[address][:-1] + b"x"
-        with self.assertRaisesRegex(ValueError, "content-textures3.zip does not match the sum"):
-            studio_fonts.fetch(confirm=True)
-        self.nothing_installed()
+        for name in ("content-textures3.zip", "content-sky.zip"):
+            self.serve(archive(FONTS))
+            address = f"{studio_fonts.FILES}/{VERSION}-{name}"
+            self.pages[address] = self.pages[address][:-1] + b"x"
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} does not match the sum"):
+                studio_fonts.fetch(confirm=True)
+            self.nothing_installed()
+
+    def test_an_earlier_copy_without_the_sky_does_not_count_as_installed(self):
+        fonts = linux.studio_directory() / "content/fonts/families"
+        fonts.mkdir(parents=True)
+        self.assertFalse(studio_fonts.fetch()["installed"])
+        studio_fonts.fetch(confirm=True)
+        self.assertTrue(studio_fonts.fetch()["installed"])
 
     def test_no_file_leaves_the_destination(self):
         for name in ("..\\out.ttf", "families\\..\\..\\..\\out.ttf", "/etc/out.ttf", "\\out.ttf", "C:\\out.ttf",
