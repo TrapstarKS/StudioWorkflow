@@ -5,9 +5,9 @@ Both setup scripts verify or download the tools of the new version in the checko
 | Package target | 1.8.0 setup |
 | --- | --- |
 | `windows-x64` | [1.8.0](release-1.8.0.md). Require matching SHA-256 pins for the ZIP and all four executables. |
-| `macos-arm64` | 1.8.0, experimental: built and signed on another system, and nobody has run it on a Mac yet. Setup starts each tool once and goes on without them if macOS refuses. [Build it on a Mac](mac.md#native-tools) |
+| `macos-arm64` | None in 1.8.0: the package comes in 1.8.1. Setup says so and installs the rest. [Build it on a Mac](mac.md#native-tools) |
 | `macos-x64` | Experimental Intel qualification only. Needs an Intel build and native testing |
-| `linux-x64` | 1.8.0. Needs glibc 2.28 or newer. [Build it on any system](#build-for-linux) |
+| `linux-x64` | None in 1.8.0: the package comes in 1.8.1 and needs glibc 2.28 or newer. Setup says so and installs the rest. [Build it on any system](#build-for-linux) |
 
 The target follows the Python interpreter's reported architecture. Use native arm64 Python on Apple Silicon. An x86_64 interpreter under translation can select the Intel target. For 1.8.0 on Windows x64, native setup stops if neither a matching release pin nor a trusted local manifest is available. Use a [reviewed manifest](#qualify-a-local-archive) and local ZIP until a published pin is available. The same rule applies to every later version. Both channels reject older registered Windows ZIPs, known older Play and Team Create executables, and all four executables from 1.6.0. On macOS, setup without a pin or supplied archive warns and continues with the plugin. A supplied archive that cannot be verified stops setup. A release for another version or architecture is never substituted.
 

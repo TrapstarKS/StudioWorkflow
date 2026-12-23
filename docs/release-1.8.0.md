@@ -1,6 +1,6 @@
-# StudioWorkflow 1.8.0 for Windows x64 and Linux x64
+# StudioWorkflow 1.8.0 for Windows x64
 
-Saved scripts reach Studio in about half the time in a large game, a warm Play repeats much less work, and the headless tools now have a Linux package. Everything in [1.7.2](release-1.7.2.md) still applies.
+Saved scripts reach Studio in about half the time in a large game, and a warm Play repeats much less work. This package is for Windows x64. Linux and Mac come in 1.8.1. Everything in [1.7.2](release-1.7.2.md) still applies.
 
 ## What is better
 
@@ -24,13 +24,11 @@ Saved scripts reach Studio in about half the time in a large game, a warm Play r
 - A file could be read while it was being replaced and before it had its permissions, on Linux.
 - A setup or an update that a crash or a power loss cut off could refuse to run again. Now it recognizes the files it had already written.
 
-## Linux
+## Linux and macOS
 
-`setup.sh` installs on x64 systems with glibc 2.28 or newer, tried on Debian 12 and Ubuntu 24.04. The bridge service, syncing with a simulated Studio, syntax checks and place queries were tried there. The headless Play draws pictures there without a graphics card. On a small virtual machine an earlier build took 13 to 40 seconds for each, and 3 of 7 ran out of time. This version waits longer, which is not confirmed yet. Interface text and the default sky need files of Roblox Studio: `studioworkflow studio-fonts` tells what it downloads from Roblox and does it with `--confirm`. Without them the report of a picture says that it is incomplete. Roblox Studio does not exist for Linux: the bridge runs as a user service and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux).
+The native tools of this version are for Windows x64. Those for Linux x64 and Apple Silicon come in 1.8.1. Until then setup says that this version has none for your system and installs the rest: the bridge and syncing work, and headless Play, syntax checks and place file queries do not.
 
-## macOS is experimental
-
-Nobody has confirmed this version yet on a Mac with Studio open. The Apple Silicon tools were built and signed on another system. Setup starts each one once and goes on without them if macOS refuses. There is no package for Intel. [Install on a Mac](mac.md) lists what still needs a person to check. Please report what you see.
+Roblox Studio does not exist for Linux. The bridge runs there as a user service, and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux). macOS stays [experimental](mac.md): nobody has confirmed this version yet on a Mac with Studio open.
 
 ## Known limits
 

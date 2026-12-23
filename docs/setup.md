@@ -62,9 +62,9 @@ Both scripts verify or download the native tools inside the setup venv before pi
 | Host | What to expect |
 | --- | --- |
 | Windows x64 | For 1.8.0 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. The 1.8.0 package is experimental: see [Install on a Mac](mac.md). |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. 1.8.0 has no package: it comes in 1.8.1. See [Install on a Mac](mac.md). |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
-| Linux x64 | Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). See [Linux](#linux). |
+| Linux x64 | 1.8.0 has no package: it comes in 1.8.1. Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). See [Linux](#linux). |
 
 A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.0.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
@@ -94,7 +94,7 @@ sh setup.sh "$HOME/Roblox/My Game" --place lobby=123456 --agent both --startup
 ```
 
 - **No Studio.** Roblox Studio has no Linux version. `play_test`, search, `check_syntax` and `rbxl_query` work on local files. `connect` does not: the observer signs in with the session that Studio keeps on the same computer.
-- **Native tools.** `play_test`, `check_syntax` and `rbxl_query` come in the Linux package of a release. When your version has none, setup says so and installs the rest: sync and search work, and maintainers can [build the tools](prebuilt.md#build-for-linux).
+- **Native tools.** `play_test`, `check_syntax` and `rbxl_query` come in the Linux package of a release, from 1.8.1 on. When your version has none, setup says so and installs the rest: sync and search work, and maintainers can [build the tools](prebuilt.md#build-for-linux).
 - **Sync with a Studio on another computer.** Setup writes the plugin to `~/.local/share/studioworkflow/plugins`. Copy that file to the plugins folder of the Windows or macOS computer that has Studio, and keep it private: it holds the key of this game folder. On that computer, forward the port that setup printed with `ssh -N -L PORT:127.0.0.1:PORT USER@LINUX_HOST`, then reopen Studio. The bridge listens only on the Linux computer itself, so nothing is exposed to the network.
 - **Pictures.** A Play without `capture` needs nothing more. A picture needs the Vulkan loader and a driver, and no graphics card: Mesa's software driver draws it on the CPU, which can take tens of seconds. Interface text and the default sky also need the files described below. On Debian and Ubuntu run `sudo apt-get install libvulkan1 mesa-vulkan-drivers`. Setup names the packages for your distribution under `pictures` when they are missing.
 - **Login startup.** `--startup` writes `~/.config/systemd/user/studioworkflow-<id>.service`, starts it and enables it for your user. When setup runs in a terminal with no desktop session, such as SSH, it also asks systemd to keep your services after logout (`loginctl enable-linger`). If your system refuses, `startup_note` gives the command to run. `uninstall` removes the service, and the last one restores that setting. Without a systemd user session, as in most containers, setup starts the bridge in the background and says that it will not start at login.

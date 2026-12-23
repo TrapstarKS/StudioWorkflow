@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.8.0 · Windows x64 and Linux x64
+## 1.8.0 · Windows x64
 
 See [what 1.8.0 changes](docs/release-1.8.0.md).
 
@@ -9,8 +9,7 @@ See [what 1.8.0 changes](docs/release-1.8.0.md).
 - An edit that Studio received and never saved with the place no longer disappears from its file.
 - A picture waits for the images that already arrived, and the corners of meshes are no longer shaded round.
 - A setup or an update that was cut off halfway can be run again.
-- The setup, the bridge and the native tools run on Linux x64.
-- Apple Silicon has an experimental package, not confirmed yet on a Mac with Studio open.
+- The setup and the bridge run on Linux x64. The native tools for Linux and Apple Silicon come in 1.8.1.
 
 ## 1.7.2 · Windows x64
 
