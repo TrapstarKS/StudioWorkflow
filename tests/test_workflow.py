@@ -368,7 +368,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_http_auth_and_no_public_source_endpoint(self):
         server = make_server(self.workspace)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         worker.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
