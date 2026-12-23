@@ -109,6 +109,8 @@ class Processes(NativeCase):
             time.sleep(0.02)
         self.assertEqual(studio.launch_places(line), {77})
         self.assertNotIn("PATH=", line)
+        self.assertEqual(mac_process.owner(os.getpid()), os.getuid())
+        print(f"Owner of launchd: {mac_process.owner(1)}", file=sys.stderr)  # 0, or None when macOS does not tell
         self.assertGreater(mac_process.resident_bytes(os.getpid()), 1 << 20)
         self.assertIsNone(mac_process.resident_bytes(2 ** 30))
 
@@ -134,11 +136,15 @@ class Windows(NativeCase):
             self.assertEqual(status, 0)
             try:
                 roles = mac_windows._each(bar.value, "AXChildren", lambda item: mac_windows._text(item, "AXRole"))
+                self.assertIn("AXMenuBarItem", roles)
+                self.assertTrue(all(isinstance(window.title, str) for window in mac_windows.windows(pid)))
+                self.assertFalse(mac_windows.press_menu_item(pid, "File", "No such item"))
+            except OSError as error:
+                if "-25204" not in str(error):
+                    raise
+                self.skipTest(f"Finder stopped answering Accessibility within a second ({error})")
             finally:
                 mac_windows.core_foundation().CFRelease(bar)
-        self.assertIn("AXMenuBarItem", roles)
-        self.assertTrue(all(isinstance(window.title, str) for window in mac_windows.windows(pid)))
-        self.assertFalse(mac_windows.press_menu_item(pid, "File", "No such item"))
 
     def test_quit_refuses_what_is_not_studio(self):
         child = self.child()

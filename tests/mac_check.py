@@ -67,11 +67,13 @@ class Check:
             detail, state = f"{type(error).__name__}: {error}", "failed"
         seconds = round(time.monotonic() - begun, 1)
         self.steps.append({"step": name, "state": state, "seconds": seconds, "detail": clean(detail)})
-        print(f"[{state:>7}] {name} ({seconds} s) {json.dumps(clean(detail), ensure_ascii=False)[:300]}", flush=True)
+        shown = clean(detail) if state == "failed" else json.dumps(clean(detail), ensure_ascii=False)[:300]
+        print(f"[{state:>7}] {name} ({seconds} s) {shown}", flush=True)
 
-    def command(self, *arguments, timeout=60, codes=(0,), env=None):
+    def command(self, *arguments, timeout=60, codes=(0,), env=None, cleanup=False):
         result = subprocess.run([str(part) for part in arguments], cwd=ROOT, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=min(timeout, self.left() + 5),
+                                encoding="utf-8", errors="replace",
+                                timeout=timeout if cleanup else min(timeout, self.left() + 5),
                                 env={**os.environ, "PYTHONPATH": str(ROOT), **(env or {})})
         if result.returncode not in codes:
             raise RuntimeError(f"exit code {result.returncode}: {(result.stderr or result.stdout).strip()[-600:]}")
@@ -114,8 +116,10 @@ def host(check):
     detail["encoder"] = play_video.encoder_status(ROOT)["status"]
     detail["tools"] = {}
     for name in binaries.OVERRIDES:
-        path = tool(name)
-        detail["tools"][name] = path is not None
+        try:
+            detail["tools"][name] = tool(name) is not None
+        except RuntimeError as error:
+            detail["tools"][name] = str(error)
     return detail
 
 
@@ -123,7 +127,9 @@ def tool(name):
     from studioworkflow import binaries, prebuilt
     override = os.environ.get(binaries.OVERRIDES[name])
     if override:
-        return Path(override) if Path(override).is_file() else None
+        if not Path(override).is_file():
+            raise RuntimeError(f"{binaries.OVERRIDES[name]} names a file that does not exist: {override}")
+        return Path(override)
     found = binaries.built(name)
     return found[0] if found else prebuilt.installed(binaries.file_name(name))
 
@@ -131,7 +137,7 @@ def tool(name):
 def unit_tests(check, module):
     result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
                             capture_output=True, text=True, timeout=min(90, check.left()))
-    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*)$", result.stderr, re.M)
+    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents notice.*|Studio lookup.*|Owner of launchd.*)$", result.stderr, re.M)
     if result.returncode:
         raise RuntimeError("; ".join(summary) + " " + "; ".join(re.findall(r"^(?:FAIL|ERROR): (\S+)", result.stderr, re.M)))
     return summary
@@ -186,6 +192,12 @@ def running(pid):
     return True
 
 
+def last_lines(game):
+    """What the bridge and its supervisor wrote, for a failure whose folder is about to go."""
+    return "\n".join(f"--- {path.name}\n" + "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:])
+                     for path in sorted((game / ".studio-workflow").glob("*.log")))
+
+
 def login_service(check, folder):
     """Install the LaunchAgent, let launchd restart it after a crash, check that stop holds, then remove it."""
     mac_only()
@@ -203,6 +215,9 @@ def login_service(check, folder):
     def service_pid():
         return int(shown("pid", r"\d+") or 0) or None
 
+    def wait(condition, seconds, message):
+        until(condition, min(seconds, check.left()), message)
+
     begun = time.monotonic()
     check.workflow(game, "init", "--place", "check=1", "--plugins-dir", folder / "plugins", "--startup", timeout=60)
     try:
@@ -210,7 +225,7 @@ def login_service(check, folder):
         service = f"gui/{os.getuid()}/local.studioworkflow.{identity}"
         plist = Path.home() / f"Library/LaunchAgents/local.studioworkflow.{identity}.plist"
         # High limits, for a slow machine. No passing check gets near them.
-        until(lambda: health(game), 60, "the bridge did not answer after init --startup")
+        wait(lambda: health(game), 60, "the bridge did not answer after init --startup")
         timings["start"] = round(time.monotonic() - begun, 1)
         first = service_pid()
         if not first:
@@ -221,17 +236,19 @@ def login_service(check, folder):
             raise RuntimeError("the supervisor shows no bridge process")
         begun = time.monotonic()
         os.kill(first, signal.SIGKILL)
-        until(lambda: not any(running(pid) for pid in orphans), 30, "the bridge outlived its supervisor")
-        until(lambda: service_pid() not in (None, first) and children(service_pid()) and health(game), 90,
+        wait(lambda: not any(running(pid) for pid in orphans), 30, "the bridge outlived its supervisor")
+        wait(lambda: service_pid() not in (None, first) and children(service_pid()) and health(game), 90,
               "launchd did not start a new supervisor and bridge after a crash")
         timings["restart_after_crash"] = round(time.monotonic() - begun, 1)
         check.workflow(game, "stop")
-        until(lambda: not service_pid() and not health(game), 60, "stop did not end the service")
+        wait(lambda: not service_pid() and not health(game), 60, "stop did not end the service")
         time.sleep(12)  # launchd waits 10 s between starts
         if service_pid():
             raise RuntimeError("launchd started the service again after a stop")
+    except Exception as error:
+        raise RuntimeError(f"{error}\n{last_lines(game)}") from error
     finally:
-        check.workflow(game, "uninstall", timeout=40)
+        check.workflow(game, "uninstall", timeout=50, cleanup=True)
     if plist.exists() or subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0:
         raise RuntimeError("uninstall left the login item behind")
     return timings

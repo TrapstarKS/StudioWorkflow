@@ -10,9 +10,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
+import mac_check
 import mac_job
 from mac_job import Stage
 
@@ -56,6 +59,18 @@ class JobTest(unittest.TestCase):
         self.assertNotIn("never\n", summary)
         self.assertIn("===== first:", output)  # the end of the plain log tells the failures again
         self.assertIn("[     ok] last: passed", output)
+
+    def test_a_failure_shows_the_logs_of_the_bridge_before_they_are_removed(self):
+        logs = self.folder / "state"
+        logs.mkdir()
+        (logs / "supervisor.log").write_text("port in use\n", encoding="utf-8")
+        remove = python(f"import shutil; shutil.rmtree({str(logs)!r})")
+        for code, shown in ((0, False), (3, True)):
+            summary = self.job(Stage("install", "install", [python(f"raise SystemExit({code})")], 60, logs=logs,
+                                     after=[remove] if code else None))[2]
+            with self.subTest(code=code):
+                self.assertIs("--- supervisor.log\nport in use" in summary, shown)
+        self.assertFalse(logs.exists())
 
     def test_a_stage_that_hangs_is_ended_and_the_next_one_runs(self):
         begun = time.monotonic()
@@ -138,6 +153,24 @@ class StagesTest(unittest.TestCase):
                 stages = self.stages(("https://example.invalid/tools.zip", None), GITHUB_ACTIONS=github)
                 with self.subTest(github=github):
                     self.assertEqual({stage.kind for stage in stages if stage.skip}, skipped)
+                    # The check then looks for installed tools instead of files that nobody built.
+                    check, = (stage for stage in stages if stage.kind == "check")
+                    self.assertEqual(bool(check.env), not skipped)
+
+    def test_the_check_refuses_a_named_executable_that_does_not_exist(self):
+        with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "no/such/file"}), \
+                self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY names a file that does not exist"):
+            mac_check.tool("rbx_query")
+
+    def test_only_a_missing_file_means_that_the_package_is_not_published(self):
+        from studioworkflow import __version__, prebuilt
+        release = SimpleNamespace(url="https://example.invalid/tools.zip")
+        for answer, found in ((HTTPError(release.url, 404, "", None, None), None), (URLError("offline"), release.url),
+                              (HTTPError(release.url, 503, "", None, None), release.url)):
+            with self.subTest(answer=answer), mock.patch.object(prebuilt, "host_target", return_value="macos-arm64"), \
+                    mock.patch.dict(prebuilt.RELEASES, {(__version__, "macos-arm64"): release}), \
+                    mock.patch.object(mac_job, "urlopen", side_effect=answer):
+                self.assertEqual(mac_job.published()[0], found)
 
     def test_doctor_may_only_miss_studio(self):
         def answer(*wrong):

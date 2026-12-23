@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +42,7 @@ class Stage:
     cwd: Path = ROOT
     after: list | None = None  # runs whatever happens, and its failure counts
     skip: str | None = None
+    logs: Path | None = None  # folder whose *.log files explain a failure, read before `after` removes it
 
 
 @dataclass
@@ -85,6 +86,9 @@ def call(command, log, deadline, stage):
     except subprocess.TimeoutExpired:
         end(process)
         return f"{shown}: no end after {stage.seconds} s"
+    except BaseException:  # it has a session of its own, so Ctrl-C does not reach it
+        end(process)
+        raise
     return f"{shown}: exit code {code}" if code else None
 
 
@@ -101,6 +105,10 @@ def run(stage, folder, number):
             if failure:
                 failures.append(failure)
                 break
+        for path in sorted(stage.logs.glob("*.log")) if failures and stage.logs else ():
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+            stream.write(f"--- {path.name}\n{chr(10).join(lines)}\n".encode())
+            stream.flush()
         for command in stage.after or ():
             failure = call(command, stream, time.monotonic() + 60, stage)
             if failure:
@@ -182,9 +190,13 @@ def published():
         return None, f"StudioWorkflow {__version__} has no package for {target}"
     try:
         with urlopen(Request(release.url, method="HEAD"), timeout=30):
-            return release.url, None
-    except (URLError, OSError) as error:
-        return None, f"The package for {target} is not published yet ({error})"
+            pass
+    except HTTPError as error:
+        if error.code == 404:
+            return None, f"The package for {target} is not published yet"
+    except OSError:
+        pass  # no answer is not an absent package: setup tries, and its failure shows
+    return release.url, None
 
 
 def healthy(command):
@@ -223,7 +235,7 @@ def stages(pythons, scratch):
                             ["sh", copy / "setup.sh", game, "--agent", "both", *options],
                             [installed, "-I", copy / "tests/check_install.py"], *running,
                             ["sh", copy / "setup.sh", game, *options], *running],
-                420, env=setup, after=[[*command, "uninstall"]])
+                420, env=setup, after=[[*command, "uninstall"]], logs=game / ".studio-workflow")
     for python in pythons:
         yield Stage(f"Python suite on {python}", "suite",
                     [[python, "tests/run.py", "-j", "4", "--slowest", "10",
@@ -233,10 +245,10 @@ def stages(pythons, scratch):
     yield Stage("Executables built, signed and checked", "build",
                 [[sys.executable, "tc/mac/build.py", tools, *(part for crate in CRATES for part in ("--crate", crate))]],
                 1500, skip=rust)
+    built = {} if rust else {"STUDIOWORKFLOW_RBX_QUERY": str(tools / "rbx_query"), "STUDIOWORKFLOW_CORE":
+                             str(tools / "sw_core"), "STUDIOWORKFLOW_LUAU_CHECK": str(tools / "luau_check")}
     yield Stage("Check for a Mac without Studio", "check",
-                [[sys.executable, "tests/mac_check.py", "--output", OUTPUT / "mac-check.json"]], 400,
-                env={"STUDIOWORKFLOW_RBX_QUERY": str(tools / "rbx_query"),
-                     "STUDIOWORKFLOW_LUAU_CHECK": str(tools / "luau_check"), "STUDIOWORKFLOW_CORE": str(tools / "sw_core")})
+                [[sys.executable, "tests/mac_check.py", "--output", OUTPUT / "mac-check.json"]], 400, env=built)
     for crate in CRATES:
         manifest = f"{crate}/Cargo.toml"
         env = {"CARGO_TARGET_DIR": str(ROOT / crate / "target"), "RAYON_NUM_THREADS": "1"}
