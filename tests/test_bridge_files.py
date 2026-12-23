@@ -5,15 +5,17 @@ import os
 import random
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_bridge_live as fixtures
-from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge, mcp_health
+from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge, mcp_health, studio
 
 FIRST, SECOND, THIRD = (f"ReplicatedStorage/{name}.luau" for name in ("First", "Second", "Third"))
 OLD = 60  # seconds
@@ -103,7 +105,7 @@ class Search(FilesCase):
 
         for path in paths[1:]:
             edit(path)
-        with patch.object(bridge_files, "ThreadPoolExecutor", side_effect=RuntimeError("a pool")):
+        with patch("concurrent.futures.ThreadPoolExecutor", side_effect=RuntimeError("a pool")):
             self.assertEqual(self.found("fresh"), paths[1:])
             edit(paths[0])
             with self.assertRaisesRegex(RuntimeError, "a pool"):
@@ -132,6 +134,127 @@ class Search(FilesCase):
                     expected.append(path)
             with self.subTest(terms=terms):
                 self.assertEqual(self.found(" ".join(terms)), expected[:50])  # the most a search answers
+
+
+class Scan(FilesCase):
+    """What one save costs. The index has thousands of scripts, and only the saved one is news."""
+
+    def looked_at(self, ws=None):
+        """(the changed files, the files the scan looked at)"""
+        looked, file_key = [], self.ws._file_key
+        with patch.object(self.ws, "_file_key", side_effect=lambda *names: looked.append(names[1]) or file_key(*names)):
+            return self.scan(), {name for name in looked if name}
+
+    def test_a_save_looks_only_at_the_saved_file(self):
+        self.scan()
+        self.assertEqual(self.looked_at(), (set(), set()))
+        self.file(FIRST).write_text("local saved = 1\n", encoding="utf-8")
+        self.assertEqual(self.looked_at(), ({FIRST}, {FIRST}))
+        self.file(SECOND).write_text("local other = 1\n", encoding="utf-8")
+        self.file(THIRD).unlink()
+        self.assertEqual(self.looked_at(), ({SECOND}, {SECOND, THIRD}))
+        self.assertEqual(self.looked_at(), (set(), set()))
+
+    def test_a_script_changed_in_the_place_has_its_files_looked_at_again(self):
+        self.scan()
+        self.post("/changes", scripts=[self.record("local studio = 1\n", FIRST)])
+        self.assertEqual(self.looked_at()[1], set(self.sources))
+        self.assertEqual(self.looked_at(), (set(), set()))
+
+    def test_a_file_that_did_not_open_is_tried_again(self):
+        self.scan()
+        self.file(FIRST).write_text("local saved = 1\n", encoding="utf-8")
+        with patch.object(bridge, "read_text", side_effect=PermissionError("held")):
+            self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), {("main", FIRST)})
+        self.assertEqual(self.scan(), {FIRST})
+        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), set())
+        self.assertEqual(self.scan(), set())
+
+    def test_edits_that_wait_for_a_closed_studio_are_not_read_at_every_scan(self):
+        self.file(FIRST).write_bytes(b"local saved = 1\n")
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=0")
+        self.ws.auto_sync(only={("main", FIRST)})
+        with patch.object(self.ws, "work_file", side_effect=AssertionError("read again")):
+            self.ws.auto_sync(only=set())
+        self.open(*(self.record(source, path) for path, source in self.sources.items()))
+        self.ws.ready_saves["main", FIRST] = bridge.digest("local saved = 1\n")
+        self.ws.auto_sync(only=set())
+        self.assertEqual([job["path"] for job in self.post("/heartbeat")["operations"]], [FIRST])
+
+
+class Workers(unittest.TestCase):
+    """The threads that answer requests."""
+
+    def setUp(self):
+        self.workers = bridge._Workers()
+        self.addCleanup(self.workers.close)
+
+    def test_the_thread_that_accepts_never_starts_one(self):
+        started_by, start = set(), threading.Thread.start
+
+        def record(thread):
+            started_by.add(threading.current_thread().name)
+            start(thread)
+
+        self.workers.start()
+        together = threading.Barrier(41)
+        with patch.object(threading.Thread, "start", record):
+            for _ in range(40):  # each one holds its thread until all of them run
+                self.workers.submit(lambda: together.wait(30))
+            together.wait(30)
+        self.assertEqual(started_by, {"request threads"})
+
+    def test_the_next_request_uses_a_thread_that_is_ready(self):
+        self.workers.start()
+        threads, done = set(), threading.Semaphore(0)
+        for _ in range(60):
+            self.workers.submit(lambda: (threads.add(threading.get_ident()), done.release()))
+            self.assertTrue(done.acquire(timeout=30))
+        self.assertLessEqual(len(threads), self.workers.KEPT)
+
+    def test_closing_ends_every_thread(self):
+        started, start = [], threading.Thread.start
+        with patch.object(threading.Thread, "start", lambda thread: (started.append(thread), start(thread))):
+            self.workers.start()
+            done = threading.Semaphore(0)
+            for _ in range(10):
+                self.workers.submit(done.release)
+            for _ in range(10):
+                self.assertTrue(done.acquire(timeout=30))
+            self.workers.close()
+            started[0].join(30)  # the one that starts the others
+        self.assertGreater(len(started), self.workers.READY)
+        for thread in started:
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+
+
+@unittest.skipUnless(os.name == "nt", "Windows priority classes")
+class Turns(unittest.TestCase):
+    def test_the_bridge_goes_a_little_above_normal_and_what_it_starts_does_not(self):
+        code = """import ctypes, subprocess, sys
+kernel = ctypes.WinDLL("kernel32"); kernel.GetCurrentProcess.restype = ctypes.c_void_p
+kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+if len(sys.argv) < 2:
+    from studioworkflow.turns import ask_for_turns
+    ask_for_turns()
+    subprocess.run([sys.executable, "-c", sys.stdin.read(), "child"], check=True)
+print(hex(kernel.GetPriorityClass(kernel.GetCurrentProcess())))"""
+        def run(given, *arguments):
+            done = subprocess.run([sys.executable, "-c", code, *arguments], input=code, capture_output=True, text=True,
+                                  timeout=60, creationflags=given, cwd=Path(bridge.__file__).parents[1])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.split()
+
+        normal, below, above = (subprocess.NORMAL_PRIORITY_CLASS, subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                                subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+        # A job object can hold every process inside it to one priority. Nothing here can go above it then.
+        ceiling, = run(above, "child")
+        held = ceiling != hex(above)
+        self.assertEqual(run(normal), [ceiling, ceiling] if held else [hex(normal), hex(above)])
+        self.assertEqual(run(below), [ceiling, ceiling] if held else [hex(below), hex(below)])
 
 
 class IndexRows(FilesCase):
@@ -328,6 +451,42 @@ class Watched(FilesCase):
         self.scan()
         self.assertEqual(bridge.read_text(self.file(FIRST)), "local delta = 4\n")
 
+    def test_an_equal_list_of_files_is_compared_only_once(self):
+        files = self.ws.local_files.places
+        self.assertEqual(self.scan(), set())
+        files["main"] = dict(files["main"])  # what a write that changes no script leaves
+        self.assertEqual(self.scan(), set())
+        self.assertIs(self.ws.quiet_scan[2]["main"], files["main"])
+        self.file(FIRST).write_text("local fresh = 1\n", encoding="utf-8")
+        self.assertTrue(self.watch.settle())  # its notice wakes the scan of the bridge
+        self.assertEqual(self.scan(), {FIRST})
+
+    def test_an_idle_scan_does_not_read_the_finished_operations(self):
+        asked = []
+        self.ws.pool_size = 1  # as in the bridge: one connection, used again
+        self.addCleanup(self.ws.close)
+        with self.ws.connect() as connection:
+            connection.set_trace_callback(asked.append)
+        self.ws.auto_sync(only=set())
+        with self.ws.connect() as connection:
+            connection.set_trace_callback(None)
+            plans = [row[3] for query in asked if "FROM operations" in query
+                     for row in connection.execute("EXPLAIN QUERY PLAN " + query)]
+        self.assertTrue([plan for plan in plans if "operations_state" in plan], plans)
+        self.assertNotIn("SCAN operations", plans)
+
+    def test_a_blocked_edit_goes_when_studio_takes_its_change_back(self):
+        self.post("/changes", scripts=[self.record("local theirs = 1\n", FIRST)])
+        self.file(FIRST).write_bytes(b"local mine = 1\n")
+        with self.ws.connect() as connection:  # both sides changed since this text
+            connection.execute("UPDATE file_bases SET source=? WHERE path=?", (self.sources[FIRST], FIRST))
+        self.ws.auto_sync(only={("main", FIRST)})
+        self.assertEqual(self.ws.blocked_files(), {("main", FIRST)})
+        self.post("/changes", scripts=[self.record(self.sources[FIRST], FIRST)])
+        self.ws.auto_sync(now=time.time() + 60, only=self.ws.blocked_files())
+        self.assertEqual([job["source"] for job in self.post("/heartbeat")["operations"]], ["local mine = 1\n"])
+        self.assertEqual(self.ws.blocked_files(), set())
+
     def test_a_caller_that_forgets_the_files_has_them_read_again(self):
         self.assertEqual(self.scan(), set())
         self.assertIsNotNone(self.ws.quiet_scan)
@@ -355,6 +514,39 @@ class Report(unittest.TestCase):
         self.assertFalse(bridge.report_due(100, 99.5, set(), never))
         self.assertFalse(bridge.report_due(100, 98.5, {1}, 100.3))
         self.assertTrue(bridge.report_due(100, 97, {1}, 100.3))
+
+    def test_everything_is_looked_at_seldom_while_the_watch_names_each_change(self):
+        workspace = Mock(**{"blocked_files.return_value": {"stuck"}})
+        for watching, seconds in ((False, 30), (True, 120)):
+            scope = bridge._ScanScope()
+            looks = {now: scope.next(workspace, {"saved"}, now, watching) for now in range(500, 500 + seconds + 1)}
+            self.assertEqual([now - 500 for now, look in looks.items() if look is None], [0, seconds])
+            self.assertEqual([now - 500 for now, look in looks.items() if look == {"saved", "stuck"}],
+                             [30, 60, 90] if watching else [])
+            self.assertEqual(looks[501], {"saved"})
+            scope.forget()
+            self.assertIsNone(scope.next(workspace, set(), 501 + seconds, watching))
+
+
+class IdleReport(FilesCase):
+    launch_ages = staticmethod(studio.launch_ages)  # the fixture replaces it
+
+    def test_the_programs_of_the_pc_are_not_listed_for_each_report(self):
+        self.ws.config["places"]["closed"] = {"place_id": 2}
+        clock = Mock(return_value=1000.0)
+        self.enterContext(patch.object(studio, "time", Mock(monotonic=clock)))
+        self.enterContext(patch.object(studio, "launch_ages", self.launch_ages))
+        self.enterContext(patch.object(studio, "_launches", (-float("inf"), {})))
+        listed = self.enterContext(patch.object(studio, "_launch_ages", return_value={"2": 40}))
+        self.assertEqual(self.ws.status()["closed"]["plugin_no_contact_seconds"], 40)
+        for clock.return_value in range(1001, 1015):
+            self.ws.write_sync_status()
+        self.assertEqual(listed.call_count, 1)
+        self.ws.status()  # somebody asked
+        self.assertEqual(listed.call_count, 2)
+        clock.return_value = 1014 + bridge.REPORT_LAUNCH_SECONDS
+        self.ws.write_sync_status()
+        self.assertEqual(listed.call_count, 3)
 
 
 class Checkpoint(FilesCase):

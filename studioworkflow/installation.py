@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path
-import plistlib
 import re
 import secrets
 import socket
@@ -21,7 +20,6 @@ import time
 from types import SimpleNamespace
 import uuid
 import xml.etree.ElementTree as ET
-import zipfile
 import zlib
 
 from . import bridge_ports
@@ -619,6 +617,7 @@ MAC_KEEP_ALIVE = {"SuccessfulExit": False}
 def _launcher_source(workspace, *, python_path=None, executable=None, keep_alive=MAC_KEEP_ALIVE):
     arguments = [executable or sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
     if sys.platform == "darwin":
+        import plistlib
         return plistlib.dumps({
             "Label": f"local.studioworkflow.{workspace.config['installation_id']}",
             "ProgramArguments": arguments, "WorkingDirectory": str(workspace.root),
@@ -1230,6 +1229,7 @@ def binary_update_plan(root):
 
 def update_binaries(root) -> dict:
     """Native-only repair. The MCP caller must require binaries=true and confirm=true."""
+    import zipfile
     from . import binaries, bridge_repair, prebuilt
     try:
         archive = prebuilt.configured_archive()

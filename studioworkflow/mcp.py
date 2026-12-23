@@ -5,6 +5,19 @@ Run: python -m studioworkflow.mcp --root GAME_FOLDER (a projects catalog folder 
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__":
+    if "--worker" not in sys.argv:
+        # The client starts this process, which only relays to a worker: it needs none of what is below.
+        from . import mcp_transport
+        mcp_transport.main()
+        sys.exit()
+    import threading
+    from . import prebuilt, turns
+    turns.ask_for_turns()
+    threading.Thread(target=prebuilt.probe_installed, name="installed tools", daemon=True).start()
+
 import atexit
 import collections
 import contextlib
@@ -20,7 +33,6 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -4777,8 +4789,8 @@ def tool_packages(game, a):
 # --- tool catalog ---
 
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
-PLACE = {"place": {**S, "description": "place alias (optional with one place); with a projects catalog: project/alias"}}
-CONFIRM = {"confirm": {**B, "description": "true only when the user explicitly asked for this action"}}
+PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
+CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
@@ -5125,28 +5137,22 @@ TOOLS = {
                   '({"mode":"isolated","clients":2}) and steps (run or numeric wait only). Only in a projects catalog, '
                   'add place="project/alias" to route the launch and polls to the same workspace. Requires a compatible '
                   "binary. No fallback to shared Play. Check replication counters, steps, errors and not_covered. "
-                  "Shared Play uses the live place (needs connect), or "
-                  'with source="saved" the version last saved to Roblox (no connect: works while Roblox Studio has the '
-                  'place open), source="last" the copy the last live run exported, or file = a local place file. '
-                  "local_scripts=true plays the workspace's script files (studio/<place>/Files) over that place's own "
-                  'scripts: with source="saved" it tests script edits Roblox has not saved yet, without connect (only '
-                  "scripts; instances and properties stay as that version has them; local_scripts in the report lists "
-                  "what changed). A list of paths instead of true plays only those files, leaving out other unsent "
-                  "edits. "
-                  "PLAIN RUN: plays seconds of game time at real speed (default 10, max 300); the time the place takes to "
-                  "start is not counted (real_seconds in the report; stopped when a slow place used up the real time "
-                  "allowed before playing them). probe (Luau returning a value) starts "
+                  'Shared Play uses the live place (needs connect), source="saved" (no connect: works while Roblox '
+                  'Studio has the place open), source="last" or a local place file. '
+                  'local_scripts=true with source="saved" tests script edits Roblox has not saved yet (only scripts: '
+                  "instances and properties stay as that version has them; local_scripts in the report lists what "
+                  "changed). A list of paths instead of true leaves out other unsent edits. "
+                  "PLAIN RUN: plays seconds of game time at real speed, not counting the time the place takes to start "
+                  "(stopped says when a slow place used up the real time). probe (Luau returning a value) starts "
                   "with the run and its return ENDS the run: to look at the game later, wait inside it (task.wait). "
                   "Returns grouped problems, output, engine gaps (APIs not emulated) and the probe result. Isolated per "
                   "run: local DataStores only, HTTP off unless allow_http (public internet only), never saves or "
                   "publishes. profile keeps one player's local saves between runs (reset_profile wipes it; another user "
-                  "needs another profile); user = Roblox username or UserId to simulate (nobody is signed in). "
-                  'asset_auth="studio" checks saved assets with the local Studio account. Use asset_paths to prioritize '
-                  'a screen. Inspect asset_report, missing_visible and engine_gaps for rendering limitations. '
-                  "The player stays the guest or that simulated user. This option refuses allow_http and "
-                  'seeds (asset_account="studio" is the same option; give one). Without it assets load without an '
-                  "account and private ones are refused: asset_note, asset_access and hints say what was missing and "
-                  "what to do. seed_from_real (with profile + user) first "
+                  "needs another profile). "
+                  'asset_auth="studio" checks saved assets with the local Studio account; without it private ones are '
+                  "refused, and asset_note, asset_access and hints say what was missing and what to do. Use asset_paths "
+                  "to prioritize a screen. Inspect asset_report, missing_visible and engine_gaps for rendering "
+                  "limitations. seed_from_real (with profile + user) first "
                   "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
                   "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
                   "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
@@ -5167,7 +5173,7 @@ TOOLS = {
                   "dropped or interpolated. Video steps are adjacent, share one fps and take one device, mode play and "
                   "no compare (a comparison is its own run, against frame 1 to 100 of its reference). With a video "
                   "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default unless "
-                  "wait_assets adds a first-frame wait. A picture waits longer while its assets keep arriving. steps_ok tells "
+                  "wait_assets adds a first-frame wait. steps_ok tells "
                   "a failed step from an incomplete picture (render_incomplete). Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
                   "by default) is how long this call waits, not a limit of the run. A render can outlast wait: poll "
                   "the run_id, whose "
@@ -5186,7 +5192,7 @@ TOOLS = {
                   '{"wait": s | Luau condition} {"run": Luau}; options: times, every (s), expect (Luau condition), '
                   "timeout (s), on, optional. A step waits for its target or condition up to timeout (default 5 s of "
                   "game time) before it fails, optional or not: give a short timeout to a target that may not exist. "
-                  "seconds = game-time cap (default 300 with steps or until, otherwise 10, max 3600). "
+                  "seconds = game-time cap. "
                   "real_seconds = real-time cap (default 45 s, or 600 s when a step records video; max 600). "
                   "watch = {name: Luau} "
                   "says what changed. Luau sees player, gui, character; here probe runs after the steps. "
@@ -5195,11 +5201,10 @@ TOOLS = {
                   "device = phone|tablet|pc|laptop|console|WxH [portrait] or a list (one run each), with a GUI audit outside visual runs: "
                   'cut off screen, text that does not fit, overlaps ({"layout": true} audits at a step). '
                   'players = how many or which users; "as": 2 in a step acts as the second, Luau sees p1..pN. '
-                  "LONG RUNS: the call waits up to wait s and then answers running + run_id while the run goes on; call "
-                  'again with the exact run_id and the same catalog route if any. Add cancel=true to stop it. '
+                  "LONG RUNS: after wait s the call answers running + run_id while the run goes on; call "
+                  'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
                   f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
-                  "answered while one waits. Keep every run_id: it is the only handle to that run, and one caller's run "
-                  "is not read or cancelled without it. "
+                  "answered while one waits. Keep every run_id: it is the only handle to that run. "
                   "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each step "
                   "(why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
                   "http_off count assets that did not load and web calls refused), not_covered (what still needs "
@@ -5708,7 +5713,7 @@ def warm_up():
     """What the first calls would otherwise wait for."""
     load_tool_modules()
     with contextlib.suppress(Exception):  # status reports it
-        mcp_health.fingerprint()
+        mcp_health.versions(None, [])
 
 
 def lane_places(target, place, *, studio=False):
@@ -5802,14 +5807,11 @@ def serve(root: Path | None):
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    root = Path(arguments[arguments.index("--root") + 1]) if "--root" in arguments else None
-    if "--tools" in arguments:
-        os.environ[mcp_tools.LIST] = arguments[arguments.index("--tools") + 1]
+    if "--worker" not in arguments:
+        return mcp_transport.main(arguments)
     sys.stdin.reconfigure(encoding="utf-8")
-    if "--worker" in arguments:
-        serve(root)
-    else:
-        mcp_transport.serve(root)
+    root = mcp_transport.options(arguments)
+    serve(None if root is None else Path(root))
 
 
 if __name__ == "__main__":

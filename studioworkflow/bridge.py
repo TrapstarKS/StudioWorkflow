@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import base64
 import binascii
@@ -18,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import select
@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import bridge_files, sync_requires
 from .bridge_live import FolderWatch, LiveSync, ROUTES, SaveClock
+from .turns import yield_turns
 from .websocket_wakeup import Wakeups
 from .config import read_config
 from .config import RESERVED_NAMES
@@ -125,6 +126,10 @@ def closed_after(state, place, heartbeat):
         return len(raw) <= 64 and heartbeat <= float(raw) <= time.time()
     except (OSError, ValueError):
         return False
+
+
+UNSAVED_EDIT = ("Studio took this edit and was closed without saving the place, which now has an older text. The file keeps "
+                "the edit: apply sends it again, and rebase with keep=studio takes the text of the place")
 
 
 def _span(seconds):
@@ -560,6 +565,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         self.busy_activity_lock = threading.Lock()
         self.busy_activity = {}
         self.reconnect_status = {}
+        self.after_crash = {}  # place -> the session that follows one that never said goodbye
         self.inventory_summaries = {}
         self.maintenance_wake = threading.Event()
         self.recovery_lock = threading.Lock()
@@ -583,6 +589,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         self.unsettled_files = {}
         self.equal_bases = {}
         self.quiet_scan = None
+        self.scans_live = False  # whether scans already come every second because Studio is connected
         self.shelves = {}
         self.file_records = 0  # rises after this process records files
         self.inherited = deque()
@@ -731,8 +738,12 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                             connection.execute("UPDATE sessions SET inventory_id=lower(hex(randomblob(16)))")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_pending ON operations(place,state,path)")
             connection.execute("CREATE INDEX IF NOT EXISTS operations_completed ON operations(completed_at)")
+            # Each scan asks for the unfinished ones, and every row holds two whole sources.
+            connection.execute("CREATE INDEX IF NOT EXISTS operations_state ON operations(state,observed)")
             connection.execute("CREATE INDEX IF NOT EXISTS autosync_operation ON autosync(operation_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS console_recent ON console(place,seq)")
+            # Events are never deleted, and a reopened place asks about each file it shows with an older text.
+            connection.execute("CREATE INDEX IF NOT EXISTS events_path ON events(place,path)")
             # apply_record checks every incoming path for a case-insensitive collision.
             connection.execute("CREATE INDEX IF NOT EXISTS scripts_path_nocase ON scripts(place,path COLLATE NOCASE)")
             connection.execute("CREATE INDEX IF NOT EXISTS request_results_created ON request_results(created)")
@@ -1454,6 +1465,39 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             self._check_record_size(record)
         return record
 
+    @staticmethod
+    def _edit_never_saved(connection, place, session, record, base):
+        """Whether the base is an edit that an earlier session took, and this one opened with a text the place had
+        before. Studio left without saving the place."""
+        if record["source"] == base:
+            return False
+        taken = connection.execute("""SELECT baseline FROM operations WHERE place=? AND path=? AND session<>?
+            AND state='applied' AND source_hash=? AND (local_base_hash IS NULL OR local_base_hash=source_hash)
+            ORDER BY rowid DESC LIMIT 1""", (place, record["path"], session, digest(base))).fetchone()
+        return bool(taken) and (taken["baseline"] == record["source"] or connection.execute(
+            """SELECT 1 FROM events WHERE place=? AND path=? AND kind IN ('added','changed')
+               AND json_extract(details,'$.hash')=? LIMIT 1""",
+            (place, record["path"], digest(record["source"]))).fetchone() is not None)
+
+    def _keep_unsaved_edit(self, connection, place, session, record, local, newer):
+        """The edit is pending again. After a crash it is sent by itself. Whoever closed the place without saving may
+        have wanted to drop it, so then it waits for an answer. A file held or saved again since (`newer`) follows its
+        own rule: only the base was wrong, and a merge against it would undo the edit."""
+        path, now, source_hash = record["path"], time.time(), digest(local)
+        self.set_file_base(connection, place, path, record["source"], session, record["metadata"].get("instance_id"))
+        resend = newer or self.after_crash.get(place) == session
+        connection.execute("INSERT OR REPLACE INTO autosync VALUES(?,?,?,?,?,?,NULL)",
+                           (place, path, source_hash, now, "waiting" if resend else "blocked", "" if resend else UNSAVED_EDIT))
+        if not resend:
+            connection.execute("""INSERT OR REPLACE INTO deferred_edits(place,path,base_hash,source_hash,created,state,detail)
+                VALUES(?,?,?,?,?,'conflict',?)""", (place, path, digest(record["source"]), source_hash, now, UNSAVED_EDIT))
+        self.event(connection, place, path, "edit_not_saved", {"hash": source_hash, "sent_again": resend})
+
+    @staticmethod
+    def _waits_for_answer(connection, place, path, source_hash):
+        return connection.execute("""SELECT 1 FROM deferred_edits WHERE place=? AND path=? AND source_hash=?
+            AND state='conflict' AND detail=?""", (place, path, source_hash, UNSAVED_EDIT)).fetchone() is not None
+
     def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True, prevalidated=False,
                      write=atomic_write, local=UNREAD, mirrored=UNREAD):
         """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
@@ -1491,7 +1535,14 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                  or identity["instance_id"] != record["metadata"]["instance_id"])
         if isinstance(local, str) and local != record["source"]:
             self.archive(connection, local)
-        if not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
+        # Only the first inventory of a session: what it shows later was changed in Studio while it was open.
+        reopened = identity and session and identity["session"] not in ("", session["session"])
+        if (snapshot and base and reopened and not replaced_identity
+                and isinstance(local, str) and local != record["source"]
+                and self._edit_never_saved(connection, place, session["session"], record, base["source"])):
+            self._keep_unsaved_edit(connection, place, session["session"], record, local,
+                                    bool(held) or local != base["source"])
+        elif not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
             if local != record["source"]:
                 write(work_file, record["source"], 0o644, previous=local)
             self.set_file_base(connection, place, record["path"], record["source"],
@@ -1525,6 +1576,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         writing them, so no two paths may name the same file. All writes finish before the transaction commits."""
         if not prevalidated:
             records = self.validate_records(connection, place, records, snapshot=True)
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
             writes = []
 
@@ -1948,6 +2000,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     if accepted := self.session_capabilities(current):
                         answer["capabilities"] = accepted
                     return reply(answer)
+                if current and current["session"] != session_id:
+                    self.after_crash.pop(place, None)
+                    if current["heartbeat"] and not (current["session"] + session_id).startswith("tc"):
+                        self.after_crash[place] = session_id
                 if current and current["protocol_version"] == 3 and current["session"] != session_id:
                     connection.execute("INSERT OR IGNORE INTO retired_sessions VALUES(?,?)", (place, current["session"]))
                 self.invalidate_inventory(connection, place, "Observer started a fresh snapshot", keep_queue=bool(
@@ -2521,6 +2577,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 issue["hint"] = f"rebase --place {place} --path {path}"
                 if diagnostic["direction"] == "diverged":
                     issue["hint"] += " (if it conflicts, compare both versions, then rebase --keep local or --keep studio)"
+            elif issue["detail"] == UNSAVED_EDIT:
+                issue["hint"] = f"apply --place {place} --path {path}"
             issue.update({key: value for key, value in diagnostic.items() if key != "detail"})
         for row in self._deferred(connection, place):
             if row["state"] == "conflict" and len(issues) < limit:
@@ -2617,12 +2675,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     result[name]["reason"] += f". Last plugin transport error reported {_span(since)} ago: {code}"
         return result
 
-    def status(self, place: str | None = None, *, compact: bool = False) -> dict:
+    def status(self, place: str | None = None, *, compact: bool = False, launches: float = 2) -> dict:
+        """`launches`: how old, in seconds, the list of open Studio programs may be."""
         with self.connect() as connection:
             result = self._status(connection, place, compact=compact)
         if not compact and any(item["state"] == "offline" for item in result.values()):
             from .studio import launch_ages
-            ages = launch_ages()
+            ages = launch_ages(launches)
             for name, item in result.items():
                 age = ages.get(str(self.config["places"][name]["place_id"]))
                 if item["state"] == "offline" and age is not None:
@@ -3154,17 +3213,25 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
         return {"resumed": path, "note": "Normal conflict checks still apply; held checkouts remain paused"}
 
+    def blocked_files(self):
+        with self.connect() as connection:
+            return {(row["place"], row["path"]) for row in connection.execute(
+                "SELECT place,path FROM autosync WHERE state IN ('blocked','package')")}
+
     def _sync_paths(self, connection, only, pending_place=None):
         if only is None:
             return connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
 
         active = set(only)
+        # A save that waits for a closed Studio stays as recorded until its file changes or Studio calls in.
         active.update(tuple(row) for row in connection.execute("""
-            SELECT place,path FROM autosync WHERE state NOT IN ('synced','blocked','package')
+            SELECT place,path FROM autosync a WHERE state NOT IN ('synced','blocked','package')
                 AND (:scope IS NULL OR place=:scope)
+                AND (state<>'waiting' OR EXISTS(SELECT 1 FROM sessions s WHERE s.place=a.place AND s.heartbeat>:alive))
             UNION ALL SELECT place,path FROM operations
             WHERE (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0))
-                AND (:scope IS NULL OR place=:scope)""", {"scope": pending_place}))
+                AND (:scope IS NULL OR place=:scope)""",
+            {"scope": pending_place, "alive": time.time() - self.config["heartbeat_timeout_seconds"]}))
         paths = []
         pending = iter(sorted(active))
         while batch := list(islice(pending, MAINTENANCE_BATCH_SIZE)):
@@ -3467,6 +3534,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         state, detail = "held", "Checkout is holding this file; apply or release when ready"
                     elif row["remote"] != base:
                         state, detail = "blocked", source_diagnostic(base, local, row["remote"])["detail"]
+                    elif self._waits_for_answer(connection, place, path, observed_hash):
+                        state, detail = "blocked", UNSAVED_EDIT
                     elif metadata.get("ambiguous") or not metadata.get("instance_id"):
                         state, detail = "blocked", "Ambiguous or unidentified instance; refresh or inspect in Studio"
                     elif self.package_delivery_block(place, metadata):
@@ -3525,28 +3594,32 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         seen = self.local_files.look(self.config["places"], settle=False)
         doubtful = self.local_files.read_again()
         now = time.time_ns()
+        overdue = {identity for identity, since in self.unsettled_files.items() if now - since > bridge_files.RACY_NS}
         with self.connect() as connection:
             versions = self._inventory_versions(connection)
-            quiet = self.quiet_scan
-            if (quiet and versions and quiet[0] is fingerprints and quiet[3] == len(fingerprints)
-                    and quiet[1] == versions and not doubtful
-                    and all(quiet[2].get(place) is files for place, files in seen.items())
-                    and not any(now - since > bridge_files.RACY_NS for since in self.unsettled_files.values())):
+            whole, moved = self._moved_files(fingerprints, versions, seen)
+            moved.update(identity for identity in overdue.union(doubtful) if identity[0] not in whole)
+            if not whole and not moved:
+                if self.quiet_scan is not None:  # equal lists: kept, the next look tells them apart by identity alone
+                    self.quiet_scan = fingerprints, versions, seen, len(fingerprints)
                 return set()
             self.quiet_scan = None
-            paths = connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
-        followed = False  # a file that only its own path shows, which no listing or watch follows
+            paths = []
+            for place in sorted(whole):
+                paths += connection.execute("SELECT place,path FROM file_bases WHERE place=? ORDER BY path", (place,))
+            for identity in sorted(moved):
+                paths += connection.execute("SELECT place,path FROM file_bases WHERE place=? AND path=?", identity)
+        unfollowed = False  # a file that no listing or watch shows, or that did not open: every scan looks at it
         changed = []
         again = []
         locked = set()
-        known = 0
         for place, name in paths:  # the database is reopened only on a change
             key = self._file_key(place, name)
             file = seen.get(place, {}).get(name)
             try:
                 if file is None:  # not there, behind a link, or spelled in another case
                     file = bridge_files.seen_file(os.stat(key))
-                    followed = True
+                    unfollowed = True
                 elif file == bridge_files.HIDDEN:  # it is there, and whatever holds it may be saving it
                     raise PermissionError
             except (FileNotFoundError, NotADirectoryError):
@@ -3558,19 +3631,14 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 fingerprints.pop(key, None)
                 locked.add((place, name))
                 continue
-            previous = fingerprints.get(key)
-            if previous is not None:
-                known += 1
-            fingerprint = file[:2]
-            if previous != fingerprint:
+            if fingerprints.get(key) != file[:2]:
                 changed.append((place, name, key, file))
-            elif (place, name) in doubtful or now - self.unsettled_files.get((place, name), now) > bridge_files.RACY_NS:
+            elif (place, name) in doubtful or (place, name) in overdue:
                 again.append((place, name, key, file))
-        if known < len(fingerprints):
-            # Avoid copying all cache keys on an idle tick.
-            stale = set(fingerprints)
-            stale.difference_update(self._file_key(*row) for row in paths)
-            for key in stale:
+        if whole:
+            folders = tuple(self._file_key(place, "") for place in whole)
+            for key in {key for key in fingerprints if key.startswith(folders)}.difference(
+                    self._file_key(*row) for row in paths):
                 del fingerprints[key]
         changed = self._rewritten(again, doubtful) + changed
         for offset in range(0, len(changed), MAINTENANCE_BATCH_SIZE):
@@ -3585,8 +3653,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         archived[key] = file[:2]
                         continue
                     except (OSError, ValueError):
-                        fingerprints.pop(key, None)
-                        continue
+                        source = None
                     if source is not None:
                         self.archive(connection, source)
                         base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, name)).fetchone()
@@ -3596,21 +3663,33 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         archived[key] = file[:2]
                     else:
                         fingerprints.pop(key, None)
+                        unfollowed = True
             fingerprints.update(archived)
             for place, name, key, _ in changed[offset:offset + MAINTENANCE_BATCH_SIZE]:
                 if key in archived:
                     self.local_files.trusted((place, name), doubtful.get((place, name)))
             time.sleep(0)
-        self._forget_files(paths, doubtful, now)
+        self._forget_files(paths, doubtful, overdue)
         if changed or again:
             self.file_records += 1
-        if not (changed or again or locked or followed):
+        if not (locked or unfollowed):
             self.quiet_scan = fingerprints, versions, seen, len(fingerprints)
         return locked.union((place, name) for place, name, _, _ in changed)
 
-    def _forget_files(self, paths, doubtful, now):
+    def _moved_files(self, fingerprints, versions, seen):
+        """(places to scan whole, {(place, path)} to look at in the others) since the last scan that left nothing
+        open. Every change of a base raises the version of its place."""
+        if (self.quiet_scan is None or self.quiet_scan[0] is not fingerprints
+                or self.quiet_scan[3] != len(fingerprints)):
+            return set(seen), set()
+        _, before, files, _ = self.quiet_scan
+        whole = {place for place in seen if versions.get(place) is None or versions[place] != before.get(place)
+                 or place not in files}
+        return whole, {(place, name) for place in seen.keys() - whole if files[place] is not seen[place]
+                       for name, _ in files[place].items() ^ seen[place].items()}
+
+    def _forget_files(self, paths, doubtful, overdue):
         """Files without a base are not scanned, so nothing recorded about them may be believed."""
-        overdue = {identity for identity, since in self.unsettled_files.items() if now - since > bridge_files.RACY_NS}
         if not (doubtful or overdue):
             return
         based = {tuple(row) for row in paths}
@@ -3713,7 +3792,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 if str(self.root / "studio" / place / "Files" / name) not in fingerprints}
 
     def write_sync_status(self):
-        report = self.status()
+        report = self.status(launches=REPORT_LAUNCH_SECONDS)
         for entry in report.values():
             entry.pop("heartbeat_age_seconds", None)
         destination = self.root / "studio/sync-status.json"
@@ -3858,6 +3937,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
         matching, differing, missing_local, groups = 0, [], [], {}
         identified = 0
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
             texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
         for row, local in zip(rows, texts):
@@ -3982,8 +4062,60 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             return {"repository": str(repository), "commit": head.stdout.strip() if head.returncode == 0 else None, "scripts": len(current)}
 
 
+class _Workers:
+    """Threads that answer requests, kept for the next one. On a busy PC a new thread can take a second or more to
+    get its first turn, and a server that starts one per request accepts nothing meanwhile."""
+    READY = 4
+    KEPT = 16
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests = queue.SimpleQueue()
+        self.free = 0  # threads without a request, less the requests without a thread
+        self.short = threading.Semaphore(0)
+        self.closed = False
+
+    def start(self):
+        threading.Thread(target=self._grow, daemon=True, name="request threads").start()
+
+    def submit(self, answer):
+        with self.lock:
+            self.free -= 1
+            short = self.free < 1
+        self.requests.put(answer)
+        if short:
+            self.short.release()
+
+    def _grow(self):
+        for _ in range(self.READY):
+            threading.Thread(target=self._run, daemon=True, name="request").start()
+        while True:
+            self.short.acquire()
+            if self.closed:
+                return
+            threading.Thread(target=self._run, daemon=True, name="request").start()
+
+    def _run(self):
+        while True:
+            with self.lock:
+                if self.free >= self.KEPT:
+                    return
+                self.free += 1
+            answer = self.requests.get()
+            if answer is None:
+                self.requests.put(None)  # for the next thread
+                return
+            answer()
+
+    def close(self):
+        self.closed = True
+        self.short.release()
+        self.requests.put(None)
+
+
 def make_server(workspace: Workspace, wake=None):
     wakeups = Wakeups(workspace)
+    workers = _Workers()
     from . import code_identity
     code = code_identity()
 
@@ -3999,6 +4131,9 @@ def make_server(workspace: Workspace, wake=None):
             # half a minute. Nothing reads server_name.
             TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address[:2]
+
+        def process_request(self, request, client_address):
+            workers.submit(functools.partial(self.process_request_thread, request, client_address))
 
     class IPv6Loopback(Loopback):
         address_family = socket.AF_INET6
@@ -4041,6 +4176,7 @@ def make_server(workspace: Workspace, wake=None):
                 raise
 
         def serve_forever(self, poll_interval=0.5):
+            workers.start()
             if self.ipv6 is None:
                 return super().serve_forever(poll_interval)
             worker = threading.Thread(target=self.ipv6.serve_forever, args=(poll_interval,), daemon=True)
@@ -4059,6 +4195,7 @@ def make_server(workspace: Workspace, wake=None):
 
         def server_close(self):
             wakeups.stopped.set()
+            workers.close()
             try:
                 if self.ipv6 is not None:
                     self.ipv6.server_close()
@@ -4167,7 +4304,8 @@ def make_server(workspace: Workspace, wake=None):
                 except (OSError, sqlite3.Error) as error:
                     self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
                 return
-            if wake is not None:
+            # A heartbeat brings nothing to scan for, except the first one after a time without Studio.
+            if wake is not None and not (path == "/heartbeat" and workspace.scans_live):
                 wake.set()
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -4206,6 +4344,8 @@ CONSOLE_TEXT_LIMIT = 4000
 CONSOLE_KEEP = 5000  # newest lines kept per place
 CONSOLE_ECHO_SECONDS = 1.0  # max stamp gap between a Play line and its Edit copy
 FULL_SCAN_SECONDS = 30
+WATCHED_FULL_SCAN_SECONDS = 120  # the watch names each change, and says when it lost one
+REPORT_LAUNCH_SECONDS = 15
 IDLE_TICK_SECONDS = 10
 SCAN_PAUSE_SECONDS = 0.25
 REPORT_DELAY_SECONDS = 3
@@ -4221,10 +4361,36 @@ def maintenance_timeout(live, settling, now, tick=1):
     return tick if settling is None else min(tick, max(settling - now, SCAN_PAUSE_SECONDS))
 
 
+def scan_pause(spent):
+    """Before a save can start another scan. A burst never keeps the scans busy more than a fifth of the time."""
+    return min(SCAN_PAUSE_SECONDS, 4 * spent)
+
+
 def next_scan_at(now, timeout, due):
     """`due` is when the next save is ready. One already in the past was missed by a scan that failed, so it
     waits for the shortest pause instead of repeating that scan without rest."""
     return min(now + timeout, due if due > now else now + SCAN_PAUSE_SECONDS)
+
+
+class _ScanScope:
+    """Which files a scan goes over while Studio is connected. Looking at every script takes 0.3 s on a large game."""
+
+    def __init__(self):
+        self.forget()
+
+    def forget(self):
+        """The next scan goes over every file."""
+        self.whole = self.blocked = -math.inf
+
+    def next(self, workspace, changed, now, watching):
+        """None for every file. A blocked one can be free again after a change in Studio, which wakes no scan."""
+        if now - self.whole >= (WATCHED_FULL_SCAN_SECONDS if watching else FULL_SCAN_SECONDS):
+            self.whole = self.blocked = now
+            return None
+        if now - self.blocked >= FULL_SCAN_SECONDS:
+            self.blocked = now
+            return changed | workspace.blocked_files()
+        return changed
 
 
 def report_due(now, last, changed, save_due):
@@ -4250,6 +4416,7 @@ class _Checkpoints:
             self.thread.start()
 
     def _run(self, places):
+        yield_turns()
         for place in places:
             try:
                 self.workspace.checkpoint(place, self.known.setdefault(place, {}))
@@ -4323,7 +4490,7 @@ def serve(workspace: Workspace):
         checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
         last_checkpoint = 0
-        last_full_scan = 0
+        scope = _ScanScope()
         last_report = 0
         live = False
         while True:
@@ -4334,20 +4501,17 @@ def serve(workspace: Workspace):
             if time.monotonic() < next_scan:
                 wake.wait(recovery.timeout(next_scan))
                 continue
-            settling = None
+            settling, started = None, time.monotonic()
             try:
                 if saves.due() == math.inf:
                     workspace.verify_inherited(INHERITED_BATCH if live else 10 * INHERITED_BATCH)
                 changed = workspace.archive_local_changes(fingerprints)
                 saves.tick(changed, time.monotonic(), workspace.unread_files(changed, fingerprints))
                 workspace.deliver_deferred()
-                # Hashing every script each second takes about a CPU core on large games. Changed and
-                # unfinished files are scanned every tick, everything every 30 s while Studio is connected.
-                if live and time.monotonic() - last_full_scan >= FULL_SCAN_SECONDS:
-                    settling = workspace.auto_sync()
-                    last_full_scan = time.monotonic()
-                else:
-                    settling = workspace.auto_sync(only=changed)
+                only = scope.next(workspace, changed, time.monotonic(), watch.active) if live else changed
+                if only is None:
+                    workspace.quiet_scan = None  # the next look goes over every file too
+                settling = workspace.auto_sync(only=only)
                 if report_due(time.monotonic(), last_report, changed, saves.due()):
                     workspace.write_sync_status()
                     last_report = time.monotonic()
@@ -4359,12 +4523,13 @@ def serve(workspace: Workspace):
                 with workspace.connect() as connection:
                     live = bool(connection.execute("SELECT 1 FROM sessions WHERE heartbeat > ?",
                                                    (time.time() - workspace.config["heartbeat_timeout_seconds"],)).fetchone())
+                workspace.scans_live = live
             except Exception as error:
                 print("Maintenance: " + str(error), file=sys.stderr, flush=True)
             if not live:
-                last_full_scan = 0  # full scan as soon as Studio reconnects
+                scope.forget()  # full scan as soon as Studio reconnects
             now = time.monotonic()
-            earliest_scan = now + SCAN_PAUSE_SECONDS
+            earliest_scan = now + scan_pause(now - started)
             tick = 1 if watch.active else UNWATCHED_TICK_SECONDS
             next_scan = next_scan_at(now, maintenance_timeout(live, settling, time.time(), tick), saves.due())
             wake.wait(recovery.timeout(next_scan))
