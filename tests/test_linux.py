@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import installation, linux, supervisor
+from studioworkflow import installation, linux, studio, supervisor
 
 ON_LINUX = unittest.skipUnless(sys.platform == "linux", "reads the /proc of a Linux kernel")
 
@@ -143,6 +143,19 @@ class ServiceTest(unittest.TestCase):
         installation.install_startup(self.workspace)
         self.assertNotIn("startup_linger", json.loads(self.record.read_text(encoding="utf-8")))
         self.assertIn("loginctl enable-linger", linux.service_note())
+
+
+class StudioTest(unittest.TestCase):
+    def test_open_explains_that_no_studio_exists_unless_one_is_connected_from_another_computer(self):
+        workspace = SimpleNamespace(config={"places": {"main": {"place_id": 5}}})
+        with mock.patch.object(studio.platform, "system", return_value="Linux"), \
+                mock.patch.object(studio.studio_lifecycle, "phase"), \
+                mock.patch.object(studio, "_opening_session", return_value=None), \
+                mock.patch.object(studio, "plugin_connected", return_value=False), \
+                mock.patch.object(studio, "place_window_title", side_effect=AssertionError("no cloud read")):
+            result = studio.open_place.__wrapped__(workspace, "main")
+        self.assertEqual((result["state"], result["code"], result["retryable"]), ("failed", "studio_unavailable", False))
+        self.assertIn("no Linux version", result["message"])
 
 
 class PictureTest(unittest.TestCase):
