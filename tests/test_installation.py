@@ -514,18 +514,13 @@ class InstallationTests(unittest.TestCase):
 
             def launchctl(arguments, **options):
                 tried.append(arguments[1])
-                return SimpleNamespace(returncode=next(printed) if arguments[1] == "print" else answer, stderr="")
+                return SimpleNamespace(returncode=next(printed) if arguments[1] == "print" else answer)
 
             with self.subTest(answer=answer, loaded=len(loaded)), \
                     patch.object(installation.subprocess, "run", side_effect=launchctl), \
                     patch.object(installation.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(installation.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
-                if removed:
-                    installation._bootout(service)
-                else:
-                    with self.assertRaises(subprocess.CalledProcessError) as caught:
-                        installation._bootout(service)
-                    self.assertEqual(caught.exception.returncode, answer)
+                self.assertIs(installation._unloaded(service), removed)
                 self.assertEqual(tried.count("bootout"), int(loaded[0] == 0))
                 self.assertLess(clock[0], 31)
 
