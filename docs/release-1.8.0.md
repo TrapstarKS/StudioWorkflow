@@ -19,6 +19,8 @@ Saved scripts reach Studio in about half the time in a large game, a warm Play r
 
 - An edit could disappear from its file. When Studio received it and then closed without saving the place, the older text came back over the file at the next opening, and only the history kept the edit. Now the file stays. After a crash the edit is sent again. After a normal close it waits, and `status` says how to send or discard it.
 - `rebase` could undo such an edit without a word.
+- On a busy computer a picture could be taken while images that had already arrived were still being opened. Now it waits for them, up to a limit.
+- In pictures, the corners of some meshes were shaded as if they were round, on hands, feet and folds of clothes for example. Now they are sharp.
 - A file could be read while it was being replaced and before it had its permissions, on Linux.
 - A setup or an update that a crash or a power loss cut off could refuse to run again. Now it recognizes the files it had already written.
 
