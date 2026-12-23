@@ -60,15 +60,27 @@ struct Helper {
     next: u64,
 }
 
+/// The clock ends the wait, not a count of pauses: macOS can stretch a short pause to more than twice its length.
+fn exited(child: &mut Child, limit: Duration, pause: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(pause.min(left));
+    }
+}
+
 impl Drop for Helper {
     fn drop(&mut self) {
         self.requests.take();
         // Closing stdin is also the shutdown signal for maintenance and StudioMCP.
-        for _ in 0..100 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if exited(&mut self.child, Duration::from_secs(5), Duration::from_millis(50)) {
+            return;
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -322,6 +334,17 @@ mod tests {
         for root in roots {
             assert_eq!(pool.call(root, &request).unwrap().0, 200);
         }
+    }
+
+    #[test]
+    fn long_pauses_do_not_extend_the_wait_for_a_helper_that_stays() {
+        let mut child = Command::new(if cfg!(windows) { "py" } else { "python3" })
+            .args(["-c", "import time; time.sleep(60)"]).spawn().unwrap();
+        let start = Instant::now();
+        assert!(!exited(&mut child, Duration::from_millis(100), Duration::from_secs(20)));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        child.kill().unwrap();
+        assert!(exited(&mut child, Duration::from_secs(20), Duration::from_millis(5)));
     }
 
     #[test]
