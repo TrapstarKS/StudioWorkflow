@@ -170,8 +170,8 @@ def vulkan_problem():
     except OSError:
         loader = False
     folders = [Path(base) / "vulkan/icd.d" for base in ("/usr/share", "/etc", "/usr/local/share")]
-    driver = (any(os.environ.get(name) for name in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES"))
-              or any(next(folder.glob("*.json"), None) for folder in folders if folder.is_dir()))
+    # A Play does not pass on VK_DRIVER_FILES and similar variables.
+    driver = any(next(folder.glob("*.json"), None) for folder in folders if folder.is_dir())
     if loader and driver:
         return None
     install = _packages()
