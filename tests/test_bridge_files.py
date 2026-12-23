@@ -242,12 +242,19 @@ if len(sys.argv) < 2:
     ask_for_turns()
     subprocess.run([sys.executable, "-c", sys.stdin.read(), "child"], check=True)
 print(hex(kernel.GetPriorityClass(kernel.GetCurrentProcess())))"""
-        for given, kept in ((subprocess.NORMAL_PRIORITY_CLASS, "0x8000"), (subprocess.BELOW_NORMAL_PRIORITY_CLASS, "0x4000")):
-            with self.subTest(given=given):
-                run = subprocess.run([sys.executable, "-c", code], input=code, capture_output=True, text=True, timeout=60,
-                                     creationflags=given, cwd=Path(bridge.__file__).parents[1])
-                self.assertEqual(run.stdout.split(), ["0x4000" if given != subprocess.NORMAL_PRIORITY_CLASS else "0x20", kept],
-                                 run.stderr)
+        def run(given, *arguments):
+            done = subprocess.run([sys.executable, "-c", code, *arguments], input=code, capture_output=True, text=True,
+                                  timeout=60, creationflags=given, cwd=Path(bridge.__file__).parents[1])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.split()
+
+        normal, below, above = (subprocess.NORMAL_PRIORITY_CLASS, subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                                subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+        # A job object can hold every process inside it to one priority. Nothing here can go above it then.
+        ceiling, = run(above, "child")
+        held = ceiling != hex(above)
+        self.assertEqual(run(normal), [ceiling, ceiling] if held else [hex(normal), hex(above)])
+        self.assertEqual(run(below), [ceiling, ceiling] if held else [hex(below), hex(below)])
 
 
 class IndexRows(FilesCase):
