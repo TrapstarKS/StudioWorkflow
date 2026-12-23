@@ -292,6 +292,8 @@ class Simulated(WatchCase):
 class Disk(WatchCase):
     """The watch of this system against the disk, after the writes that editors, Git and people make."""
 
+    NAMES = "Module", "A\u00e7\u00e3o", "a.b"
+
     def setUp(self):
         super().setUp()
         self.begin()
@@ -300,12 +302,15 @@ class Disk(WatchCase):
         self.outside = self.root / "outside"
         self.outside.mkdir()
         self.number = 0
+        self.seed = int(os.environ.get("SW_TEST_SEED") or time.time_ns() % 10 ** 6)
+        self.dice = random.Random(self.seed)
 
     def fresh(self, folder, suffix=".luau"):
         self.number += 1
-        return folder / f"{random.choice(('Module', 'A\u00e7\u00e3o', 'a.b'))}{self.number}{suffix}"
+        return folder / f"{self.dice.choice(self.NAMES)}{self.number}{suffix}"
 
-    def step(self, dice):
+    def step(self):
+        dice = self.dice
         folders = [self.files, *(path for path in self.files.rglob("*") if path.is_dir())]
         scripts = [path for path in self.files.rglob("*.luau") if path.is_file()]
         folder, script = dice.choice(folders), dice.choice(scripts) if scripts else None
@@ -347,11 +352,10 @@ class Disk(WatchCase):
         return kind
 
     def test_after_any_change_the_look_and_the_disk_agree(self):
-        seed = int(os.environ.get("SW_TEST_SEED") or time.time_ns() % 10 ** 6)
-        dice = random.Random(seed)
+        seed, dice = self.seed, self.dice
         begun, rounds, done, listed = time.monotonic(), 0, [], 0
         while time.monotonic() - begun < float(os.environ.get("SW_TEST_SECONDS") or 3) or rounds < 15:
-            done.append([self.step(dice) for _ in range(dice.randint(1, 4))])
+            done.append([self.step() for _ in range(dice.randint(1, 4))])
             self.listing.reset_mock()
             found = self.look()
             listed += self.listing.called
