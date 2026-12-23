@@ -10,6 +10,7 @@ import re
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -22,6 +23,7 @@ MAX_FRAMES = 1800
 MAX_PIXELS = 1_500_000_000
 HZ = 60
 VERIFY_SECONDS = 30
+MAC_PACKAGE_FOLDERS = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin")
 ENCODER_SECONDS = 5
 MAX_METADATA = 2 * 1024 * 1024
 
@@ -146,7 +148,8 @@ def _find(workspace, tool, sibling=None):
 
 
 def _locate(workspace, tool, sibling=None):
-    """(path, source, ignored). STUDIOWORKFLOW_FFMPEG, then the workspace's video.ffmpeg, then PATH.
+    """(path, source, ignored). STUDIOWORKFLOW_FFMPEG, then the workspace's video.ffmpeg, then PATH. macOS apps
+    start with a short PATH, so the package manager folders come after it there.
     A bad STUDIOWORKFLOW_FFMPEG ends the search. A video.ffmpeg this machine cannot use is ignored
     and the search goes on to PATH. The workspace only names a file: it must be called ffmpeg, be
     local and lie outside the workspace, so a project never selects a binary of its own."""
@@ -200,6 +203,8 @@ def _locate(workspace, tool, sibling=None):
                 return path, "video.ffmpeg", False
             ignored = True
     entries = [Path(entry) / name for entry in os.environ.get("PATH", "").split(os.pathsep)]
+    if sys.platform == "darwin":
+        entries.extend(Path(folder) / name for folder in MAC_PACKAGE_FOLDERS)
     if sibling is not None:
         entries.insert(0, sibling.parent / name)
     for entry in entries:

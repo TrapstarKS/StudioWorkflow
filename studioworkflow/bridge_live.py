@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 
@@ -360,8 +361,8 @@ class SaveClock:
 
 
 class FolderWatch:
-    """Tells which files under studio/<place>/Files were written, and sets `wake` for each save. Windows only.
-    Everywhere else, and whenever this watch cannot tell, take() says that anything may have changed."""
+    """Tells which files under studio/<place>/Files were written, and sets `wake` for each save. macOS only sets
+    `wake`. Everywhere else, and whenever this watch cannot tell, take() says that anything may have changed."""
 
     BUFFER = 65536  # bytes, the most a network folder accepts
     WRITTEN = 0.02  # editors truncate and then write: the second half lands before the scan reads it
@@ -383,15 +384,30 @@ class FolderWatch:
         self.missed = 0
 
     def start(self):
-        if os.name != "nt":
+        mac = sys.platform == "darwin"
+        if os.name != "nt" and not mac:
             return False
         try:
-            self.api = self._load()
+            if mac:
+                from . import mac_events
+                mac_events._services()
+            else:
+                self.api = self._load()
         except (OSError, AttributeError, ImportError):
             return False
         self.active = True
-        threading.Thread(target=self._run, daemon=True, name="folder watch").start()
+        threading.Thread(target=self._run_mac if mac else self._run, daemon=True,
+                         name="folder watch").start()
         return True
+
+    def _run_mac(self):
+        from . import mac_events
+        try:
+            mac_events.watch(self.folders, self.wake, self.stopped)
+        except (OSError, AttributeError, ValueError):
+            pass  # the timed scan takes over
+        finally:
+            self.active = False
 
     def take(self, folder):
         """The names written since the last call, relative to the folder. EVERYTHING when this watch cannot tell."""

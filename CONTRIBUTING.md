@@ -50,6 +50,9 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
+| `studioworkflow/mac_process.py`, `mac_windows.py`, `mac_events.py` | macOS facts through ctypes, with no program started: processes and sockets, Studio windows, file events. `tests/test_mac_port.py` plays the system on any host, `tests/test_mac_native.py` and `tests/mac_check.py` need a Mac |
+| `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
+| `tc/mac/build.py` | Builds, signs and checks the macOS executables, on a Mac or from another system |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
