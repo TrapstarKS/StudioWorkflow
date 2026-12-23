@@ -3213,6 +3213,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             connection.execute("DELETE FROM autosync WHERE place=? AND path=?", (place, path))
         return {"resumed": path, "note": "Normal conflict checks still apply; held checkouts remain paused"}
 
+    def blocked_files(self):
+        with self.connect() as connection:
+            return {(row["place"], row["path"]) for row in connection.execute(
+                "SELECT place,path FROM autosync WHERE state IN ('blocked','package')")}
+
     def _sync_paths(self, connection, only, pending_place=None):
         if only is None:
             return connection.execute("SELECT place,path FROM file_bases ORDER BY place,path").fetchall()
@@ -4367,8 +4372,25 @@ def next_scan_at(now, timeout, due):
     return min(now + timeout, due if due > now else now + SCAN_PAUSE_SECONDS)
 
 
-def full_scan_due(now, last, watching):
-    return now - last >= (WATCHED_FULL_SCAN_SECONDS if watching else FULL_SCAN_SECONDS)
+class _ScanScope:
+    """Which files a scan goes over while Studio is connected. Looking at every script takes 0.3 s on a large game."""
+
+    def __init__(self):
+        self.forget()
+
+    def forget(self):
+        """The next scan goes over every file."""
+        self.whole = self.blocked = -math.inf
+
+    def next(self, workspace, changed, now, watching):
+        """None for every file. A blocked one can be free again after a change in Studio, which wakes no scan."""
+        if now - self.whole >= (WATCHED_FULL_SCAN_SECONDS if watching else FULL_SCAN_SECONDS):
+            self.whole = self.blocked = now
+            return None
+        if now - self.blocked >= FULL_SCAN_SECONDS:
+            self.blocked = now
+            return changed | workspace.blocked_files()
+        return changed
 
 
 def report_due(now, last, changed, save_due):
@@ -4468,7 +4490,7 @@ def serve(workspace: Workspace):
         checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
         last_checkpoint = 0
-        last_full_scan = -math.inf
+        scope = _ScanScope()
         last_report = 0
         live = False
         while True:
@@ -4486,14 +4508,10 @@ def serve(workspace: Workspace):
                 changed = workspace.archive_local_changes(fingerprints)
                 saves.tick(changed, time.monotonic(), workspace.unread_files(changed, fingerprints))
                 workspace.deliver_deferred()
-                # Changed and unfinished files are scanned every tick. Looking at every script takes 0.3 s on a
-                # large game, so everything is scanned seldom, and only while Studio is connected.
-                if live and full_scan_due(time.monotonic(), last_full_scan, watch.active):
+                only = scope.next(workspace, changed, time.monotonic(), watch.active) if live else changed
+                if only is None:
                     workspace.quiet_scan = None  # the next look goes over every file too
-                    settling = workspace.auto_sync()
-                    last_full_scan = time.monotonic()
-                else:
-                    settling = workspace.auto_sync(only=changed)
+                settling = workspace.auto_sync(only=only)
                 if report_due(time.monotonic(), last_report, changed, saves.due()):
                     workspace.write_sync_status()
                     last_report = time.monotonic()
@@ -4509,7 +4527,7 @@ def serve(workspace: Workspace):
             except Exception as error:
                 print("Maintenance: " + str(error), file=sys.stderr, flush=True)
             if not live:
-                last_full_scan = -math.inf  # full scan as soon as Studio reconnects
+                scope.forget()  # full scan as soon as Studio reconnects
             now = time.monotonic()
             earliest_scan = now + scan_pause(now - started)
             tick = 1 if watch.active else UNWATCHED_TICK_SECONDS

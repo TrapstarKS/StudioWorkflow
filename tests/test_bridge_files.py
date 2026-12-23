@@ -475,6 +475,18 @@ class Watched(FilesCase):
         self.assertTrue([plan for plan in plans if "operations_state" in plan], plans)
         self.assertNotIn("SCAN operations", plans)
 
+    def test_a_blocked_edit_goes_when_studio_takes_its_change_back(self):
+        self.post("/changes", scripts=[self.record("local theirs = 1\n", FIRST)])
+        self.file(FIRST).write_bytes(b"local mine = 1\n")
+        with self.ws.connect() as connection:  # both sides changed since this text
+            connection.execute("UPDATE file_bases SET source=? WHERE path=?", (self.sources[FIRST], FIRST))
+        self.ws.auto_sync(only={("main", FIRST)})
+        self.assertEqual(self.ws.blocked_files(), {("main", FIRST)})
+        self.post("/changes", scripts=[self.record(self.sources[FIRST], FIRST)])
+        self.ws.auto_sync(now=time.time() + 60, only=self.ws.blocked_files())
+        self.assertEqual([job["source"] for job in self.post("/heartbeat")["operations"]], ["local mine = 1\n"])
+        self.assertEqual(self.ws.blocked_files(), set())
+
     def test_a_caller_that_forgets_the_files_has_them_read_again(self):
         self.assertEqual(self.scan(), set())
         self.assertIsNotNone(self.ws.quiet_scan)
@@ -504,9 +516,16 @@ class Report(unittest.TestCase):
         self.assertTrue(bridge.report_due(100, 97, {1}, 100.3))
 
     def test_everything_is_looked_at_seldom_while_the_watch_names_each_change(self):
+        workspace = Mock(**{"blocked_files.return_value": {"stuck"}})
         for watching, seconds in ((False, 30), (True, 120)):
-            self.assertFalse(bridge.full_scan_due(500 + seconds - 1, 500, watching))
-            self.assertTrue(bridge.full_scan_due(500 + seconds, 500, watching))
+            scope = bridge._ScanScope()
+            looks = {now: scope.next(workspace, {"saved"}, now, watching) for now in range(500, 500 + seconds + 1)}
+            self.assertEqual([now - 500 for now, look in looks.items() if look is None], [0, seconds])
+            self.assertEqual([now - 500 for now, look in looks.items() if look == {"saved", "stuck"}],
+                             [30, 60, 90] if watching else [])
+            self.assertEqual(looks[501], {"saved"})
+            scope.forget()
+            self.assertIsNone(scope.next(workspace, set(), 501 + seconds, watching))
 
 
 class IdleReport(FilesCase):
