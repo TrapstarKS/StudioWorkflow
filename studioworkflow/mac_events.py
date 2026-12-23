@@ -96,6 +96,7 @@ def watch(folders, wake, stopped, *, settle=0.02, poll=1.0):
                 if stream:
                     stream.close()
                 stream, watched = Stream(present, changed.set) if present else None, present
+                changed.set()  # nobody was told about what was written before this stream
             if changed.wait(poll):
                 # Editors truncate and then write: let the second half land before the scan reads it.
                 stopped.wait(settle)

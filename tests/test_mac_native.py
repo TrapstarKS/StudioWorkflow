@@ -158,14 +158,12 @@ class Files(NativeCase):
         thread = threading.Thread(target=mac_events.watch, args=([str(root / "Files")], wake, stopped), daemon=True)
         thread.start()
         self.addCleanup(stopped.set)
-        time.sleep(0.5)
+        self.assertTrue(wake.wait(30), "the stream did not start")
+        time.sleep(0.5)  # the folders created above can still be reported
         wake.clear()
-        for attempt in range(30):  # a busy Mac can start the stream after the first save
-            started = time.monotonic()
-            (root / "Files/ServerScriptService/Main.server.luau").write_text(f"return {attempt}\n")
-            if wake.wait(1):
-                break
-        self.assertTrue(wake.is_set(), "no notice for a saved file")
+        started = time.monotonic()
+        (root / "Files/ServerScriptService/Main.server.luau").write_text("return 1\n")
+        self.assertTrue(wake.wait(30), "no notice for a saved file")
         print(f"FSEvents notice: {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
         stopped.set()
         thread.join(30)
