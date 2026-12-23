@@ -282,20 +282,59 @@ def login_service(check, folder):
 
 
 def pixels(path):
-    """(width, height, distinct byte values) of a PNG, to tell a picture from an empty frame."""
+    """(width, height, color) of a PNG with 8 bits per channel. color(x, y) is the mean of 9 x 9 pixels, 0 to 1 across."""
     data = path.read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise RuntimeError("the picture is not a PNG")
-    offset, body, size = 8, b"", None
+    offset, body, header = 8, b"", None
     while offset < len(data):
         length, kind = struct.unpack_from(">I4s", data, offset)
         chunk = data[offset + 8:offset + 8 + length]
         if kind == b"IHDR":
-            size = struct.unpack_from(">II", chunk)
+            header = struct.unpack(">IIBBBBB", chunk)
         elif kind == b"IDAT":
             body += chunk
         offset += length + 12
-    return (*size, len(set(zlib.decompress(body))))
+    width, height, depth, layout, *_, interlaced = header
+    step = {2: 3, 6: 4}.get(layout)
+    if depth != 8 or step is None or interlaced:
+        raise RuntimeError(f"a PNG of another kind: {header}")
+    raw, stride, rows = zlib.decompress(body), width * step, []
+    above = bytes(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        kind, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        if kind == 2:
+            line = bytearray((value + up) & 255 for value, up in zip(line, above))
+        elif kind:
+            for i in range(stride):
+                left, corner = (line[i - step], above[i - step]) if i >= step else (0, 0)
+                if kind == 1:
+                    guess = left
+                elif kind == 3:
+                    guess = (left + above[i]) // 2
+                else:
+                    guess = min((left, above[i], corner), key=lambda value: abs(left + above[i] - corner - value))
+                line[i] = (line[i] + guess) & 255
+        above = bytes(line)
+        rows.append(above)
+
+    def color(x, y):
+        x, y = round(x * width), round(y * height)
+        near = [rows[row][column * step:column * step + 3] for row in range(y - 4, y + 5) for column in range(x - 4, x + 5)]
+        return tuple(sum(pixel[i] for pixel in near) // len(near) for i in range(3))
+
+    return width, height, color
+
+
+def missing(color):
+    """What the picture of the sample place does not show where it has to be."""
+    red, ball, floor = color(0.41, 0.46), color(0.61, 0.43), color(0.16, 0.83)
+    return [name for name, shown in (
+        ("the red block", red[0] > 1.5 * max(red[1:])),
+        ("the blue ball", ball[2] > 3 * ball[0]),
+        ("the gray floor", max(floor) - min(floor) < 30),
+    ) if not shown]
 
 
 def sample(check, folder):
@@ -361,10 +400,10 @@ def play(check, folder, picture=True):
     kept = check.options.output.with_suffix(".png")  # somebody has to look at it: colors do not tell a right picture
     kept.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(shots[0]["path"], kept)
-    width, height, colors = pixels(kept)
-    if colors < 4:
-        raise RuntimeError("the picture has a single color")
-    return {"seconds": round(time.monotonic() - begun, 1), "picture": [width, height], "distinct_values": colors}
+    width, height, color = pixels(kept)
+    if missing(color):
+        raise RuntimeError("the picture does not show " + ", ".join(missing(color)))
+    return {"seconds": round(time.monotonic() - begun, 1), "picture": [width, height]}
 
 
 def studio_cycle(check, workspace, place):

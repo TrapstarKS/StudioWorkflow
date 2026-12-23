@@ -220,15 +220,36 @@ class StagesTest(unittest.TestCase):
                 self.assertEqual(int(mac_check.main([*options, "--output", str(output)])), code)
                 self.assertIs(json.loads(output.read_text(encoding="utf-8"))["ok"], not code)
 
-    def test_the_picture_of_the_play_stays_beside_the_report(self):
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    def picture(self, path, *parts):
+        """A PNG of 100 x 60 with a sky and the named parts of the sample place, one kind of filter after another."""
         def chunk(kind, data):
             return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-        shot, log = folder / "shot.png", folder / "log.txt"
-        rows = b"".join(b"\0" + bytes((row, 90, 200)) * 4 for row in range(4))
-        shot.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+        def color(x, y):
+            for name, (left, right, top, bottom), shown in (("block", (34, 48, 20, 35), (190, 30, 20)),
+                                                           ("ball", (54, 68, 19, 33), (20, 110, 210)),
+                                                           ("floor", (0, 100, 36, 60), (120, 122, 125))):
+                if name in parts and left <= x < right and top <= y < bottom:
+                    return shown
+            return 120 + x % 7, 190 + y % 5, 215
+
+        rows, above = b"", bytes(400)
+        for y in range(60):
+            line, kind = b"".join(bytes((*color(x, y), 255)) for x in range(100)), y % 5
+            coded = bytearray()
+            for i, value in enumerate(line):
+                left, corner = (line[i - 4], above[i - 4]) if i >= 4 else (0, 0)
+                guess = left + above[i] - corner
+                paeth = min((left, above[i], corner), key=lambda near: abs(guess - near))
+                coded.append((value - (0, left, above[i], (left + above[i]) // 2, paeth)[kind]) & 255)
+            rows, above = rows + bytes((kind,)) + coded, line
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 100, 60, 8, 6, 0, 0, 0))
                          + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        return path
+
+    def test_the_picture_of_the_play_has_to_show_the_place_and_stays_beside_the_report(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shot, log = self.picture(folder / "shot.png", "block", "ball", "floor"), folder / "log.txt"
         log.write_text("mac-check 42\n", encoding="utf-8")
         report = {"ok": True, "log": str(log), "visual": {"captures": [{"path": str(shot)}]}}
         check = SimpleNamespace(options=SimpleNamespace(output=folder / "new/check.json"),
@@ -243,9 +264,15 @@ class StagesTest(unittest.TestCase):
                     self.assertRaisesRegex(mac_check.Skipped, "no Metal device"):
                 mac_check.play(check, folder)
             metal.return_value = True
-            self.assertEqual(mac_check.play(check, folder)["picture"], [4, 4])
-        self.assertIn("capture", check.workflow.call_args.args[-1])
-        self.assertEqual((folder / "new/check.png").read_bytes(), shot.read_bytes())
+            self.assertEqual(mac_check.play(check, folder)["picture"], [100, 60])
+            self.assertIn("capture", check.workflow.call_args.args[-1])
+            self.assertEqual((folder / "new/check.png").read_bytes(), shot.read_bytes())
+            for parts, lost in ((("ball", "floor"), "the red block"), (("block", "ball"), "the gray floor"),
+                                ((), "the red block, the blue ball, the gray floor")):
+                self.picture(shot, *parts)
+                with self.assertRaisesRegex(RuntimeError, f"does not show {lost}$"):
+                    mac_check.play(check, folder)
+            self.assertEqual((folder / "new/check.png").read_bytes(), shot.read_bytes())  # the bad one is kept too
 
     def test_the_check_tells_why_each_native_test_failed(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
