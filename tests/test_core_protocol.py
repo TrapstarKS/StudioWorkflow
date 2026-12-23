@@ -194,7 +194,7 @@ class URLContracts:
 class PythonContracts(URLContracts, unittest.TestCase):
     def start_bridge(self):
         server = make_server(self.workspace)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
