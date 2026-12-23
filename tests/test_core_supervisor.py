@@ -782,7 +782,7 @@ class Daemon(Fixture):
                         child.kill()
                         child.wait()
 
-    def stop(self, ws, timeout=9):
+    def stop(self, ws, timeout=30):
         supervisor.request_stop(ws.state / "supervisor.stop", ws.config["installation_id"])
         end = time.monotonic() + timeout
         while installation._supervisor_running(ws) and time.monotonic() < end:

@@ -39,7 +39,9 @@ class PrebuiltTest(unittest.TestCase):
         self.clock = self.enterContext(mock.patch.object(prebuilt, "time")).monotonic
         self.clock.return_value = 1000
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError("unexpected process")))
-        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        # Without SYSTEMROOT the OpenSSL of Python 3.14 has no random numbers on Windows.
+        kept = {name: value for name, value in os.environ.items() if name.upper() == "SYSTEMROOT"}
+        self.enterContext(mock.patch.dict(os.environ, kept, clear=True))
         self.enterContext(mock.patch.object(sys, "prefix", str(self.root / ".venv")))
         self.enterContext(mock.patch.object(prebuilt, "__version__", "1.1.0"))
         self.host = self.enterContext(mock.patch.object(prebuilt, "host_target", return_value="windows-x64"))

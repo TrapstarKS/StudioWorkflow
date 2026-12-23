@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 import impact
 
@@ -262,8 +263,10 @@ class RunTest(unittest.TestCase):
                 def test_none(self):
                     self.assertEqual([name for name in os.environ if name.startswith("STUDIOWORKFLOW_")], [])
             """)
-        os.environ["STUDIOWORKFLOW_FFMPEG"] = "C:/machine/ffmpeg.exe"
-        self.addCleanup(os.environ.pop, "STUDIOWORKFLOW_FFMPEG", None)
+        # run.py hands over STUDIOWORKFLOW_TEST_*, and whoever runs this suite may have set some.
+        clean = {name: value for name, value in os.environ.items() if not name.startswith("STUDIOWORKFLOW_")}
+        self.enterContext(mock.patch.dict(os.environ, {**clean, "STUDIOWORKFLOW_FFMPEG": "C:/machine/ffmpeg.exe"},
+                                          clear=True))
         self.assertEqual(self.run_tests()[0], {"Settings.test_none": "passed"})
 
 

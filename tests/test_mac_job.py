@@ -103,6 +103,8 @@ class JobTest(unittest.TestCase):
                 self.assertEqual((code, re.findall(r"^\| \S+ \| (\w+) \| \d", summary, re.M)), (0, ["build", "check"]))
 
     def test_the_check_without_the_build_names_no_executable(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("STUDIOWORKFLOW_CORE", None)
         code = "import os, sys; sys.exit('STUDIOWORKFLOW_CORE' in os.environ)"
         for only, expected in (["check"], 0), (["build", "check"], 1):
             stage = Stage("check", "check", [python(code)], 30, env={"STUDIOWORKFLOW_CORE": "tools/sw_core"})

@@ -563,8 +563,17 @@ class HelperContracts(RustServer, unittest.TestCase):
         self.assertEqual(self.request("/health")[0], 200)
         self.stop_bridge()
         self.assertTrue((self.package / "exiting").exists())
+        # Windows can free the locks of a killed process a moment later. A helper left behind keeps this one for 30 s.
+        deadline = time.monotonic() + 5
         with (self.package / "exit.lock").open("r+b") as lock:
-            lock_file(lock, blocking=False)
+            while True:
+                try:
+                    lock_file(lock, blocking=False)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
 
     def test_omitted_wait_paths_are_frozen_before_truncation(self):
         (self.workspace.state / "many").touch()
