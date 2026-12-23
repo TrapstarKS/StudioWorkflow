@@ -230,46 +230,71 @@ class RustTestsTest(unittest.TestCase):
     """The harness of a crate, with answers in the words of Rust's own test runner."""
 
     def setUp(self):
-        self.names = {"lib": ["a::one", "b::two", "b::slow"], "tool": ["a::one"]}
-        self.answers = {}
+        self.names = {"lib": [f"a::t{number}" for number in range(40)] + ["b::slow"], "tool": ["a::one"]}
+        self.failing, self.crashing, self.lost = set(), set(), set()
         self.calls = []
-        self.enterContext(mock.patch.object(edit.subprocess, "run", self.child))
+        self.enterContext(mock.patch.object(edit.subprocess, "run", self.listed))
+        self.enterContext(mock.patch.object(edit.subprocess, "Popen", self.child))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
 
+    def listed(self, command, **options):
+        names = self.names[command[0]]
+        if "--ignored" in command:
+            names = [name for name in names if name == "b::slow"]
+        return mock.Mock(stdout="".join(f"{name}: test\n" for name in names))
+
     def child(self, command, *, env, **options):
-        executable, first, *rest = command
-        if first == "--list":
-            names = ["b::slow"] if "--ignored" in rest and executable == "lib" else \
-                [] if "--ignored" in rest else self.names[executable]
-            return mock.Mock(stdout="".join(f"{name}: test\n" for name in names))
+        executable, exact, threads, *tests = command
+        self.assertEqual((exact, threads), ("--exact", "--test-threads=1"))
         self.assertTrue(Path(env["TEMP"]).is_dir())
-        self.calls.append((executable, first, env["TEMP"], tuple(rest)))
-        answer = self.answers.get((executable, first), (0, b"test result: ok. 1 passed; 0 failed; 0 ignored"))
-        if isinstance(answer, Exception):
-            raise answer
-        return mock.Mock(returncode=answer[0], stdout=answer[1])
+        self.calls.append((executable, env["TEMP"], tests))
+        lines, failed = [f"running {len(tests)} tests"], []
+        for name in tests:
+            if name in self.crashing:
+                return mock.Mock(stdout=[line.encode() + b"\n" for line in lines], wait=lambda: 7)
+            failed += [name] if name in self.failing else []
+            lines.append(f"test {name} ... {'FAILED' if name in self.failing else 'ok'}")
+        if failed:
+            lines += ["", "failures:", "", "---- stdout ----", "panicked here", "", "failures:",
+                      *(f"    {name}" for name in failed)]
+        passed = len(tests) - len(failed) - len(self.lost & set(tests))
+        lines += ["", f"test result: {'FAILED' if failed else 'ok'}. {passed} passed; {len(failed)} failed; 0 ignored; "
+                      "0 measured; 9 filtered out"]
+        return mock.Mock(stdout=[line.encode() + b"\n" for line in lines], wait=lambda: 101 if failed else 0)
 
     def run_all(self):
-        return edit.run_rust_tests([("lib", "lib"), ("tool", "tool")], Path("crate"), {})
+        return edit.run_rust_tests([("lib", "lib"), ("tool", "tool")], Path("crate"), {}, jobs=2)
 
-    def test_every_test_runs_alone_and_ignored_ones_stay_out(self):
-        self.assertEqual(self.run_all(), (3, 1))
-        self.assertEqual({call[:2] for call in self.calls}, {("lib", "a::one"), ("lib", "b::two"), ("tool", "a::one")})
-        self.assertEqual(len({call[2] for call in self.calls}), 3)
-        self.assertEqual({call[3] for call in self.calls}, {("--exact", "--test-threads=1")})
-        self.assertIn("3 passed; 0 failed; 1 ignored", self.output.getvalue())
+    def test_every_test_runs_once_in_a_few_processes_and_ignored_ones_stay_out(self):
+        self.assertEqual(self.run_all(), (41, 1))
+        ran = [(executable, name) for executable, _, tests in self.calls for name in tests]
+        self.assertCountEqual(ran, [("lib", f"a::t{number}") for number in range(40)] + [("tool", "a::one")])
+        self.assertLessEqual(len(self.calls), 9)
+        self.assertEqual(len({scratch for _, scratch, _ in self.calls}), len(self.calls))
+        self.assertIn("41 passed; 0 failed; 1 ignored", self.output.getvalue())
 
-    def test_a_failure_a_limit_and_a_test_that_did_not_run_are_all_failures(self):
-        self.answers = {("lib", "a::one"): (101, b"panicked at one"),
-                        ("lib", "b::two"): edit.subprocess.TimeoutExpired("lib", 1, output=b"half"),
-                        ("tool", "a::one"): (0, b"test result: ok. 0 passed; 0 failed; 1 filtered out")}
-        with self.assertRaisesRegex(RuntimeError, "lib::a::one, lib::b::two, tool::a::one"):
+    def test_only_the_tests_that_failed_are_named(self):
+        self.failing = {"a::t3", "a::t4"}
+        with self.assertRaisesRegex(RuntimeError, "Failed Rust tests: lib::a::t3, lib::a::t4$"):
             self.run_all()
-        self.assertIn("panicked at one", self.output.getvalue())
-        self.assertIn("half\nStopped after", self.output.getvalue())
+        self.assertIn("panicked here", self.output.getvalue())
+        self.assertIn("39 passed; 2 failed", self.output.getvalue())
+
+    def test_a_crash_is_traced_to_its_test_and_the_rest_of_the_batch_still_runs(self):
+        self.crashing = {"a::t5"}
+        with self.assertRaisesRegex(RuntimeError, "Failed Rust tests: lib::a::t5$"):
+            self.run_all()
+        self.assertIn("Ended with code 7", self.output.getvalue())
+        alone = {tests[0] for _, _, tests in self.calls if len(tests) == 1}
+        batch, = (tests for _, _, tests in self.calls if "a::t5" in tests and len(tests) > 1)
+        self.assertLessEqual(set(batch), alone)
+
+    def test_a_test_missing_from_the_count_is_not_a_pass(self):
+        self.lost = {"a::t6"}
+        with self.assertRaisesRegex(RuntimeError, "Failed Rust tests: lib::a::t6$"):
+            self.run_all()
 
     def test_a_harness_without_tests_is_not_a_pass(self):
-        self.names = {"lib": [], "tool": []}
-        self.names["lib"] = ["b::slow"]
+        self.names = {"lib": ["b::slow"], "tool": []}
         with self.assertRaisesRegex(RuntimeError, "no Rust test"):
             self.run_all()

@@ -6,9 +6,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+from threading import Timer
 from time import monotonic
 import tomllib
 
@@ -20,7 +22,7 @@ from studioworkflow import binaries
 
 
 JOBS = "6"  # compiler jobs, and Rust tests at the same time
-TEST_SECONDS = 180
+TEST_SECONDS = 180  # for one process of Rust tests
 SCOPES = {
     "python": (),
     "syntax": ("luau_check",),
@@ -132,9 +134,10 @@ def compile_tests(command, env):
 
 
 def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
-    """Every test in a process and temporary folder of its own, so they can run side by side."""
+    """Every harness in a few processes side by side, each with a temporary folder of its own. Inside one the tests run
+    in order, as Cargo runs them: a process for each test costs more than most of the tests."""
     env = dict(env, CARGO_MANIFEST_DIR=str(folder))
-    waiting, ignored = [], 0
+    found, ignored = [], 0
     for target, executable in harnesses:
         def names(*options):
             listed = subprocess.run([executable, "--list", "--format", "terse", *options], cwd=folder, env=env,
@@ -143,37 +146,62 @@ def run_rust_tests(harnesses, folder, env, jobs=int(JOBS)):
 
         left_out = set(names("--ignored"))
         ignored += len(left_out)
-        waiting += [(target, executable, name) for name in names() if name not in left_out]
-    if not waiting:
+        found.append((target, executable, [name for name in names() if name not in left_out]))
+    total = sum(len(tests) for _, _, tests in found)
+    if not total:
         raise RuntimeError("Cargo built no Rust test")
+    size = min(100, -(-total // (jobs * 4)))  # a Windows command line holds 32,767 characters
+    batches = []
+    for target, executable, tests in found:
+        count = -(-len(tests) // size)
+        # Neighbours tend to cost the same, so a batch takes one test of every `count`.
+        batches += [(target, executable, tests[index::count]) for index in range(count)]
 
-    def run(job):
-        target, executable, name = job
-        start = monotonic()
+    def run(target, executable, tests):
+        """(seconds of each test, output of each failure)"""
+        times, output, last = [], [], monotonic()
         with tempfile.TemporaryDirectory(prefix="swr", ignore_cleanup_errors=True) as scratch:
-            try:
-                done = subprocess.run([executable, name, "--exact", "--test-threads=1"], cwd=folder,
-                                      env={**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)},
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      timeout=TEST_SECONDS)
-                output, passed = done.stdout, done.returncode == 0 and b"ok. 1 passed; 0 failed" in done.stdout
-            except subprocess.TimeoutExpired as error:
-                output, passed = (error.stdout or b"") + f"\nStopped after {TEST_SECONDS}s".encode(), False
-        return f"{target}::{name}", passed, monotonic() - start, output
+            process = subprocess.Popen([executable, "--exact", "--test-threads=1", *tests], cwd=folder,
+                                       env={**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)},
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            limit = Timer(TEST_SECONDS, process.kill)
+            limit.start()
+            for line in process.stdout:
+                line = line.decode("utf-8", "replace")
+                output.append(line)
+                if done := re.match(r"test (\S+)(?: - should panic)? \.\.\. ", line):
+                    times.append((monotonic() - last, f"{target}::{done[1]}"))
+                    last = monotonic()
+            code = process.wait()
+            limit.cancel()
+        text = "".join(output)
+        results = re.findall(r"(?m)^test result: \w+\. (\d+) passed; (\d+) failed; 0 ignored", text)
+        if code == 0 and results == [(str(len(tests)), "0")]:
+            return times, {}
+        failed = set(re.findall(r"(?m)^    (\S+)$", text.rpartition("\nfailures:\n")[2])) & set(tests)
+        if len(results) == 1 and failed and int(results[0][0]) + len(failed) == len(tests):
+            return times, {f"{target}::{name}": text for name in failed}
+        if len(tests) == 1:
+            return times, {f"{target}::{tests[0]}": f"{text}\nEnded with code {code}"}
+        # A crash or the time limit took the whole batch. Alone, each test says which one it was.
+        alone = [run(target, executable, [name]) for name in tests]
+        failures = {name: said for _, broken in alone for name, said in broken.items()}
+        return ([item for seconds, _ in alone for item in seconds],
+                failures or {f"{target}::{tests[0]} and {len(tests) - 1} more, only together": text})
 
-    failed, times = [], []
+    times, failures = [], {}
     with ThreadPoolExecutor(jobs) as pool:
-        for name, passed, seconds, output in pool.map(run, waiting):
-            times.append((seconds, name))
-            if not passed:
-                failed.append(name)
-                print(f"\nFAILED: {name}\n{output.decode('utf-8', 'replace')[-6000:]}", flush=True)
+        for seconds, broken in pool.map(lambda batch: run(*batch), batches):
+            times += seconds
+            failures.update(broken)
+            for name, text in broken.items():
+                print(f"\nFAILED: {name}\n{text[-6000:]}", flush=True)
     for seconds, name in sorted(times, reverse=True)[:5]:
         print(f"{seconds:7.2f}s {name}")
-    print(f"test result: {len(waiting) - len(failed)} passed; {len(failed)} failed; {ignored} ignored", flush=True)
-    if failed:
-        raise RuntimeError("Failed Rust tests: " + ", ".join(failed))
-    return len(waiting), ignored
+    print(f"test result: {total - len(failures)} passed; {len(failures)} failed; {ignored} ignored", flush=True)
+    if failures:
+        raise RuntimeError("Failed Rust tests: " + ", ".join(sorted(failures)))
+    return total, ignored
 
 
 def variables(name):

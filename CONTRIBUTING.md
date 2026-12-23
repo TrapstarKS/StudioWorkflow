@@ -118,9 +118,10 @@ during a run counts as untested. `--changed --list` only shows what changed, and
 test that fails now and then.
 
 `tests/edit_cycle.py` builds the chosen executables with `--locked --profile edit -j 6` and runs the Python
-suites that use them. `--rust-tests` adds the crate's own tests, each in a process and temporary folder of its
-own. Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the optional Rust bridge,
-`play` for headless Play, `observer` for Team Create, `tc` for both private executables and `all` when unsure.
+suites that use them. `--rust-tests` adds the crate's own tests, in a few processes side by side, each with a
+temporary folder of its own. Choose `syntax` or `query` for one public tool, `tools` for both, `core` for the
+optional Rust bridge, `play` for headless Play, `observer` for Team Create, `tc` for both private executables and
+`all` when unsure.
 GPU tests stay off. Keep a trusted `CARGO_TARGET_DIR` for this checkout (relative paths start at its root), or
 each crate's default `target`. Only the artifacts Cargo reports under `<target>/edit` reach Python, through
 absolute overrides. A missing or unexpected artifact stops the cycle.
