@@ -228,9 +228,11 @@ def stages(pythons, scratch):
         yield Stage(f"Python suite on {python}", "suite",
                     [[python, "tests/run.py", "-j", "4", "--slowest", "10",
                       "--memory", scratch / f"memory-{Path(python).name}.json"]], 1200)
+    # On GitHub a missing compiler fails, or nobody would notice that nothing was built.
+    rust = None if os.environ.get("GITHUB_ACTIONS") or shutil.which("cargo") else "Rust is not installed (rustup.rs)"
     yield Stage("Executables built, signed and checked", "build",
                 [[sys.executable, "tc/mac/build.py", tools, *(part for crate in CRATES for part in ("--crate", crate))]],
-                1500)
+                1500, skip=rust)
     yield Stage("Check for a Mac without Studio", "check",
                 [[sys.executable, "tests/mac_check.py", "--output", OUTPUT / "mac-check.json"]], 400,
                 env={"STUDIOWORKFLOW_RBX_QUERY": str(tools / "rbx_query"),
@@ -239,10 +241,11 @@ def stages(pythons, scratch):
         manifest = f"{crate}/Cargo.toml"
         env = {"CARGO_TARGET_DIR": str(ROOT / crate / "target"), "RAYON_NUM_THREADS": "1"}
         yield Stage(f"Rust tests of {crate}", "rust", [["cargo", "test", "--release", "--locked", "--no-fail-fast",
-                                                        "--manifest-path", manifest, "--", "--test-threads=1"]], 1500, env)
+                                                        "--manifest-path", manifest, "--", "--test-threads=1"]], 1500, env,
+                    skip=rust)
         yield Stage(f"Python tests of the executables of {crate}", "native", [
             ["cargo", "build", "--release", "--locked", "--manifest-path", manifest],
-            [sys.executable, "-I", "tests/check_native.py", crate]], 900, env)
+            [sys.executable, "-I", "tests/check_native.py", crate]], 900, env, skip=rust)
     yield Stage("Published package: a Play with a picture", "play",
                 [[installed, "tests/mac_check.py", "--output", OUTPUT / "mac-check-published.json"]], 400, skip=missing)
 

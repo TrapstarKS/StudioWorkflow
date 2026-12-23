@@ -102,7 +102,7 @@ class StagesTest(unittest.TestCase):
     def stages(self, found, session=True, **environment):
         with (mock.patch.object(mac_job, "published", return_value=found),
               mock.patch.object(mac_job, "login_session", return_value=session),
-              mock.patch.dict(os.environ, environment)):
+              mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", **environment})):
             return list(mac_job.stages(["python3.14", "python3.11"], Path("scratch")))
 
     def test_an_unpublished_package_leaves_the_rest_of_setup(self):
@@ -131,6 +131,13 @@ class StagesTest(unittest.TestCase):
                 self.assertEqual(["--startup" in command for command in setups], [session] * 2)
                 self.assertEqual(sum(map(callable, install.commands)), 2 if session else 0)
                 self.assertEqual("no login session" in install.name, not session)
+
+    def test_a_mac_without_rust_skips_what_it_cannot_build_but_github_does_not(self):
+        with mock.patch.object(mac_job.shutil, "which", return_value=None):
+            for github, skipped in (("", {"build", "rust", "native"}), ("true", set())):
+                stages = self.stages(("https://example.invalid/tools.zip", None), GITHUB_ACTIONS=github)
+                with self.subTest(github=github):
+                    self.assertEqual({stage.kind for stage in stages if stage.skip}, skipped)
 
     def test_doctor_may_only_miss_studio(self):
         def answer(*wrong):
