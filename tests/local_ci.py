@@ -362,4 +362,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    for output in (sys.stdout, sys.stderr):
+        output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
     sys.exit(main())

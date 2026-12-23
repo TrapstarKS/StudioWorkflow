@@ -118,6 +118,20 @@ class RunTest(unittest.TestCase):
         found = json.loads(report.read_text(encoding="utf-8"))["tests"] if report.is_file() else {}
         return {name.split(".", 1)[1]: outcome for name, (outcome, _) in found.items()}, done.stdout
 
+    def test_a_failure_is_shown_on_a_console_that_lacks_its_characters(self):
+        self.write("tests/test_crab.py", """
+            import unittest
+
+            class Crab(unittest.TestCase):
+                def test_name(self):
+                    self.fail("coração 🦀")
+            """)
+        done = subprocess.run([sys.executable, "tests/run.py", "-j", "1", "Crab"], cwd=self.root, capture_output=True,
+                              env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"}, timeout=120)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("coração \\U0001f980".encode("cp1252"), done.stdout)
+        self.assertIn(b"FAILED (failures=1", done.stdout)
+
     def test_everything_then_only_what_an_edit_can_reach(self):
         everything = {"Sums.test_add": "passed", "Sums.test_twice": "passed", "Shared.test_a": "passed",
                       "Sums.test_own_temporary_folder": "passed", "Shared.test_b": "skipped"}
