@@ -131,6 +131,10 @@ def host(check):
         from studioworkflow import mac_windows, studio
         detail["accessibility"] = mac_windows.trusted()
         detail["studio_mcp"] = studio.studio_mcp_command() is not None
+        begun = time.monotonic()
+        for _ in range(20):
+            time.sleep(0.05)
+        detail["pause_of_50_ms"] = round((time.monotonic() - begun) * 50)  # macOS may stretch it, by up to 75 ms or more
     from studioworkflow import __version__, binaries, play_video
     detail["studioworkflow"] = __version__
     detail["encoder"] = play_video.encoder_status(ROOT)["status"]
