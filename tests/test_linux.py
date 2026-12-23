@@ -44,6 +44,12 @@ class ProcessIdentityTest(unittest.TestCase):
         for invalid in (0, -1, None, "1", True, 2 ** 40):
             self.assertIsNone(linux.process_identity(invalid))
 
+    @unittest.skipIf(getattr(os, "getuid", lambda: 0)() == 0, "root reads every process")
+    def test_a_process_of_another_user_keeps_its_start_time(self):
+        name, started = linux.process_identity(1)
+        self.assertIsNone(name)
+        self.assertGreater(started, 0)
+
     def test_a_program_replaced_by_an_update_keeps_its_name(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         program = folder / "studioworkflow-tc (1)"
@@ -61,10 +67,11 @@ class ProcessIdentityTest(unittest.TestCase):
 class UnitSourceTest(unittest.TestCase):
     def test_special_characters_stay_literal(self):
         source = linux.unit_source("/home/a/Jogo 100% ação", [
-            '/home/a/my $tools/"x"/python', "-m", "studioworkflow", "--root", "/home/a/Jogo 100% $HOME ação", "run"],
+            '/home/a/d\'água $x "y"/python', "-m", "studioworkflow", "--root", "/home/a/Jogo 100% $HOME ação", "run"],
             {"PYTHONPATH": "/home/a/100% $x\\y"})
-        self.assertIn('ExecStart="/home/a/my $tools/\\"x\\"/python" "-m" "studioworkflow" "--root" '
-                      '"/home/a/Jogo 100%% $$HOME ação" "run"\n', source)
+        # systemd takes no quote in the path of the program, so the shell receives it as an argument.
+        self.assertIn('ExecStart=/bin/sh -c "exec \\"$$0\\" \\"$$@\\"" "/home/a/d\'água $$x \\"y\\"/python" '
+                      '"-m" "studioworkflow" "--root" "/home/a/Jogo 100%% $$HOME ação" "run"\n', source)
         self.assertIn("WorkingDirectory=/home/a/Jogo 100%% ação\n", source)
         self.assertIn('Environment="PYTHONPATH=/home/a/100%% $x\\\\y"\n', source)
 
@@ -88,14 +95,17 @@ class ServiceTest(unittest.TestCase):
         self.record = state / "installation.json"
         self.record.write_text(json.dumps({"root": str(root), "installation_id": "0123456789abcdef"}), encoding="utf-8")
         self.enterContext(mock.patch.object(installation.sys, "platform", "linux"))
-        self.enterContext(mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "config")}))
-        os.environ.pop("XDG_SESSION_TYPE", None)
-        self.enterContext(mock.patch.object(supervisor, "request_stop"))
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "config"),
+                                                       "XDG_DATA_HOME": str(self.home / "data")}))
+        for name in ("XDG_SESSION_TYPE", "XDG_RUNTIME_DIR"):
+            os.environ.pop(name, None)
+        self.stop = self.enterContext(mock.patch.object(supervisor, "request_stop"))
         self.enterContext(mock.patch.object(linux.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"))
         self.enterContext(mock.patch.object(linux.os, "getuid", return_value=1000, create=True))
         self.run = self.enterContext(mock.patch.object(linux.subprocess, "run", side_effect=self.system))
         self.lingering, self.may_linger, self.failing = False, True, None
         self.unit = self.home / "config/systemd/user/studioworkflow-0123456789abcdef.service"
+        self.mark = self.home / "data/studioworkflow/linger-enabled"
 
     def system(self, command, **options):
         if command[0] == "loginctl":
@@ -103,6 +113,7 @@ class ServiceTest(unittest.TestCase):
                 self.lingering = command[-1] == "enable-linger"
             return SimpleNamespace(returncode=0, stdout="yes\n" if self.lingering else "no\n", stderr="")
         self.assertEqual(command[:2], ["systemctl", "--user"])
+        self.assertEqual(options["env"]["XDG_RUNTIME_DIR"], "/run/user/1000")
         return SimpleNamespace(returncode=int(command[2] == self.failing), stdout="", stderr="no such unit")
 
     def actions(self):
@@ -112,13 +123,14 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(installation.install_startup(self.workspace), self.unit)
         self.assertEqual(self.actions(), ["daemon-reload", "enable", "restart"])
         self.assertTrue(self.lingering)
-        self.assertTrue(json.loads(self.record.read_text(encoding="utf-8"))["startup_linger"])
+        self.assertTrue(self.mark.exists())
+        self.stop.assert_not_called()
         self.assertTrue(installation.startup_status(self.workspace)["configured"])
         self.assertIsNone(linux.service_note())
         installation.remove_startup(self.workspace)
         self.assertFalse(self.unit.exists())
         self.assertIn("disable", self.actions())
-        self.assertFalse(self.lingering)
+        self.assertFalse(self.lingering or self.mark.exists())
         self.assertEqual({key for key in json.loads(self.record.read_text(encoding="utf-8")) if "startup" in key}, set())
 
     def test_uninstall_keeps_lingering_the_user_already_had_or_another_service_needs(self):
@@ -134,18 +146,44 @@ class ServiceTest(unittest.TestCase):
         installation.remove_startup(self.workspace)
         self.assertTrue(self.lingering)
 
+    def test_lingering_lasts_until_the_last_game_is_removed(self):
+        installation.install_startup(self.workspace)
+        other = self.unit.with_name("studioworkflow-fedcba9876543210.service")
+        other.write_text("", encoding="utf-8")
+        installation.remove_startup(self.workspace)
+        self.assertTrue(self.lingering and self.mark.exists())
+        linux.deactivate(other)
+        self.assertFalse(self.lingering or self.mark.exists())
+
+    def test_a_bridge_already_running_stops_before_the_service_starts(self):
+        running = [True, True, False]
+        with mock.patch.object(installation, "_supervisor_running", side_effect=lambda _: running.pop(0)):
+            installation.install_startup(self.workspace)
+        self.stop.assert_called_once_with(self.workspace.state / "supervisor.stop", "0123456789abcdef")
+        self.assertEqual((running, self.actions()), ([], ["daemon-reload", "enable", "restart"]))
+
+    def test_a_linked_configuration_folder_is_followed(self):
+        (self.home / "dotfiles").mkdir()
+        try:
+            (self.home / "config").symlink_to(self.home / "dotfiles", target_is_directory=True)
+        except OSError:
+            self.skipTest("this account cannot create links")
+        unit = installation.install_startup(self.workspace)
+        self.assertEqual(unit, self.home / "dotfiles/systemd/user" / self.unit.name)
+
     def test_a_service_that_does_not_start_leaves_no_file(self):
         before = self.record.read_bytes()
         self.failing = "restart"
         with self.assertRaisesRegex(ValueError, "restart failed: no such unit"):
             installation.install_startup(self.workspace)
         self.assertFalse(self.unit.exists())
+        self.assertEqual(self.actions(), ["daemon-reload", "enable", "restart", "disable"])
         self.assertEqual(self.record.read_bytes(), before)
 
     def test_without_permission_to_linger_the_note_names_the_command(self):
         self.may_linger = False
         installation.install_startup(self.workspace)
-        self.assertNotIn("startup_linger", json.loads(self.record.read_text(encoding="utf-8")))
+        self.assertFalse(self.mark.exists())
         self.assertIn("loginctl enable-linger", linux.service_note())
 
 

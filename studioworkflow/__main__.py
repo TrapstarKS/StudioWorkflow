@@ -553,6 +553,7 @@ def initialize(args):
     from .config import read_config
     from . import linux
     from .installation import _start_direct as start_direct, configure, install_startup, parse_places
+    from .playtest import play_binary
 
     if not shutil.which("git"):
         raise ValueError("Install Git before setup; it is required for conflict merges and checkpoints")
@@ -607,8 +608,12 @@ def initialize(args):
         result["next"] = "Start or restart studioworkflow run, reopen Studio, then run doctor"
     if sys.platform == "linux":
         result.update(restart_studio_required=False, studio=linux.NO_STUDIO, next=(
-            "Connect the MCP server, then use play_test on a place file" if args.startup
+            "Connect the MCP server" if args.startup
             else "Start or restart studioworkflow run, or connect the MCP server"))
+        try:
+            play_binary()
+        except (OSError, RuntimeError, ValueError) as error:
+            result["play_test"] = str(error)
         if problem := linux.vulkan_problem():
             result["pictures"] = problem
     return result

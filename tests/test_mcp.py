@@ -414,7 +414,9 @@ class ToolAnswerTests(unittest.TestCase):
         self.assertEqual((described[0]["name"], described[0]["arguments"], len(described[0]["description"])),
                          ("run_code", ["code"], 300))
         game.studio_tools.return_value = []
-        self.assertIn("not running", mcp.tool_studio_tools(game, {"names_only": True})["note"])
+        for absent, note in ((None, "not running"), ("no Linux version", "no Linux version")):
+            with mock.patch.object(mcp, "studio_absent", return_value=absent):
+                self.assertIn(note, mcp.tool_studio_tools(game, {"names_only": True})["note"])
 
     def test_descriptions_say_what_the_feedback_found_missing(self):
         described = {tool["name"]: tool for tool in mcp.describe()}

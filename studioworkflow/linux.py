@@ -23,8 +23,11 @@ def process_identity(pid):
         stamp = _start_stamp(pid)
         if stamp is None:
             return None
-        # An update replaces the file of a running program, and the kernel then marks its link.
-        name = os.path.basename(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)"))
+        try:
+            # An update replaces the file of a running program, and the kernel then marks its link.
+            name = os.path.basename(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)"))
+        except PermissionError:  # Another user's process. Its start time still tells a reused PID.
+            name = None
         # The PID can change owners between the two reads.
         return (name or None, stamp) if _start_stamp(pid) == stamp else (None, None)
     except (FileNotFoundError, ProcessLookupError):
@@ -54,7 +57,8 @@ def data_directory():
 def unit_path(identity):
     configured = os.environ.get("XDG_CONFIG_HOME", "")
     base = Path(configured) if os.path.isabs(configured) else Path.home() / ".config"
-    return base / "systemd/user" / f"studioworkflow-{identity}.service"
+    # The home or its .config can be a link.
+    return (base / "systemd/user").resolve() / f"studioworkflow-{identity}.service"
 
 
 def _quoted(value, *, command=True):
@@ -66,10 +70,9 @@ def _quoted(value, *, command=True):
 
 
 def unit_source(root, arguments, environment):
-    executable, *rest = arguments
     lines = ["[Unit]", "Description=StudioWorkflow bridge", "", "[Service]",
-             # systemd does not expand variables in the path of the program itself.
-             "ExecStart=" + " ".join([_quoted(executable, command=False), *map(_quoted, rest)]),
+             # systemd refuses quotes and backslashes in the path of the program itself, and a folder can have them.
+             "ExecStart=/bin/sh -c " + " ".join(map(_quoted, ['exec "$0" "$@"', *arguments])),
              "WorkingDirectory=" + str(root).replace("%", "%%"),
              *("Environment=" + _quoted(f"{name}={value}", command=False) for name, value in environment.items()),
              # The supervisor exits with 0 when `stop` asks it to.
@@ -78,8 +81,10 @@ def unit_source(root, arguments, environment):
 
 
 def _systemctl(*arguments, check=True):
+    # An MCP client can start the server without the variable that leads to the user's service manager.
+    environment = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", **os.environ}
     return subprocess.run(["systemctl", "--user", *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          timeout=30, check=check)
+                          timeout=30, check=check, env=environment)
 
 
 def service_available():
@@ -106,11 +111,13 @@ def _linger(action=None):
     return {"yes": True, "no": False}.get(value)
 
 
-def activate(path):
-    """Start the service now and at login."""
+def activate(path, *, fresh):
+    """Start the service now and at login. A `fresh` one that fails leaves nothing enabled."""
     for arguments in (("daemon-reload",), ("enable", path.name), ("restart", path.name)):
         done = _systemctl(*arguments, check=False)
         if done.returncode:
+            if fresh:
+                _systemctl("disable", "--now", path.name, check=False)
             raise ValueError(f"systemctl --user {arguments[0]} failed: {done.stderr.strip()[-300:]}")
 
 
@@ -119,12 +126,18 @@ def _terminal_only():
     return os.environ.get("XDG_SESSION_TYPE") not in ("x11", "wayland")
 
 
+def _linger_mark():
+    return data_directory() / "linger-enabled"
+
+
 def outlive_logout():
-    """Keep the service after a terminal-only session ends. True when this call turned that on for the user."""
-    return _terminal_only() and _linger() is False and _linger("enable") is True
+    """Keep the service after a terminal-only session ends. The mark lets the last uninstall undo only this."""
+    if _terminal_only() and _linger() is False and _linger("enable") is True:
+        _linger_mark().parent.mkdir(parents=True, exist_ok=True)
+        _linger_mark().touch()
 
 
-def deactivate(path, *, linger):
+def deactivate(path):
     if service_available():
         _systemctl("disable", "--now", path.name, check=False)
     else:
@@ -132,9 +145,11 @@ def deactivate(path, *, linger):
     path.unlink(missing_ok=True)
     if service_available():
         _systemctl("daemon-reload", check=False)
-    # Another service of this user may have come to depend on it.
-    if linger and not any((path.parent / "default.target.wants").glob("*")):
-        _linger("disable")
+    if _linger_mark().exists() and not any(path.parent.glob("studioworkflow-*.service")):
+        # Another service of this user may have come to depend on it.
+        if not any((path.parent / "default.target.wants").glob("*")):
+            _linger("disable")
+        _linger_mark().unlink()
 
 
 def service_note():

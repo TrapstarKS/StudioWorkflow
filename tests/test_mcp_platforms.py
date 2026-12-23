@@ -245,8 +245,10 @@ class StudioProxyTests(WorkspaceTest):
 
     def test_discovery_and_permissions_give_recovery_for_both_platforms(self):
         self.discover.return_value = None
-        with self.assertRaisesRegex(mcp.ToolError, "Windows.*macOS"):
-            self.game.studio_tools()
+        for absent, message in ((None, "Windows.*macOS"), ("no Linux version", "no Linux version")):
+            with mock.patch.object(mcp, "studio_absent", return_value=absent), \
+                    self.assertRaisesRegex(mcp.ToolError, message):
+                self.game.studio_tools()
         self.launch.assert_not_called()
         self.discover.return_value = ["launcher"]
         self.launch.side_effect = PermissionError()

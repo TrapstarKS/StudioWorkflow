@@ -787,16 +787,16 @@ def install_startup(workspace, *, before_launch=None, after_launch=None):
                     time.sleep(0.2)
             subprocess.run(["launchctl", "bootstrap", domain, str(destination)], check=True)
         elif sys.platform == "linux":
-            linux.activate(destination)
+            if not before_launch:
+                _stop_supervisor(workspace)
+            linux.activate(destination, fresh=expected[destination] is None)
         else:
             subprocess.run(["wscript.exe", "//B", str(destination)], check=True, timeout=10)
         if after_launch:
             after_launch()
     _write_transaction(changes, after=activate, expected=expected)
-    if sys.platform == "linux" and linux.outlive_logout():
-        # remove_startup undoes only what this installation turned on.
-        record = dict(_read_record(workspace), startup_linger=True)
-        atomic_write(workspace.state / "installation.json", json.dumps(record, indent=2) + "\n")
+    if sys.platform == "linux":
+        linux.outlive_logout()
     return destination
 
 
@@ -817,9 +817,9 @@ def remove_startup(workspace):
         if subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0:
             subprocess.run(["launchctl", "bootout", service], check=True)
     elif sys.platform == "linux":
-        linux.deactivate(destination, linger=record.get("startup_linger") is True)
+        linux.deactivate(destination)
     destination.unlink(missing_ok=True)
-    for name in ("startup", "startup_platform", "startup_sha256", "startup_linger"):
+    for name in ("startup", "startup_platform", "startup_sha256"):
         record.pop(name, None)
     atomic_write(workspace.state / "installation.json", json.dumps(record, indent=2) + "\n")
 
@@ -1080,6 +1080,19 @@ def _supervisor_running(workspace):
         except BlockingIOError:
             return True
     return False
+
+
+def _stop_supervisor(workspace, timeout=50):
+    """A service that finds another supervisor running exits at once and stays stopped."""
+    from .supervisor import request_stop
+    if not _supervisor_running(workspace):
+        return
+    request_stop(workspace.state / "supervisor.stop", workspace.config["installation_id"])
+    deadline = time.monotonic() + timeout
+    while _supervisor_running(workspace):
+        if time.monotonic() >= deadline:
+            raise ValueError("The running bridge did not stop. Run studioworkflow stop, then init --startup again")
+        time.sleep(0.2)
 
 
 def _start_direct(workspace):

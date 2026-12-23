@@ -276,7 +276,7 @@ class Game:
             if CALLS.gave_up():
                 raise ToolError("StudioMCP request cancelled")
             if not command:
-                raise ToolError(f"Cannot find StudioMCP. {recovery}")
+                raise ToolError(studio_absent() or f"Cannot find StudioMCP. {recovery}")
             proxy = StudioMCP(command, timeout=120)
             CALLS.on_give_up(proxy.close)
             self._studio = proxy.__enter__()
@@ -577,8 +577,9 @@ def tool_setup(target, a):
         result["team_create_observer"] = "ready"
     except ToolError as error:
         result["team_create_observer"] = str(error)
-    result["next"] = ("Call status, then connect to work without Studio. If Roblox Studio is running, restart it once so "
-                      "the StudioWorkflow plugin loads (it syncs while Studio has the place open).")
+    if not studio_absent():
+        result["next"] = ("Call status, then connect to work without Studio. If Roblox Studio is running, restart it once "
+                          "so the StudioWorkflow plugin loads (it syncs while Studio has the place open).")
     return result
 
 
@@ -1125,6 +1126,8 @@ def pause(delays, deadline, spent=0.0):
 
 
 def observer_binary():
+    if studio_absent():  # The observer signs in with the session that Studio keeps on the same computer.
+        raise ToolError(f"The Team Create observer needs Studio signed in on this computer. {studio_absent()}")
     try:
         return binaries.cargo_binary("studioworkflow-tc", REPOSITORY, shutil.which)
     except RuntimeError as error:
