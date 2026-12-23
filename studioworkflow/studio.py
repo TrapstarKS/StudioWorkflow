@@ -1391,7 +1391,7 @@ def _observer_started(record, port):
     if sys.platform == "darwin":
         from .mac_process import process_identity
         name, created = process_identity(pid) or (None, None)
-        if name == record.get("exe") == "studioworkflow-tc":
+        if name == record.get("exe") == "studioworkflow-tc" and bridge_ports._owner(port).get("pid") == pid:
             return created
     return None
 
