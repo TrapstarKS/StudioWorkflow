@@ -56,7 +56,7 @@ MAX_BODY = 768 * 1024
 REFUSED_BODY_SECONDS = 1.0  # time a refused request gets to send the body it announced
 OPERATION_CHUNK_CHARACTERS = 32000
 MAINTENANCE_BATCH_SIZE = 16
-INHERITED_BATCH = 100
+INHERITED_BATCH = 40  # files per scan, ten times that while no Studio waits for a save
 REQUIRE_SCAN_CHARACTERS = 2_000_000  # a larger source is not searched for requires
 SNAPSHOT_WRITERS = 8
 OPERATION_TIMEOUT_SECONDS = 30
@@ -4296,7 +4296,8 @@ def serve(workspace: Workspace):
                 continue
             settling = None
             try:
-                workspace.verify_inherited()
+                if saves.due() == math.inf:
+                    workspace.verify_inherited(INHERITED_BATCH if live else 10 * INHERITED_BATCH)
                 changed = workspace.archive_local_changes(fingerprints)
                 saves.tick(changed, time.monotonic(), workspace.unread_files(changed, fingerprints))
                 workspace.deliver_deferred()
