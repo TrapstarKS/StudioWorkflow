@@ -191,6 +191,23 @@ class StagesTest(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY names a file that does not exist"):
             mac_check.tool("rbx_query")
 
+    def test_the_check_tells_why_each_native_test_failed(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "tests").mkdir()
+        (folder / "tests/broken.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_a(self): self.assertEqual('launchd', 'systemd')\n"
+            "    def test_b(self): open('no-such-file')\n    def test_c(self): pass\n", encoding="utf-8")
+        (folder / "tests/unreadable.py").write_text("import no_such_module\n", encoding="utf-8")
+        check = SimpleNamespace(left=lambda: 60)
+        with mock.patch.object(mac_check, "ROOT", folder):
+            with self.assertRaises(RuntimeError) as caught:
+                mac_check.unit_tests(check, "broken")
+            for part in ("Ran 3 tests", "test_a (", "'launchd' != 'systemd'", "test_b (", "no-such-file"):
+                self.assertIn(part, str(caught.exception))
+            with self.assertRaisesRegex(RuntimeError, "no_such_module"):
+                mac_check.unit_tests(check, "unreadable")
+
     def test_only_a_missing_file_means_that_the_package_is_not_published(self):
         from studioworkflow import __version__, prebuilt
         release = SimpleNamespace(url="https://example.invalid/tools.zip")
