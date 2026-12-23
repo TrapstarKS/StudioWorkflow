@@ -253,6 +253,10 @@ def _opening_session(workspace, place):
 def open_place(workspace, place, *, progress=None):
     """A launch hint can block a duplicate open. It cannot authorize a save or close."""
     place_id = workspace.config["places"][place]["place_id"]
+    if platform.system() == "Linux":
+        from .linux import NO_STUDIO
+        return {"place": place, "place_id": place_id, "state": "failed", "code": "studio_unavailable", "phase": "open",
+                "message": NO_STUDIO, "retryable": False, "action": "Use play_test, or Studio on another computer."}
     try:
         studio_lifecycle.phase(workspace, place, "locating_studio")
         owner = _opening_session(workspace, place)

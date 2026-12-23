@@ -4020,6 +4020,14 @@ def require_studio(proxy, game):
         raise ToolError("StudioMCP disconnected. Check Studio and refresh studio_tools before trying again.")
 
 
+def studio_absent():
+    """Why no Studio can open here, or None where one could."""
+    if sys.platform != "linux":
+        return None
+    from . import linux
+    return linux.NO_STUDIO
+
+
 def tool_studio_tools(game, a):
     with mcp_route.studio_turn(game):
         tools = game.studio_tools(refresh=True)
@@ -4031,7 +4039,8 @@ def tool_studio_tools(game, a):
                 return {"tools": [tool]}
         raise ToolError("Studio does not advertise this tool. Refresh studio_tools with names_only.")
     if not tools:
-        return {"tools": [], "note": "Studio is not running or not connected to StudioMCP. Use studio(action=open) first."}
+        return {"tools": [], "note": studio_absent() or
+                "Studio is not running or not connected to StudioMCP. Use studio(action=open) first."}
     if a.get("names_only"):
         return {"tools": [t["name"] for t in tools]}
     return {"tools": [{"name": t["name"], "description": (t.get("description") or "")[:300],
@@ -4386,7 +4395,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
         if name in tools:
             break
     else:
-        raise ToolError(f"Studio has no tool {name!r}. Available: {', '.join(tools) or 'none (open Studio first)'}")
+        raise ToolError(not tools and studio_absent() or
+                        f"Studio has no tool {name!r}. Available: {', '.join(tools) or 'none (open Studio first)'}")
     properties, required = studio_session.schema(tools[name])
     plugin_action = studio_session.policy(tools[name])
     selectors = studio_session.MODEL_FIELDS & arguments.keys()
