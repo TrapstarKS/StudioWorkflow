@@ -22,7 +22,7 @@ class HttpWakeupFallbackTest(unittest.TestCase):
         test_workflow.WorkflowTest.setUp(self)
         self.snapshot()
         self.server = make_server(self.workspace)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_server)
         self.address = self.server.server_address

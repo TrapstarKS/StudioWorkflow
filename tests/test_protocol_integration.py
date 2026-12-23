@@ -27,7 +27,7 @@ class ProtocolIntegrationTest(unittest.TestCase):
         self.workspace = Workspace(self.root)
         self.workspace.config["port"] = 0
         self.server = make_server(self.workspace)
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)

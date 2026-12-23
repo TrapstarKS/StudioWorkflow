@@ -95,7 +95,7 @@ class ConsoleTest(unittest.TestCase):
     def test_http_endpoint_needs_the_key(self):
         server = make_server(self.workspace)
         self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
@@ -112,7 +112,7 @@ class ConsoleTest(unittest.TestCase):
     def served(self):
         server = make_server(self.workspace)
         self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
