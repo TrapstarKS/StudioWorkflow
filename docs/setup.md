@@ -62,8 +62,8 @@ Both scripts verify or download the native tools inside the setup venv before pi
 | Host | What to expect |
 | --- | --- |
 | Windows x64 | For 1.7.2 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. No arm64 pin yet: see [Install on a Mac](mac.md). |
-| macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
+| macOS Apple Silicon | Experimental. Use native arm64 Python: a translated x86_64 interpreter selects Intel, and setup says so. 1.7.2 has no macOS package. See [Install on a Mac](mac.md). |
+| macOS Intel | Experimental, with its own x64 package or build. 1.7.2 has none. |
 
 A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.7.2.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
@@ -80,7 +80,7 @@ From the checkout, choose one command. With a matching published pin the first r
 
 ### macOS tools
 
-Run `.venv/bin/python -I -m studioworkflow.prebuilt` to check availability. With no published pin, use the local qualification procedure below for a trusted native build.
+Run `.venv/bin/python -I -m studioworkflow.prebuilt` to check availability. After installing them, setup starts each tool once. When macOS refuses one, setup prints the reason, leaves the whole package out and goes on: sync and Studio control work without it. A later run tries again. With no published pin, use the local qualification procedure below for a trusted native build.
 
 Mac tools must be native executables on a volume that permits execution. The installer sets mode `0755`. For permission failures check the selected architecture, execute access and OS approval. Obtain trusted artifacts through the normal platform approval process. Do not disable security controls.
 
