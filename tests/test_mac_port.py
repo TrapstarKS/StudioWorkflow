@@ -222,7 +222,7 @@ class PlayRepair(unittest.TestCase):
 
 
     def test_a_system_whose_processes_nobody_reads_is_refused(self):
-        with (patch.object(bridge_repair, "sys", SimpleNamespace(platform="linux")),
+        with (patch.object(bridge_repair, "sys", SimpleNamespace(platform="freebsd14")),
               patch.object(bridge_repair, "os", SimpleNamespace(name="posix")),
               self.assertRaisesRegex(ValueError, "process verification")):
             bridge_repair._idle()
