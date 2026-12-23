@@ -203,6 +203,29 @@ class LocalCiTest(unittest.TestCase):
         self.assertEqual(run(passed), ([], True))
         self.assertEqual(run(passed, fresh=True), (["--release", "--profile"], True))
 
+    def test_the_commit_that_pins_a_package_keeps_the_builds_for_other_systems(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        output, contents = root / "linux-x64", iter((b"first", b"second", b"third"))
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+        def build(command, **_):
+            output.mkdir()
+            (output / "play_test").write_bytes(next(contents))
+            return mock.Mock(returncode=0)
+
+        def run(commit, code="same"):
+            report = local_ci.Report(root / "results", commit, "tree", "9.8.7", True)
+            with mock.patch.object(local_ci, "sources", side_effect=lambda _, crate: f"{crate} {code}"), \
+                    mock.patch.object(local_ci.subprocess, "run", side_effect=build) as cargo:
+                local_ci.cross(report, "linux-x64", root, output, {})
+            self.assertEqual(report.data["cross"], {"linux-x64": {"play_test": local_ci.digest(output / "play_test")}})
+            self.assertEqual((report.data["rust"], report.data["files"]), ({}, {}), "nobody ran it here")
+            return cargo.call_count
+
+        self.assertEqual([run(COMMIT), run(COMMIT), run("b" * 40), run("b" * 40, "changed")], [1, 0, 0, 1])
+        (output / "play_test").write_bytes(b"another build")
+        self.assertEqual(run("b" * 40, "changed"), 1)
+
     def test_a_skip_in_the_suite_of_a_built_executable_is_not_a_pass(self):
         suites = edit_cycle.SUITES["rbx_query"]
         tests = {f"{suite}.A.test_one": ["passed", 0.1] for suite in suites}

@@ -78,7 +78,7 @@ class Report:
                      "steps": [], "python": {}, "rust": {}, "files": {}, "dist": {}, "cross": {}}
         earlier = None if fresh else self.read(self.path)
         if earlier and all(earlier.get(name) == self.data[name] for name in ("tree", "version", "target", "host")):
-            self.data.update({name: earlier.get(name, {}) for name in ("python", "dist", "cross")})
+            self.data.update({name: earlier.get(name, {}) for name in ("python", "dist")})
             self.data["steps"] = [step for step in earlier["steps"] if step["passed"]]
             self.data["engine"] = engine or "tc" in earlier["rust"]
         else:
@@ -250,6 +250,24 @@ def rust(report, crate, source, target, env, names, jobs):
     return built
 
 
+def cross(report, target, source, output, env):
+    """The executables for another system, built and not run. The commit that pins them changes no crate: they stay."""
+    keys = "".join(sources(report.data["commit"], crate) for crate in (*CRATES, "tc"))
+    key = hashlib.sha256(keys.encode()).hexdigest()
+    found = report.crate(target, key, output)
+    if found:
+        print(f"kept          {target}, built in {found['commit'][:12]}", flush=True)
+    else:
+        shutil.rmtree(output, ignore_errors=True)
+        with report.step(f"{target} build") as run:
+            script, *options = CROSS[target]
+            run([sys.executable, script, "--profile", "release", *options, output], cwd=source, env=env)
+        found = {"key": key, "commit": report.data["commit"],
+                 "files": {path.name: digest(path) for path in sorted(output.iterdir())}}
+        report.keep(target, found)
+    report.data["cross"][target] = found["files"]
+
+
 def suite(report, version, source, dist, env, native, jobs):
     """Install the wheel in a new environment and run every test of the checkout with it."""
     python = interpreter(version)
@@ -340,16 +358,8 @@ def main(argv=None):
             env.update(dict.fromkeys(edit_cycle.variables(name), str(path)))
         report.suites()
         for target in args.cross:
-            output = WORK / "cross" / target
-            if unchanged(report.data["cross"].get(target), output):
-                print(f"kept          {target} build", flush=True)
-                continue
-            shutil.rmtree(output, ignore_errors=True)
-            with report.step(f"{target} build") as run:
-                script, *options = CROSS[target]
-                run([sys.executable, script, "--profile", "release", *options, output], cwd=source,
-                    env=dict(env, CARGO_TARGET_DIR=str(WORK / "target" / "cross")))
-            report.data["cross"][target] = {path.name: digest(path) for path in sorted(output.iterdir())}
+            cross(report, target, source, WORK / "cross" / target,
+                  dict(env, CARGO_TARGET_DIR=str(WORK / "target" / "cross")))
         archive, = dist.glob("*.tar.gz")
         env.update(STUDIOWORKFLOW_TEST_WHEEL=str(next(dist.glob("*.whl"))), STUDIOWORKFLOW_TEST_SDIST=str(archive))
         if os.name == "nt":
