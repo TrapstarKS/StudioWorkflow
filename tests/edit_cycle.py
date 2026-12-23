@@ -116,7 +116,8 @@ def build(crate, names, env, rust_tests, config=None):
     folder = target / "edit"
     if folder.resolve() != folder:
         raise RuntimeError("Redirected edit output directory")
-    cache = "existing edit cache" if (folder / "deps").is_dir() else "cold edit cache"
+    cache = "existing edit cache" if any((folder / name).is_dir() for name in ("deps", "build")) \
+        else "cold edit cache"
     cargo = binaries.on_path(binaries.file_name("cargo"))
     if not cargo:
         raise RuntimeError("Cargo is required on an absolute PATH entry")

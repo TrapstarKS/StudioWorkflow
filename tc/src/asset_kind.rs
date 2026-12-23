@@ -24,6 +24,10 @@ pub(super) enum Kind {
     FontFace = 74,
 }
 
+/// What a body or a garment hides of the mesh under it. The engine asks for it as a mesh, and `Enum.AssetType` does
+/// not list it.
+const HIDDEN_SURFACE: u64 = 75;
+
 impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -44,6 +48,7 @@ impl Kind {
         [Self::Mesh, Self::Texture, Self::Decal, Self::Sound, Self::Animation, Self::Union,
             Self::TexturePack, Self::FontFamily, Self::FontFace, Self::TShirt, Self::Shirt, Self::Pants]
             .into_iter().find(|&kind| kind as u64 == type_id)
+            .or_else(|| (type_id == HIDDEN_SURFACE).then_some(Self::Mesh))
             .or_else(|| match kiu_core::reflect::enum_item_name("AssetType", u32::try_from(type_id).ok()?)? {
                 "Face" => Some(Self::Decal),
                 "Head" | "DynamicHead" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg" => Some(Self::Body),
@@ -98,7 +103,7 @@ impl Kind {
             Self::Body | Self::Accessory => avatar::wearable(self, bytes),
             Self::AnimationPack => avatar::animation_pack(bytes),
             Self::Decal | Self::Shirt | Self::Pants | Self::TShirt => image_id(self, bytes).is_some(),
-            Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit(),
+            Self::Mesh => bytes.starts_with(b"version ") && bytes[8].is_ascii_digit() || avatar::hidden_surface(bytes),
             Self::Texture => image::ImageReader::new(std::io::Cursor::new(bytes))
                 .with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())
                 .is_some_and(|(w,h)| (1..=4096).contains(&w) && (1..=4096).contains(&h)),

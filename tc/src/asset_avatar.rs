@@ -198,6 +198,11 @@ pub(super) fn wearable(kind: Kind, bytes: &[u8]) -> bool {
     geometry && accessory == (kind == Kind::Accessory)
 }
 
+/// The engine reads the data itself and ignores what it does not know.
+pub(super) fn hidden_surface(bytes: &[u8]) -> bool {
+    model(bytes).is_some_and(|dom| dom.descendants().any(|item| item.class.as_str() == "HiddenSurfaceRemovalAsset"))
+}
+
 /// Clips published before the binary format are still delivered as XML.
 pub(super) fn legacy_clip(bytes: &[u8]) -> bool {
     xml(bytes, MAX_POSES).is_some()
@@ -448,6 +453,15 @@ mod tests {
         for class in ["Script", "ModuleScript", "LocalScript", "Part", "BoolValue"] {
             assert!(!Kind::AnimationPack.accepts(&pack(class)));
         }
+    }
+
+    #[test]
+    fn what_a_garment_hides_is_delivered_as_a_mesh() {
+        let surface = encode(InstanceBuilder::new("HiddenSurfaceRemovalAsset"));
+        assert_eq!(Kind::delivered(75), Some(Kind::Mesh));
+        assert!(Kind::Mesh.accepts(&surface));
+        assert!(!Kind::Mesh.accepts(&surface[..surface.len() - 1]));
+        assert!(!Kind::Mesh.accepts(&encode(InstanceBuilder::new("Folder"))));
     }
 
     #[test]

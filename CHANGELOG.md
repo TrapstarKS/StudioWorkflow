@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8.0 · Windows x64 and Linux x64
+
+See [what 1.8.0 changes](docs/release-1.8.0.md).
+
+- A saved script reaches Studio in about half the time in a large game, and an idle bridge uses a fraction of the CPU.
+- A warm Play reuses textures and fitted clothing. It takes a quarter of the CPU time, and a waiting process gives its memory back.
+- An edit that Studio received and never saved with the place no longer disappears from its file.
+- The setup, the bridge and the native tools run on Linux x64.
+- Apple Silicon has an experimental package, not confirmed yet on a Mac with Studio open.
+
 ## 1.7.2 · Windows x64
 
 See [what 1.7.2 corrects](docs/release-1.7.2.md).
