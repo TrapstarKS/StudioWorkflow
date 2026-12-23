@@ -91,7 +91,7 @@ class PackageTest(unittest.TestCase):
         self.report = {"commit": COMMIT, "passed": True, "engine": True, "steps": [{"name": "x", "passed": True}],
                        "python": {"3.11": {}, "3.14": {}}, "version": "9.8.7", "rust": dict.fromkeys(package.NATIVE, {})}
 
-    def tested(self, native=False, **changes):
+    def result_of(self, native=False, **changes):
         path = self.root / "results" / f"{COMMIT}.json"
         path.write_text(json.dumps({**self.report, **changes}), encoding="utf-8")
         return package.tested(COMMIT, native=native)
@@ -99,16 +99,16 @@ class PackageTest(unittest.TestCase):
     def test_only_a_complete_pass_of_the_same_commit_can_be_packaged(self):
         with self.assertRaisesRegex(package.Refused, "never tested"):
             package.tested(COMMIT)
-        self.assertEqual(self.tested()["version"], "9.8.7")
+        self.assertEqual(self.result_of()["version"], "9.8.7")
         for changes, reason in (({"passed": False}, "did not pass"), ({"commit": "b" * 40}, "without every"),
                                 ({"steps": [{"name": "x", "passed": False}]}, "did not pass"),
                                 ({"engine": False}, "without every"), ({"python": {"3.14": {}}}, "Python 3.11")):
             with self.subTest(changes=changes), self.assertRaisesRegex(package.Refused, reason):
-                self.tested(**changes)
+                self.result_of(**changes)
         # The pins need the tested executables only: without pins the suite itself cannot pass.
-        self.assertEqual(self.tested(native=True, passed=False, python={})["version"], "9.8.7")
+        self.assertEqual(self.result_of(native=True, passed=False, python={})["version"], "9.8.7")
         with self.assertRaisesRegex(package.Refused, "without every"):
-            self.tested(native=True, rust={"tools": {}, "core": {}})
+            self.result_of(native=True, rust={"tools": {}, "core": {}})
 
     def test_only_the_tested_bytes_are_collected(self):
         built = self.root / "built"

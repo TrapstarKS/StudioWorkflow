@@ -249,11 +249,11 @@ class RustTestsTest(unittest.TestCase):
             raise answer
         return mock.Mock(returncode=answer[0], stdout=answer[1])
 
-    def tests(self):
+    def run_all(self):
         return edit.run_rust_tests([("lib", "lib"), ("tool", "tool")], Path("crate"), {})
 
     def test_every_test_runs_alone_and_ignored_ones_stay_out(self):
-        self.assertEqual(self.tests(), (3, 1))
+        self.assertEqual(self.run_all(), (3, 1))
         self.assertEqual({call[:2] for call in self.calls}, {("lib", "a::one"), ("lib", "b::two"), ("tool", "a::one")})
         self.assertEqual(len({call[2] for call in self.calls}), 3)
         self.assertEqual({call[3] for call in self.calls}, {("--exact", "--test-threads=1")})
@@ -264,7 +264,7 @@ class RustTestsTest(unittest.TestCase):
                         ("lib", "b::two"): edit.subprocess.TimeoutExpired("lib", 1, output=b"half"),
                         ("tool", "a::one"): (0, b"test result: ok. 0 passed; 0 failed; 1 filtered out")}
         with self.assertRaisesRegex(RuntimeError, "lib::a::one, lib::b::two, tool::a::one"):
-            self.tests()
+            self.run_all()
         self.assertIn("panicked at one", self.output.getvalue())
         self.assertIn("half\nStopped after", self.output.getvalue())
 
@@ -272,4 +272,4 @@ class RustTestsTest(unittest.TestCase):
         self.names = {"lib": [], "tool": []}
         self.names["lib"] = ["b::slow"]
         with self.assertRaisesRegex(RuntimeError, "no Rust test"):
-            self.tests()
+            self.run_all()
