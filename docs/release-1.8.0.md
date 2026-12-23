@@ -23,7 +23,7 @@ Saved scripts reach Studio in about half the time in a large game, a warm Play r
 
 ## Linux
 
-`setup.sh` installs on x64 systems with glibc 2.28 or newer, tried on Debian 12 and Ubuntu 24.04. Syntax checks, place queries and the headless Play run there. Roblox Studio does not exist for Linux: the bridge runs as a user service and a Studio on another computer reaches it through an SSH tunnel. A picture drawn without a graphics card is not confirmed yet. See [Linux](setup.md#linux).
+`setup.sh` installs on x64 systems with glibc 2.28 or newer, tried on Debian 12 and Ubuntu 24.04. The bridge service, syncing with a simulated Studio, syntax checks and place queries were tried there. The headless Play is in the package, but no Play on Linux has been confirmed yet. Roblox Studio does not exist for Linux: the bridge runs as a user service and a Studio on another computer reaches it through an SSH tunnel. See [Linux](setup.md#linux).
 
 ## macOS is experimental
 
