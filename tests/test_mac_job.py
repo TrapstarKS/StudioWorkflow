@@ -22,7 +22,7 @@ import zlib
 import mac_check
 import mac_job
 from mac_job import Stage
-from studioworkflow import studio_fonts
+from studioworkflow import playtest, studio_fonts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -325,7 +325,11 @@ class StagesTest(unittest.TestCase):
                 mac_check.play(check, folder)
             metal.return_value = True
             self.assertEqual(mac_check.play(check, folder)["picture"], [100, 60])
-            self.assertIn("capture", check.workflow.call_args.args[-1])
+            asked = check.workflow.call_args
+            self.assertIn("capture", asked.args[-1])
+            # The Play tells why it stopped only when nobody cuts it first. A first picture on a virtual Mac is slow.
+            limit = playtest.time_limit({"seconds": 20, "steps": json.loads(asked.args[-1])})
+            self.assertGreaterEqual(asked.kwargs["timeout"], limit)
             self.assertEqual((folder / "new/check.png").read_bytes(), shot.read_bytes())
             for parts, lost in ((("ball", "floor"), "the red block"), (("block", "ball"), "the gray floor"),
                                 ((), "the red block, the blue ball, the gray floor")):

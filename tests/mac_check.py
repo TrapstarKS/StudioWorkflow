@@ -424,7 +424,7 @@ def play(check, folder, picture=True):
     begun = time.monotonic()
     # A failed Play exits with 1 and still reports.
     report = json.loads(check.workflow(game, "play-test", "--file", "check.rbxlx", "--seconds", "20", "--steps", steps,
-                                       timeout=90, codes=(0, 1)))
+                                       timeout=230, codes=(0, 1)))  # the Play ends by itself before and says why
     shots = (report.get("visual") or {}).get("captures") or []
     kept = check.options.output.with_suffix(".png")  # somebody has to look at it: colors do not tell a right picture
     if picture and shots and shots[0].get("path"):
