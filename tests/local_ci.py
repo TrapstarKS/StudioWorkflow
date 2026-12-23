@@ -265,7 +265,9 @@ def cross(report, target, source, output, env):
         shutil.rmtree(output, ignore_errors=True)
         with report.step(f"{target} build") as run:
             script, *options = CROSS[target]
-            run([sys.executable, script, "--profile", "release", *options, output], cwd=source, env={**env, **UNSHARED})
+            # The clean copy deletes what is not in the commit, and a run that is cut off must go on from here.
+            run([sys.executable, script, "--profile", "release", *options, output], cwd=source,
+                env={**env, **UNSHARED, "CARGO_TARGET_DIR": str(WORK / "target" / target)})
         found = {"key": key, "commit": report.data["commit"],
                  "files": {path.name: digest(path) for path in sorted(output.iterdir())}}
         report.keep(target, found)

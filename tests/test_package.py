@@ -212,7 +212,7 @@ class LocalCiTest(unittest.TestCase):
         self.enterContext(redirect_stdout(io.StringIO()))
 
         def build(command, env, **_):
-            self.assertEqual(env, {"RUSTC_WRAPPER": ""})
+            self.assertEqual(env, {"RUSTC_WRAPPER": "", "CARGO_TARGET_DIR": str(local_ci.WORK / "target" / "linux-x64")})
             output.mkdir()
             (output / "play_test").write_bytes(next(contents))
             return mock.Mock(returncode=0)
