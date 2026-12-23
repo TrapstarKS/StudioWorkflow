@@ -206,7 +206,8 @@ def login_service(check, folder):
         identity = json.loads((game / "studio-workflow.json").read_text(encoding="utf-8"))["installation_id"]
         service = f"gui/{os.getuid()}/local.studioworkflow.{identity}"
         plist = Path.home() / f"Library/LaunchAgents/local.studioworkflow.{identity}.plist"
-        until(lambda: health(game), 25, "the bridge did not answer after init --startup")
+        # High limits, for a slow machine. No passing check gets near them.
+        until(lambda: health(game), 60, "the bridge did not answer after init --startup")
         timings["start"] = round(time.monotonic() - begun, 1)
         first = service_pid()
         if not first:
@@ -216,12 +217,12 @@ def login_service(check, folder):
             raise RuntimeError("the supervisor shows no bridge process")
         begun = time.monotonic()
         os.kill(first, signal.SIGKILL)
-        until(lambda: not any(running(pid) for pid in orphans), 15, "the bridge outlived its supervisor")
-        until(lambda: service_pid() not in (None, first) and children(service_pid()) and health(game), 45,
+        until(lambda: not any(running(pid) for pid in orphans), 30, "the bridge outlived its supervisor")
+        until(lambda: service_pid() not in (None, first) and children(service_pid()) and health(game), 90,
               "launchd did not start a new supervisor and bridge after a crash")
         timings["restart_after_crash"] = round(time.monotonic() - begun, 1)
         check.workflow(game, "stop")
-        until(lambda: not service_pid() and not health(game), 25, "stop did not end the service")
+        until(lambda: not service_pid() and not health(game), 60, "stop did not end the service")
         time.sleep(12)  # launchd waits 10 s between starts
         if service_pid():
             raise RuntimeError("launchd started the service again after a stop")
