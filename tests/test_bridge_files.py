@@ -5,13 +5,15 @@ import os
 import random
 import re
 import shutil
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_bridge_live as fixtures
-from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge
+from studioworkflow import bridge, bridge_files, bridge_live, mcp, mcp_bridge, mcp_health
 
 FIRST, SECOND, THIRD = (f"ReplicatedStorage/{name}.luau" for name in ("First", "Second", "Third"))
 OLD = 60  # seconds
@@ -293,6 +295,22 @@ class Report(unittest.TestCase):
         self.assertTrue(bridge.report_due(100, 97, {1}, 100.3))
 
 
+class PackageOnDisk(unittest.TestCase):
+    def test_the_package_is_hashed_again_only_after_it_changed(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "skill").mkdir()
+        (root / "skill/page.md").write_text("one", encoding="utf-8")
+        hashed = self.enterContext(patch.object(mcp_health.code_fingerprint, "__wrapped__", side_effect=["a", "b", "c"]))
+        self.enterContext(patch.object(mcp_health, "PACKAGE_ROOT", root))
+        self.enterContext(patch.object(mcp_health, "_hashed", (None, None)))
+        self.assertEqual([mcp_health.fingerprint() for _ in range(3)], ["a"] * 3)
+        (root / "skill/page.md").write_text("other", encoding="utf-8")
+        self.assertEqual([mcp_health.fingerprint() for _ in range(2)], ["b"] * 2)
+        (root / "new.py").touch()
+        self.assertEqual(mcp_health.fingerprint(), "c")
+        self.assertEqual(hashed.call_count, 3)
+
+
 class Route(fixtures.Routes):
     def test_search_over_http_and_the_client_that_falls_back(self):
         self.open()
@@ -375,7 +393,8 @@ class WrongRequests(FilesCase):
 def load_tests(loader, tests, pattern):
     """Only the cases of this file. Route inherits the server of test_bridge_live, and not its tests."""
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)
-                               for case in (Search, OtherProcesses, Watched, WrongRequests, Report))
+                               for case in (Search, OtherProcesses, Watched, WrongRequests, Report,
+                                            PackageOnDisk))
     suite.addTest(Route("test_search_over_http_and_the_client_that_falls_back"))
     return suite
 

@@ -6,16 +6,38 @@ import contextlib
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
 import sqlite3
 import time
 
-from . import __version__, code_fingerprint, studio_session
+from . import PACKAGE_ROOT, __version__, code_fingerprint, studio_session
+
+
+_hashed = None, None  # (package files as listed, their fingerprint)
+
+
+def _package_files(folder):
+    found = []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name != "__pycache__":
+                    found += _package_files(entry.path)
+            else:
+                info = entry.stat()
+                found.append((entry.path, info.st_mtime_ns, info.st_size))
+    return sorted(found)
 
 
 def fingerprint():
+    """Of the package on disk. It is read again only after a file in it changed."""
+    global _hashed
     try:
-        return code_fingerprint.__wrapped__()
+        files = _package_files(PACKAGE_ROOT)  # before reading: a write in between is seen by the next call
+        if _hashed[0] != files:
+            _hashed = files, code_fingerprint.__wrapped__()
+        return _hashed[1]
     except (OSError, AttributeError):
         return None
 
