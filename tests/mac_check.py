@@ -195,10 +195,13 @@ def login_service(check, folder):
     game.mkdir()
     timings = {}
 
-    def service_pid():
+    def shown(name, value):
         listing = subprocess.run(["/bin/launchctl", "print", service], capture_output=True, text=True, timeout=10)
-        found = re.search(r"^\s*pid = (\d+)$", listing.stdout, re.M)
-        return int(found[1]) if found else None
+        found = re.search(rf"^\s*{name} = ({value})", listing.stdout, re.M)
+        return found and found[1]
+
+    def service_pid():
+        return int(shown("pid", r"\d+") or 0) or None
 
     begun = time.monotonic()
     check.workflow(game, "init", "--place", "check=1", "--plugins-dir", folder / "plugins", "--startup", timeout=60)
@@ -212,6 +215,7 @@ def login_service(check, folder):
         first = service_pid()
         if not first:
             raise RuntimeError("launchd does not show the process of the service")
+        timings["spawn_type"] = shown("spawn type", r"\w+")  # "interactive": launchd does not slow it down
         orphans = children(first)
         if not orphans:
             raise RuntimeError("the supervisor shows no bridge process")
