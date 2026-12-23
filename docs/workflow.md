@@ -21,6 +21,8 @@ Relative script paths come from `search` or the mirrored tree. They are file pat
 
 `search` matches word prefixes across the path and source, with all query terms required. It searches registered current files in path order, capped at 50 results and 500 characters per excerpt. `--observed` uses the ranked Studio source index. Neither search mutates sync state. `--full` adds diagnostic information; use it when the compact state is insufficient.
 
+The index keeps the size, time and SHA-256 of each file the bridge read. A search opens only the files that changed since then, so an edit made in any editor is found at once, also before it is synced. A file that is in use by another program or is not valid UTF-8 does not end the search: `unread` in the answer gives how many there are and the first paths. `verify` always reads every file.
+
 `read` defaults to 60 lines and 16,000 source characters; maximums are 200 lines and 64,000 characters. `next_line` identifies remaining text. `partial_line` means the last line was cut by the character cap; increase the cap or read that line with local tools. The observed hash refers to Studio's indexed version, not the current local file.
 
 ## Command reference

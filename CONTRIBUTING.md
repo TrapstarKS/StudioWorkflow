@@ -47,6 +47,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/mcp_bridge.py` | The MCP server's own requests to the bridge: its routes, `/wait` and the start of a bridge that stopped. Always keep the path for a bridge without the route |
 | `studioworkflow/bridge_live.py` | How a save reaches Studio without a timer: the plugin's `/poll`, `/wait`, `/wake`, the folder watch and the quiet time of each save |
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
+| `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |

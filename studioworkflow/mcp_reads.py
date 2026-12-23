@@ -39,7 +39,10 @@ def batch(game, args):
                 component /= part
                 if is_link(component):
                     raise ValueError("Cannot read a batch through a link or junction")
-            info = target.stat()
+            try:
+                info = target.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                raise ValueError(workspace._no_script(place, path)) from None
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4 * 1024 * 1024:
                 raise ValueError("Batch reads require unlinked scripts up to 4 MiB")
             record = workspace.read_source(place, path, start, count, min(16000, 32000 // len(ranges)))

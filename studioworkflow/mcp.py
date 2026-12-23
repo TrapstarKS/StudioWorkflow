@@ -11,6 +11,7 @@ import functools
 import http.client
 import importlib
 import json
+import math
 import os
 import queue
 import re
@@ -582,6 +583,16 @@ def tool_setup(target, a):
     return result
 
 
+def is_number(value):
+    """Also a number written as text, which was always accepted, and null, which each tool answers for itself."""
+    if value is None or isinstance(value, bool):
+        return value is None
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def call_tool(target, name, arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
@@ -596,6 +607,9 @@ def call_tool(target, name, arguments):
     for field, schema in TOOLS[name][2].items():
         if schema.get("type") == "boolean" and field in arguments:
             flag(arguments, field)
+        elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
+            raise ToolError(f"{field} must be a number, not "
+                            f"{json.dumps(arguments[field], ensure_ascii=False, default=str)[:80]}. Nothing was run.")
     if isinstance(target, Unconfigured) and target.resolved is not None:
         target = target.resolved
     if name == "setup":
@@ -1928,9 +1942,18 @@ def studio_closed(result, place):
 # --- source tools ---
 
 def tool_search(game, a):
-    arguments = ["search", "--limit", int(a.get("limit", 8))]
-    if a.get("place"):
-        arguments += ["--place", game.place(a["place"])]
+    if not re.search(r"\w", str(a.get("query") or "")):
+        raise ToolError("search needs a query with at least one word (letters, digits or _), such as a function name. "
+                        "For punctuation use your own search on studio/<place>/Files.")
+    place, limit = game.place(a["place"]) if a.get("place") else None, int(a.get("limit", 8))
+    if isinstance(a["query"], str) and hasattr(game, "state"):
+        # The bridge follows the folders, so it opens only the files that changed.
+        answer = mcp_bridge.search(game, a["query"], place, limit, bool(a.get("observed")), on_open=CALLS.on_give_up)
+        if answer is not None:
+            return answer
+    arguments = ["search", "--limit", limit]
+    if place:
+        arguments += ["--place", place]
     if a.get("observed"):
         arguments.append("--observed")
     return game.cli(*arguments, "--", a["query"])
