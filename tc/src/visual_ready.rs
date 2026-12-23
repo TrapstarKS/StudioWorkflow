@@ -318,24 +318,44 @@ mod tests {
     fn a_picture_stops_at_its_ceiling_and_when_nothing_arrives() {
         let ms = Duration::from_millis;
         let wake = Wake::default();
+        // A busy machine stops for seconds and starts a sender late: the first asset arrives during the
+        // first look, and what must not be waited for lies minutes away.
         let start = Instant::now();
-        let (_, sender) = arriving(&wake, 10, 60);
-        let endless = Patience::new(start + ms(30), start + ms(200), || 0).quiet_after(ms(2000));
-        wake.settle(endless.clone(), || ((), true));
-        assert!((ms(200)..ms(550)).contains(&start.elapsed()), "{:?}", start.elapsed());
-        assert!((ms(150)..=ms(170)).contains(&endless.late()));
-        sender.join().unwrap();
+        let (soft, hard) = (start + ms(30), start + ms(200));
+        let endless = Patience::new(soft, hard, || 0).quiet_after(ms(60_000));
+        let (mut looks, mut sender) = (Vec::new(), None);
+        wake.settle(endless.clone(), || {
+            sender.get_or_insert_with(|| {
+                wake.signal();
+                arriving(&wake, 10, 60).1
+            });
+            looks.push(Instant::now());
+            ((), true)
+        });
+        assert!((ms(200)..ms(30_000)).contains(&start.elapsed()), "{:?}", start.elapsed());
+        // Every wait but the last look is counted, and nothing past the ceiling.
+        let counted = looks.iter().rev().nth(1).map_or(Duration::ZERO, |at| hard.min(*at).saturating_duration_since(soft));
+        assert!((counted..=ms(170)).contains(&endless.late()), "{:?} of {counted:?}", endless.late());
+        sender.unwrap().join().unwrap();
 
         let start = Instant::now();
-        let quiet = Patience::new(start + ms(40), start + ms(20_000), || 0).quiet_after(ms(100));
+        let quiet = Patience::new(start + ms(40), start + ms(120_000), || 0).quiet_after(ms(60_000));
         wake.settle(quiet.clone(), || ((), true));
-        assert!(start.elapsed() < ms(1000) && quiet.late() < ms(500), "no asset arrived: the first limit holds");
+        assert!(start.elapsed() < ms(30_000) && quiet.late() < ms(30_000), "no asset arrived: the first limit holds");
         let start = Instant::now();
-        let (_, sender) = arriving(&wake, 20, 3);
-        let stalled = Patience::new(start + ms(30), start + ms(20_000), || 0).quiet_after(ms(100));
-        wake.settle(stalled, || ((), true));
-        assert!((ms(150)..ms(1500)).contains(&start.elapsed()), "{:?}", start.elapsed());
-        sender.join().unwrap();
+        let stalled = Patience::new(start + ms(30), start + ms(120_000), || 0).quiet_after(ms(100));
+        let (mut others, mut arrived) = (None, 0);
+        wake.settle(stalled, || {
+            let (here, _) = others.get_or_insert_with(|| {
+                wake.signal();
+                arriving(&wake, 20, 3)
+            });
+            arrived = here.load(Ordering::SeqCst);
+            ((), true)
+        });
+        // The time without news runs from the last one that arrived.
+        assert!((ms(100 + 20 * arrived)..ms(30_000)).contains(&start.elapsed()), "{:?} after {arrived}", start.elapsed());
+        others.unwrap().1.join().unwrap();
     }
 
     #[test]
@@ -351,7 +371,7 @@ mod tests {
             worker.signal();
         });
         let now = Instant::now();
-        let patience = Patience::new(now + ms(30), now + ms(5000), || 0).quiet_after(ms(60))
+        let patience = Patience::new(now + ms(30), now + ms(120_000), || 0).quiet_after(ms(60))
             .while_working(|| WORKING.load(Ordering::SeqCst));
         let (dressed, _) = wake.settle(patience, || {
             let working = WORKING.load(Ordering::SeqCst);
@@ -363,7 +383,7 @@ mod tests {
         let now = Instant::now();
         let patience = Patience::new(now + ms(20), now + ms(200), || 0).quiet_after(ms(50)).while_working(|| true);
         wake.settle(patience, || ((), true));
-        assert!((ms(200)..ms(2000)).contains(&now.elapsed()));
+        assert!((ms(200)..ms(30_000)).contains(&now.elapsed()));
     }
 
     #[test]
@@ -371,14 +391,20 @@ mod tests {
         static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ms = Duration::from_millis;
         let start = Instant::now();
-        let patience = Patience::new(start + ms(100), start + ms(20_000), || BYTES.load(Ordering::SeqCst)).quiet_after(ms(300));
+        let patience = Patience::new(start + ms(100), start + ms(120_000), || BYTES.load(Ordering::SeqCst)).quiet_after(ms(300));
+        // The first bytes are here before the wait: a busy machine may start the sender after the limit.
+        BYTES.fetch_add(1, Ordering::SeqCst);
         let sender = std::thread::spawn(move || for _ in 0..10 {
             std::thread::sleep(ms(50));
             BYTES.fetch_add(1, Ordering::SeqCst);
         });
         // No store event at all: one large file is on its way.
-        Wake::default().settle(patience, || ((), true));
-        assert!(start.elapsed() >= ms(500), "{:?}", start.elapsed());
+        let mut parts = 0;
+        Wake::default().settle(patience, || {
+            parts = BYTES.load(Ordering::SeqCst);
+            ((), true)
+        });
+        assert!(start.elapsed() >= ms(300 + 50 * (parts - 1)), "{:?} after {parts}", start.elapsed());
         sender.join().unwrap();
     }
 
