@@ -164,7 +164,8 @@ def tool(name):
 def unit_tests(check, module, **variables):
     result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", module + ".py"], cwd=ROOT,
                             capture_output=True, text=True, timeout=min(90, check.left()), env={**os.environ, **variables})
-    summary = re.findall(r"^(?:Ran .*|OK.*|FAILED.*|FSEvents .*|Studio lookup.*|\d+ rounds.*)$", result.stderr, re.M)
+    # unittest writes a dot for each test, with no new line after it.
+    summary = re.findall(r"^[.sxFEu]*?(Ran .*|OK.*|FAILED.*|FSEvents .*|Studio lookup.*|\d+ rounds.*)$", result.stderr, re.M)
     if result.returncode:
         # The end of each block has the line that failed and its message. This run can be the only one on such a Mac.
         blocks = re.split(r"^={70}\n", re.split(r"^-{70}\nRan ", result.stderr, flags=re.M)[0], flags=re.M)[1:]
