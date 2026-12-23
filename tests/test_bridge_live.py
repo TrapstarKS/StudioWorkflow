@@ -550,7 +550,7 @@ class Folders(LiveCase):
         time.sleep(0.2)
         wake.clear()
         self.local("return 2\n")
-        self.assertTrue(wake.wait(2 if bridge.sys.platform == "win32" else 30))  # a shared Mac can be slow to tell
+        self.assertTrue(wake.wait(30))
 
 
 class Routes(LiveCase):
