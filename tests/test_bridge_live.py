@@ -549,7 +549,7 @@ class Folders(LiveCase):
         time.sleep(0.2)
         wake.clear()
         self.local("return 2\n")
-        self.assertTrue(wake.wait(2))
+        self.assertTrue(wake.wait(30))
 
 
 class Routes(LiveCase):

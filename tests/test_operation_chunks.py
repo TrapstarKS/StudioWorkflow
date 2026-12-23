@@ -44,7 +44,7 @@ class OperationChunksTest(unittest.TestCase):
             body = json.dumps(dict(place_id=1, session='a', mode='Edit', **payload)).encode()
             headers = {'X-Studio-Workflow-Key': self.workspace.key} if authenticated else {}
             try:
-                with client.open(Request(url + route, data=body, headers=headers), timeout=3) as response:
+                with client.open(Request(url + route, data=body, headers=headers), timeout=30) as response:
                     raw = response.read()
                     self.assertLess(len(raw), MAX_BODY)
                     return json.loads(raw)

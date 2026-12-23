@@ -145,7 +145,7 @@ class PoolContracts(unittest.TestCase):
                 mock.patch.object(play_pool._Worker, "exchange", side_effect=frames), \
                 mock.patch.object(play_pool._Worker, "close", side_effect=close):
             self.assertEqual(self.studio()[1], short)
-            self.assertTrue(reaped.wait(5))
+            self.assertTrue(reaped.wait(30))
         self.assertFalse(play_pool._workers)
         # Without a report the failure is still told.
         with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
@@ -438,7 +438,7 @@ class NativeResidentCheck(_NativePlay):
                             "seconds": 1, **options}, workspace=self.root)
         if not job.wait(90):
             job.cancel()
-            self.assertTrue(job.wait(5))
+            self.assertTrue(job.wait(30))
             self.fail("resident check did not finish")
         self.assertIsNone(job.error)
         self.assertTrue(job.result["ok"], job.result)

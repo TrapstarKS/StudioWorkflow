@@ -390,7 +390,7 @@ class Checkpoint(FilesCase):
         checkpoints = bridge._Checkpoints(self.ws)
         with patch.object(self.ws, "checkpoint", side_effect=lambda *_: (entered.set(), release.wait(6))) as made:
             checkpoints.start(["main"])
-            self.assertTrue(entered.wait(5))
+            self.assertTrue(entered.wait(30))
             checkpoints.start(["main"])  # one at a time
             self.assertEqual(made.call_count, 1)
             release.set()

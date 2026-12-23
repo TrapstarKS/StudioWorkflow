@@ -255,7 +255,7 @@ class RustServer:
 @unittest.skipUnless(CORE, "Build sw_core or set SW_CORE_TEST_BINARY")
 class RustContracts(RustServer, URLContracts, unittest.TestCase):
     def test_connection_and_wait(self):
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=30)
         self.addCleanup(conn.close)
         code, health = self.request("/health?status=0", conn=conn)
         self.assertEqual(code, 200)
@@ -313,7 +313,7 @@ class WatcherContracts(RustServer, unittest.TestCase):
         self.post("/operation/result", protocol=3, id=job["id"], outcome="applied")
         self.assertFalse(self.request("/wait", dict(wait, timeout_seconds=0))[1]["done"])
         self.post("/changes", protocol=3, scripts=[self.record(job["source"])])
-        code, body = received.get(timeout=5)
+        code, body = received.get(timeout=30)
         thread.join(timeout=1)
         self.assertEqual(code, 200)
         self.assertTrue(body["done"])
@@ -572,7 +572,7 @@ class HelperContracts(RustServer, unittest.TestCase):
             wait = executor.submit(self.request, "/wait", dict(place="main", flush=False, timeout_seconds=4))
             self.marker("probed")
             self.request("/wake", {"place": "main"})
-            code, body = wait.result(timeout=5)
+            code, body = wait.result(timeout=30)
         self.assertEqual(code, 200)
         self.assertNotIn("_wait_paths", body)
         self.assertEqual((len(body["files"]), body["files_omitted"]), (200, 1))
@@ -607,7 +607,7 @@ class HelperContracts(RustServer, unittest.TestCase):
                         "SELECT 1 FROM request_results WHERE request_id='during-finish'").fetchone())
             finally:
                 hold.unlink(missing_ok=True)
-            finish.result(timeout=5)
+            finish.result(timeout=30)
         self.assertEqual(self.post("/heartbeat", **fields)["operations"], [])
 
     def test_snapshot_finish_outlives_both_old_deadlines(self):

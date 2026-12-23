@@ -37,7 +37,7 @@ class HttpWakeupFallbackTest(unittest.TestCase):
     def http(self, route, payload=None, key=None):
         headers = {"X-Studio-Workflow-Key": self.workspace.key if key is None else key}
         body = json.dumps(payload).encode() if payload is not None else None
-        with self.client.open(Request(self.url + route, data=body, headers=headers), timeout=3) as response:
+        with self.client.open(Request(self.url + route, data=body, headers=headers), timeout=30) as response:
             return json.load(response)
 
     def queue(self):

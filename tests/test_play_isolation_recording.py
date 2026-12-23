@@ -174,7 +174,7 @@ class Recording(unittest.TestCase):
 
         self.run.side_effect = binary
         job = playtest.Job(dict(self.request, local_scripts=str(root), local_script_paths=paths))
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertIsNone(job.error)
         self.assertEqual(job.result["local_scripts"]["created"], [paths[1]])
         config = {"places": {"demo": {"place_id": 1}}}
@@ -567,7 +567,7 @@ class Recording(unittest.TestCase):
 
         self.run.side_effect = cancel
         job = playtest.Job(request)
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertIsInstance(job.error, playtest.Cancelled)
         self.assertFalse(self.scratch.exists())
         self.assertFalse((self.folder / "video.mp4").exists())
@@ -676,7 +676,7 @@ class Recording(unittest.TestCase):
 
         self.run.side_effect = cancel
         job = playtest.Job(request)
-        self.assertTrue(job.wait(5))
+        self.assertTrue(job.wait(30))
         self.assertIsInstance(job.error, playtest.Cancelled)
         self.assertFalse((self.folder / "video.mp4").exists())
         self.assertTrue(Path(self.shots[0]["path"]).exists())

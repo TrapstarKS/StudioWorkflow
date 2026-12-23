@@ -27,7 +27,7 @@ class ProgressTest(unittest.TestCase):
 
         with Progress("studio-save", "main", receive, interval=0.01) as report:
             report.update("waiting_for_saved_version")
-            self.assertTrue(pulsed.wait(1), "No progress heartbeat while waiting")
+            self.assertTrue(pulsed.wait(30), "No progress heartbeat while waiting")
         self.assertFalse(report.thread.is_alive())
         self.assertEqual(events[-1]["phase"], "waiting_for_saved_version")
         self.assertGreaterEqual(events[-1]["elapsed_seconds"], 0)

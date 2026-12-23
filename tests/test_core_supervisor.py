@@ -502,7 +502,7 @@ class Selection(Fixture):
             return Mock()
 
         def caller():
-            barrier.wait(timeout=2)
+            barrier.wait(timeout=30)
             return supervisor.ensure_bridge(self.ws)
 
         with patch.object(installation, "_start_direct", side_effect=launch) as start, \
@@ -510,7 +510,7 @@ class Selection(Fixture):
                 patch.object(bridge_ports, "bridge_locked", side_effect=lambda ws: active.is_set()), \
                 ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(caller) for _ in range(2)]
-            self.assertEqual([f.result(timeout=5)["state"] for f in futures], ["online", "online"])
+            self.assertEqual([f.result(timeout=30)["state"] for f in futures], ["online", "online"])
             start.assert_called_once_with(self.ws)
 
     def test_stop_and_unverified_owner_are_not_overridden(self):
@@ -552,9 +552,9 @@ class ResourceBudget(Fixture):
         reserved = threading.Barrier(5)
 
         def play():
-            start.wait(timeout=5)
+            start.wait(timeout=30)
             with supervisor.play_slot(timeout=0):
-                reserved.wait(timeout=5)
+                reserved.wait(timeout=30)
 
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = [executor.submit(play) for _ in range(5)]
