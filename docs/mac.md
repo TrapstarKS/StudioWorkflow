@@ -67,7 +67,7 @@ python3 tc/mac/build.py "$HOME/Candidates/all" --notices "$HOME/Reviewed texts/T
 
 The second form also writes the ZIP and its manifest in `package`. See [local qualification](prebuilt.md#qualify-a-local-archive) before installing it.
 
-The same script runs on Windows and Linux with cargo-zigbuild and Zig, without Apple's SDK. There nothing can run the result and a missing system symbol only shows when the program starts, so treat those files as untested until [the check below](#check-this-mac) passes on a Mac.
+The same script runs on Windows and Linux with cargo-zigbuild and Zig, without Apple's SDK. There nothing can run the result, and a missing system symbol only shows on a Mac, sometimes not before the function is called. So treat those files as untested until [the check below](#check-this-mac) passes on a Mac.
 
 **Intel.** Sync, Studio control and the bridge are the same Python code on both processors. The native tools need their own build: add `--target macos-x64` when you build on another system. On Apple Silicon, use an arm64 Python: an Intel one runs translated and selects the Intel tools.
 
@@ -90,7 +90,7 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 | Real Macs of GitHub, without Studio: Apple Silicon on macOS 15.8 and 26.7, Intel on macOS 26.7 | For 1.8.0: installation in one command, the login item and its new start after a crash, `tools/` built, signed and tested, `core/` built and its Rust tests |
 | A real Mac of GitHub, without Studio: Apple Silicon on macOS 15.8 | For 1.8.1: which files macOS says were saved, compared with the disk, also after a rename, a replaced file and through another name of the folder |
 | `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | From 1.8.0 on: installation in one command, the login item, the suites above and the macOS calls against the real system |
-| Files inspected without running them | Tools built on another system: header, linked libraries, and the signature on Apple Silicon |
+| Files inspected without running them | Tools built on another system: header, linked libraries, the signature on Apple Silicon and, for 1.8.1, each system library and function they use against the lists in Apple's SDKs from macOS 11.3 to 26.5 |
 
 The `tests/mac_job.py` row says what the job checks, not that it passed: the result is in the summary of the latest **Tests** run on GitHub.
 
