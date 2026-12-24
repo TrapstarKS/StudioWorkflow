@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from studioworkflow import bridge, edit_owner, mcp, observer_save, studio, studio_lifecycle
+from studioworkflow import bridge, bridge_recovery, edit_owner, mcp, observer_save, studio, studio_lifecycle
 
 
 class OwnerTests(unittest.TestCase):
@@ -252,6 +252,124 @@ class OwnerTests(unittest.TestCase):
             gone.return_value = True
             self.connect(rebuild=False, timeout=0)
             spawn.assert_called_once()
+
+    def closed_by_hand(self):
+        """The plugin said goodbye and no observer ever had this place. Returns the identity its PID has now."""
+        self.snapshot()
+        self.update(client_pid=17, client_started=10.0)
+        self.ws.receive("/disconnect", dict(place_id=1, session="plugin-a", epoch=1, mode="Edit",
+                                            protocol_version=3, unloaded=True, request_id=str(next(self.requests))))
+        self.assertFalse(self.record.exists())
+        return self.enterContext(patch.object(bridge_recovery, "_identity", return_value=("studio", 10.0)))
+
+    def joining(self, studios=()):
+        self.enterContext(patch.object(mcp, "observer_binary", return_value=Path("synthetic")))
+        return (self.enterContext(patch.object(studio, "studio_pids", return_value=list(studios))),
+                self.enterContext(patch.object(mcp, "spawn")))
+
+    def test_first_connect_after_a_manual_close_needs_that_studio_to_be_gone(self):
+        identity = self.closed_by_hand()
+        studios, spawn = self.joining()
+        for answer in (("studio", 10.0), ("studio", None), OSError("denied")):
+            identity.side_effect = [answer] * 9 if isinstance(answer, tuple) else answer
+            with self.subTest(answer=answer):
+                self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
+                with self.assertRaises(mcp.ToolError):
+                    self.connect(rebuild=False)
+        spawn.assert_not_called()
+        identity.side_effect = None
+        # The PID now belongs to another process, or to none.
+        for answer in (("other", 99.0), None):
+            identity.return_value = answer
+            with self.subTest(answer=answer):
+                self.assertEqual(edit_owner.read(self.game, "main").state, "closed")
+        studios.return_value = [77]
+        with self.assertRaises(mcp.ToolError):
+            self.connect(rebuild=False)
+        spawn.assert_not_called()
+        studios.return_value = []
+        self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+
+    def test_a_manual_close_stays_unproven_without_the_process_or_with_an_observer(self):
+        self.closed_by_hand().return_value = None
+        self.assertEqual(edit_owner.read(self.game, "main").state, "closed")
+        self.held = True
+        self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
+        self.held = False
+        record = dict(alias="main", place_id=1, state="live", mode="edit", pid=42, lifetime_lock=True,
+                      session="tc2a1234-s1", epoch=1, started=1.0, updated=time.time(), api_port=30901)
+        self.record.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
+        self.record.write_text("{", encoding="utf-8")
+        self.assertNotEqual(edit_owner.read(self.game, "main").state, "closed")
+        self.record.unlink()
+        for state in (dict(client_pid=None), dict(client_pid=17, client_started=None),
+                      dict(client_started=10.0, mode="Play"), dict(mode="Edit", protocol_version=2),
+                      dict(protocol_version=3, complete=1), dict(complete=0, heartbeat=time.time())):
+            self.update(**state)
+            with self.subTest(state=state):
+                self.assertFalse(edit_owner.read(self.game, "main").vacant)
+
+    def test_an_unconfirmed_save_still_blocks_a_connect_after_a_manual_close(self):
+        self.closed_by_hand().return_value = None
+        _, spawn = self.joining()
+        with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True}):
+            with self.assertRaises(mcp.ToolError):
+                self.connect(rebuild=False)
+        spawn.assert_not_called()
+
+    def test_close_after_a_manual_close_answers_not_open_and_reconnects(self):
+        identity = self.closed_by_hand()
+        _, spawn = self.joining()
+        self.enterContext(patch.object(studio, "place_window_title", return_value="Game - Roblox Studio"))
+        self.enterContext(patch.object(studio, "_cached_title", return_value="Game - Roblox Studio"))
+        windows = self.enterContext(patch.object(studio, "_studio_windows", return_value={}))
+        self.assertEqual(studio.close_place(self.ws, "main")["state"], "still_open")
+        identity.return_value = None
+        # Another Studio with this title is not the one that left.
+        windows.return_value = {77: (5, "Game - Roblox Studio")}
+        self.assertEqual(studio.close_place(self.ws, "main")["state"], "still_open")
+        windows.return_value = {}
+        self.assertEqual(studio.close_place(self.ws, "main"), {"place": "main", "state": "not_open"})
+        self.assertFalse(bridge.closed_marker(self.ws.state, "main").exists())
+        spawn.assert_not_called()
+        with patch.object(mcp, "CONNECT_SECONDS", 0), patch.object(mcp, "observer_binary_stale", return_value=False):
+            answer = mcp.tool_studio(self.game, {"action": "close", "place": "main", "reconnect": True})
+        self.assertEqual(answer["studio"]["state"], "not_open")
+        spawn.assert_called_once()
+
+    def test_connect_after_a_manual_close_keeps_an_uncertain_edit_and_never_sends_it_twice(self):
+        path = "ReplicatedStorage/Example.luau"
+
+        def post(route, session, **fields):
+            return self.ws.receive(route, dict(place_id=1, session=session, epoch=1, mode="Edit",
+                                               protocol_version=3, request_id=str(next(self.requests)), **fields))
+
+        def inventory(session, source):
+            record = dict(path=path, instance_path="ReplicatedStorage.Example", source=source,
+                          metadata={"instance_id": "one"}, sync_status="Bridge")
+            snapshot_id = session + "-snap1"
+            post("/snapshot/start", session, count=1, snapshot_id=snapshot_id)
+            post("/snapshot/batch", session, scripts=[record], snapshot_id=snapshot_id)
+            post("/snapshot/finish", session, snapshot_id=snapshot_id)
+
+        inventory("plugin-a", "return 1\n")
+        self.update(client_pid=17, client_started=10.0)
+        local = self.ws.work_file("main", path)
+        bridge.atomic_write(local, "return 2\n")
+        job = self.ws.queue_apply("main", path)["id"]
+        self.assertEqual([item["id"] for item in post("/heartbeat", "plugin-a")["operations"]], [job])
+        post("/disconnect", "plugin-a", unloaded=True)
+        self.assertEqual(self.ws.operation(job)["state"], "uncertain")
+        _, spawn = self.joining()
+        with patch.object(bridge_recovery, "_identity", return_value=None):
+            self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+        inventory("tc2c1234-s1", "return 1\n")
+        self.assertEqual(post("/heartbeat", "tc2c1234-s1")["operations"], [])
+        self.assertEqual(self.ws.operation(job)["state"], "uncertain")
+        self.assertEqual(bridge.read_text(local), "return 2\n")
 
     def test_manual_close_then_recovered_observer_then_reopened_plugin(self):
         self.snapshot()

@@ -100,6 +100,19 @@ def _retry_after_doubt(ws, place, observer, row):
                  or bridge.Workspace._studio_gone(row)))
 
 
+def _studio_left(ws, place, row, terminal):
+    """The plugin said goodbye and the exact process that ran it has exited. A goodbye alone is also a plugin
+    reload, so without that proof the place may still be open."""
+    if (row["session"].startswith("tc") or row["protocol_version"] != 3 or row["mode"] != "Edit"
+            or row["heartbeat"] or row["complete"]):
+        return False
+    if (ws.state / f"tc-{place}.json").exists():
+        item = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+        if not item or item[2]["state"] not in terminal:
+            return False
+    return bridge.Workspace._studio_gone(row)
+
+
 def read(ws, place, *, db=None, observer=None, for_connect=False):
     """One indexed row and the matching lifetime lock. Never cache across a handoff."""
     from .observer_save import _held, _TERMINAL
@@ -142,7 +155,8 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                 return View("closed", source, token)
             return View("refreshing", source, token)
         if row["unloaded"]:
-            return View("recovering", source, token)
+            left = not held and _studio_left(ws, place, row, _TERMINAL)
+            return View("closed" if left else "recovering", source, token)
         if team or held or (ws.state / f"tc-{place}.json").exists():
             item = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
             if not item:
@@ -182,8 +196,9 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
         return View("unverified")
 
 
-def studio_route(ws, place):
+def studio_route(ws, place, *, closing=False):
     view = read(ws, place)
-    if view.state != "idle" and not (view.ready and view.source == PLUGIN):
+    if (view.state != "idle" and not (view.ready and view.source == PLUGIN)
+            and not (closing and view.state == "closed")):
         raise ValueError(WAIT)
     return view
