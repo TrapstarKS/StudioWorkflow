@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.2 · Windows x64 and Linux x64
+
+See [what 1.8.2 corrects](docs/release-1.8.2.md).
+
+- A place whose Studio was closed by hand can be joined again. `connect` no longer refuses it for good.
+- Apple Silicon keeps its experimental package.
+
 ## 1.8.1 · Windows x64 and Linux x64
 
 See [what 1.8.1 changes](docs/release-1.8.1.md).
