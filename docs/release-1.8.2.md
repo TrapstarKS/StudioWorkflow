@@ -23,6 +23,8 @@ See [Studio control](studio.md).
 
 The headless Play, syntax checks and place file queries do the same as in 1.8.1. They were built again because the tools must match the version of the package.
 
+The Linux x64 package was installed on a new Debian 12 virtual machine. The syntax check, a place file query and two Plays with a picture ran there. That computer had no files of Roblox Studio, so its pictures had no interface text and no default sky, as [Linux](setup.md#linux) describes.
+
 macOS is still experimental. The Apple Silicon tools were built and signed on another system and, when this page was written, checked without running them. Those of 1.8.1, built the same way, ran a Play with a picture on a hosted Mac without Studio. [Install on a Mac](mac.md) lists what still needs a person to check.
 
 ## Updating
