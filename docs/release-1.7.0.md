@@ -1,6 +1,6 @@
 # StudioWorkflow 1.7.0 for Windows x64
 
-Keep your 1.6.1 workspace and existing tool names. Python remains the default bridge. The experimental shared Rust bridge is off by default, and this package does not include it. Use [1.8.1](release-1.8.1.md). [1.7.1](release-1.7.1.md) corrects a Play result.
+Keep your 1.6.1 workspace and existing tool names. Python remains the default bridge. The experimental shared Rust bridge is off by default, and this package does not include it. Use [1.8.2](release-1.8.2.md). [1.7.1](release-1.7.1.md) corrects a Play result.
 
 ## Saving scripts
 
