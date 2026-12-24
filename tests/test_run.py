@@ -8,10 +8,12 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 
 import impact
+import run
 
 TESTS = Path(__file__).resolve().parent
 SOURCE = """\
@@ -56,6 +58,33 @@ class ScanTest(unittest.TestCase):
         found = scan("from . import a\nfrom .b import c\ndef late():\n    import studioworkflow.d\n")
         self.assertEqual(found.imports[impact.MODULE], {("studioworkflow", ("a",)), ("studioworkflow.b", ("c",))})
         self.assertEqual(found.imports["late"], {("studioworkflow.d", ())})
+
+
+class StallTest(unittest.TestCase):
+    def setUp(self):
+        self.real = 100.0
+        for owner, name, clock in ((time, "time", lambda: self.real), (time, "monotonic", lambda: self.real),
+                                   (run, "perf_counter", lambda: self.real), (run.random, "random", lambda: 0.5)):
+            self.enterContext(mock.patch.object(owner, name, clock))
+        self.stall = run.Stall(3)
+        self.stall.within = 4
+
+    def ahead(self, after):
+        self.real += after
+        return time.monotonic() - self.real
+
+    def test_the_clocks_jump_together_once_in_each_test(self):
+        self.assertEqual(self.ahead(50), 0, "no test yet")
+        for _ in range(2):
+            self.stall.begin()
+            self.assertEqual([self.ahead(after) for after in (0, 1.75, 0.5, 60)], [0, 0, 3, 3])
+            self.assertEqual(time.time(), time.monotonic())
+
+    def test_a_test_that_looks_late_still_sees_the_jump(self):
+        self.stall.begin()
+        self.assertEqual([self.ahead(after) for after in (2, 0.75, 0.5)], [0, 0, 3], "within the time left")
+        self.stall.begin()
+        self.assertEqual([self.ahead(after) for after in (10, 0)], [0, 3], "no time left")
 
 
 class RunTest(unittest.TestCase):
@@ -135,15 +164,19 @@ class RunTest(unittest.TestCase):
 
     def test_a_clock_that_jumps_finds_the_test_that_a_busy_machine_can_fail(self):
         self.write("tests/test_clock.py", """
+            from pathlib import Path
             import time
             import unittest
 
             class Clock(unittest.TestCase):
                 def passes(self, limit):
-                    began, real = time.monotonic(), time.perf_counter()
-                    while time.perf_counter() - real < 0.6:  # past the time assumed for a new test
+                    wait = float(Path(__file__).with_name("wait.txt").read_text())
+                    real, began, ahead = time.perf_counter(), time.monotonic(), 0
+                    # perf_counter never jumps, so the time that the machine took is left out.
+                    while ahead < 1 and time.perf_counter() - real < wait:
                         time.sleep(0.01)
-                    self.assertLess(time.monotonic() - began, limit)
+                        ahead = time.monotonic() - began - (time.perf_counter() - real)
+                    self.assertLess(ahead, limit)
 
                 def test_with_room(self):
                     self.passes(30)
@@ -152,8 +185,11 @@ class RunTest(unittest.TestCase):
                     self.passes(2)
             """)
         both = {"Clock.test_with_room": "passed", "Clock.test_without_room": "passed"}
+        self.write("tests/wait.txt", "0.6")  # past the time assumed for a new test
         self.assertEqual(self.run_tests("Clock")[0], both)
+        self.write("tests/wait.txt", "60")  # it ends at the jump
         self.assertEqual(self.run_tests("Clock", "--stall", "3", code=1)[0], {**both, "Clock.test_without_room": "failed"})
+        self.write("tests/wait.txt", "0.6")
         self.assertEqual(self.run_tests("Clock")[0], both)
 
     def test_everything_then_only_what_an_edit_can_reach(self):

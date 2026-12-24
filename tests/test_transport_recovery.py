@@ -237,6 +237,8 @@ class TransportRecoveryTest(unittest.TestCase):
         self.assertEqual(sum(job['path'] == self.path for job in self.jobs()), 1)
 
     def test_delivery_timeout_starts_at_delivery_and_tracks_chunk_activity(self):
+        # Twice one second from the limit, so only tick() moves the clock.
+        self.enterContext(patch('studioworkflow.bridge.time.time', lambda: self.now))
         baseline = 'a' * 310000
         self.snapshot([self.record(baseline)])
         self.local(baseline + '\n')
@@ -247,7 +249,7 @@ class TransportRecoveryTest(unittest.TestCase):
         self.tick(5)
         self.assertEqual(self.operation_row(operation)['state'], 'delivered')
         with self.workspace.connect() as connection:
-            connection.execute('UPDATE operations SET activity_at=? WHERE id=?', (time.time() - 29, operation['id']))
+            connection.execute('UPDATE operations SET activity_at=? WHERE id=?', (self.now - 29, operation['id']))
         self.post('/operation/chunk', id=operation['id'], position=1)
         self.tick(5)
         self.assertEqual(self.operation_row(operation)['state'], 'delivered')

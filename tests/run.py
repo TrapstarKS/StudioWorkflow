@@ -125,22 +125,26 @@ class Unsynced(sqlite3.Connection):
 
 
 class Stall:
-    """Clocks that jump ahead once in each test, as they do for a process on a machine that stopped for some seconds."""
+    """Clocks that jump ahead once in each test, as they do for a process on a machine that stopped for some seconds.
+    A test cannot tell a jump that came before its first look at a clock, so that look is what picks the moment."""
 
     def __init__(self, seconds):
-        self.seconds, self.ahead, self.at, self.within = seconds, 0, None, GUESS
+        self.seconds, self.ahead, self.at, self.end, self.within = seconds, 0, None, None, GUESS
         for name in ("time", "monotonic"):
             setattr(time, name, self.over(getattr(time, name)))
 
     def over(self, clock):
         def now():
-            if self.at is not None and perf_counter() >= self.at:
+            look, at, end = perf_counter(), self.at, self.end  # another thread can change them
+            if end is not None:
+                self.at, self.end = look + random.random() * max(0, end - look), None
+            elif at is not None and look >= at:
                 self.ahead, self.at = self.seconds, None
             return clock() + self.ahead
         return now
 
     def begin(self):
-        self.ahead, self.at = 0, perf_counter() + random.random() * self.within
+        self.ahead, self.at, self.end = 0, None, perf_counter() + self.within
 
 
 def skip_disk_waits():
