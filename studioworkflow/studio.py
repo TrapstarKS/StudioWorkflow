@@ -2508,7 +2508,7 @@ def close_place(workspace, place, wait=45, *, progress=None):
             advance("locating_studio")
             place_id = workspace.config["places"][place]["place_id"]
             if hasattr(workspace, "database"):
-                owner = edit_owner.studio_route(workspace, place)
+                owner = edit_owner.studio_route(workspace, place, closing=True)
                 with studio_lifecycle.operation(workspace, place, "close") as operation:
                     operation.studio_view = owner
             original = _session(workspace, place)

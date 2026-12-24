@@ -171,7 +171,7 @@ After a confirmed `saved` or `nothing_new`, closing checks the cloud timing agai
 
 `dialog_open` can identify a blocking dialog on the selected window. On macOS this needs Accessibility. Leave the process running and let the owner resolve it. Recheck the window, mode and saved version before any further action. Never use a timeout to infer closure.
 
-On macOS a second graceful quit requires an explicit plugin disconnect and confirmation of the original app's sole start window. Missing heartbeats alone cannot establish exit. Treat `not_saved`, `still_open`, errors and timeouts as unresolved. Leave the session intact, check the bridge, permissions and Studio dialogs, and do not reconnect. Only `closed` or verified `not_open` can allow an explicitly requested MCP `reconnect: true`. Inspect `reconnected` separately.
+On macOS a second graceful quit requires an explicit plugin disconnect and confirmation of the original app's sole start window. Missing heartbeats alone cannot establish exit. Treat `not_saved`, `still_open`, errors and timeouts as unresolved. Leave the session intact, check the bridge, permissions and Studio dialogs, and do not reconnect. Only `closed` or verified `not_open` can allow an explicitly requested MCP `reconnect: true`. Inspect `reconnected` separately. A Studio closed by hand counts as closed once the plugin has disconnected and the exact process it ran in has exited: `close` then answers `not_open` and an explicit `connect` can join, also in a place that never had an observer. If that process cannot be checked, the place stays `recovering`.
 
 ## Compare and publish
 
