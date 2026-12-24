@@ -238,10 +238,13 @@ class Turns(unittest.TestCase):
         code = """import ctypes, subprocess, sys
 kernel = ctypes.WinDLL("kernel32"); kernel.GetCurrentProcess.restype = ctypes.c_void_p
 kernel.GetPriorityClass.argtypes = (ctypes.c_void_p,)
+kernel.SetPriorityClass.argtypes = ctypes.c_void_p, ctypes.c_uint32
 if len(sys.argv) < 2:
     from studioworkflow.turns import ask_for_turns
     ask_for_turns()
     subprocess.run([sys.executable, "-c", sys.stdin.read(), "child"], check=True)
+elif sys.argv[1] == "most":
+    kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x8000)
 print(hex(kernel.GetPriorityClass(kernel.GetCurrentProcess())))"""
         def run(given, *arguments):
             done = subprocess.run([sys.executable, "-c", code, *arguments], input=code, capture_output=True, text=True,
@@ -251,8 +254,9 @@ print(hex(kernel.GetPriorityClass(kernel.GetCurrentProcess())))"""
 
         normal, below, above = (subprocess.NORMAL_PRIORITY_CLASS, subprocess.BELOW_NORMAL_PRIORITY_CLASS,
                                 subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
-        # A job object can hold every process inside it to one priority. Nothing here can go above it then.
-        ceiling, = run(above, "child")
+        # A job object can hold every process inside it to one priority. Nothing here can go above it then. The process
+        # asks by itself: the python.exe of a venv starts another one, which is normal even when the first is above it.
+        ceiling, = run(normal, "most")
         held = ceiling != hex(above)
         self.assertEqual(run(normal), [ceiling, ceiling] if held else [hex(normal), hex(above)])
         self.assertEqual(run(below), [ceiling, ceiling] if held else [hex(below), hex(below)])
