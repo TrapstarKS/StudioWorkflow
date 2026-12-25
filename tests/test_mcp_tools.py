@@ -140,6 +140,11 @@ class ShortListTests(unittest.TestCase):
                 self.assertNotIn("isError", mcp.handle(self.game, request(name, **arguments)))
         self.assertEqual([name for name, _ in sent], ["wait_synced", "finish", "find_instances", "wait_synced", "read"])
 
+    def test_help_takes_the_name_the_client_shows(self):
+        for topic in ("play_test", "edit.apply"):
+            self.assertEqual(mcp_tools.help_text(mcp.TOOLS, {"topic": f"mcp__plugin_game_studioworkflow__{topic}"}),
+                             mcp_tools.help_text(mcp.TOOLS, {"topic": topic}))
+
     def test_a_field_that_differs_between_actions_keeps_its_types(self):
         fields = {tool["name"]: tool["inputSchema"]["properties"] for tool in self.listed("short")}
         self.assertEqual(fields["read"]["limit"], {"type": "number"})

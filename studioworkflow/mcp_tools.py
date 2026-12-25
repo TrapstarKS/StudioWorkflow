@@ -221,6 +221,8 @@ def help_text(tools, arguments):
     if topic is not None and not isinstance(topic, str):
         raise ValueError("topic must be text")
     topic = (topic or "").strip()
+    if topic.startswith("mcp__"):
+        topic = topic.rpartition("__")[2]  # the name with the prefix the client shows
     guides = {f"pages/{page.stem}": page for page in sorted(PAGES.glob("*.md"))}
     older = {}
     for name, (_, _, actions) in SHORT.items():
