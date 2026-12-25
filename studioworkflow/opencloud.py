@@ -161,6 +161,7 @@ class OpenCloud:
         raise CloudError(f"unknown action {action}")
 
     def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=90):
+        wait_seconds = 90 if wait_seconds is None else float(wait_seconds)  # before the POST: after it the script runs
         base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{int(version)}" if version else "")
         task = self.call("POST", f"{base}/luau-execution-session-tasks",
                          body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
@@ -175,9 +176,9 @@ class OpenCloud:
             try:
                 task = self.call("GET", f"/cloud/v2/{path}")
             except CloudError as error:  # without the path, the only way on would be to run the code again
-                return {"state": task.get("state"), "task": path,
-                        "note": f"The code was sent and may have run, but its state could not be read: {error} "
-                                "Call again with the task path to poll, not with the script"}
+                return {"state": "UNKNOWN", "task": path, "error": str(error),
+                        "note": "The script was sent and may have run, but its state could not be read. Do not run it again: "
+                                "call again with the task path to poll"}
         result = {"state": task.get("state"), "task": path}
         if task.get("output") is not None:
             result["results"] = (task.get("output") or {}).get("results")

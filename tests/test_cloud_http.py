@@ -255,7 +255,7 @@ class CloudAnswers(unittest.TestCase):
     def test_code_that_was_sent_keeps_its_task_when_a_poll_fails(self):
         cloud = self.cloud({"path": "tasks/9", "state": "PROCESSING"}, refused(500), refused(500))
         result = cloud.run_luau(1, 2, "code")
-        self.assertEqual((result["task"], result["state"]), ("tasks/9", "PROCESSING"))
+        self.assertEqual((result["task"], result["state"]), ("tasks/9", "UNKNOWN"))
         self.assertIn("may have run", result["note"])
         self.assertEqual([method for method, *_ in self.sent], ["POST", "GET", "GET"])
         with self.assertRaisesRegex(opencloud.CloudError, "The code may have run"):

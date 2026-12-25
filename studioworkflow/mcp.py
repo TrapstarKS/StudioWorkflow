@@ -610,7 +610,11 @@ def is_number(value):
         return False
 
 
-INSTANCE_WRITES = ("set_properties", "create_instance", "undo")  # the other tools that change something ask for confirm
+INSTANCE_WRITES = ("set_properties", "create_instance", "undo")
+# The rest that changes something without a confirm field. An ignored field could be the one that names the place or
+# that asks for a harmless run, such as read_only=true in cloud_luau.
+UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint", "cloud_luau", "game_passes",
+                      "developer_products")
 
 
 def call_tool(target, name, arguments):
@@ -625,7 +629,10 @@ def call_tool(target, name, arguments):
             return function(target.isolated_workspace(arguments), payload)
         play_arguments(arguments)
     known = TOOLS[name][2]
-    if ("confirm" in known or name in INSTANCE_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
+    strict = "confirm" in known or name in INSTANCE_WRITES or name in UNCONFIRMED_WRITES
+    if name in UNCONFIRMED_WRITES and arguments.get("confirm") is True:
+        arguments = {field: value for field, value in arguments.items() if field != "confirm"}  # asks for nothing less
+    if strict and (unknown := sorted(arguments.keys() - known.keys())):
         raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
     for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
@@ -2885,7 +2892,8 @@ def tool_history(game, a):
 
 def tool_pause_sync(game, a):
     command = "pause-outbound" if a.get("paused", True) else "unpause-outbound"
-    arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") else [])
+    # Only a call without place means every place. A blank one is a place that got lost on the way.
+    arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") is not None else [])
     return game.cli(*arguments, *(["--reason", a["reason"]] if a.get("reason") else []))
 
 

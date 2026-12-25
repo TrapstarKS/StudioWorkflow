@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import bridge_recovery, detached, finish, mcp, mcp_batch, studio_reply
+from studioworkflow import bridge_recovery, detached, finish, mcp, mcp_batch, opencloud, studio_reply
 import test_finish
 import test_mcp_batch
 import test_new_scripts
@@ -113,6 +113,47 @@ class LiveDataTests(unittest.TestCase):
         with self.assertRaisesRegex(mcp.ToolError, "set needs value"):
             mcp.tool_datastore(game, {"action": "set", "store": "Coins", "key": "P1", "confirm": True})
         game.cloud.assert_not_called()
+
+    def test_a_field_that_would_be_ignored_stops_what_asks_for_no_confirmation(self):
+        for name, arguments in (
+                ("luau", {"action": "cloud", "script": "return 1", "read_only": True}),
+                ("cloud_luau", {"script": "return 1", "read_only": True}),
+                ("game_passes", {"action": "update", "id": "5", "displayName": "VIP"}),
+                ("developer_products", {"action": "create", "name": "Gems", "price": 5, "confirm": False}),
+                ("pause_sync", {"place": "main", "pause": False}), ("pause_sync", {"places": "main"}),
+                ("hold", {"path": "A.luau", "action": "rebase", "side": "studio"}), ("checkpoint", {"alias": "main"}),
+                ("connect", {"readonly": True}), ("disconnect", {"alias": "main"}), ("setup", {"place_id": 1, "root": "x"})):
+            game = mock.Mock(spec=mcp.Game)
+            with self.subTest(name=name, arguments=arguments):
+                with self.assertRaisesRegex(mcp.ToolError, "has no field .* Nothing was run"):
+                    mcp.call_tool(game, *mcp.mcp_tools.resolve(name, arguments))
+                self.assertEqual(game.mock_calls, [])
+
+    def test_a_cloud_script_that_started_is_named_when_its_result_cannot_be_read(self):
+        cloud = opencloud.OpenCloud.__new__(opencloud.OpenCloud)
+        started = {"path": "tasks/7", "state": "QUEUED"}
+        lost = opencloud.CloudError("Open Cloud returned 503.", retryable=True)
+        for wait in (90, "5", None):
+            with self.subTest(wait=wait), mock.patch.object(cloud, "call", side_effect=[started, lost]) as call, \
+                    mock.patch.object(opencloud.time, "sleep"):
+                answer = cloud.run_luau(1, 2, "return 1", wait_seconds=wait)
+                self.assertEqual((answer["task"], answer["state"]), ("tasks/7", "UNKNOWN"))
+                self.assertIn("Do not run it again", answer["note"])
+                self.assertEqual([one.args[0] for one in call.call_args_list], ["POST", "GET"])
+
+    def test_a_blank_place_does_not_pause_every_place(self):
+        game = mock.Mock(spec=mcp.Game, config={"places": {"lobby": {}, "arena": {}}})
+        game.place.side_effect = lambda name: mcp.Game.place(game, name)
+        with self.assertRaisesRegex(mcp.ToolError, "Choose a place"):
+            mcp.call_tool(game, "pause_sync", {"place": ""})
+        game.cli.assert_not_called()
+        mcp.call_tool(game, "pause_sync", {})
+        game.cli.assert_called_once_with("pause-outbound")
+
+    def test_confirm_true_is_no_reason_to_refuse(self):
+        game = mock.Mock(spec=mcp.Game)
+        mcp.call_tool(game, "cloud_luau", {"script": "return 1", "confirm": True})
+        game.cloud.return_value.run_luau.assert_called_once()
 
 
 class ReplyTests(unittest.TestCase):
