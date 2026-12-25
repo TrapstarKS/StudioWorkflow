@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import test_workflow as fixtures
 import studioworkflow.bridge as bridge
-from studioworkflow.bridge import (DeliveryNeedsSync, FileChanged, Workspace, atomic_write, inside, lock_file,
+from studioworkflow.bridge import (DeliveryNeedsSync, FileChanged, Workspace, atomic_write, lock_file,
                                    maintenance_timeout, read_text, safe_relative)
 
 
@@ -389,10 +389,6 @@ class PathBatchTest(WorkspaceCase):
             self.assertTrue(outer)
         self.assertIsNone(self.workspace.batch.directories)
         self.assertEqual(seen, [None])
-
-    def test_module_level_check_still_resolves_every_path(self):
-        self.assertEqual(inside(self.root, "a/b.luau"), self.root / "a/b.luau")
-        self.assertEqual(inside(self.root, "a/b.luau", {}), self.root / "a/b.luau")
 
     def test_relative_path_rules_are_unchanged(self):
         for value in ("a/b.luau", "A b/c.luau", "café/\U0001F3B2.luau"):

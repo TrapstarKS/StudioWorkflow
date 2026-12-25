@@ -92,7 +92,7 @@ It takes under five minutes and writes `build/mac-check.json` without personal p
 | `tests/mac_job.py`, on GitHub's Apple Silicon and Intel Macs, without Studio | From 1.8.0 on: installation in one command, the login item, the suites above and the macOS calls against the real system |
 | Files inspected without running them | Tools built on another system: header, linked libraries, the signature on Apple Silicon and, from 1.8.1 on, each system library and function they use against the lists in Apple's SDKs from macOS 11.3 to 26.5 |
 
-The `tests/mac_job.py` row says what the job checks, not that it passed: the result is in the summary of the latest **Tests** run on GitHub.
+The `tests/mac_job.py` row says what the job checks, not that it passed: the result is in the summary of the latest **Mac ARM** run on GitHub for Apple Silicon, and of the latest **Tests** run on `main` for Intel.
 
 ## What still needs a person with a Mac
 

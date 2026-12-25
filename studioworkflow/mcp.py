@@ -601,6 +601,9 @@ def is_number(value):
         return False
 
 
+INSTANCE_WRITES = ("set_properties", "create_instance", "undo")  # the other tools that change something ask for confirm
+
+
 def call_tool(target, name, arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
@@ -612,7 +615,10 @@ def call_tool(target, name, arguments):
             payload, _ = play_arguments(payload)
             return function(target.isolated_workspace(arguments), payload)
         play_arguments(arguments)
-    for field, schema in TOOLS[name][2].items():
+    known = TOOLS[name][2]
+    if ("confirm" in known or name in INSTANCE_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
+        raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
+    for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
             flag(arguments, field)
         elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
@@ -2853,6 +2859,12 @@ def read_instances(game, a, operation, **fields):
 
 
 def edit_instances(game, a, operation, **fields):
+    # Both editors take no path for the place itself.
+    needed = {"set": "path", "delete": "path", "create": "parent"}.get(operation)
+    target = fields.get(needed)
+    if needed and not (isinstance(target, str) and target.strip() or isinstance(target, list) and target
+                       and all(isinstance(name, str) for name in target)):
+        raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. {mcp_route.NOT_SENT}")
     return mcp_route.write(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
 
 
@@ -4966,6 +4978,8 @@ def tool_datastore(game, a):
     action = a.get("action", "list_stores")
     if action in ("set", "delete", "increment"):
         require_confirm(a, f"{action} changes live player data.")
+    if action == "set" and a.get("value") is None:
+        raise ToolError("set needs value. Nothing was changed.")
     return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
                                   a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
 

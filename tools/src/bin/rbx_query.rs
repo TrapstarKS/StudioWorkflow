@@ -174,7 +174,7 @@ impl Cache {
         if !self.entry.as_ref().is_some_and(|(file, seen, _)| file == path && *seen == stamp) {
             // drop the old one first; a decoded XML place is many times its file size
             self.entry = None;
-            self.entry = Some((path.to_string(), stamp, dom::Dom::new(load(path)?)));
+            self.entry = Some((path.to_string(), stamp, load(path)?));
             self.loads += 1;
         }
         Ok(self.entry.as_ref().expect("the file was just read").2.as_ref())
@@ -639,7 +639,11 @@ fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     }
     if action == "run" {
         let options = luau_place::Options::parse(request)?;
-        let mut result = luau_place::run(cache.tree(file)?, &options, file);
+        let tree = cache.tree(file)?;
+        let mut result = luau_place::run(tree, &options, file);
+        if let Some(fault) = tree.fault() {
+            return Err(fault.into());
+        }
         result["file"] = json!(file);
         result["action"] = json!(action);
         return Ok(result);

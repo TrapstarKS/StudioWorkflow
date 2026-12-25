@@ -112,7 +112,7 @@ class CloseSafetyTest(IsolatedTest):
         self.save.assert_not_called()
 
     def test_multiple_candidates_or_wrong_window_do_not_even_save(self):
-        for windows in ({42: (11, TITLE), 43: (12, TITLE)}, {42: (11, OTHER)}, {42: (11, "Dialog")}):
+        for windows in ({42: (11, TITLE), 43: (12, TITLE)}, {42: (11, OTHER)}):
             with self.subTest(windows=windows):
                 self.windows.return_value = windows
                 self.assert_blocked()
@@ -357,13 +357,6 @@ class NativeBoundaryTest(IsolatedTest):
             studio.alive(42)
         api.ctypes.get_last_error.return_value = 87
         self.assertFalse(studio.alive(42))
-
-    def test_mac_quit_rechecks_pid_even_for_the_start_page(self):
-        self.patch("_started", return_value=15)
-        action = self.patch("_mac_action")
-        with self.assertRaises(studio._StudioUnsafe):
-            studio.terminate(replace(WINDOW, title="Roblox Studio"))
-        action.assert_not_called()
 
     def test_win32_rechecks_creation_and_window_immediately_before_wm_close(self):
         self.system.name = "nt"

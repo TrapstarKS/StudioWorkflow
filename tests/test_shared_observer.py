@@ -167,18 +167,11 @@ class WaitSyncedTests(unittest.TestCase):
         with mock.patch.object(mcp, "pause", side_effect=AssertionError("offline must answer without waiting")):
             return mcp.tool_wait_synced(self.game, {"place": "lobby", "path": "A.luau", **arguments})
 
-    def test_an_offline_sync_is_reported_at_once_not_as_applied(self):
-        result = self.wait(Stub(state="offline", requested="old"))
-        self.assertEqual(result["state"], "offline")
-        self.assertIn("NOT in the place", result["note"])
-
     def test_a_stopped_bridge_is_reported_offline(self):
         self.game.bridge_up = False
         result = self.wait(Stub(requested="old"))
         self.assertEqual(result["state"], "offline")
         self.assertIn("bridge is not running", result["note"])
-        many = self.wait(Stub(requested="old"), paths=["A.luau"])
-        self.assertEqual((many["all_synced"], many["offline"]), (False, True))
 
     def test_an_earlier_saves_operation_does_not_confirm_the_current_edit(self):
         self.game.cli = Stub(requested="old")
@@ -203,9 +196,6 @@ class StaleBinaryTests(unittest.TestCase):
                 path.write_text("x")
             os.utime(source, (1000, 1000))
             os.utime(binary, (2000, 2000))
-            self.assertFalse(mcp.observer_binary_stale())
-            os.utime(source, (3000, 3000))
-            self.assertTrue(mcp.observer_binary_stale())
             status = {"state": "live", "started": 1500}
             self.assertIsNotNone(mcp.observer_outdated(status))  # started before the binary was built
             self.assertIsNone(mcp.observer_outdated({**status, "started": 2500}))

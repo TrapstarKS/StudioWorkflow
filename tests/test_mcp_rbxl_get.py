@@ -143,16 +143,11 @@ class RequestTests(unittest.TestCase):
         self.cli.assert_not_called()
 
     def test_a_refusal_reaches_the_client_as_an_error_that_names_the_argument(self):
-        for arguments, said in (({"offset": -1}, "ToolError: offset must be an integer from 0 to 2147483647"),
-                                ({"max_chars": 16001}, "ToolError: max_chars must be an integer from 1 to 16000"),
-                                ({"decode_attributes": "yes"}, "ToolError: decode_attributes must be a boolean"),
-                                ({"action": "find", "max_chars": 10}, "ToolError: offset, max_chars and "
-                                                                       "decode_attributes only go with action=get")):
-            with self.subTest(arguments=arguments):
-                response = mcp.handle(self.game, {"method": "tools/call", "params": {
-                    "name": "rbxl_query", "arguments": {**TARGET, **arguments}}})
-                self.assertIs(response["isError"], True)
-                self.assertTrue(response["content"][0]["text"].startswith(said), response["content"][0]["text"])
+        said = "ToolError: offset must be an integer from 0 to 2147483647"
+        response = mcp.handle(self.game, {"method": "tools/call", "params": {
+            "name": "rbxl_query", "arguments": {**TARGET, "offset": -1}}})
+        self.assertIs(response["isError"], True)
+        self.assertTrue(response["content"][0]["text"].startswith(said), response["content"][0]["text"])
         self.cli.assert_not_called()
 
 

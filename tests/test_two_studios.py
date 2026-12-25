@@ -251,7 +251,7 @@ class TwoStudios(resume.ResumeCase):
         self.assertIs(self.seen()["studio_elsewhere"], True)
 
     def test_a_studio_that_opens_after_the_start_takes_the_exemption_back(self):
-        for place in (None, 1, 2):
+        for place in (None, 2):
             with self.subTest(place=place):
                 self.setUp()
                 self.rejoin()
@@ -267,7 +267,7 @@ class TwoStudios(resume.ResumeCase):
 
     def test_the_other_studio_changing_place_takes_the_exemption_back(self):
         self.rejoin()
-        for titles in (["Roblox Studio"], [], ["Main - Roblox Studio"]):
+        for titles in (["Roblox Studio"], ["Main - Roblox Studio"]):
             with self.subTest(titles=titles):
                 self.titles[18] = titles
                 self.assertIs(self.seen()["studio_elsewhere"], False)

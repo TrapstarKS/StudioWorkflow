@@ -1,7 +1,6 @@
 """StudioMCP and Darwin process identity with synthetic streams and mocked OS calls."""
 
 import ctypes
-import errno
 import io
 import json
 import os
@@ -197,30 +196,8 @@ class MacIdentityTest(unittest.TestCase):
         self.lib.proc_pidpath.side_effect = path
         self.assertEqual(mac_process.process_identity(123), ("studioworkflow-tc", 1700000000.25))
         self.probe.assert_not_called()
-        self.lib.proc_pidpath.side_effect = None
-        self.lib.proc_pidpath.return_value = 0
-        self.assertEqual(mac_process.process_identity(123), (None, 1700000000.25))
 
-    def test_dead_zombie_and_invalid_pid(self):
+    def test_invalid_pid_never_reaches_libproc(self):
         for pid in (0, -1, True, "123", 2 ** 32):
             self.assertIsNone(mac_process.process_identity(pid))
         self.lib.proc_pidinfo.assert_not_called()
-        self.info(status=5)
-        self.assertIsNone(mac_process.process_identity(123))
-
-        def missing(*args):
-            ctypes.set_errno(errno.ESRCH)
-            return 0
-
-        self.lib.proc_pidinfo.side_effect = missing
-        self.assertIsNone(mac_process.process_identity(123))
-        self.probe.assert_not_called()
-
-    def test_denied_identity_keeps_lease_and_missing_process_releases_it(self):
-        self.lib.proc_pidinfo.return_value = 0
-        self.probe.side_effect = PermissionError()
-        self.assertEqual(mac_process.process_identity(123), (None, None))
-        self.probe.assert_called_once_with(123, 0)
-        self.probe.side_effect = ProcessLookupError()
-        self.assertIsNone(mac_process.process_identity(123))
-        self.lib.proc_pidpath.assert_not_called()

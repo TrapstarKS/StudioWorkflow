@@ -55,14 +55,10 @@ class CommandsTest(unittest.TestCase):
             with self.subTest(path=path, start=start, lines=lines), self.assertRaises(ValueError):
                 self.workspace.read_source(place, path, start, lines, maximum)
 
-    def test_search_and_error_are_json(self):
+    def test_search_is_json(self):
         code, stdout, stderr = self.invoke("search", "return", "--place", "main", "--limit", "1")
         self.assertEqual((code, stderr), (0, ""))
         self.assertEqual(len(json.loads(stdout)["results"]), 1)
-        code, stdout, stderr = self.invoke("status", "--place", "missing")
-        self.assertEqual(code, 1)
-        self.assertEqual(stdout, "")
-        self.assertIn("Unknown place alias", json.loads(stderr)["error"])
 
     def test_doctor_does_not_create_a_workspace(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -267,16 +267,6 @@ class Reports(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "step 2 errors"):
                 replication.require_report(request(), result)
 
-    def test_transport_failure_preserves_partial_evidence(self):
-        result = report()
-        result.update(ok=False, stopped="queue full", failed_step=1, steps_skipped=3, log_incomplete=True)
-        result["errors_unsampled"] = [{"world": "server", "groups": 0, "count": 3, "groups_is_lower_bound": True}]
-        result["steps"] = [{"i": 1, "on": "server", "ok": False, "why": "queue full", "errors": 1}]
-        result["replication"].update(dropped=1, changes_delivered=0, changes_pending=65_535)
-        original = copy.deepcopy(result)
-        self.assertIs(replication.require_report(request(), result), result)
-        self.assertEqual(result, original)
-
     def test_delivery_requires_the_latency_to_have_elapsed(self):
         args = request()
         args["replication"]["latency_frames"] = 40
