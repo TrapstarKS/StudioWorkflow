@@ -136,20 +136,7 @@ class Game:
         return self.bridge_health() is not None
 
     def version_warnings(self, health):
-        from . import code_fingerprint
-        from .installation import plugin_state
-        warnings = []
-        code = (health or {}).get("code") or {}
-        if health is not None and code.get("fingerprint") != code_fingerprint():
-            warnings.append(f"The sync bridge runs other StudioWorkflow code ({code.get('module_directory', 'an older copy')}); "
-                            "call update to restart it on this version")
-        try:
-            plugin = plugin_state(self.root)
-        except (OSError, ValueError, KeyError):
-            plugin = {"installed": False}
-        if plugin["installed"] and not plugin["current"]:
-            warnings.append("The Studio plugin is older than this StudioWorkflow. Schedule an authorized update outside "
-                            "Play. The updated plugin loads the next time the place opens in Studio.")
+        warnings = mcp_health.release_warnings(self, health)
         if observer_binary_stale():
             warnings.append("studioworkflow-tc is older than its source (new tools answer 'unknown op'); connect rebuilds "
                             f"it when no observer runs, or {binaries.build_hint(REPOSITORY)}")
@@ -161,6 +148,10 @@ class Game:
         with gate:
             if self.bridge_alive():
                 return False
+            if older := mcp_health.older_server(self):
+                error = ToolError("{}. {}".format(*older))
+                error.details = {"code": "server_older", "action": older[1]}
+                raise error
             from .bridge_ports import bind_failure
             launched = time.time()
             with (self.state / "mcp-bridge.log").open("ab") as log:
@@ -1332,8 +1323,10 @@ def tool_status(game, a):
     started = time.monotonic()
     health = game.bridge_health()
     latency = round((time.monotonic() - started) * 1000)
-    warnings = [] if a.get("mode") == "health" else list(game.version_warnings(health))
+    warnings = list(mcp_health.release_warnings(game, health) if a.get("mode") == "health"
+                    else game.version_warnings(health))
     versions = mcp_health.versions(health, warnings)
+    versions["bridge"] = ((health or {}).get("code") or {}).get("version")
     supervisor = mcp_health.supervisor(game.state) if isinstance(getattr(game, "state", None), Path) else {}
     if supervisor.get("state") == "stale":
         warnings.append(f"Supervisor heartbeat stopped {supervisor['age_seconds']} s ago. Check supervisor.log.")
@@ -1478,6 +1471,8 @@ def tool_connect(game, a):
         raise ToolError("take_over is not supported. Keep the existing Studio and Play sessions running.")
     with studio_operation(game, game.place(a.get("place")), "connect") as operation:
         result = connect_locked(game, a)
+        if result.get("bridge_started") and (note := mcp_health.newer_server(game)):
+            result["versions"] = note
         operation.finish({"state": "connected" if result.get("connected")
                           else "joining" if not result.get("rebuilding") else "rebuilding"})
         return result
@@ -1729,7 +1724,7 @@ def studio_locked(game, a):
         game._studio_listing = game._studio_tools = None
     if action == "open":
         original = open_guard(game, place)
-        game.ensure_bridge()
+        started = game.ensure_bridge()
         owner = open_guard(game, place)
         if owner.ready:
             opened = {"state": "already_open", "place": place, "place_id": game.place_id(place), **owner.public()}
@@ -1737,7 +1732,9 @@ def studio_locked(game, a):
             raise edit_owner.refusal(owner, ToolError, code="edit_owner_changed" if owner != original else "cancelled")
         else:
             opened = game.cli("studio-open", "--place", place)
+        versions = mcp_health.newer_server(game) if started is True else None
         return {"observer": {"stopped": False, "note": "No disconnect requested."}, "studio": opened,
+                **({"versions": versions} if versions else {}),
                 "note": "Check status for a complete Edit inventory. Keep Play running "
                         "during edits and checks. Saving, closing and reconnecting each need separate user approval."}
     if action == "save":

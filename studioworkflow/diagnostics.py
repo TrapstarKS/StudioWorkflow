@@ -21,11 +21,14 @@ SLOW_HEALTH_MS = 1000
 SLOW_HEARTBEAT_SECONDS = 15
 
 
-def command(root, *arguments):
-    """Forward slashes on Windows: cmd and PowerShell accept them, Git Bash drops unquoted backslashes."""
+def command(root, *arguments, python=None):
+    """Forward slashes on Windows: cmd and PowerShell accept them, Git Bash drops unquoted backslashes. `python` names
+    one of several installed copies."""
+    parts = [*([Path(python), "-m", "studioworkflow"] if python else ["studioworkflow"]),
+             *(["--root", Path(root)] if root else []), *arguments]
     if sys.platform == "win32":
-        return subprocess.list2cmdline(["studioworkflow", "--root", Path(root).as_posix(), *arguments])
-    return shlex.join(["studioworkflow", "--root", str(root), *arguments])
+        return subprocess.list2cmdline([part.as_posix() if isinstance(part, Path) else part for part in parts])
+    return shlex.join(map(str, parts))
 
 
 def probe_health(workspace, *, on_verified=None):

@@ -301,6 +301,18 @@ An `update` that changes the Studio plugin reaches a game only when its Studio i
 
 Refresh the Claude Code plugin separately with `studioworkflow claude-plugin --install` if installed. Refresh any [workspace-specific Play binary](mcp.md#workspace-specific-play-binary) and restart MCP. For builds from source and platform qualification, see [contributing](../CONTRIBUTING.md#release-checks).
 
+### One version everywhere
+
+A computer can hold several copies of StudioWorkflow: the one that set a game up, the one behind an MCP connector and the one a running bridge started from. `status` compares them in both modes, and each warning ends with the command to run.
+
+| What differs | What happens |
+| --- | --- |
+| The bridge or the Studio plugin is older than the MCP server | The warning gives `update` and its command line, with this server's Python. Run it when authorized and outside Play. |
+| The game was set up by an older copy and its bridge is stopped | The server starts the bridge with its own version. The answer carries `versions` with the same `update` step. |
+| The game was set up by a newer copy, or its bridge is newer | An older server never starts that bridge: the call fails with `server_older`. Do not call `update` from there, it would take the game back. Run `claude-plugin --install` with the newer copy's Python, or make that Python the connector's command, and restart the session. |
+
+The copy that set a game up is the `module_directory` of `.studio-workflow/installation.json`. A copy that is no longer on the disk is not compared.
+
 ### Login and bridge recovery
 
 The setup scripts use the installed Python package in isolated mode after pip finishes. For Windows login, the installer resolves the user's Startup known folder independently of process `APPDATA`. New launchers select the package directory without appending the caller's `PYTHONPATH`. Check `status.startup` after switching environments. Its version comes from the recognized module's file without running it. Missing or unrecognized launchers can have null fields. Verify the running bridge separately.
