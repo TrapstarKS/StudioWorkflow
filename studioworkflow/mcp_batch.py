@@ -379,8 +379,10 @@ def take_back(host, game, place, action, steps):
             if not done:
                 raise
             stopped = mcp_route.short(error) + "."
-            if outcome(error, host) == "unknown":
-                last = {**last, "ok": False, **mcp_route.UNKNOWN_DETAILS}
+            if outcome(error, host) == "unknown":  # what the one before it said is not said of this one
+                last = {"ok": False, "delivery": {"status": "unknown", "retry_safe": False}, "server_confirmed": False,
+                        "note": f"The {action} after the ones in {said} left and its result is unknown. Call it with "
+                                "action=history and read the instances back before any other edit.", **mcp_route.UNKNOWN_DETAILS}
             break
         done.append(last.get(said))
         if (last.get("delivery") or {}).get("status") in ("partial", "failed", "session_ended"):

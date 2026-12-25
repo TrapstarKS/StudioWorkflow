@@ -475,6 +475,7 @@ class UndoStepsTests(RouteCase):
         self.game.live.side_effect = [undone("set C"), lost()]
         answer = self.call("undo", steps=5)
         self.assertEqual((answer["steps"], answer["code"]), (1, "delivery_unknown"))
+        self.assertEqual((answer["delivery"]["status"], "was sent" in answer["note"]), ("unknown", False))
         self.game.live.side_effect = [undone("set C"), lost()]
         reply = mcp.handle(self.game, {"method": "tools/call", "params": {"name": "undo", "arguments": {"steps": 5}}})
         self.assertTrue(reply["isError"])
