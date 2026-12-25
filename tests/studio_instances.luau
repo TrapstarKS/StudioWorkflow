@@ -1,5 +1,6 @@
 -- Runs what the MCP server sends to execute_luau in a small place, with only Lune.
--- lune run studio_instances.luau INPUT: { code, tree = { service = { {name, class, children, locked} } } } -> { reply, tree, recordings }
+-- lune run studio_instances.luau INPUT: { code, place, tree = { service = { {name, class, children, attributes} } } }
+--     -> { reply, tree, services, recordings }
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
@@ -35,8 +36,43 @@ roblox.implementProperty("Humanoid", "LongId", function()
     return 125367368550847
 end)
 
+-- What Studio makes of a value: a size within its limits, 8 bits for each channel of a color, perpendicular axes.
+local function property(name, value, change)
+    roblox.implementProperty("Humanoid", name, function()
+        return value
+    end, function(_, wanted)
+        local locked
+        value, locked = change(wanted, value)
+        if locked then
+            error("locked")
+        end
+    end)
+end
+
+property("Extent", roblox.Vector3.new(4, 1, 4), function(wanted)
+    return roblox.Vector3.new(math.clamp(wanted.X, 0.001, 2048), math.clamp(wanted.Y, 0.001, 2048),
+        math.clamp(wanted.Z, 0.001, 2048))
+end)
+property("Tone", roblox.Color3.new(0, 0, 0), function(wanted)
+    return roblox.Color3.new(wanted.R * 255 // 1 / 255, wanted.G * 255 // 1 / 255, wanted.B * 255 // 1 / 255)
+end)
+property("Pose", roblox.CFrame.new(1, 2, 3), function(wanted)
+    local x, y, z, a, b, c, d, e, f, g, h, i = wanted:GetComponents()
+    return roblox.CFrame.new(if x > 4000 then x + 9 else x, y, z, a + 0.0003, b, c, d, e, f, g, h, i)
+end)
+-- 5 breaks each of these. Only the first takes its old value back whole.
+property("Shaky", 1, function(wanted)
+    return wanted, wanted == 5
+end)
+property("Drifting", roblox.Vector3.new(5000, 1, 1), function(wanted)
+    return if wanted.X == 5000 then roblox.Vector3.new(5009, 1, 1) else wanted, wanted.X == 5
+end)
+property("Stuck", 1, function(wanted, value)
+    return if value == 1 then wanted else value, wanted == 5 or value == 5
+end)
+
 local place = roblox.Instance.new("DataModel")
-place.PlaceId = 7
+place.PlaceId = input.place or 7
 
 local function build(parent, items)
     for _, item in items do
@@ -59,6 +95,7 @@ local function dump(parent)
             class = child.ClassName,
             children = dump(child),
             anchored = if child:IsA("BasePart") then child.Anchored else nil,
+            source = if child:IsA("LuaSourceContainer") then child.Source else nil,
         })
     end
     return list
@@ -75,4 +112,8 @@ local tree = {}
 for service in input.tree do
     tree[service] = dump(place:GetService(service))
 end
-print(serde.encode("json", { reply = reply, tree = tree, recordings = recordings }))
+local services = {}
+for _, service in place:GetChildren() do
+    services[service.ClassName] = service.Name
+end
+print(serde.encode("json", { reply = reply, tree = tree, services = services, recordings = recordings }))

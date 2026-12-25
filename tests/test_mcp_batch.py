@@ -644,6 +644,28 @@ class StudioBatchTests(RouteCase):
         self.assertEqual([result.get("unverified_properties") for result in answer["results"]],
                          [["Slope"], None, None, None])
 
+    def rig(self, **properties):
+        """The one result of an edit of a Humanoid whose own properties behave like those of Studio."""
+        self.TREE = {"Workspace": [{"name": "Rig", "class": "Humanoid"}]}
+        return self.call("set_properties", edits=[{"path": "Workspace.Rig", "properties": properties}])["results"][0]
+
+    def test_a_size_that_studio_clamped_is_not_verified(self):
+        for size, clamped in (([2052, 1, 2052], True), ([0.0001, 1, 1], True), ([3000, 1, 1], True), ([2047.9, 0.001, 0.3], False)):
+            with self.subTest(size=size):
+                self.assertEqual(self.rig(Extent=size).get("unverified_properties"), ["Extent"] if clamped else None)
+
+    def test_what_studio_always_does_to_a_color_and_a_rotation_is_no_difference(self):
+        turned = {"position": [100, 0, 0], "rotation": [[0.707, 0, 0.707], [0, 1, 0], [-0.707, 0, 0.707]]}
+        for color in ([0.5, 0.999, 0.1234], "#7f7f7f"):
+            self.assertIsNone(self.rig(Tone=color).get("unverified_properties"))
+        self.assertIsNone(self.rig(Pose=turned).get("unverified_properties"))
+        # 9 studs off, which is less than 0.2 percent there.
+        self.assertEqual(self.rig(Pose={**turned, "position": [5000, 0, 0]})["unverified_properties"], ["Pose"])
+
+    def test_a_value_that_did_not_come_back_whole_is_not_restored(self):
+        self.assertEqual(self.rig(Shaky=5)["status"], "refused")
+        self.assertEqual(self.rig(Drifting=[5, 1, 1])["status"], "unknown")
+
     def test_a_name_that_ends_like_a_sibling_number_has_its_own_path(self):
         self.TREE = {"Workspace": [{"name": name, "class": "Part"} for name in ("Door", "Door", "Door~2")]}
         paths = [match["path"] for match in self.call("find_instances", name="Door")["results"]]

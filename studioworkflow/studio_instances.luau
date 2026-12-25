@@ -284,33 +284,55 @@ local function fromJson(current, value)
     fail(`{kind} cannot be set through this tool`)
 end
 
-local function sameJson(left, right)
-    if type(left) ~= type(right) then
+-- The numbers that a value is made of, or nil.
+local function partsOf(value)
+    local kind = typeof(value)
+    if kind == "number" then
+        return { value }
+    elseif kind == "Vector3" then
+        return { value.X, value.Y, value.Z }
+    elseif kind == "Vector2" then
+        return { value.X, value.Y }
+    elseif kind == "Color3" then
+        return { value.R, value.G, value.B }
+    elseif kind == "UDim" then
+        return { value.Scale, value.Offset }
+    elseif kind == "UDim2" then
+        return { value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset }
+    elseif kind == "CFrame" then
+        return { value:GetComponents() }
+    end
+    return nil
+end
+
+-- A clamped number is not the one that was asked for. Only what a 32-bit float loses is let through.
+local function sameValue(left, right, loose)
+    if typeof(left) ~= typeof(right) then
         return false
-    elseif type(left) == "number" then
-        return math.abs(left - right) <= 0.002 * math.max(1, math.abs(left))
-    elseif type(left) ~= "table" then
-        return left == right
     end
-    for key, value in left do
-        if not sameJson(value, right[key]) then
-            return false
+    local kind, mine, theirs = typeof(left), partsOf(left), partsOf(right)
+    if not mine or not theirs then
+        return left == right or kind ~= "string" and tostring(left) == tostring(right)
+    end
+    for index, number in mine do
+        local other, slack = theirs[index], 0
+        if loose and kind == "Color3" then
+            slack = 0.004 -- a part keeps 8 bits of each channel
+        elseif loose and kind == "CFrame" and index > 3 then
+            slack = 0.002 -- the caller has a rotation with 3 decimals, and Studio makes its axes perpendicular again
         end
-    end
-    for key in right do
-        if left[key] == nil then
+        slack = math.max(slack, 0.00001 * math.max(1, math.abs(other)))
+        local both = number == other or number ~= number and other ~= other
+        if not both and not (math.abs(number - other) <= slack) then
             return false
         end
     end
     return true
 end
 
--- A clamped number is not the one that was asked for. Only what a 32-bit float loses is let through.
-local function sameValue(left, right)
-    if type(left) == "number" and type(right) == "number" then
-        return left == right or math.abs(left - right) <= 0.00001 * math.max(1, math.abs(right))
-    end
-    return sameJson(toJson(left), toJson(right))
+-- What Studio made of a value that was asked for.
+local function holdsValue(value, asked)
+    return sameValue(value, asked, true)
 end
 
 -- Reads
@@ -503,17 +525,23 @@ local function planProperty(instance, name, value, cleared)
             return instance[name] == current or sameValue(instance[name], current)
         end,
         holds = function()
-            return sameValue(instance[name], planned)
+            return holdsValue(instance[name], planned)
         end,
     }
 end
 
-local function toJsonTable(values)
-    local converted = {}
-    for key, value in values do
-        converted[key] = toJson(value)
+local function sameTable(left, right)
+    for key, value in left do
+        if not sameValue(value, right[key]) then
+            return false
+        end
     end
-    return converted
+    for key in right do
+        if left[key] == nil then
+            return false
+        end
+    end
+    return true
 end
 
 local function planAttributes(instance, values, cleared)
@@ -541,11 +569,11 @@ local function planAttributes(instance, values, cleared)
             put(before)
         end,
         restored = function()
-            return sameJson(toJsonTable(instance:GetAttributes()), toJsonTable(before))
+            return sameTable(instance:GetAttributes(), before)
         end,
         holds = function()
             for key, value in planned do
-                if not sameValue(instance:GetAttribute(key), value) then
+                if not holdsValue(instance:GetAttribute(key), value) then
                     return false
                 end
             end
@@ -586,7 +614,7 @@ local function planTags(instance, tags)
             local now = instance:GetTags()
             table.sort(now)
             table.sort(before)
-            return sameJson(now, before)
+            return sameTable(now, before)
         end,
         holds = function()
             for _, tag in tags do
