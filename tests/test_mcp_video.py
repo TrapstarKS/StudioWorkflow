@@ -7,7 +7,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from studioworkflow import mcp, play_video, playtest
+from studioworkflow import mcp, play_video, playtest, tool_texts
 
 from test_mcp_concurrency import PlayCase, until
 
@@ -599,7 +599,7 @@ class ConcurrentPollTests(VideoCase):
 
 class RecordingContractTests(unittest.TestCase):
     def test_the_tool_describes_the_recording_request(self):
-        play = next(tool for tool in mcp.describe() if tool["name"] == "play_test")
+        text, fields = tool_texts.whole("play_test", *mcp.TOOLS["play_test"][1:])
         for said in ('{"capture":{"video":true,"fps":60,"duration":21.6}}', "1296 PNGs", "not the render speed",
                      "never both", "up to 1800 video frames and 30 s", "PNG-only captures stay at 100",
                      "1.5 billion pixels (27 s of 1280x720 at 60 fps)", "fps = 1/every",
@@ -608,21 +608,19 @@ class RecordingContractTests(unittest.TestCase):
                      "video.video_png_files counts the video's own out of video.requested_frames",
                      "video.path", "video.error", "requested_fps", "captured_frames", "simulation_fps",
                      "render_fps", "scaled viewport"):
-            self.assertIn(said, play["description"])
-        fields = play["inputSchema"]["properties"]
+            self.assertIn(said, text)
         for said in ("video, fps, duration", "up to 100 frames a run", "up to 1800", "every must equal 1/fps"):
             self.assertIn(said, fields["steps"]["description"])
         self.assertIn("600 when a step records video", fields["real_seconds"]["description"])
 
     def test_the_tool_tells_the_limits_of_png_captures_from_those_of_a_video(self):
-        play = next(tool for tool in mcp.describe() if tool["name"] == "play_test")
+        text, fields = tool_texts.whole("play_test", *mcp.TOOLS["play_test"][1:])
         for said in ("PNG-only captures stay at 100 a run, with video or not, and count in the 1800",
                      "Video steps are adjacent", "against frame 1 to 100 of its reference",
                      "a PNG-only run keeps the 45 s default",
                      "wait (45 s by default) is how long this call waits, not a limit of the run",
                      "default 45 s, or 600 s when a step records video; max 600"):
-            self.assertIn(said, play["description"])
-        fields = play["inputSchema"]["properties"]
+            self.assertIn(said, text)
         for said in ("A run holds up to 1800 frames and 30 s of video in all, its PNG-only frames (still up to 100) "
                      "included", "Video steps are adjacent and take no compare", "in a run that records no video"):
             self.assertIn(said, fields["steps"]["description"])

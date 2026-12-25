@@ -50,11 +50,32 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Headless Play and Edit captures | `play_test`, see [isolated replication](play-test.md#isolated-replication) and [viewport PNGs](play-test.md#viewport-captures) |
 | Asset preparation | [`seed_assets`](recording.md#prepare-assets-without-play) checks supported references and prepares authorized content from a saved document without running scripts. Check the loaded versions for [script selection](recording.md#overlay-selected-scripts) and [MP4 recording](recording.md#record-at-60-fps) in `play_test`. |
 
+| Texts of the tools | `help`: the [whole text](#short-texts-and-short-answers) and fields of a tool, or a page of the skill |
+
+### Short texts and short answers
+
+A client keeps every description, field and answer in context for the rest of the conversation, so both come short.
+
+The list says what a tool does, its safety rules and what to send. `help` with `{"topic":"play_test"}` answers the whole text and the long description of each field, and `{"topic":"pages/save"}` a page of the skill. Without a topic it answers the index.
+
+These answers leave out what does not change the next call. `full: true` returns all of it, `mode: "full"` in `status`.
+
+| Tool | Left out by default |
+| --- | --- |
+| `status` | `versions`, `supervisor`, `binaries`, `encoder` and `startup` while each is as it should be. `more` names the ones left out. A stale or missing binary, versions that differ, a required restart, a stopped supervisor, a missing encoder and an old launcher are always there. In a catalog, the same for each project |
+| `verify_sync` | Empty lists (their counts stay), the notes when there is nothing to settle, and the groups of same-named siblings outside active code, which `ambiguous_by_category` counts |
+| `explorer` | `children` when it is 0, and `path` when it is the parent's path plus `.name`. A path with an ordinal such as `Door~2` is always there |
+| `studio_tools` | With `tool`: `title`, annotations that report nothing destructive, and enums of more than 40 names. Without it, each description after its first sentences |
+| `developer_products`, `game_passes` | In `list`: description, universe, dates and flags that are off. `get`, `create` and `update` answer everything |
+
+A program that reads these answers should send `full: true` or `mode: "full"` over MCP. The command line (`call`, `verify`) always prints everything.
+
 ### The short list
 
 The table above names 44 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
 
 - Most take an `action`, and each action is one of the 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
+- Most take an `action`, and each action is one of the other 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
 - `tools/call` accepts both sets of names in either mode. A server started without the option lists the 44 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
 
@@ -241,7 +262,7 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 
 | Field | What to check |
 | --- | --- |
-| `versions`, `warnings` | When this server, the bridge, the Studio plugin or the copy that set the game up differ, `warnings` names each version and the exact command that [brings them together](setup.md#one-version-everywhere). Compare `loaded`, `installed`, `bridge` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
+| `versions`, `warnings` | When this server, the bridge, the Studio plugin or the copy that set the game up differ, `warnings` names each version and the exact command that [brings them together](setup.md#one-version-everywhere). Compare `loaded`, `installed`, `bridge` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. `status` without `mode` shows `versions` only when they differ or a restart is needed. Older connectors can lack this field. |
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
 | `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
 | `places[alias].edit_refusal` | Present while no editor can be used for this place. `code` and `reason` name the proof that is missing, such as `observer_process_running`, `pending_operation` or `play`. `next` is the one step that follows. `connect`, `change`, `studio` and the instance writes refuse with the same code and wording. With `observer_exited` the exit is proven, so `connect` goes on to its other checks. |
@@ -578,6 +599,8 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 
 `verify_sync` (CLI `verify --place ALIAS`) only reads. It opens the files that changed since the index last read them, and compares the others by their recorded hash. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists.
 
+`verify_sync` (CLI `verify --place ALIAS`) only reads. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists. An empty list comes as its count alone. `full: true` returns [every list and note](#short-texts-and-short-answers).
+
 - Files that differ, with their sync state.
 - `line_endings_only`: files that hold the code of the place and differ only in CRLF against LF. They leave `in_sync` true, unless a later save of one would not be sent (its `sync` is `unbased`, `blocked` or `package`).
 - Files that exist only locally and scripts with no local file.
@@ -641,7 +664,7 @@ Verify the origin, digest, architecture and execute permissions of overrides, st
 
 ### Binary diagnostics and repair
 
-Read MCP `status.binaries.play_test` and `status.binaries["studioworkflow-tc"]` independently. The top-level `version` identifies the Python server. For each tool check `available`, `source`, `path`, `mtime` (Unix seconds), `age_seconds`, `sha256`, `stale` and `reason`. An unavailable tool can lack file details. Discovery never executes a binary or starts a download.
+Call MCP `status` with `mode: "full"`, then read `status.binaries.play_test` and `status.binaries["studioworkflow-tc"]` independently. The top-level `version` identifies the Python server. For each tool check `available`, `source`, `path`, `mtime` (Unix seconds), `age_seconds`, `sha256`, `stale` and `reason`. An unavailable tool can lack file details. Discovery never executes a binary or starts a download.
 
 - A verified package or matching release hash identifies a release. A known older release stays stale even after copying it today.
 - A local build stamp records the checkout, source fingerprint and separate output hashes. A different checkout, changed source or changed output requires review. The legacy stamp covers only the observer.

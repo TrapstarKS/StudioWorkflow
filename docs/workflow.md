@@ -311,7 +311,7 @@ For CLI use `studioworkflow studio-saved --place demo --version 17 --path Worksp
 
 ## Review duplicate names
 
-Use `verify_sync` or CLI `verify` with a current inventory. Compare `ambiguous_groups` and `ambiguous_scripts` with the bounded `ambiguous` examples. `ambiguous_by_category` breaks the counts down by `active_code`, `storage` and `other`. Location helps prioritize review. A script in ServerStorage can be a live dependency.
+Use `verify_sync` or CLI `verify` with a current inventory. Compare `ambiguous_groups` and `ambiguous_scripts` with the bounded `ambiguous` examples. Over MCP `ambiguous` holds the groups in active code: send `full: true` for the others. `ambiguous_by_category` breaks the counts down by `active_code`, `storage` and `other`. Location helps prioritize review. A script in ServerStorage can be a live dependency.
 
 The 1.6.0 Studio plugin and Team Create observer can identify a duplicate outside packages using a unique saved `ScriptGuid`. Check `guid_identified_scripts` and the current returned path. Keep the generated suffix intact. The plugin must negotiate GUID support with the bridge and read a valid, nonzero GUID unique among observed scripts. Old plugins, inaccessible or repeated IDs and package members can remain ambiguous. After an upgrade reload the plugin when safe and wait for a fresh inventory. Never address a duplicate by ordinal, guess its identity across sessions, or rename mirror files. For unresolved siblings, review references with the owner before an authorized rename in Studio. Refresh the inventory and verify again.
 
