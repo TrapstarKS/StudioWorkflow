@@ -60,6 +60,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |
 | `tc/src/asset_auth.rs`, `asset_broker.rs`, `asset_cache.rs` | Per-run authorization, HTTP limits, the CDN transfers all games share and private byte cache |
 | `studioworkflow/playtest.py`, `performance.py` | Play subprocess, cancellation, capture checks, workspace performance references and comparisons |
+| `studioworkflow/play_retention.py` | Which old capture pictures are deleted, and when. It only deletes names that the run's own report lists |
 | `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |

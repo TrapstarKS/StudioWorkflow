@@ -3366,7 +3366,7 @@ TEXT_HINT = ("The picture has no interface text: no font for it was found. missi
 PREVIEW_FIELDS = ("summary", "asset_summary", "partial", "crashed", "exit_code", "exit_code_hex", "timed_out",
                   "last_step", "failed_step", "steps_ok", "stopped", "steps_skipped", "steps_omitted", "kicked", "assets_failed",
                   "asset_auth", "asset_note", "probe_note", "hints", "render_incomplete", "log_incomplete", "video", "log",
-                  "place_source", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
+                  "place_source", "captures_removed", "perf_id", "asset_failure_run", "asset_failure_count", "asset_retry_count",
                   "asset_failures_truncated", "asset_access",
                   "asset_scope", "asset_failures_reset", "asset_report", "error")
 VIDEO_FIELDS = ("ok", "path", "frames", "fps", "duration_seconds", "requested_fps", "requested_frames",
@@ -3519,7 +3519,7 @@ def capture_advice(steps):
             if plain > playtest.MAX_CAPTURES:
                 return (f"PNG-only capture steps stay at {playtest.MAX_CAPTURES} frames a run. A longer sequence is a "
                         f'video: {{"capture": {{"video": true, "fps": {clock}, "duration": 2}}}} records up to {most} '
-                        f"frames ({most / clock:g} s at {clock} fps) and keeps every PNG.")
+                        f"frames ({most / clock:g} s at {clock} fps) and keeps every PNG for a day.")
             continue
         fps, every, duration = shot.get("fps"), step.get("every"), shot.get("duration")
         if real(fps) and fps > clock:
@@ -3958,7 +3958,7 @@ def tool_seed_assets(game, a):
 
 
 def start_kiu_play(game, a, *, visual=None):
-    from . import playtest
+    from . import play_retention, playtest
     if visual is None:
         a, visual = play_arguments(a)
     captures = None
@@ -3978,6 +3978,9 @@ def start_kiu_play(game, a, *, visual=None):
             captures.inspect(saved=a.get("source") == "saved", assets=False)
         except (ValueError, OSError) as error:
             raise ToolError(f"Cannot use capture directories: {error}") from error
+        for _, reference in playtest.capture_plan(a).values():
+            if reference:
+                captures.refresh(reference["run"])
     plan = None
     if a.get("perf", False) is not False:
         from . import performance
@@ -4066,6 +4069,9 @@ def start_kiu_play(game, a, *, visual=None):
                     job.result["seeded_from_real"] = seed_report
                 if origin is not None:
                     job.result["place_source"] = origin
+                removed = play_retention.take_note(game.root)
+                if removed:
+                    job.result["captures_removed"] = removed
 
         use_workspace_binary(game.root, request)
         recording = video_request(a) if captures else None
@@ -4074,6 +4080,7 @@ def start_kiu_play(game, a, *, visual=None):
         job = start_play(request, finish, prepare, captures=captures, workspace=game.root)
         if recording:
             job.recording = {**recording, "folder": request["capture_dir"]}
+        play_retention.start(game.root)
         return job
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         raise ToolError(str(error)) from error
@@ -5212,7 +5219,8 @@ TOOLS = {
                   "the video's own out of video.requested_frames. In the report, video.path names the MP4, with "
                   "frames, fps and duration_seconds measured from the file, requested_fps, requested_frames, "
                   "captured_frames, simulation_fps and render_fps; video.error says why there is none (the PNGs "
-                  "stay), and hints say when samples or assets were missing. A capture run answers "
+                  "stay), and hints say when samples or assets were missing. A day later only the first "
+                  "and last frame of a finished video are left as PNGs: copy one that is still needed. A capture run answers "
                   "short however many frames it has (first and last capture, captures_omitted, the folder and file "
                   "pattern); log is the path of its whole report.json. "
                   "SCRIPTED RUN (also used with perf enabled): acts as the player, stepped at 60 Hz faster than real time "

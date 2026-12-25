@@ -674,6 +674,13 @@ class CaptureArea:
             self._remember(self.run, _plain(self.run, directory=True))
         return self.run
 
+    def refresh(self, run):
+        """A run in use counts as new for play_retention. The report has the date: a deletion moves the folder's."""
+        report = self.captures / run / "report.json"
+        with contextlib.suppress(OSError, ValueError), self.directory(report.parent):
+            _plain(report)
+            os.utime(report)
+
     def cached(self, path):
         with _PUBLISH_LOCK:
             try:
@@ -1352,7 +1359,7 @@ def verdict(report):
     result = {"ok": report.get("ok") is True}
     for key in ("mode", "failed_step", "steps_ok", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
                 "assets_failed", "asset_failure_count", "asset_failure_run", "asset_retry_count", "reused",
-                "place_cache_hit", "perf_id", "log", "cancelled"):
+                "place_cache_hit", "perf_id", "log", "cancelled", "captures_removed"):
         if report.get(key) is not None:
             result[key] = report[key]
     for key in ("summary", "asset_summary", "error", "profile_note"):
