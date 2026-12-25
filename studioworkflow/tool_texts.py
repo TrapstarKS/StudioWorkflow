@@ -63,7 +63,7 @@ TEXTS = {
         "instance_edits_from_this_server names an instance edit that no saved version is shown to hold, and paths "
         "prove script files. close saves the same way first when it has to. Without a save tool it does not close a "
         "place with no script edit on record, and on Windows it can wait up to 300 s for the autosave of a pending "
-        "one. An open, resolve_save or close that takes more than 50 s goes on and answers state=running with a job_id; "
+        "one. An open, resolve_save or close, and on macOS a save, that takes more than 50 s goes on and answers state=running with a job_id; "
         "background=true answers so at once. Poll action=wait with that job_id and the same place. wait is 0 to 50 "
         "seconds."),
     "change": (

@@ -1712,6 +1712,16 @@ def tool_disconnect(game, a):
     return result
 
 
+# The File menu waits 90 s for a newer version. No other save lasts longer than a call may.
+SLOW_SAVE = sys.platform == "darwin"
+
+
+def hands_over(game, place, action):
+    """Whether a call past its limit leaves this action to a job. finish and change have a save inside their own work."""
+    return action in ("open", "resolve_save", "close") or (
+        action == "save" and SLOW_SAVE and mcp_jobs.callback() is None and not studio_lifecycle.owned(game, place))
+
+
 def tool_studio(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "open")
@@ -1749,7 +1759,7 @@ def tool_studio(game, a):
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
     call = CALLS.current()
-    if action in ("open", "resolve_save", "close") and call is not None and isinstance(game, Game):
+    if call is not None and isinstance(game, Game) and hands_over(game, place, action):
         if CALLS.gave_up():
             raise ToolError("Studio request cancelled")
         game.close()

@@ -324,6 +324,13 @@ class SaveTests(ObserverCase):
         self.assertTrue(result["next"].startswith("Do not save again."))
         self.assertEqual(self.transport.request.call_count, 2)
 
+    def test_where_a_save_can_be_handed_over_finish_keeps_it_in_its_own_job(self):
+        self.assertTrue(mcp.CALLS.begin(1))
+        self.addCleanup(mcp.CALLS.end)
+        with patch.object(mcp, "SLOW_SAVE", True):
+            self.assertEqual(self.finish()["verdict"], "saved")
+        self.transport.request.assert_called_once()
+
     def test_a_pause_that_refuses_a_save_is_named_with_the_call_that_ends_it(self):
         for scope in ({"place": "main"}, {}):
             mcp.call_tool(self.game, "pause_sync", dict(scope, paused=True))

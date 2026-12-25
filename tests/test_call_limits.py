@@ -94,6 +94,22 @@ class CallLimitTests(unittest.TestCase):
             done = self.value(self.ask("studio", 3, action="wait", job_id=first["job_id"], wait=30))
         self.assertEqual((done["state"], done["result"]), ("finished", {"state": "saved"}))
 
+    def test_a_save_through_the_file_menu_hands_over_a_job_and_is_never_asked_twice(self):
+        answer = {"place": "main", "via": "file_menu", "state": "saved", "version": 12}
+        with (mock.patch.object(mcp, "SLOW_SAVE", True), mock.patch.object(mcp, "CALL_SECONDS", 0.2),
+              mock.patch.object(mcp, "run_cli", side_effect=lambda *_: self.gate.wait(30) and dict(answer)) as asked):
+            first = self.value(self.ask("studio", action="save"))
+            self.assertEqual((first["state"], first["action"]), ("running", "save"))
+            self.assertEqual(self.ask("studio", 2, action="save")["_meta"]["code"], "studio_busy")
+            self.gate.set()
+            done = self.value(self.ask("studio", 3, action="wait", job_id=first["job_id"], wait=30))
+            self.assertEqual((done["result"]["state"], done["result"]["receipt_confirmed"]), ("saved", False))
+            asked.assert_called_once()
+            # change holds the place while it saves, so no other thread could do it.
+            with studio_lifecycle.operation(self.game, "main", "change"):
+                self.assertEqual(self.value(self.ask("studio", 4, action="save"))["version"], 12)
+        self.assertFalse(mcp_jobs.running(self.root, "main"))
+
     def test_a_job_that_was_handed_over_keeps_the_code_of_its_refusal(self):
         def slow(game, a):
             self.gate.wait(30)
