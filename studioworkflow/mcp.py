@@ -5357,8 +5357,8 @@ TOOLS = {
                      "results in that order, each its instance or its error.",
                      {**PLACE, **PATH, "paths": {**A, "items": S}, "properties": {**A, "items": S}}),
     "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
-                       "and age as in explorer. properties adds those values to each match, in place of a script that "
-                       "goes through the place. Attributes and Tags are names too.",
+                       "and age as in explorer. properties adds those values to each match, Attributes and Tags too. "
+                       "Each match is one more read, so keep limit near 50 (the default).",
                        {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N,
                         "properties": {**A, "items": S}}),
     "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators. It goes to the "

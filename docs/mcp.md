@@ -288,7 +288,7 @@ With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use th
 | --- | --- | --- |
 | `explorer` | `tree` | Instance hierarchy |
 | `get_instance` | `get` | Instance properties |
-| `find_instances` | `find` | Matching instances. With `properties`, one more `get` for each |
+| `find_instances` | `find` | Matching instances. With `properties`, one more `get` for each, so keep `limit` near 50 |
 | `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
 | `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
 
