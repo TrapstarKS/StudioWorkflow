@@ -18,6 +18,7 @@ from studioworkflow import bridge, bridge_ports, edit_owner, installation, mcp, 
 
 
 READY = edit_owner.View("ready", edit_owner.PLUGIN)
+ENSURE_BRIDGE = supervisor.ensure_bridge
 
 
 def item(path, state, **fields):
@@ -206,7 +207,7 @@ class RestartTests(BridgeCase):
         self.game.state.mkdir(exist_ok=True)
         (self.game.state / "bridge.lock").write_bytes(b"")
 
-    def elected(self, workspace, timeout):
+    def elected(self, workspace, timeout, held=None):
         self.waited.append(timeout)
         installation._start_direct(workspace)
         running = installation.bridge_health(workspace, 1) is not None
@@ -303,6 +304,19 @@ class RestartTests(BridgeCase):
                                                else contextlib.nullcontext()):
                 mcp_bridge.WATCHES.clear()
                 self.assertEqual(mcp_bridge.ensure(self.game)["state"], "restarted")
+
+    def test_a_stop_that_ends_during_the_wait_is_not_undone(self):
+        def stopped_meanwhile(workspace, timeout, **options):
+            (self.game.state / "supervisor.heartbeat").write_text(
+                json.dumps({"state": "stopped", "reason": "stop_requested"}), encoding="utf-8")
+            return None, "timeout"
+
+        self.locked.side_effect = lambda workspace, answers=iter((False, True)): next(answers, False)
+        with mock.patch.object(supervisor, "ensure_bridge", ENSURE_BRIDGE), \
+                mock.patch.object(installation, "probe_bridge", side_effect=stopped_meanwhile):
+            answer = mcp_bridge.ensure(self.game, 0.5)
+        self.launch.assert_not_called()
+        self.assertEqual((answer["state"], answer["reason"]), ("stopped", "it was stopped on purpose"))
 
     def test_a_bridge_that_does_not_come_back_is_not_tried_on_every_call(self):
         self.health.return_value = None
