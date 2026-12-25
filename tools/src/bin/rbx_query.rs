@@ -1,7 +1,7 @@
 //! Offline queries on a Roblox place or model file (.rbxl/.rbxm binary, .rbxlx/.rbxmx XML).
 //!
 //! usage: rbx_query < request.json
-//! request: {"file": "...", "action": "tree"|"find"|"scan"|"get"|"export", ...}
+//! request: {"file": "...", "action": "tree"|"find"|"scan"|"get"|"export"|"run", ...}
 //!   tree:   {path?, depth? (2), limit? (200)}
 //!   find:   {name? (case-insensitive substring), class? (exact ClassName), under?, limit? (100)}
 //!   scan:   {under?, class? (IsA), name? (as in find), properties?: [names], pattern? (regular expression),
@@ -13,6 +13,10 @@
 //!   get:    {path, properties?: [names], offset?: 0, max_chars?: 2000, decode_attributes?: false}
 //!           Select Source explicitly. Text pages count Unicode scalar values, starting at zero.
 //!   export: {path, out}   (writes the subtree as .rbxm, or .rbxmx when out ends with .rbxmx)
+//!   run:    {code | script (a .luau file), args?: [texts], timeout? (20 s, at most 50), offset?: 0,
+//!            max_chars? (16000, which is the most)}
+//!           Runs a read-only Luau script with place, game and the @lune modules that only read. output has
+//!           what it printed, from offset; returned has what it returned. See src/luau_place.rs.
 //! output: one JSON object on stdout; errors as {"error": "..."} with exit code 1.
 //!
 //! usage: rbx_query --serve
@@ -39,8 +43,14 @@ const MAX_OFFSET: usize = 2_147_483_647;
 
 #[path = "../attributes.rs"]
 mod attributes;
+#[path = "../dom.rs"]
+mod dom;
+#[path = "../luau_place.rs"]
+mod luau_place;
 #[path = "../scan.rs"]
 mod scan;
+#[path = "../tree.rs"]
+mod tree;
 
 fn bounded(request: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
     let Some(value) = request.get(key) else { return Ok(default) };
@@ -131,6 +141,7 @@ type Stamp = (Option<SystemTime>, u64);
 #[derive(Default)]
 struct Cache {
     entry: Option<(String, Stamp, WeakDom)>,
+    index: Option<dom::Index>,
     loads: usize,
 }
 
@@ -142,10 +153,17 @@ impl Cache {
         if !self.entry.as_ref().is_some_and(|(file, seen, _)| file == path && *seen == stamp) {
             // drop the old dom first; a decoded place is many times its file size
             self.entry = None;
+            self.index = None;
             self.entry = Some((path.to_string(), stamp, load(path)?));
             self.loads += 1;
         }
         Ok(&self.entry.as_ref().expect("the file was just read").2)
+    }
+
+    fn tree(&mut self, path: &str) -> Result<impl tree::Tree, String> {
+        self.dom(path)?;
+        let dom = &self.entry.as_ref().expect("the file was just read").2;
+        Ok(dom::DomTree { dom, index: self.index.get_or_insert_with(|| dom::Index::new(dom)) })
     }
 }
 
@@ -559,8 +577,18 @@ fn export(dom: &WeakDom, request: &Value) -> Result<Value, String> {
 fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     let file = get_str(request, "file").ok_or("request needs file")?;
     let action = get_str(request, "action").unwrap_or("tree");
-    if !matches!(action, "tree" | "find" | "scan" | "get" | "export") {
-        return Err(format!("unknown action {action:?}: use tree, find, scan, get or export"));
+    if !matches!(action, "tree" | "find" | "scan" | "get" | "export" | "run") {
+        return Err(format!("unknown action {action:?}: use tree, find, scan, get, export or run"));
+    }
+    if action == "run" {
+        let options = luau_place::Options::parse(request)?;
+        let mut result = luau_place::run(&cache.tree(file)?, &options, file);
+        result["file"] = json!(file);
+        result["action"] = json!(action);
+        return Ok(result);
+    }
+    if ["code", "script", "args", "timeout"].iter().any(|key| request.get(key).is_some()) {
+        return Err("code, script, args and timeout require action=run".into());
     }
     let options = if action == "get" {
         Some(GetOptions::parse(request)?)
@@ -630,6 +658,10 @@ fn main() {
     match outcome {
         Ok(result) => {
             let _ = writeln!(stdout, "{result}");
+            if result.get("error").is_some() {
+                let _ = stdout.flush();
+                std::process::exit(1);
+            }
         }
         Err(error) => {
             let _ = writeln!(stdout, "{}", json!({"error": error}));

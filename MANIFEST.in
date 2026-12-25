@@ -1,5 +1,6 @@
 # Build inputs for the native release tools in the source archive only.
 include tools/Cargo.toml tools/Cargo.lock tools/src/bin/*.rs tools/src/attributes.rs tools/src/scan.rs
+include tools/src/tree.rs tools/src/dom.rs tools/src/luau_place.rs tools/src/place_api.luau
 include core/Cargo.toml core/Cargo.lock core/README.md
 recursive-include core/src *.rs *.py *.sql
 include tc/Cargo.toml tc/Cargo.lock tc/src/*.rs tc/src/bin/play_test.rs
