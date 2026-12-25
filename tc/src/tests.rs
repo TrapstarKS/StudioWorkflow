@@ -2350,6 +2350,12 @@ mod observer {
         assert!(matches!(observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves), Ok(None)));
         assert!(rx.try_recv().is_err() && observer.save_ready && observer.api_writable);
         assert!(observer.whole_heartbeat == whole && observer.last_heartbeat > whole);
+        // Nor does it end one that waits to be sent after a heartbeat with edits.
+        observer.save_ready = false;
+        bridge.answers.lock().unwrap().push(("/heartbeat".into(), 0, short.to_string()));
+        assert!(matches!(observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves), Ok(None)));
+        assert!(rx.try_recv().is_err() && !observer.save_ready);
+        observer.save_ready = true;
         // A pause is told even by a short answer, and still ends the save.
         let mut paused = short;
         paused["outbound_paused"] = json!(true);

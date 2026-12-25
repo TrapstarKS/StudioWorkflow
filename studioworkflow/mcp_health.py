@@ -331,6 +331,8 @@ def _lifecycle_summary(game, place):
     summary = {k: record[k] for k in ("state", "active", "phase", "op_id", "code", "pending") if k in record}
     if record.get("unconfirmed_receipt") is True:
         summary["unconfirmed_receipt"] = True
+        if "receipt_via" in record:
+            summary["receipt_via"] = record["receipt_via"]
     return summary
 
 
@@ -378,7 +380,9 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
             row["next"] = lifecycle["action"]
             lifecycle_advice = lifecycle_advice or row["next"]
         elif lifecycle.get("unconfirmed_receipt"):
-            row["next"] = (f"Save receipt unconfirmed for {place}. Do not repeat save, close Studio or reconnect. "
+            team = lifecycle.get("receipt_via") == "team-create"
+            row["next"] = (f"Save receipt unconfirmed for {place}. Do not repeat save{',' if not team else ' or'} close "
+                           f"Studio{' or reconnect' if not team else ''}. "
                            "After any pending operation, inspect Studio and use studio action=saved with paths "
                            "to verify script hashes only. Check instance edits separately. A save asked through Team "
                            "Create is settled by studio action=resolve_save, which saves nothing.")

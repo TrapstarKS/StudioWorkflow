@@ -32,9 +32,16 @@ _MISSING_RECEIPT = ("A previous save has no verified receipt. Do not resend, clo
                     "A Team Create save is settled by studio action=resolve_save.")
 
 
+def uptime():
+    """Seconds since this computer started, also those that it slept. time.monotonic() leaves them out off Windows."""
+    if os.name == "nt":
+        return time.monotonic()
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 def clock():
     """When this computer started, on its own clock. It moves only when the clock is set or the computer restarts."""
-    return time.time() - time.monotonic()
+    return time.time() - uptime()
 
 
 def blocks_studio_save(record):

@@ -34,8 +34,8 @@ _RETRYABLE = ("too_soon", "sync_pending", "observer_busy")
 _LATER = "Ask again after Team Create saved the place once more by itself, which follows an edit."
 _UNRESOLVED = {
     "too_soon": "It can still land. Ask again three minutes after the request.",
-    "sync_pending": "The record is older than 1.8.3 and only the open place can prove it: connect, wait for a complete "
-                    "inventory, then ask again.",
+    "sync_pending": "The scripts that the place has now were not compared, and only they can prove more: connect, wait "
+                    "for a complete inventory, then ask again.",
     "observer_busy": "The observer still waits for Team Create or reconnects. Ask again in a minute.",
     "request_time_unknown": "No version is surely newer than the request, whose time no record tells. " + _LATER,
     "version_time_uncertain": "The newest version is so close to the request that the clocks do not tell which came first. "
@@ -51,7 +51,9 @@ _LANDED_SECONDS = 180  # The engine itself waits 120 s for Team Create to answer
 _READ_SECONDS = 240
 _MOST_READ = 3
 _SETTLE_SECONDS = 10
-_RESTART = " The running observer still refuses to save: it needs disconnect and connect first."
+_RESTART = (" The running observer still refuses to save. Ask again, which repeats the message to it, or disconnect and "
+            "connect.")
+_BUSY = ("bridge_busy", "expired", "queue_full")  # An observer in the middle of something else says these too.
 
 
 def observer_port(status, bridge_port=None):
@@ -441,10 +443,11 @@ class _Version:
     latest: float
 
 
-def _saved_versions(ws, place):
-    """The newest saved versions, newest first. Roblox stamps them with its own clock, and its Date header drops the
+def _saved_versions(ws, place, since):
+    """The saved versions, newest first, back to one from before `since`. Roblox stamps them with its own clock, and its Date header drops the
     fraction of the second, so each time is known between two limits."""
-    data = _ask_versions(ws, place)
+    # Far enough for a clock that is some minutes wrong.
+    data = _ask_versions(ws, place, "--back-to", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(max(0, since - 900))))
     from .studio import parse_time
     limits = [(second - after, second + 1 - before) for before, date, after in data["clock"]
               for second in (parsedate_to_datetime(date).timestamp(),)]
@@ -503,10 +506,25 @@ def _settle_observer(ws, place, process_started):
     port = observer_port(record, ws.config["port"])
     if not port:
         return "reconnecting"
+    for wait in (0.3, 0.7, 1.5, None):
+        reply = _tell_settled(ws, record, port, process_started)
+        if not wait or reply is None or reply.get("state") == "settled" or reply.get("code") not in _BUSY:
+            break
+        time.sleep(wait)
+    if reply is None:
+        return "restart_required"
+    if reply.get("state") == "settled":
+        return "settled"
+    # A read-only observer, or one whose sync is paused, does not take the message.
+    return "busy" if reply.get("state") == "blocked" and reply.get("code") == "save_state_busy" else "restart_required"
+
+
+def _tell_settled(ws, record, port, process_started):
+    """The answer of the observer that this record names, or None."""
     try:
         # The key goes only to the observer that owns the port.
         if type(process_started(record, port)) not in (int, float):
-            return "restart_required"
+            return None
         expected = dict(place_id=record["place_id"], session=record["session"], epoch=record["epoch"],
                         request_id=uuid.uuid4().hex)
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as connection:
@@ -514,11 +532,12 @@ def _settle_observer(ws, place, process_started):
                                headers(bridge_ports.health_key(ws.state)))
             reply = json.loads(connection.getresponse().read(_MAX_REPLY))
     except (OSError, ValueError, KeyError, http.client.HTTPException):
-        return "restart_required"
-    if reply.get("state") == "settled" and all(reply.get(key) == value for key, value in expected.items()):
-        return "settled"
-    # A read-only observer, or one whose sync is paused, does not take the message.
-    return "busy" if reply.get("state") == "blocked" and reply.get("code") == "save_state_busy" else "restart_required"
+        return None
+    if not isinstance(reply, dict):
+        return None
+    if reply.get("state") == "settled" and any(reply.get(key) != value for key, value in expected.items()):
+        return None
+    return reply
 
 
 def resolve(ws, place, progress, process_started):
@@ -553,9 +572,11 @@ def _asked(record):
     first = record.get("save_requested_at")
     last = record.get("save_requested_before", first)
     clock = studio_lifecycle.clock()
-    moved = clock - record.get("save_clock", clock)
-    # A clock set since then moves the request by as much. After a restart of the computer this says nothing.
-    if first is not None and abs(moved) > 1 and clock <= last:
+    then = record.get("save_clock", clock)
+    moved = clock - then
+    # A clock set since then moves the request by as much. A computer that has been on for less time than it had at
+    # the request restarted, and then this says nothing.
+    if first is not None and abs(moved) > 1 and studio_lifecycle.uptime() >= first - then:
         first, last = min(first, first + moved), max(last, last + moved)
     return first, last
 
@@ -565,7 +586,7 @@ def _resolve(ws, place, operation, progress, process_started):
         raise _Blocked("studio_receipt")  # Studio reports its own saves. Its window and dialogs tell the outcome.
     first, last = _asked(operation.data)
     progress.update("reading_saved_versions")
-    versions = _saved_versions(ws, place)
+    versions = _saved_versions(ws, place, last if first is None else first)
     if first is not None and versions[0].latest < first:
         if time.time() - last < _LANDED_SECONDS:
             raise _Blocked("too_soon")
@@ -586,7 +607,8 @@ def _resolve(ws, place, operation, progress, process_started):
         if saved == now or asked == _digest(saved):
             break
     else:
-        raise _Blocked("saved_scripts_differ")
+        # Without the place, only the scripts of the request were looked for. A later version can hold those of now.
+        raise _Blocked("sync_pending" if now is None else "saved_scripts_differ")
     changed = [] if now is None else sorted(path for path in now.keys() | saved.keys() if now.get(path) != saved.get(path))
     result = dict(state="saved", scripts=len(saved), different=len(changed), paths=changed[:20])
     result["next"] = (f"Version {version.number} was made after the request and holds every script "

@@ -73,6 +73,12 @@ class WorkspaceCase(unittest.TestCase):
                                "studio action=saved with paths", "script hashes only", "instance edits separately"):
                     self.assertIn(phrase, row["next"])
 
+    def test_health_lets_a_place_with_a_team_create_receipt_be_joined(self):
+        report = self.receipt_health({"state": "saved", "active": False, "pending": False, "unconfirmed_receipt": True,
+                                      "receipt_via": "team-create"})
+        self.assertIn("Do not repeat save or close Studio.", report["next"])
+        self.assertNotIn("reconnect", report["next"])
+
     def test_receipt_advice_preserves_higher_priority_health_warnings(self):
         cases = (({"active": True}, {}, "Wait for the Studio operation"),
                  ({"pending": True}, {}, "Wait for the Studio operation"),

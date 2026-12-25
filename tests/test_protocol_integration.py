@@ -186,6 +186,9 @@ class ProtocolIntegrationTest(unittest.TestCase):
             self.assertTrue(fresh["complete"])
             self.assertEqual(fresh["operations"], [])
             self.assertFalse(fresh.get("retry"))
+            # The observer keeps a save going by this mark, which only the short answer has.
+            self.assertIs(fresh["busy"], True)
+        self.assertNotIn("busy", first)
 
         self.assertEqual(self.post("/heartbeat", **request), first)
         with self.assertRaises(HTTPError) as error:
