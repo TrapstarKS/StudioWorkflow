@@ -146,6 +146,27 @@ class Answer(unittest.TestCase):
             self.assertEqual(json.loads(text)["visual"], long["visual"])
             self.assertFalse(mcp.PLAYS)
 
+    def test_a_paged_report_tells_the_errors_of_the_game_and_names_what_it_leaves_out(self):
+        rows = [{"level": "error", "count": 1, "message": f"Shop:{n}: boom " + "x" * 900} for n in range(4)]
+        for told, errors in (({"problems": {"errors": 4, "warnings": 1, "groups": [
+                {"level": "warning", "count": 1, "message": "slow"}, *rows]}}, 4), ({"errors": rows}, None)):
+            report = {"ok": True, "summary": "steps done", "output": ["x" * 100] * 900,
+                      "kicked": [{"player": "a", "message": "y" * 2000}], **told}
+            playtest.play_test.side_effect = lambda *_, **__: copy.deepcopy(report)
+            for ask in ({}, {"report": "full"}):
+                page = self.play(file="p.rbxl", **ask)
+                self.assertTrue(page["truncated"])
+                self.assertEqual([row["message"][:12] for row in page["errors"]], [f"Shop:{n}: boom" for n in range(3)])
+                self.assertEqual(page.get("problems", {}).get("errors"), errors)
+                self.assertLessEqual({"kicked", "output"}, set(page["omitted"]))
+                self.assertNotIn("summary", page["omitted"])
+
+    def test_cancelling_a_finished_play_does_not_say_it_was_stopped(self):
+        run_id = self.play(file="p.rbxl")["run_id"]
+        reply = self.play(run_id=run_id, cancel=True)
+        self.assertEqual((reply["cancelled"], reply["discarded"], reply["ok"]), (False, True, False))
+        self.assertFalse(mcp.PLAYS)
+
     def test_an_answer_that_would_not_be_shorter_is_whole(self):
         report = {"ok": True, "summary": "x" * 1300, "steps": [{"i": 1, "wait": 1, "ok": True}]}
         playtest.play_test.side_effect = lambda *_, **__: dict(report)
