@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import bridge_recovery, detached, finish, mcp, mcp_batch, studio_reply
+from studioworkflow import bridge_recovery, detached, finish, mcp, mcp_batch, opencloud, studio_reply
 import test_finish
 import test_mcp_batch
 import test_new_scripts
@@ -126,6 +126,18 @@ class LiveDataTests(unittest.TestCase):
                 with self.assertRaisesRegex(mcp.ToolError, "has no field .* Nothing was run"):
                     mcp.call_tool(game, *mcp.mcp_tools.resolve(name, arguments))
                 self.assertEqual(game.mock_calls, [])
+
+    def test_a_cloud_script_that_started_is_named_when_its_result_cannot_be_read(self):
+        cloud = opencloud.OpenCloud.__new__(opencloud.OpenCloud)
+        started = {"path": "tasks/7", "state": "QUEUED"}
+        lost = opencloud.CloudError("Open Cloud returned 503.", retryable=True)
+        for wait in (90, "5", None):
+            with self.subTest(wait=wait), mock.patch.object(cloud, "call", side_effect=[started, lost]) as call, \
+                    mock.patch.object(opencloud.time, "sleep"):
+                answer = cloud.run_luau(1, 2, "return 1", wait_seconds=wait)
+                self.assertEqual((answer["task"], answer["state"]), ("tasks/7", "UNKNOWN"))
+                self.assertIn("Do not run it again", answer["note"])
+                self.assertEqual([one.args[0] for one in call.call_args_list], ["POST", "GET"])
 
     def test_confirm_true_is_no_reason_to_refuse(self):
         game = mock.Mock(spec=mcp.Game)
