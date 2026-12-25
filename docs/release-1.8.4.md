@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.5 for Windows, Linux and Mac
 
-Large place files open in a fraction of a second, your own Luau can run over them, a Play stays warm for the next one, and the bridge and the observer outlive the session that started them. An edit that names no instance is refused. Everything in [1.8.3](release-1.8.3.md) still applies, including its known limits.
+Large place files open in a fraction of a second, your own Luau can run over them, a Play stays warm for the next one, and the bridge and the observer outlive the session that started them. An edit that names no instance is refused. Everything in [1.8.3](release-1.8.3.md) still applies, including its known limits. Use [1.8.5](release-1.8.5.md) now.
 
 ## An edit must name its instance
 
