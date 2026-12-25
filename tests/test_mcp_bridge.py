@@ -2,6 +2,7 @@
 
 import contextlib
 from http.server import BaseHTTPRequestHandler
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -12,6 +13,7 @@ import unittest
 from unittest import mock
 
 import loopback
+from studioworkflow import __main__ as cli
 from studioworkflow import bridge, bridge_ports, edit_owner, installation, mcp, mcp_bridge, supervisor
 
 
@@ -242,6 +244,20 @@ class RestartTests(BridgeCase):
         for name in ("connect", "update", "disconnect", "studio"):
             mcp_bridge.WATCHES.clear()
             mcp.call_local(self.game, name, lambda game, a: {}, {})
+        self.launch.assert_called_once()
+
+    def test_a_call_from_the_command_line_brings_the_bridge_back(self):
+        with mock.patch.object(mcp_bridge, "AUTO_START", False), \
+                mock.patch.dict(mcp.TOOLS, {"status": (lambda game, a: {"ok": True}, *mcp.TOOLS["status"][1:]),
+                                            "explorer": (lambda game, a: {}, *mcp.TOOLS["explorer"][1:])}), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            # It would end before a thread could do it.
+            self.assertEqual(cli.main(["--root", str(self.root), "call", "explorer"]), 0)
+            self.launch.assert_not_called()
+            output.truncate(0)
+            output.seek(0)
+            self.assertEqual(cli.main(["--root", str(self.root), "call", "status"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["bridge_start"]["state"], "restarted")
         self.launch.assert_called_once()
 
     def test_it_stays_stopped_over_an_uncertain_edit_or_a_deliberate_stop(self):

@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 import os
 import subprocess
@@ -251,6 +252,21 @@ class StopRequestTests(unittest.TestCase):
     def test_the_bridge_learns_who_supervises_it(self):
         self.supervise()
         self.assertEqual(self.spawn.call_args.kwargs["env"], {supervisor.SUPERVISOR_PID: str(os.getpid())})
+
+    def test_the_log_names_a_supervisor_that_ended_without_a_goodbye(self):
+        heartbeat, log = (self.workspace.state / name for name in ("supervisor.heartbeat", "supervisor.log"))
+        heartbeat.write_text(json.dumps({"at": 1_800_000_000, "pid": 4242, "state": "running", "reason": None}))
+        self.supervise()
+        self.assertIn("Supervisor pid=4242 ended without a goodbye. Last seen 2027-01-15T08:00:00Z.\n", log.read_text())
+        for left in ('{"at": 1, "pid": 4242, "state": "stopped", "reason": "shutdown"}', "[]", '{"at": 1e99, "pid": 1, '
+                     '"state": "running"}', '{"state": "running"}', "{"):
+            with self.subTest(left):
+                log.unlink()
+                heartbeat.write_text(left)
+                self.stopped.wait.side_effect = self.publish
+                self.handlers.side_effect = ["old-term", "old-int", None, None]
+                self.supervise()
+                self.assertNotIn("goodbye", log.read_text())
 
     def test_startup_excludes_writer_only_until_stale_request_is_cleared(self):
         self.path.write_text(INSTALLATION_ID)

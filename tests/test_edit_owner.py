@@ -587,9 +587,9 @@ class OwnerTests(unittest.TestCase):
         self.connect(rebuild=False, timeout=0)
         spawn.assert_called_once()
 
-    def test_a_killed_process_frees_the_place_and_the_bridge_takes_the_next_session(self):
+    def running(self):
+        """A live record of a process of this test, and its session."""
         self.died()
-        _, spawn = self.joining()
         self.enterContext(patch.object(mcp, "process_identity", PROCESS_IDENTITY))
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
         self.addCleanup(child.stdin.close)
@@ -603,6 +603,41 @@ class OwnerTests(unittest.TestCase):
             del record[key]
         self.record.write_text(json.dumps(record | dict(
             state="live", pid=child.pid, exe=exe, session=session, started=created, updated=created)), encoding="utf-8")
+        return child, session
+
+    def test_one_connect_follows_an_observer_and_a_bridge_that_died_together(self):
+        child, session = self.running()
+        _, spawn = self.joining()
+        spawn.return_value.poll.return_value = None
+        self.game.bridge_alive.return_value = False
+        self.ensure.return_value = True
+        self.assertFalse(mcp.record_death(self.game, "main", self.game.observer_status("main")))
+        self.assertNotIn("exit_reason", json.loads(self.record.read_text(encoding="utf-8")))
+        child.kill()
+        child.wait()
+        self.held = True  # another observer took the lock in between
+        self.refused(spawn)
+        self.held = False
+        self.connect(rebuild=False, timeout=0)
+        self.ensure.assert_called_once_with()
+        spawn.assert_called_once()
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual((record["state"], record["exit_reason"], record["session"]), ("exited", "unrecorded", session))
+        self.assertIn("exit_reason=unrecorded (detected)", self.record.with_suffix(".log").read_text(encoding="ascii"))
+
+    def test_status_records_the_end_of_an_observer_without_a_bridge(self):
+        child, _ = self.running()
+        child.kill()
+        child.wait()
+        self.enterContext(patch.object(self.game, "bridge_health", return_value=None))
+        self.enterContext(patch.object(self.game, "version_warnings", return_value=[]))
+        place = mcp.tool_status(self.game, {})["places"]["main"]
+        self.assertEqual(place["observer"]["exit_reason"], "unrecorded")
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["state"], "exited")
+
+    def test_a_killed_process_frees_the_place_and_the_bridge_takes_the_next_session(self):
+        child, session = self.running()
+        _, spawn = self.joining()
         bridge._record_unexpected_exit(self.ws.state, "main", 1)
         self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["state"], "live")
         self.assertNotEqual(edit_owner.read(self.game, "main", for_connect=True).state, "stopped")

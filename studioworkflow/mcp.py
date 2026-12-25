@@ -671,7 +671,7 @@ def call_local(game, name, function, arguments):
     if mcp_bridge.AUTO_START and isinstance(game, Game) and name not in BRIDGE_OWNERS:
         if name in BRIDGE_TOOLS:
             started = mcp_bridge.ensure(game)
-        elif mcp_bridge.due(game):
+        elif CALLS.current() is not None and mcp_bridge.due(game):  # the command line ends before a thread would
             threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
     value = run_local(game, name, function, arguments)
     return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
@@ -1360,6 +1360,8 @@ def tool_status(game, a):
         issues = [i for i in info.get("sync_issues") or [] if i.get("direction") != "same_source"]
         try:
             observer = game.observer_status(place)
+            if record_death(game, place, observer):
+                observer = game.observer_status(place)
         except ToolError:
             observer = {"state": "unknown"}
         outdated = observer_outdated(observer)
@@ -1449,6 +1451,17 @@ def ensure_observer_start(game, place, current):
         raise ToolError("Observer status is missing while another session holds a lease. Verify the observer before reconnecting.")
 
 
+def record_death(game, place, status):
+    """Whether to read the status again. Records the end of an observer that died, with the proof the bridge asks
+    for, so that a join does not wait for a bridge that died with it."""
+    if not isinstance(game, Game) or status.get("state") != "exited" or status.get("exit_reason"):
+        return False
+    from .bridge import _record_unexpected_exit
+    with contextlib.suppress(OSError, ValueError, RecursionError, OverflowError), edit_owner.PROBE:
+        _record_unexpected_exit(game.state, place, game.place_id(place))
+    return True
+
+
 @contextlib.contextmanager
 def studio_operation(game, place, action):
     """studio_lifecycle.operation, entered while no other call of this server probes its lock."""
@@ -1507,6 +1520,9 @@ def connect_locked(game, a):
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
+    if record_death(game, place, current):
+        stamp = observer_stamp(status_path)
+        current = game.observer_status(place)
     owner = edit_owner.read(game, place, observer=current, for_connect=True)
     if owner.source == edit_owner.PLUGIN and not owner.vacant:
         if current["state"] in LIVE_STATES:

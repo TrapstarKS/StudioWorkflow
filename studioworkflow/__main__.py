@@ -944,6 +944,9 @@ def _left_by_a_crash(workspace):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.command == "call":  # the same tools as an MCP client has
+        from . import mcp_bridge
+        mcp_bridge.AUTO_START = True
     try:
         result = execute(args)
         if result is not None:

@@ -318,6 +318,19 @@ def _heartbeat(workspace, state, reason):
         pass
 
 
+def _log_lost(workspace, log):
+    """The caller owns the supervisor lock, so whoever still says that it runs has ended without a goodbye."""
+    try:
+        with (workspace.state / "supervisor.heartbeat").open("rb") as stream:
+            record = json.loads(stream.read(4097))
+        if record["state"] == "running" and type(record["pid"]) is int and record["pid"] != os.getpid():
+            seen, found = (datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                           for at in (record["at"], datetime.now(timezone.utc).timestamp()))
+            log.write(f"{found} Supervisor pid={record['pid']} ended without a goodbye. Last seen {seen}.\n")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        pass
+
+
 def _run_python(workspace, *, stopped=None):
     workspace.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     stop_path = workspace.state / "supervisor.stop"
@@ -343,6 +356,7 @@ def _run_python(workspace, *, stopped=None):
                 return False
             installation_id = workspace.config["installation_id"]
             owned = True
+            _log_lost(workspace, supervisor_log)
             marker = _matching_stop(stop_path, installation_id)
             if marker is not None:
                 if _runtime_path(workspace).exists():
