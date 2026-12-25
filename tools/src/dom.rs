@@ -1,60 +1,50 @@
-//! The shared view of a place file, over a decoded `WeakDom`.
-use crate::tree::{Id, Tree};
+//! A decoded WeakDom as a `Tree`.
+use super::tree::{Id, Tree};
 use rbx_dom_weak::types::{ContentType, Ref, Variant};
 use rbx_dom_weak::{Instance, WeakDom, ustr};
 use std::collections::HashMap;
 
-/// Where each instance sits, parents before children. Built once per decoded file.
-pub struct Index {
+pub struct Dom {
+    pub dom: WeakDom,
     refs: Vec<Ref>,
     ids: HashMap<Ref, Id>,
     parents: Vec<Option<Id>>,
-    roots: Vec<Id>,
-    children: Vec<Id>,
-    // children[first[id]..first[id + 1]]
-    first: Vec<u32>,
+    // level by level, so the children of an instance are neighbours
+    order: Vec<Id>,
+    children: Vec<(u32, u32)>,
+    roots: usize,
 }
 
-impl Index {
-    pub fn new(dom: &WeakDom) -> Self {
-        let mut refs: Vec<Ref> = dom.root().children().to_vec();
-        let mut parents = vec![None; refs.len()];
-        let roots: Vec<Id> = (0..refs.len() as Id).collect();
-        let (mut children, mut first) = (Vec::new(), Vec::new());
-        let mut id = 0;
-        while id < refs.len() {
-            first.push(children.len() as u32);
-            for child in dom.get_by_ref(refs[id]).expect("a child is in the DOM").children() {
-                children.push(refs.len() as Id);
-                refs.push(*child);
-                parents.push(Some(id as Id));
-            }
-            id += 1;
+impl Dom {
+    pub fn new(dom: WeakDom) -> Self {
+        let mut refs = dom.root().children().to_vec();
+        let roots = refs.len();
+        let mut parents = vec![None; roots];
+        let mut children = Vec::new();
+        let mut at = 0;
+        while at < refs.len() {
+            let below = dom.get_by_ref(refs[at]).expect("a child is in the DOM").children();
+            children.push((refs.len() as u32, (refs.len() + below.len()) as u32));
+            refs.extend_from_slice(below);
+            parents.resize(refs.len(), Some(at as Id));
+            at += 1;
         }
-        first.push(children.len() as u32);
         let ids = refs.iter().enumerate().map(|(id, referent)| (*referent, id as Id)).collect();
-        Self { refs, ids, parents, roots, children, first }
+        Self { order: (0..refs.len() as Id).collect(), dom, refs, ids, parents, children, roots }
     }
-}
 
-pub struct DomTree<'a> {
-    pub dom: &'a WeakDom,
-    pub index: &'a Index,
-}
-
-impl DomTree<'_> {
     fn instance(&self, id: Id) -> &Instance {
-        self.dom.get_by_ref(self.index.refs[id as usize]).expect("an indexed instance is in the DOM")
+        self.dom.get_by_ref(self.refs[id as usize]).expect("an id is in the DOM")
     }
 }
 
-impl Tree for DomTree<'_> {
+impl Tree for Dom {
     fn len(&self) -> usize {
-        self.index.refs.len()
+        self.refs.len()
     }
 
     fn roots(&self) -> &[Id] {
-        &self.index.roots
+        &self.order[..self.roots]
     }
 
     fn class(&self, id: Id) -> &str {
@@ -66,12 +56,12 @@ impl Tree for DomTree<'_> {
     }
 
     fn parent(&self, id: Id) -> Option<Id> {
-        self.index.parents[id as usize]
+        self.parents[id as usize]
     }
 
     fn children(&self, id: Id) -> &[Id] {
-        let range = self.index.first[id as usize] as usize..self.index.first[id as usize + 1] as usize;
-        &self.index.children[range]
+        let (from, to) = self.children[id as usize];
+        &self.order[from as usize..to as usize]
     }
 
     fn stored(&self, id: Id) -> Vec<&str> {
@@ -83,14 +73,14 @@ impl Tree for DomTree<'_> {
     }
 
     fn reference(&self, id: Id, stored: &str) -> Option<Id> {
-        let referent = match self.instance(id).properties.get(&ustr(stored))? {
-            Variant::Ref(referent) => *referent,
+        let target = match self.instance(id).properties.get(&ustr(stored))? {
+            Variant::Ref(target) => *target,
             Variant::Content(content) => match content.value() {
-                ContentType::Object(referent) => *referent,
+                ContentType::Object(target) => *target,
                 _ => return None,
             },
             _ => return None,
         };
-        self.index.ids.get(&referent).copied()
+        self.ids.get(&target).copied()
     }
 }

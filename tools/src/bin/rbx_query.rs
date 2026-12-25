@@ -140,8 +140,7 @@ type Stamp = (Option<SystemTime>, u64);
 
 #[derive(Default)]
 struct Cache {
-    entry: Option<(String, Stamp, WeakDom)>,
-    index: Option<dom::Index>,
+    entry: Option<(String, Stamp, dom::Dom)>,
     loads: usize,
 }
 
@@ -153,17 +152,15 @@ impl Cache {
         if !self.entry.as_ref().is_some_and(|(file, seen, _)| file == path && *seen == stamp) {
             // drop the old dom first; a decoded place is many times its file size
             self.entry = None;
-            self.index = None;
-            self.entry = Some((path.to_string(), stamp, load(path)?));
+            self.entry = Some((path.to_string(), stamp, dom::Dom::new(load(path)?)));
             self.loads += 1;
         }
-        Ok(&self.entry.as_ref().expect("the file was just read").2)
+        Ok(&self.entry.as_ref().expect("the file was just read").2.dom)
     }
 
-    fn tree(&mut self, path: &str) -> Result<impl tree::Tree, String> {
+    fn tree(&mut self, path: &str) -> Result<&dyn tree::Tree, String> {
         self.dom(path)?;
-        let dom = &self.entry.as_ref().expect("the file was just read").2;
-        Ok(dom::DomTree { dom, index: self.index.get_or_insert_with(|| dom::Index::new(dom)) })
+        Ok(&self.entry.as_ref().expect("the file was just read").2)
     }
 }
 
@@ -582,7 +579,7 @@ fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     }
     if action == "run" {
         let options = luau_place::Options::parse(request)?;
-        let mut result = luau_place::run(&cache.tree(file)?, &options, file);
+        let mut result = luau_place::run(cache.tree(file)?, &options, file);
         result["file"] = json!(file);
         result["action"] = json!(action);
         return Ok(result);

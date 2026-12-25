@@ -713,6 +713,13 @@ local methods = {
     FindFirstAncestorWhichIsA = native.ancestorIsA,
     GetFullName = native.fullName,
     StoredProperties = native.stored,
+    -- the property, or nil when the class has none by that name
+    Read = function(self, name)
+        if name == "Name" or name == "ClassName" or name == "Parent" then
+            return self[name]
+        end
+        return build(get(self, name, true))
+    end,
     HasTag = native.hasTag,
     GetTags = native.tags,
     GetAttribute = function(self, name) return build(native.attribute(self, name)) end,

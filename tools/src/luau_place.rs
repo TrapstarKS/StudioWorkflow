@@ -176,15 +176,16 @@ impl<'a> Script<'a> {
 
     // level by level when recursive, as Lune does
     fn first(&self, under: Option<Id>, recursive: bool, matches: impl Fn(Id) -> bool) -> Option<Id> {
+        let found = self.children(under).iter().copied().find(|id| matches(*id));
+        if found.is_some() || !recursive {
+            return found;
+        }
         let mut level: Vec<Id> = self.children(under).to_vec();
         while !level.is_empty() {
+            level = level.iter().flat_map(|id| self.tree.children(*id)).copied().collect();
             if let Some(found) = level.iter().find(|id| matches(**id)) {
                 return Some(*found);
             }
-            if !recursive {
-                break;
-            }
-            level = level.iter().flat_map(|id| self.tree.children(*id)).copied().collect();
         }
         None
     }
@@ -380,7 +381,8 @@ impl<'a> Script<'a> {
         same(value.ty()) == same(wants)
     }
 
-    fn get(&self, lua: &Lua, id: Option<Id>, key: &str) -> mlua::Result<Vec<Value>> {
+    // quiet answers nil where the property would be an error, which costs far less than a pcall that fails
+    fn get(&self, lua: &Lua, id: Option<Id>, key: &str, quiet: bool) -> mlua::Result<Vec<Value>> {
         let class = self.class(id);
         let mut problem = None;
         if let Some(id) = id {
@@ -416,6 +418,9 @@ impl<'a> Script<'a> {
                     problem = Some(format!("The file does not store {key} of this {class}, and its default is not known"));
                 }
             }
+        }
+        if quiet {
+            return Ok(plain(Value::Nil));
         }
         if problem.is_none()
             && let Some(child) = self.first(id, false, |child| self.tree.name(child) == key)
@@ -656,8 +661,8 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
                 native.raw_set($name, scope.create_function($function)?)?
             };
         }
-        native!("get", |lua, (at, key): (LightUserData, LuaString)| {
-            script.get(lua, id_of(at), &key.to_string_lossy()).map(MultiValue::from_vec)
+        native!("get", |lua, (at, key, quiet): (LightUserData, LuaString, Option<bool>)| {
+            script.get(lua, id_of(at), &key.to_string_lossy(), quiet == Some(true)).map(MultiValue::from_vec)
         });
         // The three that every loop reads go straight, without a list of results.
         native!("name", |_, at: LightUserData| Ok(script.name(id_of(at))));
@@ -803,7 +808,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dom::{DomTree, Index};
+    use crate::dom::Dom;
     use rbx_dom_weak::types::{Attributes, CFrame, Color3, Content, Enum, Matrix3, Ref, Tags, Vector3};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
@@ -836,8 +841,7 @@ mod tests {
     }
 
     fn ask(file: &str, request: serde_json::Value) -> serde_json::Value {
-        let dom = sample();
-        run(&DomTree { dom: &dom, index: &Index::new(&dom) }, &Options::parse(&request).unwrap(), file)
+        run(&Dom::new(sample()), &Options::parse(&request).unwrap(), file)
     }
 
     fn value(code: &str) -> serde_json::Value {
@@ -886,6 +890,8 @@ mod tests {
             json!(["Handle", 12, [1, 0, 0], ["Weapon"], true, null]));
         // Part.Size is a property, so the child of that name needs FindFirstChild; the file leaves Anchored to its default
         assert_eq!(value("return typeof(workspace.Hit.Size), workspace:FindFirstChild('Size').Name, workspace.Hit.Anchored"), json!(["Vector3", "Size", false]));
+        assert_eq!(value("return workspace.Hit:Read('Bogus'), workspace.Sword:Read('Handle'), workspace.Sword.Handle:Read('MeshId'), workspace:Read('Name'), \
+            workspace.Sword.Handle:StoredProperties()[1]"), json!([null, null, "rbxassetid://123", "Workspace", "CFrame"]));
         assert!(problem("\n\nreturn workspace.Hit.Bogus").starts_with("script:3: Bogus is not a valid member of Part \"Workspace.Hit\""));
     }
 
