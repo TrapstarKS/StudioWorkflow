@@ -100,6 +100,8 @@ The offline tools need binaries from `tools/`. The Team Create observer and head
 
 Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
 
+A permission to open Studio, connect, save, start a Play or resume sync lasts for the task and the place that it was given for, also for the agents that share the task. Anything else is asked each time, for the exact target: to delete, overwrite with `force`, publish, restart servers, ban, message, change player data, prices, passes or badges, run cloud code, spend Robux, take over, close Studio or stop a Play. The approval of one deletion is not the approval of the next one.
+
 ## CLI and MCP coverage
 
 Check `studioworkflow --version`, `studioworkflow --help` and the relevant subcommand's `--help` in the launcher's environment. Check MCP `tools/list` on the connection actually in use, including deferred tools. Tool counts and installed versions cannot establish field support. For Studio commands, check `studio_tools` and the selected window's state separately.

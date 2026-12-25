@@ -20,6 +20,6 @@
 ## Packages and cloud
 
 - Edit a package only in its `package_owner`. In offline mode the edits stay local until the package is published. `package-refresh` keeps the published base through Studio. See `package-publish --place OWNER --package NAME` without confirmation first.
-- Cloud code, data stores, bans, messages, badges, products, publishing and restarts are live. Each needs approval for that target and cost, never as a test. Without confirmation the call is a preview.
+- Cloud code, data stores, bans, messages, badges, passes, products, publishing and restarts act on the live game. Each call needs approval for that target and cost, never as a test. Without `confirm: true` only `experience` `publish` and `restart_servers` and `packages` `publish` answer a preview: never send another one to see what it would do. An answer `running` with a `job_id` goes on by itself: read it with `studio(action="wait")`. Read a `cloud_luau` that still runs with its `task`, never with the script again.
 - `studio-publish --place DEST --from SOURCE` sends the **whole saved place**. Check the version and the script differences first. Between places it needs `--only PATH ...`, or an empty `--only` for none.
 - `key-check` tells what the key can do. Its denial is not a reason to try another key.

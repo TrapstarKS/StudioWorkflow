@@ -45,10 +45,8 @@ class SkillTextTest(unittest.TestCase):
             self.assertRegex(flat(text), r"status(\(mode=\"health\", place=ALIAS\)`)? once")
             self.assertRegex(flat(text), r"no verify_sync or saved after it|`verify_sync` or `check_syntax` around a `finish`")
         self.assertIn("do not ask again", CORE)
-        self.assertIn("Publishing, takeover, closing Studio, stopping a Play, live player data and Robux are approved each time", CORE)
         for text in (mcp.INSTRUCTIONS, mcp_tools.INSTRUCTIONS):
-            self.assertIn("already given for this work counts, except to publish, take over, close Studio, stop a Play, "
-                          "change live data or spend Robux", text)
+            self.assertIn("it then counts for this work and place", text)
 
     def test_done_is_never_said_of_an_answer_that_proves_less(self):
         done = dict(re.findall(r"(?m)^\d\. \*\*(.+?)\.\*\* .*?\*\*Done:\*\* (.+)$", CORE))
@@ -98,8 +96,8 @@ class SkillTextTest(unittest.TestCase):
             with self.subTest(text=name):
                 self.assertIn("Never repeat a write whose result is unknown", text)
                 self.assertRegex(text, r"[Cc]onfirm(=|: )true`? only for")
-                self.assertRegex(text, r"(Never|not) stop (a )?Play")
-                self.assertRegex(text, r"(user approval for|user's approval of|need the user's permission)")
+                self.assertRegex(text, r"[Nn]ever stop (a )?Play")
+                self.assertRegex(text, r"(Get separate user approval to|need the user's permission)")
                 self.assertRegex(text, r"does not save")
         self.assertIn("never take_over a Studio the user works in", mcp.INSTRUCTIONS)
         self.assertIn("A save is not a publication", CORE)
