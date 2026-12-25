@@ -1537,6 +1537,8 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
             result = {"place": place, "state": "needs_user_action", "message": _CHECK_PLAY}
         else:
             result = _mac_save(workspace, place, place_id, wait, _selection, report, access)
+            if _selection is None and result["state"] == "saved":
+                result["receipt_confirmed"] = False  # a newer version proves the time, not what wrote it
         report.update(result["state"])
         return result
 
