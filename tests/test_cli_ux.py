@@ -285,13 +285,11 @@ class UsualMistakesTest(WorkspaceCase):
         return said.getvalue().splitlines()[-1]
 
     def test_a_tool_or_a_near_name_is_answered_with_the_command(self):
-        self.assertTrue(self.refused("connect", "--place", "main").endswith(
-            "connect is an MCP tool, not a command. Run it with: call connect --json '{...}'"))
+        self.assertIn("call connect --json '{...}'", self.refused("connect", "--place", "main"))
         self.assertIn("call cloud_luau --json", self.refused("cloud-luau"))
-        self.assertTrue(self.refused("play_test").endswith("It is play-test"))  # call does not run it
-        self.assertIn("unknown command 'verfy'. Close ones: verify", self.refused("verfy"))
-        self.assertTrue(self.refused("zzzz").endswith("unknown command 'zzzz'. --help lists them all"))
-        self.assertIn("projects_command", self.refused("projects", "zzzz"))
+        self.assertIn("call play_test --json", self.refused("play_test"))
+        self.assertIn("there is no command 'verfy'. Did you mean verify", self.refused("verfy"))
+        self.assertIn("there is no command 'zzzz'. --help lists", self.refused("zzzz"))
 
     def test_call_takes_the_object_with_or_without_the_flag(self):
         self.configure()
@@ -299,7 +297,8 @@ class UsualMistakesTest(WorkspaceCase):
             with self.subTest(given=given), mock.patch("studioworkflow.mcp.call_tool", return_value={}) as called:
                 cli.execute(cli.parser().parse_args(["--root", str(self.root), "call", "changes", *given]))
                 self.assertEqual(called.call_args.args[1:], ("changes", {"limit": 3} if given else {}))
-        self.refused("call", "changes", "{}", "--json", "{}")
+        with self.assertRaisesRegex(ValueError, "arguments once"):
+            cli.execute(cli.parser().parse_args(["--root", str(self.root), "call", "changes", "{}", "--json", "{}"]))
 
     def test_the_only_place_of_a_saved_version_needs_no_name(self):
         self.configure()

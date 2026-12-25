@@ -5228,8 +5228,9 @@ def tool_help(game, a):
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
 PLACE = {"place": S}  # status says what it is, and a wrong one is answered with the configured names
 CONFIRM = {"confirm": {**B, "description": "only when the user asked for it"}}
-PATH = {"path": {**S, "description": "dotted path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
+PATH = {"path": {**S, "description": "dotted path, e.g. Workspace.Map.Door (~2 picks a duplicate name). A read also takes a script file path"}}
 FILE = {"path": {**S, "description": "script file, relative to studio/<place>/Files"}}
+EDITS = {**A, "items": O, "maxItems": 100}
 ASSET_OPTIONS = {
     "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,
                     "items": {**S, "minLength": 1, "maxLength": 512},
@@ -5344,14 +5345,16 @@ TOOLS = {
                             "stops an observer. save asks once for one version, through the live observer "
                             "(via=team-create) or Studio's save tool (via=studio-mcp), and never publishes. "
                             "receipt_confirmed=true with state=saved names the version. An unconfirmed answer may "
-                            "have saved: do not ask again, check with saved. saved only reads. With paths or targets "
+                            "have saved: do not ask again, check with saved. resolve_save settles a Team Create save "
+                            "whose receipt was lost by reading the saved versions, and saves nothing. saved only "
+                            "reads. With paths or targets "
                             "it proves by SHA-256 that a saved version holds those files or values (contained). "
                             "Without them it compares times: script_edits is saved, pending, unsettled or none, and "
                             "safe_to_close proves no saved place when it is unsettled or none, nor an instance edit "
-                            f"(instance_edits_from_this_server). An open or close over {CALL_SECONDS} s answers "
+                            f"(instance_edits_from_this_server). An open, resolve_save or close over {CALL_SECONDS} s answers "
                             "state=running with a job_id (background=true at once): poll action=wait with it and the "
                             "same place. help topic=studio explains every answer.",
-               {**PLACE, "action": {**S, "enum": ["open", "save", "saved", "close", "wait"]}, "notes": S,
+               {**PLACE, "action": {**S, "enum": ["open", "save", "resolve_save", "saved", "close", "wait"]}, "notes": S,
                 "background": {**B, "description": "open/close: answer at once"},
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
                 "paths": {"type": "array", "items": S, "maxItems": MAX_SAVED_PATHS,
@@ -5428,6 +5431,18 @@ TOOLS = {
                      "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
                      "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0},
                      "check_syntax": B}),
+    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced, verify_sync and "
+                            "studio saved one by one: compiles the saved files, waits for them and proves that the "
+                            "place holds the same text. Give every changed file in paths (none: the whole place). "
+                            "verdict is in_place, syntax_error, pending, offline or not_in_place, ok is true only "
+                            "with that proof, and next is what to do. save=true needs the user's request and "
+                            "confirm=true: after in_place it saves once, never repeats it, and compares the saved "
+                            f"version by hash. Past {CALL_SECONDS} s it answers a job_id for studio action=wait.",
+               {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
+                "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
+                "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},
+                "save": {**B, "description": "also save the place to Roblox, once"},
+                "notes": {**S, "description": "save=true: version note, where the save takes one"}, **CONFIRM}),
     "verify_sync": (tool_verify_sync, "Read-only check that the local files match the last observed place source. "
                                       "in_sync, then the differing files with their sync state, local-only files, "
                                       "scripts without a local file and ambiguous scripts (siblings with the same "
@@ -5445,8 +5460,8 @@ TOOLS = {
                  "since": {**N, "description": "seq cursor (default: your last call)"},
                  "limit": {**N, "description": "distinct lines (default 100, newest kept)"}}),
     "check_syntax": (tool_check_syntax, "Compiles the script files like loadstring, nothing runs, and lists the ones "
-                                        "that fail with line and message. Offline. For edited files prefer "
-                                        "wait_synced with check_syntax=true.",
+                                        "that fail with line and message. Offline. At the end of a "
+                                        "task prefer finish, which does this first.",
                      {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                  "description": "default: every file"},
                       "limit": {**N, "description": "errors listed (default 50)"}}),
@@ -5535,9 +5550,9 @@ TOOLS = {
                      "tags, script file. Sources and age as in explorer. Several: paths (up to 100) in place of path gives "
                      "results in that order, each its instance or its error.",
                      {**PLACE, **PATH, "paths": {**A, "items": S}, "properties": {**A, "items": S}}),
-    "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
-                       "and age as in explorer.",
-                       {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N}),
+    "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). properties "
+                       "adds those values to each match, Attributes and Tags too. Sources and age as in explorer.",
+                       {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N, "properties": {**A, "items": S}}),
     "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators, once, in "
                                             "the editor that has the place (source). Values: numbers, strings, "
                                             'booleans, [x,y,z], [r,g,b] or "#rrggbb", UDim2 [xs,xo,ys,yo], enum item '
@@ -5546,17 +5561,24 @@ TOOLS = {
                                             "delivery.status is the result: sent, partial, failed or session_ended "
                                             "(ok stays false, since Team Create acknowledges no instance change). "
                                             "Read the instance back and do not repeat the call, even when the answer "
-                                            "is unknown. warnings and not_replicated name what was not sent.",
-                       {**PLACE, **PATH, "properties": O}),
+                                            "is unknown. warnings and not_replicated name what was not sent. "
+                                            "Several: edits [{path, properties}], up to 100, made in that order. "
+                                            "properties beside edits is the default of each. results give each its "
+                                            "status: sent (applied_in_studio in Studio), partial, refused (the "
+                                            "others still go), unknown or not_sent (nothing leaves after an "
+                                            "unknown one).",
+                       {**PLACE, **PATH, "properties": O, "edits": EDITS}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
                         "files; for script files already saved use apply create=true). Same editors and answer as "
-                        "set_properties.",
-                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S}),
+                        "set_properties. Several: edits [{parent, class, name, properties, source}], up to 100, parents "
+                        "first. parent, class and properties beside edits are the defaults.",
+                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS}),
     "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has "
                                               "the place (undo restores it while the observer is connected, Ctrl+Z "
                                               "in Studio). confirm is needed every time, also for an instance this "
-                                              "session created.",
-                        {**PLACE, **PATH, **CONFIRM}),
+                                              "session created. Several: paths (up to 100), as they are before "
+                                              "the call, with one confirm and the results of set_properties.",
+                        {**PLACE, **PATH, "paths": {**A, "items": S}, **CONFIRM}),
     "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in "
                                   "the observer or, when Studio has the place, there (no undo here): output, error "
                                   "with line and the return value. Changes replicate to collaborators, so they need "
@@ -5654,9 +5676,9 @@ TOOLS = {
                               "description": "seconds to wait before answering run_id"},
                      "run_id": {**S},
                      "cancel": B}),
-    "undo": (tool_undo, "Undo or redo this session's instance and live_luau edits, one step per call (skips what a "
-                        "collaborator changed since). history shows the next labels.",
-             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}}),
+    "undo": (tool_undo, "Undo or redo this session's instance and live_luau edits (steps of them, default 1; each edit of "
+                        "a list is one step; skips what a collaborator changed since). history shows the next labels.",
+             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "steps": N}),
     "studio_tools": (tool_studio_tools, "List live Studio MCP tools: names_only=true for the names, tool for the "
                                         "fields of one (full=true: its schema as Studio sends it).",
                      {**PLACE, "names_only": B, "tool": S, "full": B}),

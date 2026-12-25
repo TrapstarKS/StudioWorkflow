@@ -28,7 +28,7 @@ class ToolListTests(unittest.TestCase):
 
     def test_the_list_stays_small(self):
         self.assertLess(size(self.listed["play_test"]), 7_000)
-        self.assertLess(size(list(self.listed.values())), 40_500)
+        self.assertLess(size(list(self.listed.values())), 45_000)
 
     def test_help_is_listed_and_has_what_the_list_left_out(self):
         self.assertIn("help", self.listed)
@@ -38,7 +38,7 @@ class ToolListTests(unittest.TestCase):
                 self.assertEqual(answer["text"], long)
                 self.assertGreater(len(long), len(self.listed[name]["description"]))
                 self.assertEqual(set(answer["fields"]), set(mcp.TOOLS[name][2]))
-        self.assertIn("one step per call", ask("help", topic="undo")["text"])
+        self.assertIn("each edit of a list is one step", ask("help", topic="undo")["text"])
         for name in ("play_test", "studio"):
             self.assertIn(f"help topic={name}", self.listed[name]["description"])
 

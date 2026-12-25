@@ -169,7 +169,7 @@ class WrongArgumentTests(Case):
     def refused(self, *arguments):
         code, _, error = self.invoke(*arguments)
         self.assertEqual(code, 2)
-        self.assertLess(len(error), 700)
+        self.assertLess(len(error), 800)
         return error
 
     def test_the_message_says_what_to_type(self):

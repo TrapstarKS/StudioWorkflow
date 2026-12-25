@@ -48,7 +48,8 @@ TEXTS = {
         "unconfirmed) or none (nothing on record, so nothing was compared), and safe_to_close proves no saved place "
         "when it is unsettled or none. With a live Team Create Edit observer, save requests one version on that "
         "connection without Studio or notes. via=team-create, state=saved and receipt_confirmed=true identify the "
-        "version. Inspect content separately using saved with version. Never retry a lost reply or switch routes. "
+        "version. Inspect content separately using saved with version. Never retry a lost reply or switch routes: "
+        "resolve_save settles it by reading the saved versions (saves nothing, no Open Cloud key). "
         "When Studio owns Edit, save asks Studio's own save tool (save_place) once in a verified Edit session and "
         "never waits for the autosave: via=studio-mcp, state saved or nothing_new. With receipt_confirmed=false and "
         "proof=cloud_version_after_script_edit, saved means only that a newer cloud version followed a script edit. "
@@ -62,7 +63,7 @@ TEXTS = {
         "instance_edits_from_this_server names an instance edit that no saved version is shown to hold, and paths "
         "prove script files. close saves the same way first when it has to. Without a save tool it does not close a "
         "place with no script edit on record, and on Windows it can wait up to 300 s for the autosave of a pending "
-        "one. An open or close that takes more than 50 s goes on and answers state=running with a job_id; "
+        "one. An open, resolve_save or close that takes more than 50 s goes on and answers state=running with a job_id; "
         "background=true answers so at once. Poll action=wait with that job_id and the same place. wait is 0 to 50 "
         "seconds."),
     "change": (
@@ -130,7 +131,9 @@ TEXTS = {
         "change ok is false and server_confirmed false, because Team Create acknowledges no instance change. "
         "delivery.status is the result: sent (all of it left), partial, failed or session_ended. Read the instance "
         "back and do not repeat the call (delivery.retry_safe false); warnings and not_replicated name what was not "
-        "sent."),
+        "sent. Several: edits [{path, properties}], up to 100, made in that order, in place of path. properties beside "
+        "edits is the default of each. results give each its status: sent (applied_in_studio in Studio), partial, "
+        "refused (nothing changed, the others still go), unknown or not_sent (nothing leaves after an unknown one)."),
     "live_luau": (
         "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in the observer or, when "
         "Studio has the place, there (source studio, no undo here): returns output, error with line, and the return "
@@ -182,7 +185,7 @@ TEXTS = {
         "video.requested_png_files) and video.video_png_files counts the video's own out of video.requested_frames. "
         "In the report, video.path names the MP4, with frames, fps and duration_seconds measured from the file, "
         "requested_fps, requested_frames, captured_frames, simulation_fps and render_fps; video.error says why there "
-        "is none (the PNGs stay), and hints say when samples or assets were missing. A capture run answers short "
+        "is none (the PNGs stay), and hints say when samples or assets were missing. A day later only the first and last frame of a finished video are left as PNGs: copy one that is still needed. A capture run answers short "
         "however many frames it has (first and last capture, captures_omitted, the folder and file pattern); log is "
         "the path of its whole report.json. SCRIPTED RUN (also used with perf enabled): acts as the player, stepped "
         "at 60 Hz faster than real time (the game's clocks follow). steps = actions in order, one per object, "

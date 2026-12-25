@@ -58,6 +58,7 @@ class DetachedTest(unittest.TestCase):
         # Windows can take a moment to let go of the log of a process that ended.
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.folder = Path(self.enterContext(folder)).resolve()
+        self.enterContext(patch.object(detached, "OUTSIDE", False))  # a supervisor tested in this process sets it
         self.shell = self.process([REAL, "-c", SLEEP])
 
     def process(self, command, **options):

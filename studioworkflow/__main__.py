@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import shutil
 import sqlite3
 import sys
@@ -235,27 +234,6 @@ def progress_callback(args):
         from .progress import emit_progress
         return emit_progress
     return None
-
-
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        unknown = re.match(r"argument command: invalid choice: '([^']+)'", message)
-        if unknown:
-            message = unknown_command(unknown[1], self)
-        super().error(message)
-
-
-def unknown_command(name, parser):
-    import difflib
-    from .mcp import TOOLS
-    tool = name.replace("-", "_")
-    commands = next(action.choices for action in parser._actions if action.dest == "command")
-    if tool.replace("_", "-") in commands:
-        return f"unknown command {name!r}. It is {tool.replace('_', '-')}"
-    if tool in TOOLS:
-        return f"{name} is an MCP tool, not a command. Run it with: call {tool} --json '{{...}}'"
-    close = [one for one in commands if one.startswith(name + "-")] or difflib.get_close_matches(name, commands, 3, 0.6)
-    return f"unknown command {name!r}. " + (f"Close ones: {', '.join(close)}. " if close else "") + "--help lists them all"
 
 
 @lru_cache(maxsize=1)
