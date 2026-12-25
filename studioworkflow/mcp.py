@@ -2741,14 +2741,15 @@ def tool_rbxl_query(game, a):
         return str(path if path.is_absolute() else Path(game.root) / path)
 
     arguments = ["rbxl", "--file", absolute(a["file"]), "--action", action]
-    for key in ("path", "name", "class", "under"):
+    for key in ("path", "name", "class", "under", "pattern", "group_by"):
         if a.get(key):
-            arguments.append(f"--{key}={a[key]}")  # "=" keeps names starting with "-" as values
-    for key in ("depth", "limit"):
+            arguments.append(f"--{key.replace('_', '-')}={a[key]}")  # "=" keeps names starting with "-" as values
+    for key in ("depth", "limit", "context"):
         if a.get(key) is not None:
             arguments += [f"--{key}", int(a[key])]
     names = a.get("properties") or []
-    if action == "get" and not (isinstance(names, list) and all(isinstance(name, str) and name for name in names)):
+    if action in ("get", "scan") and not (isinstance(names, list)
+                                          and all(isinstance(name, str) and name for name in names)):
         raise ToolError('properties must be a list of property names, such as ["Source"]')
     for name in names:
         arguments.append(f"--property={name}")
@@ -5218,12 +5219,19 @@ TOOLS = {
                      {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                  "description": "only these files (default: every file)"},
                       "limit": {**N, "description": "max errors listed (default 50)"}}),
-    "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, get properties, "
-                   "export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from the "
+    "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, scan, get "
+                   "properties, export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from the "
                    "file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
                    "Enums come by name (Enum.Material.Neon); a property the file keeps under another name is found "
                    "anyway (ClockTime is stored as TimeOfDay, Position inside CFrame: stored_as says which). The file "
                    "stays decoded between calls, so only the first query of a big place is slow. "
+                   "SCAN: one pass over every instance below under, for what would take a loop in Lune. pattern alone "
+                   "tries every stored text but Source and Attributes, so an asset ID finds all its uses. properties "
+                   "limits it, and Name, ClassName, Source, Tags, Attributes (as Name=value) and Attributes.<name> "
+                   "count as properties. Other types are matched as get shows them. group_by=match with a capture "
+                   "group counts IDs or words; with no properties and no pattern group_by class or parent counts "
+                   "instances. total and total_groups cover the whole pass even when truncated, missing names "
+                   "properties nothing stores, and note says why nothing matched. "
                    "GET: a script's Source comes only when properties lists it; source_length gives its size either "
                    "way. Text comes in pages of max_chars Unicode characters from offset, both counted in characters, "
                    "never bytes. When more remains, truncated maps each cut property to its total characters, pages "
@@ -5237,15 +5245,24 @@ TOOLS = {
                    "attribute_next_offset page their strings. A reader too old to page or decode is refused with an "
                    "update notice, and an answer too large for one reply is refused whole, never cut.",
                    {"file": {**S, "description": "place/model file; relative paths resolve against the game folder"},
-                    "action": {**S, "enum": ["tree", "find", "get", "export"], "description": "default tree"},
+                    "action": {**S, "enum": ["tree", "find", "scan", "get", "export"], "description": "default tree"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
-                    "name": {**S, "description": "find: case-insensitive substring of the name"},
-                    "class": {**S, "description": "find: exact ClassName"},
-                    "under": {**S, "description": "find: only below this path"},
+                    "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
+                    "class": {**S, "description": "find: exact ClassName; scan: IsA"},
+                    "under": {**S, "description": "find, scan: only below this path"},
                     "depth": {**N, "description": "tree: levels (default 2)"},
-                    "limit": {**N, "description": "tree: max nodes (200); find: max matches (100)"},
+                    "limit": {**N, "description": "tree: max nodes (200); find: max matches (100); scan: max rows "
+                                                  "(50, up to 1000)"},
                     "properties": {"type": "array", "items": S,
-                                   "description": "get: only these properties. Source comes only when listed here"},
+                                   "description": "get, scan: only these properties. Source comes only when "
+                                                  "listed here"},
+                    "pattern": {**S, "description": "scan: regular expression a value must match. (?i) ignores case; no "
+                                                    "look-around or back-references"},
+                    "group_by": {**S, "enum": ["value", "match", "class", "property", "parent"],
+                                 "description": "scan: counts in place of instances. match counts the first capture "
+                                                "group, or the whole match; parent is the child of under it is in"},
+                    "context": {**N, "description": "scan: characters around each match in Source or a long text "
+                                                    "(default 60, up to 500)"},
                     # No default key: a client that fills defaults in would send these with another action.
                     "offset": {"type": "integer", "minimum": PAGE_LIMITS["offset"][0],
                                "maximum": PAGE_LIMITS["offset"][1],

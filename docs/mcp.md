@@ -40,7 +40,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Session | `setup`, `update`, `status`, `studio` (open the right place, save, saved, close, wait) |
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
-| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
@@ -123,6 +123,36 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 ```
 
 Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow the current authorized selection. `from_run` selects only eligible transient failures from an intact local record. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
+
+### Scan a whole file
+
+`scan` reads every instance once and answers what `tree` and `find` cannot: which instances use an asset, what a property is set to across a map, which scripts mention a word, how many instances each folder holds. `rbxl_query` keeps the file decoded, so each question after the first costs only the pass.
+
+```json
+{"file":"sample.rbxl","action":"scan","pattern":"rbxassetid://(\\d+)","group_by":"match"}
+{"file":"sample.rbxl","action":"scan","class":"BasePart","under":"Workspace.Map","properties":["Material"],"group_by":"value"}
+{"file":"sample.rbxl","action":"scan","class":"LuaSourceContainer","properties":["Source"],"pattern":"(?i)datastore"}
+{"file":"sample.rbxl","action":"scan","under":"ServerStorage","group_by":"parent"}
+```
+
+```sh
+studioworkflow rbxl --file sample.rbxl --action scan --class Sound --property SoundId --property Volume
+```
+
+| Field | Meaning |
+| --- | --- |
+| `under`, `class`, `name` | Which instances to read: below this path, of this class or a subclass, with this text in the name in any case. For one exact class match `ClassName` with `^Script$` |
+| `properties` | What to read. `Name`, `ClassName`, `Source`, `Tags`, `Attributes` (each as `Name=value`) and `Attributes.<name>` count as properties. Left out, a `pattern` is tried on every stored text except `Source` and `Attributes` |
+| `pattern` | A regular expression on the value as text. Values that are not text are written as `get` shows them, such as `Enum.Material.Neon`, `true` or `[4.0,1.0,2.0]`. `(?i)` ignores case. Look-around and back-references are not supported |
+| `group_by` | Counts in place of instances. `value` and `match` count values and hits, `match` by the first capture group. `class` and `parent` count instances, `parent` by the child of `under` they are in, itself included |
+| `limit`, `context` | Rows in the answer (50, up to 1,000) and characters around each hit in `Source` or a long text (60, up to 500) |
+
+- Each class answers with the name it stores. `MeshId` reads `MeshContent` and `SoundId` reads `AudioContent`. `stored_as` lists these names, and `missing` the properties that no scanned instance stores.
+- `total` and `total_groups` count the whole pass. `truncated` says that rows were left out, by `limit` or because rows stop at about 40,000 bytes. Narrow `under` or group instead of raising the limit.
+- When nothing matches, `note` gives the reason: no such class, no such property or no such text.
+- A text over 200 characters comes as `chars`, `hits` and up to five `excerpts` with their line. Read the rest with `get`.
+
+A scan never writes. Geometry, comparisons between properties and changes to a copy still need a script of your own.
 
 ### Read long text and attributes
 

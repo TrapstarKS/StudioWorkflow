@@ -50,7 +50,7 @@ SDIST_SOURCES = (
     "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
     "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
     "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",
-    "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
+    "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs", "tools/src/scan.rs",
     "tc/src/api.rs", "tc/src/main.rs", "tc/src/protocol.rs", "tc/src/bin/play_test.rs",
     "tc/src/save.rs", "tc/src/save_tests.rs", "tc/src/tests.rs", "tc/src/replication/bridge.luau",
     "tests/test_binaries_140.py", "tests/test_edit_owner.py", "tests/test_mcp.py",

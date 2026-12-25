@@ -25,7 +25,7 @@ def rbxl_command(args):
     request = {"file": str(args.file.resolve()), "action": args.action, "path": args.path, "name": args.name,
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
                "properties": args.property, "out": str(args.out.resolve()) if args.out else None}
-    for name in ("offset", "max_chars", "decode_attributes"):
+    for name in ("offset", "max_chars", "decode_attributes", "pattern", "group_by", "context"):
         if getattr(args, name, None) is not None:
             request[name] = getattr(args, name)
     return rbxl_query(request)
@@ -385,16 +385,23 @@ def parser():
     syntax.add_argument("--place", help=PLACE_HELP)
     syntax.add_argument("--path", action="append", help="only this file (relative to studio/<place>/Files); repeatable")
     syntax.add_argument("--limit", type=int, default=50)
-    rbxl = commands.add_parser("rbxl", help="inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, get, export")
+    rbxl = commands.add_parser("rbxl", help="inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: "
+                                            "tree, find, scan, get, export")
     rbxl.add_argument("--file", required=True, type=Path)
-    rbxl.add_argument("--action", choices=("tree", "find", "get", "export"), default="tree")
+    rbxl.add_argument("--action", choices=("tree", "find", "scan", "get", "export"), default="tree")
     rbxl.add_argument("--path", help="dotted instance path from the file's top-level instances, e.g. Workspace.Map")
-    rbxl.add_argument("--name", help="find: case-insensitive substring of the instance name")
-    rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName")
-    rbxl.add_argument("--under", help="find: only below this dotted path")
+    rbxl.add_argument("--name", help="find, scan: case-insensitive substring of the instance name")
+    rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName; scan: the class and its subclasses")
+    rbxl.add_argument("--under", help="find, scan: only below this dotted path")
     rbxl.add_argument("--depth", type=int, help="tree: levels below path (default 2)")
-    rbxl.add_argument("--limit", type=int, help="tree: max nodes (default 200); find: max matches (default 100)")
-    rbxl.add_argument("--property", action="append", help="get: repeat to select properties. Select Source explicitly")
+    rbxl.add_argument("--limit", type=int, help="tree: max nodes (default 200); find: max matches (default 100); "
+                                                     "scan: max rows (default 50)")
+    rbxl.add_argument("--property", action="append",
+                      help="get, scan: repeat to select properties. Select Source explicitly")
+    rbxl.add_argument("--pattern", help="scan: regular expression a value must match")
+    rbxl.add_argument("--group-by", choices=("value", "match", "class", "property", "parent"),
+                      help="scan: counts in place of instances")
+    rbxl.add_argument("--context", type=int, help="scan: characters around a match in a long text (default 60)")
     rbxl.add_argument("--offset", type=int, help="get: Unicode character offset from 0 to 2147483647 (default 0)")
     rbxl.add_argument("--max-chars", type=int, help="get: 1 to 16000 characters per text value (default 2000)")
     rbxl.add_argument("--decode-attributes", action="store_true", default=None, help="get: request typed attributes")
