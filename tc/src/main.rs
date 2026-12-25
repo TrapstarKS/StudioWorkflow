@@ -4,13 +4,12 @@
 
 mod api;
 mod engine;
-#[cfg(test)]
-mod overlay;
 mod paths;
-#[cfg(test)]
-mod play;
 mod protocol;
 mod save;
+
+#[cfg(test)]
+use studioworkflow_tc::{overlay, play};
 
 use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
