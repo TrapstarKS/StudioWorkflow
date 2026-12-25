@@ -201,6 +201,11 @@ def main(argv=None):
     parser.add_argument("--pin", action="store_true", help="only write the checksums of the new version")
     parser.add_argument("--core", action="store_true", help="ship sw_core too")
     args = parser.parse_args(argv)
+    with local_ci.alone():
+        return make(parser, args)
+
+
+def make(parser, args):
     try:
         if local_ci.git("status", "--porcelain"):
             raise Refused("Commit or remove the changes in this checkout first")

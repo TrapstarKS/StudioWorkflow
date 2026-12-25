@@ -51,6 +51,53 @@ class LocalCiTest(unittest.TestCase):
             local_ci.clean_copy(first, copy)
         self.assertEqual({path.name for path in copy.iterdir()}, {".git", "kept.txt"})
         self.assertEqual((copy / "kept.txt").stat().st_mtime_ns, dated, "Cargo would build it again")
+        # The next version may come from another clone, with the first one deleted.
+        self.assertFalse((copy / ".git/objects/info/alternates").exists(), "the copy needs the checkout that made it")
+        other = self.root / "other"
+        self.git("clone", "-q", ".", str(other))
+        self.git("-C", str(other), "commit", "-q", "--allow-empty", "-m", "three")
+        third = self.git("-C", str(other), "rev-parse", "HEAD")
+        repo.rename(self.root / "gone")
+        with mock.patch.object(local_ci, "ROOT", other):
+            local_ci.clean_copy(third, copy)
+        self.assertEqual({path.name for path in copy.iterdir()}, {".git", "kept.txt", "new.txt"})
+
+    def test_the_variable_beats_the_git_setting_which_beats_the_folder_of_the_checkout(self):
+        repo, shared = self.root / "repo", self.root / "shared"
+        repo.mkdir()
+        self.enterContext(mock.patch.object(local_ci, "ROOT", repo))
+        self.enterContext(mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+        os.environ.pop("STUDIOWORKFLOW_CI_FOLDER", None)
+        with mock.patch.object(local_ci.subprocess, "run", side_effect=AssertionError("not a checkout")):
+            self.assertEqual(local_ci.chosen_folder(), repo / "build" / "ci")
+        self.git("init", "-q")
+        self.assertEqual(local_ci.chosen_folder(), repo / "build" / "ci")
+        self.git("config", "studioworkflow.ciFolder", str(shared))
+        self.assertEqual(local_ci.chosen_folder(), shared)
+        with mock.patch.object(local_ci.subprocess, "run", side_effect=FileNotFoundError("git")):
+            self.assertEqual(local_ci.chosen_folder(), repo / "build" / "ci")
+        os.environ["STUDIOWORKFLOW_CI_FOLDER"] = str(self.root / "named")
+        self.assertEqual(local_ci.chosen_folder(), self.root / "named")
+
+    def test_one_command_at_a_time_uses_a_folder_and_a_cold_one_is_announced(self):
+        def git(*arguments, **options):
+            return '[project]\nversion = "9.8.7"' if arguments[0] == "show" else COMMIT
+
+        work = self.root / "ci"
+        self.enterContext(mock.patch.multiple(local_ci, WORK=work, git=git, clean_copy=mock.Mock(
+            side_effect=local_ci.Failed("far enough"))))
+        self.enterContext(mock.patch("sys.stderr", io.StringIO()))
+        with local_ci.alone():
+            for command, arguments in ((local_ci.main, []), (package.main, ["--legal", str(self.root)])):
+                with self.subTest(command=command.__module__), self.assertRaisesRegex(SystemExit, "Another run is using"):
+                    command(arguments)
+            self.assertEqual([path.name for path in work.iterdir()], ["run.lock"])
+        for cold in (True, False):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(local_ci.main([]), 1)
+            self.assertIs("is cold" in output.getvalue(), cold)
+            (work / "target").mkdir(exist_ok=True)
 
     def test_a_failed_step_shows_its_log_and_is_kept(self):
         report = local_ci.Report(self.root, COMMIT, "tree", "1.0.0", False)

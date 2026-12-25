@@ -8,7 +8,7 @@ the commit, and a crate tested with the same sources counts while its executable
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 import hashlib
 import io
 import json
@@ -32,8 +32,21 @@ import edit_cycle
 import turn
 from studioworkflow import binaries, prebuilt
 
+
+def chosen_folder():
+    """The variable, then `git config studioworkflow.ciFolder`, which all worktrees of a clone share, then build/ci."""
+    if folder := os.environ.get("STUDIOWORKFLOW_CI_FOLDER"):
+        return Path(folder).resolve()
+    found = ""
+    if (ROOT / ".git").exists():  # the source archive has none, and its suite imports this module
+        with suppress(OSError):
+            found = subprocess.run(["git", "config", "--get", "studioworkflow.ciFolder"], cwd=ROOT,
+                                   stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout.strip()
+    return (ROOT / (found or "build/ci")).resolve()
+
+
 # A release executable keeps the path of its build folder in it. Name one outside your home folder for a release.
-WORK = Path(os.environ.get("STUDIOWORKFLOW_CI_FOLDER") or ROOT / "build" / "ci").resolve()
+WORK = chosen_folder()
 PYTHONS = ("3.11", "3.14")
 CRATES = ("tools", "core")
 # What the tests of a crate read outside its folder, besides the scripts that run them.
@@ -161,13 +174,29 @@ def git(*arguments, cwd=ROOT):
                           text=True, encoding="utf-8").stdout.strip()
 
 
+@contextmanager
+def alone():
+    """Worktrees share this folder, so one run at a time. The system frees the lock of a run that dies."""
+    from studioworkflow.bridge import lock_file
+    WORK.mkdir(parents=True, exist_ok=True)
+    with (WORK / "run.lock").open("a+b") as lock:
+        try:
+            lock_file(lock, blocking=False)
+        except BlockingIOError:
+            raise SystemExit(f"Another run is using {WORK}. Wait for it, or set STUDIOWORKFLOW_CI_FOLDER to another "
+                             "folder, where everything compiles from zero.") from None
+        yield
+
+
 def clean_copy(commit, folder):
-    """A clone that borrows this checkout's objects. Files that did not change keep their dates, so Cargo reuses work."""
+    """A clone with objects of its own: it outlives the checkout that made it, and another one can use it. Files that
+    did not change keep their dates, so Cargo reuses work."""
     if not (folder / ".git").exists():
         folder.parent.mkdir(parents=True, exist_ok=True)
         # Git for Windows would turn the files into CRLF, and the release ships the bytes of the commit.
-        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", "-c", "core.autocrlf=false",
+        subprocess.run(["git", "clone", "-q", "--no-local", "--no-checkout", "-c", "core.autocrlf=false",
                         str(ROOT), str(folder)], check=True)
+    git("fetch", "-q", ROOT, commit, cwd=folder)
     git("checkout", "-q", "--force", "--detach", commit, cwd=folder)
     git("clean", "-ffdxq", cwd=folder)
     if git("rev-parse", "HEAD", cwd=folder) != commit or git("status", "--porcelain", cwd=folder):
@@ -335,8 +364,11 @@ def main(argv=None):
     parser.add_argument("--fresh", action="store_true", help="run every step again, whatever passed before")
     parser.add_argument("-j", "--jobs", type=int, default=6, help="compiler jobs and tests at the same time")
     args = parser.parse_args(argv)
+    with alone():
+        return check(args)
 
-    WORK.mkdir(parents=True, exist_ok=True)
+
+def check(args):
     (WORK / "downloads").mkdir(exist_ok=True)
     commit = git("rev-parse", "--verify", f"{args.commit}^{{commit}}")
     if git("status", "--porcelain"):
@@ -344,6 +376,8 @@ def main(argv=None):
     version = tomllib.loads(git("show", f"{commit}:pyproject.toml"))["project"]["version"]
     report = Report(WORK / "results", commit, git("rev-parse", f"{commit}^{{tree}}"), version, args.engine, args.fresh)
     print(f"Testing {commit[:12]}, version {version}", flush=True)
+    if not (WORK / "target").is_dir():
+        print(f"{WORK} is cold: everything compiles once. Keep one folder for all versions.", flush=True)
     source, dist = WORK / "source", WORK / "dist"
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(("STUDIOWORKFLOW_", "SW_", "CARGO_TARGET_DIR"))}
