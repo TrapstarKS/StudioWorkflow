@@ -7,7 +7,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from studioworkflow import mac_windows, studio
+from studioworkflow import finish, mac_windows, mcp, studio
 
 
 TITLE = "Ilha do Céu - Roblox Studio"
@@ -414,6 +414,16 @@ class MenuSafetyTest(IsolatedTest):
         self.assertEqual(self.save()["state"], "needs_user_action")
         self.menu.assert_not_called()
         self.version.assert_not_called()
+
+    def test_a_newer_version_after_the_menu_is_no_receipt(self):
+        self.version.side_effect = lambda *_: 6 if self.elapsed else 5
+        saved = studio.save_place(self.workspace, "main")
+        self.assertEqual((saved["state"], saved["version"], saved["receipt_confirmed"]), ("saved", 6, False))
+        self.assertIs(finish.receipt_confirmed(saved, "main"), False)
+        answer = mcp.save_answer(SimpleNamespace(root="disposable"), "main", saved)
+        self.assertEqual((answer["receipt_confirmed"], answer["safe_to_close"], answer["retryable"]), (False, False, False))
+        self.assertIn("Do not ask again", answer["next"])
+        self.menu.assert_called_once()
 
     def test_menu_never_performs_a_first_save(self):
         self.version.return_value = 0

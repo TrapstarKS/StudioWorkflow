@@ -5,9 +5,9 @@
 - `observer` and `studio` in `source` are the place now. `saved_version` and `last_export` are a file: `age_seconds` says how old it is, and `live` why no editor answered. In a file a class matches its exact name, except bases such as `BasePart` and `GuiObject`, and a path with `~2` is refused.
 - `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place. Without an editor, in Play or during a handoff nothing is sent and the error says so: do not look for another way in.
 - Read `delivery.status`, not `ok`: `sent` (observer) or `applied_in_studio` left whole, `partial` names what did not, `failed` changed nothing. `session_ended` and the code `delivery_unknown` are unknown: read the instance back, never repeat it and never send it through another tool.
-- Up to 100 changes go in one call: `edits` in `set_properties` and `create_instance`, `paths` in `delete_instance` (always with `confirm: true`). Each result has its own status. Send again only what says `refused` or `not_sent`, and find a result with `path_changed` again before using its path. `get_instance` with `paths` and `find_instances` with `properties` read many at once. In `live_luau` an error in the middle keeps what already ran.
+- Up to 100 changes go in one call: `edits` in `set_properties` and `create_instance`, `paths` in `delete_instance` (always with `confirm: true`). Each result has its own status. Send again only what says `refused` or `not_sent`, under the `parent` of its result when it has one, and find a result with `path_changed` again before using its path. `get_instance` with `paths` and `find_instances` with `properties` read many at once. In `live_luau` an error in the middle keeps what already ran.
 - `read_only: true` runs on a scratch copy. Check `read_only: true` in the answer. On `scratch_confirmed: false` stop: the place may have changed.
-- `undo` takes back what this connection did in the observer. In Studio an edit is one undo step there. Nothing is saved until the place is.
+- `undo` works on one list of steps that every agent and session of the place shares. When the answer of your edit names an undo of that call, use that one. Else `undo(action="history")` names the next step: go one at a time, and only while it is yours. In Studio an edit is one undo step there. Nothing is saved until the place is.
 - A saved script file becomes a script with `apply` and `create: true`, not with `create_instance`: do not paste its source again.
 
 ## The observer
@@ -20,6 +20,6 @@
 ## Packages and cloud
 
 - Edit a package only in its `package_owner`. In offline mode the edits stay local until the package is published. `package-refresh` keeps the published base through Studio. See `package-publish --place OWNER --package NAME` without confirmation first.
-- Cloud code, data stores, bans, messages, badges, products, publishing and restarts are live. Each needs approval for that target and cost, never as a test. Without confirmation the call is a preview.
+- Cloud code, data stores, bans, messages, badges, passes, products, publishing and restarts act on the live game. Each call needs approval for that target and cost, never as a test. Without `confirm: true` only `experience` `publish` and `restart_servers` and `packages` `publish` answer a preview: never send another one to see what it would do. An answer `running` with a `job_id` goes on by itself: read it with `studio(action="wait")`. Read a `cloud_luau` that still runs with its `task`, never with the script again.
 - `studio-publish --place DEST --from SOURCE` sends the **whole saved place**. Check the version and the script differences first. Between places it needs `--only PATH ...`, or an empty `--only` for none.
 - `key-check` tells what the key can do. Its denial is not a reason to try another key.
