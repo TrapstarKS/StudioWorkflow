@@ -17,6 +17,8 @@ const HEADER: &[u8] = b"<roblox!\x89\xff\r\n\x1a\n\0\0";
 const ZSTD: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 // what one block may claim to hold; the largest one seen in a real place is 11 MB
 const MAX_BLOCK: usize = 512 << 20;
+// the blocks open at the same time for the tree and the names: 7 MB in a place of 460,000 instances
+const MAX_TREE: usize = 512 << 20;
 pub const MAX_FILE: usize = 1 << 30;
 // enough for the class, the name and the type of a property
 const PREFIX: usize = 192;
@@ -225,20 +227,28 @@ enum Part {
     Property(u32, String, Option<u8>, usize, Option<Vec<u8>>),
 }
 
-fn part(file: &[u8], block: &Block) -> Option<Part> {
+/// `spent` counts what every thread opened. A file of a few megabytes can claim many times the memory of a computer.
+fn open_whole(file: &[u8], block: &Block, spent: &AtomicUsize) -> Option<Vec<u8>> {
+    if spent.fetch_add(block.size, Ordering::Relaxed) + block.size > MAX_TREE {
+        return None;
+    }
+    unpack(file, block)
+}
+
+fn part(file: &[u8], block: &Block, spent: &AtomicUsize) -> Option<Part> {
     match &block.name {
-        b"INST" | b"PRNT" => unpack(file, block).map(Part::Whole),
+        b"INST" | b"PRNT" => open_whole(file, block, spent).map(Part::Whole),
         b"PROP" => {
             let mut start = unpack_start(file, block)?;
             if start.len() < block.size && (Cursor { data: &start, at: 4 }).u32()? as usize > start.len() - 9 {
-                start = unpack(file, block)?;
+                start = open_whole(file, block, spent)?;
             }
             let mut cursor = Cursor { data: &start, at: 0 };
             let class = cursor.u32()?;
             let name = cursor.text()?.to_string();
             let kind = cursor.u8();
             let at = cursor.at;
-            let whole = if name == "Name" { Some(unpack(file, block)?) } else { None };
+            let whole = if name == "Name" { Some(open_whole(file, block, spent)?) } else { None };
             Some(Part::Property(class, name, kind, at, whole))
         }
         _ => Some(Part::Skipped),
@@ -779,7 +789,11 @@ impl Place {
         if declared > blocks.iter().filter(|block| &block.name == b"INST").map(|block| block.size / 4).sum() {
             return Err(Refusal::Broken("the header claims more instances than the file holds"));
         }
-        let parts = each(blocks.len(), file.len(), |index| part(&file, &blocks[index]));
+        let spent = AtomicUsize::new(0);
+        let parts = each(blocks.len(), file.len(), |index| part(&file, &blocks[index], &spent));
+        if spent.into_inner() > MAX_TREE {
+            return Err(Refusal::Broken("the tree and the names claim to be larger than any place"));
+        }
         let broken = || Refusal::Broken("a block does not hold what it says");
 
         let mut classes: Vec<Class> = Vec::new();
@@ -1245,6 +1259,22 @@ mod tests {
             let mut damaged = file.clone();
             damaged[at..at + 4].copy_from_slice(&value.to_le_bytes());
             assert!(matches!(Place::open(damaged), Err(Refusal::Broken(_))), "{at} {value}");
+        }
+    }
+
+    #[test]
+    fn blocks_that_are_small_alone_cannot_fill_the_memory_together() {
+        let file = saved(&every_type(), CompressionType::Lz4);
+        let at = file.windows(4).position(|name| name == b"PRNT").unwrap();
+        let mut claim = b"PRNT".to_vec();
+        for word in [8, 300 << 20, 0] {
+            claim.extend(u32::to_le_bytes(word));
+        }
+        claim.extend(ZSTD);
+        claim.extend([0; 4]);
+        let with = |times: usize| [&file[..at], &claim.repeat(times), &file[at..]].concat();
+        for (times, reason) in [(1, "does not hold"), (2, "the tree and the names")] {
+            assert!(matches!(Place::open(with(times)), Err(Refusal::Broken(why)) if why.contains(reason)), "{times}");
         }
     }
 

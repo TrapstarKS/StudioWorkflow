@@ -228,7 +228,7 @@ A `.rbxl` or `.rbxm` stays compressed in memory. Opening it reads the tree and t
 
 - An `.rbxlx` or `.rbxmx` is decoded whole, and so is a binary file with instances outside its tree. Ask a large place in its binary form.
 - A file that is cut short, or that claims sizes it cannot hold, answers `cannot decode binary place or model` and the reason. When only the bytes of one property are damaged, the questions that do not read it are answered.
-- The limits are 1 GB for the file and 512 MB for one block of it, unpacked.
+- The limits are 1 GB for the file, 512 MB for one block of it, unpacked, and 512 MB for all the blocks of the tree and the names.
 
 ## Health and recovery
 
