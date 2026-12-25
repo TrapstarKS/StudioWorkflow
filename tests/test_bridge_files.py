@@ -56,6 +56,42 @@ class FilesCase(fixtures.LiveCase):
             return self.found(query, ws), len(opened)
 
 
+class Verify(FilesCase):
+    def verify(self):
+        """(answer, the files it opened)."""
+        opened, work_file = [], self.ws.work_file
+        with patch.object(self.ws, "work_file", side_effect=lambda *names: opened.append(names[1]) or work_file(*names)):
+            return self.ws.verify("main"), opened
+
+    def test_only_a_file_that_its_record_does_not_prove_is_opened(self):
+        result, opened = self.verify()
+        self.assertEqual((result["in_sync"], result["matching"], opened), (True, 3, []))
+        self.file(FIRST).write_text("local fresh = 1\n", encoding="utf-8")
+        result, opened = self.verify()
+        self.assertEqual((opened, [row["path"] for row in result["differing"]]), ([FIRST], [FIRST]))
+        self.assertEqual((result["in_sync"], result["matching"]), (False, 2))
+        self.scan()
+        self.age(FIRST)
+        self.assertEqual([row["path"] for row in self.verify()[0]["differing"]], [FIRST])
+
+    def test_a_script_changed_in_the_place_a_deleted_and_a_new_file_are_listed(self):
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE scripts SET source='return 9\n',hash=? WHERE path=?", (bridge.digest("return 9\n"), FIRST))
+        self.file(SECOND).unlink()
+        self.file("ReplicatedStorage/New.luau").write_text("return 1\n", encoding="utf-8")
+        result, _ = self.verify()
+        self.assertEqual([row["path"] for row in result["differing"]], [FIRST])
+        self.assertEqual((result["missing_local"], result["local_only"]), ([SECOND], ["ReplicatedStorage/New.luau"]))
+        self.assertEqual(result["matching"], 1)
+
+    def test_a_file_written_again_under_the_same_size_and_time_is_opened(self):
+        info = self.file(FIRST).stat()
+        self.file(FIRST).write_bytes(self.sources[FIRST].encode().replace(b"alpha", b"later"))
+        os.utime(self.file(FIRST), ns=(info.st_mtime_ns, info.st_mtime_ns))
+        self.ws.local_files.touch("main", [FIRST])  # what the folder watch does with each name it hears
+        self.assertEqual([row["path"] for row in self.verify()[0]["differing"]], [FIRST])
+
+
 class Search(FilesCase):
     def test_a_known_file_is_found_without_being_opened(self):
         self.assertEqual(self.opened("alpha"), ([FIRST], 0))
