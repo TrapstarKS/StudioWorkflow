@@ -4,6 +4,7 @@
 
 See [what 1.8.3 changes](docs/release-1.8.3.md).
 
+- A Team Create save no longer loses its receipt on a busy computer, and one that did is settled by the version that Roblox has, without Studio.
 - A place whose observer died without a goodbye can be joined again.
 - `apply` with `create: true` makes in the place the scripts that exist only as files.
 - A refusal names the proof that is missing and one next step.
