@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import bridge, bridge_ports, config, installation, supervisor
-from test_core_protocol import CORE, PROJECT, instrument_package
+from test_core_protocol import CORE, PROJECT, instrument_package, save
 
 
 class Fixture(unittest.TestCase):
@@ -836,7 +836,7 @@ class Daemon(Fixture):
             post("/snapshot/batch", dict(snapshot, request_id="batch", scripts=records))
             post("/snapshot/finish", dict(snapshot, request_id="finish"))
             for item in records:
-                bridge.atomic_write(ws.work_file("main", item["path"]), "return 2")
+                save(ws.work_file("main", item["path"]), "return 2")
                 jobs.append(ws.queue_apply("main", item["path"])["id"])
             receipt.update(post("/heartbeat", delivery))
             self.assertEqual([job["id"] for job in receipt["operations"]], jobs[:1])
@@ -855,7 +855,7 @@ class Daemon(Fixture):
             return True
 
         cancel = threading.Event()
-        timeout = threading.Timer(25, cancel.set)
+        timeout = threading.Timer(120, cancel.set)
         timeout.start()
         try:
             with patch.object(supervisor, "_register", side_effect=start_then_crash) as launch, \

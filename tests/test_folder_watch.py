@@ -3,6 +3,7 @@
 `Simulated` plays the notices of macOS on any system. `Disk` compares the watch of this system with the disk itself:
 SW_TEST_SECONDS makes it last longer, and SW_TEST_SEED repeats a run."""
 
+from contextlib import suppress
 from functools import partial
 import math
 import os
@@ -255,11 +256,11 @@ class Simulated(WatchCase):
     def test_a_place_behind_a_link_or_on_a_network_disk_is_always_listed(self):
         for case in ("link", "network"):
             with self.subTest(case):
-                self.links = {self.files: self.root / "elsewhere"} if case == "link" else {}
-                self.network = case == "network"
                 (self.root / "elsewhere").mkdir(exist_ok=True)
                 self.wake.clear()
-                count = len(self.streams)
+                count = len(self.streams)  # before the change: the watch may answer it at once
+                self.links = {self.files: self.root / "elsewhere"} if case == "link" else {}
+                self.network = case == "network"
                 self.assertTrue(self.until(lambda: len(self.streams) > count and self.wake.is_set()))
                 self.assertEqual(len(self.streams[-1].folders), 2 if case == "link" else 1)
                 self.wake.clear()
@@ -269,9 +270,17 @@ class Simulated(WatchCase):
                 self.assertSeen(listed=True)
                 self.assertSeen(listed=True)
 
+    @staticmethod
+    def renamed(old, new):
+        """Windows refuses while the watch has a folder inside open."""
+        if old.exists():
+            with suppress(PermissionError):
+                old.rename(new)
+        return not old.exists()
+
     def test_a_folder_that_is_replaced_gets_a_new_stream(self):
         studio = self.root / "studio"
-        studio.rename(self.root / "old")
+        self.assertTrue(self.until(lambda: self.renamed(studio, self.root / "old")))
         self.assertTrue(self.until(lambda: not self.streams[-1].open))
         self.assertEqual(self.look(), {})
         self.wake.clear()

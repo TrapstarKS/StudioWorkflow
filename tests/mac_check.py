@@ -10,6 +10,7 @@ Studio to save it. Results go to build/mac-check.json, without personal paths.""
 import argparse
 import ctypes
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -204,7 +205,7 @@ def health(folder):
     try:
         with build_opener(ProxyHandler({})).open(request, timeout=2) as response:
             return json.load(response).get("ok") is True
-    except (URLError, OSError, ValueError):
+    except (URLError, HTTPException, OSError, ValueError):
         return False
 
 
