@@ -1,16 +1,15 @@
 """finish: one call from the last saved file to a verdict, and at most one save. Disposable folders and mocks only."""
 
-import io
 import json
 import threading
+import time
 import unittest
-from contextlib import redirect_stdout
 from unittest import mock
 
-from studioworkflow import __main__ as cli
-from studioworkflow import mcp, mcp_jobs, mcp_lanes, mcp_transport, studio_lifecycle
+from studioworkflow import bridge, mcp, mcp_jobs, mcp_lanes, mcp_transport, studio_lifecycle, syntax
 
-from test_mcp_integrity import CURRENT, OFFLINE, READY, STALE, Place, SyncCase, edited, sha
+import test_bridge_live as live
+from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
 
 TEXT = "return 1\n"
 SAVED = {"place": "lobby", "via": "studio-mcp", "state": "saved", "version": 12}
@@ -211,6 +210,48 @@ class SaveTests(FinishCase):
             ended = mcp_jobs.wait(game.root, "lobby", seen["job_id"], 30, mock.Mock(gave_up=lambda: False))
         self.assertEqual((ended["state"], ended["result"]["verdict"]), ("finished", "saved"))
         self.assertEqual(game.commands.count("studio-save"), 1)
+
+
+class RealBridgeTests(live.LiveCase):
+    """The real index, HTTP bridge, wait and comparison. Only the editor is played by the test."""
+
+    def setUp(self):
+        super().setUp()
+        self.ws.config["port"] = 0
+        server = bridge.make_server(self.ws)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        settings = self.root / "studio-workflow.json"
+        config = {**json.loads(settings.read_text(encoding="utf-8")), "port": server.server_port}
+        settings.write_text(json.dumps(config), encoding="utf-8")
+        self.ws.config["port"] = server.server_port
+        self.game = mcp.Game(self.root)
+        self.addCleanup(self.game.close)
+        self.check = self.enterContext(mock.patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}))
+        self.open()
+
+    def finish(self, **arguments):
+        return mcp.call_tool(self.game, "finish", {"place": "main", **arguments})
+
+    def test_the_place_and_its_files_are_proven_by_the_bridge(self):
+        self.local("return 1\n")
+        for arguments in ({"paths": [self.path]}, {"paths": [f"studio/main/Files/{self.path}"]}, {}):
+            result = self.finish(**arguments)
+            self.assertEqual((result["ok"], result["verdict"], result["checked"]), (True, "in_place", 1), result)
+
+    def test_an_edit_is_finished_when_the_editor_confirms_it(self):
+        self.local("return 2\n")
+        waiting = self.background(lambda: self.finish(paths=[self.path], timeout=20))
+        deadline = time.monotonic() + 20
+        while not (jobs := self.post("/heartbeat")["operations"]) and time.monotonic() < deadline:
+            self.ws.auto_sync()
+            time.sleep(0.05)
+        self.confirm(jobs[0])
+        self.assertEqual(waiting()[0]["verdict"], "in_place")
+        self.local("return 3\n")
+        left = self.finish(paths=[self.path], timeout=0)
+        self.assertEqual((left["ok"], left["verdict"], left["files"][0]["path"]), (False, "pending", self.path))
 
 
 class OrderTests(unittest.TestCase):
