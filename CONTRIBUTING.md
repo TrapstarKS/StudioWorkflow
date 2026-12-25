@@ -73,11 +73,8 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |
 | `studioworkflow/__main__.py`, `cli_input.py`, `config.py`, `diagnostics.py` | CLI, its JSON input and wrong arguments, configuration validation and `doctor` |
-| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 8 KB and names the pages. A new page also goes in `pyproject.toml`. They ship inside the package |
 | `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io. `src/tree.rs` is what every reader of a place file offers, `place.rs` reads a binary one and `dom.rs` lends a decoded `WeakDom` |
-| `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
-| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 7,000 characters, has the whole way of each common task and names the pages for the rest. A rule is written in one place only. `tests/test_skill_text.py` checks sizes, names and the safety rules. A new page also goes in `pyproject.toml`. They ship inside the package |
-| `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io |
+| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 7,000 characters, has the whole way of each common task and names the pages for the rest. A rule is written in one place only. `tests/test_skill_text.py` checks sizes, names and the safety rules, and `tests/test_safety_text.py` asks the tools whether each promise is true. A new page also goes in `pyproject.toml`. They ship inside the package |
 | `tc/` | Rust crate with the Team Create observer and `play_test`. Needs the private engine |
 | `tests/` | `unittest` suites, plus two Luau fixtures for the plugin |
 
