@@ -13,7 +13,7 @@ from unittest import mock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from studioworkflow import cloud_http, mcp, opencloud, packages
+from studioworkflow import cloud_http, mcp, opencloud, packages, studio
 
 URL = "https://example.invalid/read"
 
@@ -89,6 +89,39 @@ class SafeRepeats(unittest.TestCase):
                 packages.call(request)
             opened.assert_called_once()
         self.assertEqual(self.sleeps, [])
+
+    def test_a_write_without_a_clear_answer_may_have_been_done(self):
+        def body(data):
+            return contextlib.nullcontext(io.BytesIO(data))
+
+        for method in ("POST", "PATCH", "DELETE"):
+            request = Request(URL, data=b"{}", method=method)
+            for failure in (refused(302), refused(408), refused(503), URLError("reset"), TimeoutError(), body(b"<html>"), body(b"")):
+                with self.subTest(method=method, failure=failure), \
+                        mock.patch.object(packages, "urlopen", side_effect=[failure]) as opened, \
+                        self.assertRaisesRegex(packages.LostWrite, "before sending it again") as failed:
+                    packages.call(request)
+                opened.assert_called_once()
+                self.assertEqual(failed.exception.details["code"], "delivery_unknown")
+                self.assertFalse(failed.exception.retryable)
+            for status in (400, 403, 404, 429):
+                with self.subTest(method=method, status=status), \
+                        mock.patch.object(packages, "urlopen", side_effect=refused(status)), \
+                        self.assertRaises(packages.CloudError) as failed:
+                    packages.call(request)
+                self.assertNotIsInstance(failed.exception, packages.LostWrite)
+        for changes_nothing in ({"request": Request(URL)}, {"request": Request(URL, data=b"{}", method="POST"), "lost": None}):
+            with mock.patch.object(packages, "urlopen", side_effect=refused(503)), self.assertRaises(packages.CloudError) as failed:
+                packages.call(**changes_nothing)
+            self.assertNotIsInstance(failed.exception, packages.LostWrite)
+
+    def test_a_place_that_was_sent_is_not_called_unpublished(self):
+        for body in ({}, [], {"versionNumber": None}, {"versionNumber": "8"}):
+            with self.subTest(body=body), mock.patch.object(packages, "urlopen", return_value=answer(body)), \
+                    self.assertRaisesRegex(packages.LostWrite, "may be live"):
+                studio.upload_place("key", 9, 1, b"<roblox!")
+        with mock.patch.object(packages, "urlopen", return_value=answer({"versionNumber": 8})):
+            self.assertEqual(studio.upload_place("key", 9, 1, b"<roblox!"), 8)
 
     def test_the_repeats_stay_inside_the_time_of_the_call(self):
         def slow(*args, timeout, **kwargs):

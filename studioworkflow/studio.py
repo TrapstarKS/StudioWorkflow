@@ -27,7 +27,7 @@ from urllib.parse import urlencode
 from . import (bridge_ports, detached, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
                studio_lifecycle, studio_session)
 from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
-from .packages import APIKeyError, CloudError
+from .packages import APIKeyError, CloudError, LostWrite
 from .progress import Progress
 
 UNIVERSE_LOOKUP = "https://apis.roblox.com/universes/v1/places/{place_id}/universe"
@@ -1628,13 +1628,21 @@ def download_place(key, place_id, version, *, proof_reader=None):
     return data
 
 
+PUBLISH_LOST = ("The new version may be live for players. Do not publish again before a preview (no confirm): its "
+                "published_version tells whether one was added.")
+RESTART_LOST = "The servers may be restarting already. Look at the live servers before asking again."
+
+
 def upload_place(key, universe, place_id, data):
     """Goes live for players. The key needs universe-places:write."""
     kind = "application/octet-stream" if data.startswith(b"<roblox!") else "application/xml"
     response = packages.call(Request(
         f"https://apis.roblox.com/universes/v1/{universe}/places/{place_id}/versions?versionType=Published",
-        data=data, method="POST", headers={"x-api-key": key, "content-type": kind}))
-    return response["versionNumber"]
+        data=data, method="POST", headers={"x-api-key": key, "content-type": kind}), lost=PUBLISH_LOST)
+    version = response.get("versionNumber") if isinstance(response, dict) else None
+    if type(version) is not int or version < 1:
+        raise LostWrite("Roblox took the place without naming its version", PUBLISH_LOST)
+    return version
 
 
 def publish_place(workspace, place, *, source=None, confirm=False, only=None):
@@ -1702,7 +1710,12 @@ def _publish_place(workspace, place, *, source, confirm, only):
             return {**result, "state": "audit_changed", "payload_diff": checked,
                     "publication_guard": publication.publication_guard(checked, only),
                     "note": "Observed scripts changed during the download; review the new audit and retry."}
-    result = {**result, "state": "published", "published_version": upload_place(key, universe, target_id, data),
+    try:
+        version = upload_place(key, universe, target_id, data)
+    except LostWrite as error:
+        error.args = (f"{error} Before this call it was {published_version}.",)
+        raise
+    result = {**result, "state": "published", "published_version": version,
               "previous_published_version": result["published_version"], "bytes": len(data)}
     try:
         result["publication"] = publication.record_publication(workspace, result, data)
@@ -1735,7 +1748,7 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
                         "Without --all-versions Roblox only restarts servers running an older version."}
     packages.call(Request(f"https://apis.roblox.com/cloud/v2/universes/{universe}:restartServers",
                           data=_json.dumps(body).encode(), method="POST",
-                          headers={"x-api-key": key, "content-type": "application/json"}))
+                          headers={"x-api-key": key, "content-type": "application/json"}), lost=RESTART_LOST)
     return {**result, "state": "restart_requested"}
 
 
@@ -2656,7 +2669,7 @@ def key_check(workspace):
     try:
         info = packages.call(Request("https://apis.roblox.com/api-keys/v1/introspect", method="POST",
                                      data=_json.dumps({"apiKey": key}).encode(),
-                                     headers={"Content-Type": "application/json"}))
+                                     headers={"Content-Type": "application/json"}), lost=None)
     except (RuntimeError, OSError, ValueError) as error:
         return _key_failure(error, "checking_key")
     scopes = {f"{s['name']}:{op}" for s in info.get("scopes") or [] for op in s.get("operations") or []}
