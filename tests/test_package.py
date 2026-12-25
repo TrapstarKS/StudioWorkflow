@@ -317,6 +317,69 @@ class LocalCiTest(unittest.TestCase):
         (output / "play_test").write_bytes(b"another build")
         self.assertEqual(run("b" * 40, "changed"), 1)
 
+    def suite(self, outcomes, *, commit=COMMIT, wheel="1", fresh=False, interpreter="3.14.0", **changes):
+        """The names that run.py was asked for, and what the report counts for this Python."""
+        asked = []
+
+        def process(command, **_):
+            if "venv" in command:
+                Path(command[-1]).mkdir()
+                (Path(command[-1]) / "pyvenv.cfg").write_text(interpreter)
+            if "tests/run.py" not in command:
+                return mock.Mock(returncode=0)
+            asked.extend(command[command.index("--memory") + 2:])
+            tests = {name: [outcome, 0.1] for name, outcome in outcomes.items() if not asked or name in asked}
+            failures = [name for name, (outcome, _) in tests.items() if outcome in ("failed", "error")]
+            Path(command[command.index("--report") + 1]).write_text(json.dumps({
+                "python": "3.14.0", "seconds": 1, "failures": failures, "crashes": 0, "tests": tests,
+                "skipped": {"no GPU": 1}, **changes}))
+            return mock.Mock(returncode=bool(failures))
+
+        report = self.report(commit, fresh=fresh)
+        report.data["files"] = {"a.whl": wheel}
+        # suite() deletes the environment in this folder, which could be that of a real run.
+        with mock.patch.object(local_ci, "WORK", self.root), \
+                mock.patch.object(local_ci.subprocess, "run", side_effect=process), \
+                mock.patch.object(local_ci, "interpreter", return_value=Path("python")), \
+                contextlib.suppress(local_ci.Failed):
+            self.quiet(local_ci.suite, report, "3.14", self.root, self.root, {}, {}, 2)
+        return asked, report.data["python"].get("3.14", {}).get("outcomes")
+
+    def test_a_retry_repeats_what_did_not_pass_and_keeps_the_rest(self):
+        (self.root / "a.whl").touch()
+        good, bad, skipped = "test_a.A.test_good", "test_a.A.test_bad", "test_b.B.test_skipped"
+        failing = {good: "passed", bad: "failed", skipped: "skipped"}
+        self.assertEqual(self.suite(failing), ([], None))
+        self.assertEqual(self.suite(failing), ([bad, skipped], None))
+        # The report of a retry names two tests. The next retry still knows all three.
+        self.assertEqual(self.suite({**failing, bad: "passed"}), ([bad, skipped], {"passed": 2, "skipped": 1}))
+        report = self.report()
+        self.assertEqual(report.data["python"]["3.14"]["retried"], [bad])
+
+    def test_a_result_that_leaves_a_doubt_repeats_the_whole_suite(self):
+        (self.root / "a.whl").touch()
+        good, bad = "test_a.A.test_good", "test_a.A.test_bad"
+        failing, saved = {good: "passed", bad: "failed"}, self.root / COMMIT[:12] / "python-3.14.json"
+        for reason, more, changes in (
+                ("a crash", {}, {"crashes": 1}), ("another wheel", {}, {"wheel": "2"}),
+                ("another interpreter", {}, {"interpreter": "3.14.1"}),
+                ("a test without an outcome", {}, {"failures": [bad, "test_a.A.test_lost"]}),
+                ("a module that did not load", {"test_c.unittest.loader._FailedTest.test_c": "error"}, {}),
+                ("a broken shared fixture", {"tearDownClass (test_a.A)": "error"}, {}),
+                ("a damaged result", {}, {}), ("a result of something else", {}, {}), ("no result", {}, {})):
+            with self.subTest(reason):
+                self.suite({**failing, **more}, fresh=True, **changes)
+                if reason == "a damaged result":
+                    saved.write_text(saved.read_text()[:-20])
+                elif reason == "a result of something else":
+                    saved.write_text("[]")
+                elif reason == "no result":
+                    saved.unlink()
+                self.assertEqual(self.suite({good: "passed", bad: "passed"}), ([], {"passed": 2}))
+        self.suite(failing, fresh=True)
+        self.assertEqual(self.suite(failing, fresh=True), ([], None))
+        self.assertEqual(self.suite(failing, commit="b" * 40), ([], None))
+
     def test_a_skip_in_the_suite_of_a_built_executable_is_not_a_pass(self):
         suites = edit_cycle.SUITES["rbx_query"]
         tests = {f"{suite}.A.test_one": ["passed", 0.1] for suite in suites}

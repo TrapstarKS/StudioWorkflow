@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -324,23 +325,54 @@ def suite(report, version, source, dist, env, native, jobs):
         run([program(environment, "python"), "-I", "-m", "pip", "install", "-q", "--no-index", "--no-deps", wheel])
         run([program(environment, "studioworkflow"), "--version"], cwd=WORK)
         run([program(environment, "python"), "-I", source / "tests" / "check_install.py"], cwd=WORK)
-    results = report.logs / f"python-{version}.json"
+    results, answers = report.logs / f"python-{version}.json", report.logs / f"python-{version}-last.json"
+    # The interpreter and its exact version. With --python PATH two of them can have the same name here.
+    made = environment / "pyvenv.cfg"
+    ran = {"files": report.data["files"], "interpreter": made.read_text(encoding="utf-8") if made.is_file() else ""}
+    earlier = None if report.fresh else report.read(results)
+    if names := unfinished(earlier, ran):
+        print(f"retry         {len(names)} of the {len(earlier['tests'])} tests on python {version}", flush=True)
     with report.step(f"python {version} tests") as run:
-        run([program(environment, "python"), "tests/run.py", "-j", jobs, "--slowest", 15, "--report", results,
-             "--memory", WORK / f"memory-{version}.json"],
-            cwd=source, env=env)
-        found = json.loads(results.read_text(encoding="utf-8"))
+        answers.unlink(missing_ok=True)
+        try:
+            run([program(environment, "python"), "tests/run.py", "-j", jobs, "--slowest", 15, "--report", answers,
+                 "--memory", WORK / f"memory-{version}.json", *names],
+                cwd=source, env=env)
+        finally:
+            if found := report.read(answers):
+                if names:
+                    found["tests"] = {**earlier["tests"], **found["tests"]}
+                    found["retried"] = sorted({*earlier.get("retried", ()), *earlier["failures"]})
+                report.write(results, {**found, **ran})
+            else:  # the next run must not ask for the same names again
+                results.unlink(missing_ok=True)
+        if not found or {outcome for outcome, _ in found["tests"].values()} - {"passed", "skipped"}:
+            raise Failed("The suite left tests without a pass")
         if left_out := unproved(found["tests"], native, found["skipped"]):
             raise Failed(f"Tests of a built executable did not run: {', '.join(left_out)}")
     outcomes = Counter(outcome for outcome, _ in found["tests"].values())
     report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
                                       "outcomes": dict(outcomes), "skipped": found["skipped"],
+                                      "retried": found.get("retried", []),
                                       "files": dict(report.data["files"])}
     report.save()
 
 
 # Suites of the public executables. With those built, none of their tests has a reason to skip.
 STRICT = {name for tool in ("luau_check", "rbx_query", "sw_core") for name in edit_cycle.SUITES[tool]}
+
+
+def unfinished(earlier, ran):
+    """The tests that did not pass with these files and this Python. Empty, for the whole suite, when some may have no
+    outcome: after a crash, or when a module did not load or a shared fixture failed."""
+    try:
+        names = [name for name, (outcome, _) in earlier["tests"].items() if outcome != "passed"]
+        known = (all(earlier[name] == value for name, value in ran.items()) and earlier["crashes"] == 0
+                 and set(earlier["failures"]) <= set(names))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
+    known = known and all(re.fullmatch(r"test_\w+\.\w+\.test\w*", name) for name in names)
+    return names if known and len(" ".join(names)) < 20_000 else []  # Windows takes 32,767 characters in a command
 
 
 def unproved(tests, native, reasons=()):
