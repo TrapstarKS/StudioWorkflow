@@ -2066,7 +2066,7 @@ def create_scripts(game, a):
 def tool_apply(game, a):
     if flag(a, "create"):
         return create_scripts(game, a)
-    if "paths" in a:
+    if a.get("paths"):
         raise ToolError("paths goes with create=true, for files whose script is not in the place yet. Saved edits of "
                         "scripts that are there go by themselves: wait_synced takes them all in paths. Nothing was sent.")
     place, [path] = mcp_reads.scripts(game, a, [a.get("path")])

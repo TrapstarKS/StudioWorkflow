@@ -262,6 +262,36 @@ class Creation(NewScriptCase):
         self.assertEqual(self.base(MAIN), "print(1)\n")
         self.assertEqual(self.ws.queue_apply("main", MAIN)["state"], "queued")
 
+    def test_a_newer_text_that_is_already_in_the_place_is_confirmed(self):
+        first, second = self.save("ReplicatedStorage/A.luau"), self.save("ReplicatedStorage/B.luau")
+
+        def saved_again(request):
+            if request["op"] == "create" and request["name"] == "B":
+                self.save(first, "return 2\n")
+                node = self.place.find(["ReplicatedStorage", "A"])[0]
+                self.post("/changes", scripts=[{
+                    "path": first, "source": "return 2\n", "instance_path": "ReplicatedStorage.A",
+                    "sync_status": "Bridge", "metadata": {"instance_id": node.identity, "class": node.kind}}])
+        self.place.fault = saved_again
+        answer = self.apply(first, second)
+        self.assertIs(answer["ok"], True)
+        self.assertEqual(answer["files"][0], {"path": first, "state": "created", "confirmed": True,
+                                              "sha256": digest("return 2\n"), "note": new_scripts.NEWER})
+
+    def test_a_text_seen_while_the_place_is_not_ready_is_not_called_another_text(self):
+        report = self.place.report
+
+        def refreshing(record):
+            report(record)
+            with self.ws.connect() as db:
+                db.execute("UPDATE sessions SET complete=0")
+            self.late = 1000
+        self.place.report = refreshing
+        answer = self.apply(self.save(MAIN))
+        self.assertEqual((answer["ok"], answer["files"][0]["confirmed"]), (False, False))
+        self.assertIn("could not confirm it yet: Receiving", self.reason(answer, MAIN))
+        self.assertNotIn("rebase", self.reason(answer, MAIN))
+
     def test_a_script_deleted_in_the_place_can_be_made_again_from_its_file(self):
         self.place.add(["ServerScriptService"], Node("Main", "Script", "print(1)\n", "Server"))
         self.save(MAIN, "print(2)\n")
@@ -307,6 +337,16 @@ class Refusals(NewScriptCase):
             with self.subTest(path=path), mock.patch.object(bridge.Workspace, "_spelled", return_value=True):
                 self.save(path)
                 self.assertEqual(self.apply(path)["counts"], {"refused": 1})
+        self.assertEqual(self.place.creates, [])
+
+    def test_a_path_spelled_another_way_than_the_file_is_refused(self):
+        self.save("ReplicatedStorage/Shop.luau")
+        self.assertEqual(self.apply("ReplicatedStorage/shop.luau")["counts"], {"refused": 1})
+        self.assertEqual(self.place.requests, [])
+
+    def test_a_file_over_the_limit_is_refused(self):
+        with mock.patch.object(new_scripts.saved_content, "MAX_SOURCE_CHARS", 3):
+            self.assertIn("more than 3 characters", self.reason(self.apply(self.save(MAIN)), MAIN))
         self.assertEqual(self.place.creates, [])
 
     def test_a_folder_name_that_two_instances_have_is_refused(self):
@@ -359,6 +399,22 @@ class Refusals(NewScriptCase):
         self.assertIn("hold action=release", self.reason(self.apply(MAIN), MAIN))
         self.assertEqual(self.place.creates, [])
 
+    def test_a_hold_or_a_save_during_the_call_keeps_that_script_here(self):
+        first, held, saved = [self.save(f"ReplicatedStorage/{name}.luau") for name in "ABC"]
+
+        def meanwhile(request):
+            if request["op"] == "create":
+                self.place.fault = None
+                self.save(saved, "return 2\n")
+                with self.ws.connect() as db:
+                    db.execute("INSERT INTO leases VALUES('main',?,0)", (held,))
+        self.place.fault = meanwhile
+        answer = self.apply(first, held, saved)
+        self.assertEqual(list(self.states(answer).values()), ["created", "refused", "refused"])
+        self.assertIn("hold action=release", self.reason(answer, held))
+        self.assertIn("changed during the call", self.reason(answer, saved))
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A"])
+
     def test_a_pause_stops_every_script_before_and_during_the_call(self):
         paths = self.save("ReplicatedStorage/A.luau"), self.save("ReplicatedStorage/B.luau")
         self.ws.set_outbound_paused(True, "manual", "main")
@@ -375,6 +431,14 @@ class Refusals(NewScriptCase):
         self.assertEqual(list(self.states(answer).values()), ["created", "refused"])
         self.assertIn("paused", answer["stopped"])
         self.assertEqual(len(self.place.creates), 1)
+
+    def test_a_pause_during_the_call_stops_a_folder_too(self):
+        first, inner = self.save("ReplicatedStorage/A.luau"), self.save("ReplicatedStorage/New/X.luau")
+        self.place.fault = lambda request: (
+            request["op"] == "create" and self.ws.set_outbound_paused(True, place="main") and None)
+        answer = self.apply(first, inner)
+        self.assertEqual(list(self.states(answer).values()), ["created", "refused"])
+        self.assertEqual((self.place.made(), "folders" in answer), (["ReplicatedStorage.A"], False))
 
     def test_nothing_leaves_without_one_ready_editor(self):
         self.save(MAIN)
@@ -401,6 +465,11 @@ class Refusals(NewScriptCase):
         self.assertEqual(self.place.requests, [])
         self.assertFalse(mcp_transport.retry_safe("apply", {**call, "create": True}))
 
+    def test_a_client_that_fills_every_field_still_applies_one_file(self):
+        with mock.patch.object(self.game, "cli", return_value={"state": "queued"}) as cli:
+            mcp.call_tool(self.game, "apply", {"place": "main", "path": MAIN, "paths": [], "create": False})
+        self.assertEqual(cli.call_args.args[:5], ("apply", "--place", "main", "--path", MAIN))
+
 
 class Order(NewScriptCase):
     def test_a_module_goes_before_the_scripts_that_require_it(self):
@@ -408,6 +477,13 @@ class Order(NewScriptCase):
         module = self.save("ReplicatedStorage/Z.luau")
         self.apply(user, module)
         self.assertEqual(self.place.made(), ["ReplicatedStorage.Z", "ReplicatedStorage.A"])
+
+    def test_a_script_never_goes_before_the_one_it_is_inside(self):
+        shop = self.save("ReplicatedStorage/Shop.luau", "return require(script.Parent.Lib.Deep.Z)\n")
+        items, module = self.save("ReplicatedStorage/Shop/Items.luau"), self.save("ReplicatedStorage/Lib/Deep/Z.luau")
+        self.assertIs(self.apply(items, shop, module)["ok"], True)
+        self.assertEqual(self.place.made()[-3:], ["ReplicatedStorage.Lib.Deep.Z", "ReplicatedStorage.Shop",
+                                                  "ReplicatedStorage.Shop.Items"])
 
     def test_a_parent_that_requires_its_child_and_a_cycle_still_go(self):
         parent = self.save("ReplicatedStorage/Shop.luau", "return require(script.Items)\n")
@@ -468,6 +544,38 @@ class Doubt(NewScriptCase):
         self.late = now
         self.assertEqual(self.apply(*self.paths)["counts"], {"created": 1, "already_exists": 2})
 
+    def test_a_lost_answer_is_not_sent_again_while_there_is_time(self):
+        self.place.fault = lambda request: request["op"] == "create" and "cut"
+        look = bridge.Workspace._wait_answer
+
+        def waited(*arguments):
+            self.late = 1000
+            return look(*arguments)
+        with mock.patch.object(self.place, "create", side_effect=lambda request: {}), \
+                mock.patch.object(bridge.Workspace, "_wait_answer", waited):
+            answer = self.apply(*self.paths)
+        self.assertEqual(list(self.states(answer).values()), ["unknown", "refused", "refused"])
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A"])
+
+    def test_a_session_that_ended_during_the_edit_says_nothing_about_it(self):
+        def ended(*arguments, **fields):
+            self.late = 1000
+            return {"path": "ReplicatedStorage.A", "delivery": {"status": "session_ended"}}
+        with mock.patch.object(mcp, "live_write", side_effect=ended) as sent:
+            answer = self.apply(*self.paths)
+        self.assertEqual(list(self.states(answer).values()), ["unknown", "refused", "refused"])
+        sent.assert_called_once()
+
+    def test_a_cancelled_call_sends_nothing_else(self):
+        def cancel(request):
+            if request["op"] == "create":
+                mcp.CALLS.cancel("call")
+        self.place.fault = cancel
+        self.assertTrue(mcp.CALLS.begin("call"))
+        answer = self.apply(*self.paths)
+        self.assertEqual(self.states(answer)[self.paths[1]], "refused")
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A"])
+
     def test_two_calls_at_once_never_make_the_same_folder_or_script(self):
         path, inner = self.save("ReplicatedStorage/New/X.luau"), []
 
@@ -490,6 +598,36 @@ class Doubt(NewScriptCase):
         self.place.fault = None
         self.assertEqual(self.apply(*self.paths)["counts"], {"already_exists": 1, "created": 2})
 
+    def test_an_edit_that_the_editor_did_not_send_whole_is_not_confirmed_and_stops_the_call(self):
+        path = self.save("ReplicatedStorage/New/X.luau")
+        said = ["Team Create reported a warning during the edit."]
+
+        def unsent(game, place, operation, **fields):
+            answer = write(game, place, operation, **fields)
+            return {**answer, "delivery": {**answer["delivery"], "status": "partial"}, "warnings": said}
+        write = mcp.live_write
+        with mock.patch.object(mcp, "live_write", side_effect=unsent):
+            answer = self.apply(self.paths[0], self.paths[1])
+            folder = self.apply(path)
+        row = answer["files"][0]
+        self.assertEqual((row["state"], row["confirmed"], row["delivery"], row["warnings"]),
+                         ("created", False, "partial", said))
+        self.assertEqual((answer["ok"], self.states(answer)[self.paths[1]]), (False, "refused"))
+        self.assertIn("did not reach Team Create", answer["stopped"])
+        self.assertEqual(folder["folders"], [{"path": "ReplicatedStorage.New", "state": "created",
+                                              "delivery": "partial", "warnings": said}])
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A", "ReplicatedStorage.New"])
+
+    def test_a_folder_that_someone_else_made_too_gets_no_script(self):
+        path = self.save("ReplicatedStorage/New/X.luau")
+
+        def doubled(request):
+            if request["op"] == "create":
+                self.place.add(["ReplicatedStorage"], Node("New", "Folder"))
+        self.place.fault = doubled
+        self.assertIn("Another ReplicatedStorage.New appeared", self.reason(self.apply(path), path))
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.New"])
+
     def test_a_folder_in_doubt_stops_the_call(self):
         path = self.save("ReplicatedStorage/New/X.luau")
         self.place.fault = lambda request: request["op"] == "create" and "cut"
@@ -504,6 +642,17 @@ class Doubt(NewScriptCase):
         self.place.fault = lambda request: busy.pop() if busy and request["op"] == "create" else None
         self.assertEqual(self.apply(self.paths[0])["counts"], {"created": 1})
         self.assertEqual(self.place.made(), ["ReplicatedStorage.A"] * 3)
+
+    def test_a_request_taken_as_the_queue_gave_up_on_it_is_not_sent_again(self):
+        def late(request):
+            if request["op"] == "create":
+                self.place.create(request)
+                return 503, {"error": "Observer queue timed out."}
+        self.place.fault = late
+        answer = self.apply(*self.paths)
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A"])
+        self.assertEqual(list(self.states(answer).values()), ["created", "refused", "refused"])
+        self.assertIs(answer["files"][0]["confirmed"], True)
 
     def test_a_time_out_inside_the_observer_is_not_a_refusal(self):
         self.place.fault = self.after_create((504, {"error": "Delivery unknown."}))
@@ -529,6 +678,21 @@ class Doubt(NewScriptCase):
         answer = self.apply(*self.paths)
         self.assertEqual(len(self.place.creates), 1)
         self.assertEqual(self.states(answer)[self.paths[1]], "refused")
+
+    def test_a_new_session_between_two_scripts_gets_none_of_the_rest(self):
+        def reconnect(request):
+            if request["op"] == "get" and request["path"][-1] == "B":
+                self.place.fault = None
+                self.post("/disconnect")
+                self.join("tc2a1234-s2", {
+                    "path": self.paths[0], "source": "return 1\n", "instance_path": "ReplicatedStorage.A",
+                    "sync_status": "Bridge", "metadata": {"instance_id": "instance-new", "class": "ModuleScript"}})
+        self.place.fault = reconnect
+        answer = self.apply(*self.paths)
+        self.assertEqual(list(self.states(answer).values()), ["created", "refused", "refused"])
+        self.assertIn("changed editors", answer["stopped"])
+        self.assertIs(answer["files"][0]["confirmed"], True)
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A"])
 
     def test_the_end_of_the_time_leaves_the_rest_for_another_call(self):
         self.place.fault = self.after_create()

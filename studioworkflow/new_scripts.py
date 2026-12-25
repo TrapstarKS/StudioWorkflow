@@ -34,7 +34,12 @@ LOST = ("It left for the editor and no valid answer came back, and the place was
         "get_instance before anything else. It is never sent again by itself.")
 UNSEEN = ("The editor answered that it made it, but the place was not seen holding this file yet. Call wait_synced "
           "with this path. Do not create it again.")
+SHOWN = ("The place was seen holding this text, but the bridge could not confirm it yet: {}. Call wait_synced with "
+         "this path. Do not create it again.")
+PART = ("The editor made it, but says that a part of it did not reach Team Create, so nothing else left. Read its "
+        "warnings, look for it with get_instance and do not create it again.")
 CHANGED = "The file changed again after this text left. wait_synced says what it needs."
+NEWER = "The text changed again after this one left. The file and the place hold the same newer text."
 NOTE = ("confirmed means that the editor was seen holding the text of the file. Team Create acknowledges no new "
         "instance, so whether a saved version holds it is another question (studio action=saved). Call wait_synced "
         "with every file you saved: the ones that require a new script waited for it.")
@@ -209,6 +214,10 @@ def outcome(error, host):
     return "unsent" if cause is not None and host.never_sent(cause) else "unknown"
 
 
+def partial(answer):
+    return isinstance(answer.get("delivery"), dict) and answer["delivery"].get("status") == "partial"
+
+
 class Batch:
     def __init__(self, host, game, ws, place, seconds):
         self.host, self.game, self.ws, self.place = host, game, ws, place
@@ -286,8 +295,17 @@ class Batch:
         # With the observer, a write that finds it gone must not go on to a Studio window.
         send = (self.host.live_write if self.view.source == edit_owner.OBSERVER else
                 lambda game, place, operation, **asked: mcp_route.write(self.host, game, place, operation, asked))
+        tried = []
+
+        def request():
+            # The observer can take a request in the instant its queue gives up on it.
+            if tried and self.look(names) is not None:
+                raise Lost("The editor said that it started nothing, and the place has it now.")
+            tried.append(names)
+            return send(self.game, self.place, "create", **fields)
+
         try:
-            answer = self.ask(lambda: send(self.game, self.place, "create", **fields))
+            answer = self.ask(request)
         except self.host.ToolError as error:
             proof = outcome(error, self.host)
             if proof == "refused":
@@ -319,10 +337,11 @@ class Batch:
                                      "one call")
             with self.ws.connect() as db:
                 self.ws._begin(db)
+                self.gate(db)
                 self.reserve(db, stem)
             self.folders.append({"path": called, "state": "unknown"})
             try:
-                self.create(names, "Folder")
+                answer = self.create(names, "Folder")
             except Lost as error:
                 raise Stop(f"No valid answer came back about the new folder {called}. Look for it with get_instance "
                            f"before calling again. {error}") from error
@@ -332,6 +351,12 @@ class Batch:
                 raise
             self.folders[-1]["state"] = "created"
             self.settle(stem, "create_made")
+            if partial(answer):
+                self.folders[-1].update(delivery="partial", warnings=answer.get("warnings") or [])
+                raise Stop(f"{called}: {PART}")
+            if answer.get("path", called) != called:
+                raise ValueError(f"Another {called} appeared meanwhile, so nothing says which one it goes in. Rename "
+                                 "or delete one of them")
 
     def reserve(self, db, path, **details):
         """Records that this create is about to leave. Refused while another one, of any process, has no known end."""
@@ -347,15 +372,18 @@ class Batch:
         with contextlib.suppress(sqlite3.OperationalError), self.ws.connect() as db:
             self.ws.event(db, self.place, path, kind, {})
 
+    def gate(self, db):
+        """For a folder too, in one transaction with the record that it is about to leave."""
+        if self.ws.require_ready(db, self.place)["session"] != self.editor[1]:
+            raise Stop("The place changed editors during this call. Call again with the same paths.")
+        if self.ws.outbound_pause(db, self.place)["paused"]:
+            raise Stop(PAUSED)
+
     def allow(self, script):
-        """The last look at the index, in one transaction with the record that this script is about to leave."""
+        """The last look at the index and the file before this script leaves."""
         with self.ws.connect() as db:
             self.ws._begin(db)
-            session = self.ws.require_ready(db, self.place)
-            if session["session"] != self.editor[1]:
-                raise Stop("The place changed editors during this call. Call again with the same paths.")
-            if self.ws.outbound_pause(db, self.place)["paused"]:
-                raise Stop(PAUSED)
+            self.gate(db)
             key = self.place, script.path
             if db.execute("SELECT 1 FROM leases WHERE place=? AND path=?", key).fetchone():
                 raise ValueError(HELD)
@@ -391,6 +419,10 @@ class Batch:
             raise
         self.lost = None
         details = {key: answer[key] for key in ("unverified_properties", "not_replicated") if answer.get(key)}
+        if partial(answer):  # this editor shows the script, which says nothing about the others
+            self.details[script.path] = {**details, "delivery": "partial", "reason": PART,
+                                         "warnings": answer.get("warnings") or []}
+            raise Stop(f"{script.path}: {PART}")
         if answer.get("path", script.instance) != script.instance:
             details["reason"] = (f"The editor calls it {answer['path']}: another instance got the same name meanwhile. "
                                  "Rename or delete one of them.")
@@ -415,7 +447,7 @@ class Batch:
 
     def confirm(self):
         """{path: answer} of every script that left, from the same evidence that wait_synced takes."""
-        rows, seen = {}, {}
+        rows, seen, said = {}, {}, {}
         waiting = [path for path in self.sent if "reason" not in self.details.get(path, {})]
         delays, settled = self.host.backoff(1.0), time.monotonic() + SETTLE_SECONDS
         while waiting:
@@ -423,15 +455,15 @@ class Batch:
                 answer = self.ws._wait_answer(self.place, waiting)
                 for item in answer["files"]:
                     path, script = item["path"], self.sent[item["path"]]
-                    seen[path] = item["studio_sha256"]
-                    again = item["local_sha256"] != script.sha256
-                    if answer["state"] != "ready" or seen[path] != script.sha256:
+                    seen[path], said[path] = item["studio_sha256"], item["detail"]
+                    again, same = item["local_sha256"] != script.sha256, seen[path] == script.sha256
+                    if answer["state"] != "ready" or not same and not item["confirmed"]:
                         continue
                     if not item["confirmed"]:
                         self.bind(script)
                     if again or item["confirmed"]:
-                        rows[path] = {"path": path, "state": "created", "confirmed": True, "sha256": script.sha256,
-                                      **({"note": CHANGED} if again else {})}
+                        rows[path] = {"path": path, "state": "created", "confirmed": True, "sha256": seen[path],
+                                      **({"note": CHANGED if same else NEWER} if again else {})}
             waiting = [path for path in waiting if path not in rows]
             until = settled if waiting and all(seen.get(path) not in (None, self.sent[path].sha256)
                                                for path in waiting) else self.deadline
@@ -445,17 +477,23 @@ class Batch:
             if path == self.lost and seen.get(path) is None:
                 rows[path] = {"path": path, "state": "unknown", "reason": LOST}
             else:
-                rows[path] = {"path": path, "state": "created", "confirmed": False,
-                              "reason": UNSEEN if seen.get(path) is None else self.differs(path)}
+                if seen.get(path) is None:
+                    reason = UNSEEN
+                elif seen[path] == self.sent[path].sha256:
+                    reason = SHOWN.format((said[path] or "it is still settling").rstrip("."))
+                else:
+                    reason = self.differs(path)
+                rows[path] = {"path": path, "state": "created", "confirmed": False, "reason": reason}
         return {path: {**row, **self.details.get(path, {})} for path, row in rows.items()}
 
     def differs(self, path):
-        with self.ws.connect() as db:
+        record = None
+        with contextlib.suppress(sqlite3.OperationalError), self.ws.connect() as db:
             record = db.execute("SELECT source FROM scripts WHERE place=? AND path=?", (self.place, path)).fetchone()
-        endings = record and self.sent[path].source.replace("\r\n", "\n") == record["source"].replace("\r\n", "\n")
-        return (("The place holds this text with other line endings. " if endings else
-                 "The place holds another text than the one sent. ")
-                + f'hold action=rebase path="{path}" with keep=studio or keep=local settles the file.')
+        if record and self.sent[path].source.replace("\r\n", "\n") == record["source"].replace("\r\n", "\n"):
+            return ("The place holds this text with other line endings. "
+                    f'hold action=rebase path="{path}" with keep=studio or keep=local settles the file.')
+        return "The place holds another text than the one sent. wait_synced with this path says what the file needs."
 
 
 def run(host, game, place, paths, *, wait):
