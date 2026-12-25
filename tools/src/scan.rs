@@ -247,9 +247,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The names of an instance that every_text reads.
+/// The names that every_text reads, for all the instances of one shape.
 fn text_names(tree: &dyn Tree, id: Id) -> Vec<&str> {
-    let mut names = tree.stored(id);
+    let mut names = tree.names(id);
     names.retain(|name| !NOT_READ.contains(name) && tree.may_be(id, name, &TEXTS));
     names.sort_unstable();
     names
@@ -703,6 +703,21 @@ mod tests {
         let values = &door["matches"][0]["values"];
         assert_eq!((&values["Transparency"], &values["Material"]), (&json!(0.5), &json!("Enum.Material.Neon")));
         assert_eq!(values["CFrame"]["position"], json!([1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn a_first_instance_without_the_new_name_hides_no_other() {
+        let font = |number| new("TextLabel", "Label").with_property("Fonz", Enum::from_u32(number));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([font(999), font(3)]));
+        let mut file = Vec::new();
+        rbx_binary::Serializer::new().compression_type(rbx_binary::CompressionType::None)
+            .serialize(&mut file, &dom, dom.root().children()).unwrap();
+        // the old name, which the writer would have changed itself
+        let at = file.windows(4).position(|name| name == b"Fonz").unwrap();
+        file[at + 3] = b't';
+        let mut readers = decoded(rbx_binary::from_reader(file.as_slice()).unwrap());
+        readers.push(Box::new(Place::open(file).unwrap()));
+        assert_eq!(ask(&readers, json!({"pattern": "SourceSans"}))["total"], 1);
     }
 
     #[test]

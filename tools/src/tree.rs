@@ -22,6 +22,10 @@ pub trait Tree {
     fn shape(&self, _id: Id) -> Option<usize> {
         None
     }
+    /// The names of every instance of the shape, with the ones that this instance has no value for.
+    fn names(&self, id: Id) -> Vec<&str> {
+        self.stored(id)
+    }
     /// False when the value is of none of these types, which can be known without decoding it.
     fn may_be(&self, _id: Id, _stored: &str, _types: &[VariantType]) -> bool {
         true

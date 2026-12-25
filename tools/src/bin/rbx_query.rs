@@ -133,6 +133,9 @@ fn load(path: &str) -> Result<Box<dyn Tree>, String> {
         let dom = rbx_xml::from_reader_default(BufReader::new(file)).map_err(|_| "cannot decode XML place or model")?;
         return Ok(Box::new(Dom::new(dom)));
     }
+    if file.metadata().is_ok_and(|metadata| metadata.len() > place::MAX_FILE as u64) {
+        return Err("cannot decode binary place or model: the file is larger than any place".into());
+    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
     match Place::open(bytes) {

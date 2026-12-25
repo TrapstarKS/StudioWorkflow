@@ -17,7 +17,7 @@ const HEADER: &[u8] = b"<roblox!\x89\xff\r\n\x1a\n\0\0";
 const ZSTD: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 // what one block may claim to hold; the largest one seen in a real place is 11 MB
 const MAX_BLOCK: usize = 512 << 20;
-const MAX_FILE: usize = 1 << 30;
+pub const MAX_FILE: usize = 1 << 30;
 // enough for the class, the name and the type of a property
 const PREFIX: usize = 192;
 const WORKERS: usize = 4;
@@ -769,9 +769,13 @@ impl Place {
         if file.len() > MAX_FILE {
             return Err(Refusal::Broken("the file is larger than any place"));
         }
-        let declared = Cursor { data: &file, at: 20 }.u32().unwrap_or(0) as usize;
+        let mut counts = Cursor { data: &file, at: 16 };
+        let (types, declared) = (counts.u32().unwrap_or(0) as usize, counts.u32().unwrap_or(0) as usize);
         let blocks = blocks(&file)?;
-        // rbx_binary reserves room for every instance that the header declares
+        // rbx_binary reserves room for every class and instance that the header declares
+        if types > blocks.len() + (1 << 16) {
+            return Err(Refusal::Broken("the header claims more classes than the file holds"));
+        }
         if declared > blocks.iter().filter(|block| &block.name == b"INST").map(|block| block.size / 4).sum() {
             return Err(Refusal::Broken("the header claims more instances than the file holds"));
         }
@@ -1008,6 +1012,10 @@ impl Tree for Place {
         Some(self.class_of[id as usize] as usize)
     }
 
+    fn names(&self, id: Id) -> Vec<&str> {
+        self.classes[self.class_of[id as usize] as usize].stored.keys().map(String::as_str).collect()
+    }
+
     fn may_be(&self, id: Id, stored: &str, types: &[VariantType]) -> bool {
         self.sources(id, stored)
             .is_some_and(|(_, _, sources)| sources.iter().any(|source| source.migration.is_some() || types.contains(&source.wanted)))
@@ -1117,12 +1125,13 @@ mod tests {
                 values += 1;
                 let where_ = || format!("{what}: {}.{name}", instance.class);
                 let (value, expected) = (place.value(id, name).unwrap(), &instance.properties[&ustr(name)]);
+                // rbx_binary gives the objects of a Content column out in reverse, so one of several is only known to be there
+                if let Variant::Content(content) = expected && matches!(content.value(), ContentType::Object(_)) {
+                    assert!(place.reference(id, name).is_some(), "{}", where_());
+                    continue;
+                }
                 let target = match expected {
                     Variant::Ref(target) => Some(*target),
-                    Variant::Content(content) => match content.value() {
-                        ContentType::Object(target) => Some(*target),
-                        _ => None,
-                    },
                     _ => None,
                 };
                 match (expected, &value) {
@@ -1155,6 +1164,37 @@ mod tests {
         }
         let empty = saved(&WeakDom::new(InstanceBuilder::new("DataModel")), CompressionType::Zstd);
         assert_eq!(Place::open(empty).unwrap().len(), 0);
+    }
+
+    /// Values under names that newer files replaced. The writer brings them to the new name, so the file is patched.
+    #[test]
+    fn an_old_name_reads_as_rbx_binary_reads_it() {
+        let font = |class: &str, number| InstanceBuilder::new(class).with_property("Fonz", Enum::from_u32(number));
+        let gui = |inset: bool| InstanceBuilder::new("ScreenGui").with_property("IgnoreGuiInsez", inset);
+        let both = font("TextButton", 3).with_property("FontFace", Font::regular("rbxasset://new"));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel")
+            .with_children([font("TextLabel", 999), font("TextLabel", 3), both, gui(true), gui(false)]));
+        let mut file = saved(&dom, CompressionType::None);
+        for old in [b"Fonz\x12".as_slice(), b"IgnoreGuiInsez\x02"] {
+            for at in (0..file.len() - old.len()).filter(|at| file[*at..].starts_with(old)).collect::<Vec<_>>() {
+                file[at + old.len() - 2] = b't';
+            }
+        }
+        let decoded = rbx_binary::from_reader(file.as_slice()).unwrap();
+        let place = Place::open(file).unwrap();
+        assert_eq!(agree(&place, &decoded, "old names"), 4);
+        assert_eq!((place.stored(0), place.stored(1)), (vec!["ScreenInsets"], vec!["ScreenInsets"]));
+    }
+
+    #[test]
+    fn each_content_keeps_its_own_object() {
+        let targets = [Ref::new(), Ref::new(), Ref::new()];
+        let parts = targets.map(|target| InstanceBuilder::new("Part").with_referent(target));
+        let users = targets.map(|target| InstanceBuilder::new("Folder").with_property("Content", Content::from_referent(target)));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children(parts.into_iter().chain(users)));
+        let place = Place::open(saved(&dom, CompressionType::Lz4)).unwrap();
+        let found: Vec<_> = place.roots()[3..].iter().map(|id| place.reference(*id, "Content")).collect();
+        assert_eq!(found, place.roots()[..3].iter().copied().map(Some).collect::<Vec<_>>());
     }
 
     /// Any file that the variable names, as in STUDIOWORKFLOW_PLACES="a.rbxl;b.rbxm".
@@ -1201,7 +1241,7 @@ mod tests {
     fn a_size_that_cannot_be_true_stops_the_reader() {
         let file = saved(&every_type(), CompressionType::Lz4);
         let block = file.windows(4).position(|name| name == b"INST").unwrap();
-        for (at, value) in [(20, u32::MAX), (block + 4, u32::MAX), (block + 8, u32::MAX), (block + 8, 400 << 20)] {
+        for (at, value) in [(16, u32::MAX), (20, u32::MAX), (block + 4, u32::MAX), (block + 8, u32::MAX), (block + 8, 400 << 20)] {
             let mut damaged = file.clone();
             damaged[at..at + 4].copy_from_slice(&value.to_le_bytes());
             assert!(matches!(Place::open(damaged), Err(Refusal::Broken(_))), "{at} {value}");
