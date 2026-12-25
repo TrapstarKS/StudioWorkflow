@@ -470,6 +470,8 @@ pub struct Session {
     cache: PathBuf,
     driver: driver::Driver<Option<Box<Gpu>>>,
     pub(super) model_blocked: bool,
+    /// The worker of a picture that the GPU did not finish may still run in this process.
+    pub(super) gpu_failed: bool,
     pub(super) assets: Option<Arc<AssetRun>>,
     pub(super) prefetch_hud: bool,
     hud_revision: Option<[u64; 4]>,
@@ -494,6 +496,7 @@ impl Session {
             cache: kiu_mesh::fetch::cache_root(),
             driver: driver::Driver::default(),
             model_blocked: false,
+            gpu_failed: false,
             assets: None,
             prefetch_hud: false,
             hud_revision: None,
@@ -600,7 +603,10 @@ impl Session {
                     retried = true;
                     continue;
                 }
-                Err(error) => return Err(gpu_failure(error)),
+                Err(error) => {
+                    self.gpu_failed = true;
+                    return Err(gpu_failure(error));
+                }
             };
             let visible = if let (Some(avatar), Source::Play(shared, _, _)) = (&actor, source) {
                 let model = shared.model.read();
@@ -655,7 +661,10 @@ impl Session {
                     retried = true;
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.gpu_failed = true;
+                    return Err(error);
+                }
             };
             patience.postpone(|at| postponed(at, spent, deadline));
             if let (Some(avatar), Source::Play(shared, engine, at)) = (actor.take(), source)
@@ -729,7 +738,10 @@ impl Session {
                     return Err(error);
                 }
                 Err(_) if !retried && Instant::now() < patience.end(deadline) => retried = true,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.gpu_failed = true;
+                    return Err(error);
+                }
             }
         };
         drop(input);

@@ -34,7 +34,17 @@ MCP can use native `play_test --serve` workers automatically. Jobs use separate 
 
 A worker may reuse its last clean check for **less than 30 seconds** when place bytes, request and applicable script contents match. This requires a small report (up to 64 KiB), no `device`, `probe`, `watch` or `until`, no full report and either no steps or only waits. Errors, warnings, dropped output and incomplete runs prevent reuse. Set `force: true` on a new check (CLI `--force`) for fresh execution, especially when time or randomness matters. It does not flush parsed files or asset caches. Ordinary Play and captures do not reuse a previous verdict.
 
-The pool allows up to two guest workers per workspace and four per host process, separate from [active job limits](mcp.md#independent-plays). Workers retire after 12 jobs, 60 seconds idle or five minutes of age, and can retire earlier. A place over 256 MiB, an unavailable slot or incompatible options can use a one-shot process. Checks use a separate network policy. Authenticated assets, profiles, seeds, HTTP, performance collection and isolated replication stay outside this pool. Independent CLI invocations do not share a resident worker. A lost reply after dispatch does not trigger automatic resubmission.
+The pool allows up to two guest workers per workspace and four per host process, separate from [active job limits](mcp.md#independent-plays). Workers retire after 12 jobs, 60 seconds idle or five minutes of age. A place over 256 MiB, an unavailable slot or incompatible options can use a one-shot process. Checks use a separate network policy. A run with `asset_auth` has workers of its own, each for one account, workspace and place. Profiles, seeds, HTTP, performance collection and isolated replication stay outside this pool. Independent CLI invocations do not share a resident worker. A lost reply after dispatch does not trigger automatic resubmission.
+
+A Play that fails its test keeps its worker. A failed step, a script error, a kick, a time limit or an incomplete picture says nothing about the process, and the next Play starts from a clean copy of the place with its own engine, saves and asset run. A worker ends early when the process itself is in doubt or too large, and the report of that Play names the reason in `worker_retired`:
+
+| `worker_retired` | Meaning |
+| --- | --- |
+| `engine fault`, `graphics fault` | The simulator stopped by itself, did not confirm its stop or left a picture unfinished on the GPU. |
+| `incomplete log` | Output was lost, so the report is incomplete. See `log_incomplete`. |
+| `run error`, `account not confirmed`, `temporary files left` | The request failed, the Studio account did not match or the cleanup did not finish. |
+| `memory N MB` | It held more than 1.5 GB after it gave back what it could. A place this large opens again on the next Play. |
+| `run limit`, `age limit`, `another process waits for this place`, `live export used once` | Normal limits. Every live run exports a new file, so no later run can reuse its worker. |
 
 ## Asset access and player identity
 

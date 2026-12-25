@@ -1691,6 +1691,11 @@ const MAX_FAILED: usize = 16384;
 // The failures without an asset id that one report tells.
 const MAX_UNNAMED: usize = 32;
 
+/// Why the process of a run may not serve another, whatever the run's verdict. For `play_serve` alone.
+pub(crate) const FAULT: &str = "process_fault";
+pub(crate) const ENGINE_FAULT: &str = "engine fault";
+pub(crate) const GRAPHICS_FAULT: &str = "graphics fault";
+
 // `Image "rbxassetid://123" failed to load in "Hud": http 403`
 fn failed_asset(text: &str) -> Option<u64> {
     let (head, _) = text.split_once("\" failed to load in \"")?;
@@ -3083,6 +3088,7 @@ struct Played {
     layout: Option<Value>,
     probe: Option<Value>,
     layout_gaps: Vec<String>,
+    fault: Option<&'static str>,
 }
 
 // Asset failures can arrive after readback. The log cannot reliably attribute them to a single frame.
@@ -3129,6 +3135,14 @@ fn steps_passed(
         reconcile_comparisons(shots, steps, failed, stopped, reason);
     }
     failed.is_none()
+}
+
+/// A limit of the run and lost output end it with the engine still in order.
+fn process_fault(stop: Option<&Stop>, gpu_failed: bool) -> Option<&'static str> {
+    match stop {
+        Some(Stop::Engine(_)) => Some(ENGINE_FAULT),
+        _ => gpu_failed.then_some(GRAPHICS_FAULT),
+    }
 }
 
 pub(crate) fn shared(doc: Doc, run: Option<&AssetRun>, drawing: bool) -> Arc<Shared> {
@@ -3319,6 +3333,7 @@ fn play_once(
     if let Err(error) = run.engine.stop() {
         run.stop = Some(Stop::Engine(error));
     }
+    let fault = process_fault(run.stop.as_ref(), run.visual.as_ref().is_some_and(|session| session.gpu_failed));
     run.drain();
     let mut stopped = match (&failed, &until, &run.stop) {
         (Some((index, _)), _, _) => format!("step {index} failed"),
@@ -3379,6 +3394,7 @@ fn play_once(
         layout,
         probe,
         layout_gaps,
+        fault,
     })
 }
 
@@ -3615,6 +3631,9 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
     if let Some((i, _)) = played.failed {
         out.insert("failed_step".into(), json!(i));
     }
+    if let Some(fault) = played.fault {
+        out.insert(FAULT.into(), json!(fault));
+    }
     let mut report = Value::Object(out);
     played.log.annotate(&mut report);
     if let Some(diagnostics) = &played.diagnostics {
@@ -3841,6 +3860,7 @@ impl Plan {
         if incomplete && failed.is_none() {
             reason = "Edit capture incomplete: assets missing or pending".into();
         }
+        let gpu_failed = session.gpu_failed;
         let visual = self.visual_report(session, load_ms);
         let unrendered = visual::unrendered(&visual);
         let mut report = json!({"ok":failed.is_none() && !incomplete,"steps_ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
@@ -3850,6 +3870,9 @@ impl Plan {
             "visual":visual});
         if unrendered > 0 {
             report["engine_gaps"] = json!({ "total": 0, "not_rendered": unrendered_gap(unrendered) });
+        }
+        if gpu_failed {
+            report[FAULT] = json!(GRAPHICS_FAULT);
         }
         Ok(report)
     }
@@ -4262,7 +4285,7 @@ mod log_tests {
             perf: None, diagnostics: None, visual: None, device: None, ok: true, steps_ok: true,
             steps: vec![], failed: None, skipped: 0, until: None, watched: vec![],
             stopped: "steps done".into(), played: 2.0, real: 0.0, log,
-            gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![],
+            gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![], fault: None,
         };
         let report = run_json(&plan, &mut played, &stage);
         assert_eq!(report["ok"], true);
@@ -4428,6 +4451,17 @@ mod perf_tests {
         assert_eq!(complete["steps"][1]["ok"], true);
         assert_eq!(complete["perf"]["frames"], 96);
         assert_eq!(complete["probe"]["finished"], true);
+    }
+
+    #[test]
+    fn only_a_broken_engine_or_gpu_puts_the_process_in_doubt() {
+        for stop in [None, Some(Stop::Cap), Some(Stop::Budget), Some(Stop::Log)] {
+            assert_eq!(process_fault(stop.as_ref(), false), None);
+            assert_eq!(process_fault(stop.as_ref(), true), Some(GRAPHICS_FAULT));
+        }
+        for gpu in [false, true] {
+            assert_eq!(process_fault(Some(&Stop::Engine("no answer".into())), gpu), Some(ENGINE_FAULT));
+        }
     }
 
     #[test]

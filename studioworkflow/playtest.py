@@ -1361,7 +1361,7 @@ def verdict(report):
     result = {"ok": report.get("ok") is True}
     for key in ("mode", "failed_step", "steps_ok", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
                 "assets_failed", "asset_failure_count", "asset_failure_run", "asset_retry_count", "reused",
-                "place_cache_hit", "perf_id", "log", "cancelled"):
+                "place_cache_hit", "worker_retired", "perf_id", "log", "cancelled"):
         if report.get(key) is not None:
             result[key] = report[key]
     if isinstance(report.get("place_source"), dict) and "not_latest" in report["place_source"]:
@@ -1587,7 +1587,7 @@ def _play(request, job):
         captures.publish(log, json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"), job)
         if not full:
             fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
-                      "visual", "video", "assets_failed", "asset_counts",
+                      "visual", "video", "place_cache_hit", "worker_retired", "assets_failed", "asset_counts",
                       "assets_failed_no_id", "assets_failed_no_id_omitted",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
                       "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",

@@ -615,6 +615,7 @@ fn play(
     log.annotate(&mut result);
     if !stopped {
         result["stopped"] = json!("engine did not confirm stop");
+        result[play::FAULT] = json!(play::ENGINE_FAULT);
     }
     play::asset_failures([&log], &mut result);
     drop(active);
