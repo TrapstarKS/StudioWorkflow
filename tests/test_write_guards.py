@@ -144,6 +144,17 @@ class LiveDataTests(unittest.TestCase):
                 self.assertIn("Do not run it again", answer["note"])
                 self.assertEqual([one.args[0] for one in call.call_args_list], ["POST", "GET"])
 
+    def test_a_grace_period_that_cannot_be_given_restarts_nothing(self):
+        game = mock.Mock(spec=mcp.Game, **{"place.return_value": "main"})
+        restart = {"action": "restart_servers", "confirm": True}
+        for minutes in (0.5, 0.9, "0.5", -3, 61):
+            with self.subTest(minutes=minutes), self.assertRaisesRegex(mcp.ToolError, "whole number.*Nothing was restarted"):
+                mcp.call_tool(game, "experience", {**restart, "bleed_minutes": minutes})
+        game.cli.assert_not_called()
+        for minutes, sent in ((5, ("--bleed-minutes", 5)), ("5.0", ("--bleed-minutes", 5)), (None, ())):
+            mcp.call_tool(game, "experience", {**restart, "bleed_minutes": minutes})
+            self.assertEqual(game.cli.call_args.args, ("servers-restart", "--place", "main", *sent, "--confirm"))
+
     def test_a_blank_place_does_not_pause_every_place(self):
         game = mock.Mock(spec=mcp.Game, config={"places": {"lobby": {}, "arena": {}}})
         game.place.side_effect = lambda name: mcp.Game.place(game, name)

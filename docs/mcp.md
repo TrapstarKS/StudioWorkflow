@@ -690,7 +690,7 @@ The MCP observer rebuild looks for `cargo.exe` on Windows or `cargo` on macOS in
 ## Open Cloud
 
 - A change is sent once. After a server error or a lost reply the answer says that the change may have been made: read it back before you repeat the call. Only reads, and calls refused by the rate limit, are tried again.
-- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end.
+- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end. `bleed_minutes` of a restart is a whole number from 1 to 60. With 0 or without it the servers close at once.
 
 The Open Cloud tools use the key configured with `init --package-key-file` ([setup](setup.md#open-cloud-key)). Add the scopes each API needs:
 

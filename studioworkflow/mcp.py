@@ -5246,8 +5246,12 @@ def tool_experience(game, a):
         return cloud.update_place(game.universe(place), game.place_id(place), fields)
     if action == "restart_servers":
         arguments = ["servers-restart", "--place", place]
-        if a.get("bleed_minutes"):
-            arguments += ["--bleed-minutes", int(a["bleed_minutes"])]
+        if a.get("bleed_minutes") is not None:
+            minutes = float(a["bleed_minutes"])
+            if not minutes.is_integer() or not 0 <= minutes <= 60:
+                raise ToolError("bleed_minutes must be a whole number from 1 to 60 (0 or left out: the servers close at once). "
+                                "Nothing was restarted.")
+            arguments += ["--bleed-minutes", int(minutes)]
         if flag(a, "confirm"):
             arguments.append("--confirm")
         return game.cli(*arguments)

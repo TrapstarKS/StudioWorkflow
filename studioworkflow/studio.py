@@ -1728,7 +1728,12 @@ def _publish_place(workspace, place, *, source, confirm, only):
 
 
 def restart_servers(workspace, places, *, confirm=False, all_versions=False, bleed_minutes=0):
-    """Dry run unless confirm. The places must share one universe."""
+    """Dry run unless confirm. The places must share one universe. bleed_minutes 0 disconnects the players at once."""
+    minutes = str(bleed_minutes).strip()
+    if isinstance(bleed_minutes, bool) or not re.fullmatch(r"[0-9]+(\.0+)?", minutes) or float(minutes) > 60:
+        raise ValueError(f"The bleed-off takes a whole number of minutes from 1 to 60 (0: at once), not {minutes[:40]}. "
+                         "Nothing was restarted.")
+    minutes = int(float(minutes))
     unknown = [p for p in places if p not in workspace.config["places"]]
     if unknown:
         raise ValueError(f"Unknown place: {', '.join(unknown)}; configured places: {', '.join(workspace.config['places'])}")
@@ -1739,8 +1744,8 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
         raise ValueError("servers-restart takes places from one universe per call")
     universe = universes.pop()
     body = {"placeIds": ids, "closeAllVersions": all_versions}
-    if bleed_minutes:
-        body |= {"bleedOffServers": True, "bleedOffDurationMinutes": min(max(int(bleed_minutes), 1), 60)}
+    if minutes:
+        body |= {"bleedOffServers": True, "bleedOffDurationMinutes": minutes}
     result = {"places": places, "place_ids": ids, "universe_id": universe, "request": body}
     if not confirm:
         return {**result, "state": "dry_run",
