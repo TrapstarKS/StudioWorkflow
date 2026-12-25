@@ -264,6 +264,29 @@ class CloudAnswers(unittest.TestCase):
             self.cloud(b"<html>").universe(1)
         self.assertEqual(str(failed.exception), "Open Cloud answered with something else than JSON.")
 
+    def test_a_refusal_gives_the_reason_of_roblox_and_never_the_key(self):
+        def denied(status, body):
+            return HTTPError(URL, status, "", {}, io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode()))
+
+        for status, body, said in (
+                (400, {"code": "INVALID_ARGUMENT", "message": "Name is too long."}, "returned 400: Name is too long."),
+                (404, {"errors": [{"code": 3, "message": "No such pass"}]}, "returned 404: No such pass."),
+                (400, {"message": "bad header key"}, "returned 400: bad header [key]."),
+                (400, {"message": "token: private"}, "returned 400: [redacted]."),
+                (400, {"message": 7}, "returned 400."), (400, {"errors": ["x"]}, "returned 400."),
+                (400, [], "returned 400."), (400, b"<html>", "returned 400."), (500, {"message": "x"}, "returned 500.")):
+            with self.subTest(body=body), self.assertRaises(opencloud.CloudError) as failed:
+                self.cloud(*[denied(status, body) for _ in range(2)]).universe(1)
+            self.assertEqual(str(failed.exception), f"Open Cloud {said}")
+
+    def test_the_code_of_an_error_tells_a_refusal_from_no_answer(self):
+        for failure, code in ((refused(400), "cloud_http_error"), (refused(403), "key_rejected"),
+                              (refused(500), "delivery_unknown"), (URLError("reset"), "delivery_unknown")):
+            with self.subTest(code=code), self.assertRaises(opencloud.CloudError) as failed:
+                self.cloud(failure).publish_message(1, "topic", "text")
+            self.assertEqual(failed.exception.details["code"], code)
+        self.assertIn("Do not repeat it", failed.exception.details["action"])
+
     def test_a_name_that_stands_for_its_parent_is_not_sent(self):
         cloud = self.cloud()
         for names in (("S", ".."), ("S", "."), ("..", "k"), ("S", "k", "..")):

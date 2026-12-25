@@ -25,11 +25,26 @@ RETRIES = 4
 SECONDS = 60  # for one answer. A read that is asked again without one stays inside it
 
 
+UNKNOWN = " The change may have been made: read it back before sending it again."
+
+
+ACTIONS = {
+    "key_rejected": "Check the Open Cloud key and its scopes with key-check.",
+    "cloud_rate_limited": "Wait a minute, then send it once more.",
+    "cloud_unreachable": "Check connectivity, then ask again.",
+    "cloud_invalid_response": "Check connectivity, then ask again.",
+    "cloud_http_error": "Read the status and its reason before another try.",
+}
+
+
 class CloudError(RuntimeError):
     def __init__(self, message, *, code="cloud_error", retryable=False):
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        self.details = {"code": code, "action": ACTIONS.get(code, "Correct the arguments.")}
+        if UNKNOWN in message:
+            self.details = {"code": "delivery_unknown", "action": "Read back what it changes. Do not repeat it before that."}
 
 
 SCOPE_HINTS = {
@@ -67,7 +82,7 @@ class OpenCloud:
             headers["Content-Type"] = content_type or "application/json"
         delay = 1.0
         left = SECONDS
-        unknown = "" if method == "GET" else " The change may have been made: read it back before sending it again."
+        unknown = "" if method == "GET" else UNKNOWN
         for attempt in range(RETRIES + 1):
             request = Request(url, data=data, method=method, headers=headers)
             began = time.monotonic()
@@ -80,6 +95,7 @@ class OpenCloud:
                     raise CloudError(f"Open Cloud answered with something else than JSON.{unknown}",
                                      code="cloud_invalid_response", retryable=method == "GET") from None
             except HTTPError as error:
+                said = self.reason(error)
                 error.close()
                 if error.code == 429 and attempt < RETRIES:
                     time.sleep(delay)
@@ -92,7 +108,7 @@ class OpenCloud:
                 hint = _hint(url) if error.code in (401, 403) else ""
                 code = ("key_rejected" if error.code in (401, 403) else
                         "cloud_rate_limited" if error.code == 429 else "cloud_http_error")
-                raise CloudError(f"Open Cloud returned {error.code}.{hint}"
+                raise CloudError(f"Open Cloud returned {error.code}{said}.{hint}"
                                  f"{unknown if error.code >= 500 or error.code < 400 or error.code == 408 else ''}", code=code,
                                  retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
             except (URLError, OSError, HTTPException):
@@ -103,6 +119,19 @@ class OpenCloud:
                 raise CloudError(f"Open Cloud is unreachable. Check connectivity.{unknown}", code="cloud_unreachable",
                                  retryable=method == "GET") from None
         raise CloudError("Open Cloud rate limited", code="cloud_rate_limited")
+
+    def reason(self, error):
+        """Why Roblox refused, from the message of its answer alone: ": why", or ""."""
+        from .studio_reply import reason
+        try:
+            body = json.loads(error.read(65536)) if 400 <= error.code < 500 else None
+        except (ValueError, OSError, HTTPException):
+            return ""
+        if isinstance(body, dict) and isinstance(body.get("errors"), list) and body["errors"]:
+            body = body["errors"][0]
+        said = body.get("message") if isinstance(body, dict) else None
+        said = reason(said.replace(self.key, "[key]")).rstrip(". ") if isinstance(said, str) else ""
+        return f": {said}" if said else ""
 
     def monetization(self, kind, universe, action, item_id=None, fields=None, image=None, page_token=None, for_sale=None):
         if kind == "game-passes":
@@ -137,8 +166,7 @@ class OpenCloud:
                          body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
         path = task.get("path")
         if not path:
-            raise CloudError(f"Unexpected task response: {task}. The code may have run: read back what it changes before "
-                             "sending it again.")
+            raise CloudError(f"Unexpected task response: {task}. The code may have run.{UNKNOWN}")
         deadline = time.monotonic() + wait_seconds
         while task.get("state") in (None, "QUEUED", "PROCESSING", "STATE_UNSPECIFIED"):
             if time.monotonic() > deadline:
