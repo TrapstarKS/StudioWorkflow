@@ -49,7 +49,7 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |
 | `syntax [--place lobby] [--path PATH ...]` | Compile every local script like `loadstring` and list syntax errors. Needs `luau_check` from `tools/`. |
-| `rbxl --file FILE [--action tree\|find\|get\|export]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
+| `rbxl --file FILE [--action tree\|find\|scan\|get\|export\|run]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. `--run SCRIPT` [runs your Luau over it](mcp.md#run-a-script-over-a-file). See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
 | `checkout --place lobby --path PATH` | Hold the base before reading and editing. |
 | `apply --place lobby --path PATH [--wait [SECONDS]]` | Queue one compare-and-swap update and wait for matching source observation. The default is 20 seconds, a bare flag gives 60 seconds and zero returns immediately. |
 | `call apply --json '{"place":"lobby","create":true,"paths":[PATH]}'` | [Create the scripts](#create-scripts-from-new-files) that exist only as files. |
