@@ -3273,9 +3273,21 @@ long.Parent = layout
         doc
     }
 
+    // The library seals only the process of its own tests. Unsealed, Play finds the Studio of this
+    // computer and asks for assets as its account.
+    fn seal() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            std::env::set_var("KIU_LOCAL_STORES", "1");
+            std::env::set_var("KIUSTUDIO_SUPPORT_DIR", std::env::temp_dir().join(format!("studioworkflow-play-support-{}", std::process::id())));
+            play::replication::go_offline();
+        });
+        crate::engine::set_network(false);
+    }
+
     // Err when the harness refuses the request
     fn run(name: &str, request: Value) -> Result<Value, String> {
-        crate::engine::set_network(false);
+        seal();
         let temp = std::env::temp_dir().join(format!("studioworkflow-play-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let count = request["players"].as_u64().unwrap_or(1) as usize;
