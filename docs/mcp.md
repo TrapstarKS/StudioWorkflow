@@ -701,6 +701,8 @@ The Open Cloud tools use the key configured with `init --package-key-file` ([set
 | `badges` | `legacy-universe.badge:*` |
 | `packages` | `asset:read`, `asset:write` |
 
+A write whose answer was lost, unreadable or a redirect fails with code `delivery_unknown`: read back what it changes before sending it again. When `cloud_luau` cannot read the state of code that it already sent, it answers with the `task` and a note: call it again with that `task`, not with the script. An accepted product or pass update that could not be read back has `updated: true` and `current_error`.
+
 ## Workspace-specific Play binary
 
 The path returned by `studioworkflow.playtest.workspace_binary(root)` is `~/.studioworkflow/bin/<workspace hash>/play_test` with `.exe` on Windows. The hash depends on the resolved workspace. Check it as the launcher user with the intended interpreter, replacing both placeholders.
