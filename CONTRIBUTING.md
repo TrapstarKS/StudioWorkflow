@@ -60,6 +60,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
 | `tc/mac/build.py` | Builds, signs and checks the macOS executables, on a Mac or from another system |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
+| `studioworkflow/detached.py` | The only start of a bridge or an observer. Never start one with `Popen`: a client ends a session by killing everything below it, found by parent ID, detached or not |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
 | `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |

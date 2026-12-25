@@ -481,7 +481,12 @@ class PollingTests(unittest.TestCase):
             self.game.bridge_alive = lambda: bool(spawned) and clock.elapsed() >= 0.3
             spawn.side_effect = lambda command, log: spawned.append(command)
             self.assertTrue(self.game.ensure_bridge())
-            self.assertEqual(clock.elapsed(), 0.3)
+            self.assertAlmostEqual(clock.elapsed(), 0.3)
+            spawned.clear()
+            began = clock.elapsed()
+            self.game.bridge_alive = lambda: bool(spawned) and clock.elapsed() - began >= 0.75
+            self.assertTrue(self.game.ensure_bridge())
+            self.assertLessEqual(clock.elapsed() - began, 0.85)
             self.game.bridge_alive = lambda: False
             with self.assertRaisesRegex(mcp.ToolError, "mcp-bridge.log"):
                 self.game.ensure_bridge()
@@ -496,6 +501,10 @@ class PollingTests(unittest.TestCase):
             result = mcp.tool_disconnect(self.game, {"place": "lobby"})
         self.assertEqual(result, {"stopped": True, "waited_seconds": 0.3})
         self.assertTrue((self.game.state / "tc-lobby.stop").is_file())
+        with Clock().installed() as clock, mock.patch.object(
+                mcp, "process_identity", lambda pid: (None, None) if clock.elapsed() < 0.75 else None):
+            mcp.tool_disconnect(self.game, {"place": "lobby"})
+            self.assertLessEqual(clock.elapsed(), 0.85)
 
     def test_disconnect_timeout_is_not_mistaken_for_nothing_running(self):
         self.write_observer()
@@ -524,7 +533,7 @@ class PollingTests(unittest.TestCase):
             live_after = 1.2
             result = mcp.tool_connect(self.game, {"place": "lobby"})
             self.assertTrue(result["connected"])
-            self.assertEqual(result["waited_seconds"], 1.5)  # polls at 0, 0.1, 0.3, 0.7, 1.5
+            self.assertEqual(result["waited_seconds"], 1.3)  # polls at 0, 0.1, 0.3, 0.5 and so on
             calls.clear()
             live_after = 99
             result = mcp.tool_connect(self.game, {"place": "lobby", "timeout": 5})
@@ -539,6 +548,12 @@ class PollingTests(unittest.TestCase):
             process.poll.return_value = 5
             with self.assertRaisesRegex(mcp.ToolError, r'code 5\. An open Studio could not be identified.*source="saved"'):
                 mcp.tool_connect(self.game, {"place": "lobby"})
+            for pid, code in ((1234, 5), (99, "unknown")):
+                process.pid, process.poll.return_value = 1234, "unknown"
+                looks = iter([{"state": "not-started"}])
+                self.game.observer_status = lambda place: next(looks, {"state": "exited", "pid": pid, "exit_code": 5})
+                with self.subTest(pid=pid), self.assertRaisesRegex(mcp.ToolError, f"exited with code {code}"):
+                    mcp.tool_connect(self.game, {"place": "lobby"})
 
 
 if __name__ == "__main__":
