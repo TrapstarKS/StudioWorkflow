@@ -181,6 +181,23 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual([result.get("path_changed") for result in answer["results"]], [None, True, None])
         self.assertIn("find those instances again", answer["note"])
 
+    def test_a_refused_edit_whose_path_means_another_instance_now_is_marked(self):
+        self.answers.update({f"Workspace.{name}": refused("not now") for name in ("Door~3", "Weld", "Lamp")})
+        answer = self.call("set_properties", edits=[
+            {"path": "Workspace.Door~3", "properties": {"Anchored": 3}},
+            {"path": "Workspace.Weld", "properties": {"Part0": "Workspace.Door~2"}},
+            {"path": "Workspace.Lamp", "properties": {"Anchored": 3}},
+            {"path": "Workspace.Door~1", "properties": {"Name": "Gate"}}])
+        self.assertEqual(statuses(answer), ["refused"] * 3 + ["sent"])
+        self.assertEqual([result.get("path_changed") for result in answer["results"]], [True, True, None, None])
+        self.assertIn("find those instances again", answer["note"])
+        # Door~2 goes first, so that Door~1 means what it meant, and is refused. Then Door~2 is the third one.
+        self.answers = {f"Workspace.{name}": refused("not now") for name in ("Door~2", "Map.Lamp", "Sky")}
+        answer = self.call("delete_instance", confirm=True, paths=[
+            "Workspace.Door~1", "Workspace.Door~2", "Workspace.Map.Lamp", "Workspace.Map", "Workspace.Sky"])
+        self.assertEqual([(result["status"], result.get("path_changed")) for result in answer["results"]], [
+            ("sent", None), ("refused", True), ("refused", True), ("sent", None), ("refused", None)])
+
     def test_an_edit_of_the_place_itself_sends_nothing(self):
         wave = {"Attributes": {"Wave": 5}}
         for path in ("game", " game. ", "game.", [""]):
@@ -254,6 +271,31 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual([fields["parent"] for _, fields in self.asked],
                          ["Workspace", ["Workspace", "Kit~2"], ["Workspace", "Kit~2", "Tree"], "Lighting"])
         self.assertEqual(statuses(answer), ["sent"] * 4)
+
+    def test_an_edit_still_to_be_sent_names_the_parent_that_was_made(self):
+        # The place already had a Kit, so its path does not mean the new one in the next call.
+        self.answers.update({"Kit": sent("Workspace.Kit~2"), "Leaf": refused("Anchored: expected a boolean"),
+                             "Roof": refused("Observer queue timed out.", 503)})
+        kit = {"parent": "Workspace", "class": "Model", "name": "Kit"}
+        part = {"parent": "Workspace.Kit", "class": "Part"}
+        answer = self.call("create_instance", edits=[
+            kit, {**part, "name": "Leaf"}, {**part, "name": "Vein", "parent": "Workspace.Kit.Leaf"}, {**part, "name": "Roof"},
+            {**part, "name": "Side"}, {**part, "name": "Lamp", "parent": "Workspace.Map"}])
+        self.assertEqual(statuses(answer), ["sent", "refused", "refused"] + ["not_sent"] * 3)
+        parent = ["Workspace", "Kit~2"]
+        self.assertEqual([result.get("parent") for result in answer["results"]], [None, parent, None, parent, parent, None])
+        self.assertEqual([result["path"] for result in answer["results"]], [
+            "Workspace.Kit~2", "Workspace.Kit~2.Leaf", "Workspace.Kit.Leaf.Vein", "Workspace.Kit~2.Roof",
+            "Workspace.Kit~2.Side", "Workspace.Map.Lamp"])
+        self.assertEqual(answer["results"][2]["parent_edit"], 1)
+        self.assertIn("send that edit with this parent and not with the one of this call", answer["note"])
+        self.assertIn("send both in one list", answer["note"])
+        self.answers["Kit"] = sent("Workspace.Kit")  # it is the only one, so its path still means it
+        answer = self.call("create_instance", edits=[kit, {**part, "name": "Leaf"}])
+        self.assertNotIn("parent", answer["results"][1])
+        self.answers["Kit"] = lost()
+        answer = self.call("create_instance", edits=[kit, {**part, "name": "Side"}])
+        self.assertEqual((statuses(answer), answer["results"][1]["parent_edit"]), (["unknown", "not_sent"], 0))
 
     def test_a_name_among_the_properties_is_the_name_of_the_new_parent(self):
         # Both editors apply it after the name. An older Folder or New must not get the child.
@@ -513,6 +555,26 @@ class StudioBatchTests(RouteCase):
         self.assertFalse(old["children"])
         self.assertEqual([child["name"] for child in new["children"]], ["Leaf"])
         self.assertIn("edits[2] was not made", answer["results"][3]["error"])
+
+    def test_what_the_answer_says_to_send_again_reaches_the_new_parent(self):
+        leaf = {"parent": "Workspace.Kit", "class": "Part", "name": "Leaf"}
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Folder", "name": "Kit"}, {**leaf, "properties": {"Anchored": "yes"}}])
+        self.assertEqual(statuses(answer), ["applied_in_studio", "refused"])
+        self.TREE = self.after["tree"]
+        again = self.call("create_instance", edits=[{**leaf, "parent": answer["results"][1]["parent"]}])
+        self.assertEqual(again["results"][0]["path"], answer["results"][1]["path"])
+        self.assertEqual([[child["name"] for child in kit["children"] or ()] for kit in self.after["tree"]["Workspace"][3:]],
+                         [[], ["Leaf"]])
+
+    def test_a_refused_edit_before_a_rename_is_marked_in_studio_too(self):
+        answer = self.call("set_properties", edits=[{"path": "Workspace.Door~3", "properties": {"Anchored": "yes"}},
+                                                    {"path": "Workspace.Door~2", "properties": {"Anchored": True}},
+                                                    {"path": "Workspace.Door~1", "properties": {"Name": "Gate"}}])
+        self.assertEqual([(result["status"], result["path"], result.get("path_changed")) for result in answer["results"]], [
+            ("refused", "Workspace.Door~3", True), ("applied_in_studio", "Workspace.Door~1", None),
+            ("applied_in_studio", "Workspace.Gate", None)])
+        self.assertIn("find those instances again", answer["note"])
 
     def test_paths_of_a_deletion_are_the_ones_from_before_it(self):
         answer = self.call("delete_instance", paths=["Workspace.Door~1", "Workspace.Door~2"], confirm=True)

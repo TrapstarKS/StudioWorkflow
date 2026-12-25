@@ -30,6 +30,11 @@ SENT_NOTE = ("Every edit was made in this observer's copy and sent. ok stays fal
              "call.")
 MIXED_NOTE = ("Each result has its own status. refused changed nothing: correct it and send only that one. not_sent never "
               "left: send only those. Never send the others again.")
+PARENT_NOTE = (" Where a result has parent, send that edit with this parent and not with the one of this call, which can mean "
+               "an older instance.")
+PARENT_EDIT_NOTE = (" Where a result has parent_edit, that edit goes under what edits[parent_edit] creates. If that one is "
+                    "refused or not_sent too, send both in one list, the parent first. Otherwise find the parent in the "
+                    "place first.")
 UNKNOWN_NOTE = ("One edit left and no valid answer came back, so it may have been made or not. Nothing was sent after it. "
                 "Read it back with get_instance before any other edit and do not repeat it. ")
 ENDED_NOTE = ("The Team Create session ended during the last edit that left, so what the place kept of it is unknown. Call "
@@ -134,15 +139,20 @@ def shifted(edits):
     return None
 
 
-def mark_changed_paths(edits, results):
-    """The observer told each path right after its edit, and a later rename or move can have changed it."""
+def mark_changed_paths(operation, edits, order, results, source):
+    """A later rename, move or deletion can change what a path means. An edit that is still to be sent has the paths of
+    before the call. The observer told the others right after each edit, and Studio after the last one."""
     late = []
-    for edit, result in zip(reversed(edits), reversed(results)):
-        if result["status"] in ("refused", "not_sent"):
-            continue
-        if any(through(steps(result["path"]), spot) for spot in late):
+    for index in reversed(order):
+        edit, result = edits[index], results[index]
+        waits = result["status"] in ("refused", "not_sent")
+        paths = [result["path"]] if source == mcp_route.OBSERVER and operation == "set" else []
+        if waits:
+            paths = paths_in(edit) if operation == "set" else [edit["path"]]
+        if any(through(steps(path), spot) for path in paths for spot in late):
             result["path_changed"] = True
-        late += moved_spots(edit)
+        if not waits:
+            late += moved_spots(edit) if operation == "set" else [steps(edit["path"])]
 
 
 def deletion_order(paths):
@@ -170,6 +180,28 @@ def parents_made_here(edits):
                 break
         made.append((index, parent + ((created_name(edit), 1),)))
     return found
+
+
+def made_as(parent, edit, path):
+    """The names of a created instance, with the ~number that the editor gave it."""
+    number = re.search(r"~[0-9]+$", str(path))
+    return parent + [created_name(edit) + (number[0] if number else "")]
+
+
+def name_parents(edits, under, results):
+    """An edit that is still to be sent goes under what this call made, which its own parent does not name."""
+    made = {}
+    for index, (edit, result) in enumerate(zip(edits, results)):
+        earlier, rest = under.get(index, (None, names_of(edit["parent"])))
+        parent = rest if earlier is None else made[earlier] + rest if earlier in made else None
+        if result["status"] in MADE:
+            if parent is not None:
+                made[index] = made_as(parent, edit, result["path"])
+        elif earlier is not None and result["status"] in ("refused", "not_sent"):
+            if parent is None:
+                result["parent_edit"] = earlier
+            elif parent != names_of(edit["parent"]):
+                result.update(parent=parent, path=".".join([*parent, created_name(edit)]))
 
 
 def named_here(written, read, spot):
@@ -310,16 +342,19 @@ def write(host, game, place, operation, edits):
     order = deletion_order([edit["path"] for edit in edits]) if operation == "delete" else list(range(len(edits)))
     under = parents_made_here(edits) if operation == "create" else {}
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]
+    source, undo = mcp_route.OBSERVER, True
     try:
         stopped = to_observer(host, game, place, operation, edits, order, under, results)
-        if operation == "set":
-            mark_changed_paths(edits, results)
-        return verdict(results, mcp_route.OBSERVER, stopped, True)
     except host.NotLive as error:  # raised before anything is sent
         if not isinstance(game, host.Game):
             raise
+        source = mcp_route.STUDIO
         stopped, undo = to_studio(host, game, place, operation, edits, order, under, results, error)
-        return verdict(results, mcp_route.STUDIO, stopped, undo)
+    if operation == "create":
+        name_parents(edits, under, results)
+    else:
+        mark_changed_paths(operation, edits, order, results, source)
+    return verdict(results, source, stopped, undo)
 
 
 def where(operation, edit):
@@ -366,8 +401,7 @@ def to_observer(host, game, place, operation, edits, order, under, results):
         if results[index]["status"] == "session_ended":
             return "The Team Create session ended."
         if operation == "create":
-            number = re.search(r"~[0-9]+$", str(results[index]["path"]))
-            made[index] = names_of(fields["parent"]) + [created_name(fields) + (number[0] if number else "")]
+            made[index] = made_as(names_of(fields["parent"]), fields, results[index]["path"])
     return None
 
 
@@ -428,11 +462,15 @@ def verdict(results, source, stopped, undo):
         status, note = "partial", MIXED_NOTE
     else:
         status, note = "failed", MIXED_NOTE
+    if any("parent" in result for result in results):
+        note += PARENT_NOTE
+    if any("parent_edit" in result for result in results):
+        note += PARENT_EDIT_NOTE
     if undo and any(counts[name] for name in MADE):
         note += UNDO[source]
     if any("path_changed" in result for result in results):
-        note += (" A later rename or move changed what the paths with path_changed mean: find those instances again "
-                 "before the next call.")
+        note += (" A later rename, move or deletion changed what the paths with path_changed mean: find those instances "
+                 "again before the next call.")
     if unverified:
         note += " Some properties read back differently: see unverified_properties."
     answer = {"ok": status == "applied_in_studio" and not unverified, "source": source,
