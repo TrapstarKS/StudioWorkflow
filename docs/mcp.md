@@ -13,6 +13,7 @@ This writes a local marketplace (`~/.studio-workflow/claude-marketplace`) with t
 - `--install` needs the `claude` command on PATH. Without the flag the command prints the two `claude plugin` commands to run yourself.
 - `--config-dir DIR`, repeated, installs into several Claude Code configurations (`CLAUDE_CONFIG_DIR`).
 - The plugin loads in place from the marketplace folder, and its version carries a digest of its contents. Run the command again after you update StudioWorkflow and every configuration is refreshed.
+- On Windows, when StudioWorkflow is in a virtual environment, the generated `.mcp.json` names the Python that the environment was made from and sets `__PYVENV_LAUNCHER__`, so no launcher process stays beside the server. The packages are still those of the environment. Run the command again after you recreate the environment or remove that Python.
 - Restart Claude Code afterwards. The tools and the skill load in any StudioWorkflow game folder.
 
 To set up a game from Claude Code, open its folder and run `/studioworkflow:setup`. MCP `setup` calls `init --agent none`. It installs a Studio plugin, writes the workspace configuration and can add places. It does not install native tools, a project skill or an MCP client. Provide `startup: true` only for requested login startup. `team_create_observer: "ready"` indicates binary discovery only. For a trial with a temporary plugin destination, use [isolated setup](setup.md#isolated-setup) instead.
@@ -200,6 +201,8 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 Use full MCP `status` for binary paths and detailed sync issues. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
 
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
+
+The proxy ends a worker that received no tool call in its first two minutes, so a chat that only listed the tools holds about 25 MB less. The next tool call or listing starts a worker again, with the code now on disk. If that is another release, `versions.restart_required` is `true`, because the client still has the tools of the old one. The price is one Python start: the first tool call after that rest waits about 0.3 seconds, and up to 2 seconds on a busy PC. After its first tool call a worker stays until the session ends.
 
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 

@@ -322,12 +322,15 @@ def claude_plugin(output=None, *, install=False, config_dirs=()):
     """A local Claude Code marketplace with the plugin. The MCP server finds the workspace from the
     directory Claude Code was opened in, so one plugin serves every game."""
     from . import __version__
+    from .mcp_transport import interpreter
     output = Path(output or user_home() / ".studio-workflow" / "claude-marketplace").expanduser().resolve()
     plugin = output / "plugins" / "studioworkflow"
     contents = {**{f"skills/studioworkflow/{name}": text for name, text in _skill_files().items()},
                 "commands/setup.md": (PACKAGE_ROOT / "claude/setup.md").read_text(encoding="utf-8")}
+    python, extra = interpreter()
     # Saved deny rules and hooks name the longer tools, so the short list stays the user's choice.
-    server = {"mcpServers": {"studioworkflow": {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]}}}
+    server = {"mcpServers": {"studioworkflow": {"command": python, "args": ["-m", "studioworkflow.mcp"],
+                                                **({"env": extra} if extra else {})}}}
     # Claude Code caches plugins by version, so the version includes a digest of the contents.
     digest = hashlib.sha256(json.dumps([contents, server], sort_keys=True).encode("utf-8")).hexdigest()[:10]
     version = f"{__version__}+{digest}"

@@ -11,7 +11,7 @@ from unittest import mock
 from pathlib import Path
 
 import loopback
-from studioworkflow import mcp
+from studioworkflow import mcp, mcp_transport
 from studioworkflow.installation import _plugin_disabled, claude_plugin
 
 
@@ -39,7 +39,9 @@ class ClaudePluginTests(unittest.TestCase):
             self.assertEqual(json.loads((plugin / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["name"], "studioworkflow")
             server = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["studioworkflow"]
             # Saved deny rules name the longer tools, so nothing here may turn the short list on.
-            self.assertEqual(server, {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]})
+            python, extra = mcp_transport.interpreter()
+            self.assertEqual(server, {"command": python, "args": ["-m", "studioworkflow.mcp"],
+                                      **({"env": extra} if extra else {})})
             self.assertIn("name: studioworkflow", (plugin / "skills/studioworkflow/SKILL.md").read_text(encoding="utf-8"))
             self.assertIn("delivery_unknown", (plugin / "skills/studioworkflow/pages/instances.md").read_text(encoding="utf-8"))
             self.assertIn("studioworkflow@studioworkflow-local", result["next"][1])
@@ -366,6 +368,23 @@ class SetupToolTests(unittest.TestCase):
             self.assertIn("setup", (plugin / "commands/setup.md").read_text(encoding="utf-8"))
             self.assertRegex(result["version"], r"^\d+\.\d+\.\d+\+[0-9a-f]{10}$")
             self.assertEqual(json.loads((plugin / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"], result["version"])
+
+    @unittest.skipUnless(os.name == "nt", "the python.exe of a venv is another program only on Windows")
+    def test_each_run_names_the_base_interpreter_that_exists_now(self):
+        def server():
+            plugin = Path(claude_plugin(Path(directory) / "market")["plugin"])
+            return json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["studioworkflow"]
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sys, "prefix", directory), \
+                mock.patch.object(sys, "_base_executable", str(Path(directory) / "python.exe")):
+            Path(sys._base_executable).touch()
+            found = server()
+            self.assertEqual((found["command"], found["env"]),
+                             (sys._base_executable, {"__PYVENV_LAUNCHER__": sys.executable}))
+            Path(sys._base_executable).unlink()
+            self.assertEqual(server(), {"command": sys.executable, "args": found["args"]})
+            with mock.patch.object(sys, "_base_executable", None):
+                self.assertEqual(server()["command"], sys.executable)
 
     def test_plugin_disabled_reads_the_status_of_its_own_entry(self):
         listing = ("Installed plugins:\n\n"
