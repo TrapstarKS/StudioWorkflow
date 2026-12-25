@@ -1,0 +1,332 @@
+"""finish: one call from the last saved file to a verdict, and at most one save. Disposable folders and mocks only."""
+
+import json
+import threading
+import time
+import unittest
+from unittest import mock
+
+from studioworkflow import bridge, finish, mcp, mcp_bridge, mcp_jobs, mcp_lanes, mcp_transport, observer_save
+from studioworkflow import studio_lifecycle, syntax
+
+import test_bridge_live as live
+from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
+
+TEXT = "return 1\n"
+SAVED = {"place": "lobby", "via": "studio-mcp", "state": "saved", "version": 12}
+WHOLE = {"place": "lobby", "state": "ready", "inventory": CURRENT, "in_sync": True, "matching": 3}
+
+
+class Desk(Place):
+    """A place that also compiles its files, saves and reads the saved version."""
+
+    syntax, whole, receipt, holds = {"ok": True, "errors": []}, WHOLE, SAVED, True
+
+    def cli(self, command, *arguments):
+        if command == "syntax":
+            self.compiled = [value for flag, value in zip(arguments, arguments[1:]) if flag == "--path"]
+        elif command == "studio-save":
+            self.asked = arguments
+        elif command != "studio-saved" and not (command == "verify" and self.whole):
+            return super().cli(command, *arguments)
+        self.commands.append(command)
+        if command == "studio-saved":
+            paths = [value.partition("=")[2] for value in arguments if str(value).startswith("--path=")]
+            version = arguments[arguments.index("--version") + 1] if "--version" in arguments else 9
+            return {"ok": self.holds, "place": "lobby", "version": version, "scripts": [
+                {"path": path, "contained": self.holds, "version": version} for path in paths]}
+        answer = {"syntax": self.syntax, "verify": self.whole, "studio-save": self.receipt}[command]
+        if isinstance(answer, Exception):
+            raise answer
+        return dict(answer)
+
+
+class FinishCase(SyncCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(mcp.LIVE_EDITS, clear=True))
+        self.lifecycle = self.enterContext(mock.patch.object(mcp, "studio_operation"))
+        for name in ("A.luau", "B.luau"):
+            self.write(name, TEXT)
+
+    def desk(self, state=None, **answers):
+        game = Desk(self.root, **(state or {}))
+        for name, value in answers.items():
+            setattr(game, name, value)
+        return game
+
+    def finish(self, game, **arguments):
+        return mcp.tool_finish(game, {"place": "lobby", "paths": ["A.luau", "B.luau"], **arguments})
+
+
+class InPlaceTests(FinishCase):
+    def test_one_call_compiles_waits_and_proves_the_files(self):
+        game = self.desk()
+        result = self.finish(game)
+        self.assertEqual((result["ok"], result["verdict"], result["checked"]), (True, "in_place", 2))
+        self.assertEqual(game.compiled, ["A.luau", "B.luau"])
+        self.assertNotIn("studio-save", game.commands)
+        self.assertLess(len(json.dumps(result)), 300)
+
+    def test_a_file_that_does_not_compile_is_answered_without_waiting(self):
+        error = {"path": "A.luau", "line": 3, "message": "Expected 'end'"}
+        game = self.desk(syntax={"ok": False, "errors": [error]})
+        result = self.finish(game, save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["errors"], result["save"]),
+                         (False, "syntax_error", [error], "not_asked"))
+        self.assertEqual(game.commands, ["syntax"])
+
+    def test_without_the_compiler_the_delivery_is_answered_and_says_so(self):
+        result = self.finish(self.desk(syntax=RuntimeError("luau_check is not built")))
+        self.assertEqual((result["ok"], result["syntax"], result["syntax_note"]),
+                         (True, "not_checked", "luau_check is not built"))
+        self.assertIn("nothing compiled them", result["next"])
+
+    def test_an_edit_on_its_way_is_pending_and_names_only_the_files_left(self):
+        game = self.desk({"changes": [edited("A.luau", "modified")]})
+        result = self.finish(game, timeout=0)
+        self.assertEqual((result["ok"], result["verdict"], result["in_place"], result["not_in_place"]), (False, "pending", 1, 1))
+        self.assertEqual([(row["path"], row["state"]) for row in result["files"]], [("A.luau", "pending")])
+        self.assertIn("finish again", result["next"])
+
+    def test_a_confirmed_write_of_an_older_text_is_pending(self):
+        rows = [{"path": "A.luau", "state": "applied", "local_matches_place": False}, {"path": "B.luau", "state": "in_sync"}]
+        with mock.patch.object(mcp, "tool_wait_synced", return_value={"files": rows}):
+            result = self.finish(self.desk(), save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["not_in_place"], result["save"]), (False, "pending", 1, "not_asked"))
+
+    def test_what_no_save_sends_is_not_in_place(self):
+        game = self.desk({"changes": [edited("A.luau", "local_only")]})
+        result = self.finish(game)
+        self.assertEqual((result["verdict"], result["files"]), ("not_in_place", [{"path": "A.luau", "state": "local_only"}]))
+        self.assertIn("create=true", result["note"])
+
+    def test_an_offline_place_proves_nothing(self):
+        result = self.finish(self.desk({"changes": [edited("A.luau", "modified")], "sync": OFFLINE, "inventory": STALE}),
+                             save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "offline", "not_asked"))
+
+    def test_what_the_bridge_last_saw_is_not_a_decision_about_a_file(self):
+        for inventory, state in ((STALE, "place_ahead"), ({"state": "absent", "age_seconds": None}, "unknown"), (STALE, None)):
+            changes = [edited("A.luau", state)] if state else []
+            result = self.finish(self.desk({"changes": changes, "sync": OFFLINE, "inventory": inventory}))
+            self.assertEqual((result["ok"], result["verdict"]), (False, "offline"), (inventory, state))
+
+    def test_a_file_saved_again_during_the_check_is_not_reported(self):
+        game = self.desk()
+        original = game.cli
+
+        def later(command, *arguments):
+            answer = original(command, *arguments)
+            if command == "syntax":  # the compiled text is no longer the one that is delivered
+                self.write("A.luau", "return 22222\n")
+            return answer
+
+        with mock.patch.object(game, "cli", side_effect=later):
+            result = self.finish(game, save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+        self.assertIn("changed while", result["next"])
+
+    def test_without_paths_an_edit_of_any_file_during_the_check_is_not_reported(self):
+        game = self.desk()
+        original = game.cli
+
+        def later(command, *arguments):
+            if command == "verify":  # sent and confirmed meanwhile, but this text was never compiled
+                self.write("B.luau", "return return\n")
+            return original(command, *arguments)
+
+        with mock.patch.object(game, "cli", side_effect=later):
+            result = self.finish(game, paths=None, save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+
+    def test_without_paths_the_whole_place_is_compiled_and_compared(self):
+        game = self.desk()
+        result = self.finish(game, paths=None)
+        self.assertEqual((result["verdict"], result["checked"], game.compiled), ("in_place", 3, []))
+        self.assertIn("verify", game.commands)
+        ahead = {**WHOLE, "in_sync": False, "local_only_count": 1, "local_only": ["New.luau"], "differing_count": 0}
+        result = self.finish(self.desk(whole=ahead), paths=None)
+        self.assertEqual((result["ok"], result["verdict"], result["local_only"]), (False, "not_in_place", ["New.luau"]))
+        self.assertNotIn("differing_count", result)
+        for state, verdict in (("offline", "offline"), ("refreshing", "pending"), ("play", "pending")):
+            for in_sync in (False, True):  # equal to what was last seen proves nothing of the place as it is now
+                report = {**WHOLE, "state": state, "in_sync": in_sync, "inventory": STALE}
+                self.assertEqual(self.finish(self.desk(whole=report), paths=None)["verdict"], verdict)
+
+
+class SaveTests(FinishCase):
+    def save(self, game, **arguments):
+        return self.finish(game, save=True, confirm=True, **arguments)
+
+    def test_it_saves_only_with_both_flags(self):
+        game = self.desk()
+        for arguments in ({"save": True}, {"notes": "x"}, {"save": "yes", "confirm": True}, {"save": True, "confirm": 1}):
+            with self.subTest(arguments=arguments), self.assertRaises(mcp.ToolError):
+                self.finish(game, **arguments)
+        self.assertEqual(game.commands, [])
+        self.finish(game, confirm=True)
+        self.assertNotIn("studio-save", game.commands)
+
+    def test_a_save_is_asked_once_and_its_own_version_is_compared(self):
+        game = self.desk()
+        result = self.save(game, notes="Checkpoint")
+        self.assertEqual((result["ok"], result["verdict"], result["version"], result["receipt_confirmed"], result["saved_content"]),
+                         (True, "saved", 12, True, "sha256"))
+        self.assertEqual(result["saved_files"], 2)
+        self.assertIn("--notes", game.asked)
+        self.assertEqual([name for name in game.commands if name.startswith("studio")], ["studio-save", "studio-saved"])
+
+    def test_an_unknown_save_is_never_repeated(self):
+        lost = {"place": "lobby", "via": "studio-mcp", "state": "unconfirmed", "message": "No reply"}
+        for receipt, holds, verdict, ok in ((lost, False, "save_unknown", False), (lost, True, "content_saved", True),
+                                            (OSError("connection reset"), True, "save_unknown", False), ({}, True, "save_unknown", False)):
+            with self.subTest(receipt=receipt, holds=holds):
+                game = self.desk(receipt=receipt, holds=holds)
+                result = self.save(game)
+                self.assertEqual((result["ok"], result["verdict"]), (ok, verdict))
+                self.assertTrue(result["next"].startswith("Do not save again."))
+                self.assertIsNot(result.get("receipt_confirmed"), True)
+                self.assertEqual(game.commands.count("studio-save"), 1)
+
+    def test_a_receipt_that_names_no_version_confirms_no_save(self):
+        result = self.save(self.desk(receipt={key: value for key, value in SAVED.items() if key != "version"}))
+        self.assertEqual((result["verdict"], result["receipt_confirmed"]), ("content_saved", False))
+        self.assertEqual(self.save(self.desk(receipt={**SAVED, "state": "nothing_new", "version": None}))["verdict"], "saved")
+
+    def test_a_save_held_back_by_an_older_one_without_an_answer_is_unknown(self):
+        game = self.desk(receipt=observer_save.previous_unconfirmed("lobby"))
+        result = self.save(game)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "save_unknown", "not_asked"))
+        self.assertTrue(result["next"].startswith("Do not save again."))
+        self.assertNotIn("studio-saved", game.commands)
+
+    def test_a_save_that_was_not_made_is_said(self):
+        for receipt in ({"place": "lobby", "via": "autosave", "state": "waiting_for_autosave"},
+                        {"place": "lobby", "via": "studio-mcp", "state": "needs_user_action", "error": "Two Studios"}):
+            game = self.desk(receipt=receipt)
+            result = self.save(game)
+            self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "not_saved", receipt["state"]))
+            self.assertTrue(result["next"])
+            self.assertNotIn("studio-saved", game.commands)
+
+    def test_a_version_that_lacks_a_file_is_not_a_finished_task(self):
+        result = self.save(self.desk(holds=False))
+        self.assertEqual((result["ok"], result["verdict"], result["version"]), (False, "saved_differs", 12))
+        self.assertEqual(result["files"][0], {"path": "A.luau", "contained": False})
+
+    def test_a_busy_place_is_not_asked(self):
+        for unconfirmed, verdict in ((False, "not_saved"), (True, "save_unknown")):
+            self.lifecycle.side_effect = studio_lifecycle.Busy({"phase": "saving", "unconfirmed_receipt": unconfirmed})
+            game = self.desk()
+            result = self.save(game)
+            self.assertEqual((result["verdict"], result["save"]), (verdict, "not_asked"))
+            self.assertNotIn("studio-save", game.commands)
+
+    def test_many_files_are_compared_in_the_same_version(self):
+        paths = [f"M{index}.luau" for index in range(40)]
+        for path in paths:
+            self.write(path, TEXT)
+        game = self.desk()
+        result = self.save(game, paths=paths)
+        self.assertEqual((result["verdict"], result["version"]), ("saved", 12))
+        self.assertEqual(game.commands.count("studio-saved"), 2)
+
+    def test_a_sync_that_does_not_end_is_answered_by_the_call_that_asked_for_the_save(self):
+        game = self.desk({"changes": [edited("A.luau", "modified")]})
+        call = mock.Mock(abandoned=False)
+        with mock.patch.object(mcp, "CALL_SECONDS", 5.05), mock.patch.object(mcp.Calls, "current", return_value=call):
+            result = self.save(game, timeout=600)
+        self.assertEqual((result.get("verdict"), result.get("save")), ("pending", "not_asked"))
+        self.assertLess(result["seconds"], 4)
+        self.assertNotIn("studio-save", game.commands)
+
+    def test_a_cancelled_call_saves_nothing(self):
+        game = self.desk()
+        with mock.patch.object(mcp.Calls, "gave_up", return_value=True):
+            result = self.save(game)
+        self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
+        self.assertNotIn("studio-save", game.commands)
+
+    def test_a_save_longer_than_a_call_answers_its_handle_and_goes_on(self):
+        self.enterContext(mock.patch.object(finish, "SAVE_MARGIN", 0))
+        game, release = self.desk(), threading.Event()
+        original = game.cli
+        game.cli = lambda command, *rest: (command == "studio-save" and release.wait(30), original(command, *rest))[1]
+        call = mock.Mock(abandoned=False)
+        with mock.patch.object(mcp, "CALL_SECONDS", 0.05), mock.patch.object(mcp.Calls, "current", return_value=call):
+            seen = self.save(game)
+            self.assertEqual((seen["state"], seen["action"]), ("running", "finish"))
+            with self.assertRaisesRegex(ValueError, "in progress"):
+                self.save(game)
+            release.set()
+            ended = mcp_jobs.wait(game.root, "lobby", seen["job_id"], 30, mock.Mock(gave_up=lambda: False))
+        self.assertEqual((ended["state"], ended["result"]["verdict"]), ("finished", "saved"))
+        self.assertEqual(game.commands.count("studio-save"), 1)
+
+
+class RealBridgeTests(live.LiveCase):
+    """The real index, HTTP bridge, wait and comparison. Only the editor is played by the test."""
+
+    def setUp(self):
+        super().setUp()
+        self.ws.config["port"] = 0
+        server = bridge.make_server(self.ws)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        settings = self.root / "studio-workflow.json"
+        config = {**json.loads(settings.read_text(encoding="utf-8")), "port": server.server_port}
+        settings.write_text(json.dumps(config), encoding="utf-8")
+        self.ws.config["port"] = server.server_port
+        self.game = mcp.Game(self.root)
+        self.addCleanup(self.game.close)
+        self.check = self.enterContext(mock.patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}))
+        self.open()
+
+    def finish(self, **arguments):
+        return mcp.call_tool(self.game, "finish", {"place": "main", **arguments})
+
+    def test_the_place_and_its_files_are_proven_by_the_bridge(self):
+        self.local("return 1\n")
+        for arguments in ({"paths": [self.path]}, {"paths": [f"studio/main/Files/{self.path}"]}, {}):
+            result = self.finish(**arguments)
+            self.assertEqual((result["ok"], result["verdict"], result["checked"]), (True, "in_place", 1), result)
+
+    def test_a_stopped_bridge_is_started_first(self):
+        self.local("return 1\n")
+        with (mock.patch.object(mcp_bridge, "AUTO_START", True), mock.patch.object(mcp_bridge, "due", return_value=False),
+              mock.patch.object(mcp_bridge, "ensure", return_value=None) as ensure):
+            self.assertEqual(self.finish(paths=[self.path])["verdict"], "in_place")
+        ensure.assert_called_once_with(self.game)
+
+    def test_an_edit_is_finished_when_the_editor_confirms_it(self):
+        self.local("return 2\n")
+        waiting = self.background(lambda: self.finish(paths=[self.path], timeout=20))
+        deadline = time.monotonic() + 20
+        while not (jobs := self.post("/heartbeat")["operations"]) and time.monotonic() < deadline:
+            self.ws.auto_sync()
+            time.sleep(0.05)
+        self.confirm(jobs[0])
+        self.assertEqual(waiting()[0]["verdict"], "in_place")
+        self.local("return 3\n")
+        left = self.finish(paths=[self.path], timeout=0)
+        self.assertEqual((left["ok"], left["verdict"], left["files"][0]["path"]), (False, "pending", self.path))
+
+
+class OrderTests(unittest.TestCase):
+    def plan(self, name, **arguments):
+        return mcp_lanes.plan(name, arguments, lambda place, studio=False: ("alpha", "main", ("main",)))
+
+    def test_it_waits_as_wait_synced_and_saves_as_studio(self):
+        self.assertEqual(self.plan("finish"), self.plan("wait_synced"))
+        self.assertEqual(self.plan("finish", save=True, confirm=True), self.plan("studio", action="save"))
+
+    def test_only_a_call_that_saves_nothing_is_sent_again_to_a_new_worker(self):
+        self.assertTrue(mcp_transport.retry_safe("finish", {"paths": ["A.luau"]}))
+        for save in (True, "true", None, 1):
+            self.assertFalse(mcp_transport.retry_safe("finish", {"save": save}))
+
+
+if __name__ == "__main__":
+    unittest.main()

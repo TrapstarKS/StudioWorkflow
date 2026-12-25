@@ -39,7 +39,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Group | Tools |
 | --- | --- |
 | Session | `setup`, `update`, `status`, `studio` (open the right place, save, resolve_save, saved, close, wait) |
-| Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
+| Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `finish`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
 | Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
@@ -51,11 +51,11 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 
 ### The short list
 
-The table above names 43 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
+The table above names 44 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
 
-- Most take an `action`, and each action is one of the 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
+- Most take an `action`, and each action is one of the 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
-- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 43 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 44 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
 
 #### Rules to redo for the short list
 
@@ -65,7 +65,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 | --- | --- |
 | `read` | `read`, `read_script`, `search`, `changes`, `place_diff`, `history`, `check_syntax` |
 | `edit` | `change`, `hold`, `apply`, `pause_sync`, `checkpoint` |
-| `sync` | `wait_synced`, `verify_sync`, `connect`, `disconnect` |
+| `sync` | `wait_synced`, `finish`, `verify_sync`, `connect`, `disconnect` |
 | `instances` | `explorer`, `get_instance`, `find_instances`, `set_properties`, `create_instance`, `delete_instance`, `undo` |
 | `luau` | `live_luau`, `cloud_luau` |
 | `play` | `play_test`, `seed_assets` |
@@ -98,6 +98,7 @@ Use the contract the connector actually exposes. Keep jobs and sessions intact. 
 | --- | --- | --- |
 | [Health](#health-and-recovery) | `status --mode health` | `status` with `{"mode":"health"}`. Default MCP mode is `full`. |
 | [Batch reads and script events](workflow.md#read-several-scripts) | `read --batch -`, `place-diff [--since N]` | `read` or `read_script` with `paths`, `place_diff` with the previous `cursor` as `since`. |
+| [Last call of a task](#finish-a-task-in-one-call) | `finish --path FILE [--save --confirm]` | `finish` with every changed file in `paths`. |
 | [Guarded replacements](workflow.md#change-scripts) | `change --json -` | `change` with `edits`. Syntax is mandatory. Sync defaults on. Saving requires approval and `save: true, confirm: true`. |
 | [Render-free Play](play-test.md#check-a-local-file) | `play-test --file sample.rbxl --mode check --report verdict` | `play_test` with explicit `file`, `mode: "check"` and optional `report: "verdict"`. |
 | Separate headless Play | `play-test --file sample.rbxl`, `play-test --source saved --place demo` or `play-test --source live --place demo` | `play_test` with `file` or `source` and `place`. Supply the source explicitly to avoid default live access. |
@@ -221,7 +222,7 @@ Send independent calls at once. Replies carry the request ID and can arrive in a
 | Local reads (`status`, `read`, `search`, `changes`, `history`, `console` and others) | Wait only for `setup` or `update` |
 | Edits to one place | One at a time, in the order sent. Other places and games do not wait |
 | `studio_tools`, `studio_call` | One at a time per game, since each game has one StudioMCP connection. An instance read that needs the same connection waits up to 10 seconds, then reads the saved copy |
-| `studio` open, save and close, `live_luau` that writes, `checkpoint` | Also after a `wait_synced` already running for that place |
+| `studio` open, save and close, `finish` with `save`, `live_luau` that writes, `checkpoint` | Also after a `wait_synced` already running for that place |
 | `setup`, `update` | Alone: `setup` in the whole server, `update` in its project. No later request is read until `setup` ends |
 
 A read sent beside a write may answer first. To read the result of a write, wait for its reply. Cancelling a call that is still in line removes it and nothing is sent. A `studio_call` compares two window lists before acting: memory and other readings may differ, but another ID, place, process, name or Play state still refuses it with `Studio session changed`.
@@ -472,6 +473,38 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 - For isolated Play, a `truncated` reply can preview valid `replication` counters (including `undelivered` and `changes_undelivered`), `failed_step`, `steps_skipped`, `log_incomplete`, `not_stopped`, `errors_more` and `errors_unsampled`. Its `errors` entries contain only `world` and `count` for up to 12 sampled groups. Read all pages for retained messages, step details and the [error total](play-test.md#read-the-evidence). The preview repeats part of the report, so never add its counts to the total.
 - Pagination requires a complete report. The host stops the child if stdout exceeds 64 MiB or stderr exceeds 1 MiB. Reduce output or split the scenario after a pipe limit error. For a returned report, distinguish [lost evidence from display limits](play-test.md#the-report).
 - Do not repeat run options when polling. For a **new** run of the same scenario use `perf.baseline` with the saved `perf_id`. For [visual comparison](visual-comparison.md), use `capture.compare` with a prior frame's `run` and `frame`. Neither reference uses the polling token.
+
+## Finish a task in one call
+
+After the last edit of a script task call `finish` once with every changed file in `paths`. It stands in for `check_syntax`, `wait_synced`, `verify_sync`, `studio` action `save` and `studio` action `saved`, uses the same checks and changes nothing in them. The files are compiled first, so a syntax error is answered without waiting.
+
+```json
+{"place":"lobby","paths":["ReplicatedStorage/Shop.luau","ServerScriptService/Main.server.luau"]}
+```
+
+`ok` is true only when the place, and the saved version if you asked for one, are proven to hold the files. `next` says what to do otherwise, and `files` lists only the files that are left.
+
+| `verdict` | Meaning |
+| --- | --- |
+| `in_place` | The files compile and the place was seen holding their text. `syntax: "not_checked"` says that `luau_check` is missing. |
+| `syntax_error` | `errors` has the file, line and message. The bridge sends what is saved, so the place can already hold that text. |
+| `pending` | An edit is on its way, the place is in Play, the index was busy or a file changed during the check. Call it again, after Play in that case. |
+| `offline` | No editor observes the place. |
+| `not_in_place` | A file needs a decision, such as a conflict, a hold or a script that does not exist in the place yet. |
+
+Without `paths` it covers the whole place: every file is compiled and compared, as `verify_sync` does. That costs more, and with `save` only the files that still differed when the call began are compared with the saved version. With none, `saved_content` is `not_compared`. Name the files to prove them.
+
+`save: true` needs a request from the user and `confirm: true`. Only after `in_place` it asks for one save, as `studio` action `save` does, and then compares every file with that version by SHA-256. Nothing is published. Whatever the save answers, it is never asked again.
+
+| `verdict` with `save` | Meaning |
+| --- | --- |
+| `saved` | The save has a receipt and `version` holds the files. `saved_files` counts the ones compared. |
+| `content_saved` | `version` holds the files, but nothing proves that this call saved it or that it has the latest instance edits. |
+| `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or Open Cloud could not be read. |
+| `not_saved` | Nothing was saved. `next` says why. |
+| `save_unknown` | The answer was lost, now or in an earlier save that holds this one back. Do not save again: `studio` action `saved` with the same `paths` compares them. |
+
+A call answers within 50 seconds. A save that needs longer goes on and leaves a `job_id` for `studio` action `wait`. From a terminal, `finish --path FILE --path FILE [--save --confirm]` does the same, waits for the end and exits with 1 unless `ok` is true.
 
 ## Waiting for a save
 

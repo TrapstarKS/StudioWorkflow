@@ -46,6 +46,7 @@ from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import instance_paths, studio_lifecycle, studio_reply
 from .config import read_config
+from .workspace_memory import remember_workspace, remembered_workspace, workspace_memory
 
 PROTOCOL_VERSION = "2025-06-18"
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -664,7 +665,7 @@ def planned_route(target, place, studio):
 
 
 # These answer from what the bridge does now, so they wait for a stopped one to start. The rest go on meanwhile.
-BRIDGE_TOOLS = {"status", "wait_synced", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
+BRIDGE_TOOLS = {"status", "wait_synced", "finish", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
 # These start, stop or replace the bridge themselves.
 BRIDGE_OWNERS = {"setup", "update", "connect", "disconnect", "studio"}
 
@@ -2691,6 +2692,11 @@ def unsent_reasons(game, place):
     lists = [report.get(name) for name in ("differing", "line_endings_only")]
     return {row.get("path"): {key: row[key] for key in ("sync", "detail") if row.get(key)}
             for rows in lists if isinstance(rows, list) for row in rows if isinstance(row, dict)}
+
+
+def tool_finish(game, a):
+    from . import finish
+    return finish.run(sys.modules[__name__], game, a)
 
 
 def tool_verify_sync(game, a):
@@ -5413,6 +5419,19 @@ TOOLS = {
                                                      "within timeout (default 0: at once). Not used when the sync "
                                                      "bridge is not running"},
                      "check_syntax": B}),
+    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced, verify_sync and studio "
+               "saved one by one: compiles the saved files, waits for them and proves that the place holds the same text. "
+               "Give every changed file in paths (none: the whole place). verdict is in_place, syntax_error, pending, "
+               "offline or not_in_place, ok is true only when the place is proven to hold the files (syntax=not_checked "
+               "says that the compiler is missing), and next is what to do. save=true needs the user's request and "
+               "confirm=true: only after in_place it saves the place once, never repeats it, and compares the saved "
+               "version by hash (saved, content_saved, saved_differs, saved_not_compared, not_saved or save_unknown). "
+               "Past 50 s it answers a job_id for studio action=wait. Never publishes.",
+               {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
+                "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
+                "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},
+                "save": {**B, "description": "also save the place to Roblox, once (never publishes)"},
+                "notes": {**S, "description": "save=true: version note, where the save takes one"}, **CONFIRM}),
     "verify_sync": (tool_verify_sync, "Check that the local files match the place: compares every file in "
                     "studio/<place>/Files with the last observed place source and lists differing files (with their sync "
                     "state), local-only files, scripts without a local file, and ambiguous scripts (siblings with the same "
@@ -5431,7 +5450,7 @@ TOOLS = {
                  "limit": {**N, "description": "max distinct lines (default 100, newest kept)"}}),
     "check_syntax": (tool_check_syntax, "Syntax check: compiles every script file in studio/<place>/Files like "
                      "loadstring(source) (nothing runs) and lists the files that do not compile, with line and message. "
-                     "Offline, no Studio needed. For one edited file prefer wait_synced with check_syntax=true.",
+                     "Offline, no Studio needed. At the end of a task prefer finish, which does this first.",
                      {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                  "description": "only these files (default: every file)"},
                       "limit": {**N, "description": "max errors listed (default 50)"}}),
@@ -5897,38 +5916,6 @@ def find_target(start: Path):
         if (directory / CATALOG_NAME).is_file():
             return Catalog(directory)
     return Unconfigured(start)
-
-
-def workspace_memory_file() -> Path:
-    if os.environ.get("STUDIOWORKFLOW_WORKSPACE_MEMORY"):
-        return Path(os.environ["STUDIOWORKFLOW_WORKSPACE_MEMORY"])
-    from .installation import user_home
-    return user_home() / ".studioworkflow" / "workspaces.json"
-
-
-def workspace_memory():
-    """{folder: game folder}, as setup linked them."""
-    try:
-        known = json.loads(workspace_memory_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return known if isinstance(known, dict) else {}
-
-
-def remembered_workspace(start: Path):
-    """Lets a restarted server started from a non-game folder (a hub) find the game that setup bound to it."""
-    folder = workspace_memory().get(str(start))
-    return Path(folder) if folder and (Path(folder) / "studio-workflow.json").is_file() else None
-
-
-def remember_workspace(start: Path, folder: Path):
-    memory, known = workspace_memory_file(), workspace_memory()
-    known[str(start)] = str(folder)
-    try:
-        memory.parent.mkdir(parents=True, exist_ok=True)
-        memory.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass  # setup still works for this session
 
 
 def no_workspace(start):

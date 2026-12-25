@@ -54,6 +54,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
 | `studioworkflow/new_scripts.py` | `apply` with `create=true`: the order of new files, one create per script and what an error proves about it. An answer that proves nothing stays `unknown` and ends the call |
+| `studioworkflow/finish.py` | The verdict of `finish`, made of the answers of the tools it stands in for. It asks for a save at most once and never turns a lost answer into a refusal |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/mac_process.py`, `mac_windows.py`, `mac_events.py` | macOS facts through ctypes, with no program started: processes and sockets, Studio windows, file events. `tests/test_mac_port.py` plays the system on any host, `tests/test_mac_native.py` and `tests/mac_check.py` need a Mac |
 | `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
@@ -68,7 +69,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |
-| `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
+| `studioworkflow/__main__.py`, `cli_input.py`, `config.py`, `diagnostics.py` | CLI, its JSON input and wrong arguments, configuration validation and `doctor` |
 | `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 8 KB and names the pages. A new page also goes in `pyproject.toml`. They ship inside the package |
 | `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io |
 | `tc/` | Rust crate with the Team Create observer and `play_test`. Needs the private engine |

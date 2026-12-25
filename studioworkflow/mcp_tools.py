@@ -35,9 +35,9 @@ SHORT = {
                  "apply": ("apply", {}), "pause": ("pause_sync", {"paused": True}),
                  "unpause": ("pause_sync", {"paused": False}), "checkpoint": ("checkpoint", {})}),
     "sync": ("action: wait (default: once, with every saved path in paths; only in_sync and applied are delivered), "
-             "verify (files against the place), connect (join Team Create without Studio), disconnect. The last two need "
-             "the user's approval.", "wait", {
-                 "wait": ("wait_synced", {}), "verify": ("verify_sync", {}), "connect": ("connect", {}),
+             "finish (last call: syntax, delivery and proof; save=true saves once), verify (all files), connect (join Team "
+             "Create without Studio), disconnect. The last two need the user's approval.", "wait", {
+                 "wait": ("wait_synced", {}), "finish": ("finish", {}), "verify": ("verify_sync", {}), "connect": ("connect", {}),
                  "disconnect": ("disconnect", {})}),
     "instances": ("With the place in the observer, in Studio or closed: read source and age_seconds. action: tree "
                   "(default), get (path or paths), find (name, class), set (path, properties, or edits), create (parent, "

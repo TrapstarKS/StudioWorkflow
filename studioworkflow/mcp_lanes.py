@@ -135,7 +135,7 @@ def ordered(name, a, project, aliases):
 
     write, synced, live = keys("write"), keys("sync"), keys("live")
     window, cloud = frozenset({("studio", project)}), frozenset({("cloud", project)})
-    if name == "wait_synced":
+    if name == "wait_synced" or name == "finish" and a.get("save", False) is False:
         return Plan(holds=synced, project=project)
     if name in OBSERVER_READS or name == "undo" and a.get("action") == "history" or (
             name == "live_luau" and a.get("read_only") is True):
@@ -147,7 +147,7 @@ def ordered(name, a, project, aliases):
         return Plan(after=exports, holds=exports, project=project)
     if name == "studio_tools" or name == "studio_call" and a.get("tool") in STUDIO_READS:
         return Plan(after=window, holds=window, project=project)
-    if name in ("studio", "studio_call"):
+    if name in ("studio", "studio_call", "finish"):
         return Plan(after=write | synced | window, holds=write | window, project=project)
     if name == "disconnect":
         return Plan(after=write | synced | live, holds=write, project=project)

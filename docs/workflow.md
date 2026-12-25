@@ -43,7 +43,8 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `read --place lobby --batch -` | Read a JSON array of up to 16 paths or ranges from stdin. |
 | `place-diff --place lobby [--since N] [--limit 40]` | Page through observed script events. Alias `place_diff`. |
 | `change --json -` | [Replace text in existing scripts](#change-scripts) using a JSON object from stdin. Can send edits immediately. |
-| `call TOOL --json -` | Invoke a synchronous StudioWorkflow MCP tool by name. Supply its JSON arguments, also accepted without `--json`, and normal approvals. Use MCP for background Studio jobs and the dedicated CLI commands for Play and asset preparation. |
+| `call TOOL [JSON]` | Run a StudioWorkflow MCP tool by name and wait for its answer, with its JSON arguments and normal approvals. `play_test` and `seed_assets` run to the end and print the whole report. A `run_id` or `job_id` belongs to the MCP server that gave it, so a background Studio job needs MCP. |
+| `finish [--place lobby] [--path PATH ...] [--save --confirm]` | [Last command of a script task](mcp.md#finish-a-task-in-one-call): syntax, delivery, the same text in the place and, when asked, one save. |
 | `changes --place lobby` | Compare editable files to observed Studio versions. |
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |
@@ -104,6 +105,10 @@ For cross-place publication, inspect `payload_diff.paths` in the dry run. Declar
 For `projects` commands, `--root` identifies the collection directory containing `studio-workflows.json`, not an individual game's source tree. `status`, `run` and `stop` require project names or `--all`, never both. A status failure for one project is reported alongside successful observations of the others and returns nonzero; an offline but valid project is still a successful observation. Group startup validates all selections before launching anything and rejects duplicate roots, installation identities, ports and Place IDs. Reassigned installations must be removed and registered again. Catalog mutation is serialized; adding or removing an entry never starts or stops a bridge.
 
 Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: login startup starts the supervisor again at the next login, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
+
+Every command that takes `--place` for one script or for Studio may leave it out when the workspace has one place. Publishing and server restarts always name it.
+
+An option with JSON (`--json`, `--batch`, `--steps`, `--targets` and the others of `play-test`) takes the text, `-` for standard input or `@FILE`. UTF-8 with or without a mark, the UTF-16 of PowerShell and both line endings are read. Prefer `-` or `@FILE` where a shell drops quotes, as Windows PowerShell does.
 
 ## Read several scripts
 
