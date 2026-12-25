@@ -1,6 +1,7 @@
 """finish: one call from the last saved file to a verdict, and at most one save. Disposable folders and mocks only."""
 
 import json
+from pathlib import Path
 import threading
 import time
 import unittest
@@ -304,6 +305,27 @@ class SaveTests(FinishCase):
         for read in asked:  # the reader takes the paths and stops only where it needs the key
             with self.assertRaisesRegex(RuntimeError, "Cannot read this saved version"):
                 saved_content.verify(self.root, "lobby", read, version=12)
+
+    def test_a_name_that_no_read_compares_leaves_the_other_files_compared(self):
+        odd = ["ServerStorage/Shop%2Espec.luau", "ServerStorage/Shop~2.luau"]
+        for path in ("ServerStorage/Shop.luau", *odd):
+            self.write(path, TEXT)
+        for path in odd:
+            with self.assertRaisesRegex(ValueError, "canonical"):
+                saved_content._target(Path(path))
+        for paths, reads in ((["ServerStorage/Shop.luau", *odd], 1), (odd, 0)):
+            game = self.desk()
+            result = self.save(game, paths=paths)
+            self.assertEqual((result["ok"], result["verdict"], result["version"]), (False, "saved_not_compared", 12))
+            self.assertEqual([(row["path"], row["contained"]) for row in result["files"]], [(path, None) for path in odd])
+            self.assertEqual(game.commands.count("studio-saved"), reads)
+
+    def test_a_long_list_of_files_says_how_many_are_left(self):
+        paths = [f"M{index}.luau" for index in range(40)]
+        for path in paths:
+            self.write(path, TEXT)
+        result = self.save(self.desk(holds=False), paths=paths)
+        self.assertEqual((len(result["files"]), result["not_proven"]), (finish.LISTED, 40))
 
     def test_a_save_that_goes_on_alone_shares_no_studio_connection(self):
         game, seen = self.desk(), []

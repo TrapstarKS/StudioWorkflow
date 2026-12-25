@@ -249,13 +249,24 @@ def reads(paths):
             group, names = [], 0
         group.append(path)
         names += size
-    yield group
+    if group:
+        yield group
+
+
+def comparable(path):
+    """Whether a saved version can be asked for this file. One name that it refuses would refuse the whole read."""
+    from .saved_content import _target
+    try:
+        return bool(_target(Path(path)))
+    except ValueError:
+        return False
 
 
 def saved_content(core, game, place, paths, version, confirmed):
-    rows = []
+    rows = [{"path": path, "contained": None, "reason": "name_not_comparable"} for path in paths if not comparable(path)]
+    odd = {row["path"] for row in rows}
     try:
-        for group in reads(paths):
+        for group in reads([path for path in paths if path not in odd]):
             query = {"paths": group, **({"version": version} if version else {})}
             answer = core.saved_proof(game, place, query)
             version = answer["version"]
@@ -263,13 +274,14 @@ def saved_content(core, game, place, paths, version, confirmed):
     except (core.ToolError, KeyError, *SKIPPED) as error:
         return {"ok": False, "verdict": "saved_not_compared" if confirmed else "save_unknown", "saved_content": "not_compared",
                 **({"version": version} if version else {}), "note": str(error)[:300],
-                "next": NEVER_AGAIN + "studio action=saved with these paths compares them once Open Cloud can be read."}
+                "next": NEVER_AGAIN + "note says why the comparison did not end. studio action=saved with these paths compares them later."}
     missing = [{key: row[key] for key in ("path", "contained", "reason") if key in row}
                for row in rows if row.get("contained") is not True]
     if missing or len(rows) != len(paths):
         differs = any(row.get("contained") is False for row in missing)  # None is a file that could not be compared
         return {"ok": False, "verdict": ("saved_differs" if differs else "saved_not_compared") if confirmed else "save_unknown",
-                "version": version, "saved_content": "differs" if differs else "not_compared", "files": missing[:LISTED],
+                **({"version": version} if version else {}), "saved_content": "differs" if differs else "not_compared",
+                "not_proven": len(missing), "files": missing[:LISTED],
                 "next": NEVER_AGAIN + "This version is not shown to hold these files: check changes, then studio action=saved."}
     proof = {"ok": True, "version": version, "saved_content": "sha256", "saved_files": len(rows)}
     if not confirmed:

@@ -568,7 +568,7 @@ Without `paths` it covers the whole place: every file is compiled and compared, 
 | --- | --- |
 | `saved` | The save has a receipt and `version` holds the files. `saved_files` counts the ones compared. |
 | `content_saved` | `version` holds the files, but nothing proves that this call saved it or that it has the latest instance edits. |
-| `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or could not be compared with it. `files` or `note` says which and why. |
+| `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or could not be compared with it. `files` or `note` says which and why, and `not_proven` counts them. |
 | `not_saved` | This call saved nothing. `next` says why. |
 | `save_unknown` | The answer was lost, now or in an earlier save that holds this one back, or another call is saving. Do not save again: `studio` action `saved` with the same `paths` compares them, and `next` names `resolve_save` when only that ends the block. |
 
