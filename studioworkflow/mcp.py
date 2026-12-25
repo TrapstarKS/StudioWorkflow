@@ -46,6 +46,7 @@ from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import studio_lifecycle
 from .config import read_config
+from .workspace_memory import remember_workspace, remembered_workspace, workspace_memory
 
 PROTOCOL_VERSION = "2025-06-18"
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -5720,38 +5721,6 @@ def find_target(start: Path):
         if (directory / CATALOG_NAME).is_file():
             return Catalog(directory)
     return Unconfigured(start)
-
-
-def workspace_memory_file() -> Path:
-    if os.environ.get("STUDIOWORKFLOW_WORKSPACE_MEMORY"):
-        return Path(os.environ["STUDIOWORKFLOW_WORKSPACE_MEMORY"])
-    from .installation import user_home
-    return user_home() / ".studioworkflow" / "workspaces.json"
-
-
-def workspace_memory():
-    """{folder: game folder}, as setup linked them."""
-    try:
-        known = json.loads(workspace_memory_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return known if isinstance(known, dict) else {}
-
-
-def remembered_workspace(start: Path):
-    """Lets a restarted server started from a non-game folder (a hub) find the game that setup bound to it."""
-    folder = workspace_memory().get(str(start))
-    return Path(folder) if folder and (Path(folder) / "studio-workflow.json").is_file() else None
-
-
-def remember_workspace(start: Path, folder: Path):
-    memory, known = workspace_memory_file(), workspace_memory()
-    known[str(start)] = str(folder)
-    try:
-        memory.parent.mkdir(parents=True, exist_ok=True)
-        memory.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass  # setup still works for this session
 
 
 def no_workspace(start):

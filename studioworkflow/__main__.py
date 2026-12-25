@@ -329,7 +329,8 @@ def parser():
     add.add_argument("workspace", type=Path)
     remove = project_commands.add_parser("remove", help="remove a catalog entry, preserving workspace files")
     remove.add_argument("name")
-    listing = project_commands.add_parser("list", help="list registered projects without opening their indexes")
+    listing = project_commands.add_parser("list", help="list registered projects, and the other games this computer "
+                                                       "knows, without opening their indexes")
     listing.add_argument("--limit", type=int, default=50)
     listing.add_argument("--offset", type=int, default=0)
     for name in ("status", "run", "stop"):
@@ -805,6 +806,8 @@ def workspace_command(args, resources, read_only, waiting):
         return
     if args.command == "run":
         from .supervisor import run
+        from .workspace_memory import remember_game
+        remember_game(workspace.root)
         if run(workspace) is False and _left_by_a_crash(workspace):
             raise SystemExit(75)  # launchd tries again, and takes over once that bridge ends
         return
