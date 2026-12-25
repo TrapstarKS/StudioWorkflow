@@ -1,5 +1,5 @@
-//! What the newest saved version of the place holds, or one of the last ten, read with the Studio account
-//! that joins Team Create. Reads only: one list of versions and one download, and nothing is kept on disk.
+//! The last ten saved versions of the place, or what one of them holds, read with the Studio account that joins
+//! Team Create. Reads only: one list of versions and at most one download, and nothing is kept on disk.
 
 use crate::paths;
 use kiu_core::{Doc, Variant};
@@ -48,12 +48,26 @@ fn bytes_of(url: &str) -> Answer<Vec<u8>> {
     answer.body_mut().with_config().limit(MOST_BYTES).read_to_vec().map_err(|_| "saved_download_failed".into())
 }
 
-/// The clock that stamps the versions. Asked without the account.
-fn server_time() -> Answer<String> {
+/// The clock that stamps the versions, against the one of this computer: when each question left, the second that
+/// the answer names and when it arrived. Asked until that second turns, which tells the fraction it leaves out.
+/// Asked without the account.
+fn clock() -> Answer<Vec<Value>> {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20))).build().into();
-    let answer = agent.get("https://apis.roblox.com/").call().map_err(|_| "roblox_clock_unavailable")?;
-    answer.headers().get("date").and_then(|v| v.to_str().ok()).map(str::to_owned).ok_or("roblox_clock_unavailable".into())
+    let mut asked: Vec<Value> = Vec::new();
+    for _ in 0..8 {
+        let before = crate::now();
+        let answer = agent.get("https://apis.roblox.com/").call().map_err(|_| "roblox_clock_unavailable")?;
+        let after = crate::now();
+        let second = answer.headers().get("date").and_then(|v| v.to_str().ok()).ok_or("roblox_clock_unavailable")?;
+        let turned = asked.last().is_some_and(|last| last[1] != second);
+        asked.push(json!([before, second, after]));
+        if turned {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(asked)
 }
 
 /// How many instances each service holds.
@@ -72,22 +86,28 @@ fn instances(doc: &Doc) -> Map<String, Value> {
     found
 }
 
+/// Without a version, only the list and the clock: the time alone can tell that nothing was saved.
 fn read(place: u64, wanted: Option<u64>) -> Answer<Value> {
     let session = Session::from_studio().map_err(|_| "studio_account_unavailable")?;
     let listing = session.get_json(&format!("https://develop.roblox.com/v1/assets/{place}/saved-versions?limit=10&sortOrder=Desc"))
         .map_err(|_| "saved_versions_refused")?;
-    let local = crate::now();
-    let clock = server_time()?;
     let versions = versions(&listing);
-    let (version, created) = versions.iter().find(|v| wanted.is_none_or(|n| n == v.0)).cloned()
-        .ok_or(if versions.is_empty() { "saved_versions_refused" } else { "saved_version_not_listed" })?;
+    if versions.is_empty() {
+        return Err("saved_versions_refused".into());
+    }
+    let Some(wanted) = wanted else {
+        return Ok(json!({
+            "place_id": place, "clock": clock()?,
+            "versions": versions.iter().map(|(n, at)| json!({ "version": n, "created": at })).collect::<Vec<_>>(),
+        }));
+    };
+    let (version, created) = versions.into_iter().find(|v| v.0 == wanted).ok_or("saved_version_not_listed")?;
     let answer = session.get_json(&format!("https://assetdelivery.roblox.com/v2/assetId/{place}/version/{version}"))
         .map_err(|_| "saved_version_refused")?;
     let data = bytes_of(location(&answer).ok_or("saved_version_refused")?)?;
     let doc = Doc::new(kiu_core::io::read_dom(&data).map_err(|_| "saved_place_unreadable")?);
     Ok(json!({
-        "place_id": place, "version": version, "created": created, "server_time": clock, "local_time": local,
-        "versions": versions.iter().map(|(n, at)| json!({ "version": n, "created": at })).collect::<Vec<_>>(),
+        "place_id": place, "version": version, "created": created,
         "instances": instances(&doc), "scripts": scripts(&doc)?,
     }))
 }

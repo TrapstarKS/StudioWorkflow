@@ -19,14 +19,22 @@ _local = threading.local()
 _memory_lock = threading.RLock()
 _LABEL = re.compile(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,63}")
 _FIELDS = {"operation", "state", "phase", "code"}
-_TIMES = {"started_at", "updated_at", "owner_started", "pending_until", "save_requested_at"}
+_TIMES = {"started_at", "updated_at", "owner_started", "pending_until", "save_requested_at", "save_requested_before",
+          "save_clock"}
 _FLAGS = {"active", "unconfirmed_receipt"}
+# What a save without a receipt leaves for the one that settles it.
+_REQUEST = ("receipt_via", "save_requested_at", "save_requested_before", "save_clock", "save_scripts")
 _RECEIPT_ROUTES = ("studio-mcp", "team-create")
 _REQUIRED = {"operation", "state", "phase", "active", "op_id", "owner_pid", "started_at", "updated_at"}
 _MAX_BYTES = 2048
 _MISSING_RECEIPT = ("A previous save has no verified receipt. Do not resend, close or reconnect. "
                     "Inspect the saved content with studio action=saved. "
                     "A Team Create save is settled by studio action=resolve_save.")
+
+
+def clock():
+    """When this computer started, on its own clock. It moves only when the clock is set or the computer restarts."""
+    return time.time() - time.monotonic()
 
 
 def blocks_studio_save(record):
@@ -98,6 +106,7 @@ def _record(pairs):
                 or (key in _FLAGS and type(value) is bool)
                 or (key == "receipt_via" and value in _RECEIPT_ROUTES and data.get("unconfirmed_receipt", True) is True)
                 or (key == "op_id" and isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value))
+                or (key == "save_scripts" and isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value))
                 or (key == "owner_pid" and type(value) is int and 0 < value < 2 ** 32)):
             raise InvalidState()
     return data
@@ -192,12 +201,17 @@ class _Operation:
                          owner_pid=os.getpid(), op_id=uuid.uuid4().hex, started_at=time.time())
         if previous.get("unconfirmed_receipt"):
             self.data["unconfirmed_receipt"] = True
-            for key in ("receipt_via", "save_requested_at"):
+            for key in _REQUEST:
                 if key in previous:
                     self.data[key] = previous[key]
-            if "save_requested_at" not in previous and previous.get("state") in ("unconfirmed", "interrupted"):
-                # Written by a version without the field, and still by the operation that asked for the save.
-                self.data["save_requested_at"] = previous["started_at"]
+            if not previous.keys() & {"save_requested_at", "save_requested_before"}:
+                # Written by a version without these fields. The operation that asked is still in the record while its
+                # phase is saving. A later one only proves that the request came before it.
+                if previous.get("phase") == "saving":
+                    self.data["save_requested_at"] = previous["started_at"]
+                    self.data["save_requested_before"] = previous["updated_at"]
+                else:
+                    self.data["save_requested_before"] = previous["started_at"]
         started = _owner_started(os.getpid())
         if started is not None:
             self.data["owner_started"] = started
@@ -223,7 +237,7 @@ class _Operation:
                         raise
                     time.sleep(0.01)
 
-    def update(self, phase, *, via="studio-mcp", **fields):
+    def update(self, phase, *, via="studio-mcp", scripts=None, **fields):
         if not isinstance(phase, str) or not _LABEL.fullmatch(phase):
             raise ValueError("Expected a Studio phase name.")
         if phase == "saving":
@@ -242,12 +256,15 @@ class _Operation:
             self.data["receipt_via"] = via
             self.data["unconfirmed_receipt"] = True
             self.data["save_requested_at"] = time.time()
+            self.data["save_clock"] = clock()
+            if scripts:
+                self.data["save_scripts"] = scripts
         elif phase in ("plugin_ready", "ready", "closed"):
             self.data.pop("pending_until", None)
         self._write(durable=phase in ("launching", "saving", "requesting_close"))
 
     def settle(self):
-        """Only for a caller that read the newest saved version after the request could no longer land."""
+        """Only for a caller that read the saved versions and has the proof."""
         self.data.pop("unconfirmed_receipt", None)
 
     def finish(self, result):
@@ -270,8 +287,8 @@ class _Operation:
         if state in ("closed", "not_open") and self.data["operation"] == "close" and not blocks_studio_save(self.data):
             self.data.pop("unconfirmed_receipt", None)
         if not self.data.get("unconfirmed_receipt"):
-            self.data.pop("receipt_via", None)
-            self.data.pop("save_requested_at", None)
+            for key in _REQUEST:
+                self.data.pop(key, None)
         if isinstance(state, str) and _LABEL.fullmatch(state):
             self.data["state"] = state
         code = result.get("code")
