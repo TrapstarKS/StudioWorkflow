@@ -203,11 +203,13 @@ TEXTS = {
         "RUNS: after wait s the call answers running + run_id while the run goes on; call again with that run_id and "
         "the same catalog route if any, or with cancel=true to stop it. Up to 5 runs play at once in a workspace, "
         "each on its own, and other calls are answered while one waits. Keep every run_id: it is the only handle to "
-        "that run. Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each "
-        "step (why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
-        "http_off count assets that did not load and web calls refused), not_covered (what still needs Studio; each "
-        'topic once per session); report="full" adds output and details. A report too large for one reply comes as '
-        "truncated + run_id with the verdict, warnings and file paths, and report_offset pages the whole JSON."),
+        "that run. Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, the steps "
+        "that failed (why and similar names) or answered a value, watch from/to, errors (the game's own; "
+        "assets_failed and http_off count assets that did not load and web calls refused), not_covered (what still "
+        'needs Studio; each topic once per session); report="full" adds output and details. omitted names what a '
+        'reply left out: its run_id with report="full" returns that without another Play. A report too large for one '
+        "reply comes as truncated + run_id with the verdict, warnings and file paths, and report_offset pages the "
+        "whole JSON."),
     "seed_assets": (
         "Prepare a place's assets for an authorized capture, without Play: no script runs, no player joins, no GPU, "
         "nothing is saved or published. It reads the assets the place file names with the access of the Studio "
