@@ -4029,7 +4029,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion. A file that differs from
         the place only in its line endings holds the same code: it is listed apart, and is out of sync only while no
         later edit of it would be sent. A file whose size and time are those of its record is compared by the hash
-        recorded for it, and only the others are opened."""
+        recorded for it, and only the others are opened. Windows tells no change that keeps both, so without the watch
+        of the folder every file is opened there."""
         seen = self.local_files.look([place])[place]
         with self.connect() as connection:
             connection.execute("BEGIN")
@@ -4040,7 +4041,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
             known, doubtful = self.known_files(connection, place), self.local_files.read_again()
-            unread = [row["path"] for row in rows if (place, row["path"]) in doubtful
+            told = os.name != "nt" or self.local_files.watching
+            unread = [row["path"] for row in rows if not told or (place, row["path"]) in doubtful
+                      or sync.get(row["path"], ("synced",))[0] != "synced"
                       or not self._recorded(known.get(row["path"]), seen.get(row["path"]), row["hash"])]
             opened = {}  # {path: (its text here, its text in the place)}
             for path, local in zip(unread, self._opened(place, unread)):

@@ -1,10 +1,10 @@
 """What keeps a call from writing in the wrong place, twice, or without saying so."""
 
+from types import SimpleNamespace
 import unittest
 from unittest import mock
-import urllib.error
 
-from studioworkflow import finish, mcp, mcp_batch, studio_reply
+from studioworkflow import bridge_recovery, detached, finish, mcp, mcp_batch, studio_reply
 import test_finish
 import test_mcp_batch
 import test_new_scripts
@@ -82,6 +82,24 @@ class TargetTests(test_mcp_batch.ObserverCase):
         self.assertEqual(len(self.asked), 2)
         for asked in self.asked:
             self.assertEqual(mcp_batch.steps(asked["path"]), mcp_batch.steps("Workspace.Map.Door"))
+
+
+class ExitCodeTests(unittest.TestCase):
+    """The observer that the recovery started below init, whose exit code only its record has."""
+
+    def test_the_record_of_that_exact_process_tells_the_code(self):
+        record = dict(pid=42, started=100.0, exit_code=5)
+        joining = SimpleNamespace(child=SimpleNamespace(pid=42, returncode=detached.UNKNOWN), started=99.0)
+        ws = SimpleNamespace(state=None, config={"places": {"main": {"place_id": 1}}})
+        recovery = SimpleNamespace(workspace=ws)
+        for change, code in (({}, 5), ({"pid": 43}, "unknown"), ({"started": 98.0}, "unknown"), ({"exit_code": None}, "unknown")):
+            with self.subTest(change=change), \
+                    mock.patch.object(bridge_recovery, "_observer_record", return_value=(0, 0, {**record, **change})):
+                self.assertEqual(bridge_recovery.Recovery._exit_code(recovery, "main", joining), code)
+        with mock.patch.object(bridge_recovery, "_observer_record", return_value=None):
+            self.assertEqual(bridge_recovery.Recovery._exit_code(recovery, "main", joining), "unknown")
+        joining.child.returncode = 4
+        self.assertEqual(bridge_recovery.Recovery._exit_code(recovery, "main", joining), 4)
 
 
 class LiveDataTests(unittest.TestCase):

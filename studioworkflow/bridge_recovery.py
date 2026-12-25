@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 
+from . import detached
 from .bridge import _observer_record, closed_after, is_link, lock_file
 from .config import read_config
 
@@ -568,6 +569,19 @@ class Recovery:
                           WHERE place=? AND session=? AND decision='launched'""",
                        ("exit5" if code == UNIDENTIFIED[2] else "exited", proof, place, joining.plugin))
 
+    def _exit_code(self, place, joining):
+        """A service below init has another parent, which alone could read its code. Its own record has it too."""
+        code = joining.child.returncode
+        if code == detached.UNKNOWN:
+            try:
+                record = _observer_record(self.workspace.state, place, self.workspace.config["places"][place]["place_id"])[2]
+                if (record["pid"] == joining.child.pid and joining.started <= record["started"]
+                        and type(record.get("exit_code")) is int):
+                    return record["exit_code"]
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                pass
+        return code
+
     def _tick(self, place):
         ws = self.workspace
         reported = ws.reconnect_status.get(place, {})
@@ -577,7 +591,7 @@ class Recovery:
                 ws.reconnect_status.pop(place, None)
         joining = self.joining.get(place)
         if joining and joining.child.poll() is not None:
-            code = joining.child.returncode
+            code = self._exit_code(place, joining)
             self._child_exit(place, joining, code)
             self.joining.pop(place)
             if code == UNIDENTIFIED[2]:

@@ -63,7 +63,18 @@ class Verify(FilesCase):
         with patch.object(self.ws, "work_file", side_effect=lambda *names: opened.append(names[1]) or work_file(*names)):
             return self.ws.verify("main"), opened
 
+    def test_without_the_folder_watch_windows_opens_every_file(self):
+        """A tool that writes the same length and puts the old date back leaves nothing else to tell it by."""
+        info = self.file(FIRST).stat()
+        with self.file(FIRST).open("r+b") as stream:
+            stream.write(self.sources[FIRST].encode().replace(b"alpha", b"later"))
+        os.utime(self.file(FIRST), ns=(info.st_atime_ns, info.st_mtime_ns))
+        result, opened = self.verify()
+        self.assertEqual(([row["path"] for row in result["differing"]], result["in_sync"]), ([FIRST], False))
+        self.assertEqual(len(opened), 3 if os.name == "nt" else 1)
+
     def test_only_a_file_that_its_record_does_not_prove_is_opened(self):
+        self.enterContext(patch.object(type(self.ws.local_files), "watching", True))
         result, opened = self.verify()
         self.assertEqual((result["in_sync"], result["matching"], opened), (True, 3, []))
         self.file(FIRST).write_text("local fresh = 1\n", encoding="utf-8")
