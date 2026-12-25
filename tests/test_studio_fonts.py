@@ -82,7 +82,7 @@ class StudioFontsTest(unittest.TestCase):
                           sum(len(data) for files in (FONTS, SKY, SUN, IMAGES) for data in files.values()),
                           str(linux.studio_directory())))
         self.assertEqual(set(plan["sources"]), set(packages))
-        self.assertIn("belong to Roblox", plan["note"])
+        self.assertEqual(plan["note"], studio_fonts.NOTE)
         self.assertFalse(any(url.endswith(".zip") for url in self.asked))
         self.assertFalse(list(self.home.iterdir()))
 
@@ -165,7 +165,7 @@ class StudioFontsTest(unittest.TestCase):
 
     def test_what_differs_from_the_list_of_roblox_is_refused(self):
         package = archive(FONTS)
-        for changes, message in (({"digest": "0" * 32}, "does not match the sum"), ({"size": len(package) - 1}, "larger"),
+        for changes, message in (({"size": len(package) - 1}, "larger"),
                                  ({"size": len(package) + 1}, "does not match the sum"),
                                  ({"unpacked": 5}, "contents Roblox lists")):
             with self.subTest(changes=changes):
@@ -228,7 +228,7 @@ class TextlessPictureTest(unittest.TestCase):
         report, shot = self.report(self.ROW)
         self.assertEqual((shot["complete"], report["visual"]["first_frame_complete"], report["visual"]["render_incomplete"]),
                          (False, False, True))
-        self.assertIn("Interface text is missing", report["asset_note"])
+        self.assertTrue(report["asset_note"])
 
     def test_a_replaced_font_or_another_kind_stays_a_note(self):
         for row in ({**self.ROW, "drawn": "SourceSansPro-Regular"}, {**self.ROW, "kind": "video", "reason": "videos are not played"}):

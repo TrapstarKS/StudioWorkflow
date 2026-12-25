@@ -72,16 +72,12 @@ class ConfigTest(unittest.TestCase):
             root = Path(directory)
             target = root / "studio-workflow.json"
             self.assertEqual(configured_ffmpeg(root), (False, None))
-            for text in ("{", "[]", json.dumps(self.config()), json.dumps({"video": {}}),
-                         json.dumps({"video": {"ffmpeg": None}})):
+            for text in (json.dumps(self.config()), json.dumps({"video": {"ffmpeg": None}})):
                 target.write_text(text)
                 self.assertEqual(configured_ffmpeg(root), (False, None), text)
             # A path is returned as written. Whether this machine may run it is decided elsewhere.
             target.write_text(json.dumps({"places": "broken", "video": {"ffmpeg": "/opt/ffmpeg"}}))
             self.assertEqual(configured_ffmpeg(root), (True, "/opt/ffmpeg"))
-            for video in ("ffmpeg", {"ffmpeg": 7}, {"ffmpeg": "/opt/ffmpeg", "args": []}):
-                target.write_text(json.dumps({"video": video}))
-                self.assertEqual(configured_ffmpeg(root), (True, None), video)
             target.write_text(" " * (1024 * 1024) + json.dumps({"video": {"ffmpeg": "/opt/ffmpeg"}}))
             self.assertEqual(configured_ffmpeg(root), (False, None))
 

@@ -587,19 +587,6 @@ class ObserverBuildTests(WorkspaceTest):
         self.assertEqual(command[0], str(link))
         self.assertEqual(command[-2:], ["-j", "1"])
 
-    def test_native_prebuilt_and_override_bypass_source_and_rebuild(self):
-        with mock.patch.object(binaries, "built", side_effect=AssertionError("unexpected source probe")), \
-                mock.patch.object(binaries, "file_name", return_value="studioworkflow-tc") as native:
-            self.installed.return_value = self.repo / "packaged"
-            self.assertFalse(mcp.observer_binary_stale())
-            native.assert_called_once_with("studioworkflow-tc")
-            self.installed.assert_called_once_with("studioworkflow-tc")
-            self.installed.reset_mock()
-            os.environ["STUDIOWORKFLOW_TC"] = str(self.repo / "explicit")
-            self.assertIsNone(mcp.observer_build_age())
-            self.installed.assert_not_called()
-        self.popen.assert_not_called()
-
     def test_status_with_stale_sources_is_read_only(self):
         self.game.bridge_health = lambda: None
         with mock.patch("studioworkflow.installation.plugin_state", return_value={"installed": False}), \

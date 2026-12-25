@@ -177,8 +177,8 @@ class OfflineBarrierTest(Offline):
         self.session(heartbeat=time.time() - 60)
         started = time.monotonic()
         with self.assertRaisesRegex(WorkspaceUnavailable, "Observer heartbeat expired") as caught:
-            self.workspace.wait_ready("main", 0.3)
-        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+            self.workspace.wait_ready("main", 0.05)
+        self.assertGreaterEqual(time.monotonic() - started, 0.05)
         self.assertTrue(caught.exception.details["timed_out"])
 
     def test_a_heartbeat_after_expiry_still_needs_a_fresh_snapshot(self):

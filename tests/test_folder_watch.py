@@ -190,10 +190,13 @@ class Simulated(WatchCase):
         self.assertEqual(self.local.read_again().keys(), {("main", MAIN)})  # the same size and time say nothing
 
     def test_many_files_at_once(self):
+        every = [f"ServerStorage/Many/Module{number}.luau" for number in range(bridge_files.NAMES_LIMIT + 1)]
+        written = 0
         for count, listed in ((bridge_files.NAMES_LIMIT, False), (bridge_files.NAMES_LIMIT + 1, True)):
             with self.subTest(count=count):
-                names = [f"ServerStorage/{count}/Module{number}.luau" for number in range(count)]
-                self.write_many(names)
+                names = every[:count]
+                self.write_many(names[written:])
+                written = count
                 for start in range(0, count, 100):
                     self.tell(*((name, FILE | CREATED | MODIFIED) for name in names[start:start + 100]))
                 self.assertSeen(listed=listed)

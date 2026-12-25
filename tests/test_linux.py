@@ -190,7 +190,8 @@ class ServiceTest(unittest.TestCase):
 
     def test_a_bridge_already_running_stops_before_the_service_starts(self):
         running = [True, True, False]
-        with mock.patch.object(installation, "_supervisor_running", side_effect=lambda _: running.pop(0)):
+        with mock.patch.object(installation, "_supervisor_running", side_effect=lambda _: running.pop(0)), \
+                mock.patch.object(installation.time, "sleep"):
             installation.install_startup(self.workspace)
         self.stop.assert_called_once_with(self.workspace.state / "supervisor.stop", "0123456789abcdef")
         self.assertEqual((running, self.actions()), ([], ["daemon-reload", "enable", "restart"]))

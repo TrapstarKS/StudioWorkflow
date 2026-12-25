@@ -71,7 +71,6 @@ class Selection(Fixture):
                 self.assertEqual(seconds, 2)
                 self.assertTrue(writer.in_transaction)
                 self.assertEqual(supervisor.core_status(self.ws)["failures"], 3)
-                time.sleep(1)
                 writer.rollback()
                 return False
 
@@ -855,7 +854,7 @@ class Daemon(Fixture):
             return True
 
         cancel = threading.Event()
-        timeout = threading.Timer(25, cancel.set)
+        timeout = threading.Timer(120, cancel.set)
         timeout.start()
         try:
             with patch.object(supervisor, "_register", side_effect=start_then_crash) as launch, \

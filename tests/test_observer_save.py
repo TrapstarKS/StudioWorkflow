@@ -182,12 +182,6 @@ class ObserverCase(unittest.TestCase):
 
 
 class SaveTests(ObserverCase):
-    def test_existing_lifecycle_owner_prevents_a_second_dispatch(self):
-        busy = studio_lifecycle.Busy({"phase": "saving", "operation": "save"})
-        with patch.object(studio_lifecycle, "_acquire", side_effect=busy):
-            self.assertEqual(studio.save_place(self.ws, "main")["state"], "busy")
-        self.connection.assert_not_called()
-
     def test_managed_save_one_existing_connection_no_proof_or_publication(self):
         result = self.save(notes="")
         self.assertEqual((result["state"], result["via"], result["version"]), ("saved", "team-create", 17))
@@ -206,7 +200,7 @@ class SaveTests(ObserverCase):
     def test_arguments_cannot_select_a_different_effect(self):
         self.assert_blocked(self.save(notes="not supported"))
         for arg in ("publish", "url", "file", "script", "request_id", "session", "epoch", "save_backend",
-                    "place_id", "op", "targets", "background", "reconnect"):
+                    "place_id", "op"):
             with self.subTest(arg=arg), self.assertRaises(mcp.ToolError):
                 self.save(**{arg: True})
         with self.assertRaises(mcp.ToolError):

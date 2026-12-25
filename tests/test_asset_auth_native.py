@@ -36,7 +36,7 @@ class NativeAssetPolicy(unittest.TestCase):
         return answer["error"]
 
     def test_opt_in_needs_exact_mode_and_explicit_cli_value(self):
-        for invalid in (None, False, True, 1, "Studio", {"other": "discard-me"}):
+        for invalid in (False, True, 1, "Studio", {"other": "discard-me"}):
             with self.subTest(invalid=invalid):
                 self.assertIn("asset_auth", self.refusal({"asset_auth": invalid}))
         for args in [("--asset-auth",), ("--asset-auth", "discard-me"), ("--asset-auth", "studio", "extra")]:

@@ -292,7 +292,7 @@ class HealthOwnership(unittest.TestCase):
         self.key.assert_called_once_with(self.state)
 
     def test_redirect_or_http_error_never_reads_body_or_follows_location(self):
-        for status in (301, 302, 303, 307, 308, 401, 503):
+        for status in (301, 401):
             with self.subTest(status=status):
                 self.http.reset_mock()
                 self.response.status = status

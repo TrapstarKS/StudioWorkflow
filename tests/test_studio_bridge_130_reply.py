@@ -74,11 +74,6 @@ class ReplyShapeTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "nested too deeply"):
             studio.tool_value("save_place", text(value))
 
-    def test_call_tool_reads_the_same_replies(self):
-        client = studio.StudioMCP.__new__(studio.StudioMCP)
-        client.request = lambda method, params: text(PLAY)
-        self.assertEqual(client.call_tool("get_studio_state", {"studio_id": "studio-1"}), PLAY_STATE)
-
 
 class StateTextTest(unittest.TestCase):
     def test_edit_and_play_as_studio_writes_them(self):

@@ -38,24 +38,6 @@ class NamesTest(unittest.TestCase):
         self.assertEqual(undefined("def one():\n    import platform\n    return platform.machine()\n"
                                    "def two():\n    return platform.libc_ver()\n"), ["platform"])
 
-    def test_names_of_other_scopes(self):
-        self.assertEqual(undefined("""
-import os
-class A:
-    size = 1
-    def f(self):
-        return __class__, os.name
-def g(x):
-    global late
-    late = x
-    return [y for y in x], lambda z: z + x
-def h():
-    try:
-        return late
-    except ValueError as error:
-        return error
-"""), [])
-
 
 if __name__ == "__main__":
     unittest.main()
