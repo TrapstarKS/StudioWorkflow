@@ -133,7 +133,7 @@ def different(compared):
     counts = {key: compared[key] for key in ("differing_count", "local_only_count", "missing_local_count") if compared.get(key)}
     lists = {key: compared[key] for key in ("differing", "local_only", "missing_local") if compared.get(key)}
     observed = compared.get("state") == "ready" and (compared.get("inventory") or {}).get("state") == "current"
-    kind = "play" if compared.get("state") == "play" else "not_in_place" if observed else "offline"
+    kind = {"play": "play", "refreshing": "pending"}.get(compared.get("state"), "not_in_place" if observed else "offline")
     return {"verdict": "pending" if kind == "play" else kind, "in_place": compared.get("matching"), **counts, **lists,
             "next": NEXT[kind]}
 

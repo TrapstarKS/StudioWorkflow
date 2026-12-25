@@ -122,7 +122,9 @@ class InPlaceTests(FinishCase):
         result = self.finish(self.desk(whole=ahead), paths=None)
         self.assertEqual((result["ok"], result["verdict"], result["local_only"]), (False, "not_in_place", ["New.luau"]))
         self.assertNotIn("differing_count", result)
-        self.assertEqual(self.finish(self.desk(whole={**WHOLE, "inventory": STALE}), paths=None)["verdict"], "offline")
+        for state, verdict in (("offline", "offline"), ("refreshing", "pending"), ("play", "pending")):
+            report = {**WHOLE, "state": state, "in_sync": False, "inventory": STALE}
+            self.assertEqual(self.finish(self.desk(whole=report), paths=None)["verdict"], verdict)
 
 
 class SaveTests(FinishCase):
