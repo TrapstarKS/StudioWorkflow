@@ -135,9 +135,11 @@ fn plain(value: Value) -> Vec<Value> {
 }
 
 fn short(value: f64) -> String {
-    let narrow = value as f32;
-    // a whole number keeps all its digits: the shortest f32 text of 100000008 is 100000010
-    if f64::from(narrow) == value && value.fract() != 0.0 { narrow.to_string() } else { value.to_string() }
+    let (narrow, whole) = (value as f32, value.to_string());
+    // A property of 0.1 is 0.10000000149011612 as an f64. A number that the script wrote itself, such as 200000.125,
+    // can also be an exact f32, and then its shorter f32 text would be another number.
+    let digits = whole.trim_start_matches(['-', '0', '.']).bytes().filter(u8::is_ascii_digit).count();
+    if digits > 15 && f64::from(narrow) == value { narrow.to_string() } else { whole }
 }
 
 impl<'a> Script<'a> {
@@ -530,19 +532,30 @@ impl<'a> Script<'a> {
                         Value::LightUserData(key) => self.path(id_of(*key)),
                         key => key.to_string()?,
                     };
-                    fields.insert(key, value);
+                    keep(&mut fields, key, value);
                 }
                 if fields.is_empty() {
                     return Ok(serde_json::Value::Array(list));
                 }
                 for (index, value) in list.into_iter().enumerate() {
-                    fields.insert((index + 1).to_string(), value);
+                    keep(&mut fields, (index + 1).to_string(), value);
                 }
                 serde_json::Value::Object(fields)
             }
             other => json!(format!("<{}>", other.type_name())),
         })
     }
+}
+
+/// Two keys can have one text: instances with the same path, or 1 and "1". The later ones get #2, #3 and so on.
+fn keep(fields: &mut Map<String, serde_json::Value>, key: String, value: serde_json::Value) {
+    let mut free = key.clone();
+    let mut number = 1;
+    while fields.contains_key(&free) {
+        number += 1;
+        free = format!("{key}#{number}");
+    }
+    fields.insert(free, value);
 }
 
 fn from_json(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
@@ -589,7 +602,12 @@ fn message(error: &Error) -> String {
 }
 
 fn same_file(asked: &str, file: &str) -> bool {
-    asked == file || std::fs::canonicalize(asked).ok().is_some_and(|asked| Some(asked) == std::fs::canonicalize(file).ok())
+    // By the text alone: looking at a path can reach another computer, and wait for it past the limit of the script.
+    let full = |path: &str| std::path::absolute(path).ok().map(|path| {
+        let text = path.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) { text.to_lowercase() } else { text }
+    });
+    asked == file || full(asked).is_some_and(|asked| Some(asked) == full(file))
 }
 
 pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value {
@@ -916,6 +934,26 @@ mod tests {
         assert_eq!(value("return place:Query{class='BasePart', under='Workspace.Sword'}, #workspace.Sword:Query{}"), json!([["Workspace.Sword.Handle"], 2]));
         assert!(problem("place:Query{classs='Part'}").contains("Query takes class, name, tag and under, not classs"));
         assert!(problem("place:Query{under='Workspace.Nope'}").contains("\"Nope\" under Workspace"));
+    }
+
+    #[test]
+    fn a_returned_value_loses_neither_digits_nor_keys() {
+        assert_eq!(value("return {200000.125, 1234567.125, 8193.75, 100000008, 2^-20, 0.1, -0.5}"),
+            json!([200000.125, 1234567.125, 8193.75, 100000008, 9.5367431640625e-7, 0.1, -0.5]));
+        assert_eq!(value("return workspace.Sword.Handle.Transparency"), json!(0.3));
+        let kept = value("local found = {} for _, d in place:GetDescendants() do found[d] = d.ClassName end return found");
+        let count = value("return #place:GetDescendants()");
+        assert_eq!(json!(kept.as_object().unwrap().len()), count, "{kept}");
+        assert_eq!(value("return {[1] = 'a', ['1'] = 'b', x = 1}").as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_path_is_compared_without_looking_at_the_disk() {
+        let started = Instant::now();
+        assert!(!same_file("\\\\192.0.2.1\\share\\map.rbxl", "map.rbxl") && !same_file("", "map.rbxl"));
+        assert!(started.elapsed().as_millis() < 500);
+        assert!(same_file("./map.rbxl", "map.rbxl") && same_file("map.rbxl", "map.rbxl"));
+        assert_eq!(same_file("MAP.rbxl", "map.rbxl"), cfg!(windows));
     }
 
     #[test]
