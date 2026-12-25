@@ -311,6 +311,21 @@ class SaveTests(FinishCase):
         self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
         self.assertNotIn("studio-save", game.commands)
 
+    def test_a_file_saved_again_while_the_sync_settles_is_neither_waited_for_nor_saved(self):
+        for arguments in ({}, {"paths": None}):
+            with self.subTest(arguments=arguments):
+                game, asked = self.desk(), []
+
+                def health():  # the bridge starts to send a text that nobody compiled
+                    asked.append(self.write("B.luau", f"return return {len(asked)}\n"))
+                    return {"status": {"lobby": {"sync_pending": 1}}}
+
+                game.bridge_health = health
+                result = self.save(game, **arguments)
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+                self.assertEqual((result["next"], len(asked)), (finish.CHANGED, 1))
+                self.assertNotIn("studio-save", game.commands)
+
     def test_a_lost_team_create_answer_always_names_what_settles_it(self):
         lost = observer_save.answer("lobby", {"via": observer_save.VIA})
         for paths, holds, verdict in ((None, True, "save_unknown"), (["A.luau"], True, "content_saved"),

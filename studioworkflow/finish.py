@@ -68,12 +68,17 @@ def finish(core, game, a, place, paths, saving):
         seconds = min(seconds, core.CALL_SECONDS - (SAVE_MARGIN if saving else 0))
     report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0)
     delivered, checked = report.pop("delivered", paths), report.pop("checked_files", None)
+
+    def edited():
+        """Whether a file has another text now than the one that was compiled and seen in the place."""
+        return bool(checked) and checked[1] != stamps(core, *checked[0], checked[2])
+
     if saving and report["ok"] and "syntax" in report:
         report = {**report, "ok": False, "save": "not_asked",
                   "next": "The place holds these files, but nothing compiled them, so nothing was saved: syntax_note says why."}
     elif saving:
-        report = save(core, game, a, place, delivered, report) if report["ok"] else {**report, "save": "not_asked"}
-        if report["ok"] and checked and checked[1] != stamps(core, *checked[0], checked[2]):
+        report = save(core, game, a, place, delivered, report, edited) if report["ok"] else {**report, "save": "not_asked"}
+        if report["ok"] and edited():
             first = f"{SETTLE} " if report["next"].startswith(SETTLE) else NEVER_AGAIN
             report.update(ok=False, verdict="saved_newer_text", next=first + "A file changed during the save, so this "
                           "version can hold a text that nobody compiled. Call finish again with the same paths, without save.")
@@ -215,23 +220,26 @@ def receipt_confirmed(receipt, place):
             and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
 
 
-def settled(core, game, place):
-    """A save asked before the bridge closed its rows would be refused as sync_pending. The save itself still checks."""
+def settled(core, game, place, edited):
+    """A save asked before the bridge closed its rows would be refused as sync_pending. The save itself still checks.
+    A newer text of these files is not waited for: nothing compiled it."""
     until = time.monotonic() + SYNC_SETTLES
     while time.monotonic() < until and not core.CALLS.gave_up():
         try:
             row = ((game.bridge_health() or {}).get("status") or {}).get(place) or {}
         except (core.ToolError, *SKIPPED):
             return
-        if type(row.get("sync_pending")) is not int or not row["sync_pending"]:
+        if type(row.get("sync_pending")) is not int or not row["sync_pending"] or edited():
             return
         time.sleep(0.1)
 
 
-def save(core, game, a, place, paths, report):
+def save(core, game, a, place, paths, report, edited):
     """One request, whatever it answers. After it only the saved version is read."""
     phase("settling")
-    settled(core, game, place)
+    settled(core, game, place, edited)
+    if edited():
+        return {**report, "ok": False, "verdict": "pending", "save": "not_asked", "next": CHANGED}
     if core.CALLS.gave_up():
         return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "next": "The call was cancelled before the save."}
     phase("saving")
