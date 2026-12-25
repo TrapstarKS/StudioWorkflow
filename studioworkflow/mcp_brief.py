@@ -6,7 +6,8 @@ from __future__ import annotations
 
 SHOWN_ENUM = 40
 SHOWN_TEXT = 160
-PRODUCT_FIELDS = ("productId", "gamePassId", "name", "isForSale", "priceInformation", "isManagedPricingEnabled")
+PRODUCT_FIELDS = ("productId", "gamePassId", "name", "isForSale", "priceInformation", "isManagedPricingEnabled",
+                  "iconImageAssetId", "iconAssetId")
 STATUS_EXTRAS = ("versions", "supervisor", "binaries", "encoder", "startup")
 
 
@@ -101,7 +102,7 @@ def products(value, arguments):
         rows = value.get(name)
         if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
             return {**value, name: [product(row) for row in rows],
-                    "note": "Short rows. action=get with an id, or full=true, has the description, image and dates."}
+                    "note": "Short rows. action=get with an id, or full=true, has the description and dates."}
     return value
 
 

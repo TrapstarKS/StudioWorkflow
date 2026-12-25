@@ -205,9 +205,10 @@ class ListedAnswerTests(unittest.TestCase):
         value = {"developerProducts": [row] * 40, "nextPageToken": "next"}
         short = self.answer("developer_products", value)
         self.assertEqual(short["developerProducts"][0], {"productId": 5, "name": "Crate", "isForSale": True,
-                                                         "priceInformation": {"defaultPriceInRobux": 39}})
+                                                         "priceInformation": {"defaultPriceInRobux": 39},
+                                                         "iconImageAssetId": 8})
         self.assertEqual((len(short["developerProducts"]), short["nextPageToken"]), (40, "next"))
-        self.assertLess(size(short) * 3, size(value))
+        self.assertLess(size(short) * 2, size(value))
         self.assertEqual(self.answer("developer_products", value, full=True), value)
         self.assertEqual(self.answer("developer_products", row, action="get", id="5"), row)
         changed = {"updated": True, "current": row}
@@ -226,6 +227,13 @@ class ListedAnswerTests(unittest.TestCase):
         self.assertEqual(folder["items"], [{"name": "Door", "class": "Part"},
                                            {"name": "Door", "class": "Part", "path": "Workspace.Map.Door~2", "children": 3}])
         self.assertEqual(self.answer("explorer", tree, full=True), tree)
+
+    def test_the_note_of_a_sent_edit_is_short(self):
+        # It comes with every edit of a session.
+        note = mcp.DELIVERY_NOTES["sent"]
+        self.assertLess(len(note), 260)
+        for said in ("no failure", "Read it back", "do not repeat the call", "studio action=saved"):
+            self.assertIn(said, note)
 
     def test_a_shape_that_nobody_expects_passes_through(self):
         for name in mcp_brief.SHORT:

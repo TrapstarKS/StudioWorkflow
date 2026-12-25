@@ -9,8 +9,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from . import tool_texts
-
 
 LIST = "STUDIOWORKFLOW_TOOLS"  # environment, so that the worker process gets it too
 DESCRIPTION_LIMIT = 300
@@ -189,6 +187,7 @@ def spelled(name, action):
 
 
 def help_text(tools, arguments):
+    from . import tool_texts  # the process that only relays reads this module too
     topic = arguments.get("topic") if isinstance(arguments, dict) else None
     if topic is not None and not isinstance(topic, str):
         raise ValueError("topic must be text")

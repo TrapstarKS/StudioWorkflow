@@ -2835,10 +2835,9 @@ def tool_find_instances(game, a):
 DELIVERY_FIELDS = ("ok", "delivery", "local_ok", "server_confirmed", "save_confirmed", "warnings", "not_replicated",
                    "unverified_properties")
 DELIVERY_NOTES = {
-    "sent": ("delivery.status sent: the whole edit was made in this observer's copy and sent, with nothing left out. "
-             "ok stays false only because Team Create acknowledges no instance change, so it is no failure. Read it "
-             "back (get_instance or explorer) before relying on it and do not repeat the call: delivery.retry_safe "
-             "is false. Whether a saved version holds it is a separate question (studio action=saved)."),
+    "sent": ("The whole edit was sent, so this is no failure: ok stays false because Team Create acknowledges no instance "
+             "change. Read it back before relying on it and do not repeat the call. studio action=saved says whether a "
+             "saved version holds it."),
     "partial": ("Part of this edit did not reach the place: warnings, not_replicated and scripts say what. Read the "
                 "instance back before any retry, since repeating the call would apply the rest twice."),
     "failed": "This call changed nothing in the place: error or warnings say why.",
@@ -5170,15 +5169,14 @@ TOOLS = {
     "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are in the live place or "
                                       "rejected for a conflict. Pass every saved file in paths, in one call. Without "
                                       "paths it takes what changes lists (nothing_pending=true: no file was "
-                                      "compared). Only in_sync and applied mean the place has the file. A saved "
-                                      "version is another question: studio action=saved. The rest is not in the "
-                                      "place, and all_synced is false: pending, offline, busy (call again after "
+                                      "compared). Only in_sync and applied mean the place has the file. all_synced "
+                                      "is false with any other state: pending, offline, busy (call again after "
                                       "retry_after), blocked (next settles it), unverified, not_found, unknown, and "
                                       "what a save never sends: local_only (a new file: apply create=true), unbased, "
-                                      "deleted_in_studio, place_ahead. During Play it returns at once with "
-                                      "blocked_by=play: edits go after Play. check_syntax=true also compiles the "
-                                      "files. offline_wait waits for a sync that dropped for a moment. It never "
-                                      "reconnects or takes over anything.",
+                                      "deleted_in_studio, place_ahead. A saved version is another question: studio "
+                                      "action=saved. During Play it returns at once with blocked_by=play: edits go "
+                                      "after Play. check_syntax=true also compiles the files. offline_wait waits for "
+                                      "a sync that dropped for a moment. It never reconnects or takes over anything.",
                     {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                 "description": "every saved file"},
                      "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
@@ -5306,21 +5304,21 @@ TOOLS = {
                                   "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
                   {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
     "play_test": (tool_play_test, "Headless Play without Studio. Put every check and camera angle in the steps of "
-                                  'one run. WORLD: file (local .rbxl or .rbxlx), source="saved" (last saved to '
-                                  'Roblox, works while Studio has the place open), "last" (last live export) or live '
-                                  "(default, needs connect). Isolated: local DataStores, never saves or publishes. "
-                                  "WITHOUT STEPS it plays seconds at real speed; probe (Luau) starts with it and its "
-                                  "return ENDS the run. WITH STEPS (or mode, watch, until, device, players, perf) it "
-                                  "acts as the player, faster than real time, up to the first step that fails, then "
-                                  'runs probe. One action per step: {"click": button text/name/path} {"click_3d": '
-                                  'Workspace path} {"prompt": ActionText/name} {"fire": remote, "args": [..]} '
-                                  '{"key": "E", "hold": s} {"action": bound action} {"text": "..", "into": TextBox} '
-                                  '{"wait": s | Luau condition} {"run": Luau} {"layout": true} {"capture": ..}. '
-                                  "Options: times, every (s), expect (Luau condition), timeout (default 5 s, waited "
-                                  "in full for a missing target), on, optional, as. Luau sees player, gui, "
-                                  'character, and p1..pN with players. PICTURES: {"capture":true} or '
-                                  '{"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to 100 a run, with one '
-                                  "player and no allow_http, profile or seeds. "
+                                  'one run. WORLD: file (local place), source="saved" (last saved to Roblox, works '
+                                  'while Studio has the place open), "last" (last live export) or live (default, '
+                                  "needs connect). Isolated: local DataStores, HTTP off unless allow_http, never "
+                                  "saves or publishes. WITHOUT STEPS it plays seconds at real speed; probe (Luau) "
+                                  "starts with it and its return ENDS the run. WITH STEPS (or mode, watch, until, "
+                                  "device, players, perf) it acts as the player, faster than real time, up to the "
+                                  'first step that fails, then runs probe. One action per step: {"click": button '
+                                  'text/name/path} {"click_3d": Workspace path} {"prompt": ActionText/name} {"fire": '
+                                  'remote, "args": [..]} {"key": "E", "hold": s} {"action": bound action} {"text": '
+                                  '"..", "into": TextBox} {"wait": s | Luau condition} {"run": Luau} {"layout": '
+                                  'true} {"capture": ..}. Options: times, every (s), expect (Luau condition), '
+                                  "timeout (default 5 s, waited in full for a missing target), on, optional, as. "
+                                  "Luau sees player, gui, character, and p1..pN with players. PICTURES: "
+                                  '{"capture":true} or {"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to '
+                                  "100 a run, with one player and no allow_http, profile or seeds. "
                                   '{"capture":{"video":true,"fps":60,"duration":21.6}} gives an MP4, up to 1800 '
                                   "frames and 30 s a run. Private assets need asset_auth. replication: server and "
                                   "client worlds of a disposable local fixture, with file and steps. After wait s it "
@@ -5419,7 +5417,7 @@ TOOLS = {
                    {**PLACE, "script": S, "file": S, "version": N, "timeout": N, "wait": N, "task": S}),
     "game_passes": (monetization("game-passes"), "Game passes via Open Cloud: list, get, create, update (name, "
                                                  "description, price, isForSale, image file). list answers ID, name, "
-                                                 "price and sale state; get or full=true everything.",
+                                                 "price, icon and sale state; get or full=true everything.",
                     {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                      "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "isTrialEnabled": B,
                      "image": S, "for_sale": B, "page_token": S, "full": B}),

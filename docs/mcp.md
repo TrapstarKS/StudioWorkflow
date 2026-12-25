@@ -64,7 +64,7 @@ These answers leave out what does not change the next call. `full: true` returns
 | `verify_sync` | Empty lists (their counts stay), the notes when there is nothing to settle, and the groups of same-named siblings outside active code, which `ambiguous_by_category` counts |
 | `explorer` | `children` when it is 0, and `path` when it is the parent's path plus `.name`. A path with an ordinal such as `Door~2` is always there |
 | `studio_tools` | With `tool`: `title`, annotations that report nothing destructive, and enums of more than 40 names. Without it, each description after its first sentences |
-| `developer_products`, `game_passes` | In `list`: description, image, universe and dates. `get`, `create` and `update` answer everything |
+| `developer_products`, `game_passes` | In `list`: description, universe and dates. `get`, `create` and `update` answer everything |
 
 A program that reads these answers should send `full: true` or `mode: "full"` over MCP. The command line (`call`, `verify`) always prints everything.
 
