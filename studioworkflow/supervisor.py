@@ -156,7 +156,7 @@ def _force_windows(child, log):
                 helper_error = "taskkill startup timed out"
                 return
             subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=TASKKILL_TIMEOUT, check=True)
         except (OSError, subprocess.SubprocessError) as error:
             helper_error = f"taskkill failed ({error})"
@@ -388,7 +388,7 @@ def _run_python(workspace, *, stopped=None):
                 try:
                     child = subprocess.Popen(command, cwd=workspace.root,
                                              env={**module_environment(), SUPERVISOR_PID: str(os.getpid())},
-                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              start_new_session=os.name != "nt", creationflags=creation_flags)
                 except OSError as error:
                     failures += 1

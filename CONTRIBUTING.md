@@ -75,6 +75,7 @@ A few things that are easy to break:
 
 - `serve()` calls `Workspace.pool_connections()` to reuse idle SQLite connections. A pooled workspace keeps the index and its WAL open, so call `close()` before deleting it, and fetch rows inside the `connect()` block.
 - The client waits for two Python starts before its first answer. `mcp.py` without `--worker` only relays, and leaves before the other imports. Import what a single tool uses inside that tool. `tests/test_mcp_start.py` lists the modules that must stay out.
+- A program started with its output redirected also gets an input, `stdin=subprocess.DEVNULL` or a pipe. The MCP server always has a read pending on its own, and on Windows a program that inherits it hangs until the client writes, whatever the `timeout`. `tests/test_child_input.py` lists the ones that forget.
 - A save waits for the maintenance thread. Its scan looks only at files that changed and at places with a live session, and the bridge never creates a thread for one request: with every core busy that alone can take a second.
 - That thread also runs once a second with nothing to do. Any query in it needs an index (each `operations` row holds two whole sources, and `events` is never pruned) and any comparison of the file lists must end at identity.
 - The first inventory of a session can show a text older than the last edit Studio took: it left without saving the place. `_edit_never_saved` tells that from a change made in Studio, and only then does the file keep its text.

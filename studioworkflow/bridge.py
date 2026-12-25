@@ -541,7 +541,7 @@ def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
             path.write_text(content, encoding="utf-8", newline="")
         process = subprocess.run(
             ["git", "merge-file", "-p", "-L", "local", "-L", "baseline", "-L", "Studio",
-             *(str(path) for path in paths)], capture_output=True, timeout=10,
+             *(str(path) for path in paths)], stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
         )
     if process.returncode == 0:
         return {"action": "merge", "content": process.stdout.decode("utf-8")}
@@ -4042,7 +4042,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             def git(*arguments, check=True):
                 return subprocess.run(["git", "-c", f"core.hooksPath={hooks.as_posix()}", "-c", "core.autocrlf=false",
                                        "-c", f"core.attributesFile={attributes.as_posix()}", *arguments],
-                                      cwd=repository, capture_output=True, text=True, check=check, timeout=55)
+                                      cwd=repository, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                      check=check, timeout=55)
 
             if not (repository / ".git").exists():
                 git("init", "-q")

@@ -550,7 +550,8 @@ def refusal(folder, release):
 
 def translated():
     """An Intel Python on Apple Silicon."""
-    answer = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"], capture_output=True)
+    answer = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"], stdin=subprocess.DEVNULL,
+                            capture_output=True)
     return answer.stdout.strip() == b"1"
 
 

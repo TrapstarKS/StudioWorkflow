@@ -328,7 +328,7 @@ def apply_sources(workspace, rbxm, package, sources, output=None):
     try:
         script = Path(__file__).with_name("package_apply.luau")
         completed = subprocess.run([find_lune(workspace), "run", str(script), str(rbxm), prefix, str(sources_file), str(output or "")],
-                                   capture_output=True, text=True, timeout=300)
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
     finally:
         sources_file.unlink(missing_ok=True)
     if completed.returncode != 0:
