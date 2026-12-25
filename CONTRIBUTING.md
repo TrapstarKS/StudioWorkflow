@@ -65,7 +65,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |
 | `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
-| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 8 KB and names the pages. A new page also goes in `pyproject.toml`. They ship inside the package |
+| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 7,000 characters, has the whole way of each common task and names the pages for the rest. A rule is written in one place only. `tests/test_skill_text.py` checks sizes, names and the safety rules. A new page also goes in `pyproject.toml`. They ship inside the package |
 | `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io |
 | `tc/` | Rust crate with the Team Create observer and `play_test`. Needs the private engine |
 | `tests/` | `unittest` suites, plus two Luau fixtures for the plugin |
@@ -176,7 +176,7 @@ The regression tests cover concurrent edits, lost acknowledgments, stale session
 - No new runtime dependency in the Python package.
 - Actions that touch live players, spend Robux or publish stay behind `--confirm` or `confirm: true`, with a dry run as the default.
 - Comments say what the code cannot: a Roblox or OS quirk, an invariant, a unit, a hazard. One line when possible.
-- When behavior changes, update the README, affected pages under `docs/` and `studioworkflow/skill/SKILL.md` together. Only that single skill file is copied into game folders. Keep it self-contained. Review `studioworkflow/claude/setup.md` for setup changes.
+- When behavior changes, update the README, affected pages under `docs/` and `studioworkflow/skill/SKILL.md` together. Most agents read only the server instructions in `mcp.py` and `mcp_tools.py` (up to 1,900 characters, Claude Code cuts them at 2 KB), so a rule that everybody needs goes there too. Review `studioworkflow/claude/setup.md` for setup changes.
 - Commit subjects are `area: what is true now`, for example `bridge: a refused request has its body read before the 401`.
 
 ## Release checks
