@@ -4,6 +4,7 @@ it keeps the whole time."""
 
 import http.client
 import urllib.request
+from urllib.parse import urlsplit
 
 
 CONNECT_SECONDS = 6  # covers the second connection packet, which leaves after 1 to 3 s
@@ -33,6 +34,16 @@ class _Handler(urllib.request.HTTPSHandler):
         return self.do_open(connection, request, context=self.tls)
 
 
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Only a read follows a redirect, and only on its own host. urllib sends the key of the request along to any other
+    one, and asks for the new address of a write with a GET, whose answer then passes for that of the write."""
+
+    def redirect_request(self, request, source, code, message, headers, url):
+        if request.get_method() != "GET" or urlsplit(url)[:2] != urlsplit(request.full_url)[:2]:
+            return None  # the redirect itself is the answer, an HTTPError
+        return super().redirect_request(request, source, code, message, headers, url)
+
+
 def urlopen(request, *, timeout, context=None):
     """urllib's urlopen, with the same errors."""
-    return urllib.request.build_opener(_Handler(context)).open(request, timeout=timeout)
+    return urllib.request.build_opener(_Handler(context), _Redirects).open(request, timeout=timeout)

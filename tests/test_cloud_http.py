@@ -2,8 +2,10 @@ import contextlib
 import io
 import json
 import socket
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError, URLError
@@ -145,6 +147,60 @@ class SafeRepeats(unittest.TestCase):
         limits = []
         self.open_cloud("POST", slow(40, refused(429), refused(429), refused(500)))
         self.assertEqual(limits, [60, 60, 60])  # a request that was turned away starts over with the whole time
+
+
+class Redirects(unittest.TestCase):
+    """Two real servers: the second one stands for a host that the key was not written for."""
+    def setUp(self):
+        self.seen = seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append((self.command, self.path, self.headers.get("x-api-key")))
+                target = self.server.targets.get(self.path)
+                self.send_response(302 if target else 200)
+                if target:
+                    self.send_header("Location", target)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = do_POST = do_PATCH = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.servers = [HTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+        for server in self.servers:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        mine, other = (f"http://127.0.0.1:{server.server_port}" for server in self.servers)
+        self.servers[0].targets = {"/away": f"{other}/stolen", "/moved": f"{mine}/new"}
+        self.servers[1].targets = {}
+        self.enterContext(mock.patch.object(opencloud, "BASE", mine))
+        self.enterContext(mock.patch.object(opencloud, "tls_context", return_value=None))
+        self.cloud = object.__new__(opencloud.OpenCloud)
+        self.cloud.key = "key"
+
+    def test_the_key_never_reaches_another_host(self):
+        with self.assertRaisesRegex(opencloud.CloudError, "returned 302"):
+            self.cloud.call("GET", "/away")
+        self.assertEqual(self.seen, [("GET", "/away", "key")])
+        self.assertEqual(self.cloud.call("GET", "/moved"), {})
+        self.assertEqual(self.seen[1:], [("GET", "/moved", "key"), ("GET", "/new", "key")])
+
+    def test_a_redirected_write_is_never_taken_for_done(self):
+        for method in ("POST", "PATCH"):
+            for path in ("/away", "/moved"):
+                self.seen.clear()
+                with self.subTest(method=method, path=path), \
+                        self.assertRaisesRegex(opencloud.CloudError, "302.*read it back before sending it again"):
+                    self.cloud.call(method, path, body={})
+                self.assertEqual(self.seen, [(method, path, "key")])
 
 
 if __name__ == "__main__":
