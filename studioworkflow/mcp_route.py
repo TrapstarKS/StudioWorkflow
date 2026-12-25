@@ -80,8 +80,19 @@ def whole(value, default, low, high):
 
 
 def studio_code(operation, fields, place_id):
-    request = {key: value for key, value in fields.items() if value is not None}
+    request = studio_fields(operation, fields)
     request.update(op=operation, place_id=str(place_id), writes=operation in ("set", "create", "delete"))
+    # A JSON string is a valid Luau string once the inner text has no raw control character.
+    text = json.dumps(json.dumps(request, ensure_ascii=False, allow_nan=False), ensure_ascii=False)
+    return f"local REQUEST = {text}\n{SCRIPT.read_text(encoding='utf-8')}"
+
+
+def studio_fields(operation, fields):
+    if "paths" in fields:
+        fields = {"batch": [{"path": path, "properties": fields.get("properties")} for path in fields["paths"]]}
+    if "batch" in fields:
+        return {"batch": [studio_fields(operation, item) for item in fields["batch"]], "reply_chars": REPLY_CHARS}
+    request = {key: value for key, value in fields.items() if value is not None}
     if operation == "tree":
         request.update(depth=whole(fields.get("depth"), 1, 1, 6), limit=whole(fields.get("limit"), 200, 1, 2000))
     elif operation == "find":
@@ -93,9 +104,7 @@ def studio_code(operation, fields, place_id):
             raise ValueError("properties must be an object")
         values, cleared, attributes = without_nulls(fields.get("properties"))
         request.update(properties=values, cleared=cleared, cleared_attributes=attributes)
-    # A JSON string is a valid Luau string once the inner text has no raw control character.
-    text = json.dumps(json.dumps(request, ensure_ascii=False, allow_nan=False), ensure_ascii=False)
-    return f"local REQUEST = {text}\n{SCRIPT.read_text(encoding='utf-8')}"
+    return request
 
 
 def guarded_code(code, place_id):
@@ -149,6 +158,8 @@ def settle_seconds(view):
 READ_SECONDS = 10  # a busy Studio gives way to the saved copy after this
 BUSY_SECONDS = 6  # a busy observer gives way after this
 BUSY_PAUSE = 0.2
+BATCH_SECONDS = 20  # nothing more of a call with several instances starts after this: clients give up after a minute
+REPLY_CHARS = 50_000  # of those instances in one answer, which is cut a little above it
 OTHER_PLACE = "this Studio window has place"  # how studio_instances.luau begins that refusal
 
 
@@ -169,6 +180,11 @@ def refused_by_observer(error):
             and NOT_STARTED not in str(error).casefold())
 
 
+def reason(error):
+    """What the observer said of one instance, without how long it took."""
+    return re.sub(r" Observer elapsed: \d+ ms$", "", short(error))
+
+
 def ask_observer(host, game, place, operation, fields):
     """One read. A busy observer that started nothing is asked again for a while."""
     until = time.monotonic() + BUSY_SECONDS
@@ -182,10 +198,45 @@ def ask_observer(host, game, place, operation, fields):
         time.sleep(BUSY_PAUSE)
 
 
+def several(fields, ask, refusal):
+    """One read for each of `paths`, in their order. refusal(error) is its text, or None to end the whole read."""
+    items, size, until = [], 0, time.monotonic() + BATCH_SECONDS
+    for path in fields["paths"]:
+        if items and time.monotonic() >= until:
+            break
+        try:
+            item = ask({"path": path, "properties": fields.get("properties")})
+        except Exception as error:
+            said = refusal(error)
+            if said is None:
+                raise
+            item = {"path": path, "error": said}
+        size += len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+        if items and size > REPLY_CHARS:
+            break
+        items.append(item)
+    return listed(items, fields["paths"])
+
+
+def listed(items, paths):
+    left = paths[len(items):]
+    return {"results": items, **({"not_read": left, "note": "The answer was full or late. Ask for not_read in another "
+                                  "call, with fewer properties if one instance is large."} if left else {})}
+
+
 def read(host, game, place, operation, fields):
     """Every source only reads, so one that ends in the middle gives way to the next."""
+    def observer(fields):
+        if host.CALLS.gave_up():
+            raise host.ToolError("cancelled")
+        return ask_observer(host, game, place, operation, fields)
+
     try:
-        return stamped(ask_observer(host, game, place, operation, fields), OBSERVER, 0)
+        if "paths" in fields:
+            answer = several(fields, observer, lambda error: reason(error) if refused_by_observer(error) else None)
+        else:
+            answer = observer(fields)
+        return stamped(answer, OBSERVER, 0)
     except host.ToolError as error:
         if refused_by_observer(error) or not isinstance(game, host.Game) or host.CALLS.gave_up():
             raise
@@ -227,6 +278,12 @@ def read(host, game, place, operation, fields):
 
 def filled(result, operation, fields):
     """The observer's shape: an object for no properties, and null for a name the instance does not have."""
+    if "paths" in fields:
+        if not isinstance(result.get("results"), list) or not result["results"]:
+            raise ValueError("Studio's answer did not have the results")
+        return listed([filled(entry["result"], operation, {}) if entry["ok"] else
+                       {"path": path, "error": str(entry.get("error"))[:300]}
+                       for path, entry in zip(fields["paths"], result["results"])], fields["paths"])
     if operation == "get":
         properties = result.get("properties") if isinstance(result.get("properties"), dict) else {}
         missing = result.pop("missing", None) or []
@@ -398,6 +455,9 @@ def ask_file(query):
 
 
 def query_saved(file, operation, fields):
+    if "paths" in fields:
+        return several(fields, lambda one: query_saved(file, operation, one),
+                       lambda error: str(error) if isinstance(error, Answered) else None)
     asked = fields.get("class")
     classes = BASES.get(asked, (asked,)) if asked else None
     exact = {"note": CLASS_NOTE} if asked and asked not in BASES else {}  # told only when nothing matched
@@ -474,6 +534,11 @@ def write(host, game, place, operation, fields):
         if not isinstance(game, host.Game) or operation not in ("set", "create", "delete", "run"):
             raise
         absent = error
+    return write_studio(host, game, place, operation, fields, absent)
+
+
+def write_studio(host, game, place, operation, fields, absent):
+    """The edit goes to the open Studio, because `absent` says that no observer has the place."""
     if operation == "run" and fields.get("read_only"):
         raise host.ToolError(f"{absent} read_only needs the observer's scratch copy, which Studio does not have. "
                              f"{NOT_SENT}") from absent
@@ -518,6 +583,8 @@ def write(host, game, place, operation, fields):
         raise host.ToolError(f"{short(error)}. {NOT_SENT}") from error
     finally:
         turn.release()
+    if "batch" in fields:
+        return result
     host.LIVE_EDITS[(str(game.root), place)] = time.time()
     if operation == "run":
         return {"result": result, "source": STUDIO,

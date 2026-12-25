@@ -228,7 +228,7 @@ A read sent beside a write may answer first. To read the result of a write, wait
 | `saved_version` | The newest version saved to Roblox, with its `version`. It is downloaded with the Open Cloud key when it is not here yet | Seconds since that version was saved |
 | `last_export` | The last copy that a Play of the live place left in `.studio-workflow/play/` | Seconds since that copy was made |
 
-The next source is asked only when the one before it is not there or stopped in the middle. An answer such as "has no child named" is final. `live` says why no editor answered and `not_latest` why Roblox could not be asked for a newer version. A null `age_seconds` means that nothing on this computer says when that copy was saved.
+The next source is asked only when the one before it is not there or stopped in the middle. An observer that is busy and says that it started nothing is asked again for up to 6 seconds first, and one that took a read gets 15 seconds. An answer such as "has no child named" is final. `live` says why no editor answered and `not_latest` why Roblox could not be asked for a newer version. A null `age_seconds` means that nothing on this computer says when that copy was saved.
 
 A saved copy misses every later edit. In it a class matches its exact name, except for common bases such as `BasePart`, `GuiObject` and `LuaSourceContainer`, and `Door~2` cannot be told from its same-named siblings, so that path is refused. Use [`rbxl_query`](#inspect-an-asset-reference) for a file you choose.
 
@@ -241,6 +241,36 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 - With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
+
+### Several instances in one call
+
+One call takes up to 100 instances and 200,000 characters. The calls with one instance stay as they are.
+
+| Call | List | Example |
+| --- | --- | --- |
+| `get_instance` | `paths` in place of `path` | `{"paths":["Workspace.Map.Door~1","Workspace.Map.Door~2"],"properties":["Size","CFrame"]}` |
+| `set_properties` | `edits` with `path` and `properties` | `{"properties":{"AutoLocalize":false},"edits":[{"path":"StarterGui.A"},{"path":"StarterGui.B"}]}` |
+| `create_instance` | `edits` with `parent`, `class`, `name`, `properties` and `source` | `{"class":"Part","parent":"Workspace.Kit","edits":[{"class":"Model","parent":"Workspace","name":"Kit"},{"name":"Leaf"}]}` |
+| `delete_instance` | `paths` in place of `path`, with one `confirm` | `{"paths":["Workspace.Old","Workspace.Map.Spare"],"confirm":true}` |
+
+What stands beside `edits` is the default of each edit: `properties` in `set_properties`, and `parent`, `class` and `properties` in `create_instance`.
+
+A read gives `results` in the order asked, each with its instance or its `error`. When the answer is full (50,000 characters) or 20 seconds went by, `not_read` lists the paths that are left.
+
+Edits are made in the order given, and `results` keeps it. Each one has its own `status`:
+
+| `status` | Meaning | Next |
+| --- | --- | --- |
+| `sent`, `applied_in_studio` | It was made. The same as in a call with one edit | Read it back. Never send it again |
+| `partial` | A part of it did not leave: see `warnings`, `not_replicated` | Read it back before correcting it |
+| `refused` | It changed nothing, and `error` says why. The later ones still go | Correct it and send only that one |
+| `unknown`, `session_ended` | It left and its result is not known. Nothing leaves after it. With `unknown` the call is an error with code `delivery_unknown` | Read it back before any other edit |
+| `not_sent` | It never left. `stopped` says why | Send only those |
+
+- The observer takes the edits one by one, with every check of a single edit before each. It starts no edit after 20 seconds, so a long list can end with `not_sent`. Studio takes the whole list in one script, as one undo step. When its answer is lost, the whole list is unknown.
+- A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children.
+- In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
+- A rename or a move changes what later paths mean. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first.
 
 ## Login and connection diagnostics
 
@@ -256,7 +286,7 @@ With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use th
 | --- | --- | --- |
 | `explorer` | `tree` | Instance hierarchy |
 | `get_instance` | `get` | Instance properties |
-| `find_instances` | `find` | Matching instances |
+| `find_instances` | `find` | Matching instances. |
 | `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
 | `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
 

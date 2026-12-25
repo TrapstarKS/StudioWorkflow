@@ -2827,6 +2827,10 @@ def tool_explorer(game, a):
 
 
 def tool_get_instance(game, a):
+    if a.get("paths") is not None:
+        from . import mcp_batch
+        return read_instances(game, a, "get", paths=mcp_batch.paths_of(sys.modules[__name__], a),
+                              properties=a.get("properties"))
     return read_instances(game, a, "get", path=a.get("path"), properties=a.get("properties"))
 
 
@@ -2896,11 +2900,22 @@ def live_write(game, place, operation, **fields):
     return {**verdict, **{key: value for key, value in result.items() if key not in verdict}}
 
 
+def edit_several(game, a, operation):
+    from . import mcp_batch
+    host = sys.modules[__name__]
+    edits = mcp_batch.deletions(host, a) if operation == "delete" else mcp_batch.edits_of(host, a, operation)
+    return mcp_batch.write(host, game, game.place(a.get("place")), operation, edits)
+
+
 def tool_set_properties(game, a):
+    if a.get("edits") is not None:
+        return edit_several(game, a, "set")
     return edit_instances(game, a, "set", path=a.get("path"), properties=a.get("properties"))
 
 
 def tool_create_instance(game, a):
+    if a.get("edits") is not None:
+        return edit_several(game, a, "create")
     return edit_instances(game, a, "create", parent=a.get("parent"), name=a.get("name"),
                           properties=a.get("properties"), source=a.get("source"), **{"class": a.get("class")})
 
@@ -2918,6 +2933,8 @@ def tool_delete_instance(game, a):
     # Asked for every time, also for an instance this session created: the server cannot tell whose it is.
     require_confirm(a, "Deleting replicates to every collaborator. Undo works only while this observer stays connected. "
                        "Without an observer it acts on the open Studio window, where only Ctrl+Z there undoes it.")
+    if a.get("paths") is not None:
+        return edit_several(game, a, "delete")
     return edit_instances(game, a, "delete", path=a.get("path"))
 
 
@@ -4986,6 +5003,7 @@ S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"
 PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
 CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
+EDITS = {**A, "items": O, "maxItems": 100}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
     "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,
@@ -5325,7 +5343,9 @@ TOOLS = {
                  "the place in the observer, open in Studio or closed: source says who answered (observer, studio, "
                  "saved_version, last_export) and age_seconds how old that is.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N}),
     "get_instance": (tool_get_instance, "One instance: set properties (or the listed ones with defaults), attributes, "
-                     "tags, script file. Sources and age as in explorer.", {**PLACE, **PATH, "properties": {**A, "items": S}}),
+                     "tags, script file. Sources and age as in explorer. Several: paths (up to 100) in place of path gives "
+                     "results in that order, each its instance or its error.",
+                     {**PLACE, **PATH, "paths": {**A, "items": S}, "properties": {**A, "items": S}}),
     "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
                        "and age as in explorer.",
                        {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N}),
@@ -5338,15 +5358,21 @@ TOOLS = {
                        "and server_confirmed false, because Team Create acknowledges no instance change. "
                        "delivery.status is the result: sent (all of it left), partial, failed or session_ended. Read the "
                        "instance back and do not repeat the call (delivery.retry_safe false); warnings and "
-                       "not_replicated name what was not sent.",
-                       {**PLACE, **PATH, "properties": O}),
+                       "not_replicated name what was not sent. Several: edits [{path, properties}], up to 100, made in "
+                       "that order, in place of path. properties beside edits is the default of each. results give each "
+                       "its status: sent (applied_in_studio in Studio), partial, refused (nothing changed, the others "
+                       "still go), unknown or not_sent (nothing leaves after an unknown one).",
+                       {**PLACE, **PATH, "properties": O, "edits": EDITS}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
                         "files; for script files already saved use apply create=true). Same editors and answer as "
-                        "set_properties.",
-                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S}),
+                        "set_properties. Several: edits [{parent, class, name, properties, source}], up to 100, parents "
+                        "first, with the same results. parent, class and properties beside edits are the defaults.",
+                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS}),
     "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has the place "
-                        "(undo can restore it while the observer is connected, Ctrl+Z in Studio). confirm is needed every time, also for an instance this session created.",
-                        {**PLACE, **PATH, **CONFIRM}),
+                        "(undo can restore it while the observer is connected, Ctrl+Z in Studio). confirm is needed every time, also for an instance this session created. "
+                        "Several: paths (up to 100) in place of path, as they are before the call, with one confirm and "
+                        "the results of set_properties.",
+                        {**PLACE, **PATH, "paths": {**A, "items": S}, **CONFIRM}),
     "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in the "
                   "observer or, when Studio has the place, there (source studio, no undo here): returns output, error "
                   "with line, and the return value. Changes replicate to collaborators (confirm; undo reverts); "
@@ -5660,7 +5686,8 @@ def handle(game, message):
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
                 value = {"note": "Image omitted. Expected one PNG or JPEG up to 512 KiB.", "details": value.details}
             if (isinstance(value, dict) and value.get("ok") is False and
-                    (name == "studio" and value.get("via") == observer_save.VIA or
+                    (value.get("code") == mcp_route.UNKNOWN_DETAILS["code"] and "results" in value or
+                     name == "studio" and value.get("via") == observer_save.VIA or
                      name == "change" and value.get("save_via") == observer_save.VIA)):
                 return {"content": [{"type": "text", "text": render(value)}], "isError": True}
             return {"content": [{"type": "text", "text": render(value)}]}
