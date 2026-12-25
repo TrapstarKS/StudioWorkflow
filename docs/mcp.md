@@ -346,7 +346,7 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 | `not_sent` | It never left. `stopped` says why | Send only those |
 
 - The observer takes the edits one by one, with every check of a single edit before each. It starts no edit after 20 seconds, so a long list can end with `not_sent`. Studio takes the whole list in one script, as one undo step. When its answer is lost, the whole list is unknown.
-- A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children.
+- A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children. Put each child right after its parent, without a `~` number: a numbered parent beside a new one with its name could mean either, and the list is refused before anything is sent.
 - In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
 - A rename or a move changes what later paths mean, also those in `Parent`, `PrimaryPart` and the like. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first.
 - When the last edit of a list takes too long or the call is cancelled, that edit is still on its way. Until it ends, any other edit, `undo`, `disconnect` or Studio action of that place is refused with code `studio_busy`, and `studio action=wait` with the `job_id` gives the results.

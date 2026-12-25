@@ -72,6 +72,8 @@ class TargetTests(test_mcp_batch.ObserverCase):
         door = {"parent": "Workspace", "class": "Model", "name": "Door"}
         weld = {"parent": "Workspace.Door", "class": "WeldConstraint", "properties": {"Part0": "Workspace.Door.Hinge"}}
         self.refused("create_instance", r"edits\[1\].properties.Part0 names what edits\[0\] creates", edits=[door, weld])
+        for path in (["Workspace", "Door", "Hinge"], "Workspace.Door~2.Hinge"):
+            self.refused("create_instance", r"edits\[1\].properties.Part0 names", edits=[door, {**weld, "properties": {"Part0": path}}])
         self.call("create_instance", edits=[door, {**weld, "properties": {"Part0": "Workspace.Doors.Hinge"}}])
         self.assertEqual(len(self.asked), 2)
 

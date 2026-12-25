@@ -200,6 +200,33 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual((statuses(answer), self.paths()), (["refused"] * 3 + ["sent"], ["Kit", "Other"]))
         self.assertIn("edits[0] was not made", answer["results"][1]["error"])
 
+    def test_a_numbered_parent_beside_a_new_one_with_its_name_is_refused(self):
+        def folder(parent, name):
+            return {"parent": parent, "class": "Folder", "name": name}
+
+        for name, parent in (("Wave", "Workspace.Wave~1"), ("Wave", "Workspace.Wave~2"), ("Wave", ["Workspace", "Wave~2", "Row"]),
+                             ("Wave~2", "Workspace.Wave~2"), ("Wave~2", "Workspace.Wave~2~1")):
+            with self.subTest(parent=parent), self.assertRaisesRegex(
+                    mcp.ToolError, r"edits\[1\].parent names what edits\[0\] creates.*Nothing was sent"):
+                self.call("create_instance", edits=[folder("Workspace", name), folder(parent, "Child")])
+        self.assertEqual(self.asked, [])
+        self.answers["Wave"] = sent("Workspace.Wave~3")
+        self.call("create_instance", edits=[folder("Workspace.Wave~2", "Child"), folder("Workspace", "Wave"),
+                                            folder("Workspace.Wave", "Child"), folder("Workspace.Waves~2", "Child")])
+        self.assertEqual([fields["parent"] for _, fields in self.asked],
+                         ["Workspace.Wave~2", "Workspace", ["Workspace", "Wave~3"], "Workspace.Waves~2"])
+
+    def test_a_script_file_in_a_list_is_refused_like_in_a_call_with_one(self):
+        file, folder = "Workspace/Map.server.luau", {"class": "Folder", "name": "X"}
+        for tool, arguments in (("delete_instance", {"paths": ["Workspace.A", file], "confirm": True}),
+                                ("set_properties", {"edits": [self.EDITS[0], {"path": file, "properties": {}}]}),
+                                ("set_properties", {"edits": [{"path": "Workspace.A"}], "properties": {"Parent": file}}),
+                                ("create_instance", {"edits": [{**folder, "parent": file}]}),
+                                ("create_instance", {"edits": [folder], "parent": file})):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "is a script file.*Nothing was sent"):
+                self.call(tool, **arguments)
+        self.assertEqual(self.asked, [])
+
     def test_a_deletion_keeps_the_meaning_of_every_path_and_asks_once(self):
         paths = ["Workspace.Door~1", "Workspace.Door~2", "Workspace.Door~3.Knob", "Workspace.Door~1.Knob", "Workspace.Map"]
         with self.assertRaisesRegex(mcp.ToolError, "confirm"):

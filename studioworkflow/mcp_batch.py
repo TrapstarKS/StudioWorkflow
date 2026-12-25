@@ -115,15 +115,29 @@ def parents_made_here(edits):
     return found
 
 
-def reference_made_here(edits):
-    """(edit, property, earlier edit) of the first property whose path starts at an instance that this call creates."""
+def named_here(written, read, spot):
+    """How a path, its names_of and its steps, names what is created at `spot`: "plain", "unclear" when a ~number there
+    may count from the place or from this list, or None."""
+    last = len(spot) - 1
+    if len(read) <= last or read[:last] != spot[:last]:
+        return None
+    matches = {written[last] == spot[last][0], read[last][0] == spot[last][0]}
+    return "plain" if matches == {True} else "unclear" if True in matches else None
+
+
+def unclear_here(edits):
+    """(edit, field, earlier edit) of the first path that starts at an instance that this call creates and could mean
+    another one: a parent with a ~number there, and every property."""
     made = []
     for index, edit in enumerate(edits):
-        for name, value in edit.get("properties", {}).items():
-            path = steps(value) if isinstance(value, str) and value.strip() and "." in value else ()
+        paths = [("parent", edit["parent"], ("unclear",)),
+                 *((f"properties.{name}", value, ("plain", "unclear")) for name, value in edit.get("properties", {}).items()
+                   if valid_path(value))]
+        for field, path, wrong in paths:
+            written, read = names_of(path), steps(path)
             for earlier, spot in made:
-                if path[:len(spot)] == spot:
-                    return index, name, earlier
+                if named_here(written, read, spot) in wrong:
+                    return index, field, earlier
         made.append((index, steps(edit["parent"]) + ((created_name(edit), 1),)))
     return None
 
@@ -144,6 +158,7 @@ def edits_of(host, a, operation):
     checked = []
     for index, edit in enumerate(edits):
         edit = {**beside, **{name: value for name, value in edit.items() if value is not None}}
+        host.refuse_script_files(edit)
         if isinstance(edit.get("properties", {}), dict):
             edit = host.path_fields(edit)
         if unknown := edit.keys() - set(fields):
@@ -160,9 +175,13 @@ def edits_of(host, a, operation):
     if operation == "set" and (pair := shifted(checked)):
         refuse(f"edits[{pair[0]}] renames or moves {shown(checked[pair[0]]['path'])}, which changes what a path in "
                f"edits[{pair[1]}] means. Put renames and moves last, the highest ~number first.")
-    if operation == "create" and (found := reference_made_here(checked)):
-        refuse(f"edits[{found[0]}].properties.{found[1]} names what edits[{found[2]}] creates, and the place can already "
-               "have an older instance at that path. Create first, then set the reference with the path that the result gives.")
+    if operation == "create" and (found := unclear_here(checked)):
+        text = f"edits[{found[0]}].{found[1]} names what edits[{found[2]}] creates, and "
+        refuse(text + ("its ~number could count from the place or from this list. Put each child right after its parent "
+                       "and name that one without a number, or create it in another call with the path that the result gives."
+                       if found[1] == "parent" else
+                       "the place can already have an older instance at that path. Create first, then set the reference with "
+                       "the path that the result gives."))
     small_enough(refuse, checked)
     return checked
 
@@ -183,6 +202,8 @@ def paths_of(host, a):
 
 
 def deletions(host, a):
+    for path in a["paths"] if isinstance(a["paths"], list) else ():
+        host.refuse_script_files({"path": path})
     paths, seen = paths_of(host, a), {}
     for index, path in enumerate(paths):
         if (first := seen.setdefault(steps(path), index)) != index:
