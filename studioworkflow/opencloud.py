@@ -14,8 +14,9 @@ import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
+from .cloud_http import urlopen
 from .packages import read_key, tls_context
 
 BASE = "https://apis.roblox.com"
@@ -63,6 +64,7 @@ class OpenCloud:
             data = json.dumps(body).encode()
             headers["Content-Type"] = content_type or "application/json"
         delay = 1.0
+        unknown = "" if method == "GET" else " The change may have been made: read it back before sending it again."
         for attempt in range(RETRIES + 1):
             request = Request(url, data=data, method=method, headers=headers)
             try:
@@ -75,16 +77,20 @@ class OpenCloud:
                     time.sleep(delay)
                     delay *= 2
                     continue
-                if error.code >= 500 and attempt < 1:
+                if error.code >= 500 and attempt < 1 and method == "GET":
                     time.sleep(1)
                     continue
                 hint = _hint(url) if error.code in (401, 403) else ""
                 code = ("key_rejected" if error.code in (401, 403) else
                         "cloud_rate_limited" if error.code == 429 else "cloud_http_error")
-                raise CloudError(f"Open Cloud returned {error.code}.{hint}", code=code,
+                raise CloudError(f"Open Cloud returned {error.code}.{hint}"
+                                 f"{unknown if error.code >= 500 else ''}", code=code,
                                  retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
             except (URLError, OSError, HTTPException):
-                raise CloudError("Open Cloud is unreachable. Check connectivity.", code="cloud_unreachable",
+                if method == "GET" and attempt < 1:
+                    time.sleep(1)
+                    continue
+                raise CloudError(f"Open Cloud is unreachable. Check connectivity.{unknown}", code="cloud_unreachable",
                                  retryable=method == "GET") from None
         raise CloudError("Open Cloud rate limited", code="cloud_rate_limited")
 
