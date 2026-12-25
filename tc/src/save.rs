@@ -79,12 +79,13 @@ impl Ticket {
             && !observer.read_only && observer.initialized && observer.pause_until.is_none()
     }
 
-    fn health(&self, observer: &Observer, status: &Status) -> bool {
-        let Some(alias) = status.value["alias"].as_str() else { return false };
-        observer.bridge.health().read().is_some_and(|h| {
-            healthy(&h, alias, observer.sent.len())
-                && same_owner(&h["status"][alias], self.place_id, &self.session, self.epoch)
-        })
+    fn health(&self, observer: &Observer, status: &Status) -> Health {
+        let Some(alias) = status.value["alias"].as_str() else { return Health::Wrong };
+        let Some(health) = observer.bridge.health().read() else { return Health::Late };
+        if !same_owner(&health["status"][alias], self.place_id, &self.session, self.epoch) {
+            return Health::Wrong;
+        }
+        judge(health, alias, observer.sent.len())
     }
 }
 
@@ -116,6 +117,25 @@ pub(crate) fn clean_heartbeat(value: &Value, epoch: u64) -> bool {
         && empty(&value["package_exports"])
 }
 
+/// What the bridge says of the place. Late is no answer, or one from before the last heartbeat arrived.
+#[derive(Debug, PartialEq, Eq)]
+enum Health {
+    Ready,
+    Late,
+    Wrong,
+}
+
+fn judge(mut health: Value, alias: &str, count: usize) -> Health {
+    if healthy(&health, alias, count) {
+        return Health::Ready;
+    }
+    let old = health["status"][alias]["heartbeat_age_seconds"].as_f64().is_some_and(|age| age >= 1.0);
+    if old {
+        health["status"][alias]["heartbeat_age_seconds"] = json!(0);
+    }
+    if old && healthy(&health, alias, count) { Health::Late } else { Health::Wrong }
+}
+
 fn healthy(health: &Value, alias: &str, count: usize) -> bool {
     let place = &health["status"][alias];
     health["ok"] == true && place["place"] == alias && place["state"] == "ready"
@@ -141,7 +161,7 @@ fn settled(session: &mut Session, scanned: Option<u64>) -> bool {
 // for longer on a busy computer. That delays a request. It never ends one: once sent, the receipt waits for a
 // heartbeat that began after it, and a bridge that is gone interrupts the call from the main loop.
 fn fresh(observer: &Observer) -> bool {
-    observer.api_writable && observer.last_heartbeat.elapsed() < Duration::from_secs(1)
+    observer.api_writable && observer.whole_heartbeat.elapsed() < Duration::from_secs(1)
 }
 
 struct Call {
@@ -187,9 +207,14 @@ impl Call {
                 return Some(Outcome::Unconfirmed("sync_changed"));
             }
             let result = attempt.observe(&session.client.save);
-            let result = self.receipt_after_heartbeat(result, observer.last_heartbeat)?;
-            if matches!(result, Outcome::Saved(_))
-                && (!settled(session, observer.scanned_version) || !self.ticket.health(observer, status)
+            let result = self.receipt_after_heartbeat(result, observer.whole_heartbeat)?;
+            let saved = matches!(result, Outcome::Saved(_));
+            let health = if saved { self.ticket.health(observer, status) } else { Health::Ready };
+            if health == Health::Late {
+                return None; // The version is confirmed. The bridge gets until the deadline to say the rest.
+            }
+            if saved
+                && (health == Health::Wrong
                     || !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
                     || stopping(stop) || Instant::now() >= self.deadline)
             {
@@ -198,14 +223,16 @@ impl Call {
             return Some(result);
         }
         // Require a normal heartbeat *after* dequeue. Never solicit another delivery here.
-        if observer.last_heartbeat <= self.queued || !fresh(observer) {
+        if observer.whole_heartbeat <= self.queued || !fresh(observer) {
             return None;
         }
         if !observer.save_ready || !settled(session, observer.scanned_version) {
             return Some(Outcome::Blocked("sync_pending"));
         }
-        if !self.ticket.health(observer, status) {
-            return Some(Outcome::Blocked("bridge_not_ready"));
+        match self.ticket.health(observer, status) {
+            Health::Ready => {}
+            Health::Late => return None,
+            Health::Wrong => return Some(Outcome::Blocked("bridge_not_ready")),
         }
         if !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
             || stopping(stop) || Instant::now() >= self.deadline

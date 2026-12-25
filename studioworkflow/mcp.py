@@ -1506,6 +1506,11 @@ def open_guard(game, place):
     return owner
 
 
+def join_can_settle(lifecycle):
+    """Joining saves nothing, and settling a Team Create save can need the inventory that only a joined place has."""
+    return not lifecycle.get("unconfirmed_receipt") or lifecycle.get("receipt_via") == "team-create"
+
+
 def connect_locked(game, a):
     place = game.place(a.get("place"))
     timeout = a.get("timeout", CONNECT_SECONDS)
@@ -1545,7 +1550,7 @@ def connect_locked(game, a):
         return result
     with edit_owner.PROBE:
         lifecycle = studio_lifecycle.status(game, place)
-    if not owner.vacant or lifecycle.get("unconfirmed_receipt"):
+    if not owner.vacant or not join_can_settle(lifecycle):
         raise edit_owner.refusal(owner, ToolError, code="receipt_unconfirmed")
     began = time.monotonic()
     rebuild = {}
@@ -1744,7 +1749,7 @@ def studio_locked(game, a):
         saved = game.cli("studio-save", "--place", place, *(["--notes", a["notes"]] if a.get("notes") else []))
         return save_answer(game, place, saved)
     if action == "resolve_save":
-        return game.cli("studio-resolve-save", "--place", place)
+        return unsaved_instance_edits(game, place, game.cli("studio-resolve-save", "--place", place))
     if action == "saved":
         if "targets" in a or any(a.get(field) is not None for field in ("paths", "version", "sha256")):
             return saved_proof(game, place, a)
@@ -5132,7 +5137,7 @@ TOOLS = {
                "With a live Team Create Edit observer, save requests one version on that connection without "
                "Studio or notes. via=team-create, state=saved and receipt_confirmed=true identify the version. "
                "Inspect content separately using saved with version. Never retry a lost reply or switch routes: "
-               "resolve_save settles it by reading the newest saved version (saves nothing, no Open Cloud key). "
+               "resolve_save settles it by reading the saved versions (saves nothing, no Open Cloud key). "
                "When Studio owns Edit, save asks Studio's "
                "own save tool (save_place) once in a verified Edit session and never waits for the autosave: "
                "via=studio-mcp, state saved or nothing_new. With receipt_confirmed=false and "

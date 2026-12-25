@@ -124,15 +124,28 @@ Treat a lost reply, timeout after dispatch, stale or mismatched result, or appar
 
 **Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match of selected files cannot clear it: only the check below does. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
 
-**Settle an unconfirmed save.** `studioworkflow studio-resolve-save --place lobby` or MCP `studio` with `{"action":"resolve_save","place":"lobby"}` reads the newest saved version with the Studio account of this computer, the one that joins the place. It needs neither Studio nor an Open Cloud key. It never saves, publishes or closes. All scripts of that version are compared with the inventory of the place.
+**Settle an unconfirmed save.** `studioworkflow studio-resolve-save --place lobby` or MCP `studio` with `{"action":"resolve_save","place":"lobby"}` reads the saved versions since the request with the Studio account of this computer, the one that joins the place. It needs neither Studio nor an Open Cloud key. It never saves, publishes or closes.
+
+The time comes first. If the newest version is from before the request, nothing was saved. Otherwise up to three versions from after the request are read, and all their scripts are compared with those that the place had when the save was asked, and with those it has now. An edit made after the save does not hide it, and the place does not have to be connected.
 
 | `state` | What was proven |
 | --- | --- |
-| `saved` | The version was made after the request and holds the same scripts, no more and no fewer. The block is gone and no other save is needed. |
-| `not_saved` | No version followed the request, or its scripts differ (`reason`, `paths`). The block is gone and one new save may be requested, with the usual approval. |
-| `blocked` | Nothing was proven and nothing changed. `too_soon` means that less than three minutes passed since the request. Inspect the `code`. |
+| `saved` | `version` was made after the request and holds every script of the place, as it was then or as it is now. The block is gone. `different` and `paths` name the scripts that changed since. |
+| `not_saved` | The newest version is from before the request. The block is gone and one new save may be requested, with the usual approval. |
+| `blocked` | Nothing was proven and nothing changed. Read `code` and `next`. |
 
-The answer covers scripts. Instance edits stay unverified (`instance_edits_verified: false`). `observer: "restart_required"` means that the running observer predates this check and refuses saves until it is disconnected and connected again.
+| `code` | Why nothing was proven |
+| --- | --- |
+| `too_soon` | No version yet, and the save can still land for three minutes. |
+| `saved_scripts_differ` | There are versions after the request, but the ones read hold neither the scripts of the request nor those of the place now. |
+| `version_time_uncertain` | The version is so close to the request that the two clocks do not tell which came first. After a restart of the computer, that is within a minute. |
+| `request_time_unknown` | An older StudioWorkflow recorded the save without its time, and no version is surely newer. |
+| `sync_pending` | The place is not connected, and the scripts recorded with the request are in none of the versions, or were not recorded by an older StudioWorkflow. Connect, wait for a complete inventory and ask again. |
+| `observer_busy` | The observer still waits for Team Create, or is reconnecting. |
+
+A later save by Team Create itself, which follows an edit, settles the middle three. `connect` is not refused while a Team Create save waits, since joining saves nothing.
+
+The answer covers scripts. Instance edits stay unverified (`instance_edits_verified: false`): one made after the version is not in it, and `instance_edits_from_this_server` names one sent from here. `observer: "restart_required"` means that the running observer did not take the message and still refuses saves. Asking again repeats the message, and a disconnect and connect always helps.
 
 #### Save through an already open Studio
 

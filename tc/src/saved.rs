@@ -1,5 +1,5 @@
-//! What the newest saved version of the place holds, or one of the last ten, read with the Studio account
-//! that joins Team Create. Reads only: one list of versions and one download, and nothing is kept on disk.
+//! The newest saved versions of the place, or what one of them holds, read with the Studio account that joins
+//! Team Create. Reads only: the list of versions and at most one download, and nothing is kept on disk.
 
 use crate::paths;
 use kiu_core::{Doc, Variant};
@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const MOST_BYTES: u64 = 512 * 1024 * 1024;
+/// Pages of ten. Team Create saves an active place every few minutes, so ten versions are gone in less than an hour.
+const MOST_PAGES: usize = 30;
 type Answer<T> = Result<T, String>;
 
 /// Newest first: (number, creation time as Roblox writes it).
@@ -18,6 +20,33 @@ fn versions(listing: &Value) -> Vec<(u64, String)> {
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found
+}
+
+fn page(place: u64, cursor: &str) -> String {
+    let mut url = format!("https://develop.roblox.com/v1/assets/{place}/saved-versions?limit=10&sortOrder=Desc");
+    if !cursor.is_empty() {
+        url.push_str("&cursor=");
+        for byte in cursor.bytes() {
+            if byte.is_ascii_alphanumeric() { url.push(byte as char) } else { url.push_str(&format!("%{byte:02X}")) }
+        }
+    }
+    url
+}
+
+/// The versions, newest first, until one for which `far` is true or the last page allowed.
+fn listed(mut get: impl FnMut(&str) -> Answer<Value>, place: u64, far: impl Fn(&(u64, String)) -> bool) -> Answer<Vec<(u64, String)>> {
+    let (mut all, mut cursor) = (Vec::new(), String::new());
+    for _ in 0..MOST_PAGES {
+        let listing = get(&page(place, &cursor))?;
+        let found = versions(&listing);
+        let done = found.last().is_none_or(&far);
+        all.extend(found);
+        cursor = listing["nextPageCursor"].as_str().unwrap_or_default().to_owned();
+        if done || cursor.is_empty() {
+            break;
+        }
+    }
+    if all.is_empty() { Err("saved_versions_refused".into()) } else { Ok(all) }
 }
 
 fn location(answer: &Value) -> Option<&str> {
@@ -48,12 +77,26 @@ fn bytes_of(url: &str) -> Answer<Vec<u8>> {
     answer.body_mut().with_config().limit(MOST_BYTES).read_to_vec().map_err(|_| "saved_download_failed".into())
 }
 
-/// The clock that stamps the versions. Asked without the account.
-fn server_time() -> Answer<String> {
+/// The clock that stamps the versions, against the one of this computer: when each question left, the second that
+/// the answer names and when it arrived. Asked until that second turns, which tells the fraction it leaves out.
+/// Asked without the account.
+fn clock() -> Answer<Vec<Value>> {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20))).build().into();
-    let answer = agent.get("https://apis.roblox.com/").call().map_err(|_| "roblox_clock_unavailable")?;
-    answer.headers().get("date").and_then(|v| v.to_str().ok()).map(str::to_owned).ok_or("roblox_clock_unavailable".into())
+    let mut asked: Vec<Value> = Vec::new();
+    for _ in 0..8 {
+        let before = crate::now();
+        let answer = agent.get("https://apis.roblox.com/").call().map_err(|_| "roblox_clock_unavailable")?;
+        let after = crate::now();
+        let second = answer.headers().get("date").and_then(|v| v.to_str().ok()).ok_or("roblox_clock_unavailable")?;
+        let turned = asked.last().is_some_and(|last| last[1] != second);
+        asked.push(json!([before, second, after]));
+        if turned {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(asked)
 }
 
 /// How many instances each service holds.
@@ -72,28 +115,32 @@ fn instances(doc: &Doc) -> Map<String, Value> {
     found
 }
 
-fn read(place: u64, wanted: Option<u64>) -> Answer<Value> {
+/// Without a version, only the list and the clock: the time alone can tell that nothing was saved. The list goes
+/// back to the first version from before `back_to`, a time as Roblox writes it.
+fn read(place: u64, wanted: Option<u64>, back_to: Option<&str>) -> Answer<Value> {
     let session = Session::from_studio().map_err(|_| "studio_account_unavailable")?;
-    let listing = session.get_json(&format!("https://develop.roblox.com/v1/assets/{place}/saved-versions?limit=10&sortOrder=Desc"))
-        .map_err(|_| "saved_versions_refused")?;
-    let local = crate::now();
-    let clock = server_time()?;
-    let versions = versions(&listing);
-    let (version, created) = versions.iter().find(|v| wanted.is_none_or(|n| n == v.0)).cloned()
-        .ok_or(if versions.is_empty() { "saved_versions_refused" } else { "saved_version_not_listed" })?;
+    let versions = listed(|url| session.get_json(url).map_err(|_| "saved_versions_refused".into()), place, |(number, created)| {
+        wanted.map_or_else(|| back_to.is_none_or(|time| created.as_str() < time), |wanted| *number <= wanted)
+    })?;
+    let Some(wanted) = wanted else {
+        return Ok(json!({
+            "place_id": place, "clock": clock()?,
+            "versions": versions.iter().map(|(n, at)| json!({ "version": n, "created": at })).collect::<Vec<_>>(),
+        }));
+    };
+    let (version, created) = versions.into_iter().find(|v| v.0 == wanted).ok_or("saved_version_not_listed")?;
     let answer = session.get_json(&format!("https://assetdelivery.roblox.com/v2/assetId/{place}/version/{version}"))
         .map_err(|_| "saved_version_refused")?;
     let data = bytes_of(location(&answer).ok_or("saved_version_refused")?)?;
     let doc = Doc::new(kiu_core::io::read_dom(&data).map_err(|_| "saved_place_unreadable")?);
     Ok(json!({
-        "place_id": place, "version": version, "created": created, "server_time": clock, "local_time": local,
-        "versions": versions.iter().map(|(n, at)| json!({ "version": n, "created": at })).collect::<Vec<_>>(),
+        "place_id": place, "version": version, "created": created,
         "instances": instances(&doc), "scripts": scripts(&doc)?,
     }))
 }
 
-pub fn report(place: u64, version: Option<u64>) -> i32 {
-    let (body, code) = match read(place, version) {
+pub fn report(place: u64, version: Option<u64>, back_to: Option<&str>) -> i32 {
+    let (body, code) = match read(place, version, back_to) {
         Ok(body) => (body, 0),
         Err(error) => (json!({ "place_id": place, "error": error }), 1),
     };
@@ -114,6 +161,25 @@ mod tests {
         ]});
         assert_eq!(versions(&listing).iter().map(|v| v.0).collect::<Vec<_>>(), [135, 134]);
         assert!(versions(&json!({"errors": [{"code": 0}]})).is_empty());
+    }
+
+    #[test]
+    fn the_list_goes_back_as_far_as_it_is_asked() {
+        // Version 100 is of 10:00, and each one before it a minute older.
+        let pages = |asked: &std::cell::RefCell<Vec<String>>, url: &str| {
+            asked.borrow_mut().push(url.to_owned());
+            let from = url.split_once("&cursor=").map_or(100, |(_, c)| c.trim_end_matches("%3D").parse::<u64>().unwrap());
+            let data: Vec<Value> = (from - 9..=from).rev()
+                .map(|n| json!({"assetVersionNumber": n, "created": format!("2026-12-25T09:{:02}:00.5Z", n - 41)})).collect();
+            Ok(json!({"data": data, "nextPageCursor": if from > 60 { json!(format!("{}=", from - 10)) } else { Value::Null }}))
+        };
+        for (far, count, last) in [("2026-12-25T09:55", 1, 91), ("2026-12-25T09:45", 2, 81), ("2020", 5, 51)] {
+            let asked = Default::default();
+            let found = listed(|url| pages(&asked, url), 7, |v| v.1.as_str() < far).unwrap();
+            assert_eq!((asked.borrow().len(), found.last().unwrap().0, found[0].0), (count, last, 100), "{far}");
+        }
+        assert!(page(7, "a=/").ends_with("sortOrder=Desc&cursor=a%3D%2F"));
+        assert!(listed(|_| Ok(json!({"errors": []})), 7, |_| false).is_err());
     }
 
     #[test]

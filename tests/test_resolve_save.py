@@ -26,17 +26,28 @@ class ResolveTests(base.ObserverCase):
         self.transport.reset_mock()
         self.told = []
         self.transport.getresponse.side_effect = self.settled
-        self.saved = {self.path: bridge.digest(self.before)}
-        self.created = self.asked + 3
-        self.reader = self.enterContext(patch.object(observer_save, "_read_saved", side_effect=lambda ws, place: (
-            18, self.created, self.saved)))
+        self.old = {self.path: bridge.digest(self.before)}
+        self.versions = {17: (self.asked - 600, self.old), 18: (self.asked + 3, self.old)}
+        self.reader = self.enterContext(patch.object(observer_save, "_saved_versions", side_effect=self.listed))
+        self.content = self.enterContext(patch.object(observer_save, "_scripts_of",
+                                                      side_effect=lambda ws, place, version: self.versions[version][1]))
         self.enterContext(patch.object(observer_save, "_LANDED_SECONDS", 0))
 
-    def settled(self, state="settled"):
+    def listed(self, ws, place, since, unsure=0.2):
+        self.assertLessEqual(since, self.asked + 61)
+        return [observer_save._Version(number, at - unsure, at + unsure)
+                for number, (at, _) in sorted(self.versions.items(), reverse=True)]
+
+    def edit(self, source):
+        """Somebody edits the script of the place after the save was asked."""
+        self.post("/changes", scripts=[self.script(source)], deleted=[])
+        return {self.path: bridge.digest(source)}
+
+    def settled(self, state="settled", **fields):
         data = json.loads(self.transport.request.call_args.args[2])
         self.told.append(data)
         return base.response({**{k: v for k, v in data.items() if k != "op"}, "state": state, "via": "team-create",
-                              "receipt_confirmed": False, "retryable": False})
+                              "receipt_confirmed": False, "retryable": False, **fields})
 
     def resolve(self):
         return mcp.call_tool(self.game, "studio", dict(action="resolve_save", place="main"))
@@ -62,32 +73,71 @@ class ResolveTests(base.ObserverCase):
         self.assertIs(result["ok"], True)
         self.assertFalse(result["receipt_confirmed"] or result["instance_edits_verified"])
         self.assertFalse(self.waiting())
-        self.assertNotIn("save_requested_at", studio_lifecycle.status(self.ws, "main"))
+        self.assertFalse(studio_lifecycle.status(self.ws, "main").keys() & set(studio_lifecycle._REQUEST))
         self.assertEqual([row["op"] for row in self.told], ["save_settled"])
         self.assertEqual({k: self.told[0][k] for k in base.TARGET}, base.TARGET)
         self.assertEqual(self.resolve()["state"], "nothing_to_resolve")
         self.reader.assert_called_once()
 
-    def test_no_version_since_the_request_allows_a_new_save(self):
-        self.created = self.asked - 60  # Same scripts, but an instance edit may be what was never saved.
+    def test_no_version_since_the_request_allows_a_new_save_without_the_content(self):
+        del self.versions[18]  # Same scripts, but an instance edit may be what was never saved.
         result = self.resolve()
         self.assertEqual((result["state"], result["reason"]), ("not_saved", "no_version_since_the_request"))
         self.assertFalse(self.waiting())
+        self.content.assert_not_called()
 
-    def test_a_version_that_differs_from_the_place_is_not_the_save(self):
-        for saved in ({self.path: "0" * 64}, {**self.saved, "ReplicatedStorage/Gone.luau": "1" * 64},
-                      {"ReplicatedStorage/Other.luau": self.saved[self.path]}):
-            with self.subTest(saved=saved), patch.object(self, "saved", saved), \
-                    patch.object(studio_lifecycle._Operation, "settle") as settle:
+    def test_an_edit_after_the_save_does_not_hide_that_it_was_saved(self):
+        self.edit(self.after)
+        result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["different"]), ("saved", 18, 1))
+        self.assertEqual(result["paths"], [self.path])
+        self.assertIn("changed since", result["next"])
+
+    def test_a_later_save_of_the_place_as_it_is_now_settles_it_too(self):
+        self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+        self.versions[19] = (self.asked + 90, self.edit(self.after))
+        result = self.resolve()
+        self.assertEqual((result["state"], result["version"], result["different"]), ("saved", 19, 0))
+
+    def test_versions_with_other_scripts_prove_nothing(self):
+        for scripts in ({self.path: "0" * 64}, {**self.old, "ReplicatedStorage/Gone.luau": "1" * 64}, {}):
+            with self.subTest(scripts=scripts):
+                self.versions[18] = (self.asked + 3, scripts)
+                self.assert_still_blocked("saved_scripts_differ")
+        self.assertEqual(self.told, [])
+
+    def test_the_clocks_can_be_too_close_to_tell(self):
+        for apart in (-0.1, 0.1):
+            self.versions[18] = (self.asked + apart, self.old)
+            self.assert_still_blocked("version_time_uncertain")
+        self.versions[18] = (self.asked - 0.3, self.old)
+        self.assertEqual(self.resolve()["state"], "not_saved")
+
+    def test_a_clock_set_after_the_request_never_dates_a_version_wrong(self):
+        for moved, at, expected in ((-120, -60, "version_time_uncertain"), (-120, 3, "saved"), (-120, -130, "not_saved"),
+                                    (30, 3, "version_time_uncertain"), (30, 33, "saved"), (30, -1, "too_soon")):
+            with self.subTest(moved=moved, at=at), patch.object(studio_lifecycle._Operation, "settle"), \
+                    patch.object(studio_lifecycle, "clock", return_value=self.rewrite()["save_clock"] + moved):
+                self.versions[18] = (self.asked + at, self.old)
                 result = self.resolve()
-                self.assertEqual((result["state"], result["reason"]), ("not_saved", "scripts_differ"))
-                self.assertGreaterEqual(result["different"], 1)
-                settle.assert_called_once_with()
+                self.assertEqual(result.get("code", result["state"]), expected)
 
-    def test_a_recent_request_may_still_land(self):
+    def test_after_a_restart_only_a_version_well_apart_from_the_request_is_proof(self):
+        for at, expected in ((3, "version_time_uncertain"), (-3, "version_time_uncertain"), (70, "saved"), (-70, "not_saved")):
+            with self.subTest(at=at), patch.object(studio_lifecycle._Operation, "settle"), \
+                    patch.object(studio_lifecycle, "clock", return_value=self.asked + 300), \
+                    patch.object(observer_save.time, "time", return_value=self.asked + 400), \
+                    patch.object(studio_lifecycle, "uptime", return_value=0.0):
+                self.versions[18] = (self.asked + at, self.old)
+                result = self.resolve()
+                self.assertEqual(result.get("code", result["state"]), expected)
+
+    def test_a_recent_request_may_still_land_but_a_version_of_it_is_proof_at_once(self):
         with patch.object(observer_save, "_LANDED_SECONDS", 180):
+            landed = self.versions.pop(18)
             self.assert_still_blocked("too_soon")
-        self.reader.assert_not_called()
+            self.versions[18] = landed
+            self.assertEqual(self.resolve()["state"], "saved")
 
     def test_without_proof_the_block_stays(self):
         self.reader.side_effect = observer_save._Blocked("saved_versions_refused")
@@ -98,7 +148,25 @@ class ResolveTests(base.ObserverCase):
         self.assertEqual(self.told, [])
         self.assertEqual(self.save()["code"], "previous_save_unconfirmed")
 
-    def test_an_edit_in_flight_or_an_incomplete_inventory_proves_nothing(self):
+    def test_a_place_that_was_left_is_settled_by_what_the_request_recorded(self):
+        self.post("/disconnect")
+        with self.ws.connect() as db:
+            self.assertEqual(db.execute("SELECT complete FROM sessions").fetchone()["complete"], 0)
+        good, self.versions[18] = self.versions[18], (self.asked + 3, {self.path: "0" * 64})
+        self.assertIn("connect", self.resolve()["next"])  # Another version would settle nothing: the place would.
+        self.assert_still_blocked("sync_pending")
+        self.versions[18] = good
+        self.assertEqual(self.resolve()["state"], "saved")
+
+    def test_an_observer_in_the_middle_of_something_gets_the_message_again(self):
+        answers = iter([dict(state="blocked", code="bridge_busy"), dict(state="blocked", code="expired"), {}])
+        self.transport.getresponse.side_effect = lambda: self.settled(**{"state": "settled", **next(answers)})
+        with patch.object(observer_save.time, "sleep") as slept:
+            self.assertEqual(self.resolve()["observer"], "settled")
+        self.assertEqual((len(self.told), slept.call_count), (3, 2))
+
+    def test_an_older_record_without_the_scripts_needs_the_place(self):
+        self.rewrite("save_scripts")
         with self.ws.connect() as db:
             db.execute("UPDATE sessions SET complete=0")
         self.assert_still_blocked("sync_pending")
@@ -109,14 +177,24 @@ class ResolveTests(base.ObserverCase):
         self.assert_still_blocked("sync_pending")
 
     def test_an_observer_still_waiting_for_team_create_keeps_the_block(self):
-        self.transport.getresponse.side_effect = lambda: self.settled("blocked")
+        self.transport.getresponse.side_effect = lambda: self.settled("blocked", code="save_state_busy")
         self.assert_still_blocked("observer_busy")
+        self.transport.getresponse.side_effect = lambda: self.settled("blocked", code="session_unavailable")
+        self.assertEqual(self.resolve()["observer"], "restart_required")  # Read-only or paused: it takes no message.
 
     def test_an_older_observer_must_restart(self):
         self.transport.getresponse.side_effect = lambda: base.response({"error": "unknown op save_settled"}, status=400)
         result = self.resolve()
         self.assertEqual((result["state"], result["observer"]), ("saved", "restart_required"))
         self.assertIn("disconnect and connect", result["next"])
+        # The message goes again, and nobody asks for the versions twice.
+        self.assertIn("disconnect and connect", self.resolve()["next"])
+        self.transport.getresponse.side_effect = self.settled
+        self.assertEqual((self.resolve()["observer"], self.reader.call_count), ("settled", 1))
+
+    def test_an_observer_that_reconnects_keeps_the_block(self):
+        self.write_status(state="reconnecting")
+        self.assert_still_blocked("observer_busy")
 
     def test_the_key_never_goes_to_a_port_of_another_process(self):
         self.process.return_value = None
@@ -130,13 +208,32 @@ class ResolveTests(base.ObserverCase):
         self.transport.request.assert_not_called()
 
     def test_a_record_of_an_older_version_dates_the_request_by_its_operation(self):
-        self.created = self.rewrite("save_requested_at")["started_at"] + 1
-        self.assertEqual(self.resolve()["state"], "saved")
+        record = self.rewrite("save_requested_at", "save_clock", "save_scripts")
+        self.assertEqual((record["phase"], record["started_at"] <= self.asked <= record["updated_at"]), ("saving", True))
+        path = self.ws.state / "studio-main.state.json"
+        kept = json.dumps({**json.loads(path.read_text(encoding="utf-8")), "updated_at": record["started_at"] + 20})
+        for at, expected in ((10, "version_time_uncertain"), (-1, "too_soon"), (21, "saved")):
+            path.write_text(kept, encoding="utf-8")
+            self.versions[18] = (record["started_at"] + at, self.old)
+            result = self.resolve()
+            self.assertEqual(result.get("code", result["state"]), expected)
 
-    def test_a_later_refusal_in_an_older_record_leaves_the_time_unknown(self):
-        self.rewrite("save_requested_at", state="blocked", code="previous_save_unconfirmed")
+    def test_a_request_without_a_time_is_settled_only_by_a_version_after_it(self):
+        self.rewrite("save_requested_at", "save_clock", state="blocked", phase="checking_observer",
+                     code="previous_save_unconfirmed", started_at=self.asked + 60, updated_at=self.asked + 61)
+        result = self.resolve()  # Version 18 may be of the request or from before it.
+        self.assertEqual((result["state"], result["code"]), ("blocked", "request_time_unknown"))
+        self.assertTrue(self.waiting())
+        self.versions[19] = (self.asked + 90, self.old)
+        self.assertEqual((self.resolve()["state"], self.reader.call_count), ("saved", 2))
+
+    def test_an_instance_edit_after_the_version_is_named(self):
+        mcp.LIVE_EDITS[(str(self.game.root), "main")] = self.asked + 30
+        self.addCleanup(mcp.LIVE_EDITS.clear)
         result = self.resolve()
-        self.assertEqual((result["state"], result["reason"]), ("not_saved", "no_version_since_the_request"))
+        self.assertIs(result["instance_edits_from_this_server"]["pending_save"], True)
+        self.assertIn("may not hold it", result["note"])
+        self.assertNotIn("No other save", json.dumps(result))
 
     def test_a_refused_save_keeps_the_time_of_the_first(self):
         self.assertEqual(self.save()["code"], "previous_save_unconfirmed")
@@ -158,35 +255,52 @@ class ResolveTests(base.ObserverCase):
 
 
 class ReadSavedTests(unittest.TestCase):
-    ANSWER = dict(place_id=1, version=18, created="2026-12-25T02:12:58.5Z", server_time="Fri, 25 Dec 2026 02:20:00 GMT",
-                  local_time=1000.0, versions=[], scripts={"ReplicatedStorage/A.luau": "a" * 64})
+    LIST = dict(place_id=1, versions=[{"version": 17, "created": "2026-12-25T02:00:00Z"},
+                                      {"version": 18, "created": "2026-12-25T02:12:58.5Z"}],
+                clock=[[999.0, "Fri, 25 Dec 2026 02:19:59 GMT", 999.2], [999.4, "Fri, 25 Dec 2026 02:20:00 GMT", 999.5]])
+    CONTENT = dict(place_id=1, version=18, created="2026-12-25T02:12:58.5Z", scripts={"ReplicatedStorage/A.luau": "a" * 64})
 
-    def read(self, output, code=0):
+    def read(self, output, code=0, version=None):
         ws = Mock(root=Path("game"), config={"places": {"main": {"place_id": 1}}})
         raw = output if isinstance(output, bytes) else json.dumps(output).encode()
         with patch.object(observer_save.binaries, "cargo_binary", return_value="studioworkflow-tc"), \
                 patch.object(observer_save.subprocess, "run", return_value=Mock(stdout=raw, returncode=code)) as run:
-            result = observer_save._read_saved(ws, "main")
-        self.assertEqual(run.call_args.args[0][-1], "--read-saved")
+            result = (observer_save._scripts_of(ws, "main", version) if version else observer_save._saved_versions(ws, "main", 1798164780.0))
+        self.assertEqual(run.call_args.args[0][5:], ["--read-saved", *(["--version", str(version)] if version else ["--back-to", "2026-12-25T01:58:00"])])
         return result
 
-    def test_the_clock_of_this_computer_dates_the_version(self):
-        version, created, scripts = self.read(self.ANSWER)
-        # 421.5 s before the server answered, and one more for the fraction that its header drops.
-        self.assertEqual((version, created, scripts), (18, 1000.0 - 421.5 - 1, self.ANSWER["scripts"]))
+    def test_the_turn_of_a_second_dates_the_versions_closely(self):
+        newest, older = self.read(self.LIST)
+        # 02:20:00 began between 999.0, when 02:19:59 was still to be told, and 999.5.
+        self.assertEqual((newest.number, older.number), (18, 17))
+        self.assertAlmostEqual(newest.earliest, 999.0 - 421.5, 3)
+        self.assertAlmostEqual(newest.latest, 999.5 - 421.5, 3)
 
-    def test_nothing_else_is_a_version(self):
+    def test_one_answer_leaves_a_second_open(self):
+        newest = self.read({**self.LIST, "clock": self.LIST["clock"][1:]})[0]
+        self.assertAlmostEqual(newest.latest - newest.earliest, 1.1, 3)
+
+    def test_a_clock_set_between_the_questions_keeps_the_last_one(self):
+        newest = self.read({**self.LIST, "clock": [[10.0, "Fri, 25 Dec 2026 02:19:59 GMT", 10.1], *self.LIST["clock"][1:]]})[0]
+        self.assertAlmostEqual(newest.latest, 999.5 - 421.5, 3)
+
+    def test_the_scripts_of_a_version(self):
+        self.assertEqual(self.read(self.CONTENT, version=18), self.CONTENT["scripts"])
+        for wrong in (dict(place_id=2), dict(version=17), dict(scripts=[]), dict(scripts={"A.luau": "a"})):
+            with self.subTest(wrong=wrong), self.assertRaises((ValueError, TypeError)):
+                self.read({**self.CONTENT, **wrong}, version=18)
+
+    def test_nothing_else_is_a_list(self):
         for output, code, expected in ((b"", 2, "observer_update_required"),
-                                       ({"place_id": 1, "error": "saved_version_refused"}, 1, "saved_version_refused"),
+                                       ({"place_id": 1, "error": "saved_versions_refused"}, 1, "saved_versions_refused"),
                                        ({"error": "Not a code"}, 1, "saved_version_unreadable"),
-                                       (self.ANSWER, 1, "saved_version_unreadable")):
+                                       (self.LIST, 1, "saved_version_unreadable")):
             with self.subTest(expected=expected), self.assertRaisesRegex(observer_save._Blocked, f"^{expected}$"):
                 self.read(output, code)
-        for wrong in (dict(place_id=2), dict(version=0), dict(version=True), dict(version="18"), dict(scripts=[]),
-                      dict(scripts={"A.luau": "a"}), dict(created="yesterday"), dict(server_time="now"),
-                      dict(local_time="1")):
+        for wrong in (dict(place_id=2), dict(versions=[]), dict(versions=[{"version": True, "created": "2026-12-25T02:00:00Z"}]),
+                      dict(versions=[{"version": 1, "created": "yesterday"}]), dict(clock=[]), dict(clock=[["1", "now", 2]])):
             with self.subTest(wrong=wrong), self.assertRaises((ValueError, TypeError)):
-                self.read({**self.ANSWER, **wrong})
+                self.read({**self.LIST, **wrong})
 
 
 if __name__ == "__main__":
