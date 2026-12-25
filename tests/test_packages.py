@@ -309,6 +309,15 @@ class PackageTest(unittest.TestCase):
         thread.join(10)
         self.assertRegex(str(outcome["error"]), "plugin is outdated")
 
+    def test_an_export_that_nobody_waits_for_is_not_left_for_studio(self):
+        self.snapshot([self.record()])
+        for calls, said in ((None, "did not export"), (mock.Mock(gave_up=lambda: True), "Cancelled. Nothing was sent")):
+            with self.subTest(said=said), mock.patch.object(packages, "upload") as upload, \
+                    self.assertRaisesRegex((ValueError, RuntimeError), said):
+                packages.publish(self.workspace, "lobby", "555", confirm=True, wait=0, calls=calls)
+            upload.assert_not_called()
+        self.assertEqual(self.post("/heartbeat", package_exports=True)["package_exports"], [])
+
     def test_plugin_failure_and_bad_payloads_do_not_upload(self):
         self.snapshot([self.record()])
         with mock.patch.object(packages, "upload") as upload:

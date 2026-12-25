@@ -1,5 +1,6 @@
 """A client drops a request after a minute. What takes longer goes on, and the answer says so."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,10 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
-from studioworkflow import config, edit_owner, mcp, mcp_jobs, observer_save, opencloud, studio_lifecycle
+from studioworkflow import (config, edit_owner, mcp, mcp_jobs, observer_save, opencloud, packages, studio,
+                            studio_lifecycle)
 
 
 class Case(unittest.TestCase):
@@ -291,6 +294,60 @@ class CloudLimitTests(Case):
             self.ask("cloud_luau", script="return 1", confirm=True)
         self.assertLessEqual(waits[0], 10)
         self.assertLessEqual(run.call_args.kwargs["wait_seconds"], 5)
+
+
+class CancelledWrites(Case):
+    """Nothing leaves after the client cancelled. Its reply is dropped, so nobody would know."""
+
+    def cancelled(self, tool, **arguments):
+        launch, jobs = mcp_jobs._launch, []
+        with mock.patch.object(mcp_jobs, "_launch", side_effect=lambda *given: jobs.append(launch(*given)) or jobs[0]):
+            self.assertIsNone(self.ask(tool, 7, confirm=True, **arguments))
+        (job,) = jobs
+        self.assertTrue(job.done.wait(30))
+        self.assertEqual((job.result["code"], job.result["state"]), ("cancelled", "cancelled"))
+        self.assertIn("Nothing was sent", job.result["message"])
+
+    def test_a_publish_cancelled_while_the_place_downloads(self):
+        def download(*_, **__):
+            mcp.CALLS.cancel(7)
+            return b"<roblox!x"
+        with (mock.patch.object(packages, "read_key", return_value="key"), mock.patch.object(studio, "universe_of", return_value=9),
+              mock.patch.object(studio, "save_status", return_value={"latest_version": 40, "safe_to_close": True}),
+              mock.patch.object(studio, "latest_saved_version", return_value=7),
+              mock.patch.object(studio, "download_place", side_effect=download), mock.patch.object(studio, "upload_place") as upload):
+            self.cancelled("experience", action="publish")
+        upload.assert_not_called()
+
+    def test_a_restart_cancelled_while_the_universe_is_looked_up(self):
+        with (mock.patch.object(packages, "read_key", return_value="key"), mock.patch.object(packages, "call") as sent,
+              mock.patch.object(studio, "universe_of", side_effect=lambda _: mcp.CALLS.cancel(7) or 9)):
+            self.cancelled("experience", action="restart_servers")
+        sent.assert_not_called()
+
+    def test_a_package_cancelled_while_studio_exports_it(self):
+        with (mock.patch.object(packages, "read_key", return_value="key"), mock.patch.object(packages, "upload") as upload,
+              mock.patch("studioworkflow.bridge.Workspace.require_ready"),
+              mock.patch.object(packages.time, "sleep", side_effect=lambda _: mcp.CALLS.cancel(7))):
+            self.cancelled("packages", action="publish", package="555")
+        upload.assert_not_called()
+
+    def test_a_write_cancelled_before_it_leaves_or_while_the_rate_limit_holds_it(self):
+        limited = HTTPError("https://example.invalid", 429, "", {}, io.BytesIO())
+        for early, tries in ((True, 0), (False, 1)):
+            cloud = object.__new__(opencloud.OpenCloud)
+            cloud.key, cloud.calls = "key", mcp.CALLS
+
+            def universe(*_, early=early):
+                if early:
+                    mcp.CALLS.cancel(7)
+                return 9
+            with (self.subTest(early=early), mock.patch.object(mcp.Game, "cloud", return_value=cloud),
+                  mock.patch.object(mcp.Game, "universe", side_effect=universe), mock.patch.object(opencloud, "tls_context"),
+                  mock.patch.object(opencloud.time, "sleep", side_effect=lambda _: mcp.CALLS.cancel(7)),
+                  mock.patch.object(opencloud, "urlopen", side_effect=[limited, AssertionError]) as sent):
+                self.cancelled("datastore", action="increment", store="S", key="k", amount=500)
+                self.assertEqual(sent.call_count, tries)
 
 
 if __name__ == "__main__":

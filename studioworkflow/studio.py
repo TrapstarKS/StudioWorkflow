@@ -27,6 +27,7 @@ from urllib.parse import urlencode
 from . import (bridge_ports, detached, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
                studio_lifecycle, studio_session)
 from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
+from .cloud_http import stop_if_cancelled
 from .packages import APIKeyError, CloudError, LostWrite
 from .progress import Progress
 
@@ -1645,7 +1646,7 @@ def upload_place(key, universe, place_id, data):
     return version
 
 
-def publish_place(workspace, place, *, source=None, confirm=False, only=None):
+def publish_place(workspace, place, *, source=None, confirm=False, only=None, calls=None):
     """Publishes the whole saved cloud version; an observed-script allowlist guards cross-place promotion."""
     source = source or place
     publication.validate_places(workspace, place, source)
@@ -1659,10 +1660,10 @@ def publish_place(workspace, place, *, source=None, confirm=False, only=None):
         except BlockingIOError:
             return {"place": place, "source": source, "state": "busy",
                     "note": "Another publication to this place is running in this workspace"}
-        return _publish_place(workspace, place, source=source, confirm=True, only=only)
+        return _publish_place(workspace, place, source=source, confirm=True, only=only, calls=calls)
 
 
-def _publish_place(workspace, place, *, source, confirm, only):
+def _publish_place(workspace, place, *, source, confirm, only, calls=None):
     places = workspace.config["places"]
     audit = publication.payload_diff(workspace, place, source)
     guard = publication.publication_guard(audit, only)
@@ -1703,6 +1704,7 @@ def _publish_place(workspace, place, *, source, confirm, only):
     if only is not None and guard["state"] != "passed":
         return {**result, "state": "audit_blocked",
                 "note": "The observed script audit is unavailable or contains unexpected paths; review payload-diff."}
+    stop_if_cancelled(calls)
     data = download_place(key, source_id, saved["latest_version"])
     if only is not None:
         checked = publication.payload_diff(workspace, place, source)
@@ -1710,6 +1712,7 @@ def _publish_place(workspace, place, *, source, confirm, only):
             return {**result, "state": "audit_changed", "payload_diff": checked,
                     "publication_guard": publication.publication_guard(checked, only),
                     "note": "Observed scripts changed during the download; review the new audit and retry."}
+    stop_if_cancelled(calls)
     try:
         version = upload_place(key, universe, target_id, data)
     except LostWrite as error:
@@ -1727,7 +1730,7 @@ def _publish_place(workspace, place, *, source, confirm, only):
     return result
 
 
-def restart_servers(workspace, places, *, confirm=False, all_versions=False, bleed_minutes=0):
+def restart_servers(workspace, places, *, confirm=False, all_versions=False, bleed_minutes=0, calls=None):
     """Dry run unless confirm. The places must share one universe. bleed_minutes 0 disconnects the players at once."""
     minutes = str(bleed_minutes).strip()
     if isinstance(bleed_minutes, bool) or not re.fullmatch(r"[0-9]+(\.0+)?", minutes) or float(minutes) > 60:
@@ -1751,6 +1754,7 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
         return {**result, "state": "dry_run",
                 "note": "Kicks live players on these places. Repeat with --confirm only on an explicit owner order. "
                         "Without --all-versions Roblox only restarts servers running an older version."}
+    stop_if_cancelled(calls)
     packages.call(Request(f"https://apis.roblox.com/cloud/v2/universes/{universe}:restartServers",
                           data=_json.dumps(body).encode(), method="POST",
                           headers={"x-api-key": key, "content-type": "application/json"}), lost=RESTART_LOST)

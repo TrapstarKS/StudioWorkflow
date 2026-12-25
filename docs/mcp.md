@@ -693,6 +693,7 @@ The MCP observer rebuild looks for `cargo.exe` on Windows or `cargo` on macOS in
 - A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end. A badge needs a `name`, and `enabled: false` creates it switched off. `bleed_minutes` of a restart is a whole number from 1 to 60. With 0 or without it the servers close at once.
 - A write that takes more than 50 seconds, such as the publish of a large place, answers `state: "running"` with a `job_id` and goes on. Read its end with `studio` `action: "wait"`, and do not send it again.
 - `cloud_luau` waits up to `wait` seconds (45 by default, and at most when an MCP client calls) and then answers the `task` of a script that still runs. Call it again with that `task`, never with the script.
+- A call that the client cancelled sends nothing that had not left yet: a publish during its download or export, or a write that the rate limit holds back.
 
 The Open Cloud tools use the key configured with `init --package-key-file` ([setup](setup.md#open-cloud-key)). Add the scopes each API needs:
 

@@ -274,7 +274,7 @@ class Game:
 
     def cloud(self):
         from .opencloud import OpenCloud
-        return OpenCloud(SimpleWorkspace(self))  # each call reads the key file, which can hold a new key
+        return OpenCloud(SimpleWorkspace(self), CALLS)  # each call reads the key file, which can hold a new key
 
     # --- Studio's own MCP server ---
 

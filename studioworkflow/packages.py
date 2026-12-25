@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from .bridge import digest, read_text
-from .cloud_http import READ_PAUSES, urlopen
+from .cloud_http import READ_PAUSES, stop_if_cancelled, urlopen
 
 ASSETS_API = "https://apis.roblox.com/assets/v1"
 OPERATION_TIMEOUT_SECONDS = 90
@@ -90,7 +90,7 @@ def read_key(workspace):
     return key
 
 
-def request_export(workspace, place, package_id, wait, source="place"):
+def request_export(workspace, place, package_id, wait, source="place", calls=None):
     export_id = secrets.token_hex(16)
     with workspace.connect() as connection:
         connection.execute("INSERT INTO package_exports(id,place,package_id,state,created,source) VALUES(?,?,?,'requested',?,?)",
@@ -103,10 +103,13 @@ def request_export(workspace, place, package_id, wait, source="place"):
                 return dict(export)
             if export["state"] == "failed":
                 raise ValueError("Studio could not export the package: " + export["detail"])
-            if time.monotonic() >= deadline:
+            late, cancelled = time.monotonic() >= deadline, calls is not None and calls.gave_up()
+            if late or cancelled:
                 connection.execute("UPDATE package_exports SET state='failed',completed=?,detail=? WHERE id=? AND state='requested'",
-                                   (time.time(), "Export request timed out", export_id))
-                raise ValueError("Studio did not export the package in time; open the place in Edit mode with the bridge running")
+                                   (time.time(), "Cancelled" if cancelled else "Export request timed out", export_id))
+        stop_if_cancelled(calls)
+        if late:
+            raise ValueError("Studio did not export the package in time; open the place in Edit mode with the bridge running")
         time.sleep(0.25)
 
 
@@ -274,7 +277,7 @@ def record_publish(workspace, row):
             time.sleep(1)
 
 
-def publish(workspace, place, selector, *, confirm=False, wait=60):
+def publish(workspace, place, selector, *, confirm=False, wait=60, calls=None):
     owner = workspace.config.get("package_owner")
     if owner and place != owner:
         raise ValueError(f"Publish packages from the owner place '{owner}'")
@@ -306,11 +309,12 @@ def publish(workspace, place, selector, *, confirm=False, wait=60):
         return {**result, "state": "dry_run",
                 "next": f"package-publish --place {place} --package {package_id} --confirm"}
     key = read_key(workspace)
-    export = request_export(workspace, place, package_id, wait)
+    export = request_export(workspace, place, package_id, wait, calls=calls)
     if previous and previous["sha256"] == export["sha256"]:
         return {**result, "state": "unchanged", "revision": previous["revision"]}
     check_base(key, package_id, export, previous)
     data = Path(export["file"]).read_bytes()
+    stop_if_cancelled(calls)
     revision = upload(key, package_id, data)
     record_publish(workspace, (package_id, revision, place, export["sha256"], json.dumps(manifest, sort_keys=True), time.time()))
     return {**result, "state": "published", "revision": revision, **keep(workspace, package_id, revision, data),
@@ -404,7 +408,7 @@ def apply_sources(workspace, rbxm, package, sources, output=None):
         "matched": report["matched"]}
 
 
-def publish_offline(workspace, place, selector, *, confirm=False):
+def publish_offline(workspace, place, selector, *, confirm=False, calls=None):
     owner = workspace.config.get("package_owner")
     if owner and place != owner:
         raise ValueError(f"Publish packages from the owner place '{owner}'")
@@ -439,6 +443,7 @@ def publish_offline(workspace, place, selector, *, confirm=False):
         data = output.read_bytes()
         if latest_version(key, package_id) != cache["revision"]:
             raise ValueError("Someone published this package while the edit was being prepared; run package-refresh and retry")
+        stop_if_cancelled(calls)
         revision = upload(key, package_id, data)
         cached = keep(workspace, package_id, revision, data)
         manifest = {path: digest(content) for path, content in sources.items()}

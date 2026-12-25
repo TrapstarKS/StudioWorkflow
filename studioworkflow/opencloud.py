@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request
 
-from .cloud_http import urlopen
+from .cloud_http import stop_if_cancelled, urlopen
 from .packages import read_key, tls_context
 
 BASE = "https://apis.roblox.com"
@@ -68,8 +68,10 @@ def _hint(url):
 
 
 class OpenCloud:
-    def __init__(self, workspace):
-        self.key = read_key(workspace)
+    calls = None  # an mcp.Calls: a cancelled call sends no write
+
+    def __init__(self, workspace, calls=None):
+        self.key, self.calls = read_key(workspace), calls
 
     def call(self, method, path, *, query=None, body=None, form=None, files=None, content_type=None, seconds=SECONDS):
         url = BASE + path
@@ -86,6 +88,8 @@ class OpenCloud:
         left = seconds
         unknown = "" if method == "GET" else UNKNOWN
         for attempt in range(RETRIES + 1):
+            if method != "GET":
+                stop_if_cancelled(self.calls)
             request = Request(url, data=data, method=method, headers=headers)
             began = time.monotonic()
             try:
@@ -175,7 +179,7 @@ class OpenCloud:
             raise CloudError(f"Unexpected task response: {task}. The code may have run.{UNKNOWN}")
         while task.get("state") in (None, "QUEUED", "PROCESSING", "STATE_UNSPECIFIED"):
             left = deadline - time.monotonic()
-            if left <= 0:
+            if left <= 0 or self.calls is not None and self.calls.gave_up():
                 return {"state": task.get("state"), "task": path,
                         "note": "The script was sent and still runs. Do not run it again: call again with the task path to poll"}
             time.sleep(min(2, left))

@@ -46,6 +46,14 @@ class PublicationTest(unittest.TestCase):
             studio.publish_place(self.workspace, "main", confirm=True)
         self.assertEqual(failed.exception.details["code"], "delivery_unknown")
 
+    def test_a_cancelled_publish_sends_nothing(self):
+        for asked in (1, 2):  # before the download, and after it
+            answers = iter([False] * (asked - 1) + [True])
+            stack, _, upload = self.cloud()
+            with self.subTest(asked=asked), stack, self.assertRaisesRegex(RuntimeError, "Cancelled. Nothing was sent"):
+                studio.publish_place(self.workspace, "main", confirm=True, calls=mock.Mock(gave_up=lambda: next(answers)))
+            upload.assert_not_called()
+
     def test_diff_reads_observed_inventory_not_editable_files(self):
         atomic_write(self.workspace.work_file("main", self.path), "local destination")
         atomic_write(self.workspace.work_file("hub", self.path), "local source")

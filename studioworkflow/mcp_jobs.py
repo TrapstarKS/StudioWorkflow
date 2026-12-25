@@ -40,7 +40,8 @@ class Job:
             self.error = error
             details = getattr(error, "details", None)
             details = details if isinstance(details, dict) else {}
-            self.result = {"ok": False, **issue(error, self.phase, code=details.get("code")), "state": "unconfirmed"}
+            self.result = {"ok": False, **issue(error, self.phase, code=details.get("code")),
+                           "state": details.get("state", "unconfirmed")}
             if details.get("action"):
                 self.result["action"] = details["action"]
         finally:
