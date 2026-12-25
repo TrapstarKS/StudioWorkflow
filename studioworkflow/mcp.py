@@ -601,7 +601,9 @@ def is_number(value):
         return False
 
 
-INSTANCE_WRITES = ("set_properties", "create_instance", "undo")  # the other tools that change something ask for confirm
+# They change something without asking for confirm.
+UNCONFIRMED_WRITES = ("set_properties", "create_instance", "undo", "hold", "pause_sync", "cloud_luau", "game_passes",
+                      "developer_products")
 
 
 def call_tool(target, name, arguments):
@@ -616,7 +618,7 @@ def call_tool(target, name, arguments):
             return function(target.isolated_workspace(arguments), payload)
         play_arguments(arguments)
     known = TOOLS[name][2]
-    if ("confirm" in known or name in INSTANCE_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
+    if ("confirm" in known or name in UNCONFIRMED_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
         raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
     for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
@@ -4980,6 +4982,8 @@ def tool_datastore(game, a):
         require_confirm(a, f"{action} changes live player data.")
     if action == "set" and a.get("value") is None:
         raise ToolError("set needs value. Nothing was changed.")
+    if action == "increment" and (not float(a.get("amount") or 0).is_integer() or not float(a.get("amount") or 0)):
+        raise ToolError("increment needs amount, a whole number other than 0. Nothing was changed.")
     return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
                                   a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
 
@@ -4987,6 +4991,8 @@ def tool_datastore(game, a):
 def tool_messaging(game, a):
     place = game.place(a.get("place"))
     require_confirm(a, "Publishing reaches every live server of the experience.")
+    if not a.get("topic") or a.get("message") is None:
+        raise ToolError("publish_message needs topic and message. Nothing was published.")
     return game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message"))
 
 
@@ -5035,7 +5041,10 @@ def tool_badges(game, a):
         return game.cloud().create_badge(game.universe(place), a.get("name"), a.get("description", ""), a.get("image"),
                                          int(a.get("expected_cost", 0)))
     if action == "update":
-        return game.cloud().update_badge(a.get("id"), {k: a.get(k) for k in ("name", "description", "enabled")})
+        fields = {k: a.get(k) for k in ("name", "description", "enabled")}
+        if a.get("image") or all(value is None for value in fields.values()):
+            raise ToolError("update changes name, description or enabled, not the image. Nothing was changed.")
+        return game.cloud().update_badge(a.get("id"), fields)
     raise ToolError("action must be create or update")
 
 
@@ -5044,6 +5053,8 @@ def tool_bans(game, a):
     action = a.get("action", "list")
     if action in ("ban", "unban"):
         require_confirm(a, f"{action} affects a real player.")
+    if action == "ban" and a.get("duration_seconds") is not None and float(a["duration_seconds"]) < 1:
+        raise ToolError("duration_seconds must be 1 or more. Without it the ban has no end. Nobody was banned.")
     return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
                                      a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
                                      a.get("page_token"))
