@@ -41,15 +41,13 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Session | `setup`, `update`, `status`, `studio` (open the right place, save, resolve_save, saved, close, wait) |
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `finish`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
-| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name. A place of hundreds of thousands of instances [opens in under a second](#large-files) |
-| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get, export and [your own Luau](#run-a-script-over-a-file) inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get, export and [your own Luau](#run-a-script-over-a-file) inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls. A place of hundreds of thousands of instances [opens in under a second](#large-files) |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
 | Team Create observer | `connect`, `disconnect`, `undo` |
 | Headless Play and Edit captures | `play_test`, see [isolated replication](play-test.md#isolated-replication) and [viewport PNGs](play-test.md#viewport-captures) |
 | Asset preparation | [`seed_assets`](recording.md#prepare-assets-without-play) checks supported references and prepares authorized content from a saved document without running scripts. Check the loaded versions for [script selection](recording.md#overlay-selected-scripts) and [MP4 recording](recording.md#record-at-60-fps) in `play_test`. |
-
 | Texts of the tools | `help`: the [whole text](#short-texts-and-short-answers) and fields of a tool, or a page of the skill |
 
 ### Short texts and short answers
@@ -72,12 +70,11 @@ A program that reads these answers should send `full: true` or `mode: "full"` ov
 
 ### The short list
 
-The table above names 44 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
+The table above names 45 tools, whose texts and fields fill a client's context before any work. Start the server with `--tools short`, or with `STUDIOWORKFLOW_TOOLS=short` in its environment, and it shows 13 instead: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin` and `help`. It is off by default, also in the Claude Code plugin, because [saved permission rules](#rules-to-redo-for-the-short-list) stop matching.
 
-- Most take an `action`, and each action is one of the 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
-- Most take an `action`, and each action is one of the other 43 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
+- Most take an `action`, and each action is one of the other 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
-- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 44 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 45 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
 
 #### Rules to redo for the short list
 
@@ -100,7 +97,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
-Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution.
+Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
 
 ## CLI and MCP coverage
 

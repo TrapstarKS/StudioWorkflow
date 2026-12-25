@@ -80,6 +80,16 @@ class ShortListTests(unittest.TestCase):
                  for name, (_, _, actions) in mcp_tools.SHORT.items() if actions}
         self.assertEqual(rows, moved)
 
+    def test_the_documentation_lists_every_tool_once_and_counts_them(self):
+        page = (Path(__file__).resolve().parents[1] / "docs/mcp.md").read_text(encoding="utf-8")
+        table = page.split("\n## Tools\n\n", 1)[1].split("\n\n", 1)[0].splitlines()[2:]
+        groups = [row.split("|")[1].split("](")[0].strip() for row in table]
+        self.assertEqual(len(groups), len(set(groups)))
+        self.assertEqual(set(mcp.TOOLS) - set(re.findall(r"`(\w+)`", "\n".join(table))), set())
+        short = page.split("### The short list", 1)[1].split("\n####", 1)[0]
+        self.assertEqual([int(count) for count in re.findall(r"(\d+) (?:tools|names|instead)", short)],
+                         [len(mcp.TOOLS), len(mcp_tools.SHORT), len(mcp.TOOLS) - 1, len(mcp.TOOLS)])
+
     def test_an_older_call_is_never_changed(self):
         for name in mcp.TOOLS:
             for arguments in ({}, {"place": "main", "paths": ["A.luau"]}, {"place": "main", "wait": 0}):
