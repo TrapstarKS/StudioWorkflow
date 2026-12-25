@@ -508,6 +508,19 @@ class StudioReplyTests(RouteCase):
                 self.assertEqual(len(self.game.window.sent), 1)
                 self.assertIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
 
+    def test_every_edit_uses_the_one_studio_connection_of_the_game(self):
+        window = self.game.window
+        window.answer = lambda request: {"ok": True, "result": {"path": "Workspace.A"} if "batch" not in request else {
+            "results": [{"ok": True, "result": {}} for _ in request["batch"]]}}
+        self.game._studio = None
+        with (mock.patch("studioworkflow.studio.studio_mcp_command", return_value=["studio-mcp"]),
+              mock.patch("studioworkflow.studio.StudioMCP") as started):
+            started.return_value.__enter__.return_value = window
+            self.call("set_properties", path="Workspace.A", properties={"Anchored": True})
+            self.call("set_properties", edits=self.EDITS)
+            self.assertIs(self.game._studio, window)
+        self.assertEqual((started.call_count, len(window.sent)), (1, 2))
+
     def test_nothing_leaves_while_studio_is_in_play(self):
         self.game.window.playing = True
         with self.assertRaisesRegex(mcp.ToolError, "Studio is in Play.*Nothing was sent"):

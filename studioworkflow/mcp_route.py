@@ -535,7 +535,7 @@ def one_session(host, game):
     if not isinstance(game, host.Game) or game.pinned is not None:
         return game
     own = copy.copy(game)
-    own.pinned = []
+    own.pinned, own.shared = [], game
     return own
 
 
@@ -571,6 +571,7 @@ def write(host, game, place, operation, fields):
 
 def write_studio(host, game, place, operation, fields, absent):
     """The edit goes to the open Studio, because `absent` says that no observer has the place."""
+    game = getattr(game, "shared", None) or game  # a connection opened from the copy would stay open, one for each edit
     if operation == "run" and fields.get("read_only"):
         raise host.ToolError(f"{absent} read_only needs the observer's scratch copy, which Studio does not have. "
                              f"{NOT_SENT}") from absent

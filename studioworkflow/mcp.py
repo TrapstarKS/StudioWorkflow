@@ -198,6 +198,7 @@ class Game:
         return status
 
     pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
+    shared = None  # and the Game it was copied from, whose Studio connection it uses
 
     def live(self, place, operation, **fields):
         if operation == "save_version":
