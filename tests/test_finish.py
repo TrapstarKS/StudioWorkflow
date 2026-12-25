@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from studioworkflow import bridge, finish, mcp, mcp_bridge, mcp_jobs, mcp_lanes, mcp_transport, observer_save
-from studioworkflow import studio_lifecycle, syntax
+from studioworkflow import saved_content, studio_lifecycle, syntax
 
 import test_bridge_live as live
 from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
@@ -288,6 +288,22 @@ class SaveTests(FinishCase):
         self.assertEqual((result["ok"], result["verdict"], result["version"], result["saved_content"]),
                          (False, "saved_not_compared", 12, "not_compared"))
         self.assertEqual(result["files"][0], {"path": "A.luau", "contained": None})
+
+    def test_deep_folders_fit_the_limit_of_one_read(self):
+        paths = [f"ServerStorage/{'/'.join('abcdefghi')}/M{index}.luau" for index in range(32)]
+        game, asked = self.desk(), []
+        for path in paths:
+            self.write(path, TEXT)
+        original = game.cli
+        game.cli = lambda command, *rest: (command == "studio-saved" and asked.append(
+            [value.partition("=")[2] for value in rest if str(value).startswith("--path=")]), original(command, *rest))[1]
+        self.assertEqual(self.save(game, paths=paths)["saved_files"], 32)
+        self.assertEqual(sum(asked, []), paths)
+        config = {"version": 1, "port": 1024, "installation_id": "0" * 16, "places": {"lobby": {"place_id": 7}}}
+        (self.root / "studio-workflow.json").write_text(json.dumps(config), encoding="utf-8")
+        for read in asked:  # the reader takes the paths and stops only where it needs the key
+            with self.assertRaisesRegex(RuntimeError, "Cannot read this saved version"):
+                saved_content.verify(self.root, "lobby", read, version=12)
 
     def test_a_save_longer_than_a_call_answers_its_handle_and_goes_on(self):
         self.enterContext(mock.patch.object(finish, "SAVE_MARGIN", 0))

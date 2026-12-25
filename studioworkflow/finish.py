@@ -13,7 +13,7 @@ from .change import CLOUD_VERSION_PROOF
 
 LISTED = 20
 SAVE_MARGIN = 5  # seconds that keep the verdict of a sync that did not end inside the call that asked for a save
-SAVED_PATHS = 32  # files that one read of a saved version compares
+SAVED_PATHS, SAVED_NAMES = 32, 256  # files that one read of a saved version compares, and names in all their paths
 IN_PLACE = ("in_sync", "applied")
 EARLIER = "previous_save_unconfirmed"  # the code of a save that an older one without an answer holds back
 AGAIN = "The sync goes on by itself. Call finish again with the same paths."
@@ -238,11 +238,24 @@ def held_back(core, status):
     return SETTLE if core.studio_lifecycle.blocks_studio_save(status) else COMPARE  # only Team Create saves are settled
 
 
+def reads(paths):
+    """The paths in the groups that one read of a saved version takes."""
+    group, names = [], 0
+    for path in paths:
+        size = path.count("/") + 1
+        if group and (len(group) == SAVED_PATHS or names + size > SAVED_NAMES):
+            yield group
+            group, names = [], 0
+        group.append(path)
+        names += size
+    yield group
+
+
 def saved_content(core, game, place, paths, version, confirmed):
     rows = []
     try:
-        for start in range(0, len(paths), SAVED_PATHS):
-            query = {"paths": paths[start:start + SAVED_PATHS], **({"version": version} if version else {})}
+        for group in reads(paths):
+            query = {"paths": group, **({"version": version} if version else {})}
             answer = core.saved_proof(game, place, query)
             version = answer["version"]
             rows += answer["scripts"]
