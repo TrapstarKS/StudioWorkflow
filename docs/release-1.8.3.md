@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.3 for Windows, Linux and Mac
 
-A save whose receipt was lost can be settled without Studio, a place whose observer died without a goodbye can be joined again, new script files can become scripts in one call, and a refusal says what is missing and what to do next. Everything in [1.8.2](release-1.8.2.md) still applies, including its known limits.
+A save whose receipt was lost can be settled without Studio, a place whose observer died without a goodbye can be joined again, new script files can become scripts in one call, and a refusal says what is missing and what to do next. Everything in [1.8.2](release-1.8.2.md) still applies, including its known limits. Use [1.8.4](release-1.8.4.md) now: in this version an edit without its instance can change the place itself.
 
 ## A save without a receipt
 

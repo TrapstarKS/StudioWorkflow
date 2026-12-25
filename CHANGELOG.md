@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.8.4 · Windows x64 and Linux x64
+
+See [what 1.8.4 changes](docs/release-1.8.4.md).
+
+- An edit without its instance, or with a field that the tool does not know, is refused. It could change the place itself.
+- `rbxl_query` opens a place of hundreds of thousands of instances in a fraction of a second, and `action: "run"` runs your Luau over a file.
+- The next Play of a live place starts warm, and its default report is short.
+- The bridge and the observer outlive the session that started them.
+
 ## 1.8.3 · Windows x64 and Linux x64
 
 See [what 1.8.3 changes](docs/release-1.8.3.md).
