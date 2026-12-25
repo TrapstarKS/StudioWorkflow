@@ -374,6 +374,20 @@ def atomic_write(path: Path, content: str, mode: int = 0o600, *, durable: bool =
             os.unlink(temporary)
 
 
+def finish_write(write, refused=None):
+    """`refused` answers, in place of the error, for a file that another program holds open."""
+    try:
+        write()
+    except PermissionError:
+        if refused is None:
+            raise
+        refused()
+
+
+def write_now(*arguments, refused=None, **options):
+    finish_write(functools.partial(atomic_write, *arguments, **options), refused)
+
+
 def prune_empty_directories(directory: Path, stop: Path) -> None:
     """Stops below `stop`, which is never removed."""
     try:
@@ -1376,6 +1390,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             connection.execute("INSERT OR REPLACE INTO file_identities VALUES(?,?,?,?)",
                                (place, path, session, instance_id or ""))
 
+    @staticmethod
+    def _unbind(connection, place, path):
+        for table in ("file_bases", "file_identities"):
+            connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
+
     def advance_operation_base(self, connection, operation, *, observed=False):
         try:
             local = read_text(self.work_file(operation["place"], operation["path"]))
@@ -1532,7 +1551,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             AND state='conflict' AND detail=?""", (place, path, source_hash, UNSAVED_EDIT)).fetchone() is not None
 
     def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True, prevalidated=False,
-                     write=atomic_write, local=UNREAD, mirrored=UNREAD):
+                     write=write_now, local=UNREAD, mirrored=UNREAD):
         """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
         contents it has already read."""
         if not prevalidated:
@@ -1575,14 +1594,20 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 and self._edit_never_saved(connection, place, session["session"], record, base["source"])):
             self._keep_unsaved_edit(connection, place, session["session"], record, local,
                                     bool(held) or local != base["source"])
-        elif not replaced_identity and (local == record["source"] or not held and (
-                # Without a base no later save would be sent, and line endings alone are no edit to keep.
-                local is None or same_but_line_endings(local, record["source"]) if base is None else local == base["source"])):
+        elif not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
             if local != record["source"]:
                 write(work_file, record["source"], 0o644, previous=local)
             self.set_file_base(connection, place, record["path"], record["source"],
                                session["session"] if session else "", record["metadata"].get("instance_id"),
                                current=(base, identity))
+        elif not replaced_identity and not held and base is None and same_but_line_endings(local, record["source"]):
+            # Without a base no later save would be sent, and line endings alone are no edit to keep. A file that is
+            # open elsewhere waits for the next inventory: it must not hold up the scripts that came with it.
+            self.set_file_base(connection, place, record["path"], record["source"],
+                               session["session"] if session else "", record["metadata"].get("instance_id"),
+                               current=(base, identity))
+            write(work_file, record["source"], 0o644, previous=local,
+                  refused=functools.partial(self._unbind, connection, place, record["path"]))
         elif not replaced_identity and base and base["source"] == record["source"] and session:
             # Instance IDs are local to an observer session. On an unchanged full reconnect the
             # preserved source base can be bound to the new identity.
@@ -1615,8 +1640,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
             writes = []
 
-            def write(*arguments, **options):
-                writes.append(pool.submit(atomic_write, *arguments, **options))
+            def write(*arguments, refused=None, **options):
+                writes.append((pool.submit(atomic_write, *arguments, **options), refused))
 
             reads = [read for record in records for read in (
                 (read_local, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
@@ -1625,8 +1650,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 local, mirrored = next(contents), next(contents)
                 self.apply_record(connection, place, record, snapshot=True, prevalidated=True,
                                   write=write, local=local, mirrored=mirrored)
-            for pending in writes:
-                pending.result()
+            for pending, refused in writes:
+                finish_write(pending.result, refused)
 
     @staticmethod
     def _unindex(connection, place, path):
@@ -4012,7 +4037,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 listed = differing
                 if same_but_line_endings(local, row["source"]):
                     listed = line_endings
-                    unsent = unsent or row["path"] not in based or state == "blocked"
+                    unsent = unsent or row["path"] not in based or state in ("blocked", "package")
                 listed.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
         local_only = sorted(path for path in bridge_files.listing(files) if path not in observed)
