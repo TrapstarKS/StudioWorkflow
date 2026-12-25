@@ -235,6 +235,15 @@ class SaveTests(FinishCase):
         self.assertEqual((result["verdict"], result["receipt_confirmed"]), ("content_saved", False))
         self.assertEqual(self.save(self.desk(receipt={**SAVED, "state": "nothing_new", "version": None}))["verdict"], "saved")
 
+    def test_save_says_saved_only_with_a_receipt(self):
+        later = {**SAVED, "receipt_confirmed": False, "proof": "cloud_version_after_script_edit"}
+        for receipt in (later, {**SAVED, "via": "file_menu"}, {**SAVED, "place": "other"}, {**SAVED, "state": "nothing_new", "error": "lost"}):
+            for paths in (["A.luau"], None):
+                with self.subTest(receipt=receipt, paths=paths):
+                    result = self.save(self.desk(receipt=receipt), paths=paths)
+                    self.assertEqual((result["save"], result["receipt_confirmed"], result["version"]), ("unconfirmed", False, 12))
+        self.assertEqual(self.save(self.desk())["save"], "saved")
+
     def test_a_save_held_back_by_an_older_one_without_an_answer_is_unknown(self):
         game = self.desk(receipt=observer_save.previous_unconfirmed("lobby"))
         result = self.save(game)

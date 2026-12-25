@@ -563,7 +563,7 @@ After the last edit of a script task call `finish` once with every changed file 
 
 Without `paths` it covers the whole place: every file is compiled and compared, as `verify_sync` does. That costs more, and with `save` only the files that still differed when the call began are compared with the saved version. With none, `saved_content` is `not_compared`. Name the files to prove them.
 
-`save: true` needs a request from the user and `confirm: true`. Only after `in_place` it asks for one save, as `studio` action `save` does, and then compares every file with that version by SHA-256. Nothing is published. Whatever the save answers, it is never asked again.
+`save: true` needs a request from the user and `confirm: true`. Only after `in_place` it asks for one save, as `studio` action `save` does, and then compares every file with that version by SHA-256. Nothing is published. Whatever the save answers, it is never asked again. `save` says what became of the request: `saved` or `nothing_new` only with a receipt, `unconfirmed` without one, `not_asked` when none left.
 
 | `verdict` with `save` | Meaning |
 | --- | --- |
