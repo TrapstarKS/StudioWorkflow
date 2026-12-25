@@ -118,6 +118,34 @@ class ShortListTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             mcp.handle(self.game, request("nothing"))
 
+    def test_a_field_of_another_action_is_refused_and_not_ignored(self):
+        cases = (("sync", {"paths": ["A.luau"], "save": True, "confirm": True}, "save goes with action=finish"),
+                 ("instances", {"action": "find", "class": "Part", "path": "Workspace.Map"}, "path goes with action=tree, get"),
+                 ("read", {"action": "changes", "path": "A.luau"}, "path goes with action=read"),
+                 ("cloud", {"action": "game_passes.list", "store": "s"}, "store goes with action=datastore.list"))
+        with mock.patch.object(mcp, "call_tool", side_effect=AssertionError):
+            for name, arguments, said in cases:
+                with self.subTest(name=name):
+                    reply = mcp.handle(self.game, request(name, **arguments))
+                    self.assertTrue(reply["isError"])
+                    self.assertIn("Nothing was run", text(reply))
+                    self.assertIn(said, text(reply))
+        sent = []
+        with mock.patch.object(mcp, "call_tool", side_effect=lambda game, *call: sent.append(call) or {}):
+            for name, arguments in (("sync", {"paths": ["A.luau"], "save": False, "confirm": True}),
+                                    ("sync", {"action": "finish", "paths": ["A.luau"], "save": True}),
+                                    ("instances", {"action": "find", "under": "Workspace.Map", "class": "Part"}),
+                                    ("wait_synced", {"paths": ["A.luau"], "save": True}),
+                                    ("read", {"paths": ["A.luau"], "query": "x"})):
+                self.assertNotIn("isError", mcp.handle(self.game, request(name, **arguments)))
+        self.assertEqual([name for name, _ in sent], ["wait_synced", "finish", "find_instances", "wait_synced", "read"])
+
+    def test_a_field_that_differs_between_actions_keeps_its_types(self):
+        fields = {tool["name"]: tool["inputSchema"]["properties"] for tool in self.listed("short")}
+        self.assertEqual(fields["read"]["limit"], {"type": "number"})
+        self.assertEqual(fields["instances"]["properties"], {"type": ["array", "object"]})
+        self.assertEqual(fields["play"]["perf"], {"type": ["boolean", "object"]})
+
     def test_confirmations_hold_under_the_new_names(self):
         for name, arguments in (("instances", {"action": "delete", "path": "Workspace.Part"}),
                                 ("luau", {"action": "live", "code": "x()"}),

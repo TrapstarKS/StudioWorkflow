@@ -748,7 +748,7 @@ def invoke(args):
             data["since"] = args.since
     if not isinstance(data, dict):
         raise ValueError("The arguments of a tool are a JSON object, such as {\"place\": \"main\"}")
-    name, data = mcp_tools.resolve(name, data)
+    name, data = mcp_tools.chosen(mcp.TOOLS, name, data)
     if name not in mcp.TOOLS:
         import difflib
         near = difflib.get_close_matches(name, mcp.TOOLS, 3)
