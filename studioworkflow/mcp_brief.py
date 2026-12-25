@@ -42,7 +42,7 @@ def status(value, arguments):
 def verify_sync(value, arguments):
     if "in_sync" not in value:
         return value
-    lists = ("differing", "line_endings_only", "local_only", "missing_local")
+    lists = ("differing", "pending_writes", "line_endings_only", "local_only", "missing_local")
     kept = {key: item for key, item in value.items()
             if not (key in lists and item == [] or key == "category_note")}
     if not any(value.get(name) for name in lists):

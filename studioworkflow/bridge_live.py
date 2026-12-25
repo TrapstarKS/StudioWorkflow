@@ -240,7 +240,9 @@ class LiveSync:
         place or one of these files changed meanwhile, or when it takes long to tell, as right after a start."""
         if place not in self.local_files.places:
             return None
-        inventory, changes = self.differing_files(place, OTHERS_OPENED)
+        with self.connect(durable=False) as connection:
+            going = set(self.writes_going(connection, place))  # one can arrive while the files are compared
+        inventory, changes = self.differing_files(place, OTHERS_OPENED, prove=True)
         if inventory["state"] != "current" or changes is None or any(row["path"] in paths for row in changes):
             return None
         with self.connect(durable=False) as connection:
@@ -250,8 +252,7 @@ class LiveSync:
             rows = [{"path": row["path"], "state": row["state"]} for row in changes
                     if not row.get("line_endings_only") or row["state"] == "unbased" or row["path"] in stuck]
             # A write that already left the file can still reach the place, whatever the file holds now.
-            going = {row["path"] for row in connection.execute(
-                "SELECT DISTINCT path FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain')", (place,))}
+            going.update(self.writes_going(connection, place))
             if going & paths:
                 return None
             rows += [{"path": path, "state": "pending"} for path in sorted(going - {row["path"] for row in rows})]

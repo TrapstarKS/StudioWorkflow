@@ -267,16 +267,38 @@ class Wait(LiveCase):
         self.open(self.record(), self.record("return 5\n", other))
         self.ws.archive_local_changes({})
         self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
-        for state, count in (("queued", 1), ("delivered", 1), ("uncertain", 1), ("applied", 0)):
-            with self.subTest(state=state), self.ws.connect() as connection:
+        for state, count in (("queued", 1), ("delivered", 1), ("uncertain", 1), ("applied", 1), ("applied", 0)):
+            with self.subTest(state=state, count=count), self.ws.connect() as connection:
                 connection.execute("DELETE FROM operations")
                 session = connection.execute("SELECT session FROM sessions WHERE place='main'").fetchone()[0]
-                connection.execute("""INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created)
-                    VALUES('one','main',?,?,'x','return 5\n','half',?,?)""", (session, other, state, time.time()))
+                connection.execute("""INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created,observed)
+                    VALUES('one','main',?,?,'x','return 5\n','half',?,?,?)""", (session, other, state, time.time(), not count))
                 connection.commit()
                 said = self.ws._other_files("main", {self.path})
                 self.assertEqual(said, {"count": count, "files": [{"path": other, "state": "pending"}] * count})
                 self.assertEqual(self.ws._other_files("main", {other}) is None, bool(count))
+                checked = self.ws.verify("main")
+                self.assertEqual((checked["in_sync"], checked["differing_count"], checked.get("pending_writes", [])),
+                                 (not count, 0, [{"path": other, "state": state}] * count))
+
+    def test_a_write_that_arrives_while_the_others_are_compared_is_left(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        bridge.atomic_write(self.ws.work_file("main", other), "return 6\n")
+        operation = self.ws.queue_apply("main", other)["id"]
+        self.post("/heartbeat")
+        bridge.atomic_write(self.ws.work_file("main", other), "return 5\n")
+        compare = self.ws.differing_files
+
+        def arrives(*arguments, **options):
+            answer = compare(*arguments, **options)
+            self.post("/operation/result", id=operation, outcome="applied")
+            self.post("/changes", scripts=[self.record("return 6\n", other)])
+            return answer
+
+        with patch.object(self.ws, "differing_files", side_effect=arrives):
+            self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1)
 
     def test_a_wait_that_ends_well_says_what_else_is_left(self):
         other, new, gone = (f"ReplicatedStorage/{name}.luau" for name in ("Other", "New", "Gone"))

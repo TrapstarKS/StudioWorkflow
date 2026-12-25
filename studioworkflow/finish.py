@@ -153,10 +153,14 @@ def undelivered(rows, total, answer):
 
 
 def different(compared):
-    counts = {key: compared[key] for key in ("differing_count", "local_only_count", "missing_local_count") if compared.get(key)}
-    lists = {key: compared[key] for key in ("differing", "local_only", "missing_local") if compared.get(key)}
+    kinds = "differing", "pending_writes", "local_only", "missing_local"
+    counts = {f"{name}_count": compared[f"{name}_count"] for name in kinds if compared.get(f"{name}_count")}
+    lists = {name: compared[name] for name in kinds if compared.get(name)}
     observed = compared.get("state") == "ready" and (compared.get("inventory") or {}).get("state") == "current"
-    kind = {"play": "play", "refreshing": "pending"}.get(compared.get("state"), "not_in_place" if observed else "offline")
+    # The bridge closes these by itself, except a write whose result is unknown.
+    closing = set(lists) == {"pending_writes"} and all(row.get("state") != "uncertain" for row in lists["pending_writes"])
+    kind = {"play": "play", "refreshing": "pending"}.get(
+        compared.get("state"), "offline" if not observed else "pending" if closing else "not_in_place")
     return {"verdict": "pending" if kind == "play" else kind, "in_place": compared.get("matching"), **counts, **lists,
             "next": NEXT[kind]}
 

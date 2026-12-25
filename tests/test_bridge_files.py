@@ -73,6 +73,23 @@ class Verify(FilesCase):
         self.assertEqual(([row["path"] for row in result["differing"]], result["in_sync"]), ([FIRST], False))
         self.assertEqual(len(opened), 3 if os.name == "nt" else 1)
 
+    def test_the_rest_of_the_place_is_told_only_from_files_the_watch_heard_or_this_bridge_read(self):
+        info = self.file(FIRST).stat()
+        with self.file(FIRST).open("r+b") as stream:
+            stream.write(self.sources[FIRST].encode().replace(b"alpha", b"later"))
+        os.utime(self.file(FIRST), ns=(info.st_atime_ns, info.st_mtime_ns))
+        left = {"count": 1, "files": [{"path": FIRST, "state": "modified"}]}
+        self.assertEqual(self.ws._other_files("main", {SECOND}), left)
+        with patch.object(bridge_live, "OTHERS_OPENED", 2):
+            self.assertEqual(self.ws._other_files("main", {SECOND}), None if os.name == "nt" else left)
+        self.enterContext(patch.object(type(self.ws.local_files), "watching", True))
+        if os.name != "nt":
+            return
+        self.ws.known_fingerprints()  # what a bridge that starts takes from the record of the one before it
+        self.assertEqual(self.ws._other_files("main", {SECOND}), left)
+        self.ws.verify_inherited()
+        self.assertEqual(self.ws._other_files("main", {SECOND}), left, "handed to the next scan, which did not run yet")
+
     def test_only_a_file_that_its_record_does_not_prove_is_opened(self):
         self.enterContext(patch.object(type(self.ws.local_files), "watching", True))
         result, opened = self.verify()
