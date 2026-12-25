@@ -8,6 +8,7 @@ from __future__ import annotations
 from http.client import HTTPException
 import json
 import mimetypes
+import re
 import secrets
 import time
 import uuid
@@ -73,7 +74,11 @@ class OpenCloud:
             try:
                 with urlopen(request, timeout=left, context=tls_context()) as response:
                     raw = response.read()
+                try:
                     return json.loads(raw) if raw.strip() else {}
+                except ValueError:
+                    raise CloudError(f"Open Cloud answered with something else than JSON.{unknown}",
+                                     code="cloud_invalid_response", retryable=method == "GET") from None
             except HTTPError as error:
                 error.close()
                 if error.code == 429 and attempt < RETRIES:
@@ -88,7 +93,7 @@ class OpenCloud:
                 code = ("key_rejected" if error.code in (401, 403) else
                         "cloud_rate_limited" if error.code == 429 else "cloud_http_error")
                 raise CloudError(f"Open Cloud returned {error.code}.{hint}"
-                                 f"{unknown if error.code >= 500 else ''}", code=code,
+                                 f"{unknown if error.code >= 500 or error.code < 400 or error.code == 408 else ''}", code=code,
                                  retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
             except (URLError, OSError, HTTPException):
                 left -= time.monotonic() - began + 1
@@ -118,7 +123,12 @@ class OpenCloud:
             if not form and not files:
                 raise CloudError("nothing to update")
             self.call("PATCH", f"{root}/{_id(item_id)}", form=form, files=files)
-            return {"updated": True, single: item_id, "current": self.call("GET", f"{root}/{_id(item_id)}/creator")}
+            result = {"updated": True, single: item_id}
+            try:
+                result["current"] = self.call("GET", f"{root}/{_id(item_id)}/creator")
+            except CloudError as error:  # the change was accepted: only the look at it failed
+                result["current_error"] = str(error)
+            return result
         raise CloudError(f"unknown action {action}")
 
     def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=90):
@@ -127,13 +137,19 @@ class OpenCloud:
                          body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
         path = task.get("path")
         if not path:
-            raise CloudError(f"Unexpected task response: {task}")
+            raise CloudError(f"Unexpected task response: {task}. The code may have run: read back what it changes before "
+                             "sending it again.")
         deadline = time.monotonic() + wait_seconds
         while task.get("state") in (None, "QUEUED", "PROCESSING", "STATE_UNSPECIFIED"):
             if time.monotonic() > deadline:
                 return {"state": task.get("state"), "task": path, "note": "Still running; call again with the task path to poll"}
             time.sleep(2)
-            task = self.call("GET", f"/cloud/v2/{path}")
+            try:
+                task = self.call("GET", f"/cloud/v2/{path}")
+            except CloudError as error:  # without the path, the only way on would be to run the code again
+                return {"state": task.get("state"), "task": path,
+                        "note": f"The code was sent and may have run, but its state could not be read: {error} "
+                                "Call again with the task path to poll, not with the script"}
         result = {"state": task.get("state"), "task": path}
         if task.get("output") is not None:
             result["results"] = (task.get("output") or {}).get("results")
@@ -159,19 +175,19 @@ class OpenCloud:
             return self.call("GET", root, query={"maxPageSize": limit or 100, "pageToken": page_token, "filter": filter_})
         if not store:
             raise CloudError("store is required")
-        entries = f"{root}/{quote(store, safe='')}" + (f"/scopes/{quote(scope, safe='')}" if scope else "") + "/entries"
+        entries = f"{root}/{_segment(store)}" + (f"/scopes/{_segment(scope)}" if scope else "") + "/entries"
         if action == "list":
             return self.call("GET", entries, query={"maxPageSize": limit or 100, "pageToken": page_token,
                                                      "filter": f'id.startsWith("{prefix}")' if prefix else None})
         if not key:
             raise CloudError("key is required")
-        entry = f"{entries}/{quote(key, safe='')}"
+        entry = f"{entries}/{_segment(key)}"
         if action == "get":
             return self.call("GET", entry)
         if action == "set":
             return self.call("PATCH", entry, query={"allowMissing": allow_missing}, body={"value": value})
         if action == "increment":
-            return self.call("POST", f"{entry}:increment", body={"amount": int(amount or 1)})
+            return self.call("POST", f"{entry}:increment", body={"amount": 1 if amount is None else _whole("amount", amount)})
         if action == "delete":
             return self.call("DELETE", entry) or {"deleted": key}
         raise CloudError(f"unknown action {action}")
@@ -203,6 +219,8 @@ class OpenCloud:
 
     def update_badge(self, badge_id, fields):
         fields = {k: v for k, v in fields.items() if v is not None}
+        if not fields:
+            raise CloudError("nothing to update")
         self.call("PATCH", f"/legacy-badges/v1/badges/{_id(badge_id)}", body=fields)
         return {"updated": True, "badge_id": badge_id}
 
@@ -218,8 +236,11 @@ class OpenCloud:
             if action == "ban":
                 restriction.update({"privateReason": private_reason or "", "displayReason": display_reason or "",
                                     "excludeAltAccounts": bool(exclude_alts)})
-                if duration_seconds:
-                    restriction["duration"] = f"{int(duration_seconds)}s"
+                if duration_seconds is not None:
+                    seconds = _whole("duration_seconds", duration_seconds)
+                    if seconds < 1:
+                        raise CloudError("duration_seconds must be above 0. Leave it out for a ban without an end. Nothing was changed.")
+                    restriction["duration"] = f"{seconds}s"
             return self.call("PATCH", f"{root}/{_id(user_id)}",
                              query={"updateMask": "gameJoinRestriction", "idempotencyKey.key": str(uuid.uuid4()),
                                     "idempotencyKey.firstSent": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
@@ -231,6 +252,19 @@ def _id(value):
     if value is None or not str(value).strip().isdigit():
         raise CloudError("a numeric id is required")
     return str(value).strip()
+
+
+def _whole(name, value):
+    if isinstance(value, bool) or not re.fullmatch(r"[+-]?[0-9]+(?:\.0+)?", str(value).strip()):
+        raise CloudError(f"{name} must be a whole number. Nothing was changed.")
+    return int(str(value).strip().split(".")[0])
+
+
+def _segment(name):
+    """A name as one step of an address. "." and ".." have no encoded form: they stand for what holds the name."""
+    if str(name) in (".", ".."):
+        raise CloudError(f"{name!r} cannot be named in an Open Cloud address. Nothing was sent.")
+    return quote(str(name), safe="")
 
 
 def _multipart(fields, files):

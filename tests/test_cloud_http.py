@@ -221,5 +221,73 @@ class KeyFile(unittest.TestCase):
         self.assertEqual(self.read(b"\xef\xbb\xbfabc123==\r\n"), "abc123==")
 
 
+class CloudAnswers(unittest.TestCase):
+    """What a call says when only a part of it is known."""
+    def setUp(self):
+        self.sent = []
+        self.enterContext(mock.patch.object(opencloud, "tls_context"))
+        self.enterContext(mock.patch.object(opencloud, "time", mock.Mock(monotonic=lambda: 0.0)))
+
+    def cloud(self, *answers):
+        answers = iter(answers)
+
+        def opened(request, **_):
+            self.sent.append((request.get_method(), request.full_url.removeprefix(opencloud.BASE), request.data))
+            result = next(answers)
+            if isinstance(result, Exception):
+                raise result
+            return contextlib.nullcontext(io.BytesIO(result)) if isinstance(result, bytes) else answer(result)
+
+        self.enterContext(mock.patch.object(opencloud, "urlopen", side_effect=opened))
+        cloud = object.__new__(opencloud.OpenCloud)
+        cloud.key = "key"
+        return cloud
+
+    def test_code_that_was_sent_keeps_its_task_when_a_poll_fails(self):
+        cloud = self.cloud({"path": "tasks/9", "state": "PROCESSING"}, refused(500), refused(500))
+        result = cloud.run_luau(1, 2, "code")
+        self.assertEqual((result["task"], result["state"]), ("tasks/9", "PROCESSING"))
+        self.assertIn("may have run", result["note"])
+        self.assertEqual([method for method, *_ in self.sent], ["POST", "GET", "GET"])
+        with self.assertRaisesRegex(opencloud.CloudError, "The code may have run"):
+            self.cloud({}).run_luau(1, 2, "code")
+
+    def test_an_accepted_change_is_not_a_failure_when_the_look_at_it_is(self):
+        result = self.cloud(b"", refused(503), refused(503)).monetization("game-passes", 1, "update", "5", {"price": 3})
+        self.assertEqual(result, {"updated": True, "gamePassId": "5", "current_error": "Open Cloud returned 503."})
+
+    def test_a_write_answered_with_a_web_page_is_not_known_to_be_done(self):
+        with self.assertRaisesRegex(opencloud.CloudError, "read it back before sending it again") as failed:
+            self.cloud(b"<html>").publish_message(1, "topic", "text")
+        self.assertFalse(failed.exception.retryable)
+        with self.assertRaises(opencloud.CloudError) as failed:
+            self.cloud(b"<html>").universe(1)
+        self.assertEqual(str(failed.exception), "Open Cloud answered with something else than JSON.")
+
+    def test_a_name_that_stands_for_its_parent_is_not_sent(self):
+        cloud = self.cloud()
+        for names in (("S", ".."), ("S", "."), ("..", "k"), ("S", "k", "..")):
+            with self.subTest(names=names), self.assertRaisesRegex(opencloud.CloudError, "Nothing was sent"):
+                cloud.datastore(1, "delete", *names)
+        self.assertEqual(self.sent, [])
+        self.cloud(b"").datastore(1, "delete", "S", "../x")
+        self.assertEqual(self.sent[0][1], "/cloud/v2/universes/1/data-stores/S/entries/..%2Fx")
+
+    def test_a_number_is_sent_as_given_or_not_at_all(self):
+        cloud = self.cloud({}, {}, {})
+        for amount in (None, 0, -3.0):
+            cloud.datastore(1, "increment", "S", "k", amount=amount)
+        self.assertEqual([json.loads(data)["amount"] for *_, data in self.sent], [1, 0, -3])
+        self.sent.clear()
+        with self.assertRaisesRegex(opencloud.CloudError, "whole number. Nothing was changed"):
+            cloud.datastore(1, "increment", "S", "k", amount=2.9)
+        for seconds in (0, -5, 0.5):  # without a duration the ban has no end
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(opencloud.CloudError, "Nothing was changed"):
+                cloud.restrictions(1, "ban", "7", seconds)
+        with self.assertRaisesRegex(opencloud.CloudError, "nothing to update"):
+            cloud.update_badge("7", {"name": None})
+        self.assertEqual(self.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()
