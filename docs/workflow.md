@@ -36,7 +36,7 @@ An agent gets these sequences from the skill, and the same order works from a te
 | Interface or behavior | One `play_test` with `local_scripts` and every check in `steps`. Fix all that it shows and run once more, then deliver | The last run passes and its pictures show the change |
 | Instances | One read for the exact paths, one `set_properties` or `create_instance` with `edits`, and one `get_instance` with `paths` | The values are right and `delivery.status` is not `partial` |
 | Read a file | One `rbxl_query` with `action: "scan"` per question | `truncated` is false |
-| Save | The last `finish` with `save: true` and `confirm: true`, or `studio` with `action: "save"` | `verdict` is `saved` or `content_saved`, or `state` is `saved` or `nothing_new`, without `receipt_confirmed: false` or `read_only: true` |
+| Save | The last `finish` with `save: true` and `confirm: true`, or `studio` with `action: "save"` | `verdict` is `saved`, or `state` is `saved` or `nothing_new` without `receipt_confirmed: false` or `read_only: true`. `content_saved` proves only the scripts |
 
 `status` is needed once, to see which game this is. After a `finish` with `in_place`, `verify_sync` finds nothing new about those files: it is for a place whose state nobody knows.
 

@@ -4,7 +4,7 @@
 
 - `observer` and `studio` in `source` are the place now. `saved_version` and `last_export` are a file: `age_seconds` says how old it is, and `live` why no editor answered. In a file a class matches its exact name, except bases such as `BasePart` and `GuiObject`, and a path with `~2` is refused.
 - `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place. Without an editor, in Play or during a handoff nothing is sent and the error says so: do not look for another way in.
-- Read `delivery.status`, not `ok`: `sent` left whole, `partial` names what did not, `failed` changed nothing. `session_ended` and the code `delivery_unknown` are unknown: read the instance back, never repeat it and never send it through another tool.
+- Read `delivery.status`, not `ok`: `sent` (observer) or `applied_in_studio` left whole, `partial` names what did not, `failed` changed nothing. `session_ended` and the code `delivery_unknown` are unknown: read the instance back, never repeat it and never send it through another tool.
 - Up to 100 changes go in one call: `edits` in `set_properties` and `create_instance`, `paths` in `delete_instance` (always with `confirm: true`). Each result has its own status. Send again only what says `refused` or `not_sent`. `get_instance` with `paths` and `find_instances` with `properties` read many at once. In `live_luau` an error in the middle keeps what already ran.
 - `read_only: true` runs on a scratch copy. Check `read_only: true` in the answer. On `scratch_confirmed: false` stop: the place may have changed.
 - `undo` takes back what this connection did in the observer. In Studio an edit is one undo step there. Nothing is saved until the place is.
