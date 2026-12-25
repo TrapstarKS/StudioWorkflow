@@ -13,6 +13,7 @@ local request = HttpService:JSONDecode(REQUEST)
 local segments = {}
 local unchanged = {} -- one check for each thing that this request tried to change
 local made = {} -- what each `create` of a batch made, by its number there
+local touched = nil -- the instance of the last set or create
 
 local function fail(message)
     error(message, 0)
@@ -268,7 +269,11 @@ local function fromJson(current, value)
         if type(value) ~= "string" and type(value) ~= "table" then
             fail("expected the path of an instance")
         end
-        return resolve(value)
+        local target = resolve(value)
+        if target == game then
+            fail("expected the path of an instance, not game")
+        end
+        return target
     end
     fail(`{kind} cannot be set through this tool`)
 end
@@ -652,6 +657,7 @@ end
 function operations.set()
     local instance = resolve(request.path)
     local changed, unverified = applyPlan(planProperties(instance, false))
+    touched = instance
     return { path = pathOf(instance), changed = changed, unverified_properties = unverified }
 end
 
@@ -697,6 +703,7 @@ function operations.create()
     if request.number then
         made[request.number] = instance
     end
+    touched = instance
     return result
 end
 
@@ -751,8 +758,9 @@ end
 local function runBatch(operation)
     local writes, limit = request.writes, request.reply_chars
     local entries, size, changed = {}, 0, false
+    local instances = {}
     for _, item in request.batch do
-        request, unchanged = item, {}
+        request, unchanged, touched = item, {}, nil
         if writes then
             segments = {}
         end
@@ -767,6 +775,7 @@ local function runBatch(operation)
             entry.restored = isRestored()
         end
         table.insert(entries, entry)
+        instances[entry] = if ok then touched else nil
         if writes and (ok or not entry.restored) then
             changed = true
             if not ok then
@@ -778,6 +787,11 @@ local function runBatch(operation)
     unchanged = if changed then { function()
         return false
     end } else {}
+    -- A later rename or move can change the ~number of an earlier path.
+    segments = {}
+    for entry, instance in instances do
+        entry.result.path = pathOf(instance)
+    end
     return { results = entries }, changed
 end
 

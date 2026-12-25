@@ -170,6 +170,44 @@ class ObserverEditTests(ObserverCase):
                                            edit("Workspace.Doors", Anchored=True)])
         self.assertEqual(len(self.asked), 3)
 
+    def test_a_path_that_a_later_rename_changed_is_marked(self):
+        self.answers["Workspace.Door~3"] = sent("Workspace.Gate")
+        self.answers["Workspace.Door~2"] = sent("Workspace.Gate~1")
+        answer = self.call("set_properties", edits=[
+            {"path": "Workspace.Lamp", "properties": {"Anchored": True}},
+            {"path": "Workspace.Door~3", "properties": {"Name": "Gate"}},
+            {"path": "Workspace.Door~2", "properties": {"Name": "Gate"}}])
+        self.assertEqual([result.get("path_changed") for result in answer["results"]], [None, True, None])
+        self.assertIn("find those instances again", answer["note"])
+
+    def test_an_edit_that_names_no_instance_sends_nothing(self):
+        file = "ReplicatedStorage/Config.luau"  # a folder beside the script answers to its name too
+        moves = [{"path": "Workspace.Kit", "properties": {"Parent": parent}} for parent in ("", "game", " game. ", None, file)]
+        wrong = [("set_properties", edit) for edit in (*moves, {"path": file, "properties": {"Archivable": True}})]
+        wrong += [("create_instance", {"parent": file, "class": "Folder"}),
+                  ("create_instance", {"parent": "Workspace", "class": "Folder", "source": "return 1"})]
+        for tool, edit in wrong:
+            for arguments in (edit, {"edits": [edit]}):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "Nothing was sent"):
+                    self.call(tool, **arguments)
+        for arguments in ({"path": file}, {"paths": ["Workspace.A", file]}):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "script file.*Nothing was sent"):
+                self.call("delete_instance", confirm=True, **arguments)
+        self.assertEqual(self.asked, [])
+
+    def test_a_reference_to_what_the_call_creates_is_refused_and_a_text_is_not(self):
+        def create(kind, **properties):
+            self.call("create_instance", edits=[{"parent": "Workspace", "class": "Folder", "name": "Kit"},
+                                                {"parent": "Workspace", "class": kind, "name": "B", "properties": properties}])
+
+        for value in ("Workspace.Kit", "game.Workspace.Kit.Leaf", ["Workspace", "Kit"]):
+            with self.subTest(value=value), self.assertRaisesRegex(mcp.ToolError, "Value names what.*Nothing was sent"):
+                create("ObjectValue", Value=value)
+        self.assertEqual(self.asked, [])
+        create("StringValue", Value="Workspace.Kit", Tags=["Workspace", "Kit"])
+        create("TextLabel", Text="Workspace.Kit", Name="Workspace.Kit")
+        self.assertEqual(len(self.asked), 4)
+
     def test_children_go_under_the_parent_made_in_the_same_call(self):
         # The place already had a Kit, so the new one is Kit~2.
         self.answers["Kit"] = sent("Workspace.Kit~2")
@@ -370,6 +408,17 @@ class StudioBatchTests(RouteCase):
         self.assertEqual((statuses(answer), answer["ok"]), (["applied_in_studio"] * 2, True))
         self.assertEqual(self.children(), [("Door", "MeshPart"), ("Kit", "Folder")])
 
+    def test_each_path_is_the_one_after_the_last_rename(self):
+        answer = self.call("set_properties", edits=[
+            {"path": f"Workspace.Door~{number}", "properties": {"Name": "Gate"}} for number in (3, 2, 1)])
+        self.assertEqual([result["path"] for result in answer["results"]], [f"Workspace.Gate~{n}" for n in (3, 2, 1)])
+        self.assertIs(answer["ok"], True)
+
+    def test_a_reference_never_means_the_place_itself(self):
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "ObjectValue", "properties": {"Value": value}} for value in ("", "game")])
+        self.assertEqual((statuses(answer), len(self.children())), (["refused"] * 2, 4))
+
     def test_a_clamped_number_is_not_verified_and_a_whole_enum_name_is_taken(self):
         answer = self.call("create_instance", edits=[
             {"parent": "Workspace", "class": "Humanoid", "properties": {"Slope": 89.1}},
@@ -411,6 +460,10 @@ class FindPropertiesTests(ObserverCase):
         self.assertEqual(answer["results"][0], {**self.MATCHES[0], "properties": {"Anchored": True}})
         self.assertIn("no child", answer["results"][1]["error"])
         self.assertIn("changed meanwhile", answer["results"][2]["error"])
+        # Workspace["A.B"] was found, and its dotted path leads to B inside A.
+        self.answers["Workspace.A"] = {**PART, "name": "B", "path": "Workspace.A", "properties": {}}
+        self.assertIn("changed meanwhile", self.call("find_instances", name="Part", properties=["Anchored"])
+                      ["results"][0]["error"])
         self.assertEqual(self.asked[0], ("get", {"path": "Workspace.A", "properties": ["Anchored"]}))
         with self.assertRaisesRegex(mcp.ToolError, "list of property names"):
             self.call("find_instances", name="Part", properties="Anchored")

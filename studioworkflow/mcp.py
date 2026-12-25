@@ -2936,12 +2936,7 @@ def edit_instances(game, a, operation, **fields):
         raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. Several go in {several}. "
                         f"{mcp_route.NOT_SENT}")
     game = mcp_route.one_session(sys.modules[__name__], game)
-    properties = fields.get("properties")
-    for path in (fields.get("path"), fields.get("parent"),
-                 properties.get("Parent") if isinstance(properties, dict) else None):
-        if instance := isinstance(path, str) and instance_paths.script_file(path):
-            raise ToolError(f"{path} is a script file. An edit names the instance: {instance}. A folder beside the script "
-                            f"can have the same name, so check its class with get_instance first. {mcp_route.NOT_SENT}")
+    mcp_batch.check_target(sys.modules[__name__], fields)
     with explained_paths(game, place) if operation != "run" else contextlib.nullcontext():
         return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields))
 
