@@ -13,6 +13,7 @@ local request = HttpService:JSONDecode(REQUEST)
 local segments = {}
 local unchanged = {} -- one check for each thing that this request tried to change
 local made = {} -- what each `create` of a batch made, by its number there
+local touched = nil -- the instance of the last set or create
 
 local function fail(message)
     error(message, 0)
@@ -34,7 +35,7 @@ local function isScript(instance)
     return instance:IsA("LuaSourceContainer")
 end
 
--- Same-named siblings read Name~1, Name~2, as in the observer API.
+-- Same-named siblings read Name~1, Name~2, as in the observer API. A name that ends like that itself reads Name~2~1.
 local function segmentOf(instance, parent)
     local known = segments[parent]
     if not known then
@@ -48,7 +49,7 @@ local function segmentOf(instance, parent)
             end
         end
         for child, entry in ordinals do
-            known[child] = if counts[entry[1]] > 1 then `{entry[1]}~{entry[2]}` else entry[1]
+            known[child] = if counts[entry[1]] > 1 or entry[1]:match("~%d+$") then `{entry[1]}~{entry[2]}` else entry[1]
         end
         segments[parent] = known
     end
@@ -120,6 +121,8 @@ end
 local function round(number)
     if number ~= number or math.abs(number) == math.huge then
         return tostring(number)
+    elseif number % 1 == 0 then
+        return number -- the rounding below would change a long id
     end
     return math.round(number * 1000) / 1000
 end
@@ -205,6 +208,14 @@ local function toCFrame(value, current)
         return CFrame.new(Vector3.new(table.unpack(numbers(value, 3, "[x, y, z] or {position, rotation}"))))
             * current.Rotation
     end
+    for key in value do
+        if key ~= "position" and key ~= "rotation" then
+            fail(`expected [x, y, z] or \{position, rotation}, not \{{key}}`)
+        end
+    end
+    if next(value) == nil then
+        fail("expected [x, y, z] or {position, rotation}")
+    end
     local position = current.Position
     if value.position ~= nil then
         position = Vector3.new(table.unpack(numbers(value.position, 3, "position as [x, y, z]")))
@@ -226,7 +237,7 @@ end
 
 local function toEnum(value, current)
     for _, item in current.EnumType:GetEnumItems() do
-        if item.Name == value or item.Value == value then
+        if item.Name == value or item.Value == value or tostring(item) == value then
             return item
         end
     end
@@ -266,7 +277,11 @@ local function fromJson(current, value)
         if type(value) ~= "string" and type(value) ~= "table" then
             fail("expected the path of an instance")
         end
-        return resolve(value)
+        local target = resolve(value)
+        if target == game then
+            fail("expected the path of an instance, not game")
+        end
+        return target
     end
     fail(`{kind} cannot be set through this tool`)
 end
@@ -290,6 +305,14 @@ local function sameJson(left, right)
         end
     end
     return true
+end
+
+-- A clamped number is not the one that was asked for. Only what a 32-bit float loses is let through.
+local function sameValue(left, right)
+    if type(left) == "number" and type(right) == "number" then
+        return left == right or math.abs(left - right) <= 0.00001 * math.max(1, math.abs(right))
+    end
+    return sameJson(toJson(left), toJson(right))
 end
 
 -- Reads
@@ -479,10 +502,10 @@ local function planProperty(instance, name, value, cleared)
             instance[name] = current
         end,
         restored = function()
-            return instance[name] == current or sameJson(toJson(instance[name]), toJson(current))
+            return instance[name] == current or sameValue(instance[name], current)
         end,
         holds = function()
-            return sameJson(toJson(instance[name]), toJson(planned))
+            return sameValue(instance[name], planned)
         end,
     }
 end
@@ -524,7 +547,7 @@ local function planAttributes(instance, values, cleared)
         end,
         holds = function()
             for key, value in planned do
-                if not sameJson(toJson(instance:GetAttribute(key)), toJson(value)) then
+                if not sameValue(instance:GetAttribute(key), value) then
                     return false
                 end
             end
@@ -579,7 +602,7 @@ local function planTags(instance, tags)
 end
 
 local function planProperties(instance, creating)
-    local plan = {}
+    local plan, move = {}, nil
     local properties = request.properties or {}
     if properties.Source ~= nil then
         fail("edit the script file instead (studio/<place>/Files); it syncs with conflict checks")
@@ -606,12 +629,18 @@ local function planProperties(instance, creating)
                 if parent == instance or parent:IsDescendantOf(instance) then
                     fail("cannot parent an instance to itself or a descendant")
                 end
+                move = step
+            else
+                table.insert(plan, step)
             end
-            table.insert(plan, step)
         end
     end
     for _, name in request.cleared do
         table.insert(plan, planProperty(instance, name, nil, true))
+    end
+    -- Last, because moving back would put the instance after its siblings and change their ~numbers.
+    if move then
+        table.insert(plan, move)
     end
     return plan
 end
@@ -642,6 +671,7 @@ end
 function operations.set()
     local instance = resolve(request.path)
     local changed, unverified = applyPlan(planProperties(instance, false))
+    touched = instance
     return { path = pathOf(instance), changed = changed, unverified_properties = unverified }
 end
 
@@ -687,6 +717,7 @@ function operations.create()
     if request.number then
         made[request.number] = instance
     end
+    touched = instance
     return result
 end
 
@@ -741,8 +772,9 @@ end
 local function runBatch(operation)
     local writes, limit = request.writes, request.reply_chars
     local entries, size, changed = {}, 0, false
+    local instances = {}
     for _, item in request.batch do
-        request, unchanged = item, {}
+        request, unchanged, touched = item, {}, nil
         if writes then
             segments = {}
         end
@@ -757,6 +789,7 @@ local function runBatch(operation)
             entry.restored = isRestored()
         end
         table.insert(entries, entry)
+        instances[entry] = if ok then touched else nil
         if writes and (ok or not entry.restored) then
             changed = true
             if not ok then
@@ -768,6 +801,11 @@ local function runBatch(operation)
     unchanged = if changed then { function()
         return false
     end } else {}
+    -- A later rename or move can change the ~number of an earlier path.
+    segments = {}
+    for entry, instance in instances do
+        entry.result.path = pathOf(instance)
+    end
     return { results = entries }, changed
 end
 

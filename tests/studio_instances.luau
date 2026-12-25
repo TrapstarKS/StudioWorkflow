@@ -24,6 +24,17 @@ roblox.implementMethod("ChangeHistoryService", "FinishRecording", function(_, id
     recordings[tonumber(identifier)].finish = operation.Name
 end)
 
+-- Lune keeps any number. This one is clamped, as Studio does with most of them.
+local slope = 89
+roblox.implementProperty("Humanoid", "Slope", function()
+    return slope
+end, function(_, value)
+    slope = math.clamp(value, 0, 89)
+end)
+roblox.implementProperty("Humanoid", "LongId", function()
+    return 125367368550847
+end)
+
 local place = roblox.Instance.new("DataModel")
 place.PlaceId = 7
 

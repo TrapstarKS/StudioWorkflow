@@ -485,9 +485,12 @@ def query_saved(file, operation, fields):
                         if not fields.get("exact") or match["name"].casefold() == str(name).casefold()]
         return {"results": results[:limit], "truncated": truncated or len(results) > limit,
                 **({} if results else exact)}
-    names = fields.get("properties")
-    answer = ask_file({**query, "path": saved_path(fields.get("path")),
+    names, path = fields.get("properties"), fields.get("path")
+    answer = ask_file({**query, "path": saved_path(path),
                        **({"properties": names} if names else {"decode_attributes": True})})
+    last = re.sub(r"~[0-9]+$", "", str(path[-1])) if isinstance(path, list) and path else None
+    if last is not None and answer.get("name", last) != last:
+        raise Answered(f"a saved file splits a name at its dots, and this path led to {answer['name']}, not to {last}")
     result = {key: value for key, value in answer.items() if key not in ("missing", "attribute_limits")}
     result["properties"] = dict(answer.get("properties") or {}, **{name: None for name in answer.get("missing") or []})
     if not names:

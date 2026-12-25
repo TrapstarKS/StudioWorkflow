@@ -171,6 +171,56 @@ class ObserverEditTests(ObserverCase):
                                            edit("Workspace.Doors", Anchored=True)])
         self.assertEqual(len(self.asked), 3)
 
+    def test_a_path_that_a_later_rename_changed_is_marked(self):
+        self.answers["Workspace.Door~3"] = sent("Workspace.Gate")
+        self.answers["Workspace.Door~2"] = sent("Workspace.Gate~1")
+        answer = self.call("set_properties", edits=[
+            {"path": "Workspace.Lamp", "properties": {"Anchored": True}},
+            {"path": "Workspace.Door~3", "properties": {"Name": "Gate"}},
+            {"path": "Workspace.Door~2", "properties": {"Name": "Gate"}}])
+        self.assertEqual([result.get("path_changed") for result in answer["results"]], [None, True, None])
+        self.assertIn("find those instances again", answer["note"])
+
+    def test_an_edit_that_names_no_instance_sends_nothing(self):
+        file = "ReplicatedStorage/Config.luau"  # a folder beside the script answers to its name too
+        moves = [{"path": "Workspace.Kit", "properties": {"Parent": parent}} for parent in ("", "game", " game. ", None, file)]
+        wrong = [("set_properties", edit) for edit in (*moves, {"path": file, "properties": {"Archivable": True}})]
+        wrong += [("create_instance", {"parent": file, "class": "Folder"}),
+                  ("create_instance", {"parent": "Workspace", "class": "Folder", "source": "return 1"})]
+        for tool, edit in wrong:
+            for arguments in (edit, {"edits": [edit]}):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "Nothing was sent"):
+                    self.call(tool, **arguments)
+        for arguments in ({"path": file}, {"paths": ["Workspace.A", file]}):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "script file.*Nothing was sent"):
+                self.call("delete_instance", confirm=True, **arguments)
+        self.assertEqual(self.asked, [])
+
+    def test_an_object_that_no_editor_reads_as_a_value_sends_nothing(self):
+        # Both editors took these for a CFrame without position and rotation, changed nothing and called it done.
+        for value in ({"x": 1, "y": 2, "z": 3}, {"Position": [1, 2, 3]}, {"position": [1, 2, 3], "angle": 90}, {}):
+            for arguments in ({"path": "Workspace.A", "properties": {"CFrame": value}},
+                              {"edits": [{"path": "Workspace.A", "properties": {"CFrame": value}}]}):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "CFrame.*Nothing was sent"):
+                    self.call("set_properties", **arguments)
+        self.assertEqual(self.asked, [])
+        self.call("set_properties", path="Workspace.A", properties={
+            "CFrame": {"position": [1, 2, 3]}, "Size": {"x": 1, "y": 2, "z": 3}, "Attributes": {"Level": 3}})
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_reference_to_what_the_call_creates_is_refused_and_a_text_is_not(self):
+        def create(kind, **properties):
+            self.call("create_instance", edits=[{"parent": "Workspace", "class": "Folder", "name": "Kit"},
+                                                {"parent": "Workspace", "class": kind, "name": "B", "properties": properties}])
+
+        for value in ("Workspace.Kit", "game.Workspace.Kit.Leaf", ["Workspace", "Kit"]):
+            with self.subTest(value=value), self.assertRaisesRegex(mcp.ToolError, "Value names what.*Nothing was sent"):
+                create("ObjectValue", Value=value)
+        self.assertEqual(self.asked, [])
+        create("StringValue", Value="Workspace.Kit", Tags=["Workspace", "Kit"])
+        create("TextLabel", Text="Workspace.Kit", Name="Workspace.Kit")
+        self.assertEqual(len(self.asked), 4)
+
     def test_children_go_under_the_parent_made_in_the_same_call(self):
         # The place already had a Kit, so the new one is Kit~2.
         self.answers["Kit"] = sent("Workspace.Kit~2")
@@ -365,6 +415,16 @@ class ReadSeveralTests(ObserverCase):
         self.assertEqual((answer["source"], len(answer["results"])), ("last_export", 3))
         self.assertIn("no instance", answer["results"][1]["error"])
 
+    def test_a_saved_copy_does_not_answer_with_another_instance_for_a_name_with_dots(self):
+        self.game.live.side_effect = mcp.NotLive("state: stopped")
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+        # The place has Workspace["A.B"] and Workspace.A.B, and the file reader takes the second.
+        self.query.side_effect = lambda query: {**PART, "name": query["path"].split(".")[-1], "path": query["path"]}
+        answer = self.call("get_instance", paths=[["Workspace", "A.B"], ["Workspace", "Door~1"]], properties=["Anchored"])
+        self.assertIn("led to B, not to A.B", answer["results"][0]["error"])
+        self.assertEqual(answer["results"][1]["name"], "Door")
+
     def test_path_and_paths_together_are_refused(self):
         for arguments in ({"path": "Workspace", "paths": self.PATHS}, {"paths": []}, {"paths": [""]}):
             with self.subTest(arguments=arguments), self.assertRaises(mcp.ToolError):
@@ -435,6 +495,53 @@ class StudioBatchTests(RouteCase):
         self.assertEqual((statuses(answer), answer["ok"]), (["applied_in_studio"] * 2, True))
         self.assertEqual(self.children(), [("Door", "MeshPart"), ("Kit", "Folder")])
 
+    def test_each_path_is_the_one_after_the_last_rename(self):
+        answer = self.call("set_properties", edits=[
+            {"path": f"Workspace.Door~{number}", "properties": {"Name": "Gate"}} for number in (3, 2, 1)])
+        self.assertEqual([result["path"] for result in answer["results"]], [f"Workspace.Gate~{n}" for n in (3, 2, 1)])
+        self.assertIs(answer["ok"], True)
+
+    def test_an_edit_that_fails_in_the_middle_keeps_the_order_of_the_siblings(self):
+        # After it, Door~1 must still be the same instance: the caller is told to correct the edit and send it again.
+        answer = self.call("set_properties", edits=[{"path": "Workspace.Door~1", "properties": {
+            "Parent": "Workspace.Kit", "Anchored": True, "Attributes": {"no such name!": 1}}}])
+        self.assertEqual(statuses(answer), ["refused"])
+        self.assertEqual(self.children(), [(child["name"], child["class"]) for child in self.TREE["Workspace"]])
+        self.assertIs(self.after["tree"]["Workspace"][0]["anchored"], False)
+
+    def test_studio_knows_a_cframe_by_its_type(self):
+        with mock.patch.object(mcp_batch, "check_target"):
+            answer = self.call("set_properties", edits=[{"path": "Workspace.Door", "properties": {"CFrame": value}}
+                                                        for value in ({"x": 1, "y": 2, "z": 3}, {}, {"position": [1, 2, 3]})])
+        self.assertEqual(statuses(answer), ["refused", "refused", "applied_in_studio"])
+
+    def test_a_reference_never_means_the_place_itself(self):
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "ObjectValue", "properties": {"Value": value}} for value in ("", "game")])
+        self.assertEqual((statuses(answer), len(self.children())), (["refused"] * 2, 4))
+
+    def test_a_clamped_number_is_not_verified_and_a_whole_enum_name_is_taken(self):
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Humanoid", "properties": {"Slope": 89.1}},
+            {"parent": "Workspace", "class": "Humanoid", "properties": {"Slope": 45.5}},
+            {"parent": "Workspace", "class": "Part", "properties": {"Material": "Enum.Material.Neon"}},
+            {"parent": "Workspace", "class": "Part", "properties": {"Material": "Enum.Font.Neon"}}])
+        self.assertEqual(statuses(answer), ["applied_in_studio"] * 3 + ["refused"])
+        self.assertEqual([result.get("unverified_properties") for result in answer["results"]],
+                         [["Slope"], None, None, None])
+
+    def test_a_name_that_ends_like_a_sibling_number_has_its_own_path(self):
+        self.TREE = {"Workspace": [{"name": name, "class": "Part"} for name in ("Door", "Door", "Door~2")]}
+        paths = [match["path"] for match in self.call("find_instances", name="Door")["results"]]
+        self.assertEqual(paths, ["Workspace.Door~1", "Workspace.Door~2", "Workspace.Door~2~1"])
+        self.call("set_properties", path=paths[2], properties={"Anchored": True})
+        self.assertEqual([part["anchored"] for part in self.after["tree"]["Workspace"]], [False, False, True])
+
+    def test_a_long_id_reads_whole(self):
+        self.TREE = {"Workspace": [{"name": "Rig", "class": "Humanoid"}]}
+        answer = self.call("get_instance", path="Workspace.Rig", properties=["LongId", "Slope"])
+        self.assertEqual(answer["properties"], {"LongId": 125367368550847, "Slope": 89})
+
     def test_several_reads_come_in_order_and_within_the_reply(self):
         paths = ["Workspace.Door~2", "Workspace.Nope", "Workspace.Kit"]
         answer = self.call("get_instance", paths=paths, properties=["Anchored"])
@@ -461,6 +568,10 @@ class FindPropertiesTests(ObserverCase):
         self.assertEqual(answer["results"][0], {**self.MATCHES[0], "properties": {"Anchored": True}})
         self.assertIn("no child", answer["results"][1]["error"])
         self.assertIn("changed meanwhile", answer["results"][2]["error"])
+        # Workspace["A.B"] was found, and its dotted path leads to B inside A.
+        self.answers["Workspace.A"] = {**PART, "name": "B", "path": "Workspace.A", "properties": {}}
+        self.assertIn("changed meanwhile", self.call("find_instances", name="Part", properties=["Anchored"])
+                      ["results"][0]["error"])
         self.assertEqual(self.asked[0], ("get", {"path": "Workspace.A", "properties": ["Anchored"]}))
         with self.assertRaisesRegex(mcp.ToolError, "list of property names"):
             self.call("find_instances", name="Part", properties="Anchored")

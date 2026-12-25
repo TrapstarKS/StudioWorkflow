@@ -9,7 +9,7 @@ import json
 import re
 import time
 
-from . import mcp_route
+from . import instance_paths, mcp_route
 from .new_scripts import outcome
 
 
@@ -21,6 +21,9 @@ NEEDED = {"set": ("path", "properties"), "create": ("parent", "class")}
 KEPT = ("path", "file", "descendants", "unverified_properties", "not_replicated", "scripts")
 # The observer adds this to every edit that left. The note of the call says it once.
 USUAL = "Delivery and save are unconfirmed"
+SCRIPTS = ("Script", "LocalScript", "ModuleScript")
+TEXTS = ("Name", "Text", "PlaceholderText", "ActionText", "ObjectText", "DisplayName", "ToolTip")  # never an instance
+CFRAMES = ("C0", "C1", "CoordinateFrame", "Focus", "Grip", "PivotOffset", "Transform", "Value", "WorldPivot")
 MADE = ("sent", "partial", "unconfirmed", "not_needed", "applied_in_studio")
 SENT_NOTE = ("Every edit was made in this observer's copy and sent. ok stays false only because Team Create acknowledges "
              "no instance change. Read them back (get_instance with paths) before relying on them and do not repeat the "
@@ -58,6 +61,31 @@ def valid_path(value):
         isinstance(value, list) and bool(value) and all(isinstance(name, str) for name in value))
 
 
+def check_target(host, edit, called=""):
+    """What an edit names is one instance: no script file, no place itself, no source for what holds none."""
+    def refuse(message):
+        raise host.ToolError(f"{called}{message} {mcp_route.NOT_SENT}")
+
+    properties = edit.get("properties")
+    moves = isinstance(properties, dict) and "Parent" in properties
+    for path in (edit.get("path"), edit.get("parent"), properties["Parent"] if moves else None):
+        if instance := isinstance(path, str) and instance_paths.script_file(path):
+            refuse(f"{path} is a script file. An edit names the instance: {instance}. A folder beside the script can have "
+                   "the same name, so check its class with get_instance first.")
+    # An editor reads null, "" and "game" as the place itself and would move the instance out of every service.
+    if moves and not (valid_path(properties["Parent"]) and any(names_of(properties["Parent"]))):
+        refuse("properties.Parent must name one instance, such as Workspace.Map. delete_instance removes one.")
+    for name, value in properties.items() if isinstance(properties, dict) else ():
+        # An editor would leave out the names it does not know and call an unchanged CFrame done.
+        if isinstance(value, dict) and name != "Attributes" and not (
+                value and value.keys() <= {"position", "rotation"} or
+                value.keys() <= {"x", "y", "z"} and "CFrame" not in name and name not in CFRAMES):
+            refuse(f"properties.{name} takes a list such as [x, y, z], or an object with position and/or rotation for a "
+                   "CFrame.")
+    if edit.get("source") and edit.get("class") not in SCRIPTS:
+        refuse(f"source is only for {', '.join(SCRIPTS)}, and class is {edit.get('class')}.")
+
+
 def shown(path):
     return path if isinstance(path, str) else ".".join(path)
 
@@ -74,18 +102,34 @@ def paths_in(edit):
     return [path for path in (edit["path"], *edit["properties"].values()) if valid_path(path)]
 
 
+def moved_spots(edit):
+    """Where a rename or a move takes the instance from and to. Paths through both can mean another one afterwards."""
+    changed, old = edit["properties"], steps(edit["path"])
+    if not old or not changed.keys() & {"Name", "Parent"}:
+        return ()
+    parent = steps(changed["Parent"]) if valid_path(changed.get("Parent")) else old[:-1]
+    return old, parent + ((str(changed.get("Name", old[-1][0])), 1),)
+
+
 def shifted(edits):
     """(edit, later one) where a rename or a move changes which instance a path in the later one means, or None."""
     for index, edit in enumerate(edits):
-        changed, old = edit["properties"], steps(edit["path"])
-        if not old or not changed.keys() & {"Name", "Parent"}:
-            continue
-        parent = steps(changed["Parent"]) if valid_path(changed.get("Parent")) else old[:-1]
-        new = parent + ((str(changed.get("Name", old[-1][0])), 1),)
-        for later in range(index + 1, len(edits)):
-            if any(through(steps(path), spot) for path in paths_in(edits[later]) for spot in (old, new)):
+        spots = moved_spots(edit)
+        for later in range(index + 1, len(edits)) if spots else ():
+            if any(through(steps(path), spot) for path in paths_in(edits[later]) for spot in spots):
                 return index, later
     return None
+
+
+def mark_changed_paths(edits, results):
+    """The observer told each path right after its edit, and a later rename or move can have changed it."""
+    late = []
+    for edit, result in zip(reversed(edits), reversed(results)):
+        if result["status"] in ("refused", "not_sent"):
+            continue
+        if any(through(steps(result["path"]), spot) for spot in late):
+            result["path_changed"] = True
+        late += moved_spots(edit)
 
 
 def deletion_order(paths):
@@ -130,9 +174,10 @@ def unclear_here(edits):
     another one: a parent with a ~number there, and every property."""
     made = []
     for index, edit in enumerate(edits):
+        texts = {"Tags", *TEXTS, *(("Value",) if edit["class"] == "StringValue" else ())}
         paths = [("parent", edit["parent"], ("unclear",)),
                  *((f"properties.{name}", value, ("plain", "unclear")) for name, value in edit.get("properties", {}).items()
-                   if valid_path(value))]
+                   if valid_path(value) and name not in texts)]
         for field, path, wrong in paths:
             written, read = names_of(path), steps(path)
             for earlier, spot in made:
@@ -158,7 +203,7 @@ def edits_of(host, a, operation):
     checked = []
     for index, edit in enumerate(edits):
         edit = {**beside, **{name: value for name, value in edit.items() if value is not None}}
-        host.refuse_script_files(edit)
+        check_target(host, edit, f"edits[{index}]: ")
         if isinstance(edit.get("properties", {}), dict):
             edit = host.path_fields(edit)
         if unknown := edit.keys() - set(fields):
@@ -203,7 +248,7 @@ def paths_of(host, a):
 
 def deletions(host, a):
     for path in a["paths"] if isinstance(a["paths"], list) else ():
-        host.refuse_script_files({"path": path})
+        check_target(host, {"path": path})
     paths, seen = paths_of(host, a), {}
     for index, path in enumerate(paths):
         if (first := seen.setdefault(steps(path), index)) != index:
@@ -236,7 +281,7 @@ def with_properties(host, game, place, found, names):
             match["error"] = item["error"]
         elif item.get("ambiguous"):
             match["error"] = "a saved file cannot tell same-named siblings apart"
-        elif item.get("class") != match["class"]:
+        elif (item.get("class"), item.get("name")) != (match["class"], match.get("name")):
             match["error"] = "the place changed meanwhile"
         else:
             match["properties"] = item.get("properties")
@@ -254,6 +299,8 @@ def write(host, game, place, operation, edits):
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]
     try:
         stopped = to_observer(host, game, place, operation, edits, order, under, results)
+        if operation == "set":
+            mark_changed_paths(edits, results)
         return verdict(results, mcp_route.OBSERVER, stopped, True)
     except host.NotLive as error:  # raised before anything is sent
         if not isinstance(game, host.Game):
@@ -340,7 +387,7 @@ def to_studio(host, game, place, operation, edits, order, under, results, absent
     stopped = None
     for index, entry in zip(order, entries):
         if entry["ok"]:
-            result = {name: entry["result"][name] for name in KEPT if entry["result"].get(name) not in (None, [])}
+            result = {name: entry["result"][name] for name in KEPT if entry["result"].get(name) not in (None, [], {})}
             results[index].update(status="applied_in_studio", **result)
         elif entry.get("restored") is True:
             results[index].update(status="refused", error=str(entry.get("error"))[:300])
@@ -370,6 +417,9 @@ def verdict(results, source, stopped, undo):
         status, note = "failed", MIXED_NOTE
     if undo and any(counts[name] for name in MADE):
         note += UNDO[source]
+    if any("path_changed" in result for result in results):
+        note += (" A later rename or move changed what the paths with path_changed mean: find those instances again "
+                 "before the next call.")
     if unverified:
         note += " Some properties read back differently: see unverified_properties."
     answer = {"ok": status == "applied_in_studio" and not unverified, "source": source,
