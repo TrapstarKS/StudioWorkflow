@@ -697,9 +697,9 @@ def played(mcp, game, name, data):
         mcp.call_tool(game, name, {"run_id": result["run_id"], "cancel": True, **route})
         raise
     if isinstance(result, dict) and result.get("truncated") and "next_offset" in result:
-        text, offset = "", 0
+        text, offset = "", 0  # play_test also has the pages of seed_assets
         while offset is not None:
-            page = mcp.call_tool(game, name, {"run_id": result["run_id"], "report_offset": offset, **route})
+            page = mcp.call_tool(game, "play_test", {"run_id": result["run_id"], "report_offset": offset, **route})
             text, offset = text + page["report_json"], page["next_offset"]
         return json.loads(text)
     return result

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from studioworkflow import __main__ as cli
-from studioworkflow import cli_input, installation, mcp
+from studioworkflow import cli_input, installation, mcp, playtest
 
 from test_cli_ux import unused_port
 
@@ -123,6 +123,26 @@ class CallTests(Case):
         self.assertEqual([item.args[2] for item in call.call_args_list],
                          [{"file": "a.rbxl", "seconds": 90}, {"run_id": "run-1"}, {"run_id": "run-1"},
                           {"run_id": "run-1", "report_offset": 0}, {"run_id": "run-1", "report_offset": 20}])
+
+    def test_a_large_report_of_either_tool_is_read_whole_by_the_real_server_code(self):
+        real = mcp.call_tool
+        for tool in ("play_test", "seed_assets"):
+            report = {"ok": True, "output": ["x" * 500] * 200}
+            with mock.patch.object(playtest, tool, return_value=dict(report)):
+                job = (playtest.Job({"file": "a.rbxl"}) if tool == "play_test" else
+                       playtest.Job({"file": "a.rbxl", "asset_auth": "studio"}, seed_only=True))
+                self.assertTrue(job.done.wait(30))
+            job.root, job.isolated, job.report_json = self.root, False, None
+
+            def call(game, name, data, job=job):
+                if "run_id" in data:
+                    return real(game, name, data)
+                mcp.PLAYS["run-1"] = job
+                return {"running": True, "run_id": "run-1"}
+            with self.subTest(tool=tool), mock.patch.dict(mcp.PLAYS, clear=True), mock.patch.object(mcp, "call_tool", side_effect=call):
+                code, result, error = self.invoke("call", tool, '{"file":"a.rbxl"}')
+                self.assertEqual(code, 0, error[-400:])
+                self.assertTrue(result == report)
 
     def test_an_interrupted_play_is_cancelled(self):
         with mock.patch.object(mcp, "call_tool", side_effect=[{"running": True, "run_id": "run-1"}, KeyboardInterrupt, {}]) as call:
