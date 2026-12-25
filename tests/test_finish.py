@@ -260,11 +260,13 @@ class SaveTests(FinishCase):
 
     def test_a_save_that_was_not_made_is_said(self):
         for receipt in ({"place": "lobby", "via": "autosave", "state": "waiting_for_autosave"},
+                        {"place": "lobby", "state": "needs_user_action", "message": "Check that Play has stopped."},
                         {"place": "lobby", "via": "studio-mcp", "state": "needs_user_action", "error": "Two Studios"}):
             game = self.desk(receipt=receipt)
             result = self.save(game)
             self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "not_saved", receipt["state"]))
             self.assertTrue(result["next"])
+            self.assertIn(receipt.get("message", ""), result["next"])
             self.assertNotIn("studio-saved", game.commands)
 
     def test_a_save_that_the_observer_refused_says_what_ends_the_refusal(self):
@@ -292,6 +294,7 @@ class SaveTests(FinishCase):
             game = self.desk()
             result = self.save(game)
             self.assertEqual((result["verdict"], result["save"]), (verdict, "not_asked"))
+            self.assertEqual("Ask for the save again after it ends" in result["next"], not unconfirmed)
             self.assertNotIn("studio-save", game.commands)
 
     def test_many_files_are_compared_in_the_same_version(self):

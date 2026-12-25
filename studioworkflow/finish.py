@@ -261,7 +261,8 @@ def save(core, game, a, place, paths, report, edited):
         earlier = bool(error.status.get("unconfirmed_receipt"))
         return {**report, "ok": False, "verdict": "save_unknown" if earlier else "not_saved", "save": "not_asked",
                 "note": str(error), "next": held_back(core, error.status) if earlier else
-                "The files are in the place and nothing was saved: another Studio operation holds this place."}
+                "The files are in the place and nothing was saved: another Studio operation holds this place. status "
+                "mode=health shows it. Ask for the save again after it ends."}
     except (core.ToolError, *SKIPPED) as error:
         if never_left(core, game, place, since):
             return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "note": str(error), "next": NEVER_LEFT}
@@ -273,12 +274,14 @@ def save(core, game, a, place, paths, report, edited):
     version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
     said = "not_asked" if stand_in else "unconfirmed" if state in ("saved", "nothing_new") and not confirmed else state
     report = {**report, "save": said, "receipt_confirmed": confirmed, "instance_edits_verified": False,
-              **{key: receipt[key] for key in ("code", "error", "held", "instance_edits_from_this_server") if receipt.get(key)}}
+              **{key: receipt[key] for key in ("code", "error", "message", "held", "instance_edits_from_this_server")
+                 if receipt.get(key)}}
     if receipt.get("code") == EARLIER:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
         return {**report, "ok": False, "verdict": "not_saved",
-                "next": receipt.get("next") or receipt.get("action") or receipt.get("note") or "status says what to do."}
+                "next": next((receipt[key] for key in ("next", "action", "note", "message") if receipt.get(key)),
+                             "status says what to do.")}
     if paths:
         phase("checking_saved_content")
         report = {**report, **saved_content(core, game, place, paths, version, confirmed)}
