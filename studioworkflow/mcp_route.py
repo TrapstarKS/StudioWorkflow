@@ -52,6 +52,18 @@ def studio_turn(game):
         return TURNS.setdefault(str(getattr(game, "root", "")), threading.RLock())
 
 
+def take_turn(host, game):
+    """This call's turn at the Studio connection, to be released. An edit that was handed over can hold it for long."""
+    turn = studio_turn(game)
+    if turn.acquire(timeout=STUDIO_TURN_SECONDS):
+        return turn
+    error = host.ToolError(f"Another call is using this Studio. {NOT_SENT}")
+    if step := host.edit_step(game):
+        error.args = (f"{error} Next: {step}",)
+        error.details = {"code": "studio_busy", "action": step}
+    raise error
+
+
 def studio_running():
     """Whether any Studio process runs. Unknown counts as yes, and StudioMCP then says which place it has."""
     from . import studio
@@ -559,8 +571,9 @@ def to_observer(host, game, place, operation, fields):
         time.sleep(BUSY_PAUSE)
 
 
-def write(host, game, place, operation, fields):
-    """The editor is chosen before the edit leaves. From then on it is neither repeated nor sent elsewhere."""
+def write(host, game, place, operation, fields, studio=None):
+    """The editor is chosen before the edit leaves. From then on it is neither repeated nor sent elsewhere. studio takes
+    the place of write_studio."""
     try:
         result = to_observer(host, game, place, operation, fields)
         return {**result, "source": OBSERVER} if isinstance(result, dict) else result
@@ -568,7 +581,7 @@ def write(host, game, place, operation, fields):
         if not isinstance(game, host.Game) or operation not in ("set", "create", "delete", "run"):
             raise
         absent = error
-    return write_studio(host, game, place, operation, fields, absent)
+    return (studio or write_studio)(host, game, place, operation, fields, absent)
 
 
 def write_studio(host, game, place, operation, fields, absent):
@@ -596,9 +609,7 @@ def write_studio(host, game, place, operation, fields, absent):
             code = studio_code(operation, fields, game.place_id(place))
     except ValueError as error:
         raise host.ToolError(f"{error}. {NOT_SENT}") from error
-    turn = studio_turn(game)
-    if not turn.acquire(timeout=STUDIO_TURN_SECONDS):
-        raise host.ToolError(f"Another call is using this Studio. {NOT_SENT}")
+    turn = take_turn(host, game)
     left = False
     try:
         reply = ask_studio(host, game, place, code, settle=settle_seconds(view), edit_only=True)

@@ -774,6 +774,42 @@ class StudioReplyTests(RouteCase):
             self.assertIs(self.game._studio, window)
         self.assertEqual((started.call_count, len(window.sent)), (1, 2))
 
+    def test_one_edit_that_studio_holds_is_handed_over_like_a_list(self):
+        replies = []
+
+        def ask(name, /, **arguments):
+            replies.clear()
+            mcp.respond(self.game, {"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+                        replies.append)
+            return replies[0]["result"]
+
+        for name, arguments in (("set_properties", {"path": "Workspace.A", "properties": {"Anchored": True}}),
+                                ("create_instance", {"parent": "Workspace", "class": "Folder"}),
+                                ("delete_instance", {"path": "Workspace.A", "confirm": True}),
+                                ("live_luau", {"code": "workspace.Name = 'x'", "confirm": True})):
+            with self.subTest(tool=name), mock.patch.object(mcp_jobs, "_JOBS", {}):
+                arrived, gate = threading.Event(), threading.Event()
+                self.addCleanup(gate.set)
+                self.game.window.sent.clear()
+                self.game.window.answer = lambda request: arrived.set() or gate.wait(30) and {
+                    "ok": True, "result": {"path": "Workspace.A"}}
+                with (mock.patch.object(mcp, "CALL_SECONDS", 0), mock.patch.object(mcp_route, "STUDIO_TURN_SECONDS", 0.05)):
+                    job = json.loads(ask(name, **arguments)["content"][0]["text"])
+                    self.assertEqual((job["state"], job["action"]), ("running", name))
+                    self.assertTrue(arrived.wait(30))
+                    for other, more in (("set_properties", {"path": "Workspace.B", "properties": {}}), ("undo", {}),
+                                        ("studio_call", {"tool": "execute_luau", "place": "main", "arguments": {}}),
+                                        ("studio_tools", {}), ("studio", {"action": "save"})):
+                        with self.subTest(other=other):
+                            reply = ask(other, **more)
+                            self.assertEqual(reply["_meta"]["code"], "studio_busy", reply)
+                            self.assertIn("Nothing was sent", reply["content"][0]["text"])
+                            self.assertIn(f"job_id={job['job_id']}", reply["_meta"]["action"])
+                gate.set()
+                done = json.loads(ask("studio", action="wait", job_id=job["job_id"], wait=30)["content"][0]["text"])
+                self.assertEqual((done["state"], done["result"]["source"]), ("finished", "studio"))
+                self.assertEqual(len(self.game.window.sent), 1)
+
     def test_nothing_leaves_while_studio_is_in_play(self):
         self.game.window.playing = True
         with self.assertRaisesRegex(mcp.ToolError, "Studio is in Play.*Nothing was sent"):

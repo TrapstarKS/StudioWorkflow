@@ -2948,8 +2948,12 @@ def edit_instances(game, a, operation, **fields):
     if not (operation == "run" and fields.get("read_only") is True):
         refuse_during_edits(game, place)
     game = mcp_route.one_session(sys.modules[__name__], game)
+
+    def studio(host, game, *call):
+        # A Studio that does not answer holds an edit for up to two minutes. The observer ends within the call.
+        return going_on(game, place, EDIT_TOOLS[operation], lambda own: mcp_route.write_studio(host, own, *call))
     with explained_paths(game, place) if operation != "run" else contextlib.nullcontext():
-        return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields))
+        return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields), studio)
 
 
 def tool_explorer(game, a):
@@ -3037,18 +3041,34 @@ def live_write(game, place, operation, **fields):
     return {**verdict, **{key: value for key, value in result.items() if key not in verdict}}
 
 
-EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo"}
+EDIT_TOOLS = {"set": "set_properties", "create": "create_instance", "delete": "delete_instance", "run": "live_luau"}
+EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo", *EDIT_TOOLS.values()}
+
+
+def edit_job(game, places):
+    """The edit of one of these places that goes on after its call was answered, or None."""
+    jobs = [mcp_jobs.running(game.root, place) for place in places] if isinstance(game, Game) else []
+    return next((job for job in jobs if job and job.action in EDIT_JOBS), None)
+
+
+def edit_step(game):
+    """The call that waits for an edit of this game that goes on, or None."""
+    job = edit_job(game, game.config["places"]) if isinstance(game, Game) else None
+    return job and f"studio action=wait place={job.place} job_id={job.id}"
 
 
 def refuse_during_edits(game, place):
-    """A call with several edits answers while its last one is still on its way when it takes too long or is cancelled.
-    Until that one ends nothing else may go after it, as in a call with one edit."""
-    job = mcp_jobs.running(game.root, place) if isinstance(game, Game) else None
-    if job and job.action in EDIT_JOBS:
-        step = f"studio action=wait job_id={job.id}"
-        error = ToolError(f"An earlier call still edits this place ({job.action}). {mcp_route.NOT_SENT} Next: {step}")
-        error.details = {"code": "studio_busy", "action": step}
-        raise error
+    """An edit that takes too long or is cancelled is still on its way when its call is answered. Until it ends nothing
+    else may go after it."""
+    if job := edit_job(game, [place]):
+        raise busy_place(job, f"An earlier call still edits this place ({job.action}).")
+
+
+def busy_place(job, text):
+    step = f"studio action=wait job_id={job.id}"
+    error = ToolError(f"{text} {mcp_route.NOT_SENT} Next: {step}")
+    error.details = {"code": "studio_busy", "action": step}
+    return error
 
 
 def edit_several(game, a, operation):
@@ -3060,10 +3080,12 @@ def edit_several(game, a, operation):
 
 
 def going_on(game, place, action, task):
-    """Several edits can outlast a call. Past its limit they go on, and the job tells what became of each one."""
+    """An edit can outlast its call. Past the limit it goes on, and the job tells what became of it."""
     call = CALLS.current()
     if call is None or not isinstance(game, Game):
         return task(mcp_route.one_session(sys.modules[__name__], game))
+    if job := mcp_jobs.running(game.root, place):
+        raise busy_place(job, f"Studio is busy with this place ({job.action}: {job.phase}).")
     own = mcp_route.one_session(sys.modules[__name__], game)
 
     def work():
@@ -4507,8 +4529,17 @@ def studio_absent():
     return linux.NO_STUDIO
 
 
+@contextlib.contextmanager
+def studio_turn(game):
+    turn = mcp_route.take_turn(sys.modules[__name__], game)
+    try:
+        yield
+    finally:
+        turn.release()
+
+
 def tool_studio_tools(game, a):
-    with mcp_route.studio_turn(game):
+    with studio_turn(game):
         tools = game.studio_tools(refresh=True)
     if "tool" in a:
         if a.get("names_only"):
@@ -4897,18 +4928,19 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
 
 def tool_studio_call(game, a):
     try:
-        with contextlib.ExitStack() as stack:
-            tool = a.get("tool")
-            if tool in ("open_place", "close_place", "save_place", "start_stop_play"):
-                require_confirm(a, f"Studio {tool} requires explicit authorization.")
+        tool = a.get("tool")
+        transition = tool in ("open_place", "close_place", "save_place", "start_stop_play")
+        if transition:
+            require_confirm(a, f"Studio {tool} requires explicit authorization.")
+        with studio_turn(game), contextlib.ExitStack() as stack:
+            if transition:
                 aliases = [game.place(a["place"])] if a.get("place") else sorted(game.config["places"])
                 if tool in ("save_place", "close_place") and ("local_file" in a or len(aliases) != 1):
                     # Lock only the verified target once the Studio ID has been resolved.
                     aliases = []
                 for place in aliases:
                     stack.enter_context(studio_operation(game, place, tool))
-            with mcp_route.studio_turn(game):
-                return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
+            return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
     except NoStudio as error:
         error.args = (f"{error}{NoStudio.ADVICE}",)
         raise
