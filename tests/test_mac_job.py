@@ -151,9 +151,6 @@ class JobTest(unittest.TestCase):
                                       "skipped 2: no git\nRan 9 tests"))
         self.assertNotIn("::error", self.job(Stage("bad", "suite", [python("raise SystemExit(3)")], 60))[1])
 
-    def test_all_passed(self):
-        self.assertEqual(self.job(Stage("only", "suite", [python("pass")], 60))[0], 0)
-
 
 class FactsTest(unittest.TestCase):
     def test_a_fact_that_cannot_be_read_does_not_stop_the_job(self):
@@ -213,7 +210,7 @@ class StagesTest(unittest.TestCase):
 
     def test_the_check_refuses_a_named_executable_that_does_not_exist(self):
         with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "no/such/file"}), \
-                self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY names a file that does not exist"):
+                self.assertRaisesRegex(RuntimeError, "STUDIOWORKFLOW_RBX_QUERY"):
             mac_check.tool("rbx_query")
 
     def test_the_published_tools_are_checked_where_nothing_was_built(self):

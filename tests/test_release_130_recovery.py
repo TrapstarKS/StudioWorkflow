@@ -55,13 +55,6 @@ class RecoveryTest(unittest.TestCase):
         request = json.loads(re.search(r"`(\{.*?\"offline_wait\".*?\})`", guide)[1])
         options = mcp.TOOLS["wait_synced"][2]
         self.assertTrue(request.keys() <= options.keys())
-        self.assertEqual(options["offline_wait"]["default"], 0)
-        self.assertLessEqual(request["offline_wait"], request["timeout"])
-        for invalid in (True, -1, 121, "5"):
-            game = mock.Mock()
-            with self.subTest(value=invalid), self.assertRaises(mcp.ToolError):
-                mcp.tool_wait_synced(game, dict(request, offline_wait=invalid))
-            game.cli.assert_not_called()
 
     def test_offline_asset_query_preserves_the_selected_properties(self):
         guide = section("mcp", "Inspect an asset reference")

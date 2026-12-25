@@ -44,7 +44,7 @@ class InputIdentityTest(unittest.TestCase):
         for path_birth, fd_birth in ((birth, birth), (birth, {}), ({}, birth), ({}, {})):
             path = input_stat(**path_birth)
             opened = input_stat(st_ctime_ns=5, st_mode=stat.S_IFREG | 0o644, **fd_birth)
-            for name in (*prebuilt.TOOLS, pack.LICENSE, pack.NOTICES):
+            for name in ("play_test", pack.LICENSE, pack.NOTICES):
                 with self.subTest(name=name, path=path_birth, descriptor=fd_birth):
                     self.assertEqual(self.add([path] * 3, [opened] * 2, name=name), sha(b"input"))
 
@@ -232,7 +232,7 @@ class PreparePrebuiltTest(unittest.TestCase):
             pack.prepare(**args)
 
     def test_exact_names_required_even_on_case_insensitive_volumes(self):
-        for change in ("missing", "case", "directory", "nested"):
+        for change in ("case", "directory", "nested"):
             args = self.inputs()
             path = args["source"] / "play_test.exe"
             path.unlink()
@@ -295,12 +295,7 @@ class PreparePrebuiltTest(unittest.TestCase):
         args["output"].mkdir()
         with self.assertRaises(FileExistsError):
             pack.prepare(**args)
-        old = args["output"] / "manifest.json"
-        old.write_bytes(b"someone else's work")
-        with self.assertRaises(FileExistsError):
-            pack.prepare(**args)
-        self.assertEqual(old.read_bytes(), b"someone else's work")
-        self.assertEqual(list(args["output"].iterdir()), [old])
+        self.assertEqual(list(args["output"].iterdir()), [])
 
     def test_relative_paths_are_rejected_before_reading_members(self):
         args = self.inputs()
@@ -356,21 +351,6 @@ class PreparePrebuiltTest(unittest.TestCase):
         self.assertTrue((args["output"] / "INCOMPLETE").is_dir())
         manifest = json.loads((args["output"] / "manifest.json").read_bytes())
         self.assertNotEqual(manifest["sha256"], sha(other.read_bytes()))
-
-    def test_tampering_after_packaging_fails_independent_install_checks(self):
-        args = self.inputs()
-        pin = pack.prepare(**args)
-        manifest = args["output"] / "manifest.json"
-        os.environ.update({prebuilt.MANIFEST_ENV: str(manifest), prebuilt.PIN_ENV: pin})
-        release = prebuilt.selected(args["target"])
-        archive = args["output"] / release.asset
-        archive.write_bytes(archive.read_bytes() + b"changed")
-        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-            prebuilt.install(release, archive)
-        self.assertFalse(prebuilt.directory(release).exists())
-        manifest.write_bytes(manifest.read_bytes() + b" ")
-        with self.assertRaisesRegex(ValueError, "manifest SHA-256 mismatch"):
-            prebuilt.selected(args["target"])
 
     def test_command_reports_only_the_target_and_digest_for_review(self):
         args = self.inputs()

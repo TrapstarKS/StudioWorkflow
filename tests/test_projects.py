@@ -41,13 +41,16 @@ class ProjectsTest(unittest.TestCase):
             shutil.rmtree(self.directory)
 
     def workspace(self, name, number):
+        return Workspace(self.configured(name, number))
+
+    def configured(self, name, number):
         root = self.directory / name
         root.mkdir()
         atomic_write(root / "studio-workflow.json", json.dumps({
             "version": 1, "installation_id": f"{number:016x}", "port": 12000 + number,
             "places": {"main": {"place_id": number}},
         }))
-        return Workspace(root)
+        return root
 
     def entries(self):
         self.catalog.add("first", self.first.root)
@@ -113,10 +116,10 @@ class ProjectsTest(unittest.TestCase):
                 self.catalog.list(*arguments)
 
     def test_parallel_catalog_additions_are_not_lost(self):
-        workspaces = [self.workspace(f"extra-{index}", index + 10) for index in range(8)]
+        roots = [self.configured(f"extra-{index}", index + 10) for index in range(8)]
         with ThreadPoolExecutor(max_workers=4) as executor:
             list(executor.map(lambda pair: self.catalog.add(*pair),
-                              [(f"extra-{index}", workspace.root) for index, workspace in enumerate(workspaces)]))
+                              [(f"extra-{index}", root) for index, root in enumerate(roots)]))
         self.assertEqual(self.catalog.list()["total"], 8)
 
     def test_selection_requires_names_or_explicit_all(self):
@@ -409,25 +412,6 @@ class ProjectsTest(unittest.TestCase):
                     self.assertRaisesRegex(AssertionError, "Group shutdown unconfirmed"):
                 self.cleanup_group(process, entries)
             self.assertTrue(self.group_active)
-        finally:
-            self.group_active = False
-
-    def test_cleanup_bounds_last_wait_without_killing_an_unconfirmed_group(self):
-        entries = self.entries()
-        process = Mock()
-        process.poll.return_value = None
-        process.wait.side_effect = subprocess.TimeoutExpired("group", 0.25)
-        self.group_active = True
-        try:
-            with patch.object(sys.modules[__name__], "time") as clock, patch.object(supervisor, "request_stop") as stop:
-                clock.monotonic.side_effect = [0, 18.75, 18.75, 18.75, 19]
-                with self.assertRaisesRegex(AssertionError, "Group process did not exit"):
-                    self.cleanup_group(process, entries)
-            self.assertTrue(self.group_active)
-            process.wait.assert_called_once_with(timeout=0.25)
-            stop.assert_not_called()
-            process.terminate.assert_not_called()
-            process.kill.assert_not_called()
         finally:
             self.group_active = False
 

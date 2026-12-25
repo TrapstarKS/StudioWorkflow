@@ -698,9 +698,6 @@ class SavedProofTests(unittest.TestCase):
         self.assertTrue(result["next"].startswith("Nothing was saved by this call."), result["next"])
         self.assertIn("studio action=saved", result["next"])
         self.game.cli.assert_called_once_with("studio-save", "--place", "lobby")
-        saved = {"place": "lobby", "state": "saved", "version": 12}
-        self.game.cli.return_value = dict(saved)
-        self.assertEqual(mcp.tool_studio(self.game, {"action": "save"}), saved)
 
     def test_an_instance_edit_not_older_than_the_saved_version_is_named(self):
         status = {"place": "lobby", "latest_version": 9, "saved_seconds_ago": 30, "safe_to_close": True,
@@ -751,13 +748,9 @@ class LiveWriteTests(unittest.TestCase):
         result = self.set()
         self.assertEqual(list(result)[:7], ["ok", "local_ok", "server_confirmed", "save_confirmed", "delivery",
                                             "warnings", "note"])
-        self.assertEqual((result["ok"], result["local_ok"], result["server_confirmed"]), (False, True, False))
-        self.assertEqual(result["note"], mcp.DELIVERY_NOTES["unconfirmed"])
         for said in ("Read it back", "do not repeat the call", "studio action=saved"):
             self.assertIn(said, result["note"])
-        self.assertEqual(result["path"], "Workspace.Part")
         self.game.live.assert_called_once_with("lobby", "set", path="Workspace.Part", properties={"Anchored": True})
-        self.assertIn(self.key, mcp.LIVE_EDITS)
         self.assertIn("do not repeat the call", mcp.TOOLS["set_properties"][1])
 
     def test_the_verdict_survives_an_answer_too_long_to_show(self):

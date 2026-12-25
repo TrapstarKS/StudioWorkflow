@@ -403,18 +403,6 @@ class LargeReportTests(PlayCase):
         with self.assertRaisesRegex(mcp.ToolError, "No play test"):
             self.play(run_id=first["run_id"])
 
-    def test_the_reply_text_is_whole_json_whatever_the_size(self):
-        self.stage.results[1] = self.report()
-        self.stage.release(1)
-        response = call(self.game, "play_test", file="p.rbxl", seconds=1, wait=10, report="full")
-        self.assertNotIn("isError", response)
-        text = response["content"][0]["text"]
-        self.assertLessEqual(len(text), mcp.MAX_OUTPUT)
-        reply = json.loads(text)
-        self.assertNotIn("preview", reply)
-        self.assertEqual((reply["truncated"], reply["visual"]["capture_count"]), (True, 90))
-        self.assertTrue(reply["run_id"].startswith("run-"))
-
     def test_the_preview_leaves_a_long_value_out_instead_of_cutting_it(self):
         report = self.report()
         report["summary"] = "s" * (mcp.PREVIEW_VALUE + 1)

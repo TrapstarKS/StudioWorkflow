@@ -166,6 +166,8 @@ macOS runs on GitHub in two places: `test.yml` on Intel after each merge, in thr
 
 The regression tests cover concurrent edits, lost acknowledgments, stale sessions, Play transitions, chunk transport, deleted and renamed scripts, portable paths, private history, bounded search and read output, installation rollback, ownership and supervisor restarts. A fix for a sync bug comes with a test that fails without it.
 
+[tests/good_tests.md](tests/good_tests.md) lists the tests that already found a real mistake. Keep those. Do not write a test that no change to the product can fail, that checks a library or a test helper, that repeats the wording of a description, or that another test already covers.
+
 ## Rules for a change
 
 - Keep the conflict checks, the session and epoch guards, the history and the Edit-mode write barrier. A change that makes a write easier by skipping one of them will not be merged.

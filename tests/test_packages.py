@@ -68,12 +68,12 @@ class PackageTest(unittest.TestCase):
                       text=text[(position - 1) * size:position * size])
         return request
 
-    def publish_with_plugin(self, **kwargs):
+    def publish_with_plugin(self, wait=5, **kwargs):
         outcome = {}
 
         def run():
             try:
-                outcome["result"] = packages.publish(self.workspace, "lobby", "Shared", confirm=True, wait=5)
+                outcome["result"] = packages.publish(self.workspace, "lobby", "Shared", confirm=True, wait=wait)
             except Exception as error:
                 outcome["error"] = error
 
@@ -317,7 +317,7 @@ class PackageTest(unittest.TestCase):
         upload.assert_not_called()
 
         with mock.patch.object(packages, "upload") as upload:
-            outcome = self.publish_with_plugin(data=b"not a model", chunks=1)
+            outcome = self.publish_with_plugin(data=b"not a model", chunks=1, wait=1)
         self.assertRegex(str(outcome["plugin_error"]), "binary Roblox model")
         self.assertIn("error", outcome)
         upload.assert_not_called()

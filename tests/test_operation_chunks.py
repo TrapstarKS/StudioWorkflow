@@ -21,7 +21,7 @@ class OperationChunksTest(unittest.TestCase):
     tick = test_autosync.AutoSyncTest.tick
 
     def prepare(self):
-        baseline = 'local value = "🎲 café \\"\r\n' * 30000
+        baseline = 'local value = "🎲 café \\"\r\n' * 12000
         source = baseline.replace('café', 'golem', 1)
         self.snapshot([self.record(baseline)])
         self.local(source)

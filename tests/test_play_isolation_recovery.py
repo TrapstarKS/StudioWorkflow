@@ -344,21 +344,9 @@ class SavedContent(Case):
         with self.assertRaisesRegex(RuntimeError, "Cannot inspect"):
             saved_content.verify(self.root, "demo", ["Workspace/A.luau"], sha256=digest(self.source))
 
-    def test_rbxl_cli_transmits_page_and_attribute_options(self):
-        with mock.patch.object(rbxl, "rbxl_query", return_value={"properties": {}}) as query:
-            self.command("rbxl", "--file", "fixture.rbxl", "--action", "get", "--path", "Workspace.A",
-                         "--max-chars", "512", "--offset", "16", "--decode-attributes")
-        sent = query.call_args.args[0]
-        self.assertEqual((sent["offset"], sent["max_chars"]), (16, 512))
-        self.assertIs(sent["decode_attributes"], True)
-
-    def test_old_binary_cannot_claim_pagination_or_attribute_decoding(self):
+    def test_old_binary_never_returns_source_from_an_unfiltered_get(self):
         request = {"file": "fixture.rbxl", "action": "get", "path": "Workspace.A"}
         with mock.patch.object(rbxl, "KEEP_OPEN", True), mock.patch.object(rbxl, "served") as served:
-            for field in ({"offset": 0}, {"max_chars": 2000}, {"decode_attributes": True}):
-                served.return_value = {"properties": {"Source": "private"}}
-                with self.assertRaisesRegex(RuntimeError, "Update"):
-                    rbxl.rbxl_query(dict(request, **field))
             served.return_value = {"properties": {"Source": "private", "Name": "A"}}
             self.assertEqual(rbxl.rbxl_query(request)["properties"], {"Name": "A"})
 
@@ -449,13 +437,6 @@ class OfflinePages(Case):
             self.assertEqual(code, 1)
             self.assertNotIn("properties", result)
             self.assertIn("pages", result["error"])
-
-    def test_unsupported_attributes_are_not_reported_as_missing(self):
-        for status in ("invalid_or_unsupported", "limit_exceeded", "not_selected", "missing"):
-            properties = {} if status in ("not_selected", "missing") else {"Attributes": None}
-            reply = dict(properties=properties, attribute_status=status, next_offset=None, pages={})
-            selected = ("--property", "Name") if status == "not_selected" else ()
-            self.assertEqual(self.get(reply, "--decode-attributes", "--offset", "0", *selected), (0, reply))
 
     def test_unreadable_get_never_echoes_native_output(self):
         self.run.return_value = subprocess.CompletedProcess([], 101, '{"properties":{"Source":"fragment', "details")

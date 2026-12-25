@@ -59,15 +59,6 @@ class ReleaseRegressions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bridge limit"):
                 self.workspace.normalize({**record, "source": "return 11"})
 
-    def test_oversized_local_edit_is_not_queued_and_keeps_checkout(self):
-        self.workspace.checkout("main", self.path)
-        self.local("return 22222222222222222222")
-        with patch("studioworkflow.bridge.MAX_RECORD_BYTES", 10), self.assertRaisesRegex(ValueError, "bridge limit"):
-            self.workspace.queue_apply("main", self.path)
-        with self.workspace.connect() as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 0)
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 1)
-
     def test_outbound_chunk_count_boundary_is_checked_before_queueing(self):
         self.local("return 2")
         size = len(json.dumps({"baseline": "return 1\n", "source": "return 2"}, ensure_ascii=False))

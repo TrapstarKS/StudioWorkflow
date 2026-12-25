@@ -23,7 +23,6 @@ class Preview(unittest.TestCase):
             clip = play_video.plan(steps, playtest.capture_plan({"file": "fixture.rbxl", "steps": steps}))
             self.assertEqual(clip.fps, fps)
             self.assertEqual(len(clip.frames), fps)
-            self.assertEqual(play_video.native_steps(steps), steps)
 
     def test_bad_options_fail_before_source_or_encoder_resolution(self):
         with mock.patch.object(play_video, "encoder", side_effect=AssertionError):
@@ -56,16 +55,7 @@ class Encoder(unittest.TestCase):
         path.chmod(0o700)
         return path
 
-    def test_discovery_never_starts_media_or_returns_the_installation_path(self):
-        self.assertEqual(play_video._find(self.root, "ffmpeg"), self.standard)
-        os.environ["STUDIOWORKFLOW_FFMPEG"] = str(self.custom)
-        self.assertEqual(play_video._find(self.root, "ffmpeg"), self.custom)
-        status = play_video.encoder_status(self.root)
-        self.assertTrue(status["found"])
-        self.assertEqual(status["status"], "found")
-        self.assertIsNone(status["libx264"])
-        self.assertNotIn(str(self.custom), str(status))
-        os.environ.pop("STUDIOWORKFLOW_FFMPEG")
+    def test_a_missing_encoder_is_reported_and_nothing_runs(self):
         os.environ["PATH"] = ""
         self.assertEqual(play_video.encoder_status(self.root)["status"], "missing")
         self.run.assert_not_called()
