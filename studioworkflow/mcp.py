@@ -2230,6 +2230,7 @@ def tool_wait_synced(game, a, *, owns_files=False):
     if syntax is not None:
         result["syntax"] = {key: syntax[key] for key in ("ok", "errors", "error") if key in syntax}
         if syntax.get("ok") is False:
+            result.pop("done", None)
             # Keep the sync note: a file that does not compile may also still be pending.
             result["note"] = " | ".join(filter(None, ("The file does not compile (loadstring would return nil): fix the "
                                                       "syntax error and save again", result.get("note"))))

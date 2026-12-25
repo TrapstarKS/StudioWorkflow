@@ -118,6 +118,10 @@ class WaitTests(BridgeCase):
             self.assertIs(result["place_in_sync"], True)
             self.assertIn("verify_sync, changes and status have nothing to add", result["done"])
         self.assertIs(self.sent()[0]["others"], True)
+        broken = {"ok": False, "errors": [{"path": "A.luau", "line": 1}]}
+        with mock.patch.object(self.game, "cli", return_value=broken):
+            result = self.wait(timeout=5, check_syntax=True)
+        self.assertEqual((result["place_in_sync"], "done" in result), (True, False), "the file still has to be fixed")
         left = [{"path": "B.luau", "state": "local_only"}]
         self.answers = [{**reply(item("A.luau", "synced")), "others": {"count": 7, "files": left}}]
         result = self.wait("A.luau", timeout=5)
