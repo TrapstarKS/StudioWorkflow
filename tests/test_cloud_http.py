@@ -44,12 +44,14 @@ class ConnectionLimit(unittest.TestCase):
                 connection.connect()
         self.assertEqual(connection.timeout, 60)
 
-    def test_the_opener_uses_that_connection(self):
-        with mock.patch.object(socket, "create_connection", side_effect=TimeoutError) as opened, \
-                mock.patch.object(cloud_http.urllib.request, "getproxies", return_value={}), \
-                self.assertRaises(URLError):
-            cloud_http.urlopen(Request(URL), timeout=60, context=packages.tls_context())
-        self.assertEqual(opened.call_args.args[1], cloud_http.CONNECT_SECONDS)
+    def test_only_a_read_gets_the_short_limit(self):
+        for method, limit in (("GET", cloud_http.CONNECT_SECONDS), ("POST", 60), ("PATCH", 60), ("DELETE", 60)):
+            with self.subTest(method=method), \
+                    mock.patch.object(socket, "create_connection", side_effect=TimeoutError) as opened, \
+                    mock.patch.object(cloud_http.urllib.request, "getproxies", return_value={}), \
+                    self.assertRaises(URLError):
+                cloud_http.urlopen(Request(URL, method=method), timeout=60, context=packages.tls_context())
+            self.assertEqual(opened.call_args.args[1], limit)
 
 
 class SafeRepeats(unittest.TestCase):
@@ -101,7 +103,7 @@ class SafeRepeats(unittest.TestCase):
     def open_cloud(self, method, *results):
         cloud = object.__new__(opencloud.OpenCloud)
         cloud.key = "key"
-        with mock.patch.object(opencloud, "urlopen", side_effect=results) as opened:
+        with mock.patch.object(opencloud, "urlopen", side_effect=results[0] if callable(results[0]) else results) as opened:
             try:
                 return cloud.call(method, "/x"), opened.call_count
             except opencloud.CloudError as error:
@@ -123,6 +125,26 @@ class SafeRepeats(unittest.TestCase):
                 self.assertEqual(self.open_cloud("GET", failure, answer({"ok": 1})), ({"ok": 1}, 2))
         said, sent = self.open_cloud("GET", URLError("a"), URLError("b"))
         self.assertEqual((said, sent), ("Open Cloud is unreachable. Check connectivity.", 2))
+
+    def test_an_open_cloud_read_stays_inside_one_time_limit(self):
+        def slow(seconds, *failures):
+            failures = iter(failures)
+
+            def opened(*args, timeout, **kwargs):
+                limits.append(timeout)
+                self.now += seconds
+                raise next(failures)
+            return opened
+
+        for seconds, failure, expected in ((60, TimeoutError(), [60]), (20, TimeoutError(), [60, 39]),
+                                           (60, refused(503), [60]), (20, refused(503), [60, 39])):
+            limits = []
+            with self.subTest(seconds=seconds, failure=failure):
+                self.open_cloud("GET", slow(seconds, failure, failure))
+                self.assertEqual(limits, expected)
+        limits = []
+        self.open_cloud("POST", slow(40, refused(429), refused(429), refused(500)))
+        self.assertEqual(limits, [60, 60, 60])  # a request that was turned away starts over with the whole time
 
 
 if __name__ == "__main__":

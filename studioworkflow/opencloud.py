@@ -21,6 +21,7 @@ from .packages import read_key, tls_context
 
 BASE = "https://apis.roblox.com"
 RETRIES = 4
+SECONDS = 60  # for one answer. A read that is asked again without one stays inside it
 
 
 class CloudError(RuntimeError):
@@ -64,11 +65,13 @@ class OpenCloud:
             data = json.dumps(body).encode()
             headers["Content-Type"] = content_type or "application/json"
         delay = 1.0
+        left = SECONDS
         unknown = "" if method == "GET" else " The change may have been made: read it back before sending it again."
         for attempt in range(RETRIES + 1):
             request = Request(url, data=data, method=method, headers=headers)
+            began = time.monotonic()
             try:
-                with urlopen(request, timeout=60, context=tls_context()) as response:
+                with urlopen(request, timeout=left, context=tls_context()) as response:
                     raw = response.read()
                     return json.loads(raw) if raw.strip() else {}
             except HTTPError as error:
@@ -77,7 +80,8 @@ class OpenCloud:
                     time.sleep(delay)
                     delay *= 2
                     continue
-                if error.code >= 500 and attempt < 1 and method == "GET":
+                left -= time.monotonic() - began + 1
+                if error.code >= 500 and method == "GET" and attempt < 1 and left > 0:
                     time.sleep(1)
                     continue
                 hint = _hint(url) if error.code in (401, 403) else ""
@@ -87,7 +91,8 @@ class OpenCloud:
                                  f"{unknown if error.code >= 500 else ''}", code=code,
                                  retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
             except (URLError, OSError, HTTPException):
-                if method == "GET" and attempt < 1:
+                left -= time.monotonic() - began + 1
+                if method == "GET" and attempt < 1 and left > 0:
                     time.sleep(1)
                     continue
                 raise CloudError(f"Open Cloud is unreachable. Check connectivity.{unknown}", code="cloud_unreachable",

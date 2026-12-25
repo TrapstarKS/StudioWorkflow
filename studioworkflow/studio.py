@@ -21,13 +21,12 @@ import threading
 import time
 from types import SimpleNamespace
 import json as _json
-from urllib.request import Request
+from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
 from . import (bridge_ports, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
                studio_lifecycle, studio_session)
 from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
-from .cloud_http import urlopen
 from .packages import APIKeyError, CloudError
 from .progress import Progress
 

@@ -47,7 +47,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/mcp_route.py`, `studio_instances.luau` | One instance call for any state of the place. A read may fall to the next source. A write picks its editor before it leaves and never changes it. The Luau file answers inside Studio in the observer's shape, so a change to `tc/src/api.rs` needs the same change there |
 | `studioworkflow/mcp_bridge.py` | The MCP server's own requests to the bridge: its routes, `/wait` and the start of a bridge that stopped. Always keep the path for a bridge without the route |
 | `studioworkflow/studio_reply.py`, `instance_paths.py` | What a refusal tells the caller: Studio's own reason without its frames or a credential, and the names that are there in place of one that is not |
-| `studioworkflow/cloud_http.py` | The connection limit of a request to Roblox's APIs. Only a GET is ever sent again without a clear answer |
+| `studioworkflow/cloud_http.py` | The connection limit of a read of Roblox's APIs. Only a GET is ever sent again without a clear answer |
 | `studioworkflow/bridge_live.py` | How a save reaches Studio without a timer: the plugin's `/poll`, `/wait`, `/wake`, the folder watch and the quiet time of each save. `tests/test_folder_watch.py` compares the watch with the disk and plays macOS on any system |
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |

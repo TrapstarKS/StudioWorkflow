@@ -203,7 +203,7 @@ Use full MCP `status` for binary paths and detailed sync issues. After a connect
 
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
 
-An Open Cloud read without an answer is asked again inside the same time limit, with 6 seconds for each connection. A write is sent once. After a lost connection or an answer of 500 or more the refusal says that the change may have been made: read it back before sending it again. Only a rate limit (429), which turns a request away before it does anything, is waited out.
+An Open Cloud read without an answer is asked again inside the same time limit, with 6 seconds for each connection. A write is sent once and keeps the whole limit. After a lost connection or an answer of 500 or more the refusal says that the change may have been made: read it back before sending it again. Only a rate limit (429), which turns a request away before it does anything, is waited out.
 
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 
@@ -338,7 +338,7 @@ A correct label verifies only that client's display. Loaded scripts and cached m
 
 Keep StudioWorkflow options at the top level of `studio_call`. Send only Studio's advertised fields inside `arguments`. A call with a missing or unknown field is refused before anything is sent, and the refusal names the field. `screen_capture` gets a `capture_id` when the call has none.
 
-A refusal repeats what Studio said, up to 700 characters. `The code failed in Studio` comes from the code of `execute_luau` itself: what it did before the error stays done. A line that may hold a credential reads `[redacted]`, and saving or closing never quotes Studio.
+A refusal repeats what Studio said, up to 700 characters. `The code failed in Studio` comes from the code of `execute_luau` itself: what it did before the error stays done. `Studio refused execute_luau` came from Studio, which usually did not run the code. A line that may hold a credential reads `[redacted]`, and saving or closing never quotes Studio.
 
 | Option | When to use it |
 | --- | --- |

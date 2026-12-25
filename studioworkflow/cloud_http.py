@@ -1,5 +1,6 @@
-"""HTTPS to Roblox with a limit of its own for the connection. A path that drops packets would otherwise hold the first
-try for the 21 s that Windows waits, and one more try often takes another path."""
+"""HTTPS to Roblox with a limit of its own for the connection of a read. A path that drops packets would otherwise hold
+the first try for the 21 s that Windows waits, and one more try often takes another path. A write has no other try, so
+it keeps the whole time."""
 
 import http.client
 import urllib.request
@@ -28,7 +29,8 @@ class _Handler(urllib.request.HTTPSHandler):
         self.tls = context
 
     def https_open(self, request):
-        return self.do_open(_Connection, request, context=self.tls)
+        connection = _Connection if request.get_method() == "GET" else http.client.HTTPSConnection
+        return self.do_open(connection, request, context=self.tls)
 
 
 def urlopen(request, *, timeout, context=None):
