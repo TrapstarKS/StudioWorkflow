@@ -44,7 +44,7 @@ from pathlib import Path
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
-from . import studio_lifecycle, studio_reply
+from . import instance_paths, studio_lifecycle, studio_reply
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -2759,10 +2759,12 @@ def tool_rbxl_query(game, a):
         path = Path(str(value)).expanduser()
         return str(path if path.is_absolute() else Path(game.root) / path)
 
-    arguments = ["rbxl", "--file", absolute(a["file"]), "--action", action]
+    file = absolute(a["file"])
+    arguments = ["rbxl", "--file", file, "--action", action]
     for key in ("path", "name", "class", "under", "pattern", "group_by"):
         if a.get(key):
-            arguments.append(f"--{key.replace('_', '-')}={a[key]}")  # "=" keeps names starting with "-" as values
+            value = instance_paths.dotted(a[key]) if key in ("path", "under") else a[key]
+            arguments.append(f"--{key.replace('_', '-')}={value}")  # "=" keeps names starting with "-" as values
     for key in ("depth", "limit", "context"):
         if a.get(key) is not None:
             arguments += [f"--{key}", int(a[key])]
@@ -2773,6 +2775,8 @@ def tool_rbxl_query(game, a):
     for name in names:
         arguments.append(f"--property={name}")
     arguments += page_arguments(a, action)
+    if action == "find" and not a.get("name") and not a.get("class"):
+        raise ToolError("find needs name, class or both. action=tree with path and depth lists what is under a path.")
     if a.get("out"):
         out = Path(absolute(a["out"])).resolve()
         if not out.is_relative_to(Path(game.root).resolve()):
@@ -2780,7 +2784,21 @@ def tool_rbxl_query(game, a):
         if out.exists() and not a.get("overwrite"):
             raise ToolError(f"{out} exists; pass overwrite=true to replace it")
         arguments += ["--out", str(out)]
-    result = game.cli(*arguments)
+        if action == "export":
+            out.parent.mkdir(parents=True, exist_ok=True)
+
+    def children(parent):
+        listed = game.cli("rbxl", "--file", file, "--action", "tree", f"--path={parent}", "--depth", 1,
+                          "--limit", instance_paths.LISTED)
+        return [node["name"] for node in listed["nodes"]], listed.get("truncated") is True
+
+    try:
+        result = game.cli(*arguments)
+    except ValueError as error:
+        text = instance_paths.explained(str(error), children) if os.path.isfile(file) else instance_paths.missing_file(file)
+        if text is None:
+            raise
+        raise ToolError(text) from error
     if action == "get":
         size = len(compact_json(result))
         if size > MAX_OUTPUT:
@@ -2810,12 +2828,42 @@ def tool_checkpoint(game, a):
 
 # --- live DataModel tools ---
 
+@contextlib.contextmanager
+def explained_paths(game, place):
+    """A path that leads nowhere is answered with the names that are there. It costs one more read, and only then."""
+    def children(parent):
+        listed = mcp_route.read(sys.modules[__name__], game, place, "tree",
+                                {"path": parent, "depth": 1, "limit": instance_paths.LISTED})
+        return [item["name"] for item in listed["items"]], listed.get("truncated") is True
+
+    try:
+        yield
+    except ToolError as error:
+        text = instance_paths.explained(str(error), children)
+        if text:
+            error.args = (text,)
+        raise
+
+
+def path_fields(fields):
+    fields = {key: instance_paths.normal(value) if key in ("path", "parent", "under") else value
+              for key, value in fields.items()}
+    properties = fields.get("properties")
+    if isinstance(properties, dict) and isinstance(properties.get("Parent"), str):
+        fields["properties"] = {**properties, "Parent": instance_paths.normal(properties["Parent"])}
+    return fields
+
+
 def read_instances(game, a, operation, **fields):
-    return mcp_route.read(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
+    place = game.place(a.get("place"))
+    with explained_paths(game, place):
+        return mcp_route.read(sys.modules[__name__], game, place, operation, path_fields(fields))
 
 
 def edit_instances(game, a, operation, **fields):
-    return mcp_route.write(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
+    place = game.place(a.get("place"))
+    with explained_paths(game, place) if operation != "run" else contextlib.nullcontext():
+        return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields))
 
 
 def tool_explorer(game, a):
@@ -3213,7 +3261,7 @@ def play_place(game, a, *, captures=None, hold=None):
         path = Path(str(a["file"])).expanduser()
         path = path if path.is_absolute() else Path(game.root) / path
         if not path.is_file():
-            raise ToolError(f"No place file {path}")
+            raise ToolError(instance_paths.missing_file(path))
         key = game.place(a["place"]) if a.get("place") else ("file-" + slug(path.stem, "place"))[:40].rstrip("-_")
         return path, key, None, None, None
     source = source or "live"
@@ -5014,7 +5062,8 @@ def tool_packages(game, a):
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
 PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
 CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
-PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
+PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name). A "
+                          "script file path, ReplicatedStorage/Shared/Config.luau, names its instance"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
     "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,
