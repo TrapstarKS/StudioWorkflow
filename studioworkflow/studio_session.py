@@ -54,8 +54,14 @@ def schema(tool):
 def validate(tool, args):
     """Check routing, required fields and simple constraints. Studio validates the full schema."""
     props, required = schema(tool)
-    if any(key not in args for key in required) or args.keys() - props.keys():
-        raise ValueError(f"Check the current arguments with studio_tools(tool={tool['name']!r}).")
+    missing = sorted(key for key in required if key not in args)
+    unknown = sorted(args.keys() - props.keys())
+    if missing or unknown:
+        wrong = [f"Missing in arguments: {', '.join(missing)}."] if missing else []
+        if unknown:
+            wrong.append(f"{tool['name']} does not take {', '.join(unknown)}. It takes {', '.join(sorted(props)) or 'nothing'}.")
+        raise ValueError(f"{' '.join(wrong)} Nothing was sent. "
+                         f"Check the current arguments with studio_tools(tool={tool['name']!r}).")
     lifecycle = {"open_place": {"file_path", "place_id", "universe_id"},
                  "close_place": set(), "save_place": {"notes"}, "start_stop_play": {"is_start"},
                  "get_studio_state": set(), "list_place": {"source", "page_index", "page_size", "group_id",

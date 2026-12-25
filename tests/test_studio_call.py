@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import mcp
+from studioworkflow import mcp, studio, studio_reply
 
 SCHEMA = {"name": "execute_luau", "inputSchema": {"properties": {"code": {}, "datamodel_type": {}, "studio_id": {}}}}
 
@@ -23,7 +23,7 @@ class StudioCallTest(unittest.TestCase):
                 if name != "list_roblox_studios" or arguments:
                     raise AssertionError("Unexpected Studio query")
                 rows = listing() if listing else (studios.pop(0) if len(studios) > 1 else studios[0])
-                self.sessions = {row["id"]: row for row in rows}
+                self.sessions = {row.get("id"): row for row in reversed(rows)}
                 return {"studios": rows}
 
             def request(self, method, params):
@@ -35,7 +35,7 @@ class StudioCallTest(unittest.TestCase):
         game = SimpleNamespace(place=lambda name: "main", place_id=lambda place: 7, studio=Studio,
                                config={"places": {"main": {"place_id": 7}}}, playing=False,
                                observer_status=lambda place: {"state": "stopped"},
-                               studio_tools=lambda refresh=False: catalog, calls=calls, probes=probes)
+                               studio_tools=lambda refresh=False: catalog, calls=calls, probes=probes, window=Studio)
         return game
 
     def assert_dispatches(self, game, studio_id, *models):
@@ -94,6 +94,107 @@ class StudioCallTest(unittest.TestCase):
         self.assertAlmostEqual(listed[-2], 2.3)
         self.assertAlmostEqual(listed[-1], 3.1)  # recheck the selected ID after the state query
         self.assert_dispatches(game, "late", "Edit")
+
+    def refusal(self, game, text, tool="execute_luau", **arguments):
+        studio = game.window()
+        studio.request = lambda method, params: {"isError": True, "content": [{"type": "text", "text": text}]}
+        game.studio = lambda: studio
+        with self.assertRaises(mcp.ToolError) as refused:
+            mcp.tool_studio_call(game, {"tool": tool, "arguments": arguments or {"code": "return 1"}})
+        return refused.exception
+
+    def test_code_that_failed_says_why(self):
+        game = self.game([[{"placeId": 7, "id": "s1"}]])
+        frame = "sabuiltin_Assistant.rbxm.Assistant.Packages._Index.AssistantUI.AssistantUI."
+        said = 'MeshID is not a valid member of MeshPart "ReplicatedStorage.Models.Head"'
+        error = self.refusal(game, f"{frame}Tools.ExecuteLuauTool:101: {frame}Util.CommandExecution:54: {said}")
+        self.assertTrue(str(error).startswith(f"The code failed in Studio: {said}\n"), error)
+        self.assertNotIn("sabuiltin", str(error))
+        self.assertIn("stays done", str(error))
+        self.assertEqual(error.details["code"], "studio_script_error")
+        self.assertTrue(error.sent)
+
+    def test_a_refusal_is_bounded_and_keeps_no_credential(self):
+        game = self.game([[{"placeId": 7, "id": "s1"}]])
+        error = str(self.refusal(game, "first\nx-api-key: abc123\nlast\x00\n" + "y" * 5000))
+        self.assertIn("first\n[redacted]\nlast\n", error)
+        self.assertNotIn("abc123", error)
+        self.assertLess(len(error), 900)
+        self.assertEqual(str(self.refusal(game, "")),
+                         "Studio rejected the request. Inspect the selected Studio and its dialogs.")
+        self.assertEqual(str(self.refusal(game, "access denied")), "Studio access denied.")
+
+    def test_a_protocol_error_says_what_studio_refused(self):
+        for raised, said in (("StudioMCP tools/call (-32602): Missing required argument: is_start",
+                              "Studio refused screen_capture: Missing required argument: is_start"),
+                             ("StudioMCP rejected this request",
+                              "Studio rejected the request. Inspect the selected Studio and its dialogs.")):
+            proxy = mock.Mock(request=mock.Mock(side_effect=studio.StudioMCPError(raised)))
+            with self.subTest(raised=raised), self.assertRaises(mcp.ToolError) as refused:
+                mcp.send_studio(mock.Mock(), proxy, "screen_capture", {})
+            self.assertEqual(str(refused.exception), said)
+            proxy.close.assert_not_called()
+        for name in ("save_place", "close_place"):
+            self.assertIn("Inspect the selected Studio", studio_reply.refusal(name, "private")[0])
+
+    def test_a_window_that_cannot_be_identified_does_not_hide_the_others(self):
+        mine = {"placeId": 7, "id": "s1", "name": "Main"}
+        for odd, why in (({"id": "s2"}, "without a placeId"), ({"id": "s2", "responsive": False}, "not responding"),
+                         ({"id": "s2", "placeId": 9, "name": " "}, "Contradictory"),
+                         ({"id": "s2", "placeId": 9, "persistedToCloud": False}, "Cannot verify the saved Roblox place"),
+                         ({"placeId": 9}, "Missing or invalid studio_id"), (dict(mine), "Duplicate studio_id")):
+            with self.subTest(odd=odd):
+                game = self.game([[mine, odd]])
+                listed = mcp.tool_studio_call(game, {"tool": "list_roblox_studios"})
+                self.assertEqual(listed["studios"][0], mine)
+                self.assertIn(why, listed["studios"][1]["unidentified"])
+                self.assertLessEqual(listed["studios"][1].keys(), {"id", "responsive", "unidentified"})
+                self.assertIn("arguments.studio_id", listed["note"])
+                run = {"tool": "execute_luau", "arguments": {"code": "return 1"}}
+                with self.assertRaisesRegex(mcp.ToolError, why):  # it could be another window of this place
+                    mcp.tool_studio_call(game, run)
+                self.assertEqual(game.calls, [])
+                run["arguments"]["studio_id"] = "s1"
+                if odd.get("id") == "s1":
+                    with self.assertRaisesRegex(mcp.ToolError, why):
+                        mcp.tool_studio_call(game, run)
+                else:
+                    self.assertEqual(mcp.tool_studio_call(game, run), {"ok": True})
+        self.assertNotIn("note", mcp.tool_studio_call(self.game([[mine]]), {"tool": "list_roblox_studios"}))
+
+    def test_the_named_window_itself_must_be_identified(self):
+        game = self.game([[{"placeId": 7, "id": "s1"}, {"id": "s2"}]])
+        with self.assertRaisesRegex(mcp.ToolError, "without a placeId"):
+            mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {"code": "return 1", "studio_id": "s2"}})
+        self.assertEqual(game.calls, [])
+
+    def test_opening_and_closing_depend_on_every_window(self):
+        for name in ("open_place", "close_place", "save_place", "start_stop_play", "list_place"):
+            self.assertIsNone(mcp.pinned_window(name, "s1"))
+        self.assertEqual(mcp.pinned_window("execute_luau", "s1"), "s1")
+
+    def test_wrong_arguments_are_named_and_a_picture_needs_no_label(self):
+        game = self.game([[{"placeId": 7, "id": "s1"}]])
+        shot = {"name": "screen_capture", "inputSchema": {"required": ["capture_id", "studio_id"], "properties": {
+            "capture_id": {"type": "string"}, "studio_id": {"type": "string"}, "look_at": {}, "datamodel_type": {}}}}
+        code = {**SCHEMA, "inputSchema": {**SCHEMA["inputSchema"], "required": ["code"]}}
+        catalog = [shot, code] + game.studio_tools()[1:]
+        game.studio_tools = lambda refresh=False: catalog
+        studio, sent = game.window(), []
+        studio.request = lambda method, params: sent.append(params["arguments"]) or {
+            "content": [{"type": "text", "text": '{"ok": true}'}]}
+        game.studio = lambda: studio
+        with self.assertRaises(mcp.ToolError) as refused:
+            mcp.tool_studio_call(game, {"tool": "screen_capture", "arguments": {"lookat": 1}})
+        self.assertIn("screen_capture does not take lookat. It takes capture_id, datamodel_type, look_at, studio_id.",
+                      str(refused.exception))
+        with self.assertRaisesRegex(mcp.ToolError, "Missing in arguments: code"):
+            mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {}})
+        self.assertEqual(sent, [])
+        mcp.tool_studio_call(game, {"tool": "screen_capture", "arguments": {}})
+        self.assertRegex(sent[0]["capture_id"], r"\AScreenCapture_[0-9]+\Z")
+        mcp.tool_studio_call(game, {"tool": "screen_capture", "arguments": {"capture_id": "mine"}})
+        self.assertEqual(sent[1]["capture_id"], "mine")
 
     def test_collapses_repeated_console_lines(self):
         text = "start\n" + "ContentId failed\n" * 300 + "done"

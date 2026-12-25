@@ -44,7 +44,7 @@ from pathlib import Path
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
-from . import studio_lifecycle
+from . import studio_lifecycle, studio_reply
 from .config import read_config
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -4332,7 +4332,28 @@ def studio_place_scope(game, a, selected):
     return {ids[game.place(place)]} if place is not None else allowed
 
 
-def studio_sessions(game, proxy, *, diagnostic=False):
+def studio_window(row, sessions, diagnostic):
+    key = studio_session_id(row.get("id"))
+    if key in sessions:
+        raise ToolError("Duplicate studio_id in StudioMCP session list. Check Studio before retrying.")
+    if diagnostic:
+        row = studio_session.read_identity(row, row, studio_place_id)
+    else:
+        studio_session.check_identity(row, row, studio_place_id)
+    if "placeId" in row:
+        studio_place_id(row["placeId"])
+        if (row.get("state") == "Place is not open"
+                or "name" in row and (not isinstance(row["name"], str) or not row["name"].strip())):
+            raise ToolError("Contradictory Studio place identity.")
+    elif not studio_session.start_page(row) and not (isinstance(row.get("name"), str) and row["name"].strip()):
+        raise ToolError(STUDIO_BUSY if row.get("responsive") is False
+                        else UNIDENTIFIED_WINDOW)
+    return key, row
+
+
+def studio_sessions(game, proxy, *, diagnostic=False, pinned=None, unidentified=None):
+    """{studio_id: row}. A window that cannot be identified refuses the call, except when the call names another one
+    (pinned) or only lists them (unidentified collects those)."""
     require_studio(proxy, game)
     listing = proxy.call_tool("list_roblox_studios", {})
     require_studio(proxy, game)
@@ -4343,22 +4364,15 @@ def studio_sessions(game, proxy, *, diagnostic=False):
         raise ToolError("Invalid StudioMCP session list. Check list_roblox_studios.")
     sessions = {}
     for row in studios:
-        key = studio_session_id(row.get("id"))
-        if key in sessions:
-            raise ToolError("Duplicate studio_id in StudioMCP session list. Check Studio before retrying.")
-        if diagnostic:
-            row = studio_session.read_identity(row, row, studio_place_id)
-        else:
-            studio_session.check_identity(row, row, studio_place_id)
-        if "placeId" in row:
-            studio_place_id(row["placeId"])
-            if (row.get("state") == "Place is not open"
-                    or "name" in row and (not isinstance(row["name"], str) or not row["name"].strip())):
-                raise ToolError("Contradictory Studio place identity.")
-        elif not studio_session.start_page(row) and not (isinstance(row.get("name"), str) and row["name"].strip()):
-            raise ToolError(STUDIO_BUSY if row.get("responsive") is False
-                            else "Cannot identify a Studio session without a placeId.")
-        sessions[key] = row
+        try:
+            key, listed = studio_window(row, sessions, diagnostic)
+        except (ToolError, ValueError) as error:
+            if unidentified is None and (pinned is None or row.get("id") == pinned):
+                raise
+            if unidentified is not None:
+                unidentified.append(studio_reply.unidentified(row, error))
+            continue
+        sessions[key] = listed
     if isinstance(game, Game):
         game._session_summary = mcp_health.session_summary(sessions)
     page = getattr(game, "_studio_listing", None)
@@ -4392,6 +4406,9 @@ def session_key(row):
     return key
 
 
+UNIDENTIFIED_WINDOW = ("Cannot identify a Studio session without a placeId. Its window may still be opening. Nothing was "
+                       "sent. list_roblox_studios shows which one it is, and a call with the arguments.studio_id of "
+                       "another window still works.")
 SESSION_CHANGED = "Studio session changed during the request. Inspect list_roblox_studios."
 STUDIO_BUSY = ("A Studio window is not responding (responsive: false), so nothing was sent. A busy window can be "
                "listed without its place ID, which does not make it another project. Wait, then check "
@@ -4410,11 +4427,16 @@ def responsive_studio(row, name):
     return row
 
 
+def pinned_window(name, selected):
+    """The one window that a call depends on. Opening, closing and saving depend on every window."""
+    return None if name in studio_session.START | studio_session.TRANSITIONS | {"save_place"} else selected
+
+
 def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
     deadline = None
     delays = backoff(0.5, first=0.25)
     while True:
-        sessions = studio_sessions(game, proxy, diagnostic=name == "get_studio_state")
+        sessions = studio_sessions(game, proxy, diagnostic=name == "get_studio_state", pinned=pinned_window(name, selected))
         if selected is not None:
             if selected not in sessions:
                 raise ToolError("The selected studio_id is no longer open. Check list_roblox_studios.")
@@ -4567,7 +4589,7 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
                if studio_session.normalized(k) in ("experienceid", "universeid")}
         if len(ids) > 1 or any(ids != {studio_place_id(v)} for v in studio_session.permission_ids(args)):
             raise ToolError("Studio did not verify this experience_id for the selected place.")
-    current = studio_sessions(game, proxy)
+    current = studio_sessions(game, proxy, pinned=pinned_window(name, selected))
     listed = current.get(row["id"])
     if listed is None or session_key(listed) != session_key(row) or (selected is None and sum(
             "placeId" in entry and studio_place_id(entry["placeId"]) == studio_place_id(row["placeId"])
@@ -4652,8 +4674,10 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
     if name == "list_roblox_studios":
         if arguments:
             raise ToolError("list_roblox_studios takes no arguments.")
-        sessions = studio_sessions(game, proxy, diagnostic=True)
-        return {"studios": [mcp_health.diagnostic_state(row) for row in sessions.values()]}
+        unidentified = []
+        sessions = studio_sessions(game, proxy, diagnostic=True, unidentified=unidentified)
+        listing = {"studios": [mcp_health.diagnostic_state(row) for row in sessions.values()] + unidentified}
+        return {**listing, "note": studio_reply.UNIDENTIFIED_NOTE} if unidentified else listing
     scoped = name in studio_session.SCOPED or plugin_action or local is not None or "list_roblox_studios" in tools
     if (scoped or selected) and "studio_id" not in properties:
         raise ToolError("Studio does not advertise studio_id for this tool. No action was sent.")
@@ -4685,6 +4709,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
         raise ToolError("Studio does not say whether it is in Play")
     if not scoped and "datamodel_type" in properties:
         arguments.setdefault("datamodel_type", "Edit")
+    if name == "screen_capture" and "capture_id" in properties:  # only a label for the picture
+        arguments.setdefault("capture_id", f"ScreenCapture_{time.time_ns() // 1_000_000}")
     if scoped:
         studio_session.validate(tools[name], arguments)
     if name == "execute_luau" and isinstance(arguments.get("code"), str) and "freshRequire" in arguments["code"]:
@@ -4813,12 +4839,19 @@ def send_studio(game, proxy, name, arguments, *, operation=None):
         raise
 
 
+def studio_refusal(name, text):
+    message, details = studio_reply.refusal(name, text)
+    error = ToolError(message)
+    error.details = details
+    return error
+
+
 def send_verified_studio(game, proxy, name, arguments):
     from .studio import StudioMCPError, state_error, tool_value, _validate_mcp_result
     try:
         result = proxy.request("tools/call", {"name": name, "arguments": arguments})
-    except StudioMCPError:
-        raise ToolError("StudioMCP rejected the request. Inspect the selected Studio and its dialogs.") from None
+    except StudioMCPError as error:
+        raise studio_refusal(name, studio_reply.protocol_error(name, str(error))) from None
     except (OSError, RuntimeError, ValueError):
         if isinstance(game, Game) and game._studio is proxy:
             game.close()
@@ -4835,8 +4868,9 @@ def send_verified_studio(game, proxy, name, arguments):
     if result.get("isError"):
         if name == "get_studio_state":
             raise ToolError(state_error(text))
-        raise ToolError("Studio access denied." if text == "access denied" else
-                        "Studio rejected the request. Inspect the selected Studio and its dialogs.")
+        if text == "access denied":
+            raise ToolError("Studio access denied.")
+        raise studio_refusal(name, text)
     if name == "save_place":
         return direct_save_receipt(result, text)
     if name == "get_studio_state":

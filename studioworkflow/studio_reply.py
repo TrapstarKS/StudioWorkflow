@@ -1,0 +1,55 @@
+"""What Studio answered when it refused a call, and the windows of its list that cannot be identified."""
+
+import re
+
+from .studio_session import _PRIVATE_FIELD
+
+
+LIMIT = 700  # characters of a refusal
+_ORIGIN = re.compile(r"(?:sabuiltin_\S+?:\d+: )+")  # the Studio assistant's own frames, before the message
+_DIALOGS = "Inspect the selected Studio and its dialogs."
+
+
+def reason(text):
+    """The message without Studio's own frames, bounded, or "". A line that may hold a credential is left out."""
+    if not isinstance(text, str):
+        return ""
+    lines = [" ".join(line.split()) for line in _ORIGIN.sub("", text).splitlines()]
+    said = "\n".join("[redacted]" if _PRIVATE_FIELD.search(line) else line for line in lines if line)
+    said = "".join(char for char in said if char == "\n" or char.isprintable())
+    return said if len(said) <= LIMIT else said[:LIMIT].rstrip() + "..."
+
+
+def protocol_error(name, message):
+    """What a JSON-RPC error says, or "" when it only says that there was one. A state read keeps to the dialogs."""
+    found = re.fullmatch(r"StudioMCP tools/call(?: \(-?\d+\))?: (.+)", message, re.S)
+    return found[1] if found and name != "get_studio_state" else ""
+
+
+def refusal(name, text):
+    """(message, details) of a tool that answered with an error. Saving and closing keep to the dialogs: their
+    result comes from the saved version."""
+    said = "" if name in ("save_place", "close_place") else reason(text)
+    if not said:
+        return f"Studio rejected the request. {_DIALOGS}", None
+    if name == "execute_luau":
+        return (f"The code failed in Studio: {said}\nWhat it did before the error stays done.",
+                {"code": "studio_script_error",
+                 "action": "Read back what the code may have changed, correct it and send the corrected code once."})
+    return (f"Studio refused {name}: {said}",
+            {"code": "studio_refused", "action": f"Correct the arguments. studio_tools(tool={name!r}) has the schema."})
+
+
+def unidentified(row, error):
+    """A listed window that failed its identity checks, with nothing of it that was not checked."""
+    shown = {}
+    key = row.get("id")
+    if isinstance(key, str) and 0 < len(key) <= 128 and key == key.strip() and key.isprintable():
+        shown["id"] = key
+    if type(row.get("responsive")) is bool:
+        shown["responsive"] = row["responsive"]
+    return {**shown, "unidentified": str(error)}
+
+
+UNIDENTIFIED_NOTE = ("A window with unidentified has no verified place and takes no edit. It is often still opening or "
+                     "closing. The other windows work with their own arguments.studio_id.")
