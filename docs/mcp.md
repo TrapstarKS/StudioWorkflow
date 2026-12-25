@@ -17,7 +17,7 @@ This writes a local marketplace (`~/.studio-workflow/claude-marketplace`) with t
 
 To set up a game from Claude Code, open its folder and run `/studioworkflow:setup`. MCP `setup` calls `init --agent none`. It installs a Studio plugin, writes the workspace configuration and can add places. It does not install native tools, a project skill or an MCP client. Provide `startup: true` only for requested login startup. `team_create_observer: "ready"` indicates binary discovery only. For a trial with a temporary plugin destination, use [isolated setup](setup.md#isolated-setup) instead.
 
-Opened in a [projects catalog](setup.md#several-games) folder, the server reaches every registered game. Use `project/alias` for `place`. Ordinary routing also accepts an unambiguous alias or project name. [Isolated Play](#route-isolated-play) has stricter rules. `status` without a place covers all projects. There `setup` registers a new game as a project. Outside a game folder or a catalog, the tools explain how to set one up.
+Opened in a [projects catalog](setup.md#several-games) folder, the server reaches every registered game. Use `project/alias` for `place`. Ordinary routing also accepts an unambiguous alias or project name. [Isolated Play](#route-isolated-play) has stricter rules. `status` without a place covers all projects. There `setup` registers a new game as a project. Outside a game folder or a catalog, the tools answer `workspace_missing` with the games found on this computer and [the command that links the folder](setup.md#work-from-another-folder) to one of them.
 
 ## Other MCP clients
 

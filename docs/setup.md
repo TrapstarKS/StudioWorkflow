@@ -235,6 +235,16 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 - Login startup or a plain `run` for one game still works. Pick one owner for each game folder instead of also starting it through a group.
 - A big catalog does not need every game running. Each active bridge uses resources, and how many Studio windows fit depends on the machine.
 
+### Work from another folder
+
+An agent can be opened in a folder that is no game, such as the folder of a team or of a chat. Its tools then answer `workspace_missing` and list the games found on this computer, from the folders right inside that one, the catalogs beside known games, the folders that `setup` linked and the login launchers. Each game comes with its command:
+
+```sh
+studioworkflow --root FOLDER_OF_THE_AGENT projects add game-a /path/to/GameA
+```
+
+It only writes a `studio-workflows.json` in the folder of the agent. The game is not changed and nothing starts. The next call finds it, with no restart of the MCP server. A game that is not listed takes the same command. With more than one game linked, `place` is `project/alias`.
+
 ## Stage a separate installation
 
 Use this path to prepare 1.8.2 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.

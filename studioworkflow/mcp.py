@@ -617,7 +617,7 @@ def call_tool(target, name, arguments):
         elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
             raise ToolError(f"{field} must be a number, not "
                             f"{json.dumps(arguments[field], ensure_ascii=False, default=str)[:80]}. Nothing was run.")
-    if isinstance(target, Unconfigured) and target.resolved is not None:
+    if isinstance(target, Unconfigured) and target.refresh() is not None:
         target = target.resolved
     if name == "setup":
         return function(target, arguments)
@@ -5486,8 +5486,9 @@ def handle(game, message):
     if method == "ping":
         return {}
     if method == "tools/list":
+        listed = game.resolved if isinstance(game, Unconfigured) else game
         return {"tools": mcp_tools.describe(TOOLS) if mcp_tools.short_list() else
-                describe(catalog=isinstance(game, Catalog))}
+                describe(catalog=isinstance(listed, Catalog))}
     if method == "tools/call":
         params = message.get("params", {})
         name, arguments = params.get("name"), params.get("arguments", {})
@@ -5558,28 +5559,50 @@ def workspace_memory_file() -> Path:
     return user_home() / ".studioworkflow" / "workspaces.json"
 
 
+def workspace_memory():
+    """{folder: game folder}, as setup linked them."""
+    try:
+        known = json.loads(workspace_memory_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
 def remembered_workspace(start: Path):
     """Lets a restarted server started from a non-game folder (a hub) find the game that setup bound to it."""
-    try:
-        folder = json.loads(workspace_memory_file().read_text(encoding="utf-8")).get(str(start))
-    except (OSError, ValueError, AttributeError):
-        return None
+    folder = workspace_memory().get(str(start))
     return Path(folder) if folder and (Path(folder) / "studio-workflow.json").is_file() else None
 
 
 def remember_workspace(start: Path, folder: Path):
-    memory = workspace_memory_file()
-    try:
-        known = json.loads(memory.read_text(encoding="utf-8"))
-        known = known if isinstance(known, dict) else {}
-    except (OSError, ValueError):
-        known = {}
+    memory, known = workspace_memory_file(), workspace_memory()
     known[str(start)] = str(folder)
     try:
         memory.parent.mkdir(parents=True, exist_ok=True)
         memory.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
     except OSError:
         pass  # setup still works for this session
+
+
+def no_workspace(start):
+    """The refusal in a folder that is no game: the games this computer knows, and the command that links one to it."""
+    from .diagnostics import command
+    from .projects import known_games
+    text = f"No studio-workflow.json in {start} or its parents."
+    games = known_games(start, workspace_memory().values())
+    if not games:
+        return ToolError(f"{text} Call the setup tool with the game's place_id to configure this folder (or open the agent "
+                         "in a configured game or projects catalog folder).")
+    links = [command(start, "projects", "add", game["name"], game["root"], python=sys.executable) for game in games]
+    step = links[0] if len(games) == 1 else "Ask which game is meant and run its command from the list. Then repeat the call."
+    error = ToolError("\n".join([
+        f"{text} Games found on this computer, each with the command that links this folder to it. Ask which one is meant, "
+        "run its command and repeat the call:",
+        *(f"- {game['name']} ({', '.join(game['places'])}): {link}" for game, link in zip(games, links)),
+        "A game that is not listed takes the same command with its own name and folder. For a new game call setup with its "
+        "place_id."]))
+    error.details = {"code": "workspace_missing", "action": step}
+    return error
 
 
 class Unconfigured:
@@ -5590,9 +5613,15 @@ class Unconfigured:
         folder = remembered_workspace(start)
         self.resolved = Game(folder) if folder else None
 
+    def refresh(self):
+        """The game or catalog this folder got since the server started, so that a link needs no restart."""
+        if self.resolved is None:
+            found = find_target(self.start)
+            self.resolved = found.resolved if isinstance(found, Unconfigured) else found
+        return self.resolved
+
     def __getattr__(self, name):
-        raise ToolError(f"No studio-workflow.json in {self.start} or its parents. Call the setup tool with the game's "
-                        "place_id to configure this folder (or open the agent in a configured game or projects catalog folder).")
+        raise no_workspace(self.start)
 
     def close(self):
         if self.resolved is not None:

@@ -2,13 +2,16 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+import itertools
 import json
+import os
 from pathlib import Path
 import re
 import signal
 import sqlite3
 import sys
 import threading
+from types import SimpleNamespace
 
 from .bridge import Workspace, atomic_write, lock_file
 from .config import read_config
@@ -16,6 +19,8 @@ from . import supervisor
 
 
 CATALOG_NAME = "studio-workflows.json"
+KNOWN_GAMES = 8
+NEARBY_FOLDERS = 200
 
 
 class Projects:
@@ -111,6 +116,93 @@ class Projects:
             if name not in projects:
                 raise ValueError(f"Unknown project: {name}")
         return {name: projects[name] for name in selected}
+
+
+def _launcher_root(path):
+    """The game folder that a login launcher written by this tool names."""
+    raw = path.read_bytes()[:131072]
+    if sys.platform == "darwin":
+        import plistlib
+        return plistlib.loads(raw)["WorkingDirectory"]
+    text = raw.decode("utf-8")
+    if sys.platform != "win32":
+        return re.search(r"(?m)^WorkingDirectory=(.+)$", text)[1].replace("%%", "%")
+    value = re.search(r"(?m)^shell\.CurrentDirectory = (.+?)\r?$", text)[1]
+    units = "".join(chr(int(code)) if code else literal.replace('""', '"')
+                    for literal, code in re.findall(r'"((?:[^"]|"")*)"|ChrW\(([0-9]{1,5})\)', value))
+    return units.encode("utf-16", "surrogatepass").decode("utf-16")
+
+
+def _login_roots():
+    from .installation import _startup_path, user_home
+    try:
+        pattern = _startup_path(SimpleNamespace(config={"installation_id": "*"}))
+    except ValueError:
+        if sys.platform != "win32":
+            raise
+        # A host that redirects the user's profile hides the folder from Windows, not the launchers in it.
+        pattern = user_home() / "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/StudioWorkflow-*.vbs"
+    roots = []
+    for launcher in sorted(pattern.parent.glob(pattern.name)):
+        try:
+            roots.append(_launcher_root(launcher))
+        except Exception:  # plistlib lets its parser's own errors through
+            continue
+    return roots
+
+
+def _nearby(folder):
+    """The folders right inside this one that hold a game or a catalog."""
+    if str(folder).startswith("\\\\"):
+        return
+    with os.scandir(folder) as entries:
+        for entry in itertools.islice(entries, NEARBY_FOLDERS):
+            if entry.is_dir(follow_symlinks=False):
+                yield Path(entry.path)
+
+
+def known_games(start, remembered=()):
+    """Games this computer already knows, for a folder that is none: {name, root, places}. From the folders beside it,
+    the catalogs next to them, the folders that setup linked and the login launchers. Reads only."""
+    found, catalogs = {}, set()
+
+    def add(root, name=None):
+        root = Path(root)
+        if len(found) >= KNOWN_GAMES or not root.is_absolute() or str(root).startswith("\\\\"):
+            return
+        root = root.resolve()
+        if root in found:
+            return
+        try:
+            places = sorted(read_config(root)["places"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        base = name = name or re.sub("^[^a-z]+", "", re.sub("[^a-z0-9_-]+", "-", root.name.lower()))[:40].strip("-_") or "game"
+        taken = {game["name"] for game in found.values()}
+        while name in taken:
+            name = f"{base}-{sum(other.startswith(base) for other in taken) + 1}"
+        found[root] = {"name": name, "root": root, "places": places}
+        for folder in root.parents:
+            catalog(folder)
+
+    def catalog(folder):
+        if folder in catalogs:
+            return
+        catalogs.add(folder)
+        try:
+            for name, entry in sorted(Projects(folder).read().items()):
+                add(entry["root"], name)
+        except (OSError, ValueError):
+            pass
+
+    for source in (lambda: _nearby(start), lambda: remembered, _login_roots):
+        try:
+            for folder in source():
+                catalog(Path(folder))
+                add(folder)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            continue
+    return list(found.values())
 
 
 def workspace_for(name, entry):
