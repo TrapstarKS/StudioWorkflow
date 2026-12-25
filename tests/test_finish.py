@@ -104,6 +104,38 @@ class InPlaceTests(FinishCase):
         self.assertEqual((result["verdict"], result["files"]), ("not_in_place", [{"path": "A.luau", "state": "local_only"}]))
         self.assertIn("create=true", result["note"])
 
+    def test_a_file_that_needs_a_decision_is_listed_before_those_on_their_way(self):
+        rows = [{"path": f"M{index}.luau", "state": "pending"} for index in range(30)]
+        rows += [{"path": "Held.luau", "state": "pending", "sync": "held"}, {"path": "New.luau", "state": "local_only"}]
+        with mock.patch.object(mcp, "tool_wait_synced", return_value={"files": rows}):
+            result = self.finish(self.desk())
+        self.assertEqual((result["verdict"], result["not_in_place"], len(result["files"])), ("not_in_place", 32, finish.LISTED))
+        self.assertEqual([row["path"] for row in result["files"][:3]], ["Held.luau", "New.luau", "M0.luau"])
+
+    def test_a_long_list_is_asked_in_parts_and_one_unseen_part_proves_nothing(self):
+        paths = [f"M{index}.luau" for index in range(finish.WAIT_PATHS * 2 + 1)]
+        for path in paths:
+            self.write(path, TEXT)
+        asked = []
+
+        def answer(game, a):
+            asked.append(a["paths"])
+            state = "in_sync" if len(asked) != 2 else "unverified"
+            return {"files": [{"path": path, "state": state} for path in a["paths"]],
+                    "inventory": CURRENT if state == "in_sync" else STALE, "note": state}
+
+        with mock.patch.object(mcp, "tool_wait_synced", side_effect=answer):
+            result = self.finish(self.desk(), paths=paths)
+        self.assertEqual((sum(asked, []), max(map(len, asked))), (paths, finish.WAIT_PATHS))
+        self.assertEqual((result["ok"], result["verdict"], result["in_place"], result["not_in_place"]),
+                         (False, "offline", finish.WAIT_PATHS + 1, finish.WAIT_PATHS))
+        self.assertEqual(self.finish(self.desk(), paths=paths)["checked"], len(paths))
+
+    def test_a_list_cut_short_says_how_many_there_are(self):
+        error = {"path": "A.luau", "line": 3, "message": "Expected 'end'"}
+        result = self.finish(self.desk(syntax={"ok": False, "errors": [error] * 20, "error_count": 31, "truncated": True}))
+        self.assertEqual((len(result["errors"]), result["error_count"]), (20, 31))
+
     def test_an_offline_place_proves_nothing(self):
         result = self.finish(self.desk({"changes": [edited("A.luau", "modified")], "sync": OFFLINE, "inventory": STALE}),
                              save=True, confirm=True)
@@ -217,6 +249,13 @@ class SaveTests(FinishCase):
         result = self.save(self.desk(holds=False))
         self.assertEqual((result["ok"], result["verdict"], result["version"]), (False, "saved_differs", 12))
         self.assertEqual(result["files"][0], {"path": "A.luau", "contained": False})
+
+    def test_many_files_that_a_version_lacks_are_counted(self):
+        paths = [f"M{index}.luau" for index in range(40)]
+        for path in paths:
+            self.write(path, TEXT)
+        result = self.save(self.desk(holds=False), paths=paths)
+        self.assertEqual((result["verdict"], len(result["files"]), result["file_count"]), ("saved_differs", 20, 40))
 
     def test_a_busy_place_is_not_asked(self):
         for unconfirmed, verdict in ((False, "not_saved"), (True, "save_unknown")):
