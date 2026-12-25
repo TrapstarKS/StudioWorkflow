@@ -87,8 +87,9 @@ def _newer(version):
 def _use(python):
     """How to leave this server for a newer copy."""
     from .diagnostics import command
-    return (f"Use that copy: run {command(None, 'claude-plugin', '--install', python=python)} for Claude Code, or make "
-            f"{Path(python).as_posix()} -m studioworkflow.mcp the command of another connector. Then restart this session.")
+    return (f"Use that copy: run {command(None, 'claude-plugin', '--install', python=python)} if this server came with the "
+            f"plugin, or make {Path(python).as_posix()} -m studioworkflow.mcp the command of its connector. Then restart "
+            "this session.")
 
 
 def _update(game):

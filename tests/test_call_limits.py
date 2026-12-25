@@ -55,16 +55,22 @@ class CallLimitTests(unittest.TestCase):
         self.assertEqual(mcp_jobs._JOBS, {})
 
     def test_an_open_or_close_that_takes_longer_hands_over_a_job(self):
+        loading = threading.Event()
+
         def slow(game, a):
             self.assertIsNot(game, self.game)
             self.assertTrue(studio_lifecycle.status(self.game, "main")["active"])
             mcp_jobs.callback()({"phase": "loading"})
+            loading.set()
             self.gate.wait(30)
             return {"state": "ready"}
         with (mock.patch.object(mcp, "CALL_SECONDS", 0.2), mock.patch.object(mcp, "studio_locked", side_effect=slow) as locked):
             first = self.value(self.ask("studio", action="open"))
-            self.assertEqual((first["state"], first["phase"]), ("running", "loading"))
+            self.assertEqual(first["state"], "running")
             self.assertIn("goes on by itself", first["note"])
+            self.assertTrue(loading.wait(30))
+            seen = self.value(self.ask("studio", 4, action="wait", job_id=first["job_id"], wait=0))
+            self.assertEqual((seen["state"], seen["phase"]), ("running", "loading"))
             again = self.ask("studio", 2, action="open")
             self.assertTrue(again["isError"])
             self.assertEqual(again["_meta"]["code"], "studio_busy")
