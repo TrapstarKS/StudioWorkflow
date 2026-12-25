@@ -78,6 +78,19 @@ def _valid(answer, place, paths):
             and [item.get("path") for item in files] == paths)
 
 
+def rest_of_place(others):
+    """What to add to a wait whose own files all arrived. `others` is the bridge's {"count", "files"}, or None when it
+    did not say."""
+    if not isinstance(others, dict) or type(others.get("count")) is not int or not isinstance(others.get("files"), list):
+        return {}
+    if not others["count"]:
+        return {"place_in_sync": True, "done": "Every file of the place is in sync, not only the ones asked for: "
+                                               "verify_sync, changes and status have nothing to add about sync."}
+    return {"place_in_sync": False, "others": {
+        "count": others["count"], "files": others["files"],
+        "note": "The files asked for are in the place. These others are not in sync: leave the ones that are not yours."}}
+
+
 def in_play(readiness):
     """Whether the editor is in Play. Before the first complete inventory the state reads refreshing and only the
     reason says so."""
@@ -95,7 +108,7 @@ def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
     seconds, flush = 0, True  # the first one only asks, so that Play is told at once
     while True:
         answer = request(workspace, "POST", "/wait",
-                         {"place": place, "paths": paths, "timeout_seconds": seconds, "flush": flush},
+                         {"place": place, "paths": paths, "timeout_seconds": seconds, "flush": flush, "others": True},
                          timeout=seconds + REPLY_SECONDS, on_open=calls.on_give_up)
         if not _valid(answer, place, paths):
             return None

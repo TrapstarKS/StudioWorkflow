@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.0 for Windows x64
 
-Saved scripts reach Studio in about half the time in a large game, and a warm Play repeats much less work. This package is for Windows x64. Use [1.8.4](release-1.8.4.md), which also has Linux and Mac. Everything in [1.7.2](release-1.7.2.md) still applies.
+Saved scripts reach Studio in about half the time in a large game, and a warm Play repeats much less work. This package is for Windows x64. Use [1.8.5](release-1.8.5.md), which also has Linux and Mac. Everything in [1.7.2](release-1.7.2.md) still applies.
 
 ## What is better
 

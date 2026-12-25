@@ -155,6 +155,7 @@ MISSING_SCRIPT = ("Script missing or unbased. For a file that has no script in t
                   "and paths (CLI: call apply). For an unbased file use rebase")
 UNSAVED_EDIT = ("Studio took this edit and was closed without saving the place, which now has an older text. The file keeps "
                 "the edit: apply sends it again, and rebase with keep=studio takes the text of the place")
+HELD_FIRST = "Checkout took this file before it was sent"
 
 
 def _span(seconds):
@@ -1000,10 +1001,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         metadata = json.loads(record["metadata"]) if record else {}
         if (not record or row["session"] != current["session"] or metadata.get("ambiguous")
                 or metadata.get("instance_id") != row["instance_id"] or record["source"] != row["baseline"]
-                or (record["held"] and record["held"] > row["created"])
                 # A duplicate-name identity is verified again after every epoch.
                 or ("~g" in row["path"] and row["epoch"] != current["epoch"])):
             return "The script changed before this edit was sent"
+        if record["held"] and record["held"] > row["created"]:
+            return HELD_FIRST
         blocked = self.package_delivery_block(row["place"], metadata)
         if blocked:
             return blocked
@@ -1015,6 +1017,18 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         if local is None or digest(local) not in (row["source_hash"], row["local_base_hash"]):
             return "The local file changed before this edit was sent"
         return None
+
+    def _file_moved_on(self, connection, row):
+        """Whether auto-sync follows this file and it no longer holds what was queued. The next scan sends what it
+        holds now. A held file, or one sent without auto-sync, leaves as it was sent."""
+        if not self.config.get("auto_sync", False) or connection.execute(
+                "SELECT 1 FROM leases WHERE place=? AND path=?", (row["place"], row["path"])).fetchone():
+            return False
+        try:
+            local = read_text(self.work_file(row["place"], row["path"]))
+        except ValueError:
+            return True
+        return local is None or digest(local) not in (row["source_hash"], row["local_base_hash"])
 
     def _requeue(self, connection, place, current):
         """Moves the work queued before this snapshot to its epoch, or ends it."""
@@ -2397,6 +2411,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 continue
             if states - {"applied"}:
                 continue
+            try:
+                moved_on = self._file_moved_on(connection, row)
+            except OSError:  # open elsewhere for a moment
+                continue
+            if moved_on:
+                close(row, "expired", {"delivery": "not_delivered", "error": "The local file changed before this edit was sent"})
+                continue
             if jobs and size + length > OPERATION_BATCH_BYTES:
                 break
             if large:
@@ -2461,10 +2482,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             END AS staged FROM sessions AS s WHERE place=?
         """, (place,)).fetchone()
         age = time.time() - session["heartbeat"] if session else None
-        if age is None or age >= self.config["heartbeat_timeout_seconds"]:
+        timeout = self.config["heartbeat_timeout_seconds"]
+        ahead = age is not None and age <= -timeout  # the clock went back, and an observer that lives writes a new one
+        if age is None or ahead or age >= timeout:
             state = "offline"
-            reason = "No observer session" if age is None else self._offline_reason(place, session, age)
-            if session and not session["heartbeat"]:
+            reason = ("No observer session" if age is None else "The clock of this computer went back since the last "
+                      "observer heartbeat, so nothing dates it" if ahead else self._offline_reason(place, session, age))
+            if ahead or session and not session["heartbeat"]:
                 age = None  # an ended session has no last heartbeat to date
         elif not session["complete"]:
             state = "refreshing"
@@ -2636,7 +2660,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             diagnostic = source_diagnostic(row["base"], local, row["studio"], identity_changed=changed_identity)
             if not issue["detail"] or "identity changed" in issue["detail"] or "Studio and local versions changed" in issue["detail"]:
                 issue["detail"] = diagnostic["detail"]
-            if changed_identity or row["base"] != row["studio"]:
+            if row["studio"] is not None and (changed_identity or row["base"] != row["studio"]):  # rebase makes no script
                 issue["hint"] = f"rebase --place {place} --path {path}"
                 if diagnostic["direction"] == "diverged":
                     issue["hint"] += " (if it conflicts, compare both versions, then rebase --keep local or --keep studio)"
@@ -2897,9 +2921,30 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             if not record:
                 raise ValueError("Script not found")
-            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+            stored = connection.execute("SELECT 1 FROM deferred_edits WHERE place=? AND path=?", (place, path)).fetchone()
+            # What waits in the queue of a file held already was sent on purpose. It leaves, unless it is stored and can wait.
+            if self._hold(connection, place, path) or stored:
+                self._withdraw(connection, place, path, HELD_FIRST)
         return {"file": str(self.work_file(place, path)), "studio_hash": record["hash"],
                 "held": True, "note": "Automatic refresh preserves this file until apply or release"}
+
+    @staticmethod
+    def _held_since(connection, place, path):
+        """When the hold of this file was last taken, or 0."""
+        row = connection.execute("SELECT created FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
+        return row["created"] if row else 0
+
+    def _hold(self, connection, place, path):
+        """True when nothing held the file yet. An edit ends the hold that it was applied under. Every hold is newer
+        than all edits so far, also within one tick of the clock or after it went back, so none of them ends this one."""
+        newest = connection.execute("""SELECT max(created) FROM (
+            SELECT created FROM operations WHERE place=?1 AND path=?2
+                AND state IN ('queued','delivered','uncertain','applied','expired')
+            UNION ALL SELECT created FROM deferred_edits WHERE place=?1 AND path=?2)""", (place, path)).fetchone()[0] or 0
+        first = not self._held_since(connection, place, path)
+        connection.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?)",
+                           (place, path, max(time.time(), math.nextafter(newest, math.inf))))
+        return first
 
     def release(self, place, path):
         path = safe_relative(path)
@@ -2941,7 +2986,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 # Both versions stay in history; export-version recovers the discarded one.
                 content = local if keep == "local" else remote["source"]
                 if keep == "local":
-                    connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+                    self._hold(connection, place, path)
                 if content != local:
                     atomic_write(self.work_file(place, path), content, 0o644)
                 self.set_file_base(connection, place, path, remote["source"], session["session"],
@@ -2949,8 +2994,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 self._withdraw(connection, place, path, "Rebased before this edit was sent")
                 for table in ("autosync", "deferred_edits"):
                     connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
-                result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)), "held": keep == "local",
-                          "discarded_sha256": digest(remote["source"] if keep == "local" else local)}
+                discarded = remote["source"] if keep == "local" else local
+                result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)),
+                          "held": self._held_since(connection, place, path) > 0,
+                          "discarded_sha256": None if discarded is None else digest(discarded)}
                 if keep == "local":
                     result["next"] = f"apply --place {place} --path {path}"
                 return result
@@ -2965,7 +3012,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             content = resolution["content"]
             if content is None:
                 return {"action": "local_delete_requires_explicit_studio_action", "modified": False}
-            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place,path,time.time()))
+            self._hold(connection, place, path)
             atomic_write(self.work_file(place, path), content, 0o644)
             self.set_file_base(connection, place, path, remote["source"], session["session"], json.loads(remote["metadata"]).get("instance_id"))
             self._withdraw(connection, place, path, "Rebased before this edit was sent")
@@ -3117,9 +3164,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             # The same edit stays stored until the place shows it. Anything else stored for the file is obsolete.
             connection.execute("""DELETE FROM deferred_edits WHERE place=? AND path=?
                 AND (state='conflict' OR source_hash<>?)""", (place, path, content_hash))
-            # Whoever queued it: without this link a refused write would look like one never sent.
-            connection.execute("UPDATE deferred_edits SET operation_id=? WHERE place=? AND path=?",
-                               (operation, place, path))
+            # Whoever queued it: without this link a refused write would look like one never sent. Applied by hand, it
+            # belongs after the hold it was applied under.
+            by_hand = None if automatic or deferred is not None else max(time.time(), self._held_since(connection, place, path))
+            connection.execute("UPDATE deferred_edits SET operation_id=?,created=COALESCE(?,created) WHERE place=? AND path=?",
+                               (operation, by_hand, place, path))
+        if session["session"].startswith("tc"):
+            self._call_observer(place)
         return {"id": operation, "state": "queued"}
 
     def defer_apply(self, place, path):
@@ -3155,8 +3206,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             for content in (base["source"], local):
                 self.archive(connection, content)
             base_hash, source_hash = digest(base["source"]), digest(local)
+            created = max(time.time(), self._held_since(connection, place, path))  # this one was applied under the hold
             connection.execute("""INSERT OR REPLACE INTO deferred_edits(place,path,base_hash,source_hash,created,state)
-                VALUES(?,?,?,?,?,'waiting')""", (place, path, base_hash, source_hash, time.time()))
+                VALUES(?,?,?,?,?,'waiting')""", (place, path, base_hash, source_hash, created))
             self.event(connection, place, path, "deferred", {"hash": source_hash, "baseline_hash": base_hash})
         return {"state": "waiting_for_editor", "deferred": True, "place": place, "path": path,
                 "base_sha256": base_hash, "requested_sha256": source_hash, "reason": reason,
@@ -3221,12 +3273,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return sent
 
     def _still_deferred(self, connection, edit, base):
-        """Whether a stored edit may be queued now, asked inside the transaction that queues it. A drop, a
-        rebase or another apply can land between reading the row and this point."""
+        """Whether a stored edit may be queued now, asked inside the transaction that queues it. A drop, a hold, a
+        rebase or another apply can land between reading the row and this point. An edit stored before the hold of its
+        file waits for the release."""
         from . import edit_owner
         row = connection.execute("SELECT * FROM deferred_edits WHERE place=? AND path=?",
                                  (edit["place"], edit["path"])).fetchone()
         if row is None or tuple(row) != tuple(edit) or row["state"] != "waiting":
+            return False
+        if self._held_since(connection, edit["place"], edit["path"]) > row["created"]:
             return False
         if base is None or digest(base["source"]) != row["base_hash"]:
             return False
@@ -3241,6 +3296,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
             operation = connection.execute("SELECT state,result,observed FROM operations WHERE id=?",
                                            (edit["operation_id"],)).fetchone() if edit["operation_id"] else None
+            held = self._held_since(connection, place, path) > edit["created"]
         if script and script["hash"] == edit["source_hash"]:
             return True, None, None
         if edit["operation_id"] and not operation:
@@ -3256,9 +3312,12 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             if not retry:
                 return None, result.get("error") or "Studio rejected this edit; rebase and apply it again", None
         local = read_text(self.work_file(place, path))
-        if local is None or digest(local) != edit["source_hash"]:
-            if self.config.get("auto_sync", False):
-                return True, None, None  # auto-sync tracks the newer file
+        changed = local is None or digest(local) != edit["source_hash"]
+        if changed and self.config.get("auto_sync", False):
+            return True, None, None  # auto-sync tracks the newer file
+        if held:
+            return None, None, None
+        if changed:
             return None, "The local file changed after this edit was stored; apply it again", None
         if not base or digest(base["source"]) != edit["base_hash"]:
             return None, "The recorded base changed after this edit was stored; rebase and apply it again", None
@@ -3439,7 +3498,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return ("waiting", waiting, "") if waiting else None
 
     def _batches(self, session):
-        return "operation_batch" in self.session_capabilities(session)
+        """Whether several files may wait in the queue. A Team Create observer takes them one by one, without a pause."""
+        return session["session"].startswith("tc") or "operation_batch" in self.session_capabilities(session)
+
+    def _call_observer(self, place):
+        """The observer sees this file change within its next turn, well before its one-second heartbeat."""
+        with suppress(OSError):
+            (self.state / f"tc-{place}.call").touch(mode=0o600)
 
     def _queued_modules(self, connection, session, path, source):
         """The operations that carry every module edit `path` waits for; none while one is not on its way."""
@@ -3587,12 +3652,18 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         if session and session["complete"] and now - (operation["completed_at"] or operation["created"]) > OPERATION_TIMEOUT_SECONDS:
                             self.invalidate_inventory(connection, place, "Applied result needs a fresh source inventory")
                     elif local is not None and local == row["remote"]:
+                        if base != local:
+                            # A conflict was settled in the file. Over the old base its next edit would be one again.
+                            connection.execute("INSERT OR REPLACE INTO file_bases VALUES(?,?,?)", (place, path, local))
                         if previous is None:
                             continue
                         state, detail = "synced", ""
                         operation = None
                     elif operation and operation["state"] in ("rejected", "expired"):
-                        state, detail = "blocked", "Previous delivery was rejected or expired; inspect and rebase/resume explicitly"
+                        result = json.loads(operation["result"])
+                        reason = str(result.get("message") or result.get("error") or "no reason recorded")[:300]
+                        state, detail = "blocked", (f"Previous delivery was {operation['state']} ({reason}); "
+                                                    "inspect and rebase/resume explicitly")
                     elif connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place,path)).fetchone():
                         state, detail = "held", "Checkout is holding this file; apply or release when ready"
                     elif row["remote"] != base:
@@ -3816,8 +3887,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
     def verify_inherited(self, count=INHERITED_BATCH):
         """Has the next scan read some of the files taken from the record of an earlier process."""
         for _ in range(min(count, len(self.inherited))):
-            place, path = self.inherited.popleft()
-            self.local_files.touch(place, [path])
+            place, path = self.inherited[0]
+            self.local_files.touch(place, [path])  # first, so that the file is in one of the two at any moment
+            self.inherited.popleft()
 
     def _record_file(self, connection, place, name, file, source, checked):
         known = bridge_files.record(connection, place, name, file, source, digest(source), checked)
@@ -3929,14 +4001,22 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         "hint": f"operation {operation_id}"}
             time.sleep(min(0.2, remaining))
 
-    @batch_paths
     def changes(self, place):
         """Every file whose local copy is not known to equal the place. `state` says why: modified (differs
         from its base), place_ahead or deleted_in_studio (the place moved, the file did not), unbased (differs
         from the place and no base dates either), local_only (not in the place) or unknown (no inventory yet).
         `inventory` says whether the place side is being observed now; when it is not, nothing here is current.
         `line_endings_only` marks, and counts, the files whose code is that of the place."""
-        changes = []
+        inventory, changes = self.differing_files(place)
+        return {"status": self.status(place), "inventory": inventory, "changes": changes,
+                "line_endings_only": sum("line_endings_only" in change for change in changes)}
+
+    @batch_paths
+    def differing_files(self, place, most=math.inf, *, prove=False):
+        """(inventory, changes). The changes are None when the index leaves more than `most` files to open. With prove,
+        a file is also opened when its size and time are all that says it is the recorded one: Windows tells no change
+        that keeps both, unless the folder watch heard every write since this bridge read the file."""
+        changes, opened = [], 0
 
         def add(change, local, remote):
             if same_but_line_endings(local, remote):
@@ -3950,22 +4030,26 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             based = set()
             seen = self.local_files.look([place])[place]
             known = self.known_files(connection, place)
-            doubtful = self.local_files.read_again()
+            if prove and os.name == "nt" and not self.local_files.watching:
+                known = {}
+            unheard = set(self.inherited) if prove else set()
+            doubtful = unheard.union(self.local_files.read_again())
             for row in connection.execute("""SELECT b.path,s.hash,b.source=s.source AS same FROM file_bases b
                     LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=?""", (place,)).fetchall():
                 path = row["path"]
                 based.add(path)
                 file = known.get(path)
-                if (row["same"] and file and file.hash == row["hash"] and file.settled and file.seen == seen.get(path)
-                        and (place, path) not in doubtful):
+                if row["same"] and self._recorded(file, seen.get(path), row["hash"]) and (place, path) not in doubtful:
                     continue
                 row = connection.execute("""SELECT b.path,b.source,s.source AS remote FROM file_bases b LEFT JOIN scripts s
                     ON b.place=s.place AND b.path=s.path WHERE b.place=? AND b.path=?""", (place, path)).fetchone()
                 if row is None:
                     continue
+                if (opened := opened + 1) > most:
+                    return inventory, None
                 local = read_text(self.work_file(place, path))
-                if local == row["source"] == row["remote"]:
-                    continue
+                if local is not None and local == row["remote"]:
+                    continue  # whatever base is recorded
                 if local != row["source"]:
                     state = "modified"
                 else:
@@ -3977,6 +4061,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             for path in sorted(seen):
                 if path in based:
                     continue
+                if (opened := opened + 1) > most:
+                    return inventory, None
                 try:
                     local = read_text(self.work_file(place, path))
                 except (OSError, UnicodeError, ValueError):
@@ -3991,29 +4077,60 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 elif inventory["state"] == "absent":
                     change["state"] = "unknown"
                 add(change, local, remote["source"] if remote else None)
-        return {"status": self.status(place), "inventory": inventory, "changes": changes,
-                "line_endings_only": sum("line_endings_only" in change for change in changes)}
+        return inventory, changes
+
+    @staticmethod
+    def writes_going(connection, place):
+        """{path: state} of the writes that left a file and were not yet observed in the place, which can hold their
+        text now or soon, whatever the file and the last inventory say."""
+        # Two searches, since with OR SQLite walks every write the index keeps.
+        return {row["path"]: row["state"] for row in connection.execute("""
+            SELECT path,state FROM operations WHERE state='applied' AND observed=0 AND +place=?1 UNION ALL
+            SELECT path,state FROM operations WHERE place=?1 AND state IN ('queued','delivered','uncertain')""", (place,))}
+
+    @staticmethod
+    def _recorded(file, seen, source_hash):
+        """Whether the record of a file proves that it holds this text without opening it."""
+        return file is not None and file.hash == source_hash and file.settled and file.seen == seen
+
+    def _opened(self, place, paths):
+        identities = [(place, path) for path in paths]
+        if len(identities) <= bridge_files.FEW_FILES:
+            return list(self._texts(None, identities))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
+            return list(self._texts(pool, identities))
 
     @batch_paths
     def verify(self, place, limit=20):
         """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion. A file that differs from
         the place only in its line endings holds the same code: it is listed apart, and is out of sync only while no
-        later edit of it would be sent."""
-        files = self.root / "studio" / place / "Files"
+        later edit of it would be sent. A file whose size and time are those of its record is compared by the hash
+        recorded for it, and only the others are opened. Windows tells no change that keeps both, so without the watch
+        of the folder every file is opened there."""
+        seen = self.local_files.look([place])[place]
         with self.connect() as connection:
+            connection.execute("BEGIN")
             status = self._status(connection, place, compact=True)[place]
             inventory = self._inventory(connection, place, *self._readiness(connection, place))
-            rows = connection.execute("SELECT path,source,metadata,instance_path FROM scripts WHERE place=? ORDER BY path",
-                                      (place,)).fetchall()
+            rows = connection.execute("SELECT path,hash,metadata FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall()
             sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
+            going = self.writes_going(connection, place)
+            known, doubtful = self.known_files(connection, place), self.local_files.read_again()
+            told = os.name != "nt" or self.local_files.watching
+            unread = [row["path"] for row in rows if not told or (place, row["path"]) in doubtful
+                      or sync.get(row["path"], ("synced",))[0] != "synced"
+                      or not self._recorded(known.get(row["path"]), seen.get(row["path"]), row["hash"])]
+            opened = {}  # {path: (its text here, its text in the place)}
+            for path, local in zip(unread, self._opened(place, unread)):
+                text = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()[0]
+                opened[path] = local, text
         matching, differing, line_endings, missing_local, groups = 0, [], [], [], {}
         identified, unsent = 0, False
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
-            texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
-        for row, local in zip(rows, texts):
+        for row in rows:
+            local, source = opened.get(row["path"], ("", ""))  # equal text needs no file opened
             metadata = json.loads(row["metadata"]) if row["metadata"] else {}
             if metadata.get("script_guid"):
                 identified += 1
@@ -4031,19 +4148,20 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 group["scripts"].append(row["path"])
             if local is None or local is False:
                 missing_local.append(row["path"])
-            elif local == row["source"]:
+            elif local == source:
                 matching += 1
             else:
                 state, detail = sync.get(row["path"], (None, None))
                 # Without a base nothing is ever sent or refreshed: only an explicit rebase binds the file.
                 state = state or ("not_scanned" if row["path"] in based else "unbased")
                 listed = differing
-                if same_but_line_endings(local, row["source"]):
+                if same_but_line_endings(local, source):
                     listed = line_endings
                     unsent = unsent or row["path"] not in based or state in ("blocked", "package")
                 listed.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
-        local_only = sorted(path for path in bridge_files.listing(files) if path not in observed)
+        pending = [{"path": path, "state": going[path]} for path in sorted(observed & going.keys())]
+        local_only = sorted(path for path in seen if path not in observed)
         categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
         ambiguous = []
         for category, totals in categories.items():
@@ -4059,8 +4177,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return {
             "place": place, "state": status.get("state"), "inventory": inventory,
             "in_sync": (status.get("state") == "ready" and not differing and not local_only and not missing_local
-                        and not unsent),
+                        and not unsent and not pending),
             "scripts": len(rows), "matching": matching,
+            **({"pending_writes": pending[:limit], "pending_writes_count": len(pending)} if pending else {}),
             "differing": differing[:limit], "differing_count": len(differing),
             "line_endings_only": line_endings[:limit], "line_endings_only_count": len(line_endings),
             "local_only": local_only[:limit], "local_only_count": len(local_only),
@@ -4074,6 +4193,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             "note": "Compared with the last observed place source; differing files that are waiting or pending are "
                     "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
                     "sent until a rebase binds them, and local_only files are not in the place at all. "
+                    "pending_writes already left their files and can still reach the place, or did and were not "
+                    "observed there yet, whatever the files hold now. "
                     "line_endings_only files hold the code of the place with CRLF for LF, or the other way round.",
         }
 

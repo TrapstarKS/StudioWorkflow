@@ -506,7 +506,7 @@ class CliSafety(Case):
             status, reply = self.command("live_luau", "--stdin", "--confirm", "--timeout", "3")
         self.assertEqual(status, 1)
         self.assertEqual(reply["error"], "fixture failure")
-        self.live.assert_called_once_with("demo", "run", code="fixture", read_only=False, timeout=3)
+        self.live.assert_called_once_with("demo", "run", code="fixture", read_only=False, timeout=3, call=mock.ANY)
 
     def test_live_timeout_and_unconfirmed_scratch_reply_fail_closed(self):
         args = ("live-luau", "--code", "fixture", "--read-only")

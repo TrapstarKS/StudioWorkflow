@@ -275,6 +275,41 @@ class CommandLineTest(WorkspaceCase):
         self.assertEqual((code, stderr), (0, ""))
 
 
+class UsualMistakesTest(WorkspaceCase):
+    def refused(self, *arguments):
+        said = io.StringIO()
+        with redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
+            cli.parser().parse_args(list(arguments))
+        self.assertEqual(stopped.exception.code, 2)
+        return said.getvalue().splitlines()[-1]
+
+    def test_a_tool_or_a_near_name_is_answered_with_the_command(self):
+        self.assertIn("call connect --json '{...}'", self.refused("connect", "--place", "main"))
+        self.assertIn("call cloud_luau --json", self.refused("cloud-luau"))
+        self.assertIn("call play_test --json", self.refused("play_test"))
+        self.assertIn("there is no command 'verfy'. Did you mean verify", self.refused("verfy"))
+        self.assertIn("there is no command 'zzzz'. --help lists", self.refused("zzzz"))
+
+    def test_call_takes_the_object_with_or_without_the_flag(self):
+        self.configure()
+        for given in (["--json", '{"limit": 3}'], ['{"limit": 3}'], []):
+            with self.subTest(given=given), mock.patch("studioworkflow.mcp.call_tool", return_value={}) as called:
+                cli.execute(cli.parser().parse_args(["--root", str(self.root), "call", "changes", *given]))
+                self.assertEqual(called.call_args.args[1:], ("changes", {"limit": 3} if given else {}))
+        with self.assertRaisesRegex(ValueError, "arguments once"):
+            cli.execute(cli.parser().parse_args(["--root", str(self.root), "call", "changes", "{}", "--json", "{}"]))
+
+    def test_the_only_place_of_a_saved_version_needs_no_name(self):
+        self.configure()
+        asked = cli.parser().parse_args(["--root", str(self.root), "studio-saved"])
+        with mock.patch.object(cli, "saved_status", return_value={}) as status:
+            cli.execute(asked)
+        self.assertEqual(status.call_args.args[1], "main")
+        installation.configure(self.root, {"other": {"place_id": 6}}, plugins_dir=self.base / "plugins")
+        with self.assertRaisesRegex(ValueError, "several places"):
+            cli.execute(cli.parser().parse_args(["--root", str(self.root), "studio-saved"]))
+
+
 class PortListeningTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "reads the Windows TCP table")
     def test_reads_listeners_from_the_tcp_table(self):
@@ -359,7 +394,7 @@ class KeyCheckRequestsTest(unittest.TestCase):
         scopes = [{"name": "asset", "operations": ["read", "write"]}, {"name": "universe-places", "operations": ["write"]},
                   {"name": "legacy-asset", "operations": ["manage"]}, {"name": "universe", "operations": ["write"]}]
 
-        def call(request):
+        def call(request, **_):
             if request.full_url.endswith("/introspect"):
                 return {"name": "k", "enabled": True, "expired": False, "scopes": scopes}
             if request.full_url.startswith("https://apis.roblox.com/universes/v1/places/"):

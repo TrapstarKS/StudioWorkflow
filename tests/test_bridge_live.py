@@ -262,6 +262,164 @@ class Wait(LiveCase):
             current = connection.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
         self.assertEqual(answer["inventory_id"], current)
 
+    def test_a_write_still_on_its_way_is_left_even_when_its_file_went_back(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
+        for state, count in (("queued", 1), ("delivered", 1), ("uncertain", 1), ("applied", 1), ("applied", 0)):
+            with self.subTest(state=state, count=count), self.ws.connect() as connection:
+                connection.execute("DELETE FROM operations")
+                session = connection.execute("SELECT session FROM sessions WHERE place='main'").fetchone()[0]
+                connection.execute("""INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created,observed)
+                    VALUES('one','main',?,?,'x','return 5\n','half',?,?,?)""", (session, other, state, time.time(), not count))
+                connection.commit()
+                said = self.ws._other_files("main", {self.path})
+                left = "uncertain" if state == "uncertain" else "pending"  # that one is never sent again by itself
+                self.assertEqual(said, {"count": count, "files": [{"path": other, "state": left}] * count})
+                self.assertEqual(self.ws._other_files("main", {other}) is None, bool(count))
+                checked = self.ws.verify("main")
+                self.assertEqual((checked["in_sync"], checked["differing_count"], checked.get("pending_writes", [])),
+                                 (not count, 0, [{"path": other, "state": state}] * count))
+
+    def test_a_write_that_arrives_while_the_others_are_compared_is_left(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        bridge.atomic_write(self.ws.work_file("main", other), "return 6\n")
+        operation = self.ws.queue_apply("main", other)["id"]
+        self.post("/heartbeat")
+        bridge.atomic_write(self.ws.work_file("main", other), "return 5\n")
+        compare = self.ws.differing_files
+
+        def arrives(*arguments, **options):
+            answer = compare(*arguments, **options)
+            self.post("/operation/result", id=operation, outcome="applied")
+            self.post("/changes", scripts=[self.record("return 6\n", other)])
+            return answer
+
+        with patch.object(self.ws, "differing_files", side_effect=arrives):
+            self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1)
+
+    def test_equal_text_that_still_needs_a_decision_is_left(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        self.ws.checkout("main", other)
+        replaced = self.record("return 5\n", other)
+        replaced["metadata"] = {"instance_id": "another"}
+        self.post("/changes", scripts=[replaced])
+        for state in ("waiting", "blocked"):  # before and after a scan noted it
+            with self.subTest(state=state):
+                self.assertEqual(self.ws._other_files("main", {self.path}),
+                                 {"count": 1, "files": [{"path": other, "state": state}]})
+                self.assertIs(self.ask(other, flush=False)["files"][0]["confirmed"], False)
+                self.ws.auto_sync()
+        self.assertEqual(self.ws.status("main", compact=True)["main"]["sync_issue_count"], 1)
+        with patch.object(bridge_live, "OTHERS_OPENED", 0):
+            self.assertIsNone(self.ws._other_files("main", {self.path}))
+        self.ws.rebase("main", other, keep="studio")
+        self.ws.auto_sync()
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+        with self.ws.connect() as connection:  # an edit stored while closed that met another one
+            connection.execute("INSERT INTO deferred_edits VALUES('main',?,'a','b',0,'conflict','Rebase it',NULL)", (other,))
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 1, "files": [{"path": other, "state": "blocked"}]})
+
+    def test_a_write_of_a_script_that_is_gone_leaves_nothing(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        bridge.atomic_write(self.ws.work_file("main", other), "return 6\n")
+        self.ws.queue_apply("main", other)
+        self.post("/heartbeat")
+        self.post("/disconnect")
+        self.session = "plugin-b"
+        self.open()  # a teammate removed the script, and the answer about the write never came
+        self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1, "the file is still here")
+        self.ws.work_file("main", other).unlink()
+        self.assertEqual(self.ws.rebase("main", other)["action"], "forgotten")
+        self.assertEqual(self.ws.writes_going(self.enterContext(self.ws.connect()), "main"), {other: "uncertain"})
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+        self.assertIs(self.ws.verify("main")["in_sync"], True)
+
+    def test_a_conflict_settled_in_the_file_leaves_nothing_behind(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        self.ws.config["sync_debounce_seconds"] = 0
+        for held in (False, True):
+            with self.subTest(held=held):
+                if held:
+                    self.ws.checkout("main", other)
+                theirs = f"return 'theirs {held}'\n"
+                bridge.atomic_write(self.ws.work_file("main", other), "return 'mine'\n")
+                self.post("/changes", scripts=[self.record(theirs, other)])
+                self.ws.auto_sync()
+                self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1)
+                bridge.atomic_write(self.ws.work_file("main", other), theirs)
+                self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []}, "before any scan")
+                self.ws.auto_sync()
+                self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+                self.assertEqual((self.ws.changes("main")["changes"], self.info()["sync_issues"]), ([], []))
+                bridge.atomic_write(self.ws.work_file("main", other), "return 'theirs and mine'\n")
+                self.ws.auto_sync()
+                self.ws.auto_sync()
+                jobs = self.post("/heartbeat")["operations"]
+                self.assertEqual([job["source"] for job in jobs], [] if held else ["return 'theirs and mine'\n"])
+                for job in jobs:
+                    self.post("/changes", scripts=[self.record(job["source"], other)])
+                    self.post("/operation/result", id=job["id"], outcome="applied")
+
+    def test_a_wait_that_ends_well_says_what_else_is_left(self):
+        other, new, gone = (f"ReplicatedStorage/{name}.luau" for name in ("Other", "New", "Gone"))
+        self.open(self.record(), self.record("return 5\n", other), self.record("return 6\n", gone))
+        self.assertNotIn("others", self.ask(self.path), "only for a caller that asks")
+        self.assertIsNone(self.ask(self.path, others=True)["others"], "no file was looked at yet")
+        self.ws.archive_local_changes({})
+        with patch.object(bridge_live, "OTHERS_OPENED", 2):
+            self.assertIsNone(self.ask(self.path, others=True)["others"], "three files just saved have to be opened")
+        self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
+        bridge.atomic_write(self.ws.work_file("main", other), "return 7\n")
+        bridge.atomic_write(self.ws.work_file("main", new), "return 8\n")
+        with self.ws.connect() as connection:
+            connection.execute("DELETE FROM file_bases WHERE path=?", (gone,))
+        self.ws.work_file("main", gone).unlink()
+        self.assertEqual(self.ask(self.path, others=True, flush=False)["others"], {"count": 3, "files": [
+            {"path": other, "state": "modified"}, {"path": new, "state": "local_only"},
+            {"path": gone, "state": "missing_local"}]})
+        with patch.object(bridge_live, "OTHERS_SHOWN", 1):
+            others = self.ask(self.path, others=True, flush=False)["others"]
+        self.assertEqual((others["count"], len(others["files"])), (3, 1))
+        self.assertNotIn("others", self.ask(self.path, new, others=True, flush=False), "one of them did not arrive")
+        self.ws.work_file("main", other).write_bytes(b"return '\xff'\n")
+        answer = self.ask(self.path, others=True, flush=False)
+        self.assertEqual((answer["done"], "others" in answer), (True, False), "nobody can read the other file")
+
+    def test_a_clock_that_went_back_leaves_no_silent_observer_connected(self):
+        self.open()
+        self.ws.archive_local_changes({})
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=heartbeat+3600")
+        checked = self.ws.verify("main")
+        self.assertEqual((checked["state"], checked["in_sync"], checked["inventory"]["state"]), ("offline", False, "stale"))
+        self.assertEqual((self.state(), self.info()["heartbeat_age_seconds"]), ("waiting_for_editor", None))
+        self.assertIsNone(self.ws._other_files("main", {"ReplicatedStorage/Other.luau"}))
+        self.post("/heartbeat")  # an observer that lives needs no new session
+        self.assertIs(self.ws.verify("main")["in_sync"], True)
+
+    def test_line_endings_of_another_file_count_only_when_verify_counts_them(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        bridge.atomic_write(self.ws.work_file("main", other), "return 5\r\n")
+        self.ws.archive_local_changes({})
+        for state, count in ((None, 0), ("package", 1)):
+            with self.subTest(state=state), self.ws.connect() as connection:
+                if state:
+                    connection.execute("INSERT OR REPLACE INTO autosync VALUES('main',?,'x',0,?,'',NULL)", (other, state))
+                    connection.commit()
+                self.assertEqual(self.ask(self.path, others=True, flush=False)["others"]["count"], count)
+                self.assertIs(self.ws.verify("main")["in_sync"], not count)
+
     def test_an_echo_between_reads_does_not_confirm_an_undo(self):
         self.open()
         self.local("return 2\n")

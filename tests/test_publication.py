@@ -40,6 +40,20 @@ class PublicationTest(unittest.TestCase):
         uploaded = stack.enter_context(mock.patch.object(studio, "upload_place", return_value=8, side_effect=upload))
         return stack, downloaded, uploaded
 
+    def test_a_publish_without_an_answer_names_the_version_from_before(self):
+        stack, _, _ = self.cloud(upload=studio.LostWrite("Roblox Assets API returned 503", studio.PUBLISH_LOST))
+        with stack, self.assertRaisesRegex(studio.LostWrite, "503.*may be live.*Before this call it was 7") as failed:
+            studio.publish_place(self.workspace, "main", confirm=True)
+        self.assertEqual(failed.exception.details["code"], "delivery_unknown")
+
+    def test_a_cancelled_publish_sends_nothing(self):
+        for asked in (1, 2):  # before the download, and after it
+            answers = iter([False] * (asked - 1) + [True])
+            stack, _, upload = self.cloud()
+            with self.subTest(asked=asked), stack, self.assertRaisesRegex(RuntimeError, "Cancelled. Nothing was sent"):
+                studio.publish_place(self.workspace, "main", confirm=True, calls=mock.Mock(gave_up=lambda: next(answers)))
+            upload.assert_not_called()
+
     def test_diff_reads_observed_inventory_not_editable_files(self):
         atomic_write(self.workspace.work_file("main", self.path), "local destination")
         atomic_write(self.workspace.work_file("hub", self.path), "local source")

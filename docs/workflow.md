@@ -25,6 +25,23 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 
 `read` defaults to 60 lines and 16,000 source characters; maximums are 200 lines and 64,000 characters. `next_line` identifies remaining text. `partial_line` means the last line was cut by the character cap; increase the cap or read that line with local tools. The observed hash refers to Studio's indexed version, not the current local file.
 
+## Shortest way per task
+
+An agent gets these sequences from the skill, and the same order works from a terminal. Each ends at its last answer: the bridge checks the owner, the session, the inventory and the base of an edit by itself, and a refusal names what is missing.
+
+| Task | Calls, in order | It is done when |
+| --- | --- | --- |
+| Edit scripts | Edit all the files, then one `finish` with `paths` | `verdict: "in_place"` |
+| New scripts | `check_syntax`, one `apply` with `create: true`, then edit the scripts that require them and one `finish` | Each new file is `created` with `confirmed: true` |
+| Interface or behavior | One `play_test` with `local_scripts` and every check in `steps`. Fix all that it shows and run once more, then deliver | The last run passes and its pictures show the change |
+| Instances | One read for the exact paths, one `set_properties` or `create_instance` with `edits`, and one `get_instance` with `paths` | The values are right and `delivery.status` is not `partial` |
+| Read a file | One `rbxl_query` with `action: "scan"` per question | `truncated` is false |
+| Save | The last `finish` with `save: true` and `confirm: true`, or `studio` with `action: "save"` | `verdict` is `saved`, or `state` is `saved` or `nothing_new` without `receipt_confirmed: false` or `read_only: true`. `content_saved` proves only the scripts |
+
+`status` is needed once, to see which game this is. After a `finish` with `in_place`, `verify_sync` finds nothing new about those files: it is for a place whose state nobody knows.
+
+When several agents work on one place, give each its own files and what is already known. Each one delivers and reports its files. Only the agent that divided the work saves, once, after the last of them.
+
 ## Command reference
 
 | Command | Purpose |
@@ -43,7 +60,8 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `read --place lobby --batch -` | Read a JSON array of up to 16 paths or ranges from stdin. |
 | `place-diff --place lobby [--since N] [--limit 40]` | Page through observed script events. Alias `place_diff`. |
 | `change --json -` | [Replace text in existing scripts](#change-scripts) using a JSON object from stdin. Can send edits immediately. |
-| `call TOOL --json -` | Invoke a synchronous StudioWorkflow MCP tool by name. Supply its JSON arguments and normal approvals. Use MCP for background Studio jobs and the dedicated CLI commands for Play and asset preparation. |
+| `call TOOL [JSON]` | Run a StudioWorkflow MCP tool by name and wait for its answer, with its JSON arguments and normal approvals. `play_test` and `seed_assets` run to the end and print the whole report. A `run_id` or `job_id` belongs to the MCP server that gave it, so a background Studio job needs MCP. |
+| `finish [--place lobby] [--path PATH ...] [--save --confirm]` | [Last command of a script task](mcp.md#finish-a-task-in-one-call): syntax, delivery, the same text in the place and, when asked, one save. |
 | `changes --place lobby` | Compare editable files to observed Studio versions. |
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |
@@ -93,7 +111,7 @@ Open, save, close, batch apply and wait-ready stream progress events to interact
 
 A confirmed apply returns `confirmed_sha256`. A timeout returns the operation ID and exits nonzero, including when Studio acknowledged the write but observation is pending. Inspect `operation ID` (MCP `history` with `operation`). Do not resend under uncertainty. `unchanged` means the local file already equals the observed source. An existing operation is identified by `operation_id` in the error.
 
-The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued script edits can be applied back to back. With nothing queued it sends one heartbeat per second. This exchange covers script delivery only.
+The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued script edits can be applied back to back. With nothing queued it sends one heartbeat per second. The Team Create observer does the same. While its queue is empty the bridge calls it through `.studio-workflow/tc-PLACE.call`, a file whose time changes with every queued edit, so that the first one does not wait for that second either. `checkout` takes a file out of the queue while no heartbeat has handed it out. An edit that was stored while no editor was ready waits too, until `release` or a later `apply`. The hold starts again with each `checkout`, and only an `apply` made after it ends it. With automatic sync, an edit that was undone, deleted or saved again while it waited does not leave either: the next scan sends what the file holds by then, or nothing. This exchange covers script delivery only.
 
 Batch apply pins one source and each known destination's initial observed hash. It waits for each target (120 seconds by default) and applies the delivery timeout separately. If the first place cannot confirm the pinned source, the remaining places are skipped. Later destination failures are reported independently. Open sessions stay available for reuse.
 
@@ -104,6 +122,10 @@ For cross-place publication, inspect `payload_diff.paths` in the dry run. Declar
 For `projects` commands, `--root` identifies the collection directory containing `studio-workflows.json`, not an individual game's source tree. `status`, `run` and `stop` require project names or `--all`, never both. A status failure for one project is reported alongside successful observations of the others and returns nonzero; an offline but valid project is still a successful observation. Group startup validates all selections before launching anything and rejects duplicate roots, installation identities, ports and Place IDs. Reassigned installations must be removed and registered again. Catalog mutation is serialized; adding or removing an entry never starts or stops a bridge.
 
 Use per-workspace login startup or group execution for a given workspace. `projects stop` has the same limitation as `stop`: login startup starts the supervisor again at the next login, and an independently launched `serve` has no supervisor to stop. Project status is based on the local index and heartbeat freshness; run `doctor` against the actual workspace when a live connection check is needed. Collection paths reveal local directory names, so review the catalog before sharing it.
+
+Every command that takes `--place` for one script or for Studio may leave it out when the workspace has one place. Publishing and server restarts always name it.
+
+An option with JSON (`--json`, `--batch`, `--steps`, `--targets` and the others of `play-test`) takes the text, `-` for standard input or `@FILE`. UTF-8 with or without a mark, the UTF-16 of PowerShell and both line endings are read. Text in another code page, as `echo` in `cmd.exe` sends it, is refused and nothing runs: its letters could only be guessed. Prefer `-` or `@FILE` where a shell drops quotes, as Windows PowerShell does.
 
 ## Read several scripts
 
@@ -118,6 +140,8 @@ For CLI `read --place lobby --batch -`, pipe just the array in `paths`. Use 1–
 Call MCP `place_diff` with `{"place":"lobby"}` to get the current `cursor`. On the next read, supply that integer as `since` for the same place. Pass each new cursor back while `more` is true. The default `limit` is 40 (1–100). Expect observed script events (`added`, `changed`, `removed`) with paths and timestamps. Check `inventory` for freshness. Use `changes` for local differences and `history` for source versions.
 
 ## Edit with Studio closed
+
+Most edits need only the [shortest way](#shortest-way-per-task). The steps here are for an edit that has to be reviewed or proven operation by operation.
 
 The [Team Create observer](mcp.md#team-create-observer) already exchanges edits with collaborators while Studio is closed. It uses the signed-in Studio account. The 1.6.1 [save through Team Create](studio.md#save-through-team-create) uses that connection too. Only the separate [saved-version read](#verify-a-saved-script) in this flow needs Open Cloud access.
 
@@ -306,7 +330,7 @@ For CLI use `studioworkflow studio-saved --place demo --version 17 --path Worksp
 
 ## Review duplicate names
 
-Use `verify_sync` or CLI `verify` with a current inventory. Compare `ambiguous_groups` and `ambiguous_scripts` with the bounded `ambiguous` examples. `ambiguous_by_category` breaks the counts down by `active_code`, `storage` and `other`. Location helps prioritize review. A script in ServerStorage can be a live dependency.
+Use `verify_sync` or CLI `verify` with a current inventory. Compare `ambiguous_groups` and `ambiguous_scripts` with the bounded `ambiguous` examples. Over MCP `ambiguous` holds the groups in active code: send `full: true` for the others. `ambiguous_by_category` breaks the counts down by `active_code`, `storage` and `other`. Location helps prioritize review. A script in ServerStorage can be a live dependency.
 
 The 1.6.0 Studio plugin and Team Create observer can identify a duplicate outside packages using a unique saved `ScriptGuid`. Check `guid_identified_scripts` and the current returned path. Keep the generated suffix intact. The plugin must negotiate GUID support with the bridge and read a valid, nonzero GUID unique among observed scripts. Old plugins, inaccessible or repeated IDs and package members can remain ambiguous. After an upgrade reload the plugin when safe and wait for a fresh inventory. Never address a duplicate by ordinal, guess its identity across sessions, or rename mirror files. For unresolved siblings, review references with the owner before an authorized rename in Studio. Refresh the inventory and verify again.
 
@@ -323,7 +347,7 @@ During a [1.6.1 handoff](studio.md#after-a-manual-close), distinguish two bridge
 - `Another observer session is already active` can reflect a temporary overlap or unverified exit. Leave the current owner in place. Let the plugin handle any brief wait and inspect ownership if the conflict persists.
 - `Observer session ended` means that protocol 3 session ID is permanently retired for this place. A higher epoch or bridge restart cannot restore it. Preserve the queue, leases and history. Resume only with a distinct verified session and its own complete Edit inventory.
 
-A save made while no editor has the place open waits. `status` counts it in `waiting_edits` and names it in `waiting_edit_paths`, `apply` answers `waiting_for_editor` with `deferred: true`, and the bridge sends it when an editor opens the place. A script that changed there meanwhile becomes a conflict instead. An edit already in the queue also survives Play and Stop: it goes when Edit is back, if the script did not change. Files saved together go in one batch, a module before the scripts that require it.
+A save made while no editor has the place open waits. `status` counts it in `waiting_edits` and names it in `waiting_edit_paths`, `apply` answers `waiting_for_editor` with `deferred: true`, and the bridge sends it when an editor opens the place, or after the `release` of a file put on hold before it left. A script that changed there meanwhile becomes a conflict instead. An edit already in the queue also survives Play and Stop: it goes when Edit is back, if the script did not change. Files saved together go in one batch, a module before the scripts that require it.
 
 1. Record the workspace and alias. Inspect MCP `status` for the bridge, observer, sync state and reason. A stopped bridge can yield a top-level `next` suggestion. For an offline place with a reachable bridge, look for `places[alias].next`. Review suggestions before acting. Run `studioworkflow --root "WORKSPACE" doctor` in the matching environment. Check the listener, heartbeat age, version warnings and whether the intended session is in Edit. Do not infer that Studio closed from a missed heartbeat.
 2. If Studio rejects a private or reserved address, check the installed plugin's permission for the configured local bridge and its exact host and port. A healthy local CLI or a different plugin's connection does not establish this plugin's access. Keep the listener local. Do not disable Studio protections, expose a port, share the bridge key or change accounts.

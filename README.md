@@ -36,7 +36,7 @@ For several games, the experimental [shared Rust service](docs/setup.md#shared-b
 
 Both setup scripts look for a [native tools package](docs/prebuilt.md) matching the Python version and platform. Require verified SHA-256 pins for the ZIP and all four executables. For intentional [plugin-only setup](docs/setup.md#repair-and-selection) set `STUDIOWORKFLOW_SKIP_BINARIES=1` for that invocation. See [installation and repair](docs/setup.md#native-tools).
 
-[1.8.4](docs/release-1.8.4.md) has native tools for Windows x64 and Linux x64, and experimental ones for Apple Silicon. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
+[1.8.5](docs/release-1.8.5.md) has native tools for Windows x64 and Linux x64, and experimental ones for Apple Silicon. Keep the [1.6.1 environment](docs/release-1.6.1.md) intact for rollback. macOS is [experimental](docs/mac.md): nobody has confirmed it yet on a Mac with Studio open. Sync and Studio control need no native tools. Only source builds of `tc/` need the private kiustudio repository.
 
 Check [which executable the host selects](docs/mcp.md#binaries) before troubleshooting a missing feature. An explicit absolute path or workspace Play copy can override the verified package. Coordinate any MCP reload after changing tools or environment variables. MCP `status.binaries` reports the Play and observer paths, ages, hashes and freshness separately. With permission, [repair native tools only](docs/mcp.md#binary-diagnostics-and-repair) using MCP `update` with `{"binaries":true,"confirm":true}`.
 
@@ -171,12 +171,12 @@ The Claude Code plugin adds an MCP server. [Independent calls run together](docs
 
 | Group | Tools |
 | --- | --- |
-| Session | `setup`, `update`, `status`, `studio` (open, save, saved, close, wait) |
-| Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint`, `console` |
+| Session | `setup`, `update`, `status`, `studio` (open, save, resolve_save, saved, close, wait), `help` |
+| Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, [`finish`](docs/mcp.md#finish-a-task-in-one-call), `verify_sync`, `history`, `pause_sync`, `checkpoint`, `console` |
 | Offline, built from `tools/` | `check_syntax`, `rbxl_query` |
 | Roblox Studio's own MCP | `studio_tools`, `studio_call` |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
-| [Short list](docs/mcp.md#the-short-list), optional with `--tools short` | 13 tools with actions in place of the 43 names in this table: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin`, `help` |
+| [Short list](docs/mcp.md#the-short-list), optional with `--tools short` | 13 tools with actions in place of the 45 names in this table: `status`, `read`, `edit`, `sync`, `instances`, `luau`, `play`, `studio`, `place_file`, `console`, `cloud`, `admin`, `help` |
 | Instances, with the place in the observer, in Studio or closed | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau`. [Every read says who answered and how old it is](docs/mcp.md#instances-in-any-state) |
 | Team Create and headless Play | `connect`, `disconnect`, `undo`, `play_test`, `seed_assets` |
 
@@ -240,7 +240,7 @@ Inspect the full report at `log` for each `visual.captures[].path`. A large shor
 
 For a short preview use `{"video":true,"preview":true,"duration":1,"wait_assets":5}` inside `capture`. The defaults are 15 fps and half scale. Inspect `visual.first_frame_complete` and `visual.video_cost_ms`. MCP `status.encoder` and setup report discovery. [FFmpeg discovery](docs/setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG`, workspace `video.ffmpeg`, then PATH. An invalid environment override stops discovery. See [preview limits](docs/recording.md#preview-and-first-frame).
 
-For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.4 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
+For [60 fps recording](docs/recording.md#record-at-60-fps) check for a matching 1.8.5 host and binary plus an external FFmpeg with libx264. Start with a disposable file, `"mode":"play"`, `"device":"1280x720"` and `"steps":[{"capture":{"video":true,"fps":60,"duration":1}}]`. Expect 60 simulation samples and 60 decoded frames over one second. A [21.6-second clip](docs/recording.md#longer-recording) requires 1,296 samples. Rendering can take longer than playback. If the source has gaps, record it again. Changing a movie's frame rate cannot recover missed motion.
 
 ## When something is wrong
 

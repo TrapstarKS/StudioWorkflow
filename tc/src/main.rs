@@ -639,10 +639,30 @@ struct Observer {
     scanned_version: Option<u64>,
     last_heartbeat: Instant,
     whole_heartbeat: Instant,
+    call: Call,
     pause_until: Option<Instant>,
     read_only: bool,
     api_writable: bool,
     save_ready: bool,
+}
+
+// What brings the next heartbeat forward, so that a write does not wait for the one-second beat.
+#[derive(Default)]
+struct Call {
+    // the bridge touches it for every write it queues
+    file: PathBuf,
+    seen: Option<SystemTime>,
+    // the last heartbeat brought a write, and it brings one at a time
+    more: bool,
+}
+
+impl Call {
+    fn due(&mut self) -> bool {
+        let time = fs::metadata(&self.file).and_then(|info| info.modified()).ok();
+        let touched = time.is_some() && time != self.seen;
+        self.seen = time;
+        std::mem::take(&mut self.more) || touched
+    }
 }
 
 fn api_write_ready(heartbeat: &Value) -> bool {
@@ -831,6 +851,7 @@ impl Observer {
             if let Some(end) = self.apply(session, operation, status, stop, reads)? {
                 return Ok(Some(end));
             }
+            self.call.more = true;
         }
         Ok(None)
     }
@@ -987,14 +1008,14 @@ fn run(session: &mut Session, observer: &mut Observer, status: &mut Status, stop
         if stopping(stop) {
             return Ended::Stopped;
         }
-        if let Some(end) = session.pump(Duration::from_millis(40)) {
+        if let Some(end) = session.pump(Duration::from_millis(if observer.call.more { 5 } else { 40 })) {
             return end;
         }
         log_messages(&mut session.client, status);
         let paused = observer.pause_until.is_some_and(|t| Instant::now() < t);
         if !paused {
             observer.pause_until = None;
-            let heartbeat_due = observer.last_heartbeat.elapsed() >= Duration::from_secs(1);
+            let heartbeat_due = observer.call.due() || observer.last_heartbeat.elapsed() >= Duration::from_secs(1);
             let flush_due = last_flush.elapsed() >= Duration::from_millis(250);
             let exchange_due = !observer.initialized || heartbeat_due
                 || (flush_due && observer.scanned_version != Some(session.doc.version));
@@ -1226,6 +1247,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         scanned_version: None,
         last_heartbeat: Instant::now() - Duration::from_secs(10),
         whole_heartbeat: Instant::now() - Duration::from_secs(10),
+        call: Call { file: workspace.state.join(format!("tc-{}.call", options.alias)), ..Call::default() },
         pause_until: None,
         read_only: options.read_only,
         api_writable: false,

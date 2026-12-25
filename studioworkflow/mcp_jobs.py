@@ -1,4 +1,4 @@
-"""Bounded process-local handles for authorized Studio transitions."""
+"""Bounded process-local handles for authorized Studio transitions and Open Cloud writes."""
 
 import os
 import threading
@@ -8,6 +8,8 @@ import time
 _LOCK = threading.Lock()
 _JOBS = {}
 _LOCAL = threading.local()
+# At work at once. One place has one job of each kind: a write to Open Cloud does not wait for its Studio.
+LIMITS = {"Studio": 4, "Open Cloud": 16}
 
 
 def callback():
@@ -15,9 +17,9 @@ def callback():
 
 
 class Job:
-    def __init__(self, root, place, action):
+    def __init__(self, root, place, action, kind="Studio"):
         self.id = "studio-" + os.urandom(12).hex()
-        self.root, self.place, self.action = root, place, action
+        self.root, self.place, self.action, self.kind = root, place, action, kind
         self.began = time.monotonic()
         self.finished = None
         self.done = threading.Event()
@@ -38,7 +40,8 @@ class Job:
             self.error = error
             details = getattr(error, "details", None)
             details = details if isinstance(details, dict) else {}
-            self.result = {"ok": False, **issue(error, self.phase, code=details.get("code")), "state": "unconfirmed"}
+            self.result = {"ok": False, **issue(error, self.phase, code=details.get("code")),
+                           "state": details.get("state", "unconfirmed")}
             if details.get("action"):
                 self.result["action"] = details["action"]
         finally:
@@ -57,29 +60,30 @@ class Job:
 
 
 def running(root, place):
-    """The job that still works on this place, or None."""
+    """The Studio job that still works on this place, or None."""
     with _LOCK:
-        return next((job for job in _JOBS.values() if (job.root, job.place) == (root, place) and not job.done.is_set()), None)
+        return next((job for job in _JOBS.values()
+                     if (job.root, job.place, job.kind) == (root, place, "Studio") and not job.done.is_set()), None)
 
 
-def _launch(root, place, action, task):
+def _launch(root, place, action, task, kind="Studio"):
     with _LOCK:
         for key, job in list(_JOBS.items()):
             if job.finished is not None and time.monotonic() - job.finished > 1800:
                 del _JOBS[key]
-        active = [job for job in _JOBS.values() if not job.done.is_set()]
+        active = [job for job in _JOBS.values() if job.kind == kind and not job.done.is_set()]
         for job in active:
             if (job.root, job.place) == (root, place):
                 step = f"studio action=wait job_id={job.id}"
-                error = ValueError(f"Studio operation in progress ({job.action}: {job.phase}). Do not repeat it. Next: {step}")
+                error = ValueError(f"{kind} operation in progress ({job.action}: {job.phase}). Do not repeat it. Next: {step}")
                 error.details = {"code": "studio_busy", "action": step}
                 raise error
-        if len(active) >= 4:
-            raise ValueError("Too many Studio operations. Wait for a job to finish.")
+        if len(active) >= LIMITS[kind]:
+            raise ValueError(f"Too many {kind} operations. Wait for a job to finish.")
         if len(_JOBS) >= 32:
             oldest = min((job for job in _JOBS.values() if job.finished is not None), key=lambda job: job.finished)
             del _JOBS[oldest.id]
-        job = Job(root, place, action)
+        job = Job(root, place, action, kind)
         _JOBS[job.id] = job
         try:
             threading.Thread(target=job.run, args=(task,), name=f"studio-{action}", daemon=True).start()
@@ -93,16 +97,16 @@ def start(root, place, action, task):
     return _launch(root, place, action, task).snapshot()
 
 
-def answer(root, place, action, task, seconds, calls):
+def answer(root, place, action, task, seconds, calls, kind="Studio"):
     """The task's own result or error when it ends within `seconds`. Otherwise its handle, and the task goes on."""
-    job = _launch(root, place, action, task)
+    job = _launch(root, place, action, task, kind)
     deadline = time.monotonic() + seconds
     while (remaining := deadline - time.monotonic()) > 0 and not calls.gave_up():
         if job.done.wait(min(0.25, remaining)):
             break
     seen = job.snapshot()
     if seen["state"] == "running":
-        return {**seen, "note": f"{action} is still working after {seconds:g} s and goes on by itself. Do not repeat it."}
+        return {**seen, "note": f"{action} is still working after {round(seconds, 1):g} s and goes on by itself. Do not repeat it."}
     with _LOCK:
         _JOBS.pop(job.id, None)
     if job.error is not None:

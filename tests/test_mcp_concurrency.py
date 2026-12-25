@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import mcp, packages, playtest, studio
+from studioworkflow import mcp, packages, playtest, studio, tool_texts
 
 
 def until(condition, seconds=10):
@@ -547,7 +547,7 @@ class AssetAndPlayerTests(PlayCase):
         play = next(tool for tool in mcp.describe() if tool["name"] == "play_test")
         fields = play["inputSchema"]["properties"]
         self.assertNotIn("asset_auth", play["inputSchema"]["then"]["properties"])
-        self.assertIn(f"Up to {mcp.MAX_PROJECT_PLAYS} runs play at once", play["description"])
+        self.assertIn(f"Up to {mcp.MAX_PROJECT_PLAYS} runs play at once", tool_texts.TEXTS["play_test"])
         self.assertIn("refused while several are pending", fields["run_id"]["description"])
 
 

@@ -41,12 +41,12 @@ SDIST_GUIDES = (
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
     "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
     "docs/release-1.6.0.md", "docs/release-1.6.1.md", "docs/release-1.7.0.md", "docs/release-1.7.1.md", "docs/release-1.7.2.md",
-    "docs/release-1.8.0.md", "docs/release-1.8.1.md", "docs/release-1.8.2.md", "docs/release-1.8.3.md", "docs/release-1.8.4.md",
+    "docs/release-1.8.0.md", "docs/release-1.8.1.md", "docs/release-1.8.2.md", "docs/release-1.8.3.md", "docs/release-1.8.4.md", "docs/release-1.8.5.md",
 )
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
     "setup.ps1", "setup.sh", "tests/measure_play.py", "tests/prepare_prebuilt.py", "tests/run.py", "tests/impact.py",
-    "tests/turn.py", "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
+    "tests/turn.py", "tests/observer_lifecycle.luau", "tests/operation_chunks.luau", "tests/studio_instances.luau",
     "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
     "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",
     "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs", "tools/src/scan.rs",
@@ -93,7 +93,7 @@ class ReleaseContractTest(unittest.TestCase):
     def test_the_skill_has_a_short_core_and_every_page_is_linked_and_shipped(self):
         folder = ROOT / "studioworkflow/skill"
         core = (folder / "SKILL.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(core.encode("utf-8")), 8192)
+        self.assertLessEqual(len(core.encode("utf-8")), 7168)
         self.assertCountEqual([page.stem for page in (folder / "pages").iterdir()], SKILL_PAGES)
         links = r"\]\(([\w/]+\.md)?(?:#([\w-]+))?\)"
         self.assertCountEqual({name for name, _ in re.findall(links, core) if name},

@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import __version__, bridge, mcp
+from studioworkflow import __version__, bridge, mcp, tool_texts
 
 from test_mcp_130 import StatusGame, call
 
@@ -379,7 +379,8 @@ class SyncProofTests(SyncCase):
         self.assertIn("Only in_sync and applied mean the place has the file", mcp.TOOLS["wait_synced"][1])
 
     def test_the_description_tells_sync_from_save(self):
-        said = mcp.TOOLS["wait_synced"][1]
+        self.assertIn("A saved version is another question: studio action=saved", mcp.TOOLS["wait_synced"][1])
+        said = tool_texts.TEXTS["wait_synced"]
         for phrase in ("the bridge's copy of the observed place holds the same text",
                        "applied when the place was seen holding the source that was sent",
                        "Neither says a saved version of the place holds it: studio action=saved does",
@@ -860,12 +861,14 @@ class LiveWriteTests(unittest.TestCase):
         self.assertIn("every time", mcp.TOOLS["delete_instance"][1])
 
     def test_reading_the_undo_history_is_not_an_edit(self):
+        self.game.observer_status = lambda place: {"state": "live", "session": "s1", "epoch": 1}
         self.game.live.return_value = {"undo": [], "redo": []}
         self.assertEqual(mcp.tool_undo(self.game, {"action": "history"}), {"undo": [], "redo": [], "source": "observer"})
         self.game.live.assert_called_once_with("lobby", "history")
         self.assertNotIn(self.key, mcp.LIVE_EDITS)
-        self.game.live.return_value = delivery("unconfirmed")
-        undone = mcp.tool_undo(self.game, {})
+        self.game.live.side_effect = lambda place, operation, **fields: (
+            {"undo": "set Workspace.Part", "redo": None} if operation == "history" else delivery("unconfirmed"))
+        undone = mcp.tool_undo(self.game, {"label": "set Workspace.Part"})
         self.assertEqual((undone["note"], undone["source"]), (mcp.DELIVERY_NOTES["sent"], "observer"))
         self.game.live.assert_called_with("lobby", "undo")
         self.assertIn(self.key, mcp.LIVE_EDITS)
@@ -924,7 +927,7 @@ class BusyStudioTests(unittest.TestCase):
         for said in ("not responding", "Nothing was sent and nothing should be opened"):
             self.assertIn(said, hidden)
         self.assertNotIn("action=open", hidden)
-        self.assertEqual(absent, "No open Studio has this place; use studio(action=open)")
+        self.assertEqual(absent, "No open Studio has this place")
 
 
 class PartialRunTests(unittest.TestCase):

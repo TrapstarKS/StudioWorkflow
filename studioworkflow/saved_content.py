@@ -12,6 +12,7 @@ import re
 import tempfile
 import time
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from urllib.parse import unquote
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
 import zlib
@@ -93,6 +94,23 @@ class _ProofReader:
             with gzip.GzipFile(fileobj=data, mode="rb") as stream:
                 return self._read(stream, MAX_PLACE).getvalue()
         return data.getvalue()
+
+
+def _unread(error, version):
+    """Which of the usual causes it was, without repeating a reply or an address."""
+    if isinstance(error, packages.APIKeyError):
+        return f"{str(error).rstrip('.')}."
+    status = error.code if isinstance(error, HTTPError) else None
+    if status in (401, 403):
+        return f"Roblox refused the Open Cloud key ({status}). Run key-check."
+    if status == 404:
+        return (f"Roblox found {f'no version {version}' if version else 'no saved version'} of this place (404). Check the "
+                "number and that the key can read this place.")
+    if status == 429 or status is not None and status >= 500:
+        return f"Roblox answered {status}. Try again later."
+    if status is None and isinstance(error, (OSError, HTTPException)):
+        return "Roblox did not answer. Check the network and try again."
+    return "Check the version number and Open Cloud access."
 
 
 def _short_text(value, limit):
@@ -376,8 +394,8 @@ def verify(root, place, paths=None, *, version=None, sha256=None, targets=None):
             if type(version) is not int or not 1 <= version <= 2**53 - 1:
                 raise ValueError
             data = studio.download_place(key, place_id, version, proof_reader=reader)
-        except (OSError, ValueError, RuntimeError, KeyError, HTTPException, EOFError, zlib.error, OverflowError):
-            raise RuntimeError("Cannot read this saved version. Check the version number and Open Cloud access.") from None
+        except (OSError, ValueError, RuntimeError, KeyError, HTTPException, EOFError, zlib.error, OverflowError) as error:
+            raise RuntimeError(f"Cannot read this saved version. {_unread(error, version)} Nothing was compared.") from None
         if not isinstance(data, bytes) or not data.startswith(b"<roblox") or len(data) > MAX_PLACE:
             raise ValueError("The saved version must be a place of up to 512 MiB")
         # A file name and mtime do not attest a cached version. Never replace a copy in use by Play.

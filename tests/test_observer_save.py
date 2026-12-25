@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import __main__ as cli
-from studioworkflow import bridge, change, edit_owner, mcp, observer_save, studio, studio_lifecycle
+from studioworkflow import bridge, change, edit_owner, mcp, mcp_bridge, observer_save, studio, studio_lifecycle, syntax
 
 if __package__:
     from . import test_mcp_studio_session as sessions
@@ -173,6 +173,12 @@ class ObserverCase(unittest.TestCase):
     def save(self, **additional):
         return mcp.call_tool(self.game, "studio", dict(action="save", place="main", **additional))
 
+    def finish(self):
+        with (patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}),
+              patch.object(mcp_bridge, "routes", return_value=[]),
+              patch.object(mcp, "saved_proof", return_value={"version": 17, "scripts": [{"path": self.path, "contained": True}]})):
+            return mcp.call_tool(self.game, "finish", dict(paths=[self.path], place="main", save=True, confirm=True))
+
     def assert_blocked(self, result):
         self.assertEqual(result["state"], "blocked")
         for key in ("ok", "retryable", "receipt_confirmed", "safe_to_close"):
@@ -284,8 +290,60 @@ class SaveTests(ObserverCase):
             self.assert_blocked(self.save())
         with self.ws.connect() as db:
             db.execute("DELETE FROM operations")
-            db.execute("INSERT INTO leases VALUES('main',?,0)", (self.path,))
-        self.assert_blocked(self.save())
+        self.assertEqual(self.save()["state"], "saved")
+
+    def test_a_hold_that_refuses_a_save_is_named_with_the_call_that_ends_it(self):
+        mcp.call_tool(self.game, "hold", dict(action="checkout", path=self.path, place="main"))
+        for result in (self.save(), self.finish()):
+            self.assertEqual((result["code"], [row["path"] for row in result["held"]]), ("file_held", [self.path]))
+            self.assertIn(f'hold action=release path="{self.path}" place="main"', result.get("action") or result["next"])
+        self.assertEqual((result["verdict"], result["save"]), ("not_saved", "blocked"))
+        self.connection.assert_not_called()
+        mcp.call_tool(self.game, "hold", dict(action="release", path=self.path, place="main"))
+        self.assertEqual(self.save()["state"], "saved")
+
+    def test_finish_tells_an_error_before_the_request_from_one_after_it(self):
+        real, reached = mcp.run_cli, ["locating_studio"]  # Studio was asked, and its File menu leaves no receipt to miss
+
+        def busy(root, *asked):
+            if asked[0] != "studio-save":
+                return real(root, *asked)
+            for phase in reached:
+                studio_lifecycle.phase(self.ws, "main", phase)
+            raise mcp.index_busy_error("studio-save")
+
+        with patch.object(mcp, "run_cli", side_effect=busy):
+            self.assertEqual(self.finish()["verdict"], "save_unknown")
+            reached.clear()
+            result = self.finish()
+        self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
+        self.assertIn("ask for the same save again", result["next"])
+        self.connection.assert_not_called()
+        with patch.object(mcp, "tool_studio", side_effect=mcp.ToolError("no record of this call")):
+            self.assertEqual(self.finish()["verdict"], "save_unknown")  # the record is the one of the save before it
+        self.assertEqual(self.finish()["verdict"], "saved")
+        with patch.object(mcp, "save_answer", side_effect=ValueError("lost on the way back")):
+            result = self.finish()
+        self.assertEqual((result["verdict"], result["save"]), ("save_unknown", "unknown"))
+        self.assertTrue(result["next"].startswith("Do not save again."))
+        self.assertEqual(self.transport.request.call_count, 2)
+
+    def test_where_a_save_can_be_handed_over_finish_keeps_it_in_its_own_job(self):
+        self.assertTrue(mcp.CALLS.begin(1))
+        self.addCleanup(mcp.CALLS.end)
+        with patch.object(mcp, "SLOW_SAVE", True):
+            self.assertEqual(self.finish()["verdict"], "saved")
+        self.transport.request.assert_called_once()
+
+    def test_a_pause_that_refuses_a_save_is_named_with_the_call_that_ends_it(self):
+        for scope in ({"place": "main"}, {}):
+            mcp.call_tool(self.game, "pause_sync", dict(scope, paused=True))
+            result = self.save()
+            self.assert_blocked(result)
+            self.assertEqual(result["code"], "sync_paused")
+            self.assertIn("pause_sync paused=false", result["action"])
+            mcp.call_tool(self.game, "pause_sync", dict(scope, paused=False))
+        self.assertEqual(self.save()["state"], "saved")
 
     def test_unindexed_file_change_blocks_before_debounce(self):
         self.ws.work_file("main", self.path).write_text(self.after, encoding="utf-8")

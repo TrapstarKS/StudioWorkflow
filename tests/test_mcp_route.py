@@ -260,6 +260,61 @@ class ReadRouteTests(RouteCase):
         self.assertIn("another call is using it", answer["live"])
 
 
+class BusyObserverTests(RouteCase):
+    BUSY = "Observer queue timed out. Check the sync bridge and observer status before retrying."
+
+    def test_a_read_that_never_started_is_asked_again(self):
+        self.game.live.side_effect = [refused(self.BUSY, 503), {"results": []}]
+        self.assertEqual(self.call("find_instances", name="Part")["source"], "observer")
+        self.assertEqual(self.game.live.call_count, 2)
+
+    def test_an_observer_that_stays_busy_gives_way(self):
+        self.game.live.side_effect = lambda *a, **k: (_ for _ in ()).throw(refused(self.BUSY, 503))
+        with mock.patch.object(mcp_route, "BUSY_SECONDS", 0.3):
+            self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")
+
+    def test_a_saved_copy_older_than_an_edit_says_so(self):
+        # A busy observer gives way right after an edit. The old value must not look like a lost edit.
+        self.game.live.side_effect = refused("Observer queue or operation timed out.", 504)
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+        self.query.side_effect = lambda request: {**PART, "properties": {"Anchored": False}}
+        key = str(self.game.root), "main"
+        for edited, told in ((time.time(), True), (time.time() - 600, False)):
+            with self.subTest(told=told), mock.patch.dict(mcp.LIVE_EDITS, {key: edited}):
+                answer = self.call("get_instance", path="Workspace.Part")
+                self.assertEqual((answer["source"], "An edit from here is newer" in answer["note"]), ("last_export", told))
+
+    def test_a_read_that_the_observer_did_not_finish_gives_way(self):
+        self.game.live.side_effect = refused("Observer queue or operation timed out.", 504)
+        self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")
+        self.assertEqual(self.game.live.call_count, 1)
+
+    def test_only_an_edit_that_the_observer_refused_to_start_goes_again(self):
+        part = {"path": "Workspace.Part", "properties": {"Anchored": True}}
+        for text in ("Sync bridge refreshing. No operation started.",
+                     "This Team Create observer is read-only or the bridge has not confirmed a writable session"):
+            with self.subTest(text=text):
+                self.game.live = mock.Mock(side_effect=[refused(text), refused(text), {"path": "Workspace.Part"}])
+                self.assertEqual(self.call("set_properties", **part)["source"], "observer")
+                self.game.live = mock.Mock(side_effect=refused(text))
+                with mock.patch.object(mcp_route, "BUSY_SECONDS", 0.3), self.assertRaisesRegex(mcp.ToolError, text):
+                    self.call("set_properties", **part)
+        for error in (refused(self.BUSY, 503), refused("Anchored: expected a boolean")):
+            with self.subTest(error=str(error)), self.assertRaises(mcp.ToolError):
+                self.game.live = mock.Mock(side_effect=error)
+                self.call("set_properties", **part)
+            self.game.live.assert_called_once()
+        self.assertEqual(self.game.window.sent, [])
+
+    def test_an_edit_that_the_observer_did_not_finish_is_unknown(self):
+        self.game.live.side_effect = refused("Observer queue or operation timed out. Delivery unknown.", 504)
+        with self.assertRaises(mcp.ToolError) as raised:
+            self.call("set_properties", path="Workspace.Part", properties={"Anchored": True})
+        self.assertEqual(raised.exception.details["code"], "delivery_unknown")
+        self.assertIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
+
+
 class SavedFileShapeTests(unittest.TestCase):
     def query(self, answer, operation, **fields):
         with mock.patch.object(rbxl, "rbxl_query", side_effect=answer) as asked:

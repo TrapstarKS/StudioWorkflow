@@ -27,7 +27,8 @@ from urllib.parse import urlencode
 from . import (bridge_ports, detached, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
                studio_lifecycle, studio_session)
 from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
-from .packages import APIKeyError, CloudError
+from .cloud_http import stop_if_cancelled
+from .packages import APIKeyError, CloudError, LostWrite
 from .progress import Progress
 
 UNIVERSE_LOOKUP = "https://apis.roblox.com/universes/v1/places/{place_id}/universe"
@@ -1537,6 +1538,8 @@ def save_place(workspace, place, wait=90, notes=None, *, progress=None, _selecti
             result = {"place": place, "state": "needs_user_action", "message": _CHECK_PLAY}
         else:
             result = _mac_save(workspace, place, place_id, wait, _selection, report, access)
+            if _selection is None and result["state"] == "saved":
+                result["receipt_confirmed"] = False  # a newer version proves the time, not what wrote it
         report.update(result["state"])
         return result
 
@@ -1628,16 +1631,24 @@ def download_place(key, place_id, version, *, proof_reader=None):
     return data
 
 
+PUBLISH_LOST = ("The new version may be live for players. Do not publish again before a preview (no confirm): its "
+                "published_version tells whether one was added.")
+RESTART_LOST = "The servers may be restarting already. Look at the live servers before asking again."
+
+
 def upload_place(key, universe, place_id, data):
     """Goes live for players. The key needs universe-places:write."""
     kind = "application/octet-stream" if data.startswith(b"<roblox!") else "application/xml"
     response = packages.call(Request(
         f"https://apis.roblox.com/universes/v1/{universe}/places/{place_id}/versions?versionType=Published",
-        data=data, method="POST", headers={"x-api-key": key, "content-type": kind}))
-    return response["versionNumber"]
+        data=data, method="POST", headers={"x-api-key": key, "content-type": kind}), lost=PUBLISH_LOST)
+    version = response.get("versionNumber") if isinstance(response, dict) else None
+    if type(version) is not int or version < 1:
+        raise LostWrite("Roblox took the place without naming its version", PUBLISH_LOST)
+    return version
 
 
-def publish_place(workspace, place, *, source=None, confirm=False, only=None):
+def publish_place(workspace, place, *, source=None, confirm=False, only=None, calls=None):
     """Publishes the whole saved cloud version; an observed-script allowlist guards cross-place promotion."""
     source = source or place
     publication.validate_places(workspace, place, source)
@@ -1651,10 +1662,10 @@ def publish_place(workspace, place, *, source=None, confirm=False, only=None):
         except BlockingIOError:
             return {"place": place, "source": source, "state": "busy",
                     "note": "Another publication to this place is running in this workspace"}
-        return _publish_place(workspace, place, source=source, confirm=True, only=only)
+        return _publish_place(workspace, place, source=source, confirm=True, only=only, calls=calls)
 
 
-def _publish_place(workspace, place, *, source, confirm, only):
+def _publish_place(workspace, place, *, source, confirm, only, calls=None):
     places = workspace.config["places"]
     audit = publication.payload_diff(workspace, place, source)
     guard = publication.publication_guard(audit, only)
@@ -1695,6 +1706,7 @@ def _publish_place(workspace, place, *, source, confirm, only):
     if only is not None and guard["state"] != "passed":
         return {**result, "state": "audit_blocked",
                 "note": "The observed script audit is unavailable or contains unexpected paths; review payload-diff."}
+    stop_if_cancelled(calls)
     data = download_place(key, source_id, saved["latest_version"])
     if only is not None:
         checked = publication.payload_diff(workspace, place, source)
@@ -1702,7 +1714,13 @@ def _publish_place(workspace, place, *, source, confirm, only):
             return {**result, "state": "audit_changed", "payload_diff": checked,
                     "publication_guard": publication.publication_guard(checked, only),
                     "note": "Observed scripts changed during the download; review the new audit and retry."}
-    result = {**result, "state": "published", "published_version": upload_place(key, universe, target_id, data),
+    stop_if_cancelled(calls)
+    try:
+        version = upload_place(key, universe, target_id, data)
+    except LostWrite as error:
+        error.args = (f"{error} Before this call it was {published_version}.",)
+        raise
+    result = {**result, "state": "published", "published_version": version,
               "previous_published_version": result["published_version"], "bytes": len(data)}
     try:
         result["publication"] = publication.record_publication(workspace, result, data)
@@ -1714,8 +1732,13 @@ def _publish_place(workspace, place, *, source, confirm, only):
     return result
 
 
-def restart_servers(workspace, places, *, confirm=False, all_versions=False, bleed_minutes=0):
-    """Dry run unless confirm. The places must share one universe."""
+def restart_servers(workspace, places, *, confirm=False, all_versions=False, bleed_minutes=0, calls=None):
+    """Dry run unless confirm. The places must share one universe. bleed_minutes 0 disconnects the players at once."""
+    minutes = str(bleed_minutes).strip()
+    if isinstance(bleed_minutes, bool) or not re.fullmatch(r"[0-9]+(\.0+)?", minutes) or float(minutes) > 60:
+        raise ValueError(f"The bleed-off takes a whole number of minutes from 1 to 60 (0: at once), not {minutes[:40]}. "
+                         "Nothing was restarted.")
+    minutes = int(float(minutes))
     unknown = [p for p in places if p not in workspace.config["places"]]
     if unknown:
         raise ValueError(f"Unknown place: {', '.join(unknown)}; configured places: {', '.join(workspace.config['places'])}")
@@ -1726,16 +1749,17 @@ def restart_servers(workspace, places, *, confirm=False, all_versions=False, ble
         raise ValueError("servers-restart takes places from one universe per call")
     universe = universes.pop()
     body = {"placeIds": ids, "closeAllVersions": all_versions}
-    if bleed_minutes:
-        body |= {"bleedOffServers": True, "bleedOffDurationMinutes": min(max(int(bleed_minutes), 1), 60)}
+    if minutes:
+        body |= {"bleedOffServers": True, "bleedOffDurationMinutes": minutes}
     result = {"places": places, "place_ids": ids, "universe_id": universe, "request": body}
     if not confirm:
         return {**result, "state": "dry_run",
                 "note": "Kicks live players on these places. Repeat with --confirm only on an explicit owner order. "
                         "Without --all-versions Roblox only restarts servers running an older version."}
+    stop_if_cancelled(calls)
     packages.call(Request(f"https://apis.roblox.com/cloud/v2/universes/{universe}:restartServers",
                           data=_json.dumps(body).encode(), method="POST",
-                          headers={"x-api-key": key, "content-type": "application/json"}))
+                          headers={"x-api-key": key, "content-type": "application/json"}), lost=RESTART_LOST)
     return {**result, "state": "restart_requested"}
 
 
@@ -2656,7 +2680,7 @@ def key_check(workspace):
     try:
         info = packages.call(Request("https://apis.roblox.com/api-keys/v1/introspect", method="POST",
                                      data=_json.dumps({"apiKey": key}).encode(),
-                                     headers={"Content-Type": "application/json"}))
+                                     headers={"Content-Type": "application/json"}), lost=None)
     except (RuntimeError, OSError, ValueError) as error:
         return _key_failure(error, "checking_key")
     scopes = {f"{s['name']}:{op}" for s in info.get("scopes") or [] for op in s.get("operations") or []}

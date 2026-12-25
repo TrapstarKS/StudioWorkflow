@@ -313,6 +313,11 @@ def phase(workspace, place, name):
         active.update(name)
 
 
+def owned(workspace, place):
+    """Whether this thread already runs an operation of this place, which no other thread can enter."""
+    return _current(_paths(workspace, place)[0]) is not None
+
+
 def existing_proxy(workspace, place):
     active = _current(_paths(workspace, place)[0])
     if active and getattr(active.owner, "_studio", None) is not None:

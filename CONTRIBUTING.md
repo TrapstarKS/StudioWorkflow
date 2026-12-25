@@ -45,12 +45,17 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/mcp_lanes.py` | Which tool calls run side by side. A new tool that only reads goes in its lists. Any other tool keeps the order of its project |
 | `studioworkflow/mcp_tools.py` | The short tool list. A new tool or action in `mcp.TOOLS` also needs an action here, and a test says so. Calls are turned into the longer names before anything else looks at them |
 | `studioworkflow/mcp_route.py`, `studio_instances.luau` | One instance call for any state of the place. A read may fall to the next source. A write picks its editor before it leaves and never changes it. The Luau file answers inside Studio in the observer's shape, so a change to `tc/src/api.rs` needs the same change there |
+| `studioworkflow/mcp_batch.py` | Several instances in one call. The observer gets one request for each edit and Studio one script. It decides what an error proves about an edit and which paths change their meaning in a list. `tests/test_mcp_batch.py` runs the real Studio script with Lune |
 | `studioworkflow/mcp_bridge.py` | The MCP server's own requests to the bridge: its routes, `/wait` and the start of a bridge that stopped. Always keep the path for a bridge without the route |
+| `studioworkflow/studio_reply.py`, `instance_paths.py` | What a refusal tells the caller: Studio's own reason without its frames or a credential, and the names that are there in place of one that is not |
+| `studioworkflow/cloud_http.py` | The connection limit of a read of Roblox's APIs. Only a GET is ever sent again without a clear answer |
 | `studioworkflow/bridge_live.py` | How a save reaches Studio without a timer: the plugin's `/poll`, `/wait`, `/wake`, the folder watch and the quiet time of each save. `tests/test_folder_watch.py` compares the watch with the disk and plays macOS on any system |
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
+| `studioworkflow/undo_steps.py` | Whose the undo steps of the shared observer are. The observer keeps the id of a call beside each step and refuses another one. Without an id `undo` reads the step on top and takes back only the last edit of this server or a named label |
 | `studioworkflow/new_scripts.py` | `apply` with `create=true`: the order of new files, one create per script and what an error proves about it. An answer that proves nothing stays `unknown` and ends the call |
+| `studioworkflow/finish.py` | The verdict of `finish`, made of the answers of the tools it stands in for. It asks for a save at most once and never turns a lost answer into a refusal |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/mac_process.py`, `mac_windows.py`, `mac_events.py` | macOS facts through ctypes, with no program started: processes and sockets, Studio windows, file events. `tests/test_mac_port.py` plays the system on any host, `tests/test_mac_native.py` and `tests/mac_check.py` need a Mac |
 | `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
@@ -58,6 +63,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
 | `studioworkflow/detached.py` | The only start of a bridge or an observer. Never start one with `Popen`: a client ends a session by killing everything below it, found by parent ID, detached or not |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
+| `studioworkflow/tool_texts.py`, `mcp_brief.py` | The long text of each tool, which `help` answers while `mcp.TOOLS` lists a short one, and the short form of the answers |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
 | `studioworkflow/play_copy.py`, `play_brief.py` | The one file of every live export and who may replace it, and what the default MCP report leaves out |
 | `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |
@@ -67,9 +73,9 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |
-| `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
-| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 8 KB and names the pages. A new page also goes in `pyproject.toml`. They ship inside the package |
+| `studioworkflow/__main__.py`, `cli_input.py`, `config.py`, `diagnostics.py` | CLI, its JSON input and wrong arguments, configuration validation and `doctor` |
 | `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io. `src/tree.rs` is what every reader of a place file offers, `place.rs` reads a binary one and `dom.rs` lends a decoded `WeakDom` |
+| `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 7,000 characters, has the whole way of each common task and names the pages for the rest. A rule is written in one place only. `tests/test_skill_text.py` checks sizes, names and the safety rules, and `tests/test_safety_text.py` asks the tools whether each promise is true. A new page also goes in `pyproject.toml`. They ship inside the package |
 | `tc/` | Rust crate with the Team Create observer and `play_test`. Needs the private engine |
 | `tests/` | `unittest` suites, plus two Luau fixtures for the plugin |
 
@@ -194,7 +200,7 @@ The regression tests cover concurrent edits, lost acknowledgments, stale session
 - No new runtime dependency in the Python package.
 - Actions that touch live players, spend Robux or publish stay behind `--confirm` or `confirm: true`, with a dry run as the default.
 - Comments say what the code cannot: a Roblox or OS quirk, an invariant, a unit, a hazard. One line when possible.
-- When behavior changes, update the README, affected pages under `docs/` and `studioworkflow/skill/SKILL.md` together. Only that single skill file is copied into game folders. Keep it self-contained. Review `studioworkflow/claude/setup.md` for setup changes.
+- When behavior changes, update the README, affected pages under `docs/` and `studioworkflow/skill/SKILL.md` together. Most agents read only the server instructions in `mcp.py` and `mcp_tools.py` (up to 1,900 characters, Claude Code cuts them at 2 KB), so a rule that everybody needs goes there too. Review `studioworkflow/claude/setup.md` for setup changes.
 - Commit subjects are `area: what is true now`, for example `bridge: a refused request has its body read before the 401`.
 
 ## Release checks

@@ -43,9 +43,10 @@ from pathlib import Path
 
 from . import binaries, detached, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
-from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
-from . import studio_lifecycle
+from . import change, mcp_bridge, mcp_brief, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
+from . import instance_paths, studio_lifecycle, studio_reply
 from .config import read_config
+from .workspace_memory import remember_workspace, remembered_workspace, workspace_memory
 
 PROTOCOL_VERSION = "2025-06-18"
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -80,6 +81,12 @@ class NotLive(ToolError):
 
 # --- workspace access ---
 
+def no_bridge(status):
+    reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
+    return ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
+                     "Call connect without take_over to restore the bridge, then check status.")
+
+
 def offline_read(operation, fields):
     """Keep this allowlist in step with tc/src/api.rs::offline_read."""
     return operation in ("tree", "get", "find", "history") or (operation == "run" and fields.get("read_only") is True)
@@ -90,7 +97,6 @@ class Game:
         self.root = root.resolve()
         self.config = read_config(self.root)
         self.state = self.root / ".studio-workflow"
-        self._cloud = None
         self._studio = None
         self._studio_tools = None
         self._studio_listing = None
@@ -196,6 +202,10 @@ class Game:
                 status["state"] = "exited"
         return status
 
+    pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
+    shared = None  # and the Game it was copied from, whose Studio connection it uses
+    call = None  # and the id of that call in the undo history of the observer
+
     def live(self, place, operation, **fields):
         if operation == "save_version":
             raise ToolError("A Team Create save requires studio action=save and its lifecycle guards.")
@@ -211,10 +221,14 @@ class Game:
             raise ToolError("Cannot override the observer operation.")
         if status.get("bridge_error") is not None and not (
                 status.get("offline_reads") is True and offline_read(operation, fields)):
-            reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
-            raise ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
-                            "Call connect without take_over to restore the bridge, then check status.")
+            raise no_bridge(status)
         writing = operation in ("set", "delete", "create", "undo", "redo", "run") and not offline_read(operation, fields)
+        if writing and self.pinned is not None:
+            seen = status.get("session"), status.get("epoch")
+            if self.pinned and self.pinned[0] != seen:
+                raise ToolError("The Team Create session changed during this call. Read the instances back first. "
+                                f"{mcp_route.NOT_SENT}")
+            self.pinned[:] = [seen]
         owner = edit_owner.read(self, place, observer=status)
         if writing and (not owner.ready or owner.source != edit_owner.OBSERVER or owner.read_only):
             raise edit_owner.refusal(owner, ToolError, note=mcp_route.NOT_SENT)
@@ -232,11 +246,14 @@ class Game:
                 raise edit_owner.refusal(latest, ToolError, code="edit_owner_changed", note=mcp_route.NOT_SENT)
         started = time.monotonic()
         try:
-            with loopback_opener().open(request, timeout=45) as response:
+            # The observer answers within 41 s. These reads have other sources, so they do not wait that long.
+            with loopback_opener().open(request, timeout=15 if operation in ("tree", "get", "find") else 45) as response:
                 result = json.loads(response.read())
                 if writing and edit_owner.read(self, place, observer=status) != owner:
                     LIVE_EDITS[(str(self.root), place)] = time.time()
-                    raise ToolError("Observer changed during the edit. Delivery unknown. Do not repeat the write.")
+                    error = ToolError("Observer changed during the edit. Delivery unknown. Do not repeat the write.")
+                    error.details = mcp_route.UNKNOWN_DETAILS
+                    raise error
                 return result
         except urllib.error.HTTPError as error:
             try:
@@ -262,10 +279,7 @@ class Game:
 
     def cloud(self):
         from .opencloud import OpenCloud
-        with STATE_LOCK:
-            if self._cloud is None:
-                self._cloud = OpenCloud(SimpleWorkspace(self))
-            return self._cloud
+        return OpenCloud(SimpleWorkspace(self), CALLS)  # each call reads the key file, which can hold a new key
 
     # --- Studio's own MCP server ---
 
@@ -601,9 +615,9 @@ def is_number(value):
         return False
 
 
-# They change something without asking for confirm.
-UNCONFIRMED_WRITES = ("set_properties", "create_instance", "undo", "hold", "pause_sync", "cloud_luau", "game_passes",
-                      "developer_products")
+INSTANCE_WRITES = ("set_properties", "create_instance", "undo")
+# The rest that changes something without a confirm field. An ignored field could be the one that names the place.
+UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint")
 
 
 def call_tool(target, name, arguments):
@@ -618,7 +632,10 @@ def call_tool(target, name, arguments):
             return function(target.isolated_workspace(arguments), payload)
         play_arguments(arguments)
     known = TOOLS[name][2]
-    if ("confirm" in known or name in UNCONFIRMED_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
+    strict = "confirm" in known or name in INSTANCE_WRITES or name in UNCONFIRMED_WRITES
+    if name in UNCONFIRMED_WRITES and arguments.get("confirm") is True:
+        arguments = {field: value for field, value in arguments.items() if field != "confirm"}  # asks for nothing less
+    if strict and (unknown := sorted(arguments.keys() - known.keys())):
         raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
     for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
@@ -637,7 +654,9 @@ def call_tool(target, name, arguments):
     if name == "play_test" and "run_id" in arguments:
         # Keep the original route until we know which job "last" denotes.
         return function(target, arguments)
-    if name in ("studio_call", "studio_tools") and "place" in arguments:
+    if "place" in arguments and (name in ("studio_call", "studio_tools")
+                                 # Without a place it takes every one, and a blank alias would reach it as none.
+                                 or name == "pause_sync" and arguments["place"] is not None):
         place = arguments["place"]
         if not isinstance(place, str) or not place.strip() or place.endswith("/"):
             raise ToolError(f"Choose a project or project/alias for {name}.")
@@ -670,7 +689,7 @@ def planned_route(target, place, studio):
 
 
 # These answer from what the bridge does now, so they wait for a stopped one to start. The rest go on meanwhile.
-BRIDGE_TOOLS = {"status", "wait_synced", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
+BRIDGE_TOOLS = {"status", "wait_synced", "finish", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
 # These start, stop or replace the bridge themselves.
 BRIDGE_OWNERS = {"setup", "update", "connect", "disconnect", "studio"}
 
@@ -1165,9 +1184,14 @@ def flag(arguments, field):
     return value
 
 
-def require_confirm(arguments, what):
+def require_confirm(arguments, what, **sends):
+    """sends: what the call would send, for the user to see in the refusal."""
     if not flag(arguments, "confirm"):
-        raise ToolError(f"{what} Repeat the call with confirm: true only after the user explicitly asked for it.")
+        shown = compact_json({name: value for name, value in sends.items() if value is not None}) if sends else ""
+        shown = shown and f" It would send {shown[:600]}{'...' if len(shown) > 600 else ''}. Nothing was sent."
+        error = ToolError(f"{what}{shown} Repeat the call with confirm: true only after the user explicitly asked for it.")
+        error.details = {"code": "confirmation_required", "action": "Show the user what it does and ask before confirm: true."}
+        raise error
 
 
 # --- session tools ---
@@ -1304,7 +1328,7 @@ def sync_advice(info, issues):
         return ("Studio runs a plugin older than this bridge accepts, so nothing is sent. The updated plugin loads "
                 "the next time the place opens in Studio: ask before closing or reopening it.")
     if info.get("outbound_paused"):
-        return "Outbound sync is paused, so saved files stay local: pause_sync paused=false resumes it."
+        return f"Outbound sync is paused, so saved files stay local. {observer_save.RESUME}"
     blocked = len(issues) or info.get("sync_issue_count")  # the count comes alone in a status reused from /health
     if type(blocked) is int and blocked > 0:
         return (f"{blocked} file(s) are blocked and are not sent until someone settles them: verify_sync lists them "
@@ -1406,6 +1430,8 @@ def tool_status(game, a):
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
             "observer": summary,
         }
+        if held := observer_save.held_files(game, place):
+            result["places"][place]["held"] = held
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 result["places"][place][field] = info[field]
@@ -1666,6 +1692,8 @@ def connect_locked(game, a):
 def tool_disconnect(game, a):
     place = game.place(a.get("place"))
     force = flag(a, "force")
+    if not force:
+        refuse_during_edits(game, place)
     status = game.observer_status(place)
     missing = status.get("state") == "not-started"
     others = live_leases(game, place, release_self=True) if missing or not force else []
@@ -1694,6 +1722,16 @@ def tool_disconnect(game, a):
     return result
 
 
+# The File menu waits 90 s for a newer version. The other routes give their request 45 s at most.
+SLOW_SAVE = sys.platform == "darwin"
+
+
+def hands_over(game, place, action):
+    """Whether a call past its limit leaves this action to a job. finish and change have a save inside their own work."""
+    return action in ("open", "resolve_save", "close") or (
+        action == "save" and SLOW_SAVE and mcp_jobs.callback() is None and not studio_lifecycle.owned(game, place))
+
+
 def tool_studio(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "open")
@@ -1716,6 +1754,8 @@ def tool_studio(game, a):
         flag(a, "reconnect")
     if "background" in a and action not in ("open", "close"):
         raise ToolError("background requires open or close")
+    if action in ("open", "save", "resolve_save", "close"):
+        refuse_during_edits(game, place)  # before anything closes the connection that the edits use
     if flag(a, "background"):
         if CALLS.gave_up():
             raise ToolError("Studio request cancelled")
@@ -1729,7 +1769,7 @@ def tool_studio(game, a):
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
     call = CALLS.current()
-    if action in ("open", "resolve_save", "close") and call is not None and isinstance(game, Game):
+    if call is not None and isinstance(game, Game) and hands_over(game, place, action):
         if CALLS.gave_up():
             raise ToolError("Studio request cancelled")
         game.close()
@@ -1769,7 +1809,8 @@ def studio_locked(game, a):
         # One request. Whatever it answers, nothing here asks again.
         if CALLS.gave_up():
             raise ToolError("Save cancelled.")
-        saved = game.cli("studio-save", "--place", place, *(["--notes", a["notes"]] if a.get("notes") else []))
+        # Joined, or a note that starts with a dash is read as an option.
+        saved = game.cli("studio-save", "--place", place, *([f"--notes={a['notes']}"] if a.get("notes") else []))
         return save_answer(game, place, saved)
     if action == "resolve_save":
         return unsaved_instance_edits(game, place, game.cli("studio-resolve-save", "--place", place))
@@ -1918,8 +1959,9 @@ def save_answer(game, place, result):
     state = result.get("state")
     if result.get("via") == observer_save.VIA:
         return observer_save.answer(place, result)
-    if result.get("proof") == change.CLOUD_VERSION_PROOF or (
-            state == "saved" and result.get("receipt_confirmed", True) is not True):
+    # The File menu of macOS gives no receipt: any newer version, also one of an autosave, ends its wait as saved.
+    if result.get("proof") == change.CLOUD_VERSION_PROOF or state == "saved" and (
+            result.get("via") == "file_menu" or result.get("receipt_confirmed", True) is not True):
         result.update(receipt_confirmed=False, instance_edits_verified=False, safe_to_close=False, retryable=False)
         result["next"] = ("The save receipt is unconfirmed. Do not ask again. A later cloud version alone "
                           "cannot identify the writer or confirm notes, instance edits or script contents. "
@@ -2192,7 +2234,7 @@ def offline_wait_seconds(a):
 def tool_wait_synced(game, a, *, owns_files=False):
     offline_wait_seconds(a)
     asked = 60.0 if a.get("timeout") is None else float(a["timeout"])
-    a = {**a, "timeout": asked if owns_files else call_seconds(asked)}
+    a = {**a, "timeout": asked if owns_files else call_seconds(asked), "rest": {}}
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
@@ -2219,6 +2261,10 @@ def tool_wait_synced(game, a, *, owns_files=False):
             syntax = {"ok": None, "error": str(error)}
     began = time.monotonic()
     results, waited, inventory = wait_synced(game, a, place, paths)
+    held = {row["path"] for row in observer_save.held_files(game, place, limit=-1)}
+    for item in results:
+        if item["state"] == "in_sync" and item["path"] in held:
+            item.update(held=True, note=HELD_EQUAL_NOTE)
     # The older way counts in tenths of a second, so its wait can end a little early.
     cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"] - 1
     if many is None:
@@ -2253,12 +2299,14 @@ def tool_wait_synced(game, a, *, owns_files=False):
                         del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
+    result.update(a["rest"])
     if cut and any(item["state"] == "pending" and item.get("sync") not in ("held", "blocked", "package") for item in results):
         result["continues"] = (f"One call waits at most {CALL_SECONDS} s. The sync goes on by itself: call wait_synced "
                                "again with the same paths.")
     if syntax is not None:
         result["syntax"] = {key: syntax[key] for key in ("ok", "errors", "error") if key in syntax}
         if syntax.get("ok") is False:
+            result.pop("done", None)
             # Keep the sync note: a file that does not compile may also still be pending.
             result["note"] = " | ".join(filter(None, ("The file does not compile (loadstring would return nil): fix the "
                                                       "syntax error and save again", result.get("note"))))
@@ -2301,6 +2349,8 @@ BUSY_NOTE = ("The local index was busy (database is locked) while another proces
 EDITOR_NOTE = ("The file is saved here and no editor has the place open, so it is not in the place yet. {next} Do not "
                "report it as synced and do not repeat the save.")
 HELD_NOTE = "A checkout holds this file, so it is not sent. hold action=release or apply sends it when it is ready."
+HELD_EQUAL_NOTE = ("A checkout holds this file, which equals the place. Its next edit stays here, and Team Create saves "
+                   "are refused, until hold action=release or apply ends the hold.")
 UNCERTAIN_NOTE = ("This edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script "
                   "in the place with the file before anything else.")
 # The bridge looks at a saved file again after its debounce (1.5 s by default). Before that an older block can
@@ -2406,6 +2456,36 @@ def blocked_file(path, issue, operation):
     return result
 
 
+def settling_call(place, path, issue, info):
+    """What ends the block of this file, from the status of the place, or None when only the detail tells."""
+    target = f' path="{path}" place="{place}"'
+    if "local_sha256" in issue and issue["studio_sha256"] is None:
+        return (f'apply create=true paths=["{path}"] place="{place}" makes the script again. If it was deleted on purpose, '
+                "delete the file instead.")
+    if "local_sha256" in issue and issue["local_sha256"] is None:
+        return (f"hold action=rebase{target} keep=studio brings the file back. Deleting the script too is delete_instance, "
+                "when the user wants that.")
+    if call := mcp_call(issue.get("hint")):
+        return call
+    if info.get("outbound_paused") or info.get("restart_required"):
+        return sync_advice(info, [])
+    return f"apply{target}" if info.get("auto_sync") is False and not issue else None
+
+
+def name_settling_calls(game, place, rows):
+    """/wait only says why a file is blocked. status also knows the call that settles it."""
+    blocked = [row for row in rows if row["state"] == "blocked"]
+    if not blocked:
+        return
+    info = {}
+    with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError, sqlite3.Error):
+        info = game.cli("status", "--place", place).get(place) or {}
+    issues = {issue.get("path"): issue for issue in info.get("sync_issues") or []}
+    for row in blocked:
+        if info and (call := settling_call(place, row["path"], issues.get(row["path"]) or {}, info)):
+            row["next"] = call
+
+
 def edit_left(game, operation, *, answering):
     """Whether this edit left and its result is unknown. One on its way counts when no editor in Edit can answer."""
     state = None
@@ -2437,7 +2517,7 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
         return {"path": path, "state": state, "detail": detail, "operation": operation,
                 "note": EDITOR_NOTE.format(next=kept)}
     if state in ("blocked", "package"):
-        return {**blocked_file(path, {"detail": detail}, operation), "next": "verify_sync"}
+        return blocked_file(path, {"detail": detail}, operation)
     result = {"path": path, "state": "pending", "operation": operation, "detail": detail}
     if state == "held":
         return {**result, "sync": "held", "note": HELD_NOTE}
@@ -2449,7 +2529,8 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
 
 
 def wait_synced(game, a, place, paths):
-    """The bridge's own wait when it has one, else polling. Both answer in the same words."""
+    """The bridge's own wait when it has one, else polling. Both answer in the same words. a["rest"], when the caller
+    gives one, takes what the bridge says about the rest of the place."""
     grace = offline_wait_seconds(a)
     if isinstance(game, Game):
         timeout = float(a.get("timeout", 60))
@@ -2466,8 +2547,11 @@ def wait_synced(game, a, place, paths):
                 files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
                          for item in files]
             ready = answer.get("state") == "ready"
-            return ([waited_file(game, place, item, playing, timeout, ready=ready) for item in files],
-                    waited or None, None)
+            if trusted and "rest" in a and all(item.get("confirmed") is True for item in files):
+                a["rest"].update(mcp_bridge.rest_of_place(answer.get("others")))
+            rows = [waited_file(game, place, item, playing, timeout, ready=ready) for item in files]
+            name_settling_calls(game, place, rows)
+            return rows, waited or None, None
         a = {**a, "timeout": max(0.0, timeout - waited)}
     return poll_synced(game, a, place, paths, grace)
 
@@ -2713,6 +2797,11 @@ def unsent_reasons(game, place):
             for rows in lists if isinstance(rows, list) for row in rows if isinstance(row, dict)}
 
 
+def tool_finish(game, a):
+    from . import finish
+    return finish.run(sys.modules[__name__], game, a)
+
+
 def tool_verify_sync(game, a):
     return game.cli("verify", "--place", game.place(a.get("place")), "--limit", int(a.get("limit", 20)))
 
@@ -2805,10 +2894,12 @@ def tool_rbxl_query(game, a):
         path = Path(str(value)).expanduser()
         return str(path if path.is_absolute() else Path(game.root) / path)
 
-    arguments = ["rbxl", "--file", absolute(a["file"]), "--action", action]
+    file = absolute(a["file"])
+    arguments = ["rbxl", "--file", file, "--action", action]
     for key in ("path", "name", "class", "under", "pattern", "group_by"):
         if a.get(key):
-            arguments.append(f"--{key.replace('_', '-')}={a[key]}")  # "=" keeps names starting with "-" as values
+            value = instance_paths.dotted(a[key]) if key in ("path", "under") else a[key]
+            arguments.append(f"--{key.replace('_', '-')}={value}")  # "=" keeps names starting with "-" as values
     for key in ("depth", "limit", "context"):
         if a.get(key) is not None:
             arguments += [f"--{key}", int(a[key])]
@@ -2819,6 +2910,8 @@ def tool_rbxl_query(game, a):
     for name in names:
         arguments.append(f"--property={name}")
     arguments += page_arguments(a, action) + run_arguments(a, action, absolute)
+    if action == "find" and not a.get("name") and not a.get("class"):
+        raise ToolError("find needs name, class or both. action=tree with path and depth lists what is under a path.")
     if a.get("out"):
         out = Path(absolute(a["out"])).resolve()
         if not out.is_relative_to(Path(game.root).resolve()):
@@ -2826,7 +2919,21 @@ def tool_rbxl_query(game, a):
         if out.exists() and not a.get("overwrite"):
             raise ToolError(f"{out} exists; pass overwrite=true to replace it")
         arguments += ["--out", str(out)]
-    result = game.cli(*arguments)
+        if action == "export":
+            out.parent.mkdir(parents=True, exist_ok=True)
+
+    def children(parent):
+        listed = game.cli("rbxl", "--file", file, "--action", "tree", f"--path={parent}", "--depth", 1,
+                          "--limit", instance_paths.LISTED)
+        return [node["name"] for node in listed["nodes"]], listed.get("truncated") is True
+
+    try:
+        result = game.cli(*arguments)
+    except ValueError as error:
+        text = instance_paths.explained(str(error), children) if os.path.isfile(file) else instance_paths.missing_file(file)
+        if text is None:
+            raise
+        raise ToolError(text) from error
     if action == "get":
         size = len(compact_json(result))
         if size > MAX_OUTPUT:
@@ -2846,7 +2953,8 @@ def tool_history(game, a):
 
 def tool_pause_sync(game, a):
     command = "pause-outbound" if a.get("paused", True) else "unpause-outbound"
-    arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") else [])
+    # Only a call without place means every place. A blank one is a place that got lost on the way.
+    arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") is not None else [])
     return game.cli(*arguments, *(["--reason", a["reason"]] if a.get("reason") else []))
 
 
@@ -2856,18 +2964,57 @@ def tool_checkpoint(game, a):
 
 # --- live DataModel tools ---
 
+@contextlib.contextmanager
+def explained_paths(game, place):
+    """A path that leads nowhere is answered with the names that are there. It costs one more read, and only then."""
+    def children(parent):
+        listed = mcp_route.read(sys.modules[__name__], game, place, "tree",
+                                {"path": parent, "depth": 1, "limit": instance_paths.LISTED})
+        return [item["name"] for item in listed["items"]], listed.get("truncated") is True
+
+    try:
+        yield
+    except ToolError as error:
+        text = instance_paths.explained(str(error), children)
+        if text:
+            error.args = (text,)
+        raise
+
+
+def path_fields(fields):
+    fields = {key: instance_paths.normal(value) if key in ("path", "parent", "under") else value
+              for key, value in fields.items()}
+    properties = fields.get("properties")
+    if isinstance(properties, dict) and isinstance(properties.get("Parent"), str):
+        fields["properties"] = {**properties, "Parent": instance_paths.normal(properties["Parent"])}
+    return fields
+
+
 def read_instances(game, a, operation, **fields):
-    return mcp_route.read(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
+    place = game.place(a.get("place"))
+    with explained_paths(game, place):
+        return mcp_route.read(sys.modules[__name__], game, place, operation, path_fields(fields))
 
 
 def edit_instances(game, a, operation, **fields):
+    from . import mcp_batch
+    place = game.place(a.get("place"))
     # Both editors take no path for the place itself.
     needed = {"set": "path", "delete": "path", "create": "parent"}.get(operation)
-    target = fields.get(needed)
-    if needed and not (isinstance(target, str) and target.strip() or isinstance(target, list) and target
-                       and all(isinstance(name, str) for name in target)):
-        raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. {mcp_route.NOT_SENT}")
-    return mcp_route.write(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
+    if needed and not mcp_batch.valid_path(fields.get(needed)):
+        several = "paths" if operation == "delete" else "edits"
+        raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. Several go in {several}. "
+                        f"{mcp_route.NOT_SENT}")
+    mcp_batch.check_target(sys.modules[__name__], fields)
+    if not (operation == "run" and fields.get("read_only") is True):
+        refuse_during_edits(game, place)
+    game = mcp_route.one_session(sys.modules[__name__], game)
+
+    def studio(host, game, *call):
+        # A Studio that does not answer holds an edit for up to two minutes. The observer ends within the call.
+        return going_on(game, place, EDIT_TOOLS[operation], lambda own: mcp_route.write_studio(host, own, *call))
+    with explained_paths(game, place) if operation != "run" else contextlib.nullcontext():
+        return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields), studio)
 
 
 def tool_explorer(game, a):
@@ -2876,21 +3023,31 @@ def tool_explorer(game, a):
 
 
 def tool_get_instance(game, a):
+    if a.get("paths") is not None:
+        from . import mcp_batch
+        return read_instances(game, a, "get", paths=mcp_batch.paths_of(sys.modules[__name__], a),
+                              properties=a.get("properties"))
     return read_instances(game, a, "get", path=a.get("path"), properties=a.get("properties"))
 
 
 def tool_find_instances(game, a):
-    return read_instances(game, a, "find", name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
-                          limit=a.get("limit"), **{"class": a.get("class")})
+    names = a.get("properties")
+    if names is not None and not (isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)):
+        raise ToolError('properties must be a list of property names, such as ["Size"]')
+    found = read_instances(game, a, "find", name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
+                           limit=a.get("limit"), **{"class": a.get("class")})
+    if names is None:
+        return found
+    from . import mcp_batch
+    return mcp_batch.with_properties(sys.modules[__name__], game, game.place(a.get("place")), found, names)
 
 
 DELIVERY_FIELDS = ("ok", "delivery", "local_ok", "server_confirmed", "save_confirmed", "warnings", "not_replicated",
                    "unverified_properties")
 DELIVERY_NOTES = {
-    "sent": ("delivery.status sent: the whole edit was made in this observer's copy and sent, with nothing left out. "
-             "ok stays false only because Team Create acknowledges no instance change, so it is no failure. Read it "
-             "back (get_instance or explorer) before relying on it and do not repeat the call: delivery.retry_safe "
-             "is false. Whether a saved version holds it is a separate question (studio action=saved)."),
+    "sent": ("The whole edit was sent, so this is no failure: ok stays false because Team Create acknowledges no instance "
+             "change. Read it back before relying on it and do not repeat the call. studio action=saved says whether a "
+             "saved version holds it."),
     "partial": ("Part of this edit did not reach the place: warnings, not_replicated and scripts say what. Read the "
                 "instance back before any retry, since repeating the call would apply the rest twice."),
     "failed": "This call changed nothing in the place: error or warnings say why.",
@@ -2911,18 +3068,25 @@ def never_sent(error):
 def live_write(game, place, operation, **fields):
     """An edit through the observer. Its reply says what ran in the observer's copy, never that the server kept
     it: the verdict goes first, where a long reply is cut last, and studio action=saved is told of the edit."""
+    from . import undo_steps
     key = (str(getattr(game, "root", "")), place)
+    if call := undo_steps.name_of(game, operation, fields):
+        fields["call"] = call
     try:
         result = game.live(place, operation, **fields)
     except ToolError as error:
         cause = error.__cause__
+        # A 504 is the observer that took the request and did not finish in time.
+        answered = isinstance(cause, urllib.error.HTTPError) and cause.code != 504
         if (isinstance(cause, (OSError, ValueError, http.client.HTTPException))
-                and not isinstance(cause, urllib.error.HTTPError) and not never_sent(cause)):
+                and not answered and not never_sent(cause)):
             LIVE_EDITS[key] = time.time()  # no reply, so the edit may have been made
             error.details = mcp_route.UNKNOWN_DETAILS
         raise
     if not isinstance(result, dict):
         return result
+    if undo_id := undo_steps.record(game, place, operation, fields, result):
+        result = {**result, "undo_id": undo_id}
     delivery = result.get("delivery")
     status = delivery.get("status") if isinstance(delivery, dict) else None
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
@@ -2943,11 +3107,68 @@ def live_write(game, place, operation, **fields):
     return {**verdict, **{key: value for key, value in result.items() if key not in verdict}}
 
 
+EDIT_TOOLS = {"set": "set_properties", "create": "create_instance", "delete": "delete_instance", "run": "live_luau"}
+EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo", *EDIT_TOOLS.values()}
+
+
+def edit_job(game, places):
+    """The edit of one of these places that goes on after its call was answered, or None."""
+    jobs = [mcp_jobs.running(game.root, place) for place in places] if isinstance(game, Game) else []
+    return next((job for job in jobs if job and job.action in EDIT_JOBS), None)
+
+
+def edit_step(game):
+    """The call that waits for an edit of this game that goes on, or None."""
+    job = edit_job(game, game.config["places"]) if isinstance(game, Game) else None
+    return job and f"studio action=wait place={job.place} job_id={job.id}"
+
+
+def refuse_during_edits(game, place):
+    """An edit that takes too long or is cancelled is still on its way when its call is answered. Until it ends nothing
+    else may go after it."""
+    if job := edit_job(game, [place]):
+        raise busy_place(job, f"An earlier call still edits this place ({job.action}).")
+
+
+def busy_place(job, text):
+    step = f"studio action=wait job_id={job.id}"
+    error = ToolError(f"{text} {mcp_route.NOT_SENT} Next: {step}")
+    error.details = {"code": "studio_busy", "action": step}
+    return error
+
+
+def edit_several(game, a, operation):
+    from . import mcp_batch
+    host = sys.modules[__name__]
+    edits = mcp_batch.deletions(host, a) if operation == "delete" else mcp_batch.edits_of(host, a, operation)
+    place = game.place(a.get("place"))
+    return going_on(game, place, f"{operation}_instances", lambda own: mcp_batch.write(host, own, place, operation, edits))
+
+
+def going_on(game, place, action, task):
+    """An edit can outlast its call. Past the limit it goes on, and the job tells what became of it."""
+    call = CALLS.current()
+    if call is None or not isinstance(game, Game):
+        return task(mcp_route.one_session(sys.modules[__name__], game))
+    if job := mcp_jobs.running(game.root, place):
+        raise busy_place(job, f"Studio is busy with this place ({job.action}: {job.phase}).")
+    own = mcp_route.one_session(sys.modules[__name__], game)
+
+    def work():
+        with CALLS.lent(call):
+            return task(own)
+    return mcp_jobs.answer(game.root, place, action, work, CALL_SECONDS, CALLS)
+
+
 def tool_set_properties(game, a):
+    if a.get("edits") is not None:
+        return edit_several(game, a, "set")
     return edit_instances(game, a, "set", path=a.get("path"), properties=a.get("properties"))
 
 
 def tool_create_instance(game, a):
+    if a.get("edits") is not None:
+        return edit_several(game, a, "create")
     return edit_instances(game, a, "create", parent=a.get("parent"), name=a.get("name"),
                           properties=a.get("properties"), source=a.get("source"), **{"class": a.get("class")})
 
@@ -2957,7 +3178,13 @@ def tool_undo(game, a):
     if action not in ("undo", "redo", "history"):
         raise ToolError("action must be undo, redo or history")
     place = game.place(a.get("place"))
-    result = game.live(place, action) if action == "history" else live_write(game, place, action)
+    if action != "history":
+        from . import undo_steps
+        asked = undo_steps.asked(sys.modules[__name__], a)
+        refuse_during_edits(game, place)
+        return going_on(game, place, action, lambda own: undo_steps.take_back(
+            sys.modules[__name__], own, place, action, **asked))
+    result = game.live(place, action)
     return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 
 
@@ -2965,6 +3192,8 @@ def tool_delete_instance(game, a):
     # Asked for every time, also for an instance this session created: the server cannot tell whose it is.
     require_confirm(a, "Deleting replicates to every collaborator. Undo works only while this observer stays connected. "
                        "Without an observer it acts on the open Studio window, where only Ctrl+Z there undoes it.")
+    if a.get("paths") is not None:
+        return edit_several(game, a, "delete")
     return edit_instances(game, a, "delete", path=a.get("path"))
 
 
@@ -3272,7 +3501,7 @@ def play_place(game, a, *, captures=None, hold=None):
         path = Path(str(a["file"])).expanduser()
         path = path if path.is_absolute() else Path(game.root) / path
         if not path.is_file():
-            raise ToolError(f"No place file {path}")
+            raise ToolError(instance_paths.missing_file(path))
         key = game.place(a["place"]) if a.get("place") else ("file-" + slug(path.stem, "place"))[:40].rstrip("-_")
         return path, key, None, None, None
     source = source or "live"
@@ -4366,8 +4595,17 @@ def studio_absent():
     return linux.NO_STUDIO
 
 
+@contextlib.contextmanager
+def studio_turn(game):
+    turn = mcp_route.take_turn(sys.modules[__name__], game)
+    try:
+        yield
+    finally:
+        turn.release()
+
+
 def tool_studio_tools(game, a):
-    with mcp_route.studio_turn(game):
+    with studio_turn(game):
         tools = game.studio_tools(refresh=True)
     if "tool" in a:
         if a.get("names_only"):
@@ -4443,7 +4681,42 @@ def studio_place_scope(game, a, selected):
     return {ids[game.place(place)]} if place is not None else allowed
 
 
-def studio_sessions(game, proxy, *, diagnostic=False):
+class StudioBusy(ToolError):
+    """A window that may hold this place does not respond right now. Nothing was sent."""
+
+
+class NoStudio(ToolError):
+    """No window of this place. mcp_route goes on to the saved copy, so the advice is for studio_call alone."""
+
+    ADVICE = (". Nothing was sent. explorer, get_instance and find_instances read it without Studio, and live_luau or "
+              "set_properties edit it while the observer has it. studio action=open opens it and needs the user's approval.")
+
+
+class NoPlaceYet(ToolError):
+    """A window that names neither its place nor itself, as one that is opening does."""
+
+
+def studio_window(row, sessions, diagnostic):
+    key = studio_session_id(row.get("id"))
+    if key in sessions:
+        raise ToolError("Duplicate studio_id in StudioMCP session list. Check Studio before retrying.")
+    if diagnostic:
+        row = studio_session.read_identity(row, row, studio_place_id)
+    else:
+        studio_session.check_identity(row, row, studio_place_id)
+    if "placeId" in row:
+        studio_place_id(row["placeId"])
+        if (row.get("state") == "Place is not open"
+                or "name" in row and (not isinstance(row["name"], str) or not row["name"].strip())):
+            raise ToolError("Contradictory Studio place identity.")
+    elif not studio_session.start_page(row) and not (isinstance(row.get("name"), str) and row["name"].strip()):
+        raise StudioBusy(STUDIO_BUSY) if row.get("responsive") is False else NoPlaceYet(UNIDENTIFIED_WINDOW)
+    return key, row
+
+
+def studio_sessions(game, proxy, *, diagnostic=False, pinned=None, unidentified=None):
+    """{studio_id: row}. A row that cannot be verified refuses the call. A call that names its window (pinned) passes
+    over another one that has no place yet, and a call that only lists them collects every such row in unidentified."""
     require_studio(proxy, game)
     listing = proxy.call_tool("list_roblox_studios", {})
     require_studio(proxy, game)
@@ -4454,22 +4727,15 @@ def studio_sessions(game, proxy, *, diagnostic=False):
         raise ToolError("Invalid StudioMCP session list. Check list_roblox_studios.")
     sessions = {}
     for row in studios:
-        key = studio_session_id(row.get("id"))
-        if key in sessions:
-            raise ToolError("Duplicate studio_id in StudioMCP session list. Check Studio before retrying.")
-        if diagnostic:
-            row = studio_session.read_identity(row, row, studio_place_id)
-        else:
-            studio_session.check_identity(row, row, studio_place_id)
-        if "placeId" in row:
-            studio_place_id(row["placeId"])
-            if (row.get("state") == "Place is not open"
-                    or "name" in row and (not isinstance(row["name"], str) or not row["name"].strip())):
-                raise ToolError("Contradictory Studio place identity.")
-        elif not studio_session.start_page(row) and not (isinstance(row.get("name"), str) and row["name"].strip()):
-            raise ToolError(STUDIO_BUSY if row.get("responsive") is False
-                            else "Cannot identify a Studio session without a placeId.")
-        sessions[key] = row
+        try:
+            key, listed = studio_window(row, sessions, diagnostic)
+        except (ToolError, ValueError) as error:
+            if unidentified is not None:
+                unidentified.append(studio_reply.unidentified(row, error))
+            elif pinned is None or row.get("id") == pinned or not isinstance(error, (NoPlaceYet, StudioBusy)):
+                raise
+            continue
+        sessions[key] = listed
     if isinstance(game, Game):
         game._session_summary = mcp_health.session_summary(sessions)
     page = getattr(game, "_studio_listing", None)
@@ -4503,6 +4769,9 @@ def session_key(row):
     return key
 
 
+UNIDENTIFIED_WINDOW = ("Cannot identify a Studio session without a placeId. Its window may still be opening. Nothing was "
+                       "sent. list_roblox_studios shows which one it is, and a call with the arguments.studio_id of "
+                       "another window still works.")
 SESSION_CHANGED = "Studio session changed during the request. Inspect list_roblox_studios."
 STUDIO_BUSY = ("A Studio window is not responding (responsive: false), so nothing was sent. A busy window can be "
                "listed without its place ID, which does not make it another project. Wait, then check "
@@ -4517,15 +4786,20 @@ def responsive_studio(row, name):
     """Only the state read goes to a window that says it is not responding: anything else would have an
     unknown outcome."""
     if row.get("responsive") is False and name != "get_studio_state":
-        raise ToolError(STUDIO_BUSY)
+        raise StudioBusy(STUDIO_BUSY)
     return row
+
+
+def pinned_window(name, selected):
+    """The one window that a call depends on. Opening, closing and saving depend on every window."""
+    return None if name in studio_session.START | studio_session.TRANSITIONS | {"save_place"} else selected
 
 
 def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
     deadline = None
     delays = backoff(0.5, first=0.25)
     while True:
-        sessions = studio_sessions(game, proxy, diagnostic=name == "get_studio_state")
+        sessions = studio_sessions(game, proxy, diagnostic=name == "get_studio_state", pinned=pinned_window(name, selected))
         if selected is not None:
             if selected not in sessions:
                 raise ToolError("The selected studio_id is no longer open. Check list_roblox_studios.")
@@ -4540,12 +4814,14 @@ def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
                     raise ToolError("This Studio is not the requested local file.")
             elif "placeId" not in row:
                 # A busy window can be listed without its place. That is not evidence of another project.
-                raise ToolError(STUDIO_BUSY if row.get("responsive") is False else
-                                "The selected Studio reports no place ID, so it cannot be matched to this project. "
+                if row.get("responsive") is False:
+                    raise StudioBusy(STUDIO_BUSY)
+                raise ToolError("The selected Studio reports no place ID, so it cannot be matched to this project. "
                                 "Nothing was sent. Check list_roblox_studios again.")
             elif studio_place_id(row["placeId"]) not in place_ids:
-                raise ToolError(STUDIO_BUSY_ELSEWHERE if row.get("responsive") is False else
-                                "The selected studio_id belongs to another place or project.")
+                if row.get("responsive") is False:
+                    raise StudioBusy(STUDIO_BUSY_ELSEWHERE)
+                raise ToolError("The selected studio_id belongs to another place or project.")
             return responsive_studio(row, name), sessions
         matches = [row for row in sessions.values() if "placeId" in row and studio_place_id(row["placeId"]) in place_ids]
         if len(matches) > 1:
@@ -4557,10 +4833,29 @@ def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
         if time.monotonic() >= deadline:
             if any(row.get("responsive") is False for row in sessions.values()):
                 # Opening the place again beside a window that may already have it would end one of the two sessions.
-                raise ToolError("No responsive Studio reports this place, and a Studio window is not responding "
-                                "(responsive: false), which can hide its place ID or list one it is leaving. Nothing "
-                                "was sent and nothing should be opened: wait, then check list_roblox_studios again.")
-            raise ToolError("No open Studio has this place; use studio(action=open)")
+                raise StudioBusy("No responsive Studio reports this place, and a Studio window is not responding "
+                                 "(responsive: false), which can hide its place ID or list one it is leaving. Nothing "
+                                 "was sent and nothing should be opened: wait, then check list_roblox_studios again.")
+            raise NoStudio("No open Studio has this place")
+        pause(delays, deadline)
+
+
+STUDIO_PATIENCE = 6.0  # seconds that a studio_call gives a busy window. Only the list is read meanwhile
+
+
+def awake_studio(patience, name, choose):
+    """select_studio, asked again while the window is busy: heavy code or a load often holds it for a few seconds.
+    Opening, closing and saving never wait: they act on the windows as they are."""
+    if name in studio_session.START | studio_session.TRANSITIONS | {"save_place"}:
+        patience = 0
+    deadline = time.monotonic() + patience
+    delays = backoff(1.0, first=0.5)
+    while True:
+        try:
+            return choose()
+        except StudioBusy:
+            if time.monotonic() >= deadline or CALLS.gave_up():
+                raise
         pause(delays, deadline)
 
 
@@ -4678,7 +4973,7 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
                if studio_session.normalized(k) in ("experienceid", "universeid")}
         if len(ids) > 1 or any(ids != {studio_place_id(v)} for v in studio_session.permission_ids(args)):
             raise ToolError("Studio did not verify this experience_id for the selected place.")
-    current = studio_sessions(game, proxy)
+    current = studio_sessions(game, proxy, pinned=pinned_window(name, selected))
     listed = current.get(row["id"])
     if listed is None or session_key(listed) != session_key(row) or (selected is None and sum(
             "placeId" in entry and studio_place_id(entry["placeId"]) == studio_place_id(row["placeId"])
@@ -4699,23 +4994,27 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
 
 def tool_studio_call(game, a):
     try:
-        with contextlib.ExitStack() as stack:
-            tool = a.get("tool")
-            if tool in ("open_place", "close_place", "save_place", "start_stop_play"):
-                require_confirm(a, f"Studio {tool} requires explicit authorization.")
+        tool = a.get("tool")
+        transition = tool in ("open_place", "close_place", "save_place", "start_stop_play")
+        if transition:
+            require_confirm(a, f"Studio {tool} requires explicit authorization.")
+        with studio_turn(game), contextlib.ExitStack() as stack:
+            if transition:
                 aliases = [game.place(a["place"])] if a.get("place") else sorted(game.config["places"])
                 if tool in ("save_place", "close_place") and ("local_file" in a or len(aliases) != 1):
                     # Lock only the verified target once the Studio ID has been resolved.
                     aliases = []
                 for place in aliases:
                     stack.enter_context(studio_operation(game, place, tool))
-            with mcp_route.studio_turn(game):
-                return dispatch_studio(game, a)
+            return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
+    except NoStudio as error:
+        error.args = (f"{error}{NoStudio.ADVICE}",)
+        raise
     except ValueError as error:
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patience=0):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -4763,8 +5062,10 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
     if name == "list_roblox_studios":
         if arguments:
             raise ToolError("list_roblox_studios takes no arguments.")
-        sessions = studio_sessions(game, proxy, diagnostic=True)
-        return {"studios": [mcp_health.diagnostic_state(row) for row in sessions.values()]}
+        unidentified = []
+        sessions = studio_sessions(game, proxy, diagnostic=True, unidentified=unidentified)
+        listing = {"studios": [mcp_health.diagnostic_state(row) for row in sessions.values()] + unidentified}
+        return {**listing, "note": studio_reply.UNIDENTIFIED_NOTE} if unidentified else listing
     scoped = name in studio_session.SCOPED or plugin_action or local is not None or "list_roblox_studios" in tools
     if (scoped or selected) and "studio_id" not in properties:
         raise ToolError("Studio does not advertise studio_id for this tool. No action was sent.")
@@ -4773,7 +5074,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
     checked = False
     if "studio_id" in properties or "studio_id" in required:
         place_ids = studio_place_scope(game, a, selected)
-        row, sessions = select_studio(game, proxy, place_ids, selected, name, local, settle=settle)
+        row, sessions = awake_studio(patience, name, lambda: select_studio(game, proxy, place_ids, selected, name, local,
+                                                                           settle=settle))
         arguments["studio_id"] = row["id"]
         if name in ("save_place", "close_place"):
             return studio_place_call(game, proxy, tools, name, arguments, dict(row), local, selected)
@@ -4796,6 +5098,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
         raise ToolError("Studio does not say whether it is in Play")
     if not scoped and "datamodel_type" in properties:
         arguments.setdefault("datamodel_type", "Edit")
+    if name == "screen_capture" and "capture_id" in properties:  # only a label for the picture
+        arguments.setdefault("capture_id", f"ScreenCapture_{time.time_ns() // 1_000_000}")
     if scoped:
         studio_session.validate(tools[name], arguments)
     if name == "execute_luau" and isinstance(arguments.get("code"), str) and "freshRequire" in arguments["code"]:
@@ -4924,12 +5228,19 @@ def send_studio(game, proxy, name, arguments, *, operation=None):
         raise
 
 
+def studio_refusal(name, text):
+    message, details = studio_reply.refusal(name, text)
+    error = ToolError(message)
+    error.details = details
+    return error
+
+
 def send_verified_studio(game, proxy, name, arguments):
     from .studio import StudioMCPError, state_error, tool_value, _validate_mcp_result
     try:
         result = proxy.request("tools/call", {"name": name, "arguments": arguments})
-    except StudioMCPError:
-        raise ToolError("StudioMCP rejected the request. Inspect the selected Studio and its dialogs.") from None
+    except StudioMCPError as error:
+        raise studio_refusal(name, studio_reply.protocol_error(name, str(error))) from None
     except (OSError, RuntimeError, ValueError):
         if isinstance(game, Game) and game._studio is proxy:
             game.close()
@@ -4946,8 +5257,9 @@ def send_verified_studio(game, proxy, name, arguments):
     if result.get("isError"):
         if name == "get_studio_state":
             raise ToolError(state_error(text))
-        raise ToolError("Studio access denied." if text == "access denied" else
-                        "Studio rejected the request. Inspect the selected Studio and its dialogs.")
+        if text == "access denied":
+            raise ToolError("Studio access denied.")
+        raise studio_refusal(name, text)
     if name == "save_place":
         return direct_save_receipt(result, text)
     if name == "get_studio_state":
@@ -4973,27 +5285,59 @@ def send_verified_studio(game, proxy, name, arguments):
 
 # --- Open Cloud tools ---
 
+def cloud_write(game, place, action, task):
+    """A write to Open Cloud, or its preview. What outlasts a call goes on, and its job tells how it ended. The time
+    that the call waited in line counts: its client does not know of the line."""
+    call = CALLS.current()
+    if call is None or not isinstance(game, Game):
+        return task()
+
+    def work():
+        with CALLS.lent(call):
+            return task()
+    seconds = max(CALL_SECONDS / 10, call.began + CALL_SECONDS - time.monotonic())
+    return mcp_jobs.answer(game.root, place, action, work, seconds, CALLS, "Open Cloud")
+
+
 def tool_cloud_luau(game, a):
     place = game.place(a.get("place"))
     if a.get("task"):
         return game.cloud().poll_luau(a["task"])
     script = a.get("script")
     if not script and a.get("file"):
-        script = Path(a["file"]).read_text(encoding="utf-8")
+        from .cli_input import text_of
+        script = text_of(Path(a["file"]).read_bytes(), a["file"])
     if not script:
         raise ToolError("give script (Luau source) or file")
-    return game.cloud().run_luau(game.universe(place), game.place_id(place), script, version=a.get("version"),
-                                 timeout_seconds=a.get("timeout", 60), wait_seconds=a.get("wait", 90))
+    require_confirm(a, "cloud_luau runs this code on a Roblox server with the real data stores of the game.",
+                    place_id=game.place_id(place), version=a.get("version"), script=script)
+    from .opencloud import LUAU_WAIT
+    wait = LUAU_WAIT if a.get("wait") is None else float(a["wait"])
+    if (call := CALLS.current()) is not None:
+        wait = min(wait, call.began + LUAU_WAIT - time.monotonic())
+    return cloud_write(game, place, "cloud_luau", lambda: game.cloud().run_luau(
+        game.universe(place), game.place_id(place), script, version=a.get("version"),
+        timeout_seconds=60 if a.get("timeout") is None else a["timeout"], wait_seconds=wait))
 
 
 def monetization(kind):
     def tool(game, a):
         place = game.place(a.get("place"))
+        action = a.get("action", "list")
         fields = {k: a.get(k) for k in ("name", "description", "price", "isForSale", "isManagedPricingEnabled")}
         if kind == "game-passes":
             fields["isTrialEnabled"] = a.get("isTrialEnabled")
-        return game.cloud().monetization(kind, game.universe(place), a.get("action", "list"), a.get("id"), fields,
-                                         a.get("image"), a.get("page_token"), a.get("for_sale"))
+
+        def task():
+            return game.cloud().monetization(kind, game.universe(place), action, a.get("id"), fields,
+                                             a.get("image"), a.get("page_token"), a.get("for_sale"))
+        if action in ("list", "get"):
+            return task()
+        if action not in ("create", "update"):
+            raise ToolError("action must be list, get, create or update")
+        name = kind.replace("-", "_")
+        require_confirm(a, f"{name} {action} changes what real players can buy.", id=a.get("id"), **fields, image=a.get("image"))
+        return cloud_write(game, place, f"{name} {action}", task)
     return tool
 
 
@@ -5001,41 +5345,50 @@ def tool_datastore(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "list_stores")
     if action in ("set", "delete", "increment"):
-        require_confirm(a, f"{action} changes live player data.")
+        require_confirm(a, f"{action} changes live player data.",
+                        **{k: a.get(k) for k in ("store", "scope", "key", "value", "amount")})
     if action == "set" and a.get("value") is None:
         raise ToolError("set needs value. Nothing was changed.")
     if action == "increment" and (not float(a.get("amount") or 0).is_integer() or not float(a.get("amount") or 0)):
         raise ToolError("increment needs amount, a whole number other than 0. Nothing was changed.")
-    return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
-                                  a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
+
+    def task():
+        return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
+                                      a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
+    return task() if action in ("list_stores", "list", "get") else cloud_write(game, place, f"datastore {action}", task)
 
 
 def tool_messaging(game, a):
     place = game.place(a.get("place"))
-    require_confirm(a, "Publishing reaches every live server of the experience.")
+    require_confirm(a, "Publishing reaches every live server of the experience.", topic=a.get("topic"), message=a.get("message"))
     if not a.get("topic") or a.get("message") is None:
         raise ToolError("publish_message needs topic and message. Nothing was published.")
-    return game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message"))
+    return cloud_write(game, place, "publish_message",
+                       lambda: game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message")))
 
 
 def tool_experience(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "info")
-    cloud = game.cloud() if action in ("info", "update_place") else None
     if action == "info":
-        universe = game.universe(place)
+        cloud, universe = game.cloud(), game.universe(place)
         return {"universe_id": universe, "universe": cloud.universe(universe), "place": cloud.place(universe, game.place_id(place))}
     if action == "update_place":
-        require_confirm(a, "This changes the public place page.")
         fields = {k: a.get(k) for k in ("displayName", "description", "serverSize")}
-        return cloud.update_place(game.universe(place), game.place_id(place), fields)
+        require_confirm(a, "This changes the public place page.", **fields)
+        return cloud_write(game, place, "update_place",
+                           lambda: game.cloud().update_place(game.universe(place), game.place_id(place), fields))
     if action == "restart_servers":
         arguments = ["servers-restart", "--place", place]
-        if a.get("bleed_minutes"):
-            arguments += ["--bleed-minutes", int(a["bleed_minutes"])]
+        if a.get("bleed_minutes") is not None:
+            minutes = float(a["bleed_minutes"])
+            if not minutes.is_integer() or not 0 <= minutes <= 60:
+                raise ToolError("bleed_minutes must be a whole number from 1 to 60 (0 or left out: the servers close at once). "
+                                "Nothing was restarted.")
+            arguments += ["--bleed-minutes", int(minutes)]
         if flag(a, "confirm"):
             arguments.append("--confirm")
-        return game.cli(*arguments)
+        return cloud_write(game, place, action, lambda: game.cli(*arguments))
     if action == "publish":
         source = a.get("from")
         arguments = ["studio-publish", "--place", place] + ([f"--from={source}"] if source else [])
@@ -5047,7 +5400,7 @@ def tool_experience(game, a):
             arguments += ["--only", *paths]
         if flag(a, "confirm"):
             arguments.append("--confirm")
-        return game.cli(*arguments)
+        return cloud_write(game, place, action, lambda: game.cli(*arguments))
     if action == "publish_history":
         return game.cli("publish-history", "--place", place)
     if action == "key_check":
@@ -5059,14 +5412,18 @@ def tool_badges(game, a):
     place = game.place(a.get("place"))
     action = a.get("action")
     if action == "create":
-        require_confirm(a, "Creating a badge can spend Robux.")
-        return game.cloud().create_badge(game.universe(place), a.get("name"), a.get("description", ""), a.get("image"),
-                                         int(a.get("expected_cost", 0)))
+        if not isinstance(a.get("name"), str) or not a["name"].strip():
+            raise ToolError("badges create needs name. Nothing was created.")
+        fields = {k: a.get(k) for k in ("name", "description", "image", "expected_cost", "enabled")}
+        require_confirm(a, "Creating a badge can spend Robux.", **fields)
+        return cloud_write(game, place, "badges create",
+                           lambda: game.cloud().create_badge(game.universe(place), **fields))
     if action == "update":
         fields = {k: a.get(k) for k in ("name", "description", "enabled")}
         if a.get("image") or all(value is None for value in fields.values()):
             raise ToolError("update changes name, description or enabled, not the image. Nothing was changed.")
-        return game.cloud().update_badge(a.get("id"), fields)
+        require_confirm(a, "badges update changes a badge that real players see.", id=a.get("id"), **fields)
+        return cloud_write(game, place, "badges update", lambda: game.cloud().update_badge(a.get("id"), fields))
     raise ToolError("action must be create or update")
 
 
@@ -5074,12 +5431,16 @@ def tool_bans(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "list")
     if action in ("ban", "unban"):
-        require_confirm(a, f"{action} affects a real player.")
+        require_confirm(a, f"{action} affects a real player.", **{k: a.get(k) for k in (
+            "user_id", "duration_seconds", "display_reason", "private_reason", "exclude_alts")})
     if action == "ban" and a.get("duration_seconds") is not None and float(a["duration_seconds"]) < 1:
         raise ToolError("duration_seconds must be 1 or more. Without it the ban has no end. Nobody was banned.")
-    return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
-                                     a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
-                                     a.get("page_token"))
+
+    def task():
+        return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
+                                         a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
+                                         a.get("page_token"))
+    return task() if action in ("list", "get") else cloud_write(game, place, f"bans {action}", task)
 
 
 def tool_packages(game, a):
@@ -5093,47 +5454,43 @@ def tool_packages(game, a):
             arguments.append("--offline")
         if flag(a, "confirm"):
             arguments.append("--confirm")
-        return game.cli(*arguments)
+        return cloud_write(game, place, "packages publish", lambda: game.cli(*arguments))
     raise ToolError("action must be list or publish")
+
+
+def tool_help(game, a):
+    return mcp_tools.help_text(TOOLS, a)
 
 
 # --- tool catalog ---
 
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
-PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
-CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
-PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
-FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
+PLACE = {"place": S}  # status says what it is, and a wrong one is answered with the configured names
+CONFIRM = {"confirm": {**B, "description": "only when the user asked for it"}}
+PATH = {"path": {**S, "description": "dotted path, e.g. Workspace.Map.Door (~2 picks a duplicate name). A read also takes a script file path"}}
+FILE = {"path": {**S, "description": "script file, relative to studio/<place>/Files"}}
+EDITS = {**A, "items": O, "maxItems": 100}
 ASSET_OPTIONS = {
     "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,
                     "items": {**S, "minLength": 1, "maxLength": 512},
-                    "description": "Prioritize saved instance subtrees including script literals. Dot or slash paths, "
-                                   "up to 512 UTF-8 bytes each. All asset options require explicit Studio access."},
+                    "description": "saved subtrees to load first"},
     "asset_rest": {**S, "enum": ["lazy", "skip", "all"], "default": "lazy",
-                   "description": "Handle other assets on demand, skip (requires asset_paths), or include all."},
+                   "description": "skip needs asset_paths"},
     "asset_bytes": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_BYTES,
-                    "default": play_assets.DEFAULT_BYTES, "description": "Download budget in bytes."},
+                    "default": play_assets.DEFAULT_BYTES},
     "asset_timeout": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_TIMEOUT,
-                      "default": play_assets.DEFAULT_TIMEOUT, "description": "Seconds allowed for asset preparation."},
+                      "default": play_assets.DEFAULT_TIMEOUT},
     "asset_cache": {**S, "enum": ["use", "refresh", "off"], "default": "use"},
-    "asset_scope": {**S, "enum": ["saved_static", "place"], "default": "saved_static",
-                    "description": "place also considers saved script literals. Inclusion never grants permission."},
-    "follow_requires": {"type": "integer", "enum": [0, 1], "default": 0,
-                        "description": "Follow one level of saved module references."},
-    "preload_ui": {**B, "default": False, "description": "Prioritize UI assets before capture."},
-    "asset_limit": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ASSETS,
-                    "description": "Maximum assets for asset_auth=studio. Defaults to 16384."},
-    "reset_failed_assets": {**B, "description": "Clear identifiable cached public HTTP 401/403 failures only. Studio reauthorizes and reports zero removals."},
+    "asset_scope": {**S, "enum": ["saved_static", "place"], "default": "saved_static"},
+    "follow_requires": {"type": "integer", "enum": [0, 1], "default": 0},
+    "preload_ui": {**B, "default": False},
+    "asset_limit": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ASSETS},
+    "reset_failed_assets": B,
 }
 REPLICATION = {
     **O, "required": ["mode", "clients"], "additionalProperties": False,
-    "description": "Start with file, replication and steps. Only a catalog accepts place for workspace routing. "
-                   "Use a trusted disposable local .rbxl or .rbxlx without links or .. components. No source, profile, perf, players, "
-                   "HTTP or top-level wait. latency_frames applies each way at 60 Hz. "
-                   f"Use 1 to {replication.MAX_STEPS} steps. Each takes either wait (0 to {replication.MAX_SECONDS} seconds) "
-                   "or run (Luau text) with optional on (server by default or client), as (client only, 1 through "
-                   f"clients, default 1) and timeout (0.1 to {replication.MAX_SECONDS} simulated seconds). "
-                   "Poll with run_id in the same workspace, repeating the catalog route. Check delivered and pending separately.",
+    "description": "Only with file (a trusted disposable place) and steps (run or numeric wait), plus place in a "
+                   "catalog. latency_frames: each way at 60 Hz.",
     "properties": {
         "mode": {**S, "enum": ["isolated"]},
         "clients": {"type": "integer", "minimum": 1, "maximum": replication.MAX_CLIENTS},
@@ -5158,13 +5515,11 @@ ISOLATED_STEPS = {
 }
 ISOLATED_ROUTE = {
     **S, "pattern": "^[a-z][a-z0-9_-]{0,63}/[a-z][a-z0-9_-]{0,31}$",
-    "description": "Use project/alias to select the workspace in a catalog. Required with multiple projects. "
-                   "Relative files use that project's root. Only the local file supplies the world.",
+    "description": "project/alias, required with multiple projects",
 }
 PERF = {
     "default": False,
-    "description": "Set true or {} on a new run to measure scripted Play with the probe at the end. "
-                   "Independent of save profiles. Set baseline to an earlier perf_id from the same scenario to get perf_comparison.",
+    "description": "measures a scripted Play. baseline: an earlier perf_id.",
     "oneOf": [B, {**O, "additionalProperties": False, "properties": {
         "top": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
         "samples": {"type": "integer", "minimum": 4, "maximum": 32, "default": 8},
@@ -5180,202 +5535,175 @@ READ_PATHS = {**A, "minItems": 1, "maxItems": 16, "items": {"oneOf": [
         "properties": {**FILE, "start": {"type": "integer", "minimum": 1},
                        "lines": {"type": "integer", "minimum": 1, "maximum": 200}}}]}}
 TOOLS = {
-    "setup": (tool_setup, "Set up a game folder for StudioWorkflow (default: the folder the agent was opened in): writes "
-              "studio-workflow.json, installs the Roblox Studio plugin and starts using it. Also adds places to a configured "
-              "game. In a projects catalog it registers the game as a project.",
-              {"place_id": {**N, "description": "Place ID (roblox.com/games/<id>, or print(game.PlaceId) in Studio; not the Universe ID)"},
-               "alias": {**S, "description": "short lowercase name for the place (default: folder name)"},
-               "places": {**S, "description": "several places: alias=PLACE_ID,alias2=PLACE_ID"},
-               "folder": {**S, "description": "game folder (default: the current workspace)"},
-               "project": {**S, "description": "project name in a catalog (default: folder name)"},
-               "key_file": {**S, "description": "file holding an Open Cloud API key (optional; Open Cloud tools need it)"},
-               "startup": {**B, "description": "also start the sync bridge at login"}}),
-    "update": (tool_update, "After a version warning, an authorized update reinstalls this game's Studio plugin and "
-               "skill copy and restarts the sync bridge. A changed plugin loads on the next place open. "
-               "Leave active Play running. Omit binaries and confirm for a regular update. For a read-only native "
-               "diagnosis, binaries=true without confirmation returns a confirmation_required error. Omit restart. "
-               "After explicit approval use binaries=true and confirm=true. This can download or build executables "
-               "and leaves the plugin, skills and bridge alone.",
+    "setup": (tool_setup, "Set up a game folder (default: the folder the agent was opened in): writes "
+                          "studio-workflow.json, installs the Studio plugin and starts the sync. Also adds places to "
+                          "a game, and in a projects catalog registers it.",
+              {"place_id": {**N, "description": "Place ID (roblox.com/games/<id>), not the Universe ID"},
+               "alias": {**S, "description": "short lowercase name (default: folder name)"},
+               "places": {**S, "description": "several: alias=PLACE_ID,alias2=PLACE_ID"},
+               "folder": {**S, "description": "default: the current workspace"},
+               "project": {**S, "description": "name in a catalog (default: folder name)"},
+               "key_file": {**S, "description": "file with an Open Cloud API key (optional)"},
+               "startup": {**B, "description": "start the sync bridge at login"}}),
+    "update": (tool_update, "After a version warning and with the user's approval: reinstall this game's Studio "
+                            "plugin and skill copy and restart the sync bridge. Leave active Play running. A changed "
+                            "plugin loads on the next place open. binaries=true alone is a diagnosis that ends in "
+                            "confirmation_required; with confirm=true, after explicit approval, it downloads or "
+                            "builds the executables and touches nothing else. Omit restart with binaries.",
                {**PLACE, "restart": B, "binaries": {**B, "const": True}, "confirm": B}),
-    "status": (tool_status, "Start here. Per place: connection (Team Create observer / Studio plugin / none), sync state, "
-               "collaborators with the script and line each is editing, last write, sync issues. connection requires "
-               "a matching Edit inventory. observer reports the process, which can be live while the sync "
-               "is offline: next then says which of the two it is and what to call, and sync.heartbeat_age_seconds how "
-               "long ago anything called in. next also says why a connected sync sends nothing (Play, inventory still "
-               "arriving, paused, blocked files); sync_issues end with the call that settles each file; version is "
-                "this server's. Check startup for the login launcher, binaries for stale executables and encoder for "
-                 "local FFmpeg discovery. With bridge_error, observer.offline_reads=true permits local reads only. "
-                 "Check connection and edit_state before editing. A process or missing heartbeat alone does not "
-                 "identify the Edit owner. mode=health provides one compact, read-only diagnostic.",
+    "status": (tool_status, "Start here. place is an alias of studio-workflow.json, or project/alias in a catalog; "
+                            "every tool takes it, and it is optional with one place. Per place: connection (Team "
+                            "Create observer, Studio plugin or none), edit_state, sync, last write, sync_issues with "
+                            "the call that settles each, and next: what to call, or why nothing is sent (Play, "
+                            "inventory still arriving, paused, blocked files). Check connection and edit_state "
+                            "before editing: a live process or a missing heartbeat alone does not identify the Edit "
+                            "owner. The observer can be live while the sync is offline (sync.heartbeat_age_seconds). "
+                            "With bridge_error, observer.offline_reads=true permits local reads only. warnings name "
+                            "what is outdated. mode=full adds versions, supervisor, binaries, encoder and startup. "
+                            "mode=health is a small diagnostic.",
                 {**PLACE, "mode": {**S, "enum": ["health", "full"]}}),
-    "connect": (tool_connect, "Reuse the place's Edit owner. Studio plugin syncs scripts without an observer instance "
-                "API. Team Create observer works without Studio. Restores a stopped bridge without replacing a live "
-                "observer (bridge_started). Uses the account signed in to Studio. Never use take_over. "
-                "Leave active Play running. For separate work without connect use "
-                'play_test source="saved" or rbxl_query on a file. Waits up to timeout s for the join, which goes on by '
-                "itself afterwards (status tells). An observer binary older than its source is rebuilt first, in the "
-                "background: rebuilding=true in the answer means call connect again in about a minute.",
+    "connect": (tool_connect, "Join the place with the Team Create observer, without Studio, or reuse the editor "
+                              "that already has it (the Studio plugin syncs scripts, without an instance API). "
+                              "Restores a stopped bridge without replacing a live observer. Uses the account signed "
+                              "in to Studio. Never use take_over. Leave active Play running. Separate work needs no "
+                              'connect: play_test source="saved", or rbxl_query on a file. The join goes on by '
+                              "itself after timeout s (status tells). rebuilding=true: call again in about a minute.",
                 {**PLACE, "read_only": B,
-                 "take_over": {**B, "description": "Compatibility field. Only false is accepted."},
+                 "take_over": {**B, "description": "Only false is accepted."},
                  "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
-                             f"{CALL_SECONDS})"},
-                 "rebuild": {**B, "description": "false joins with the stale binary instead of rebuilding it"}}),
-    "disconnect": (tool_disconnect, "Release this session's use of the Team Create observer. The observer is shared: it "
-                   "only stops when no other session that connected still uses it (force=true stops it for everyone; "
-                   "only when the user asked).",
-                   {**PLACE, "force": {**B, "description": "stop it even while other sessions use it"}}),
-    "studio": (tool_studio, "Keep Play running during edits and checks. Use studio_call with an explicit target. "
-               "Get separate user approval for each action. Open reuses a verified plugin and never stops an observer. "
-               "The save action never publishes. Use saved to check the latest saved version. The close action can save "
-               "before quitting, so get approval for both save and close. Never force a quit. Never save or close during Play. "
-               "Set reconnect=true only if the user also asked to reconnect the Team Create observer. saved with paths "
-               "proves by SHA-256 that a saved version holds those script files (per file local_sha, saved_sha, "
-               "contained and the version read). Optional targets check properties and attributes in the same "
-               "version. ok requires all selections to match. This read cannot trigger a save or identify the writer. "
-               "Without paths or targets it "
-               "compares save and edit times of script edits sent from here: script_edits is saved, pending, "
-               "unsettled (one is still queued or unconfirmed) or none (nothing on record, so nothing was "
-               "compared), and safe_to_close proves no saved place when it is unsettled or none. "
-               "With a live Team Create Edit observer, save requests one version on that connection without "
-               "Studio or notes. via=team-create, state=saved and receipt_confirmed=true identify the version. "
-               "Inspect content separately using saved with version. Never retry a lost reply or switch routes: "
-               "resolve_save settles it by reading the saved versions (saves nothing, no Open Cloud key). "
-               "When Studio owns Edit, save asks Studio's "
-               "own save tool (save_place) once in a verified Edit session and never waits for the autosave: "
-               "via=studio-mcp, state saved or nothing_new. With receipt_confirmed=false and "
-               "proof=cloud_version_after_script_edit, saved means only that a newer cloud version followed "
-               "a script edit. The Studio receipt, writer, notes, instance edits and script contents are unverified. "
-               "Use saved with paths and version for SHA-256 proof of scripts only. "
-               "An unconfirmed answer may have saved: do not ask again, "
-               "check with saved. Without that tool macOS uses File > Save (via=file_menu) and Windows only reads "
-               "the saved version once (via=autosave, read_only=true), which writes nothing, never waits and takes "
-               "over no session: saved then means a version already follows the last script edit sent from here, "
-               "unverified that no such edit is on record (not a success), waiting_for_autosave that one is newer "
-               "or unsettled. A version that follows a script edit shows neither an instance edit nor the content "
-               "of a file: instance_edits_from_this_server names an instance edit that no saved version is shown "
-               "to hold, and paths prove script files. close saves the same way first when it has to. Without a "
-               "save tool it does not close a place with no script edit on record, and on Windows it can wait up "
-               "to 300 s for the autosave of a pending one. An open, resolve_save or close that takes more than "
-               f"{CALL_SECONDS} s goes on and answers state=running with a job_id; background=true answers so at once. "
-               "Poll action=wait with that job_id and the same place. wait is 0 to 50 seconds.",
+                                                               f"{CALL_SECONDS})"},
+                 "rebuild": {**B, "description": "false joins with the stale binary"}}),
+    "disconnect": (tool_disconnect, "Release this session's use of the shared Team Create observer. It stops only "
+                                    "when no other session uses it (force=true stops it for everyone, only when the "
+                                    "user asked).",
+                   {**PLACE, "force": {**B, "description": "stop it for every session"}}),
+    "studio": (tool_studio, "Open, save, check or close the place in Roblox Studio. Keep Play running during edits "
+                            "and checks, with studio_call on an explicit target. Get separate user approval for each "
+                            "action. close can save before quitting: get approval for both save and close. Never "
+                            "save or close during Play, never force a quit. open reuses a verified plugin and never "
+                            "stops an observer. save asks once for one version, through the live observer "
+                            "(via=team-create) or Studio's save tool (via=studio-mcp), and never publishes. "
+                            "receipt_confirmed=true with state=saved names the version. An unconfirmed answer may "
+                            "have saved: do not ask again, check with saved. resolve_save settles a Team Create save "
+                            "whose receipt was lost by reading the saved versions, and saves nothing. saved only "
+                            "reads. With paths or targets "
+                            "it proves by SHA-256 that a saved version holds those files or values (contained). "
+                            "Without them it compares times: script_edits is saved, pending, unsettled or none, and "
+                            "safe_to_close proves no saved place when it is unsettled or none, nor an instance edit "
+                            f"(instance_edits_from_this_server). An open, resolve_save or close over {CALL_SECONDS} s answers "
+                            "state=running with a job_id (background=true at once): poll action=wait with it and the "
+                            "same place. help topic=studio explains every answer.",
                {**PLACE, "action": {**S, "enum": ["open", "save", "resolve_save", "saved", "close", "wait"]}, "notes": S,
-                "background": {**B, "description": "open/close in background, then action=wait with job_id"},
+                "background": {**B, "description": "open/close: answer at once"},
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
                 "paths": {"type": "array", "items": S, "maxItems": MAX_SAVED_PATHS,
-                          "description": "saved: script files under studio/<place>/Files to compare with the saved version"},
+                          "description": "saved: script files under studio/<place>/Files"},
                 "targets": {**A, "minItems": 1, "maxItems": 32,
-                            "description": "saved only. Exact name segments from the root, class and one stored Bool "
-                                           "property or typed attribute per target. Float64 expects a safe integer. "
-                                           "Rows use zero-based index. contained is true, false or null (unverified).",
+                            "description": "saved: name segments from the root, class and one stored property or "
+                                           "typed attribute each",
                             "items": {**O, "additionalProperties": False, "required": ["path", "class", "type", "expected"],
                                       "oneOf": [{"required": ["property"]}, {"required": ["attribute"]}],
                                       "properties": {"path": {**A, "items": S, "minItems": 1, "maxItems": 32},
                                                      "class": S, "property": S, "attribute": S,
                                                      "type": {**S, "enum": ["Bool", "String", "Int32", "Float64"]},
                                                      "expected": {"oneOf": [B, S, {"type": "integer"}]}}}},
-                "version": {**N, "description": "saved with paths or targets: version to read (default: latest)"},
-                "sha256": {**S, "description": "saved with one path: expect this SHA-256 in place of the local file's"},
-                "reconnect": {**B, "description": "Only when separately requested with action=close. Rejoin Team Create "
-                              "after closed or verified not_open. Check the close result and reconnected separately."}}),
+                "version": {**N, "description": "saved: version to read (default: latest)"},
+                "sha256": {**S, "description": "saved with one path: expected SHA-256"},
+                "reconnect": {**B, "description": "only when separately requested with action=close: rejoin Team "
+                                                  "Create after closed or verified not_open. Check reconnected."}}),
     "search": (tool_search, "Search current script files (including unsent edits); observed=true searches the last "
                "place snapshot.", {"query": S, **PLACE, "limit": N, "observed": B}),
     "read_script": (tool_read_script, "Read a script range, or paths for a batch.",
-                    {**PLACE, **FILE, "start": N, "lines": N, "paths": READ_PATHS}),
+                    {**PLACE, **FILE, "start": N, "lines": N,
+                     "paths": {**A, "items": {}, "maxItems": 16,
+                               "description": "files, or {path, start, lines} each"}}),
     "read": (mcp_reads.batch, "Read up to 16 script ranges. Each path accepts start and lines.",
              {**PLACE, "paths": READ_PATHS}),
     "place_diff": (mcp_reads.place_diff, "Observed script events. Omit since to get a cursor, then pass it as since.",
                    {**PLACE, "since": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
-    "change": (tool_change, "Replace unique text in clean Edit-mode scripts after staged syntax checks. "
-               "sync must match auto_sync. save requires separate approval and confirm=true. Never publishes. "
-               "saved_content confirms only the script hashes at version. receipt_confirmed separately reports "
-               "a Studio or Team Create receipt. Team Create requires that exact version for proof. "
-               "An explicit refusal fails the request even if a saved copy already exists. "
-               "After any failure inspect delivery, rollback and saved content before retrying.",
+    "change": (tool_change, "Replace unique text in clean Edit-mode scripts after staged syntax checks. sync must "
+                            "match auto_sync. save requires separate approval and confirm=true. Never publishes. "
+                            "saved_content confirms only the script hashes at version, receipt_confirmed the "
+                            "receipt. After any failure inspect delivery, rollback and saved content before retrying.",
                {**PLACE, "edits": {**A, "minItems": 1, "maxItems": change.MAX_FILES, "items": {
                    **O, "required": ["path", "old", "new"], "additionalProperties": False,
                    "properties": {**FILE, "old": S, "new": S, "sha256": S}}},
                 "check": {**S, "enum": ["syntax"]}, "sync": B, "save": B, "publish": {"const": False},
                 "timeout": {**N, "minimum": 0, "maximum": 120}, **CONFIRM}),
-    "changes": (tool_changes, "Files not known to equal the place, each with its state: modified, place_ahead, "
-                "deleted_in_studio, unbased (differs and never sent), local_only (a new file: not in the place) or "
-                "unknown. inventory says whether the place is observed now (state current) and how old the last "
-                "observation is; when it is not current, studio_changed is unknown and nothing is proven in sync. An "
-                "empty list proves no file either: wait_synced with paths compares each one. More than 50 files come "
-                "with total and by_state, 200 at a time: pass next_offset as offset for the rest.",
+    "changes": (tool_changes, "Files not known to equal the place, with their state: modified, place_ahead, "
+                              "deleted_in_studio, unbased (differs and never sent), local_only (a new file: not in "
+                              "the place) or unknown. inventory says whether the place is observed now. An empty "
+                              "list proves no file either: wait_synced with paths compares each one. Long lists come "
+                              "200 at a time: pass next_offset as offset.",
                 {**PLACE, "offset": {**N, "minimum": 0}}),
-    "apply": (tool_apply, "Send one held or pending script file now and wait for confirmation (auto-sync normally does "
-              "this). force overwrites a place-side change and needs confirm. confirmed=false means the place was not "
-              "seen holding the source yet; state=busy with retry_after means the index was locked after queueing: "
-              "read the operation named in next and do not apply again. create=true makes the scripts that are only "
-              "files yet, up to 100 in paths, when the user wants them in the place: class from the ending of the file, "
-              "missing folders and parents first, each sent once. files answers each one: created (confirmed=true when "
-              "the place was seen holding the text), already_exists, refused (nothing was sent for it) or unknown "
-              "(read it back, never repeat). wait is then the time of the whole call (default 45).",
+    "apply": (tool_apply, "Send one held or pending script file now and wait (auto-sync normally does this). force "
+                          "overwrites a place-side change and needs confirm. confirmed=false: the place was not seen "
+                          "holding the source yet. state=busy: read the operation named in next, do not apply again. "
+                          "create=true makes scripts that are only files yet, up to 100 in paths, when the user "
+                          "wants them in the place: class from the ending of the file, parents first, each sent "
+                          "once. files answers each: created, already_exists, refused (nothing sent) or unknown "
+                          "(read it back, never repeat).",
               {**PLACE, **FILE, "paths": {**A, "items": S, "minItems": 1, "maxItems": 100,
                                           "description": "with create=true: the new script files"},
                "create": {**B, "description": "create scripts that exist only as files"},
                "wait": N, "force": B, **CONFIRM}),
-    "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase merges "
-             "place changes into the local file (keep=local|studio settles a conflict with one whole version; the other "
-             "stays in history; after keep=local call apply); resume retries a blocked file. checkout and resume "
-             "need the place connected and ready: while the sync is offline they are refused and nothing is held "
-             "(pause_sync works offline).",
+    "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase "
+                        "merges place changes into the local file (keep=local|studio settles a conflict with one "
+                        "whole version, the other stays in history; after keep=local call apply); resume retries a "
+                        "blocked file. checkout and resume need the place connected (pause_sync works offline).",
              {**PLACE, **FILE, "action": {**S, "enum": ["checkout", "release", "rebase", "resume"]},
               "keep": {**S, "enum": ["local", "studio"]}}),
-    "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are applied to the live place or "
-                    "rejected for a conflict. Saved several files? Pass them all in paths (one call waits for every file "
-                    "at once; do not call it once per file or in parallel); with neither path nor paths it takes every "
-                    "file that changes lists, and when that lists none it answers nothing_pending=true with "
-                    "all_synced=false, since no file was compared. "
-                    "During Play it returns at once with blocked_by=play (edits are sent after Play). "
-                    "check_syntax=true also compiles the files "
-                    "like loadstring and reports syntax errors (use it after larger edits). While the sync is offline "
-                    "it answers state=offline at once, whatever the timeout: the file is not in the place. offline_wait "
-                    "keeps the call waiting that many seconds for a sync that only dropped for a moment (status shows "
-                    "the observer live); it never reconnects or takes over anything. Only in_sync and applied mean "
-                    "the place has the file: in_sync when the bridge's copy of the observed place holds the same text "
-                    "(with its sha256 and the age of the inventory), applied when the place was seen holding the "
-                    "source that was sent. Neither says a saved version of the place holds it: studio action=saved does. "
-                    "What a save never sends is answered without waiting: local_only (a new file, never created by a "
-                    "save), unbased, deleted_in_studio, place_ahead and unknown (no inventory yet). Under an inventory "
-                    "that is not current these are what the bridge last saw, and the note says so. not_found, "
-                    "unverified (the place is not observed now, or the path was not seen in it), blocked (with the call "
-                    "that settles it in next; also an equal text whose script was replaced in the place), busy (the "
-                    "local index was locked and nothing was read: call again after retry_after), pending and offline "
-                    "do not mean the place has the file either, and all_synced is false with any of them. inventory "
-                    "(state, age_seconds) comes with every dated answer.",
+    "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are in the live place or "
+                                      "rejected for a conflict. Pass every saved file in paths, in one call. Without "
+                                      "paths it takes what changes lists (nothing_pending=true: no file was "
+                                      "compared). Only in_sync and applied mean the place has the file. all_synced "
+                                      "is false with any other state: pending, offline, busy (call again after "
+                                      "retry_after), blocked (next settles it), unverified, not_found, unknown, and "
+                                      "what a save never sends: local_only (a new file: apply create=true), unbased, "
+                                      "deleted_in_studio, place_ahead. A saved version is another question: studio "
+                                      "action=saved. During Play it returns at once with blocked_by=play: edits go "
+                                      "after Play. check_syntax=true also compiles the files. offline_wait waits for "
+                                      "a sync that dropped for a moment. It never reconnects or takes over anything.",
                     {**PLACE, **FILE, "paths": {"type": "array", "items": S,
-                                                "description": "several saved files, waited together"},
-                     "timeout": {**N, "description": "seconds to wait for the confirmation (default and most per call: "
-                                 f"{CALL_SECONDS})"},
-                     "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0,
-                                      "description": "seconds an offline sync may last before the call answers offline, "
-                                                     "within timeout (default 0: at once). Not used when the sync "
-                                                     "bridge is not running"},
+                                                "description": "every saved file"},
+                     "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
+                     "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0},
                      "check_syntax": B}),
-    "verify_sync": (tool_verify_sync, "Check that the local files match the place: compares every file in "
-                    "studio/<place>/Files with the last observed place source and lists differing files (with their sync "
-                    "state), local-only files, scripts without a local file, and ambiguous scripts (siblings with the same "
-                    "name, which never sync; ambiguous_groups names, ambiguous_scripts scripts in them) with a rename "
-                    "suggestion. Read-only; use it instead of comparing by hand.",
-                    {**PLACE, "limit": {**N, "description": "max paths per list (default 20)"}}),
-    "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the Play client, "
-                "forwarded by the StudioWorkflow plugin. Each call returns only lines new since your previous call "
-                "(since=0 reads everything kept); repeated lines come once with a count. Use it after execute_luau or "
-                "during a Play test instead of screenshots.",
+    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced, verify_sync and "
+                            "studio saved one by one: compiles the saved files, waits for them and proves that the "
+                            "place holds the same text. Give every changed file in paths (none: the whole place). "
+                            "verdict is in_place, syntax_error, pending, offline or not_in_place, ok is true only "
+                            "with that proof, and next is what to do. save=true needs the user's request and "
+                            "confirm=true: after in_place it saves once, never repeats it, and compares the saved "
+                            f"version by hash. Past {CALL_SECONDS} s it answers a job_id for studio action=wait.",
+               {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
+                "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
+                "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},
+                "save": {**B, "description": "also save the place to Roblox, once"},
+                "notes": {**S, "description": "save=true: version note, where the save takes one"}, **CONFIRM}),
+    "verify_sync": (tool_verify_sync, "Read-only check that the local files match the last observed place source. "
+                                      "in_sync, then the differing files with their sync state, local-only files, "
+                                      "scripts without a local file and ambiguous scripts (siblings with the same "
+                                      "name, which never sync). Use it instead of comparing by hand. full=true lists "
+                                      "every ambiguous group and explains each list.",
+                    {**PLACE, "limit": {**N, "description": "paths per list (default 20)"}, "full": B}),
+    "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the "
+                              "Play client. Each call returns only lines new since your previous call (since=0: "
+                              "everything kept), repeated lines once with a count. Use it after execute_luau or "
+                              "during a Play instead of screenshots.",
                 {**PLACE, "level": {"type": "array", "items": {**S, "enum": ["output", "info", "warning", "error"]},
-                                    "description": "only these levels (e.g. [\"error\", \"warning\"])"},
+                                    "description": 'e.g. ["error", "warning"]'},
                  "source": {**S, "enum": ["edit", "server", "client"]},
-                 "contains": {**S, "description": "case-insensitive text filter"},
-                 "since": {**N, "description": "seq cursor; default: where your last console call stopped"},
-                 "limit": {**N, "description": "max distinct lines (default 100, newest kept)"}}),
-    "check_syntax": (tool_check_syntax, "Syntax check: compiles every script file in studio/<place>/Files like "
-                     "loadstring(source) (nothing runs) and lists the files that do not compile, with line and message. "
-                     "Offline, no Studio needed. For one edited file prefer wait_synced with check_syntax=true.",
+                 "contains": {**S, "description": "text filter"},
+                 "since": {**N, "description": "seq cursor (default: your last call)"},
+                 "limit": {**N, "description": "distinct lines (default 100, newest kept)"}}),
+    "check_syntax": (tool_check_syntax, "Compiles the script files like loadstring, nothing runs, and lists the ones "
+                                        "that fail with line and message. Offline. At the end of a "
+                                        "task prefer finish, which does this first.",
                      {**PLACE, **FILE, "paths": {"type": "array", "items": S,
-                                                 "description": "only these files (default: every file)"},
-                      "limit": {**N, "description": "max errors listed (default 50)"}}),
+                                                 "description": "default: every file"},
+                      "limit": {**N, "description": "errors listed (default 50)"}}),
     "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, scan, get "
                    "properties, export a subtree as .rbxm, run a Luau script. Use instead of Lune to read a file. "
                    "RUN: code (or script, a .luau file) sees the file as place and game, with the Roblox API for reading "
@@ -5452,248 +5780,185 @@ TOOLS = {
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
     "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync.", {**PLACE, "paused": B, "reason": S}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
-    "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Same call with "
-                 "the place in the observer, open in Studio or closed: source says who answered (observer, studio, "
-                 "saved_version, last_export) and age_seconds how old that is.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N}),
+    "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Works "
+                                "with the place in the observer, open in Studio or closed: source says who answered "
+                                "(observer, studio, saved_version, last_export) and age_seconds how old that is. An "
+                                "item without path is its parent's path plus .name, one without children has none "
+                                "(full=true writes both).", {**PLACE, **PATH, "depth": N, "class": S, "limit": N, "full": B}),
     "get_instance": (tool_get_instance, "One instance: set properties (or the listed ones with defaults), attributes, "
-                     "tags, script file. Sources and age as in explorer.", {**PLACE, **PATH, "properties": {**A, "items": S}}),
-    "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
-                       "and age as in explorer.",
-                       {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N}),
-    "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators. It goes to the "
-                       "editor that has the place, the observer or an open Studio (source), once: an answer that does "
-                       "not come back is reported as unknown and never repeated. Values: numbers, "
-                       "strings, booleans, [x,y,z], [r,g,b] or \"#rrggbb\", UDim2 [xs,xo,ys,yo], enum item names, "
-                       "instance paths for refs; Name, Parent (path), Attributes {k: v|null}, Tags [..]. Edit script source through its file. "
-                       "The observer's answer tells its copy (local_ok) from the server: after a change ok is false "
-                       "and server_confirmed false, because Team Create acknowledges no instance change. "
-                       "delivery.status is the result: sent (all of it left), partial, failed or session_ended. Read the "
-                       "instance back and do not repeat the call (delivery.retry_safe false); warnings and "
-                       "not_replicated name what was not sent.",
-                       {**PLACE, **PATH, "properties": O}),
+                     "tags, script file. Sources and age as in explorer. Several: paths (up to 100) in place of path gives "
+                     "results in that order, each its instance or its error.",
+                     {**PLACE, **PATH, "paths": {**A, "items": S}, "properties": {**A, "items": S}}),
+    "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). properties "
+                       "adds those values to each match, Attributes and Tags too. Sources and age as in explorer.",
+                       {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N, "properties": {**A, "items": S}}),
+    "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators, once, in "
+                                            "the editor that has the place (source). Values: numbers, strings, "
+                                            'booleans, [x,y,z], [r,g,b] or "#rrggbb", UDim2 [xs,xo,ys,yo], enum item '
+                                            "names, instance paths for refs; Name, Parent (path), Attributes {k: "
+                                            "v|null}, Tags [..]. Edit script source through its file. "
+                                            "delivery.status is the result: sent, partial, failed or session_ended "
+                                            "(ok stays false, since Team Create acknowledges no instance change). "
+                                            "Read the instance back and do not repeat the call, even when the answer "
+                                            "is unknown. warnings and not_replicated name what was not sent. "
+                                            "Several: edits [{path, properties}], up to 100, made in that order. "
+                                            "properties beside edits is the default of each. results give each its "
+                                            "status: sent (applied_in_studio in Studio), partial, refused (the "
+                                            "others still go), unknown or not_sent (nothing leaves after an "
+                                            "unknown one).",
+                       {**PLACE, **PATH, "properties": O, "edits": EDITS}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
                         "files; for script files already saved use apply create=true). Same editors and answer as "
-                        "set_properties.",
-                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S}),
-    "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has the place "
-                        "(undo can restore it while the observer is connected, Ctrl+Z in Studio). confirm is needed every time, also for an instance this session created.",
-                        {**PLACE, **PATH, **CONFIRM}),
-    "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in the "
-                  "observer or, when Studio has the place, there (source studio, no undo here): returns output, error "
-                  "with line, and the return value. Changes replicate to collaborators (confirm; undo reverts); "
-                  "read_only=true runs on the observer's scratch copy. timeout s (default 10, max 15). "
-                  "A run that changed the place answers like set_properties (ok false, delivery, warnings): it is not "
-                  "split into batches and must not be repeated before reading the place back. scratch_confirmed=false "
-                  "means the observer did not confirm the scratch copy.",
+                        "set_properties. Several: edits [{parent, class, name, properties, source}], up to 100, parents "
+                        "first. parent, class and properties beside edits are the defaults.",
+                        {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S, "edits": EDITS}),
+    "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has "
+                                              "the place (undo restores it while the observer is connected, Ctrl+Z "
+                                              "in Studio). confirm is needed every time, also for an instance this "
+                                              "session created. Several: paths (up to 100), as they are before "
+                                              "the call, with one confirm and the results of set_properties.",
+                        {**PLACE, **PATH, "paths": {**A, "items": S}, **CONFIRM}),
+    "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in "
+                                  "the observer or, when Studio has the place, there (no undo here): output, error "
+                                  "with line and the return value. Changes replicate to collaborators, so they need "
+                                  "confirm, answer like set_properties and must not be repeated before reading the "
+                                  "place back. read_only=true runs on the observer's scratch copy "
+                                  "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
                   {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
-    "play_test": (tool_play_test, "Headless Play without Studio. Players share one DataModel by default. "
-                  'For separate server and client worlds use file (a disposable local fixture), replication '
-                  '({"mode":"isolated","clients":2}) and steps (run or numeric wait only). Only in a projects catalog, '
-                  'add place="project/alias" to route the launch and polls to the same workspace. Requires a compatible '
-                  "binary. No fallback to shared Play. Check replication counters, steps, errors and not_covered. "
-                  'Shared Play uses the live place (needs connect), source="saved" (no connect: works while Roblox '
-                  'Studio has the place open), source="last" or a local place file. '
-                  'local_scripts=true with source="saved" tests script edits Roblox has not saved yet (only scripts: '
-                  "instances and properties stay as that version has them; local_scripts in the report lists what "
-                  "changed). A list of paths instead of true leaves out other unsent edits. "
-                  "PLAIN RUN: plays seconds of game time at real speed, not counting the time the place takes to start "
-                  "(stopped says when a slow place used up the real time). probe (Luau returning a value) starts "
-                  "with the run and its return ENDS the run: to look at the game later, wait inside it (task.wait). "
-                  "Returns grouped problems, output, engine gaps (APIs not emulated) and the probe result. Isolated per "
-                  "run: local DataStores only, HTTP off unless allow_http (public internet only), never saves or "
-                  "publishes. profile keeps one player's local saves between runs (reset_profile wipes it; another user "
-                  "needs another profile). "
-                  'asset_auth="studio" checks saved assets with the local Studio account; without it private ones are '
-                  "refused, and asset_note, asset_access and hints say what was missing and what to do. Use asset_paths "
-                  "to prioritize a screen. Inspect asset_report, missing_visible and engine_gaps for rendering "
-                  "limitations. seed_from_real (with profile + user) first "
-                  "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
-                  "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
-                  "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
-                  'VISUAL: use file, source="saved" or source="live" with {"capture":true} steps for viewport PNGs in visual.captures. '
-                  '{"capture":{"focus":"Workspace.Map.Sign"}} alone skips Play unless perf is enabled. Set mode="play" for runtime targets. '
-                  'Use click_3d with the player camera and expect before the next capture. No window. Without captures the GPU stays off. '
-                  "Captures take one player (user to simulate one) without allow_http, profile or seeds. "
-                  'VIDEO: {"capture":{"video":true,"fps":60,"duration":21.6}} records 21.6 s of game time at 60 frames '
-                  "per second of game time (1296 PNGs) and joins them into an MP4. fps (0.1 to 60, the simulation "
-                  "clock) schedules when Play takes each frame. It is not the render speed: a slow render takes longer "
-                  "in real time and the MP4 still plays at fps. duration is seconds of game time; or give the frame "
-                  "count as the step's times, never both. One run records up to 1800 video frames and 30 s, while "
-                  "PNG-only captures stay at 100 a run, with video or not, and count in the 1800. The frames of a run "
-                  "add up to at most 1.5 billion pixels (27 s of 1280x720 "
-                  "at 60 fps), counted on the scaled viewport before a region is cropped. "
-                  "Without fps the step's every sets the cadence (fps = 1/every, 30 "
-                  "by default or 15 in preview). An fps and an every that disagree are refused with the numbers: no frame is repeated, "
-                  "dropped or interpolated. Video steps are adjacent, share one fps and take one device, mode play and "
-                  "no compare (a comparison is its own run, against frame 1 to 100 of its reference). With a video "
-                  "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default unless "
-                  "wait_assets adds a first-frame wait. steps_ok tells "
-                  "a failed step from an incomplete picture (render_incomplete). Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
-                  "by default) is how long this call waits, not a limit of the run. A render can outlast wait: poll "
-                  "the run_id, whose "
-                  "video.png_files counts the frames written so far. In a run that also takes ordinary PNGs that "
-                  "count includes them (it goes with video.requested_png_files) and video.video_png_files counts "
-                  "the video's own out of video.requested_frames. In the report, video.path names the MP4, with "
-                  "frames, fps and duration_seconds measured from the file, requested_fps, requested_frames, "
-                  "captured_frames, simulation_fps and render_fps; video.error says why there is none (the PNGs "
-                  "stay), and hints say when samples or assets were missing. A day later only the first "
-                  "and last frame of a finished video are left as PNGs: copy one that is still needed. A capture run answers "
-                  "short however many frames it has (first and last capture, captures_omitted, the folder and file "
-                  "pattern); log is the path of its whole report.json. "
-                  "SCRIPTED RUN (also used with perf enabled): acts as the player, stepped at 60 Hz faster than real time "
-                  "(the game's clocks follow). steps = actions in order, one per object, stopping at the first that "
-                  'fails: {"click": button text/name/path} {"prompt": ActionText/name} {"fire": remote, "args": [..]} '
-                  '{"key": "E", "hold": s} {"action": bound action} {"text": "..", "into": TextBox} '
-                  '{"wait": s | Luau condition} {"run": Luau}; options: times, every (s), expect (Luau condition), '
-                  "timeout (s), on, optional. A step waits for its target or condition up to timeout (default 5 s of "
-                  "game time) before it fails, optional or not: give a short timeout to a target that may not exist. "
-                  "seconds = game-time cap. "
-                  "real_seconds = real-time cap (default 45 s, or 600 s when a step records video; max 600). "
-                  "watch = {name: Luau} "
-                  "says what changed. Luau sees player, gui, character; here probe runs after the steps. "
-                  'until = Luau stop condition; speed = "max" or game seconds per real second (time.speed_achieved '
-                  "says what a heavy place really reached). "
-                  "device = phone|tablet|pc|laptop|console|WxH [portrait] or a list (one run each), with a GUI audit outside visual runs: "
-                  'cut off screen, text that does not fit, overlaps ({"layout": true} audits at a step). '
-                  'players = how many or which users; "as": 2 in a step acts as the second, Luau sees p1..pN. '
-                  "LONG RUNS: after wait s the call answers running + run_id while the run goes on; call "
-                  'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
-                  f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
-                  "answered while one waits. Keep every run_id: it is the only handle to that run. "
-                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, the steps "
-                  "that failed (why and similar names) or answered a value, watch from/to, errors (the game's own; "
-                  "assets_failed and http_off count assets that did not load and web calls refused), not_covered (what "
-                  'still needs Studio; each topic once per session); report="full" adds output and details. omitted names what a '
-                  'reply left out: its run_id with report="full" returns that without another Play. A report too large '
-                  "for one reply comes as truncated + run_id with the verdict, warnings and file paths, and "
-                  "report_offset pages the whole JSON.",
+    "play_test": (tool_play_test, 'Headless Play without Studio. WORLD: file (local place), source="saved" (last '
+                                  'saved to Roblox, works while Studio has the place open), "last" (last live export) '
+                                  "or live (default, needs connect). Isolated: local DataStores, HTTP off unless "
+                                  "allow_http, never saves or publishes. WITHOUT STEPS it plays seconds at real "
+                                  "speed; probe (Luau) starts with it and its return ENDS the run. WITH STEPS (or "
+                                  "mode, watch, until, device, players, perf) it acts as the player, faster than real "
+                                  "time, up to the first step that fails, then runs probe. One action per step: "
+                                  '{"click": button text/name/path} {"click_3d": Workspace path} {"prompt": '
+                                  'ActionText/name} {"fire": remote, "args": [..]} {"key": "E", "hold": s} {"action": '
+                                  'bound action} {"text": "..", "into": TextBox} {"wait": s | Luau condition} {"run": '
+                                  'Luau} {"layout": true} {"capture": ..}. Options: times, every (s), expect (Luau '
+                                  "condition), timeout (default 5 s, waited in full for a missing target), on, "
+                                  "optional, as. Luau sees player, gui, character, and p1..pN with players. PICTURES: "
+                                  '{"capture":true} or {"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to '
+                                  "100 a run, with one player and no allow_http, profile or seeds. "
+                                  '{"capture":{"video":true,"fps":60,"duration":21.6}} gives an MP4, up to 1800 '
+                                  "frames and 30 s a run. Private assets need asset_auth. replication: server and "
+                                  "client worlds of a disposable local fixture, with file and steps. After wait s it "
+                                  "answers running + run_id: call again with it, or with cancel=true. ANSWER: ok "
+                                  "(false when a step failed or the game kicked a player: kicked), steps (why), "
+                                  "watch, errors, assets_failed, http_off, engine_gaps, not_covered (what still needs "
+                                  "Studio). steps_ok tells a failed step from render_incomplete. help topic=play_test "
+                                  "has the rest: video, assets, replication, report.",
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
-                   "strict_apis": {**B, "default": False,
-                                   "description": "Require api_diagnostics in plain or scripted runs."},
+                   "strict_apis": {**B, "default": False},
                    "source": {**S, "enum": ["live", "saved", "last"],
-                              "description": "live (default, needs connect), saved (downloads the version last saved to "
-                                             "Roblox; needs the Open Cloud key), last (the last live export kept)"},
-                   "local_scripts": {"description": "true plays the local script files over the place's own scripts. A "
-                                                    "list plays only those files, as paths under "
-                                                    "studio/<place>/Files (file = needs place too)"},
-                   "seconds": {**N, "description": "Game seconds. Defaults to 10, or 300 with steps or until. "
-                                                   "Maximum 300 for plain runs and 3600 for scripted runs."},
+                              "description": "saved needs the Open Cloud key"},
+                   "local_scripts": {"description": "true plays unsent script edits, a list only those paths"},
+                   "seconds": {**N, "description": "game time: default 10 (max 300), scripted 300 (max 3600)"},
                    "probe": S, "probe_target": {**S, "enum": ["server", "client"]},
                    "allow_http": B, "profile": S, "reset_profile": B, "limit": N, "seed_from_real": B,
-                   "user": {**S, "description": "Roblox username or UserId to simulate (a negative ID is a local test "
-                                                "player). Nobody is signed in."},
+                   "user": {**S, "description": "name or UserId to simulate, never signed in"},
                    **ASSET_OPTIONS,
-                   "asset_auth": {**S, "enum": ["studio"],
-                                  "description": "New run only. Checks eligible saved IDs with local Studio access. "
-                                                 "The player stays signed out. Not with allow_http, "
-                                                 "seed or seed_from_real."},
+                   "asset_auth": {**S, "enum": ["studio"]},
                    "asset_account": {**S, "enum": ["studio"],
-                                     "description": "Another name for asset_auth. Give one of them. Two values that "
-                                                    "differ are refused."},
+                                     "description": "same as asset_auth"},
                    "seed": {"type": "array", "items": O,
-                            "description": 'entries to copy, e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]'},
+                            "description": 'e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]'},
                    "mode": {**S, "enum": ["edit", "play", "check"],
-                            "description": "check runs without rendering. Focus-only captures default to Edit."},
-                   "force": {**B, "description": "Bypass reuse of an unchanged Play result."},
-                   "steps": {"type": "array", "items": O, "description": 'With replication, use only run or numeric wait as described there. '
-                             'Shared Play actions include click (text, path or [x,y]), click_3d (Workspace path), '
-                             'capture: true or {focus, yaw, pitch, padding, from, at, hud, region:[x,y,w,h], element, scale, compare, '
-                             'video, fps, duration, preview, wait_assets}. Use file or source=saved or live. PNG-only steps take up to 100 frames a run. '
-                             'wait_assets is boolean (true allows 30 seconds) or seconds in (0,30]. For video, preview=true '
-                             'defaults to 15 fps and scale 0.5 while preserving explicit cadence and scale. '
-                             'capture.video=true with fps (0.1–60 per second of game time) and duration (game seconds, up to 30) '
-                             'or step times (frames, up to 1800) also writes an MP4; every must equal 1/fps or be left out. '
-                             'A run holds up to 1800 frames and 30 s of video in all, its PNG-only frames '
-                             '(still up to 100) included. Video steps are adjacent and take no compare. '
-                             'capture.compare requires run (visual.captures[].run '
-                             'matching run-[a-z0-9_]{8} in this workspace, distinct from polling run_id) '
-                             'and integer frame 1–100, in a run that records no video. Optional tolerance '
-                             '(integer 0–255) and max_changed_ratio (0–1) default to zero. Positive integer times advances '
-                             'the reference frame each time. No optional steps for comparisons. Match frame and time in Play. '
-                             'Assert outcomes with expect before capture.'},
-                   "watch": {"description": 'values to follow: {"trait": "player:GetAttribute(\'Trait\')"}'},
-                   "until": {**S, "description": "Luau condition that ends the run, e.g. workspace:GetAttribute('Wave') >= 5"},
-                   "speed": {"description": '"max" (default) or game seconds per real second (1 = real time)'},
-                   "real_seconds": {**N, "description": "scripted run: the most real time each run takes (default 45, also "
-                                                        "for PNG-only captures, or 600 when a step records video; max 600). "
-                                                        "Explicit wait_assets extends the PNG default up to that cap. "
-                                                        "Without it a run may add up to 90 s while its downloads advance. "
-                                                        "Poll by run_id if it outlasts wait."},
+                            "description": "focus-only captures default to edit"},
+                   "force": B,
+                   "steps": {"type": "array", "items": O, "description": "capture: true or {focus, yaw, pitch, "
+                                                                         "padding, from, at, hud, region:[x,y,w,h], "
+                                                                         "element, scale, compare, video, fps, "
+                                                                         "duration, preview, wait_assets}, with "
+                                                                         "times for more frames. capture.compare: "
+                                                                         "{run, frame, tolerance, "
+                                                                         "max_changed_ratio}, run being an earlier "
+                                                                         "visual.captures[].run, not its run_id"},
+                   "watch": {"description": "{\"trait\": \"player:GetAttribute('Trait')\"}"},
+                   "until": {**S, "description": "Luau condition"},
+                   "speed": {"description": '"max" (default) or game seconds per real second'},
+                   "real_seconds": {**N, "description": "real-time cap: default 45, 600 when a step records video "
+                                                        "(max 600)"},
                    "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
-                            "description": "seconds this call waits for the report before answering run_id (default 45, "
-                                                "for PNG and video runs alike; it does not limit the run, real_seconds "
-                                                "does; MCP clients drop a call after about 60)"},
-                   "run_id": {**S, "description": 'Use the exact ID to read or cancel a specific run. "last" selects the only '
-                                                  'pending or unread run in this workspace and session, shared or isolated, '
-                                                  'and is refused while several are pending. '
-                                                  'Isolated runs require project/alias in a multi-project catalog either way.'},
-                   "report_offset": {"type": "integer", "minimum": 0,
-                                     "description": "with run_id, fetch a large report from next_offset in characters"},
-                   "cancel": {**B, "description": "with run_id: stop that run"},
-                   "device": {"description": '"phone", "tablet", "pc", "laptop", "console", "800x600", "phone portrait", or a list'},
-                   "players": {"description": "how many players (2) or their usernames/UserIds, the first included"},
+                            "description": "seconds before answering run_id; not a limit of the run"},
+                   "run_id": {**S, "description": '"last": the only pending or unread run, refused while several are '
+                                                  "pending"},
+                   "report_offset": {"type": "integer", "minimum": 0},
+                   "cancel": B,
+                   "device": {"description": 'phone [portrait], tablet, pc, laptop, console, "800x600", or a list'},
+                   "players": {"description": "how many, or names/UserIds"},
                    "report": {**S, "enum": ["short", "full", "verdict"]},
-                   "on": {**S, "enum": ["server", "client"], "description": "where Luau conditions run (default server)"}}),
-    "seed_assets": (tool_seed_assets, "Prepare a place's assets for an authorized capture, without Play: no "
-                    "script runs, no player joins, no GPU, nothing is saved or published. It reads the assets the place "
-                    "file names with the access of the Studio account signed in on this computer and keeps them in this "
-                    'workspace\'s cache. Needs an explicit asset_auth="studio" and one source: file, a place file inside '
-                    'this workspace, or source="saved", the version last saved to Roblox (needs the Open Cloud key). '
-                    "Use asset_paths to prioritize a screen. asset_report shows budgets and failures. Use ids or "
-                    "from_run to select a subset. Each selected asset still requires scope membership and "
-                    "current permission. Takes no player, steps or scripts. Reply: ok (false when some assets stayed out), "
-                    "asset_access (total, authorized, failed, and per reason such as http_403 a count with up to 8 "
-                    "sample IDs; truncated when there are more), asset_scope (time_limit and byte_limit counts), "
-                    "asset_note and hints saying what to do. Then run "
-                    'play_test on the same file or source with asset_auth="studio": the preparation gives a guest run '
-                    "no access. Waits up to wait s, then answers running + run_id: call again with that run_id (and the "
-                    "same place) for the report, or with cancel=true.",
-                    {**PLACE, "file": {**S, "description": "place file inside this workspace, relative to it or absolute"},
-                     "source": {**S, "enum": ["saved"], "description": "the version last saved to Roblox"},
-                     "asset_auth": {**S, "enum": ["studio"], "description": "Required: this or asset_account."},
-                     "asset_account": {**S, "enum": ["studio"], "description": "Another name for asset_auth. Give one of them."},
+                   "on": {**S, "enum": ["server", "client"],
+                          "description": "where Luau conditions run (default server)"}}),
+    "seed_assets": (tool_seed_assets, "Prepare a place's assets for an authorized capture, without Play, scripts, "
+                                      "GPU or save: reads what the place names with the access of the Studio account "
+                                      "signed in here, into this workspace's cache. Needs an explicit "
+                                      'asset_auth="studio" and one source: file, or source="saved" (needs the Open '
+                                      "Cloud key). asset_paths puts a screen first, ids or from_run select a subset. "
+                                      "Answer: ok (false when some stayed out), asset_access (authorized, failed by "
+                                      "reason), asset_scope, asset_note, hints. Then run play_test on the same "
+                                      'source with asset_auth="studio": the preparation gives a guest run no access. '
+                                      "After wait s it answers running + run_id: call again with it, or with "
+                                      "cancel=true.",
+                    {**PLACE, "file": {**S, "description": "inside this workspace"},
+                     "source": {**S, "enum": ["saved"]},
+                     "asset_auth": {**S, "enum": ["studio"]},
+                     "asset_account": {**S, "enum": ["studio"], "description": "another name for asset_auth"},
                      **ASSET_OPTIONS,
                      "asset_cache": {**ASSET_OPTIONS["asset_cache"], "enum": ["use", "refresh"]},
                      "ids": {**A, "minItems": 1, "maxItems": play_assets.MAX_ASSETS,
                              "items": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ID},
-                             "description": "Positive asset IDs in the authorized scope. Omit from_run."},
+                             "description": "asset IDs in the authorized scope, without from_run"},
                      "from_run": {**S, "pattern": "^run-[a-f0-9]{24}$",
-                                  "description": "Exact local asset_failure_run. Retry recoverable failures only. "
-                                                 "Omit ids. Rechecks the source, selection and Studio access."},
+                                  "description": "asset_failure_run whose recoverable failures to retry, without ids"},
                      "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
-                              "description": "seconds this call waits for the report before answering run_id (default 45)"},
-                     "run_id": {**S, "description": "the ID a seed_assets call answered: read its report or cancel it"},
-                     "cancel": {**B, "description": "with run_id: stop that preparation"}}),
-    "undo": (tool_undo, "Undo or redo this session's set_properties/create_instance/delete_instance/live_luau calls (one step per call; "
-             "skips what a collaborator changed since); history shows the next labels.",
-             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}}),
-    "studio_tools": (tool_studio_tools, "List live Studio MCP tools. Use names_only=true or tool for its full schema.",
-                     {**PLACE, "names_only": B, "tool": S}),
-    "studio_call": (tool_studio_call, "Call one advertised Studio tool. Check list_roblox_studios and get_studio_state. "
-                    "Pin arguments.studio_id during Play, for ambiguous sessions, local files and the start page (list_place/open_place). "
-                    "Keep Play running while editing or verifying. Explicitly choose "
-                    "arguments.datamodel_type on tools that support it. multi_edit uses Edit and survives Stop without "
-                    "guaranteed hot reload. execute_luau accepts available Edit (default outside Play), Server or Client "
-                    "(temporary). Verify effects with a separate read on the same studio_id and target. Use search_game_tree "
-                    "with that target only when advertised. freshRequire(moduleScript) bypasses that module's cache. Never save or close during Play. "
-                    "Opening, closing, saving, starting/stopping Play, plugin actions and permission changes each need "
-                    "separate user approval and confirm=true. "
-                    "Re-list sessions after transitions. Never replay an unconfirmed action.",
+                              "description": "seconds to wait before answering run_id"},
+                     "run_id": {**S},
+                     "cancel": B}),
+    "undo": (tool_undo, "Undo or redo instance and live_luau edits in the observer, whose one history every agent and session "
+                        "of the place shares. id (undo_id or undo.id in the answer of an edit) takes all steps of that call, "
+                        "or its newest steps, and stops at another one's: name it when several agents use this connection. "
+                        "Without id: the last edit of this connection, refused when another step is on top. label takes the "
+                        "step on top that history shows, whoever made it. Skips what a collaborator changed since.",
+             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "id": S, "steps": N, "label": S}),
+    "studio_tools": (tool_studio_tools, "List live Studio MCP tools: names_only=true for the names, tool for the "
+                                        "fields of one (full=true: its schema as Studio sends it).",
+                     {**PLACE, "names_only": B, "tool": S, "full": B}),
+    "studio_call": (tool_studio_call, "Call one advertised Studio tool. Check list_roblox_studios and "
+                                      "get_studio_state. Pin arguments.studio_id during Play, for ambiguous "
+                                      "sessions, local files and the start page (list_place/open_place), and "
+                                      "explicitly choose arguments.datamodel_type where supported: Edit (default "
+                                      "outside Play), Server or Client (temporary). Keep Play running while editing "
+                                      "or verifying. Verify effects with a separate read on the same studio_id and "
+                                      "target. multi_edit uses Edit, without guaranteed hot reload; "
+                                      "freshRequire(moduleScript) in execute_luau bypasses that module's cache. "
+                                      "Never save or close during Play. Opening, closing, saving, starting/stopping "
+                                      "Play, plugin actions and permission changes each need separate user approval "
+                                      "and confirm=true. Re-list sessions after transitions. Never replay an "
+                                      "unconfirmed action.",
                     {**PLACE, "tool": S, "arguments": O, **CONFIRM,
-                     "template": {**B, "description": "open_place with a template ID from the last list_place template page"},
-                     "local_file": {**S, "description": "absolute workspace file path for an already open local Studio"}}),
+                     "template": {**B, "description": "open_place with an ID from the last template page"},
+                     "local_file": {**S, "description": "absolute path of a local file already open in Studio"}}),
     "cloud_luau": (tool_cloud_luau, "Run Luau on a Roblox cloud server against the saved place (no Studio; DataModel "
-                   "changes are not saved; DataStores work). Returns return values and logs. task polls a running task.",
-                   {**PLACE, "script": S, "file": S, "version": N, "timeout": N, "wait": N, "task": S}),
+                   "changes are not saved; the DataStores are the real ones, so a script needs confirm). Returns return "
+                   "values and logs. One that still runs answers its task: call again with task, never with the script.",
+                   {**PLACE, "script": S, "file": S, "version": N, "timeout": N,
+                    "wait": {**N, "description": "seconds before answering with task (default and most: 45)"}, "task": S,
+                    **CONFIRM}),
     "game_passes": (monetization("game-passes"), "Game passes via Open Cloud: list, get, create, update (name, "
-                    "description, price, isForSale, image file).",
+                                                 "description, price, isForSale, image file). create and update need "
+                                                 "confirm. list answers ID, name, "
+                                                 "price, icon and sale state; get or full=true everything.",
                     {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                      "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "isTrialEnabled": B,
-                     "image": S, "for_sale": B, "page_token": S}),
-    "developer_products": (monetization("developer-products"), "Developer products via Open Cloud: list, get, create, update.",
+                     "image": S, "for_sale": B, "page_token": S, "full": B, **CONFIRM}),
+    "developer_products": (monetization("developer-products"), "Developer products via Open Cloud: list, get, "
+                                                               "create, update (these two need confirm). list "
+                                                               "answers ID, name, price and "
+                                                               "sale state; get or full=true everything.",
                            {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                             "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "image": S,
-                            "for_sale": B, "page_token": S}),
+                            "for_sale": B, "page_token": S, "full": B, **CONFIRM}),
     "datastore": (tool_datastore, "Standard data stores: list_stores, list (keys), get; set, increment and delete change "
                   "live data and need confirm.",
                   {**PLACE, "action": {**S, "enum": ["list_stores", "list", "get", "set", "increment", "delete"]},
@@ -5705,7 +5970,7 @@ TOOLS = {
                    {**PLACE, "action": {**S, "enum": ["info", "update_place", "restart_servers", "publish", "publish_history", "key_check"]},
                     "displayName": S, "description": S, "serverSize": N, "bleed_minutes": N, "from": S,
                     "only": {**A, "items": S}, **CONFIRM}),
-    "badges": (tool_badges, "Badges: create (may spend Robux; confirm) or update (name, description, enabled).",
+    "badges": (tool_badges, "Badges: create (may spend Robux) or update (name, description, enabled). Both need confirm.",
                {**PLACE, "action": {**S, "enum": ["create", "update"]}, "id": S, "name": S, "description": S,
                 "enabled": B, "image": S, "expected_cost": N, **CONFIRM}),
     "bans": (tool_bans, "Experience bans: list, get, ban, unban (ban/unban need confirm).",
@@ -5714,6 +5979,8 @@ TOOLS = {
     "packages": (tool_packages, "Packages with scripts: list, or publish a version (preview without confirm; offline "
                  "builds it without Studio).", {**PLACE, "action": {**S, "enum": ["list", "publish"]}, "package": S,
                                                     "offline": B, **CONFIRM}),
+    "help": (tool_help, "The whole text and fields of a tool (topic=play_test) or a guide (topic=pages/save). The "
+                        "descriptions here are the short form. Without topic: the index.", {"topic": S}),
 }
 
 
@@ -5744,28 +6011,26 @@ def render(value):
     return text
 
 
-INSTRUCTIONS = ("Load deferred tools in one ToolSearch with every name the task needs. In a Roblox game folder call "
-                "status first and check that its place_id is the game you were asked about. Outside one, call setup "
-                "with the place_id only if the game has no studio-workflow.json yet. In a running Studio playtest "
-                "keep Play running, leave Files/ untouched and use studio_call with arguments.studio_id and "
-                "arguments.datamodel_type. Do not stop Play, save, close or reconnect as part of an edit or check. "
-                "Get separate user approval for each action and target. Otherwise edit local .luau files under "
-                "studio/<place>/Files with normal file tools, then call wait_synced once with every saved path "
-                "(paths). A new file creates no script: when the user wants it in the place, call apply once with "
-                "create=true and paths. studio/<place>/Source is a read-only mirror: never edit it and leave it out "
-                "of searches. explorer, get_instance and find_instances answer with the place in the observer, in "
-                "Studio or closed: read source and age_seconds. set_properties, create_instance, delete_instance and "
-                "live_luau go once to the editor that has the place: never repeat one whose result is unknown. A "
-                "refusal names its reason and Next: follow it instead of repeating the call. play_test runs a "
-                "headless Play without Studio (source=\"saved\" when Studio has the place open: never take_over a "
-                "Studio the user works in). Put every check and camera angle in the steps of one run, and run again "
-                "only after the game changed or a check failed. Open Studio only when authorized for work that "
-                "requires it. verify_sync checks that files and place match. Never pass confirm=true unless the user "
-                "asked for that action. Keep wait and timeout at 50 s or less: clients drop a call after about 60. "
-                "The client prefixes these names (mcp__plugin_studioworkflow_studioworkflow__<tool> or "
-                "mcp__studioworkflow_connector__<tool>). Do not register the server again. A StudioWorkflow command "
-                "named in CLAUDE.md or AGENTS.md comes first. On \"session expired\" use the other prefix, or the CLI "
-                "with --root GAME_FOLDER.")
+INSTRUCTIONS = ("Load deferred tools in one ToolSearch. In a Roblox game folder call status once: its place_id must be "
+                "the game you were asked about. Without studio-workflow.json call setup with the place_id. Scripts: "
+                "edit .luau files under studio/<place>/Files, then call finish once with all paths (save=true, "
+                "confirm=true if asked). in_place is delivered: no verify_sync or saved after it. A new file creates "
+                "no script: apply once with create=true and paths. studio/<place>/Source is a read-only mirror: leave "
+                "it out of searches. explorer, get_instance and find_instances answer in any state: read source and "
+                "age_seconds. Never repeat a write whose result is unknown: read the target. A refusal gives a reason "
+                "and Next: follow it, do not repeat the call. play_test runs the game without Studio (source=\"saved\" "
+                "when Studio has the place open: never take_over a Studio the user works in). Put every check in the "
+                "steps of one run; rerun only after a change. In a Studio playtest keep Play running, leave Files/ "
+                "alone, use studio_call with arguments.studio_id and arguments.datamodel_type, and never stop Play, "
+                "save, close or reconnect. Get separate user approval to open Studio, connect, save or start a Play; "
+                "it then counts for this work and place. Ask each time, for the exact target, to delete, overwrite "
+                "with force, publish, restart servers, ban, message, change player data, prices, passes or badges, run "
+                "cloud code, spend Robux, take over, close Studio or stop a Play. confirm=true only for what was "
+                "approved. A subagent returns path and state of its files and does not save unless told to. Keep wait "
+                "and timeout up to 50 s. Names have a prefix (mcp__plugin_studioworkflow_studioworkflow__ or "
+                "mcp__studioworkflow_connector__). Do not register the server again. A StudioWorkflow command named in "
+                "CLAUDE.md or AGENTS.md comes first. On \"session expired\" use the other prefix or the CLI with "
+                "--root GAME_FOLDER.")
 
 
 def handle(game, message):
@@ -5786,14 +6051,16 @@ def handle(game, message):
         if name not in TOOLS and name not in mcp_tools.SHORT:
             raise LookupError(f"Unknown tool {name}")
         try:
-            name, arguments = mcp_tools.resolve(name, arguments)
-            value = mcp_tools.help_text(TOOLS, arguments) if name == "help" else call_tool(game, name, arguments)
+            name, arguments = mcp_tools.chosen(TOOLS, name, arguments)
+            value = (tool_help(game, arguments) if name == "help" else
+                     mcp_brief.shorten(name, arguments, call_tool(game, name, arguments)))
             if isinstance(value, studio_session.Capture):
                 if value.image:
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
                 value = {"note": "Image omitted. Expected one PNG or JPEG up to 512 KiB.", "details": value.details}
             if (isinstance(value, dict) and value.get("ok") is False and
-                    (name == "studio" and value.get("via") == observer_save.VIA or
+                    (value.get("code") == mcp_route.UNKNOWN_DETAILS["code"] and ("results" in value or name == "undo") or
+                     name == "studio" and value.get("via") == observer_save.VIA or
                      name == "change" and value.get("save_via") == observer_save.VIA)):
                 return {"content": [{"type": "text", "text": render(value)}], "isError": True}
             return {"content": [{"type": "text", "text": render(value)}]}
@@ -5845,38 +6112,6 @@ def find_target(start: Path):
     return Unconfigured(start)
 
 
-def workspace_memory_file() -> Path:
-    if os.environ.get("STUDIOWORKFLOW_WORKSPACE_MEMORY"):
-        return Path(os.environ["STUDIOWORKFLOW_WORKSPACE_MEMORY"])
-    from .installation import user_home
-    return user_home() / ".studioworkflow" / "workspaces.json"
-
-
-def workspace_memory():
-    """{folder: game folder}, as setup linked them."""
-    try:
-        known = json.loads(workspace_memory_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return known if isinstance(known, dict) else {}
-
-
-def remembered_workspace(start: Path):
-    """Lets a restarted server started from a non-game folder (a hub) find the game that setup bound to it."""
-    folder = workspace_memory().get(str(start))
-    return Path(folder) if folder and (Path(folder) / "studio-workflow.json").is_file() else None
-
-
-def remember_workspace(start: Path, folder: Path):
-    memory, known = workspace_memory_file(), workspace_memory()
-    known[str(start)] = str(folder)
-    try:
-        memory.parent.mkdir(parents=True, exist_ok=True)
-        memory.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass  # setup still works for this session
-
-
 def no_workspace(start):
     """The refusal in a folder that is no game: the games this computer knows, and the command that links one to it."""
     from .diagnostics import command
@@ -5922,10 +6157,10 @@ class Unconfigured:
 
 
 class Call:
-    __slots__ = ("id", "stop", "abandoned", "turn", "waiting")
+    __slots__ = ("id", "stop", "abandoned", "turn", "waiting", "began")
 
     def __init__(self, request_id, turn):
-        self.id, self.turn = request_id, turn
+        self.id, self.turn, self.began = request_id, turn, time.monotonic()
         self.stop = None
         self.abandoned = self.waiting = False
 
@@ -6160,19 +6395,20 @@ def answer_requests(game, inbox, send):
         message = inbox.get()
         if message is None:
             break
-        message = mcp_tools.canonical(message)
+        # The older names only say what order it keeps. The call runs as it was asked: handle refuses its unused fields.
+        asked, message = message, mcp_tools.canonical(message)
         if message.get("method") != "tools/call" or mcp_tools.is_help(message):
-            respond(game, message, send)
+            respond(game, asked, send)
             continue
         if isinstance(game, Unconfigured) and game.resolved is None:
             load_tool_modules()
-            respond(game, message, send)
+            respond(game, asked, send)
             continue
         ticket = lanes.admit(call_plan(game, message))
         try:
-            threading.Thread(target=run, args=(message, ticket), name="tool call", daemon=True).start()
+            threading.Thread(target=run, args=(asked, ticket), name="tool call", daemon=True).start()
         except RuntimeError:  # no thread to spare
-            run(message, ticket)
+            run(asked, ticket)
         if ticket.free and waits_for_play(message):
             # A launch or a poll keeps its place in line until it answers or starts to wait for its report.
             ticket.done.wait()

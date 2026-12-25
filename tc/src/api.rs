@@ -413,7 +413,8 @@ fn resolve(session: &Session, path: &Value) -> Result<Ref, String> {
     let segments: Vec<String> = match path {
         Value::Null => Vec::new(),
         Value::String(s) => {
-            let s = s.trim().trim_start_matches("game").trim_start_matches('.');
+            let s = s.trim();
+            let s = if s == "game" { "" } else { s.strip_prefix("game.").unwrap_or(s) };
             if s.is_empty() { Vec::new() } else { s.split('.').map(str::to_string).collect() }
         }
         Value::Array(items) => items.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect(),
@@ -431,6 +432,15 @@ fn resolve(session: &Session, path: &Value) -> Result<Ref, String> {
         })?;
     }
     Ok(current)
+}
+
+/// What an edit changes or points at. An empty path is the whole place, and no edit means that.
+fn one(session: &Session, path: &Value, what: &str) -> Result<Ref, String> {
+    let found = resolve(session, path)?;
+    if found == session.doc.root() {
+        return Err(format!("{what} must name one instance, such as Workspace.Map.Door"));
+    }
+    Ok(found)
 }
 
 fn class(session: &Session, r: Ref) -> String {
@@ -573,6 +583,9 @@ fn from_json(session: &Session, r: Ref, property: &str, value: &Value) -> Result
                 _ => CFrame { position: Vector3 { x: 0.0, y: 0.0, z: 0.0 }, orientation: identity() },
             };
             match value {
+                Value::Object(map) if map.is_empty() || map.keys().any(|key| key != "position" && key != "rotation") => {
+                    return Err(fail("{position: [x,y,z], rotation: [[3],[3],[3]]}, one of them or both"));
+                }
                 Value::Object(map) => {
                     let position = map.get("position").map(|p| numbers(p, 3)).transpose()?.map(|n| vector3(&n)).unwrap_or(current.position);
                     let orientation = match map.get("rotation") {
@@ -595,7 +608,7 @@ fn from_json(session: &Session, r: Ref, property: &str, value: &Value) -> Result
         }
         VariantType::Ref => match value {
             Value::Null => Variant::Ref(Ref::none()),
-            other => Variant::Ref(resolve(session, other)?),
+            other => Variant::Ref(one(session, other, property)?),
         },
         VariantType::ContentId => Variant::ContentId(ContentId::from(value.as_str().ok_or_else(|| fail("a string"))?)),
         VariantType::Content => Variant::Content(Content::from(value.as_str().ok_or_else(|| fail("a string"))?)),
@@ -837,7 +850,7 @@ fn apply_properties(session: &mut Session, r: Ref, properties: &Map<String, Valu
         match name.as_str() {
             "Name" => new_name = Some(value.as_str().ok_or("Name must be a string")?.to_string()),
             "Parent" => {
-                let parent = resolve(session, value)?;
+                let parent = one(session, value, "Parent")?;
                 if parent == r || session.doc.descendants(r).contains(&parent) {
                     return Err("cannot parent an instance to itself or a descendant".into());
                 }
@@ -896,7 +909,7 @@ fn report_ignored(result: &mut Value, ignored: Vec<String>) {
 }
 
 fn set(session: &mut Session, body: &Value) -> Result<Value, String> {
-    let r = resolve(session, &body["path"])?;
+    let r = one(session, &body["path"], "path")?;
     let properties = body["properties"].as_object().ok_or("properties must be an object")?;
     if protected(session, r) && (properties.contains_key("Parent") || properties.contains_key("Name")) {
         return Err("services cannot be renamed or moved".into());
@@ -1074,7 +1087,7 @@ fn export(session: &Session, body: &Value) -> Result<Value, String> {
 }
 
 fn delete(session: &mut Session, body: &Value) -> Result<Value, String> {
-    let r = resolve(session, &body["path"])?;
+    let r = one(session, &body["path"], "path")?;
     if protected(session, r) {
         return Err("services cannot be deleted".into());
     }

@@ -114,11 +114,11 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `state` | How to interpret the result |
 | --- | --- |
 | `saved` | Require `receipt_confirmed: true` and a positive integer `version`. Use that exact version for [script verification](workflow.md#verify-a-saved-script) and [supported fields](workflow.md#verify-saved-properties-and-attributes). |
-| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. |
+| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. With `file_held` a hold keeps a file, also one that equals the place: `held` names the files and `action` the call that ends the hold. With `sync_paused` the sync of the place is paused. |
 | `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
-The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which a settled save lifts. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which `resolve_save` lifts once the save is settled. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 
@@ -157,7 +157,7 @@ After a lost reply, a pending recorded script edit can trigger up to 18 seconds 
 
 Keep the session open in either case. With read permission, inspect the version and [compare the selected script hashes](workflow.md#verify-a-saved-script). Check instance edits separately. Matching hashes establish the script contents at that version. They cannot confirm the receipt or lift the [close block](#close-after-verification).
 
-An ambiguous window, unreadable state or failed save cannot trigger a fallback. If a verified session lacks `save_place`, Windows can check Team Create autosave. On macOS, `via: "file_menu"` uses **File > Save to Roblox** and watches for a newer cloud version for up to 90 seconds. A missing StudioMCP launcher allows only a read-only check on Windows and requires user action on macOS.
+An ambiguous window, unreadable state or failed save cannot trigger a fallback. If a verified session lacks `save_place`, Windows can check Team Create autosave. On macOS, `via: "file_menu"` uses **File > Save to Roblox** and watches for a newer cloud version for up to 90 seconds. That version can be an autosave, so MCP adds `receipt_confirmed: false` and `next`: compare its content before you report a save. An MCP call that waits longer than 50 seconds answers `running` with a `job_id` for action `wait`, and the save is not asked again. A missing StudioMCP launcher allows only a read-only check on Windows and requires user action on macOS.
 
 ### Interpret the Windows autosave fallback
 
@@ -214,7 +214,7 @@ Open Cloud publishes the entire saved source place. The observer covers scripts 
 studioworkflow servers-restart --place lobby [--place arena] [--bleed-minutes N] [--all-versions]
 ```
 
-This is a dry run. Add `--confirm` only for an explicitly authorized restart of those places. The key needs `universe:write`.
+This is a dry run. Add `--confirm` only for an explicitly authorized restart of those places. `--bleed-minutes` takes 1 to 60. Without it, or with 0, the players are disconnected at once. The key needs `universe:write`.
 
 ## Shared packages
 

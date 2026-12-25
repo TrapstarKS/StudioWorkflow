@@ -1104,6 +1104,42 @@ mod observer {
     }
 
     #[test]
+    fn no_edit_means_the_whole_place() {
+        let mut model = live("whole-place", vec![]);
+        let end = Instant::now() + Duration::from_secs(55);
+        let mut ask = |body: Value| crate::api::handle(&mut model.session, false, &body, end);
+        for (class, name) in [("Part", "Door"), ("ObjectValue", "Link"), ("Folder", "gameplay")] {
+            ask(json!({"op":"create","class":class,"parent":"Workspace","name":name})).unwrap();
+        }
+        for path in [Value::Null, json!(""), json!(" "), json!("game"), json!("game."), json!([])] {
+            for body in [
+                json!({"op":"set","path":path,"properties":{"Attributes":{"Wave":5}}}),
+                json!({"op":"delete","path":path}),
+                json!({"op":"set","path":"Workspace.Door","properties":{"Parent":path}}),
+            ] {
+                assert!(ask(body.clone()).is_err(), "{body}");
+            }
+            if !path.is_null() {
+                assert!(ask(json!({"op":"set","path":"Workspace.Link","properties":{"Value":path}})).is_err(), "{path}");
+            }
+        }
+        for value in [json!({}), json!({"x":1,"y":2,"z":3}), json!({"Position":[1,2,3]})] {
+            assert!(ask(json!({"op":"set","path":"Workspace.Door","properties":{"CFrame":value}})).is_err(), "{value}");
+        }
+        for (path, properties) in [
+            ("game.Workspace.Door", json!({"CFrame":{"position":[1,2,3]}})),
+            ("Workspace.Link", json!({"Value":"Workspace.Door"})),
+            ("Workspace.Link", json!({"Value":null})),
+            ("Workspace.Door", json!({"Parent":"Workspace.gameplay"})),
+        ] {
+            let done = ask(json!({"op":"set","path":path,"properties":properties})).unwrap();
+            assert_eq!(done["local_ok"], true, "{done}");
+        }
+        // The name of a child of game that begins with these letters is not cut.
+        assert!(ask(json!({"op":"get","path":"gameplay"})).unwrap_err().contains("gameplay"));
+    }
+
+    #[test]
     fn observer_does_not_report_local_create_set_or_luau_as_server_success() {
         let mut model = live("delivery", vec![]);
         let end = Instant::now() + Duration::from_secs(55);
@@ -1490,6 +1526,7 @@ mod observer {
             scanned_version: None,
             last_heartbeat: Instant::now(),
             whole_heartbeat: Instant::now(),
+            call: Default::default(),
             pause_until: None,
             read_only: false,
             api_writable: false,
@@ -2374,6 +2411,57 @@ mod observer {
         bridge.answers.lock().unwrap().push(("/heartbeat".into(), 0, paused.to_string()));
         let _ = observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves);
         assert_eq!(rx.try_recv().unwrap().1["code"], "sync_pending");
+    }
+
+    #[test]
+    fn a_queued_write_brings_the_next_heartbeat_forward() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("call", &bridge);
+        std::fs::create_dir_all(&*live.root).unwrap();
+        observer.call.file = live.root.join("tc-test.call");
+        assert!(!observer.call.due(), "no write was ever queued");
+        std::fs::write(&observer.call.file, "").unwrap();
+        assert!(observer.call.due());
+        assert!(!observer.call.due(), "one touch is one heartbeat");
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        let stop = live.root.join("stop");
+        for brought in [true, true, false] {
+            assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+            assert_eq!(observer.call.due(), brought, "asks again until a heartbeat brings nothing");
+        }
+        let later = std::time::SystemTime::now() + Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&observer.call.file).unwrap().set_modified(later).unwrap();
+        assert!(observer.call.due());
+    }
+
+    #[test]
+    fn a_queue_of_writes_does_not_wait_a_second_for_each() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("queue", &bridge);
+        let identity = observer.sent[MAIN].1["instance_id"].clone();
+        bridge.operations.lock().unwrap().extend((2..8).map(|step| json!({ "id": format!("more-{step}"), "instance_id": identity,
+            "path": MAIN, "baseline": format!("print({step})"), "source": format!("print({})", step + 1) })));
+        std::fs::create_dir_all(&*live.root).unwrap();
+        let (mut status, stop) = (crate::Status::new(&live.root, "test", 20, false), live.root.join("stop"));
+        let (requests, started) = (bridge.requests.clone(), Instant::now());
+        let results = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut results = Vec::new();
+                while results.len() < 8 && started.elapsed() < Duration::from_secs(40) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let taken = std::mem::take(&mut *requests.lock().unwrap());
+                    results.extend(taken.into_iter().filter(|(endpoint, ..)| endpoint == "/operation/result"));
+                }
+                std::fs::write(&stop, "").unwrap();
+                results
+            });
+            crate::run(&mut live.session, &mut observer, &mut status, &stop, None, &mut crate::save::Saves::default());
+            watcher.join().unwrap()
+        });
+        assert_eq!(results.len(), 8);
+        assert!(results.iter().all(|(_, _, result)| result["outcome"] == "applied"), "{results:?}");
+        assert!(started.elapsed() < Duration::from_secs(6), "a heartbeat a second would take 8 s");
+        assert_eq!(observer.sent[MAIN].0, "print(8)");
     }
 
     // The bridge takes the heartbeat and hands a write out, and the answer is lost. It answers the

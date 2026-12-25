@@ -54,8 +54,14 @@ def schema(tool):
 def validate(tool, args):
     """Check routing, required fields and simple constraints. Studio validates the full schema."""
     props, required = schema(tool)
-    if any(key not in args for key in required) or args.keys() - props.keys():
-        raise ValueError(f"Check the current arguments with studio_tools(tool={tool['name']!r}).")
+    missing = sorted(key for key in required if key not in args)
+    unknown = sorted(args.keys() - props.keys())
+    if missing or unknown:
+        wrong = [f"Missing in arguments: {', '.join(missing)}."] if missing else []
+        if unknown:
+            wrong.append(f"{tool['name']} does not take {', '.join(unknown)}. It takes {', '.join(sorted(props)) or 'nothing'}.")
+        raise ValueError(f"{' '.join(wrong)} Nothing was sent. "
+                         f"Check the current arguments with studio_tools(tool={tool['name']!r}).")
     lifecycle = {"open_place": {"file_path", "place_id", "universe_id"},
                  "close_place": set(), "save_place": {"notes"}, "start_stop_play": {"is_start"},
                  "get_studio_state": set(), "list_place": {"source", "page_index", "page_size", "group_id",
@@ -236,8 +242,8 @@ def session_fields(source):
 
 _IDENTITY = {"id", "studioid", "studioinstanceid", "name", "placeid", "pid", "universeid", "experienceid",
              "file", "filepath", "persistedtocloud"}
-_PRIVATE_FIELD = re.compile(r"roblosecurity|bearer\s|(?:authorization|cookie|api[-_ ]?key|password|secret|token)\s*[:=]",
-                            re.I)
+_PRIVATE_FIELD = re.compile(r"roblosecurity|_\|WARNING:|bearer\s|"
+                            r"(?:authorization|cookie|api[-_ ]?key|password|secret|token)[\"']?\s*[:=]", re.I)
 _DISPLAY_LINE = re.compile(
     r"(?:[-*]\s*)?(?:"
     r"(?:Current )?(?:Studio )?Mode\s*:\s*(?:Play|Edit|Run|Running|Paused|Stopped)(?: \((?:Client|Server|paused)\))?"
@@ -460,13 +466,16 @@ def target(name, args, props, playing, models):
     if name in EDITS or field in props or name == "open_plugin" and playing:
         if field not in props:
             raise ValueError(f"Studio does not advertise {field} for {name}.")
+        offered = f" Studio offers {', '.join(sorted(models))} now." if models else ""
         if playing and field not in args:
-            raise ValueError(f"Choose {field} explicitly during Play. Edit persists after Stop. Server and Client are temporary.")
+            raise ValueError(f"Choose {field} explicitly during Play. Edit persists after Stop. Server and Client are "
+                             f"temporary.{offered}")
         model = args.setdefault(field, "Edit")
         if model not in MODELS or name == "multi_edit" and model != "Edit":
-            raise ValueError("multi_edit requires Edit." if name == "multi_edit" else "Invalid Studio data model.")
+            raise ValueError("multi_edit requires Edit." if name == "multi_edit" else
+                             f"Invalid Studio data model. {field} is {', '.join(MODELS[:-1])} or {MODELS[-1]}, spelled so.")
         if not models or model not in models:
-            raise ValueError(f"Cannot verify that {model} is available. Inspect get_studio_state.")
+            raise ValueError(f"Cannot verify that {model} is available.{offered} Inspect get_studio_state.")
     if name in ("save_place", "close_place") and (playing or models != {"Edit"}):
         raise ValueError("Saving or closing requires verified Edit mode with Play stopped.")
     if name == "start_stop_play":

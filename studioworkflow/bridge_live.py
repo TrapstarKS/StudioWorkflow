@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import itertools
 import json
 import math
@@ -19,6 +20,7 @@ ROUTES = ["poll", "wait", "wake"]
 POLL_SECONDS = 6  # the plugin gives its request 8
 WAIT_SECONDS = 25
 WAIT_PATHS = 200
+OTHERS_SHOWN, OTHERS_OPENED = 5, 32
 RECHECK_SECONDS = 0.25  # another process commits without telling this one
 SAVE_SETTLE_SECONDS = 0.3
 SHIPPED_DEBOUNCE_SECONDS = 1.5
@@ -226,9 +228,60 @@ class LiveSync:
             elapsed = time.monotonic() - started
             if answer["done"] or elapsed >= limit or stopped():
                 answer.update(timed_out=not answer["done"], elapsed_ms=round(elapsed * 1000))
+                if body.get("others") is True and paths and all(item["confirmed"] for item in answer["files"]):
+                    with suppress(OSError, ValueError, sqlite3.Error):  # a file nobody can read spoils no confirmation
+                        answer["others"] = self._other_files(place, set(paths))
                 return answer
             self._wait_activity(seen, min(limit - elapsed, RECHECK_SECONDS))
             time.sleep(0.02)
+
+    def _other_files(self, place, paths):
+        """How many files besides these, which the place holds, are not in sync, and the first of them. A file counts by
+        the rules of verify, and also while a wait on it would not confirm it. None when the place or one of these files
+        changed meanwhile, or when it takes long to tell, as right after a start."""
+        if place not in self.local_files.places:
+            return None
+        with self.connect(durable=False) as connection:
+            going = self.writes_going(connection, place)  # one can arrive while the files are compared
+        inventory, changes = self.differing_files(place, OTHERS_OPENED, prove=True)
+        if inventory["state"] != "current" or changes is None or any(row["path"] in paths for row in changes):
+            return None
+        with self.connect(durable=False) as connection:
+            stuck = {row["path"] for row in connection.execute(
+                "SELECT path FROM autosync WHERE place=? AND state IN ('blocked','package')", (place,))}
+            replaced = {row["path"] for row in connection.execute("""SELECT i.path FROM file_identities i
+                JOIN sessions c ON c.place=i.place JOIN scripts s ON s.place=i.place AND s.path=i.path
+                WHERE i.place=? AND (i.session<>c.session
+                    OR i.instance_id<>COALESCE(json_extract(s.metadata,'$.instance_id'),''))""", (place,))}
+            # verify's rule: line endings alone are the same code while a later edit of the file is still sent
+            rows = [{"path": row["path"], "state": row["state"]} for row in changes
+                    if not row.get("line_endings_only") or row["state"] == "unbased" or row["path"] in stuck]
+            # A write that already left the file can still reach the place, whatever the file holds now.
+            going |= self.writes_going(connection, place)
+            if going.keys() & paths:
+                return None
+            # Without a script in the place it can reach nothing.
+            rows += [{"path": path, "state": "uncertain" if going[path] == "uncertain" else "pending"}
+                     for path in sorted(going.keys() - {row["path"] for row in rows})
+                     if connection.execute("SELECT 1 FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()]
+            # Equal text is no proof: the script was replaced, or an edit stored for the file needs a decision.
+            conflicts = {row["path"] for row in self._deferred(connection, place) if row["state"] == "conflict"}
+            doubtful = conflicts.union(stuck, replaced) - paths.union(row["path"] for row in rows)
+            if len(doubtful) > OTHERS_OPENED:
+                return None
+            session, readiness = self._readiness(connection, place)
+            pause = self.outbound_pause(connection, place)
+            for path in sorted(doubtful):
+                item = self._file_sync(connection, place, path, session, readiness, pause)
+                if path in conflicts or not item["confirmed"]:
+                    rows.append({"path": path, "state": "blocked" if path in conflicts else item["state"]})
+            unbased = connection.execute("""SELECT s.path FROM scripts s LEFT JOIN file_bases b
+                ON b.place=s.place AND b.path=s.path WHERE s.place=? AND b.path IS NULL""", (place,)).fetchall()
+        seen = self.local_files.places.get(place, {})
+        listed = {row["path"] for row in rows}
+        rows += [{"path": row["path"], "state": "missing_local"} for row in unbased
+                 if row["path"] not in seen and row["path"] not in listed]
+        return {"count": len(rows), "files": rows[:OTHERS_SHOWN]}
 
     def _wait_answer(self, place, paths):
         with self.path_batch(), self.connect(durable=False) as connection:

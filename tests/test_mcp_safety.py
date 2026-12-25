@@ -78,7 +78,8 @@ class DispatchSafetyTests(unittest.TestCase):
                     response["content"] = content
                 with self.assertRaises(mcp.ToolError) as rejected:
                     call(self.game, "studio_call", tool="read")
-                self.assertIn("Studio rejected the request", str(rejected.exception))
+                self.assertEqual(str(rejected.exception), "ToolError: Studio refused read: refused" if content else
+                                 "ToolError: Studio rejected the request. Inspect the selected Studio and its dialogs.")
         response["isError"] = False
         self.assertEqual(call(self.game, "studio_call", tool="read"), {"ok": True})
 

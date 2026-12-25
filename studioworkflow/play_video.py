@@ -1,7 +1,6 @@
 """Encode selected capture steps after Play. FFmpeg only receives validated PNG bytes."""
 
 from dataclasses import dataclass
-from fractions import Fraction
 import json
 import math
 import os
@@ -31,7 +30,7 @@ MAX_METADATA = 2 * 1024 * 1024
 @dataclass(frozen=True)
 class Video:
     frames: tuple[int, ...]
-    fps: Fraction
+    fps: "Fraction"
     total: int
     steps: tuple[int, ...]
     rate: float
@@ -105,6 +104,7 @@ def plan(steps, captures):
         raise ValueError("capture.compare and video require separate runs")
     if len(frames) / rate > 30 + 1e-8:
         raise ValueError("Video duration exceeds 30 seconds")
+    from fractions import Fraction  # slow to load, and status only looks for the encoder
     return Video(tuple(frames), Fraction(rate).limit_denominator(1_000_000), total, tuple(sources), rate)
 
 
@@ -443,6 +443,7 @@ def _inspect_packets(text, probe, video, size, file_bytes):
     clock, packets, duration = parse(text, padded, count)
     if not re.fullmatch(r"[1-9][0-9]{0,9}/[1-9][0-9]{0,9}", clock):
         raise ValueError("Invalid MP4 time base")
+    from fractions import Fraction
     base = Fraction(clock)
     end = used = 0
     for dts, pts, delta, length in packets:

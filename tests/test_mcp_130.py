@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import __main__ as cli, bridge, mcp, packages, playtest, studio
+from studioworkflow import __main__ as cli, bridge, mcp, packages, playtest, studio, tool_texts
 
 from test_mcp_concurrency import PlayCase, until
 
@@ -105,7 +105,7 @@ class AssetAliasTests(PlayCase):
                 self.assertEqual(fields[option]["enum"], ["studio"])
                 self.assertNotIn("default", fields[option])
             self.assertNotIn("required", tools[name]["inputSchema"])
-        steps = tools["play_test"]["description"]
+        steps = tool_texts.TEXTS["play_test"]
         for said in ("video.path", "video.error", "report.json", "report_offset pages the whole JSON", "A list of paths"):
             self.assertIn(said, steps)
 

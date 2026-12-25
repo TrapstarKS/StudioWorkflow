@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8.5 · Windows x64 and Linux x64
+
+See [what 1.8.5 changes](docs/release-1.8.5.md).
+
+- **`cloud_luau`, `game_passes`, `developer_products` and `badges` need `confirm: true` to change something.**
+- `finish` compiles, delivers and proves the scripts of a task in one call, and saves once when asked.
+- `edits` and `paths` read, change, create or delete up to 100 instances in one call.
+- `undo` takes the `id` of a call and leaves the edits of other agents alone.
+- A publish without a clear answer is told as unknown, and a cancelled write is not sent.
+
 ## 1.8.4 · Windows x64 and Linux x64
 
 See [what 1.8.4 changes](docs/release-1.8.4.md).

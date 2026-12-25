@@ -12,6 +12,8 @@ local HIDDEN_PROPERTIES = { Source = true, Attributes = true, AttributesSerializ
 local request = HttpService:JSONDecode(REQUEST)
 local segments = {}
 local unchanged = {} -- one check for each thing that this request tried to change
+local made = {} -- what each `create` of a batch made, by its number there
+local touched = nil -- the instance of the last set or create
 
 local function fail(message)
     error(message, 0)
@@ -33,7 +35,7 @@ local function isScript(instance)
     return instance:IsA("LuaSourceContainer")
 end
 
--- Same-named siblings read Name~1, Name~2, as in the observer API.
+-- Same-named siblings read Name~1, Name~2, as in the observer API. A name that ends like that itself reads Name~2~1.
 local function segmentOf(instance, parent)
     local known = segments[parent]
     if not known then
@@ -47,7 +49,7 @@ local function segmentOf(instance, parent)
             end
         end
         for child, entry in ordinals do
-            known[child] = if counts[entry[1]] > 1 then `{entry[1]}~{entry[2]}` else entry[1]
+            known[child] = if counts[entry[1]] > 1 or entry[1]:match("~%d+$") then `{entry[1]}~{entry[2]}` else entry[1]
         end
         segments[parent] = known
     end
@@ -65,14 +67,12 @@ local function pathOf(instance)
     return if #parts == 0 then "game" else table.concat(parts, ".")
 end
 
-local function resolve(path)
+local function resolve(path, start)
     local names = {}
     if type(path) == "string" then
         local text = path:match("^%s*(.-)%s*$")
-        if text:sub(1, 5) == "game." then
-            text = text:sub(6)
-        end
-        if text ~= "" and text ~= "game" then
+        text = if text == "game" then "" elseif text:sub(1, 5) == "game." then text:sub(6) else text
+        if text ~= "" then
             names = text:split(".")
         end
     elseif type(path) == "table" then
@@ -81,7 +81,7 @@ local function resolve(path)
         fail("path must be a dotted string or a list of names")
     end
 
-    local current = game
+    local current = start or game
     for index, segment in names do
         segment = tostring(segment)
         local name, ordinal = segment:match("^(.*)~(%d+)$")
@@ -97,7 +97,7 @@ local function resolve(path)
             end
         end
         if not found then
-            local parent = if index == 1 then "game" else table.concat(names, ".", 1, index - 1)
+            local parent = if index > 1 then table.concat(names, ".", 1, index - 1) else pathOf(current)
             fail(`{parent} has no child named "{name or segment}"`)
         end
         current = found
@@ -119,6 +119,8 @@ end
 local function round(number)
     if number ~= number or math.abs(number) == math.huge then
         return tostring(number)
+    elseif number % 1 == 0 then
+        return number -- the rounding below would change a long id
     end
     return math.round(number * 1000) / 1000
 end
@@ -204,6 +206,14 @@ local function toCFrame(value, current)
         return CFrame.new(Vector3.new(table.unpack(numbers(value, 3, "[x, y, z] or {position, rotation}"))))
             * current.Rotation
     end
+    for key in value do
+        if key ~= "position" and key ~= "rotation" then
+            fail(`expected [x, y, z] or \{position, rotation}, not \{{key}}`)
+        end
+    end
+    if next(value) == nil then
+        fail("expected [x, y, z] or {position, rotation}")
+    end
     local position = current.Position
     if value.position ~= nil then
         position = Vector3.new(table.unpack(numbers(value.position, 3, "position as [x, y, z]")))
@@ -225,7 +235,7 @@ end
 
 local function toEnum(value, current)
     for _, item in current.EnumType:GetEnumItems() do
-        if item.Name == value or item.Value == value then
+        if item.Name == value or item.Value == value or tostring(item) == value then
             return item
         end
     end
@@ -265,30 +275,64 @@ local function fromJson(current, value)
         if type(value) ~= "string" and type(value) ~= "table" then
             fail("expected the path of an instance")
         end
-        return resolve(value)
+        local target = resolve(value)
+        if target == game then
+            fail("expected the path of an instance, not game")
+        end
+        return target
     end
     fail(`{kind} cannot be set through this tool`)
 end
 
-local function sameJson(left, right)
-    if type(left) ~= type(right) then
+-- The numbers that a value is made of, or nil.
+local function partsOf(value)
+    local kind = typeof(value)
+    if kind == "number" then
+        return { value }
+    elseif kind == "Vector3" then
+        return { value.X, value.Y, value.Z }
+    elseif kind == "Vector2" then
+        return { value.X, value.Y }
+    elseif kind == "Color3" then
+        return { value.R, value.G, value.B }
+    elseif kind == "UDim" then
+        return { value.Scale, value.Offset }
+    elseif kind == "UDim2" then
+        return { value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset }
+    elseif kind == "CFrame" then
+        return { value:GetComponents() }
+    end
+    return nil
+end
+
+-- A clamped number is not the one that was asked for. Only what a 32-bit float loses is let through.
+local function sameValue(left, right, loose)
+    if typeof(left) ~= typeof(right) then
         return false
-    elseif type(left) == "number" then
-        return math.abs(left - right) <= 0.002 * math.max(1, math.abs(left))
-    elseif type(left) ~= "table" then
-        return left == right
     end
-    for key, value in left do
-        if not sameJson(value, right[key]) then
-            return false
+    local kind, mine, theirs = typeof(left), partsOf(left), partsOf(right)
+    if not mine or not theirs then
+        return left == right or kind ~= "string" and tostring(left) == tostring(right)
+    end
+    for index, number in mine do
+        local other, slack = theirs[index], 0
+        if loose and kind == "Color3" then
+            slack = 0.004 -- a part keeps 8 bits of each channel
+        elseif loose and kind == "CFrame" and index > 3 then
+            slack = 0.002 -- the caller has a rotation with 3 decimals, and Studio makes its axes perpendicular again
         end
-    end
-    for key in right do
-        if left[key] == nil then
+        slack = math.max(slack, 0.00001 * math.max(1, math.abs(other)))
+        local both = number == other or number ~= number and other ~= other
+        if not both and not (math.abs(number - other) <= slack) then
             return false
         end
     end
     return true
+end
+
+-- What Studio made of a value that was asked for.
+local function holdsValue(value, asked)
+    return sameValue(value, asked, true)
 end
 
 -- Reads
@@ -478,20 +522,26 @@ local function planProperty(instance, name, value, cleared)
             instance[name] = current
         end,
         restored = function()
-            return instance[name] == current or sameJson(toJson(instance[name]), toJson(current))
+            return instance[name] == current or sameValue(instance[name], current)
         end,
         holds = function()
-            return sameJson(toJson(instance[name]), toJson(planned))
+            return holdsValue(instance[name], planned)
         end,
     }
 end
 
-local function toJsonTable(values)
-    local converted = {}
-    for key, value in values do
-        converted[key] = toJson(value)
+local function sameTable(left, right)
+    for key, value in left do
+        if not sameValue(value, right[key]) then
+            return false
+        end
     end
-    return converted
+    for key in right do
+        if left[key] == nil then
+            return false
+        end
+    end
+    return true
 end
 
 local function planAttributes(instance, values, cleared)
@@ -519,11 +569,11 @@ local function planAttributes(instance, values, cleared)
             put(before)
         end,
         restored = function()
-            return sameJson(toJsonTable(instance:GetAttributes()), toJsonTable(before))
+            return sameTable(instance:GetAttributes(), before)
         end,
         holds = function()
             for key, value in planned do
-                if not sameJson(toJson(instance:GetAttribute(key)), toJson(value)) then
+                if not holdsValue(instance:GetAttribute(key), value) then
                     return false
                 end
             end
@@ -564,7 +614,7 @@ local function planTags(instance, tags)
             local now = instance:GetTags()
             table.sort(now)
             table.sort(before)
-            return sameJson(now, before)
+            return sameTable(now, before)
         end,
         holds = function()
             for _, tag in tags do
@@ -578,7 +628,7 @@ local function planTags(instance, tags)
 end
 
 local function planProperties(instance, creating)
-    local plan = {}
+    local plan, move = {}, nil
     local properties = request.properties or {}
     if properties.Source ~= nil then
         fail("edit the script file instead (studio/<place>/Files); it syncs with conflict checks")
@@ -605,12 +655,18 @@ local function planProperties(instance, creating)
                 if parent == instance or parent:IsDescendantOf(instance) then
                     fail("cannot parent an instance to itself or a descendant")
                 end
+                move = step
+            else
+                table.insert(plan, step)
             end
-            table.insert(plan, step)
         end
     end
     for _, name in request.cleared do
         table.insert(plan, planProperty(instance, name, nil, true))
+    end
+    -- Last, because moving back would put the instance after its siblings and change their ~numbers.
+    if move then
+        table.insert(plan, move)
     end
     return plan
 end
@@ -640,12 +696,24 @@ end
 
 function operations.set()
     local instance = resolve(request.path)
+    if instance == game then
+        fail("path must name one instance, such as Workspace.Map.Door")
+    end
     local changed, unverified = applyPlan(planProperties(instance, false))
+    touched = instance
     return { path = pathOf(instance), changed = changed, unverified_properties = unverified }
 end
 
 function operations.create()
-    local parent = resolve(request.parent)
+    local parent
+    if request.under then
+        if not made[request.under] then
+            fail(`edits[{request.under}] was not made, and this one goes under it`)
+        end
+        parent = resolve(request.rest, made[request.under])
+    else
+        parent = resolve(request.parent)
+    end
     if parent == game then
         fail("create under a service, not directly under game")
     end
@@ -675,6 +743,10 @@ function operations.create()
         }
         fail(result)
     end
+    if request.number then
+        made[request.number] = instance
+    end
+    touched = instance
     return result
 end
 
@@ -691,33 +763,6 @@ function operations.delete()
     -- Destroy would lock Parent, and Studio's undo could not bring the instance back.
     instance.Parent = nil
     return { deleted = path, descendants = descendants }
-end
-
-local function answer()
-    if game.PlaceId ~= tonumber(request.place_id) then
-        fail(`this Studio window has place {string.format("%d", game.PlaceId)} open, not {request.place_id}`)
-    end
-    local operation = operations[request.op]
-    if not request.writes then
-        return operation()
-    end
-
-    -- No recording means that another one is open. The edit is still made, without a step of its own.
-    local started, recording = pcall(function()
-        return ChangeHistoryService:TryBeginRecording(`StudioWorkflow {request.op}`)
-    end)
-    local ok, result = pcall(operation)
-    if started and recording then
-        local kind = if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
-        pcall(function()
-            ChangeHistoryService:FinishRecording(recording, kind)
-        end)
-    end
-    if not ok then
-        fail(result)
-    end
-    result.undo_step = started and recording ~= nil
-    return result
 end
 
 -- Read after a cancelled recording took its own changes back.
@@ -749,6 +794,81 @@ local function clean(value)
         return copy
     end
     return value
+end
+
+-- Several requests of one kind, in order. A refused one changed nothing and the next ones still run. One that could
+-- not be put back ends the list. Returns the entries and whether anything changed.
+local function runBatch(operation)
+    local writes, limit = request.writes, request.reply_chars
+    local entries, size, changed = {}, 0, false
+    local instances = {}
+    for _, item in request.batch do
+        request, unchanged, touched = item, {}, nil
+        if writes then
+            segments = {}
+        end
+        local ok, result = pcall(operation)
+        local entry: any = if ok then { ok = true, result = result } else { ok = false, error = tostring(result) }
+        if not writes then
+            size += #HttpService:JSONEncode(clean(entry))
+            if #entries > 0 and size > limit then
+                break
+            end
+        elseif not ok then
+            entry.restored = isRestored()
+        end
+        table.insert(entries, entry)
+        instances[entry] = if ok then touched else nil
+        if writes and (ok or not entry.restored) then
+            changed = true
+            if not ok then
+                break
+            end
+        end
+    end
+    -- From here on nobody can say that nothing changed.
+    unchanged = if changed then { function()
+        return false
+    end } else {}
+    -- A later rename or move can change the ~number of an earlier path.
+    segments = {}
+    for entry, instance in instances do
+        entry.result.path = pathOf(instance)
+    end
+    return { results = entries }, changed
+end
+
+local function answer()
+    if game.PlaceId ~= tonumber(request.place_id) then
+        fail(`this Studio window has place {string.format("%d", game.PlaceId)} open, not {request.place_id}`)
+    end
+    local op, operation = request.op, operations[request.op]
+    if request.batch then
+        local single = operation
+        operation = function()
+            return runBatch(single)
+        end
+    end
+    if not request.writes then
+        return (operation())
+    end
+
+    -- No recording means that another one is open. The edit is still made, without a step of its own.
+    local started, recording = pcall(function()
+        return ChangeHistoryService:TryBeginRecording(`StudioWorkflow {op}`)
+    end)
+    local ok, result, changed = pcall(operation)
+    if started and recording then
+        local kind = if ok and changed ~= false then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+        pcall(function()
+            ChangeHistoryService:FinishRecording(recording, kind)
+        end)
+    end
+    if not ok then
+        fail(result)
+    end
+    result.undo_step = started and recording ~= nil and changed ~= false
+    return result
 end
 
 local ok, result = pcall(answer)
