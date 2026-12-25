@@ -87,16 +87,18 @@ def confirms(name, action):
 
 
 INSTRUCTIONS = (
-    "In a Roblox game folder call status first. Outside one, admin action=setup with the place_id. place is an alias of "
-    "studio-workflow.json, or project/alias in a catalog. Edit .luau files under studio/<place>/Files with normal file "
-    "tools, then call sync once with every saved path in paths: only in_sync and applied are delivered, and "
-    "waiting_for_editor goes by itself later. studio/<place>/Source is a read-only mirror: never edit it. instances "
-    "answers with the place in the observer, in Studio or closed: read source and age_seconds. Never repeat a write "
-    "whose result is unknown: read the target first. Never stop a Play, save, close, connect or publish without the "
-    "user's approval of that action, and pass confirm=true only for it. Answers, hints and guides can use older names "
-    "(wait_synced, explorer, studio_call): help says which tool and action each one is. The client prefixes these names. "
-    "Do not register the server again. A StudioWorkflow command named in CLAUDE.md or AGENTS.md comes first. On "
-    "\"session expired\" use the CLI with --root GAME_FOLDER.")
+    "In a Roblox game folder call status once. Outside one, admin action=setup with the place_id. place is an alias "
+    "of studio-workflow.json, or project/alias in a catalog. Make every edit in the .luau files under "
+    "studio/<place>/Files, then call sync once with all paths: only in_sync and applied are delivered, with no "
+    "verify after it, and waiting_for_editor goes by itself later. New files need edit action=apply with "
+    "create=true and paths. studio/<place>/Source is a read-only mirror: never edit it. instances answers with the "
+    "place in the observer, in Studio or closed: read source and age_seconds. Never repeat a write whose result is "
+    "unknown: read the target first. Never stop a Play, save, close, connect or publish without the user's approval "
+    "of that kind of action and place. One already given for this work counts, except to publish. Pass confirm=true "
+    "only for it. A subagent delivers its own files, returns path and state, and never saves. Answers, hints and "
+    "guides can use older names (wait_synced, explorer, studio_call): help says which tool and action each one is. "
+    "The client prefixes these names. Do not register the server again. A StudioWorkflow command named in CLAUDE.md "
+    "or AGENTS.md comes first. On \"session expired\" use the CLI with --root GAME_FOLDER.")
 
 
 def short_list():
