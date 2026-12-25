@@ -437,6 +437,11 @@ class LargeReportTests(PlayCase):
         self.assertFalse(mcp.PLAYS)
         self.assertEqual(mcp.play_preview(short)["visual"]["capture_count"], 90)
 
+    def test_the_preview_says_why_a_worker_ended_and_which_assets_had_no_id(self):
+        told = {"worker_retired": "memory 1600 MB", "assets_failed_no_id_omitted": 2,
+                "assets_failed_no_id": [{"kind": "image", "asked": "rbxasset://a.png", "where": "Hud.Icon", "reason": "missing"}]}
+        self.assertEqual(mcp.play_preview({"ok": False, **told}), mcp.play_preview({"ok": False}) | told)
+
 
 EDIT = "- Current Studio Mode: Edit\n- Available DataModels: Edit"
 MARKER = "game.ServerStorage.PrivateName"
