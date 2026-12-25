@@ -91,7 +91,6 @@ class Game:
         self.root = root.resolve()
         self.config = read_config(self.root)
         self.state = self.root / ".studio-workflow"
-        self._cloud = None
         self._studio = None
         self._studio_tools = None
         self._studio_listing = None
@@ -275,10 +274,7 @@ class Game:
 
     def cloud(self):
         from .opencloud import OpenCloud
-        with STATE_LOCK:
-            if self._cloud is None:
-                self._cloud = OpenCloud(SimpleWorkspace(self))
-            return self._cloud
+        return OpenCloud(SimpleWorkspace(self))  # each call reads the key file, which can hold a new key
 
     # --- Studio's own MCP server ---
 

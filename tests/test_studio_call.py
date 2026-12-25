@@ -132,6 +132,34 @@ class StudioCallTest(unittest.TestCase):
                          "Studio rejected the request. Inspect the selected Studio and its dialogs.")
         self.assertEqual(str(self.refusal(game, "access denied")), "Studio access denied.")
 
+    def test_a_credential_is_left_out_however_it_is_written(self):
+        for line in ('{"x-api-key": "abc123"}', "{'token': 'abc123'}", "to\x00ken: abc123",
+                     "failed for _|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this|_abc123"):
+            with self.subTest(line=line):
+                self.assertEqual(studio_reply.reason(f"before\n{line}\nafter"), "before\n[redacted]\nafter")
+
+    def test_no_answer_is_not_a_refusal(self):
+        late = ("Request timed out", "Studio did not respond within 30 seconds", "No response from Studio",
+                "The window is not\nresponding", "x" * 900 + " timed out", "token: abc123 timed out")
+        for text in late:
+            for name in ("multi_edit", "user_keyboard_input", "start_stop_play"):
+                with self.subTest(name=name, text=text):
+                    message, details = studio_reply.refusal(name, text)
+                    self.assertIn("It may have been done", message)
+                    self.assertEqual(details["code"], "delivery_unknown")
+            with self.subTest(name="script_read", text=text):
+                message, details = studio_reply.refusal("script_read", text)
+                self.assertTrue(message.startswith("Studio did not answer script_read"), message)
+                self.assertEqual(details["code"], "studio_no_answer")
+            for name in ("save_place", "close_place"):
+                with self.subTest(name=name, text=text):
+                    message, details = studio_reply.refusal(name, text)
+                    self.assertIn(f"did not answer {name}, which may have been done", message)
+                    self.assertNotIn("rejected", message)
+        self.assertEqual(studio_reply.refusal("script_read", "No such script")[1]["code"], "studio_refused")
+        self.assertEqual(studio_reply.refusal("save_place", None)[0],
+                         "Studio rejected the request. Inspect the selected Studio and its dialogs.")
+
     def test_a_refused_data_model_lists_the_ones_there_are(self):
         game = self.game([[{"placeId": 7, "id": "s1"}]])
         game.playing = True
