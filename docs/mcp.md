@@ -13,6 +13,7 @@ This writes a local marketplace (`~/.studio-workflow/claude-marketplace`) with t
 - `--install` needs the `claude` command on PATH. Without the flag the command prints the two `claude plugin` commands to run yourself.
 - `--config-dir DIR`, repeated, installs into several Claude Code configurations (`CLAUDE_CONFIG_DIR`).
 - The plugin loads in place from the marketplace folder, and its version carries a digest of its contents. Run the command again after you update StudioWorkflow and every configuration is refreshed.
+- On Windows, when StudioWorkflow is in a virtual environment, the generated `.mcp.json` names the Python that the environment was made from and sets `__PYVENV_LAUNCHER__`, so no launcher process stays beside the server. The packages are still those of the environment. Run the command again after you recreate the environment or remove that Python.
 - Restart Claude Code afterwards. The tools and the skill load in any StudioWorkflow game folder.
 
 To set up a game from Claude Code, open its folder and run `/studioworkflow:setup`. MCP `setup` calls `init --agent none`. It installs a Studio plugin, writes the workspace configuration and can add places. It does not install native tools, a project skill or an MCP client. Provide `startup: true` only for requested login startup. `team_create_observer: "ready"` indicates binary discovery only. For a trial with a temporary plugin destination, use [isolated setup](setup.md#isolated-setup) instead.

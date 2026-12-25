@@ -98,13 +98,19 @@ def error_reply(identifier, safe, *, busy=False):
                                                            "data": detail}}
 
 
+def interpreter():
+    """(Python, variables to add) to start this installation. On Windows the python.exe of a venv only starts the real
+    one with this variable, and stays as one more process."""
+    real = getattr(sys, "_base_executable", None)
+    if os.name == "nt" and sys.prefix != sys.base_prefix and real and os.path.isfile(real):
+        return real, {"__PYVENV_LAUNCHER__": sys.executable}
+    return sys.executable, {}
+
+
 class Proxy:
     def __init__(self, root, write):
-        self.command, self.environment = [sys.executable, "-m", "studioworkflow.mcp", "--worker"], None
-        real = getattr(sys, "_base_executable", None)
-        if os.name == "nt" and real and sys.prefix != sys.base_prefix:
-            # python.exe of a venv only starts the real one with this variable, and stays as one more process.
-            self.command[0], self.environment = real, dict(os.environ, __PYVENV_LAUNCHER__=sys.executable)
+        python, extra = interpreter()
+        self.command, self.environment = [python, "-m", "studioworkflow.mcp", "--worker"], {**os.environ, **extra}
         if root is not None:
             self.command.extend(["--root", str(root)])
         self.write = write
