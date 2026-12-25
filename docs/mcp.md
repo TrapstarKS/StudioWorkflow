@@ -79,7 +79,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
-Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution.
+Use JSON booleans. A string or number cannot authorize an action. A tool that changes an instance, a script or live data refuses a field it does not have, before anything runs: correct the name instead of dropping the field. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution.
 
 ## CLI and MCP coverage
 
@@ -586,6 +586,9 @@ Skip compilation when a compatible verified package is available. For an authori
 The MCP observer rebuild looks for `cargo.exe` on Windows or `cargo` on macOS in absolute PATH directories. It uses the locked release build with one job and one Rayon thread. MCP servers sharing a target directory coordinate through `.studioworkflow-build.lock` and the recorded process identity. A build can continue after the 15-second wait. If `rebuilding: true`, wait about a minute before repeating the authorized `connect`. Avoid concurrent manual builds. Inspect `.studio-workflow/tc-build.log` locally on failure and keep its contents private.
 
 ## Open Cloud
+
+- A change is sent once. After a server error or a lost reply the answer says that the change may have been made: read it back before you repeat the call. Only reads, and calls refused by the rate limit, are tried again.
+- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end.
 
 The Open Cloud tools use the key configured with `init --package-key-file` ([setup](setup.md#open-cloud-key)). Add the scopes each API needs:
 

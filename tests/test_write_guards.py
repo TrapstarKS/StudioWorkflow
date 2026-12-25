@@ -1,10 +1,12 @@
 """What keeps a call from writing in the wrong place."""
 
+import io
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
-from studioworkflow import bridge_recovery, detached, mcp
+from studioworkflow import bridge_recovery, detached, mcp, opencloud
 
 
 class TargetTests(unittest.TestCase):
@@ -50,6 +52,48 @@ class LiveDataTests(unittest.TestCase):
         with self.assertRaisesRegex(mcp.ToolError, "set needs value"):
             mcp.tool_datastore(game, {"action": "set", "store": "Coins", "key": "P1", "confirm": True})
         game.cloud.assert_not_called()
+
+    def test_a_field_that_would_be_ignored_or_defaulted_changes_nothing(self):
+        game = mock.Mock(spec=mcp.Game)
+        entry = {"store": "Coins", "key": "P1", "confirm": True}
+        for tool, said, arguments in (
+                ("developer_products", "has no field", {"action": "create", "name": "Gems", "prices": 5}),
+                ("game_passes", "has no field", {"action": "update", "id": "7", "price": 5, "forSale": False}),
+                ("pause_sync", "has no field", {"pause": False}),
+                ("cloud_luau", "has no field", {"script": "return 1", "place_version": 3}),
+                ("datastore", "increment needs amount", {"action": "increment", "value": 500, **entry}),
+                ("datastore", "increment needs amount", {"action": "increment", "amount": 0, **entry}),
+                ("datastore", "increment needs amount", {"action": "increment", "amount": 2.9, **entry}),
+                ("bans", "duration_seconds must be", {"action": "ban", "user_id": "5", "duration_seconds": 0, "confirm": True}),
+                ("publish_message", "needs topic and message", {"topic": "Event", "confirm": True}),
+                ("badges", "Nothing was changed", {"action": "update", "id": "5", "image": "icon.png"})):
+            with self.subTest(tool=tool, arguments=arguments), self.assertRaisesRegex(mcp.ToolError, said):
+                mcp.call_tool(game, tool, arguments)
+        game.cloud.assert_not_called()
+        game.cli.assert_not_called()
+
+    def test_an_address_that_means_something_else_sends_nothing(self):
+        cloud = object.__new__(opencloud.OpenCloud)
+        with mock.patch.object(cloud, "call") as call:
+            for key in (".", ".."):
+                with self.assertRaisesRegex(opencloud.CloudError, "cannot be"):
+                    cloud.datastore(1, "delete", "Coins", key)
+            with self.assertRaisesRegex(opencloud.CloudError, "takes no id"):
+                cloud.monetization("game-passes", 1, "create", "7", {"name": "VIP"})
+        call.assert_not_called()
+
+    def test_a_write_that_the_server_failed_is_sent_once(self):
+        cloud = object.__new__(opencloud.OpenCloud)
+        cloud.key = ""
+        for method, sent in (("POST", 1), ("PATCH", 1), ("DELETE", 1), ("GET", 2)):
+            with self.subTest(method=method), mock.patch.object(opencloud, "tls_context"), \
+                    mock.patch.object(opencloud.time, "sleep"), \
+                    mock.patch.object(opencloud, "urlopen", side_effect=lambda *_, **__: (_ for _ in ()).throw(
+                        HTTPError("", 502, "", {}, io.BytesIO()))) as urlopen, \
+                    self.assertRaises(opencloud.CloudError) as caught:
+                cloud.call(method, "/entry")
+            self.assertEqual(urlopen.call_count, sent)
+            self.assertEqual("may have been made" in str(caught.exception), method != "GET")
 
 
 if __name__ == "__main__":
