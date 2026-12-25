@@ -39,7 +39,7 @@ This operation prepares supported static references without starting the simulat
 
 Both hosts require a local seed file to be inside the selected workspace. Use a trusted copy directly beside the existing `.studio-workflow` directory or in a [supported workspace subdirectory](play-test.md#asset-scope-and-diagnostics). With `source: "saved"`, compare `place_source.version` on preparation and recording. A newer save may have appeared between them.
 
-Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated run cannot inherit private access from preparation. A cache hit still requires a new access check. For a local file keep the same absolute path. For trusted saved downloads, the same workspace, account and place can reuse authorized content across versions. Check the version to confirm the input. A successful seed cannot warm a GPU or guarantee a complete frame.
+Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated run cannot inherit private access from preparation. A cache hit still requires a new access check. Local files reuse authorized content within the same workspace and account. For trusted saved downloads, the same workspace, account and place can reuse it across versions. Check the version to confirm the input. A successful seed cannot warm a GPU or guarantee a complete frame.
 
 ## Retry a subset
 

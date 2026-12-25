@@ -214,7 +214,10 @@ pub(super) struct Cache {
     pub(super) transfers: broker::Transfers,
     wrote: AtomicBool,
     closed: AtomicBool,
+    // What a grant may be reused for: one file or one vouched place. Stored bytes go by `entries`,
+    // which every file of a workspace shares.
     scope: blake3::Hasher,
+    entries: blake3::Hasher,
     seed: bool,
     policy: Policy,
     // Hints for repeat reads, never a substitute for checking the full entry.
@@ -263,11 +266,13 @@ pub(super) fn require_workspace(file: &Path) -> Checked<()> {
 
 impl Cache {
     /// `place` is the published place the host vouches for: its saved versions share entries, per
-    /// workspace and account. Without it an entry belongs to one file path.
+    /// workspace and account. Without it the files of a workspace share them, per account.
     pub(super) fn new(file: &Path, principal: u64, place: Option<u64>) -> Checked<Self> {
         let file = std::path::absolute(file).map_err(|_| IO)?;
+        let state = workspace(&file);
         let mut scope = blake3::Hasher::new();
         scope.update(&principal.to_le_bytes());
+        let mut shared = scope.clone();
         match place {
             Some(place) => {
                 // No path is this long, so a place can never collide with a file.
@@ -281,18 +286,26 @@ impl Cache {
                 scope.update(path);
             }
         }
+        let entries = match (place, &state) {
+            (None, Some(state)) => {
+                shared.update(&u64::MAX.to_le_bytes());
+                shared.update(b"workspace");
+                shared.update(state.as_os_str().as_encoded_bytes());
+                shared
+            }
+            _ => scope.clone(),
+        };
         let made = |dir: Option<Directory>| {
             let dir = dir.map(Arc::new);
             Self {
                 network: broker::Network::new(dir.clone()),
                 transfers: broker::Transfers::of_computer(),
-                dir, scope, seed: false, policy: Policy::Use, wrote: AtomicBool::new(false),
+                dir, scope, entries, seed: false, policy: Policy::Use, wrote: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 known: Mutex::new(BTreeMap::new()), limit: DISK_BYTES,
             }
         };
         // Never create a workspace beside an arbitrary input file.
-        let state = workspace(&file);
         let Some(state) = state else { return Ok(made(None)) };
         if !direct_directory(&state) {
             return Err(UNSAFE);
@@ -394,7 +407,7 @@ impl Cache {
 
     // `content` is the CDN's name for the bytes: never the host, and never the signed query.
     fn key(&self, id: u64, kind: Kind, content: &str) -> blake3::Hash {
-        let mut key = self.scope.clone();
+        let mut key = self.entries.clone();
         key.update(&id.to_le_bytes());
         key.update(&(kind as u64).to_le_bytes());
         key.update(content.as_bytes());
@@ -851,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_versions_of_one_place_share_entries_but_files_accounts_and_places_do_not() {
+    fn saved_versions_of_one_place_share_entries_but_accounts_and_places_do_not() {
         let (root, _) = fixture();
         let until = Instant::now() + Duration::from_secs(3);
         let open = |name: &str, principal, place| Cache::new(&root.join(name), principal, place).unwrap();
@@ -861,7 +874,7 @@ mod tests {
         assert!(hit(&open("renamed.rbxl", 11, Some(5))));
         // The file name never stands in for the place the host named.
         assert!(!hit(&open("game-saved-v2.rbxl", 11, None)));
-        assert!(!hit(&open("game-saved-v3.rbxl", 11, None)));
+        assert!(hit(&open("game-saved-v3.rbxl", 11, None)));
         assert!(!hit(&open("game-saved-v2.rbxl", 12, Some(5))));
         assert!(!hit(&open("game-saved-v2.rbxl", 11, Some(6))));
         // The signed query is not part of an entry: only the content name is.
@@ -869,6 +882,49 @@ mod tests {
         assert!(!cache.content(1, Kind::Sound, "b", until, || Ok(DATA.to_vec())).unwrap().1);
         assert_eq!(cache.key(1, Kind::Sound, "a"), open("other.rbxl", 11, Some(5)).key(1, Kind::Sound, "a"));
         drop(cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_of_one_workspace_and_account_share_entries_but_never_grants() {
+        let (root, first) = fixture();
+        fs::write(root.join("studio-workflow.json"), "{}").unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let hit = |cache: &Cache| cache.content(1, Kind::Sound, "a", until, || Ok(DATA.to_vec())).unwrap().1;
+        assert!(!hit(&first));
+        let folder = root.join("styles/_test");
+        fs::create_dir_all(&folder).unwrap();
+        let variant = Cache::new(&folder.join("test.rbxl"), 11, None).unwrap();
+        assert!(hit(&variant));
+        assert!(first.permission_scope().is_some() && variant.permission_scope().is_some());
+        assert_ne!(first.permission_scope(), variant.permission_scope());
+        let account = Cache::new(&folder.join("test.rbxl"), 12, None).unwrap();
+        assert!(!hit(&account));
+        let (other_root, other) = fixture();
+        assert_ne!(first.key(1, Kind::Sound, "a"), other.key(1, Kind::Sound, "a"));
+        assert!(!hit(&other));
+        drop((first, variant, account, other));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other_root).unwrap();
+    }
+
+    #[test]
+    fn two_files_that_want_one_asset_at_once_wait_for_one_download() {
+        let (root, first) = fixture();
+        let second = Cache::new(&root.join("variant.rbxl"), 11, None).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let (begin, begun) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let owner = threads.spawn(|| first.content(1, Kind::Sound, "a", until, || {
+                begin.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(DATA.to_vec())
+            }));
+            begun.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(second.content(1, Kind::Sound, "a", until, || unreachable!()), Ok((DATA.to_vec(), true)));
+            assert_eq!(owner.join().unwrap(), Ok((DATA.to_vec(), false)));
+        });
+        drop((first, second));
         fs::remove_dir_all(root).unwrap();
     }
 
