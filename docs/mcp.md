@@ -123,6 +123,10 @@ For a MeshPart in a trusted file, ask `rbxl_query` for `{"file":"sample.rbxl","a
 studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --property MeshId --property TextureID
 ```
 
+A path that names nothing is answered with the close names under its last known parent, or with what is there. A file that does not exist is answered with the close or newest place files of its folder. `export` creates the folder of `out` inside the game folder.
+
+`explorer`, `get_instance`, `find_instances` and `rbxl_query` also take the path of a script file, `ReplicatedStorage/Shared/Config.luau`. An instance edit refuses that form and answers with the instance path, because a folder beside the script can have the same name.
+
 Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow the current authorized selection. `from_run` selects only eligible transient failures from an intact local record. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
 
 ### Scan a whole file
@@ -203,6 +207,8 @@ Use full MCP `status` for binary paths and detailed sync issues. After a connect
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
 
 The proxy ends a worker that received no tool call in its first two minutes, so a chat that only listed the tools holds about 25 MB less. The next tool call or listing starts a worker again, with the code now on disk. If that is another release, `versions.restart_required` is `true`, because the client still has the tools of the old one. The price is one Python start: the first tool call after that rest waits about 0.3 seconds, and up to 2 seconds on a busy PC. After its first tool call a worker stays until the session ends.
+
+An Open Cloud read without an answer is asked again inside the same time limit, with 6 seconds for each connection. A write is sent once and keeps the whole limit. After a lost connection or an answer of 500 or more the refusal says that the change may have been made: read it back before sending it again. Only a rate limit (429), which turns a request away before it does anything, is waited out.
 
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 
@@ -289,6 +295,10 @@ For `get_studio_state` the proxy accepts structured content, JSON and a labelled
 
 `list_roblox_studios` and `get_studio_state` can return `state_unparsed` and bounded or redacted `state_raw` for diagnosis. Keep that text private. Use the other rows only with their own verified identities. A parse warning cannot establish Edit, absence of Play or availability of a target. Re-read the selected session and stop any mutation if the evidence is incomplete. Conflicting identity can still fail the read.
 
+A `studio_call` waits up to 6 seconds for a window with `responsive: false`, since heavy code or a load often holds it for a moment. Only the list is read meanwhile and nothing is sent. `open_place`, `close_place`, `save_place` and `start_stop_play` do not wait.
+
+A window that cannot be identified, often one that is still opening or closing, stays in the list as `{"id", "unidentified": "why"}` and takes no edit. The other windows are listed beside it. While it has no place ID and no name, they keep working when the call names one in `arguments.studio_id`. Without that ID the call is refused, since that window could be a second one of the same place. A list with a repeated or malformed row refuses every edit. `open_place`, `close_place`, `save_place` and `start_stop_play` still need every window identified.
+
 ### Choose and verify one DataModel
 
 Use `arguments.datamodel_type` on tools that advertise it. To find an object on the test client, select `"Client"` in both `search_game_tree` and the subsequent `execute_luau` call if both schemas and the session allow it. The observed schemas for `script_read` and `inspect_instance` omit this selector. A project read alone cannot verify a change in the simulation.
@@ -331,7 +341,9 @@ A correct label verifies only that client's display. Loaded scripts and cached m
 
 ### Other Studio calls
 
-Keep StudioWorkflow options at the top level of `studio_call`. Send only Studio's advertised fields inside `arguments`.
+Keep StudioWorkflow options at the top level of `studio_call`. Send only Studio's advertised fields inside `arguments`. A call with a missing or unknown field is refused before anything is sent, and the refusal names the field. `screen_capture` gets a `capture_id` when the call has none.
+
+A refusal repeats what Studio said, up to 700 characters. `The code failed in Studio` comes from the code of `execute_luau` itself: what it did before the error stays done. `Studio refused execute_luau` came from Studio, which usually did not run the code. A line that may hold a credential reads `[redacted]`, and saving or closing never quotes Studio.
 
 | Option | When to use it |
 | --- | --- |

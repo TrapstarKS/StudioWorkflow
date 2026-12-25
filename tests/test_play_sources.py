@@ -158,12 +158,15 @@ class SilentRoblox(SourceCase):
         config.write_text(json.dumps({"version": 1, "places": {"demo": {"place_id": 5}}}))
         opened = contextlib.nullcontext(SimpleNamespace(config={"places": {"demo": {"place_id": 5}}}, close=lambda: None))
         with mock.patch.object(cli, "Workspace", return_value=opened.enter_result), \
-                mock.patch.object(packages, "urlopen", side_effect=URLError("timed out")) as opener:
+                mock.patch.object(packages, "urlopen", side_effect=URLError("timed out")) as opener, \
+                mock.patch.object(packages.time, "sleep"):
             for options, limit in (((), 60), (("--timeout", "5"), 5)):
                 with self.assertRaises(packages.CloudError):
                     cli.execute(cli.parser().parse_args(["--root", str(self.root), "studio-saved", "--place", "demo",
                                                          *options]))
-                self.assertEqual(opener.call_args.kwargs["timeout"], limit)
+                self.assertEqual(opener.call_args_list[0].kwargs["timeout"], limit)
+                self.assertLess(opener.call_args.kwargs["timeout"], limit)
+                opener.reset_mock()
 
 
 class KnownVersion(SourceCase):

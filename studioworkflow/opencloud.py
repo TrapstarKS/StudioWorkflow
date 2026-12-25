@@ -14,12 +14,14 @@ import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
+from .cloud_http import urlopen
 from .packages import read_key, tls_context
 
 BASE = "https://apis.roblox.com"
 RETRIES = 4
+SECONDS = 60  # for one answer. A read that is asked again without one stays inside it
 
 
 class CloudError(RuntimeError):
@@ -63,10 +65,13 @@ class OpenCloud:
             data = json.dumps(body).encode()
             headers["Content-Type"] = content_type or "application/json"
         delay = 1.0
+        left = SECONDS
+        unknown = "" if method == "GET" else " The change may have been made: read it back before sending it again."
         for attempt in range(RETRIES + 1):
             request = Request(url, data=data, method=method, headers=headers)
+            began = time.monotonic()
             try:
-                with urlopen(request, timeout=60, context=tls_context()) as response:
+                with urlopen(request, timeout=left, context=tls_context()) as response:
                     raw = response.read()
                     return json.loads(raw) if raw.strip() else {}
             except HTTPError as error:
@@ -75,16 +80,22 @@ class OpenCloud:
                     time.sleep(delay)
                     delay *= 2
                     continue
-                if error.code >= 500 and attempt < 1:
+                left -= time.monotonic() - began + 1
+                if error.code >= 500 and method == "GET" and attempt < 1 and left > 0:
                     time.sleep(1)
                     continue
                 hint = _hint(url) if error.code in (401, 403) else ""
                 code = ("key_rejected" if error.code in (401, 403) else
                         "cloud_rate_limited" if error.code == 429 else "cloud_http_error")
-                raise CloudError(f"Open Cloud returned {error.code}.{hint}", code=code,
+                raise CloudError(f"Open Cloud returned {error.code}.{hint}"
+                                 f"{unknown if error.code >= 500 else ''}", code=code,
                                  retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
             except (URLError, OSError, HTTPException):
-                raise CloudError("Open Cloud is unreachable. Check connectivity.", code="cloud_unreachable",
+                left -= time.monotonic() - began + 1
+                if method == "GET" and attempt < 1 and left > 0:
+                    time.sleep(1)
+                    continue
+                raise CloudError(f"Open Cloud is unreachable. Check connectivity.{unknown}", code="cloud_unreachable",
                                  retryable=method == "GET") from None
         raise CloudError("Open Cloud rate limited", code="cloud_rate_limited")
 

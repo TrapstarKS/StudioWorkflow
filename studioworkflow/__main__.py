@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -219,10 +220,31 @@ def progress_callback(args):
     return None
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        unknown = re.match(r"argument command: invalid choice: '([^']+)'", message)
+        if unknown:
+            message = unknown_command(unknown[1], self)
+        super().error(message)
+
+
+def unknown_command(name, parser):
+    import difflib
+    from .mcp import TOOLS
+    tool = name.replace("-", "_")
+    commands = next(action.choices for action in parser._actions if action.dest == "command")
+    if tool.replace("_", "-") in commands:
+        return f"unknown command {name!r}. It is {tool.replace('_', '-')}"
+    if tool in TOOLS:
+        return f"{name} is an MCP tool, not a command. Run it with: call {tool} --json '{{...}}'"
+    close = [one for one in commands if one.startswith(name + "-")] or difflib.get_close_matches(name, commands, 3, 0.6)
+    return f"unknown command {name!r}. " + (f"Close ones: {', '.join(close)}. " if close else "") + "--help lists them all"
+
+
 @lru_cache(maxsize=1)
 def parser():
     """Cached: building it costs more than most commands, and parsing never changes it."""
-    result = argparse.ArgumentParser(description="Search and edit Roblox Studio scripts locally.")
+    result = Parser(description="Search and edit Roblox Studio scripts locally.")
     result.add_argument("--version", action="version", version=__version__)
     result.add_argument("--root", type=Path,
                         help="game workspace or projects catalog directory (default: current directory); "
@@ -338,7 +360,9 @@ def parser():
         command.add_argument("--all", action="store_true", help="explicitly select every registered project")
     call = commands.add_parser("call", help="invoke a synchronous MCP tool with JSON arguments", allow_abbrev=False)
     call.add_argument("tool")
-    call.add_argument("--json", default="{}", help="JSON object or - to read from stdin")
+    given = call.add_mutually_exclusive_group()
+    given.add_argument("--json", help="JSON object or - to read from stdin")
+    given.add_argument("payload", nargs="?", metavar="JSON", help="the same object without --json")
     change = commands.add_parser("change", allow_abbrev=False, help="guarded script replacements")
     change.add_argument("--json", required=True, help="MCP change arguments, or - for stdin")
     diff = commands.add_parser("place-diff", aliases=["place_diff"], help="observed script events since a cursor")
@@ -487,7 +511,7 @@ def parser():
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
                      "Use --path to verify selected script contents by hash and --targets for stored properties "
                      "and attributes in the same version. Reads only. No save request or proof of authorship."))
-    studio_saved.add_argument("--place", required=True)
+    studio_saved.add_argument("--place", help=PLACE_HELP)
     studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
     studio_saved.add_argument("--targets", action="append", metavar="JSON",
                               help='one array of 1–32 targets, preferably - for stdin. Example: '
@@ -684,7 +708,7 @@ def invoke(args):
     name = args.command.replace("-", "_")
     if name in ("change", "call"):
         name = args.tool if name == "call" else name
-        data = json_argument(args.json)
+        data = json_argument(args.json if args.json is not None else getattr(args, "payload", None) or "{}")
     elif name == "read":
         data = {"paths": json_argument(args.batch), "place": args.place}
     else:
@@ -742,6 +766,7 @@ def execute(args):
     if args.command in ("live-luau", "live_luau"):
         return live_command(args)
     if args.command == "studio-saved":
+        args.place = args.place or only_place(args.root)
         if args.path is not None or args.version is not None or args.sha256 is not None or args.targets is not None:
             from . import saved_content
             targets = None

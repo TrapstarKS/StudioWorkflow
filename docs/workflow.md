@@ -43,7 +43,7 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `read --place lobby --batch -` | Read a JSON array of up to 16 paths or ranges from stdin. |
 | `place-diff --place lobby [--since N] [--limit 40]` | Page through observed script events. Alias `place_diff`. |
 | `change --json -` | [Replace text in existing scripts](#change-scripts) using a JSON object from stdin. Can send edits immediately. |
-| `call TOOL --json -` | Invoke a synchronous StudioWorkflow MCP tool by name. Supply its JSON arguments and normal approvals. Use MCP for background Studio jobs and the dedicated CLI commands for Play and asset preparation. |
+| `call TOOL --json -` | Invoke a synchronous StudioWorkflow MCP tool by name. Supply its JSON arguments, also accepted without `--json`, and normal approvals. Use MCP for background Studio jobs and the dedicated CLI commands for Play and asset preparation. |
 | `changes --place lobby` | Compare editable files to observed Studio versions. |
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |

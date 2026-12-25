@@ -15,9 +15,10 @@ import subprocess
 import ssl
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from .bridge import digest, read_text
+from .cloud_http import READ_PAUSES, urlopen
 
 ASSETS_API = "https://apis.roblox.com/assets/v1"
 OPERATION_TIMEOUT_SECONDS = 90
@@ -121,14 +122,24 @@ class CloudError(RuntimeError):
 
 
 def call(request, *, timeout=60):
-    try:
-        with urlopen(request, timeout=timeout, context=tls_context()) as response:
-            return json.loads(response.read())
-    except HTTPError as error:
-        error.close()
-        raise CloudError(error.code) from None
-    except (URLError, OSError, HTTPException):
-        raise CloudError() from None
+    """A read without an answer is asked again while `timeout` lasts. Anything else is sent once."""
+    deadline = time.monotonic() + timeout
+    pauses = iter(READ_PAUSES if request.get_method() == "GET" else ())
+    left = timeout
+    while True:
+        try:
+            with urlopen(request, timeout=left, context=tls_context()) as response:
+                return json.loads(response.read())
+        except HTTPError as error:
+            error.close()
+            failure = CloudError(error.code)
+        except (URLError, OSError, HTTPException):
+            failure = CloudError()
+        pause = next(pauses, None)
+        left = deadline - time.monotonic() - (pause or 0)
+        if pause is None or left <= 0 or failure.status is not None and failure.status < 500:
+            raise failure from None
+        time.sleep(pause)
 
 
 def latest_version(key, package_id):
