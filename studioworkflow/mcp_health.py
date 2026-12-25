@@ -64,12 +64,13 @@ def installed_version():
 
 def versions(health, warnings):
     disk, version = fingerprint(), installed_version()
-    stale = bool(version and version != __version__ or disk and LOADED and LOADED != disk)
+    loaded = os.environ.get("STUDIOWORKFLOW_RELAY_VERSION") or __version__
+    stale = bool(loaded != __version__ or version and version != __version__ or disk and LOADED and LOADED != disk)
     if stale:
-        warnings.append(f"MCP outdated (loaded {__version__}, installed {version or 'unknown'}). "
+        warnings.append(f"MCP outdated (loaded {loaded}, installed {version or 'unknown'}). "
                         "Restart this session's connector before editing.")
     code = (health or {}).get("code") or {}
-    return {"loaded": __version__, "installed": version, "loaded_fingerprint": LOADED,
+    return {"loaded": loaded, "installed": version, "loaded_fingerprint": LOADED,
             "disk_fingerprint": disk, "bridge_fingerprint": code.get("fingerprint"), "restart_required": stale}
 
 

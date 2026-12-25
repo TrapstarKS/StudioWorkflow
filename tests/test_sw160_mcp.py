@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import queue
 import tempfile
 import threading
@@ -593,6 +594,16 @@ class RestTests(unittest.TestCase):
         self.send(self.CALL)
         self.assertEqual(self.answered(), 3)
         self.assertEqual([worker.received for worker in self.workers], [[self.LIST], [self.CALL]])
+
+    def test_a_chat_that_rested_across_an_upgrade_is_told_to_restart(self):
+        self.assertEqual(self.proxy.environment["STUDIOWORKFLOW_RELAY_VERSION"], mcp_health.__version__)
+        self.enterContext(mock.patch.object(mcp_health, "fingerprint", return_value=mcp_health.LOADED))
+        self.enterContext(mock.patch.object(mcp_health, "installed_version", return_value=mcp_health.__version__))
+        for relay, warned in ((mcp_health.__version__, 0), ("1.0.0", 1)):
+            warnings = []
+            with mock.patch.dict(os.environ, STUDIOWORKFLOW_RELAY_VERSION=relay):
+                found = mcp_health.versions(None, warnings)
+            self.assertEqual((found["loaded"], found["restart_required"], len(warnings)), (relay, bool(warned), warned))
 
     def test_a_later_list_starts_a_worker_that_goes_too(self):
         self.run_proxy()

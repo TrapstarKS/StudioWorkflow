@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from . import mcp_tools
+from . import __version__, mcp_tools
 from .mcp_tools import canonical
 from .turns import ask_for_turns
 
@@ -110,7 +110,9 @@ def interpreter():
 class Proxy:
     def __init__(self, root, write):
         python, extra = interpreter()
-        self.command, self.environment = [python, "-m", "studioworkflow.mcp", "--worker"], {**os.environ, **extra}
+        self.command = [python, "-m", "studioworkflow.mcp", "--worker"]
+        # The client keeps the tools of the version it connected to, whatever a later worker loads.
+        self.environment = {**os.environ, **extra, "STUDIOWORKFLOW_RELAY_VERSION": __version__}
         if root is not None:
             self.command.extend(["--root", str(root)])
         self.write = write
