@@ -172,9 +172,15 @@ class KnownVersion(SourceCase):
         self.keep(10, age=60)
         self.game.cli = mock.Mock(return_value={"latest_version": 11, "saved_seconds_ago": 3, "safe_to_close": True})
 
+    def refused(self, code, reason):
+        """Closed at the end: one left open warns later, on the stderr of whatever test runs then."""
+        error = HTTPError("u", code, reason, {}, io.BytesIO())
+        self.addCleanup(error.close)
+        return error
+
     def test_a_download_that_failed_once_is_tried_again(self):
         for error in (packages.CloudError(), packages.CloudError(502), URLError("reset"), TimeoutError(),
-                      HTTPError("u", 503, "busy", {}, io.BytesIO()), http.client.IncompleteRead(b"")):
+                      self.refused(503, "busy"), http.client.IncompleteRead(b"")):
             with self.subTest(error=repr(error)):
                 self.download.reset_mock()
                 self.download.side_effect = [error, b"<roblox!new"]
@@ -186,7 +192,7 @@ class KnownVersion(SourceCase):
 
     def test_the_older_copy_is_never_played_once_a_newer_version_is_known(self):
         for error, tries in ((packages.CloudError(), 2), (packages.CloudError(403), 1), (RuntimeError("not a place"), 1),
-                             (HTTPError("u", 404, "gone", {}, io.BytesIO()), 1)):
+                             (self.refused(404, "gone"), 1)):
             with self.subTest(error=repr(error)):
                 self.download.reset_mock()
                 self.download.side_effect = error
