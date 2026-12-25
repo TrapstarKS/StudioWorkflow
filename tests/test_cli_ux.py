@@ -276,6 +276,41 @@ class CommandLineTest(WorkspaceCase):
         self.assertEqual((code, stderr), (0, ""))
 
 
+class UsualMistakesTest(WorkspaceCase):
+    def refused(self, *arguments):
+        said = io.StringIO()
+        with redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
+            cli.parser().parse_args(list(arguments))
+        self.assertEqual(stopped.exception.code, 2)
+        return said.getvalue().splitlines()[-1]
+
+    def test_a_tool_or_a_near_name_is_answered_with_the_command(self):
+        self.assertTrue(self.refused("connect", "--place", "main").endswith(
+            "connect is an MCP tool, not a command. Run it with: call connect --json '{...}'"))
+        self.assertIn("call cloud_luau --json", self.refused("cloud-luau"))
+        self.assertIn("unknown command 'verfy'. Close ones: verify", self.refused("verfy"))
+        self.assertTrue(self.refused("zzzz").endswith("unknown command 'zzzz'. --help lists them all"))
+        self.assertIn("projects_command", self.refused("projects", "zzzz"))
+
+    def test_call_takes_the_object_with_or_without_the_flag(self):
+        self.configure()
+        for given in (["--json", '{"limit": 3}'], ['{"limit": 3}'], []):
+            with self.subTest(given=given), mock.patch("studioworkflow.mcp.call_tool", return_value={}) as called:
+                cli.execute(cli.parser().parse_args(["--root", str(self.root), "call", "changes", *given]))
+                self.assertEqual(called.call_args.args[1:], ("changes", {"limit": 3} if given else {}))
+        self.refused("call", "changes", "{}", "--json", "{}")
+
+    def test_the_only_place_of_a_saved_version_needs_no_name(self):
+        self.configure()
+        asked = cli.parser().parse_args(["--root", str(self.root), "studio-saved"])
+        with mock.patch.object(cli, "saved_status", return_value={}) as status:
+            cli.execute(asked)
+        self.assertEqual(status.call_args.args[1], "main")
+        installation.configure(self.root, {"other": {"place_id": 6}}, plugins_dir=self.base / "plugins")
+        with self.assertRaisesRegex(ValueError, "several places"):
+            cli.execute(cli.parser().parse_args(["--root", str(self.root), "studio-saved"]))
+
+
 class PortListeningTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "reads the Windows TCP table")
     def test_reads_listeners_from_the_tcp_table(self):
