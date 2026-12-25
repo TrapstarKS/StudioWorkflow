@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from studioworkflow import __main__ as cli
-from studioworkflow import installation, projects, workspace_memory
+from studioworkflow import bridge, installation, projects, workspace_memory
 
 from test_cli_ux import unused_port
 
@@ -56,6 +56,16 @@ class OpenedGameTests(unittest.TestCase):
         with mock.patch.object(workspace_memory, "remember_workspace") as remember:
             workspace_memory.remember_game(workspace.root)
         remember.assert_not_called()
+
+    def test_a_bridge_starts_when_the_memory_cannot_be_written(self):
+        for failure in (OSError("denied"), RuntimeError("no home folder")):
+            with mock.patch.object(workspace_memory, "workspace_memory_file", side_effect=failure):
+                workspace_memory.remember_game(self.base / "game")
+        self.memory.parent.mkdir()
+        with (self.memory.parent / ".workspaces.json.lock").open("a+b") as held:  # another process writes: no wait
+            bridge.lock_file(held)
+            workspace_memory.remember_game(self.base / "game")
+        self.assertFalse(self.memory.exists())
 
     def test_a_game_in_the_temporary_folder_is_not_kept(self):
         with mock.patch.dict(os.environ), mock.patch.object(workspace_memory, "remember_workspace") as remember:

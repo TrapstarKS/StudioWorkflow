@@ -1,6 +1,7 @@
 """The games this user has opened, in the user's own StudioWorkflow folder: {folder: game folder}. A folder that is no
 game names the one that setup linked to it, and a game names itself."""
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -44,8 +45,9 @@ def remember_workspace(start: Path, folder: Path, *, blocking=True):
 
 def remember_game(root: Path):
     """A game whose bridge runs is listed by `projects list` from then on. One in the temporary folder is a test."""
-    root = Path(root).resolve()
-    chosen = os.environ.get("STUDIOWORKFLOW_WORKSPACE_MEMORY")
-    if chosen or not root.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+    with suppress(OSError, ValueError, RuntimeError):  # a bridge starts without it
+        root = Path(root).resolve()
+        if not os.environ.get("STUDIOWORKFLOW_WORKSPACE_MEMORY") and root.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+            return
         if workspace_memory().get(str(root)) != str(root):
             remember_workspace(root, root, blocking=False)  # else at the next start
