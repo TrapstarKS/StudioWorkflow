@@ -26,8 +26,10 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "build/mac-job"
 KINDS = ("install", "suite", "build", "check", "rust", "native", "play")
-# Side by side on GitHub. play needs the installation of install, and check the executables of build.
-PARTS = {"user": ("install", "suite", "play"), "tools": ("build", "check"), "rust": ("rust", "native")}
+# Side by side on GitHub, the suite once for each Python. play needs the installation of install, and check the
+# executables of build.
+PARTS = {"user": ("install", "suite", "play"), "suite": ("suite",), "tools": ("build", "check"),
+         "rust": ("rust", "native")}
 CRATES = ("tools", "core")
 TAIL_LINES, TAIL_CHARACTERS = 120, 12_000
 SUMMARY_LIMIT = 900_000  # GitHub drops a step summary above 1 MiB

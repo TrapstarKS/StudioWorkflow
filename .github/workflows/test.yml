@@ -107,7 +107,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [user, tools, rust]
+        part: [user, suite, tools, rust]
+        include:
+          - part: user
+            python: python3.14
+          - part: suite
+            python: python3.11
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -126,7 +131,7 @@ jobs:
       # Saved after a failure too, so the run that checks the fix does not compile the dependencies again.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
-        if: matrix.part != 'user'
+        if: ${{ !matrix.python }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -134,9 +139,9 @@ jobs:
             tools/target
             core/target
           key: cargo-mac-${{ matrix.part }}-${{ runner.arch }}-${{ steps.rust.outputs.key }}
-      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11 --part ${{ matrix.part }}
+      - run: python3.14 -u tests/mac_job.py --python ${{ matrix.python || 'python3.14' }} --part ${{ matrix.part }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && matrix.part != 'user' && steps.cache.outputs.cache-hit != 'true'
+        if: always() && !matrix.python && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/index
