@@ -49,6 +49,7 @@ def run(core, game, a):
     if not saving or call is None:
         return finish(core, game, a, place, paths, saving)
     own = copy.copy(game)
+    own._studio = None  # past the limit of a call, other calls use or close the connection of `game`
 
     def task():
         with core.CALLS.lent(call):

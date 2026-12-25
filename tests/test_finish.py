@@ -305,6 +305,16 @@ class SaveTests(FinishCase):
             with self.assertRaisesRegex(RuntimeError, "Cannot read this saved version"):
                 saved_content.verify(self.root, "lobby", read, version=12)
 
+    def test_a_save_that_goes_on_alone_shares_no_studio_connection(self):
+        game, seen = self.desk(), []
+        game._studio = object()
+        original = game.cli
+        with mock.patch.object(mcp, "tool_studio", side_effect=lambda own, a: seen.append(own._studio) or dict(SAVED)), \
+                mock.patch.object(mcp.Calls, "current", return_value=mock.Mock(abandoned=False)):
+            self.assertEqual(self.save(game)["verdict"], "saved")
+        self.assertEqual(seen, [None])
+        self.assertIsNotNone(game._studio)
+
     def test_a_save_longer_than_a_call_answers_its_handle_and_goes_on(self):
         self.enterContext(mock.patch.object(finish, "SAVE_MARGIN", 0))
         game, release = self.desk(), threading.Event()
