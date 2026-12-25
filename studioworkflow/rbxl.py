@@ -1,6 +1,6 @@
 """Offline queries of .rbxl/.rbxm/.rbxlx/.rbxmx files through the rbx_query binary.
 
-Long-lived callers (the MCP server) set KEEP_OPEN so the binary stays up with the last file decoded."""
+Long-lived callers (the MCP server) set KEEP_OPEN so the binary stays up with the last file open."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ MAX_OFFSET = 2_147_483_647
 INVALID_PAGE = "Missing or inconsistent rbx_query text pages. Update the binary."
 REQUEST_SECONDS = 120
 KEEP_OPEN = False
-# A decoded place holds several times its file size in memory, so an idle server is closed.
+# The last file and the columns read from it stay in memory, and an XML one whole, so an idle server is closed.
 IDLE_SECONDS = 300
 # A binary without --serve reads stdin to the end and never reports ready.
 READY_SECONDS = 3

@@ -40,7 +40,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Session | `setup`, `update`, `status`, `studio` (open the right place, save, saved, close, wait) |
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
-| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name. A place of hundreds of thousands of instances [opens in under a second](#large-files) |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
@@ -126,7 +126,7 @@ Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved prop
 
 ### Scan a whole file
 
-`scan` reads every instance once and answers what `tree` and `find` cannot: which instances use an asset, what a property is set to across a map, which scripts mention a word, how many instances each folder holds. `rbxl_query` keeps the file decoded, so each question after the first costs only the pass.
+`scan` reads every instance once and answers what `tree` and `find` cannot: which instances use an asset, what a property is set to across a map, which scripts mention a word, how many instances each folder holds. `rbxl_query` keeps the file open, so each question after the first costs only the pass.
 
 ```json
 {"file":"sample.rbxl","action":"scan","pattern":"rbxassetid://(\\d+)","group_by":"match"}
@@ -182,6 +182,14 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 - Inspect the returned property name, `attribute_status` and each decoded entry's `type`, `value` or `error`. `partial`, `limit_exceeded` and `invalid_or_unsupported` leave values unresolved. Distinguish `missing` from `not_selected`. Keep source and values private.
 
 An explicit page request (even `offset: 0`) requires valid paging metadata. Decoding requires an attribute status. If the reader ignores either request, check the [effective binary](#binaries) and update it. MCP refuses an entire page over 60,000 JSON characters. Retry the read at the same offset with a smaller `max_chars`, or read fewer properties in separate sequences.
+
+### Large files
+
+A `.rbxl` or `.rbxm` stays compressed in memory. Opening it reads the tree and the names, and a question decodes only the properties that it needs. The first answer about a place of 460,000 instances (22.8 MB) takes about 0.2 seconds and 60 MB of memory, and a `pattern` alone over all of its text half a second and 80 MB.
+
+- An `.rbxlx` or `.rbxmx` is decoded whole, and so is a binary file with instances outside its tree. Ask a large place in its binary form.
+- A file that is cut short, or that claims sizes it cannot hold, answers `cannot decode binary place or model` and the reason. When only the bytes of one property are damaged, the questions that do not read it are answered.
+- The limits are 1 GB for the file and 512 MB for one block of it, unpacked.
 
 ## Health and recovery
 
