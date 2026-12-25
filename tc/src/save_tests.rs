@@ -138,6 +138,22 @@ fn health_rejects_offline_play_wrong_inventory_conflicts_and_pending_edits() {
 }
 
 #[test]
+fn a_late_answer_is_told_from_a_wrong_one() {
+    let mut told = json!({"ok":true,"status":{"main":{
+        "place":"main", "state":"ready", "observer_version":crate::OBSERVER_VERSION,
+        "protocol_version":3, "scripts":10, "last_full_snapshot":1, "heartbeat_age_seconds":0.1,
+        "restart_required":false, "outbound_paused":false, "sync_pending":0, "sync_issues":[]
+    }}});
+    assert_eq!(judge(told.clone(), "main", 10), Health::Ready);
+    told["status"]["main"]["heartbeat_age_seconds"] = json!(1.4);
+    assert_eq!(judge(told.clone(), "main", 10), Health::Late);
+    assert_eq!(judge(told.clone(), "main", 9), Health::Wrong);
+    told["status"]["main"]["sync_pending"] = json!(1);
+    assert_eq!(judge(told, "main", 10), Health::Wrong);
+    assert_eq!(judge(Value::Null, "main", 10), Health::Wrong);
+}
+
+#[test]
 fn confirmation_requires_a_new_sent_save_then_a_higher_version() {
     assert!(can_start(&SaveState::Idle, None));
     assert!(can_start(&done(Some(42)), Some(42)));

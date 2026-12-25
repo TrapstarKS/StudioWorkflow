@@ -635,6 +635,7 @@ struct Observer {
     initialized: bool,
     scanned_version: Option<u64>,
     last_heartbeat: Instant,
+    whole_heartbeat: Instant,
     pause_until: Option<Instant>,
     read_only: bool,
     api_writable: bool,
@@ -804,9 +805,15 @@ impl Observer {
             return Err(Failure::Paused(1.0));
         }
         self.last_heartbeat = started;
+        // A bridge busy with another place answers at once, without looking at the pending edits. That tells a save
+        // nothing: one already sent goes on, and its receipt waits for a whole answer.
+        let whole = response["busy"] != true;
+        if whole {
+            self.whole_heartbeat = started;
+        }
         self.api_writable = self.initialized && api_write_ready(&response)
             && response["epoch"].as_u64() == Some(bridge.epoch()) && response["operations"].is_array();
-        self.save_ready = self.api_writable && save::clean_heartbeat(&response, bridge.epoch());
+        self.save_ready = self.api_writable && if whole { save::clean_heartbeat(&response, bridge.epoch()) } else { self.save_ready };
         if !self.save_ready {
             // The bridge already delivered this batch. End the save before handling it normally.
             saves.interrupt("sync_pending");
@@ -1215,6 +1222,7 @@ fn observe(options: Options, workspace: Workspace, session_tag: String, status: 
         initialized: false,
         scanned_version: None,
         last_heartbeat: Instant::now() - Duration::from_secs(10),
+        whole_heartbeat: Instant::now() - Duration::from_secs(10),
         pause_until: None,
         read_only: options.read_only,
         api_writable: false,

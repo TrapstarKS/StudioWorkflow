@@ -1252,6 +1252,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return {
             "ok": True,
             "complete": True,
+            "busy": True,  # The rest of a heartbeat was not looked at: this says nothing about pending edits.
             "operations": [],
             "snapshot_required": False,
             "restart_required": restart_required,

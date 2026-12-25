@@ -476,10 +476,10 @@ def parser():
     readiness_option(studio_save)
     studio_resolve = commands.add_parser(
         "studio-resolve-save", help="settle a Team Create save whose receipt was lost, by reading the saved version",
-        description=("Read the newest saved version with the Studio account that joins the place, and compare all of its "
-                     "scripts with the place. The save is settled as saved when that version was made after the request "
-                     "and holds them, and as not saved otherwise, which allows one new save. Without a complete read "
-                     "the block stays. Never saves, publishes or closes."))
+        description=("Read the saved versions with the Studio account that joins the place. The save is settled as saved "
+                     "when a version made after the request holds every script of the place, as it was then or as it is "
+                     "now, and as not saved when the newest version is from before the request, which allows one new "
+                     "save. Without that proof the block stays. Never saves, publishes or closes."))
     studio_resolve.add_argument("--place", required=True)
     progress_option(studio_resolve)
     studio_saved = commands.add_parser(
