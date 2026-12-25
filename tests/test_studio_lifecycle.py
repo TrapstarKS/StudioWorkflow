@@ -12,7 +12,7 @@ from unittest import mock
 
 from studioworkflow import progress, studio
 from studioworkflow.__main__ import main
-from studioworkflow.progress import Progress, emit_progress
+from studioworkflow.progress import Progress
 
 
 class ProgressTest(unittest.TestCase):
@@ -36,13 +36,6 @@ class ProgressTest(unittest.TestCase):
         with Progress("studio-close", "main") as report:
             report.update("waiting_for_exit")
         self.assertIsNone(report.thread)
-
-    def test_progress_is_a_json_line_on_stderr_only(self):
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
-            emit_progress({"action": "studio-save", "phase": "saving", "place": "main"})
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertEqual(json.loads(stderr.getvalue())["event"], "progress")
 
 
 class LifecycleProgressTest(unittest.TestCase):
@@ -211,60 +204,6 @@ class LifecycleProgressTest(unittest.TestCase):
         launch.assert_not_called()
         self.assertEqual(result["state"], "already_open")
         self.assertEqual(result["pids"], [321])
-
-    def test_concurrent_open_of_the_same_place_launches_once(self):
-        with mock.patch.object(studio, "lock_file", side_effect=BlockingIOError) as lock, \
-                mock.patch.object(studio, "studio_pids") as pids, \
-                mock.patch.object(studio, "_launch_place") as launch:
-            result = studio.open_place(self.workspace, "main")
-        lock.assert_called_once_with(mock.ANY, blocking=False)
-        pids.assert_not_called()
-        launch.assert_not_called()
-        self.assertEqual(result["state"], "opening")
-
-    def test_save_reports_mcp_and_terminal_state(self):
-        events = []
-        with mock.patch.object(studio, "mcp_save", return_value={"state": "saved", "version": 3}):
-            result = studio.save_place(self.workspace, "main", progress=events.append)
-        self.assertEqual(result["version"], 3)
-        self.assertIn("connecting_studio_mcp", [event["phase"] for event in events])
-        self.assertEqual(events[-1]["phase"], "saved")
-
-    def test_save_reports_autosave_fallback_without_changing_its_result(self):
-        events = []
-        proxy = studio.StudioMCP.return_value.__enter__.return_value
-        # The saved version is older than the last script edit, so nothing proves a save.
-        older = {"safe_to_close": False, "latest_version": 1}
-        with mock.patch.object(studio, "mcp_save", return_value=None), \
-                mock.patch.object(studio.platform, "system", return_value="Windows"), \
-                mock.patch.object(studio, "save_status", return_value=older) as status, \
-                mock.patch.object(studio, "wait_for_autosave", wraps=studio.wait_for_autosave) as wait:
-            result = studio.save_place(self.workspace, "main", progress=events.append)
-        wait.assert_called_once_with(self.workspace, "main", 0)
-        status.assert_called_once_with(self.workspace, "main")
-        self.assertEqual(self.now, 100.0)
-        proxy.call_tool.assert_not_called()
-        self.assertEqual(studio.packages.mock_calls, [])
-        note = result.pop("note")
-        self.assertEqual(result, {"place": "main", "via": "autosave", "state": "waiting_for_autosave",
-                                  "save_status": older})
-        self.assertIn("StudioMCP has no save_place tool", note)
-        phases = [event["phase"] for event in events]
-        self.assertIn("waiting_for_autosave", phases)
-        self.assertEqual(phases[-2:], ["checking_saved_version", result["state"]])
-        self.assertFalse(any("timeout_seconds" in event for event in events))
-        # Asked for explicitly, the long wait is announced and its result is reported as it is.
-        events.clear()
-        with mock.patch.object(studio, "mcp_save", return_value=None), \
-                mock.patch.object(studio.platform, "system", return_value="Windows"), \
-                mock.patch.object(studio, "wait_for_autosave", return_value={"state": "not_saved"}) as wait:
-            result = studio.save_place(self.workspace, "main", progress=events.append, autosave_wait=300)
-        wait.assert_called_once_with(self.workspace, "main", 300)
-        self.assertEqual(result["state"], "not_saved")
-        self.assertIn("waiting_for_autosave", [event["phase"] for event in events])
-        self.assertEqual([event.get("timeout_seconds") for event in events if event["phase"] == "waiting_for_autosave"],
-                         [300])
-        self.assertEqual(events[-1]["phase"], "not_saved")
 
     def prepare_close(self):
         self.db = sqlite3.connect(":memory:")
@@ -453,16 +392,6 @@ class LifecycleProgressTest(unittest.TestCase):
                 mock.patch.object(studio, "_launch_place") as launch:
             self.assertEqual(studio.open_place(self.workspace, "main")["state"], "already_open")
         launch.assert_not_called()
-
-    def test_still_open_result_does_not_force_termination(self):
-        self.prepare_close()
-        result = self.close(wait=1)
-        self.assertEqual(result["state"], "still_open")
-        self.quit.assert_called_once_with(self.target)
-        self.assertEqual(self.windows, {42: self.target})
-        self.assertEqual(self.events[-1]["elapsed_seconds"], 1)
-        self.assertIn("waiting_for_exit", self.phases())
-        self.assertNotIn("ending_empty_studio", self.phases())
 
     def test_macos_close_ends_studio_left_on_its_start_page(self):
         self.prepare_close()

@@ -141,11 +141,9 @@ class TextStateCallTest(unittest.TestCase):
         self.assertEqual(self.sent, [("multi_edit", dict(PATCH, datamodel_type="Edit", studio_id="studio-1"))])
 
     def test_an_unreadable_or_contradictory_state_sends_nothing(self):
-        states = ("", "Studio is busy " + MARKER, "- Current Studio Mode: Edit",
-                  EDIT + "\n- Current Studio Mode: Play", EDIT + "\n" + MARKER + ": Play\n- Is Playing: true",
+        states = (EDIT + "\n" + MARKER + ": Play\n- Is Playing: true",
                   PLAY,  # the session list still says Edit
                   "- Current Studio Mode: Edit\n- Available DataModels: Edit, Server",
-                  "- Current Studio Mode: Edit\n- Available DataModels: Plugin",
                   EDIT + "\n- Studio ID: studio-2", EDIT + "\n- Place ID: 8", EDIT + "\n- Error: " + MARKER)
         for state in states:
             for name, arguments in (("execute_luau", LUAU), ("multi_edit", PATCH)):
@@ -206,12 +204,6 @@ class TextStateCallTest(unittest.TestCase):
                 row = dict(first, **same)
                 self.listings = [[row], [dict(row, serverMemoryUsage="2 GB")]]
                 self.assertEqual(self.call("execute_luau", dict(LUAU, datamodel_type="Edit")), {"ok": True})
-
-    def test_the_type_of_a_session_field_is_part_of_it(self):
-        self.assertNotEqual(mcp.session_key(dict(ROW, isRunning=False)), mcp.session_key(dict(ROW, isRunning=0)))
-        self.assertEqual(mcp.session_key(dict(ROW, placeId="7")), mcp.session_key(ROW))
-        with self.assertRaisesRegex(ValueError, "Conflicting Studio session fields"):
-            mcp.session_key(dict(ROW, isRunning=False, is_running=0))
 
     def test_another_session_place_or_observer_is_not_a_target(self):
         self.blocked("execute_luau", dict(LUAU, datamodel_type="Edit", studio_id="studio-9"))

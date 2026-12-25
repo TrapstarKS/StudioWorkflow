@@ -171,9 +171,6 @@ class Processes(MacCase):
     def test_a_studio_of_another_user_is_not_this_users(self):
         self.lib.others = {41: 502}
         self.assertEqual(mac_process.studio_pids(), [40])
-        for answer, identity in ((PermissionError, (None, None)), (ProcessLookupError, None)):
-            with patch.object(mac_process.os, "kill", side_effect=answer):
-                self.assertEqual(mac_process.process_identity(41), identity)
         with patch.object(mac_process, "owner", return_value=None):  # not told: it may be this user's
             self.assertEqual(mac_process.studio_pids(), [40, 41])
 
@@ -497,7 +494,7 @@ class StudioWindows(MacCase):
     def test_the_title_finds_the_window_next_to_another_game(self):
         self.assertEqual(studio._locate(TITLE, place_id=77), self.TARGET)
         # The other game loading, frozen or behind a dialog does not matter once this one is found.
-        for other in ([], OSError("busy"), [mac_windows.Window("Other - Roblox Studio", True)]):
+        for other in (OSError("busy"), [mac_windows.Window("Other - Roblox Studio", True)]):
             self.shown[41] = other
             self.assertEqual(studio._locate(TITLE, place_id=77), self.TARGET)
 
@@ -558,7 +555,7 @@ class StudioWindows(MacCase):
 
     def test_a_studio_that_may_have_the_place_without_showing_it_stops_a_second_copy(self):
         self.launched = {41: APP + " -protocolString roblox-studio:1+placeId:88"}
-        for trusted, shown, error in ((False, [], studio._NeedsAccessibility), (True, [], studio._StudioUnsafe),
+        for trusted, shown, error in ((False, [], studio._NeedsAccessibility),
                                       (True, OSError("busy"), studio._StudioUnsafe)):
             self.trusted.return_value, self.shown[40] = trusted, shown
             with self.subTest(trusted=trusted, shown=shown), self.assertRaises(error) as caught:

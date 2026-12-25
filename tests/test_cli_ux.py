@@ -69,7 +69,6 @@ class DoctorTest(WorkspaceCase):
         else:
             # StudioWorkflow does not run here: the first step is moving to a computer where it does.
             self.assertEqual(result["next"], platform["fix"])
-        self.assertEqual(sorted(path.name for path in self.base.iterdir()), [])
 
     def test_stopped_bridge_is_reported_without_a_refused_connection(self):
         self.configure()

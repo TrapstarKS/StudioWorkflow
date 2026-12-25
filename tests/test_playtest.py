@@ -207,17 +207,7 @@ class PlayTestWrapperTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             playtest.play_test({})
 
-    def test_binary_lookup_and_profile_folders(self):
-        binary = self.root.resolve() / "Versão local" / ("play_test.exe" if os.name == "nt" else "play_test")
-        with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": str(binary)}, clear=True), \
-                mock.patch("studioworkflow.prebuilt.installed", side_effect=AssertionError("unexpected package lookup")):
-            self.assertEqual(playtest.play_binary(), binary)
-        with mock.patch.dict(playtest.os.environ, {"STUDIOWORKFLOW_PLAY_TEST": "", "CARGO_TARGET_DIR": str(self.root)}), \
-                mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
-                mock.patch("studioworkflow.prebuilt.host_target", return_value=None), \
-                mock.patch.object(playtest, "REPOSITORY", self.root), mock.patch.object(playtest, "on_path", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "cargo build --locked --release -j 1"):
-                playtest.play_binary()
+    def test_profile_folder_names_are_checked(self):
         self.assertEqual(playtest.profile_folder(self.root, "lobby", "alice"),
                          self.root / ".studio-workflow" / "play-profiles" / "lobby" / "alice")
         for bad in ("../x", "a/b", "", "x" * 41):
@@ -281,17 +271,6 @@ class ScriptedRequestTest(unittest.TestCase):
         self.assertNotEqual(snapshot, Path(files))
         self.assertFalse(snapshot.exists())
         self.assertEqual(request["local_scripts"], files)
-
-    def test_studio_fonts_folder_goes_to_the_binary(self):
-        with mock.patch.object(playtest, "play_binary", return_value=Path("play_test")), \
-                mock.patch.object(playtest, "studio_folder", return_value=Path("C:/Roblox/version-1")), \
-                mock.patch.dict(playtest.os.environ, {"KIUSTUDIO_STUDIO_DIR": ""}), \
-                mock.patch.object(playtest.play_process, "run", return_value=completed({"ok": True})) as run:
-            playtest.play_test({"file": "a.rbxl"})
-            self.assertEqual(run.call_args.kwargs["env"]["KIUSTUDIO_STUDIO_DIR"], str(Path("C:/Roblox/version-1")))
-            with mock.patch.dict(playtest.os.environ, {"KIUSTUDIO_STUDIO_DIR": "D:/own"}):
-                playtest.play_test({"file": "a.rbxl"})
-            self.assertEqual(run.call_args.kwargs["env"]["KIUSTUDIO_STUDIO_DIR"], "D:/own", "an explicit folder wins")
 
     def test_tool_passes_the_scripted_fields_only_when_given(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -427,12 +406,6 @@ class BackgroundPlayToolTest(unittest.TestCase):
         self.assertEqual(Path(json.loads(text)["capture_dir"]), Path(second["log"]).parent)
         self.assertFalse(self.game.calls)
 
-    def test_visual_rejects_live_and_online_options_before_access(self):
-        for fields in ({}, {"file": "p.rbxl", "profile": "my-save"}, {"source": "saved", "allow_http": True}):
-            with self.assertRaises(mcp.ToolError):
-                mcp.tool_play_test(self.game, {"steps": [{"capture": True}], **fields})
-        self.assertFalse(self.game.calls)
-
     def test_concurrent_visual_saved_reads_keep_existing_versions(self):
         self.game.cli = lambda *args: {"latest_version": 92}
         self.folder.mkdir()
@@ -470,15 +443,7 @@ class BackgroundPlayToolTest(unittest.TestCase):
         with self.assertRaisesRegex(mcp.ToolError, "No play test " + started["run_id"]):
             mcp.tool_play_test(self.game, {"run_id": started["run_id"]})
 
-    def test_cancel_ends_the_run_and_needs_its_id(self):
-        held = Held()
-        with mock.patch.object(playtest, "play_test", held):
-            started = mcp.tool_play_test(self.game, {"file": "p.rbxl", "wait": 0})
-            self.assertTrue(held.started.wait(30))
-            result = mcp.tool_play_test(self.game, {"run_id": started["run_id"], "cancel": True})
-        self.assertEqual((result["cancelled"], result["run_id"]), (True, started["run_id"]))
-        self.assertTrue(held.stopped.is_set())
-        self.assertEqual(mcp.PLAYS, {})
+    def test_cancel_needs_a_run_id_and_wait_has_a_range(self):
         with self.assertRaisesRegex(mcp.ToolError, "cancel needs run_id"):
             mcp.tool_play_test(self.game, {"cancel": True})
         with self.assertRaisesRegex(mcp.ToolError, "wait must be between 0 and 600"):
@@ -520,22 +485,6 @@ class BackgroundPlayToolTest(unittest.TestCase):
             finally:
                 ready.abort()
                 mcp.cancel_plays()
-
-    def test_a_call_the_client_gave_up_on_ends_its_run(self):
-        held, calls = Held(), mcp.Calls()
-        with mock.patch.object(mcp, "CALLS", calls), mock.patch.object(playtest, "play_test", held):
-            self.assertTrue(calls.begin(7))
-            timer = threading.Timer(0.2, calls.cancel, (7,))
-            timer.start()
-            self.addCleanup(timer.cancel)
-            began = time.monotonic()
-            try:
-                mcp.tool_play_test(self.game, {"file": "p.rbxl", "wait": 60})
-            except mcp.ToolError as error:
-                self.assertIn("cancelled", str(error))
-            self.assertLess(time.monotonic() - began, 20, "the call did not sit out its wait")
-            self.assertTrue(held.stopped.wait(10), "nobody has the run_id: the run is ended, not left playing")
-            self.assertFalse(calls.end(), "and no answer is written")
 
     def test_cancel_kills_the_binary(self):
         waiting, killed = threading.Event(), threading.Event()

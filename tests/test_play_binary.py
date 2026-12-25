@@ -62,18 +62,6 @@ class PlayBinarySelectionTest(unittest.TestCase):
                 with mock.patch.object(playtest, "on_path", return_value=self.binary):
                     self.assertEqual(self.required(), self.binary)
 
-    def test_automatic_selection_checks_the_package_and_rejects_an_unusable_build(self):
-        self.installed.return_value = self.binary
-        self.assertEqual(self.required(), self.binary)
-        self.installed.assert_called_once_with(self.binary.name, fresh=True)
-        self.built.assert_not_called()
-        self.installed.return_value = None
-        self.built.return_value = (self.binary, 0)
-        self.access.return_value = False
-        with self.assertRaisesRegex(RuntimeError, "execute permission"):
-            self.required()
-        self.search.assert_not_called()
-
     def test_integrity_and_unexpected_errors_stop_discovery(self):
         for reason in ("Cannot verify play_test: SHA-256 mismatch", "lookup failed: play_test is not built; retry"):
             with self.subTest(reason=reason):

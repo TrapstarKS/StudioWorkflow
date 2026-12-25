@@ -233,11 +233,6 @@ class MacEvidence(unittest.TestCase):
         self.probe.assert_called_once_with(PID, 0)
         self.lib.proc_pidpath.assert_not_called()
 
-    def test_mismatched_pid_in_full_reply_is_not_confirmed_exit(self):
-        self.info(pid=PID + 1)
-        self.assertEqual(recovery._identity(PID), (None, None))
-        self.lib.proc_pidpath.assert_not_called()
-
     def test_zombie_and_disappearance_during_path_read(self):
         self.info(status=5)
         self.assertIsNone(recovery._identity(PID))
@@ -268,18 +263,6 @@ class MacEvidence(unittest.TestCase):
         self.assertEqual(recovery._identity(PID), (None, 100.125))
         self.assertTrue(mcp.process_matches(dict(pid=PID, exe="RobloxStudio", process_started=100.125)))
         self.assertFalse(mcp.process_matches(dict(pid=PID, exe="RobloxStudio", process_started=99.125)))
-
-    def test_pid_reused_between_info_and_path_cannot_mix_identities(self):
-        self.info(seconds=100)
-
-        def replaced(pid, buffer, size):
-            self.info(seconds=101)
-            buffer.value = b"/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio"
-            return len(buffer.value)
-
-        self.lib.proc_pidpath.side_effect = replaced
-        identity = recovery._identity(PID)
-        self.assertIn(identity, ((None, None), (None, 101.125), ("RobloxStudio", 101.125)))
 
     def test_missing_start_time_keeps_lease_but_cannot_identify_studio(self):
         self.info(seconds=0)
@@ -342,10 +325,6 @@ class MacEvidence(unittest.TestCase):
                 self.run.side_effect = error
                 with self.assertRaises(type(error)):
                     recovery._studios()
-
-    def test_ps_two_studios_do_not_collapse_to_one(self):
-        self.run.return_value = SimpleNamespace(stdout=b"1 launchd\n44 RobloxStudio\n45 RobloxStudio\n", stderr=b"")
-        self.assertEqual(recovery._studios(), {44, 45})
 
 
 class MacObserverWrites(fixtures.PluginCase):

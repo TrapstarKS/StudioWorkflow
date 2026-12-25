@@ -72,7 +72,6 @@ class Selection(Fixture):
                 self.assertEqual(seconds, 2)
                 self.assertTrue(writer.in_transaction)
                 self.assertEqual(supervisor.core_status(self.ws)["failures"], 3)
-                time.sleep(1)
                 writer.rollback()
                 return False
 

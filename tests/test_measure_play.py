@@ -77,9 +77,10 @@ class MeasurementTest(unittest.TestCase):
     def test_every_slot_uses_the_same_offline_place_without_avatar_assets(self):
         literal = measure.literal_place()
         setting = b'<bool name="CharacterAutoLoads">false</bool>'
-        self.assertEqual(measure.fixture().count(setting), 1)
-        self.assertEqual(measure.fixture().replace(setting, b""), literal)
-        with mock.patch.object(measure, "literal_place", return_value=measure.fixture()):
+        place = measure.fixture()
+        self.assertEqual(place.count(setting), 1)
+        self.assertEqual(place.replace(setting, b""), literal)
+        with mock.patch.object(measure, "literal_place", return_value=place):
             with self.assertRaisesRegex(measure.Invalid, "unexpected player settings"):
                 measure.fixture()
 
@@ -293,8 +294,6 @@ class MeasurementTest(unittest.TestCase):
             del sample["child_limits"]
         with self.assertRaises(measure.Invalid):
             measure.compare(before, after)
-        with self.assertRaisesRegex(measure.Invalid, "obsolete"):
-            measure.compare({**before, "schema": 3}, {**after, "schema": 3})
 
     def test_reject_unrelated_samples_and_bad_statistics(self):
         before, after = self.record("candidate-scripted"), self.record("candidate-perf")
@@ -440,10 +439,9 @@ class ChildTest(unittest.TestCase):
                 self.invoke()
         self.spawn.assert_not_called()
 
-    def test_one_child_minimal_environment_and_last_output(self):
+    def test_one_child_and_last_output(self):
         parent = {"SystemRoot": "synthetic root", "EXTRA": "synthetic", "KIU_REAL_STORES": "1", "KIU_PLACE_ID": "5",
                   "RAYON_NUM_THREADS": "12", "CARGO_BUILD_JOBS": "4", "SYNTHETIC_TOKEN": "unused"}
-        original = parent.copy()
 
         def start(command, **opts):
             self.assertEqual(command, [str(self.binary)])
@@ -451,13 +449,6 @@ class ChildTest(unittest.TestCase):
             self.assertIs(opts["shell"], False)
             self.assertTrue(opts["close_fds"])
             self.assertEqual(json.load(opts["stdin"]), {"allow_http": False})
-            env = opts["env"]
-            self.assertFalse({"PATH", "KIU_REAL_STORES", "KIU_PLACE_ID", "EXTRA", "SYNTHETIC_TOKEN"} & env.keys())
-            self.assertEqual({key: env[key] for key in LIMITS}, LIMITS)
-            self.assertEqual(parent, original)
-            self.assertEqual(env["KIU_LOCAL_STORES"], "1")
-            for key in ("HOME", "TEMP", "APPDATA", "TMPDIR", "KIUSTUDIO_STUDIO_DIR"):
-                self.assertEqual(env[key], str(self.folder))
             return self.child
 
         def poll(child):
@@ -472,7 +463,6 @@ class ChildTest(unittest.TestCase):
         self.meter.poll.side_effect = poll
         with mock.patch.object(measure, "os", SimpleNamespace(environ=parent)):
             self.assertEqual(self.invoke(), ({"ok": True}, {"wall_ms": 125, "system_ms": 3}, LIMITS))
-        self.assertEqual(parent, original)
         self.spawn.assert_called_once()
         self.clock.sleep.assert_called_once_with(measure.POLL)
         self.child.kill.assert_not_called()

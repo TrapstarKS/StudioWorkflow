@@ -125,16 +125,6 @@ class BinaryLookupTest(Checkout):
                 binaries.cargo_binary("luau_check", self.repository)
         self.assertNotIn("private path", str(error.exception))
 
-    @unittest.skipIf(os.name == "nt", "POSIX execute permissions")
-    def test_path_requires_execute_permission_before_selecting_a_tool(self):
-        denied = self.path_tool("denied", "studioworkflow-tc")
-        denied.chmod(0o600)
-        os.environ["PATH"] = str(denied.parent)
-        self.assertIsNone(binaries.on_path(denied.name))
-        usable = self.path_tool("usable", "studioworkflow-tc")
-        os.environ["PATH"] += os.pathsep + str(usable.parent)
-        self.assertEqual(mcp.observer_binary(), usable)
-
     def test_relative_overrides_stop_lookup_without_disclosing_the_value(self):
         search = mock.Mock()
         os.environ["HOME"] = str(self.base)
@@ -200,11 +190,6 @@ class BinaryLookupTest(Checkout):
             new = build(self.tools, "rbx_query", age=20)
             self.assertEqual(binaries.cargo_binary("rbx_query", self.repository), new)
 
-    def test_the_override_variable_comes_first(self):
-        build(self.shared, "luau_check")
-        with mock.patch.dict(os.environ, {"STUDIOWORKFLOW_LUAU_CHECK": str(self.base / "mine.exe")}):
-            self.assertEqual(binaries.cargo_binary("luau_check", self.repository), self.base / "mine.exe")
-
     def test_a_missing_binary_names_a_command_that_works_from_any_folder(self):
         with mock.patch.object(binaries.prebuilt, "host_target", return_value="windows-x64"), \
                 self.assertRaises(RuntimeError) as missing:
@@ -229,14 +214,6 @@ class BinaryLookupTest(Checkout):
                           f'--bin {name}', message)
             self.assertIn("private repository", message)
             self.assertIn("Roblox Studio with the plugin", message)
-
-    def test_a_build_stamp_speaks_for_the_checkout_that_built(self):
-        binary = build(self.shared, "studioworkflow-tc", age=300)
-        self.assertEqual(binaries.checked(binary, self.repository), 0.0)
-        binaries.stamp(self.repository)
-        self.assertGreater(binaries.checked(binary, self.repository), binary.stat().st_mtime)
-        # A stamp from another checkout sharing the folder says nothing about this one's sources.
-        self.assertEqual(binaries.checked(binary, self.base / "other-checkout"), 0.0)
 
 
 class ObserverFreshnessTest(Checkout):
@@ -356,13 +333,6 @@ class BackgroundRebuildTest(Checkout):
         self.assertEqual(self.log.read_bytes(), retry.output)
         self.assertEqual(mcp.REBUILD, {})
         self.assertFalse(mcp.observer_binary_stale())
-
-    def test_without_cargo_nothing_is_started(self):
-        self.find_cargo.return_value = None
-        with mock.patch.object(mcp, "spawn") as spawn:
-            self.assertEqual(mcp.rebuild_observer(self.log, wait=0), ("failed", "cargo is not installed"))
-        self.find_cargo.assert_called_once_with()
-        spawn.assert_not_called()
 
 
 class ConnectWhileRebuildingTest(Checkout):

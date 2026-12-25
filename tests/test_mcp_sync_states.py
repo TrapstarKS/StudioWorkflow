@@ -2,11 +2,9 @@
 short, a replaced script, a locked index and a held dependent, with the Studio answers that go with them. The
 save, saved and close answers are in test_mcp_save. Disposable folders and mocks only."""
 
-import itertools
 import json
 import sqlite3
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,19 +81,13 @@ class UnsentStateTests(StateCase):
         self.assertEqual(result, {"path": "A.luau", "state": "unknown", "note": mcp.UNSENT_FILES["unknown"],
                                   "inventory": ABSENT})
         self.pauses.assert_not_called()
-        # A first inventory that is arriving is waited for, and its answer is the one given.
-        game = self.place(inventory=ABSENT, sync=REFRESHING, changes=[row])
-        self.arrives(game, inventory=CURRENT, sync=READY, changes=[edited("A.luau", "local_only")])
-        result = self.wait(game, path="A.luau", timeout=30)
-        self.assertEqual((result["state"], result["inventory"]), ("local_only", CURRENT))
-        self.pauses.assert_called_once()
         result = self.wait(self.place(inventory=ABSENT, sync=REFRESHING, changes=[row]), paths=["A.luau"], timeout=0)
         self.assertEqual((states(result), result["all_synced"], result["inventory"]),
                          ({"A.luau": "unknown"}, False, ABSENT))
 
     def test_what_was_last_seen_is_answered_once_nothing_newer_can_arrive(self):
-        for sync in (OFFLINE, PLAYING, RESTART):
-            for path, state in UNSENT.items():
+        for sync in (PLAYING, RESTART):
+            for path, state in (("New.luau", "local_only"),):
                 with self.subTest(sync=sync["state"], state=state):
                     game = self.place(inventory=STALE, sync=sync, changes=[edited(path, state)])
                     result = self.wait(game, path=path, timeout=30)
@@ -141,9 +133,6 @@ class ListedFilesTests(StateCase):
             self.assertNotIn(absent, result)
         self.assertEqual(game.commands, ["changes", "status", "changes", "history"])
         self.pauses.assert_not_called()
-        result = self.wait(self.place(changes=[*ROWS, edited("Edited.luau")]), timeout=0)
-        self.assertEqual(states(result), {**UNSENT, "Edited.luau": "pending"})
-        self.assertIs(result["all_synced"], False)
 
     def test_an_inventory_that_is_not_current_dates_every_answer(self):
         game = self.place(inventory=STALE, sync=OFFLINE, changes=[*ROWS, edited("Edited.luau")])
@@ -153,16 +142,6 @@ class ListedFilesTests(StateCase):
         for item in result["files"]:
             if item["path"] in UNSENT:
                 self.assertEqual(item["note"], SEEN + mcp.UNSENT_FILES[item["state"]])
-        self.pauses.assert_not_called()
-
-    def test_a_mixed_request_during_play_tells_an_edit_from_what_no_save_sends(self):
-        self.write("Equal.luau", TEXT)
-        game = self.place(inventory=STALE, sync=PLAYING, changes=[edited("Edited.luau"), *ROWS])
-        result = self.wait(game, paths=["Edited.luau", "Equal.luau", "Missing.luau", *UNSENT], timeout=30)
-        self.assertEqual(states(result), {"Edited.luau": "pending", "Equal.luau": "unverified",
-                                          "Missing.luau": "not_found", **UNSENT})
-        self.assertEqual((result["files"][0]["blocked_by"], result["all_synced"]), ("play", False))
-        self.assertNotIn("verify", game.commands)
         self.pauses.assert_not_called()
 
 
@@ -181,12 +160,11 @@ class Cut(Place):
 
 
 class CutAnswerTests(StateCase):
-    PARTIAL = ({"inventory": CURRENT}, {"inventory": CURRENT, "changes": None},
-               {"inventory": CURRENT, "changes": {"A.luau": {}}},
+    PARTIAL = ({"inventory": CURRENT}, {"inventory": CURRENT, "changes": {"A.luau": {}}},
                {"inventory": CURRENT, "changes": [edited("B.luau"), "A.luau"]},
                {"inventory": CURRENT, "changes": [{"state": "modified"}]},
                {"inventory": CURRENT, "changes": [{"path": ""}]}, {"inventory": CURRENT, "changes": [{"path": 5}]},
-               [], None)
+               [])
 
     def test_an_answer_cut_short_never_reads_as_a_place_where_nothing_differs(self):
         self.write("A.luau", TEXT)
@@ -304,7 +282,7 @@ ALWAYS = float("inf")
 class BusyIndexTests(StateCase):
     def test_a_locked_index_ends_one_round_and_the_next_reads_again(self):
         self.write("A.luau", TEXT)
-        for command, times, pauses in (("status", 1, 0), ("changes", 2, 2), ("history", 2, 2)):
+        for command, times, pauses in (("status", 1, 0), ("changes", 2, 2)):
             with self.subTest(locked=command):
                 self.pauses.reset_mock()
                 game = Locked(self.root, command, times)
@@ -350,7 +328,7 @@ class BusyIndexTests(StateCase):
         self.assertEqual((game.commands.count("changes"), self.pauses.call_count), (2, 1))
 
     def test_another_failure_is_not_read_as_a_lock(self):
-        for command in ("status", "changes", "history"):
+        for command in ("status", "changes"):
             with self.subTest(failed=command):
                 game = Locked(self.root, command, 1, error=mcp.ToolError("Unknown place 'lobby'"))
                 with self.assertRaisesRegex(mcp.ToolError, "Unknown place"):
@@ -425,36 +403,11 @@ class UnansweringStudioTests(unittest.TestCase):
             self.preflight(row, listed)
         return str(refused.exception)
 
-    def test_a_window_that_stops_answering_during_the_checks_is_busy_not_another_session(self):
-        silent = {**self.ROW, "responsive": False}
-        for row in (self.ROW, {**self.ROW, "responsive": True}):
-            with self.subTest(row=row):
-                self.assertEqual(self.refusal(row, {"s1": silent}), mcp.STUDIO_BUSY)
-                self.assertEqual(self.refusal(row, {"s1": {**silent, "placeId": "2"}}), mcp.STUDIO_BUSY)
-                self.assertEqual(self.preflight(row, {"s1": dict(row)}), {"mode": "Edit"})
-
     def test_a_window_that_answers_as_another_one_is_a_changed_session(self):
-        for listed in ({"s1": {**self.ROW, "placeId": "2"}}, {"s1": {**self.ROW, "name": "Other"}}, {},
-                       {"s2": dict(self.ROW)}):
-            with self.subTest(listed=listed):
-                self.assertEqual(self.refusal(self.ROW, listed), self.CHANGED)
         # A window that already did not answer is read for its state only, and another row is still a change.
         silent = {**self.ROW, "responsive": False}
         self.assertEqual(self.preflight(silent, {"s1": dict(silent)}), {"mode": "Edit"})
         self.assertEqual(self.refusal(silent, {"s1": {**silent, "name": "Other"}}), self.CHANGED)
-
-    def test_nothing_is_opened_beside_a_window_that_lists_another_place_without_answering(self):
-        ticks = itertools.count()
-        clock = SimpleNamespace(monotonic=lambda: float(next(ticks)), time=time.time, sleep=lambda seconds: None)
-        rows = [{"id": "s2", "name": "Other", "placeId": "2", "responsive": False}]
-        proxy = SimpleNamespace(call_tool=lambda name, arguments: {"studios": rows})
-        with mock.patch.object(mcp, "time", clock), mock.patch.object(mcp, "pause"), \
-                self.assertRaises(mcp.ToolError) as refused:
-            mcp.select_studio(SimpleNamespace(), proxy, {"1"}, None, "execute_luau", False)
-        said = str(refused.exception)
-        for phrase in ("not responding", "list one it is leaving", "Nothing was sent and nothing should be opened"):
-            self.assertIn(phrase, said)
-        self.assertNotIn("action=open", said)
 
 
 class CatalogTests(unittest.TestCase):

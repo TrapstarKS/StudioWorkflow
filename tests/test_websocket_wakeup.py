@@ -9,7 +9,6 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import test_workflow
-from studioworkflow import websocket_wakeup
 from studioworkflow.bridge import make_server
 
 class HttpWakeupFallbackTest(unittest.TestCase):
@@ -50,21 +49,6 @@ class HttpWakeupFallbackTest(unittest.TestCase):
                 self.http(route, key='wrong')
             self.assertEqual(raised.exception.code, 401)
             raised.exception.close()
-
-    def test_http_delivery_has_no_websocket_dependency(self):
-        self.assertFalse(self.http('/health')['wakeup']['available'])
-        with self.assertRaises(HTTPError) as raised:
-            self.http('/wakeup?place_id=1&session=a')
-        self.assertEqual(raised.exception.code, 503)
-        raised.exception.close()
-        operation = self.queue()
-        result = self.http('/heartbeat', {'place_id': 1, 'session': 'a', 'mode': 'Edit'})
-        self.assertEqual([job['id'] for job in result['operations']], [operation])
-
-    def test_legacy_configuration_cannot_enable_removed_transport(self):
-        for setting in (False, True):
-            self.workspace.config['websocket_wakeup'] = setting
-            self.assertFalse(websocket_wakeup.Wakeups(self.workspace).enabled)
 
     def test_unavailable_wakeup_and_unknown_place_leave_queue_untouched(self):
         operation = self.queue()

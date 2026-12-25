@@ -1,7 +1,6 @@
 # Windows is tested before the push with `python tests/local_ci.py`, on both Pythons and with the built tools.
-# A pull request runs Linux only, so it never waits for a macOS machine. main runs all three systems.
-# macOS has one job of its own, `mac`, which runs every check and reports all of them, whatever fails.
-# A manual run that names stages of that job runs nothing else.
+# A pull request runs Linux only, so it never waits for a macOS machine. main also runs Windows and an Intel Mac.
+# Apple Silicon has its own workflow, mac-arm.yml: GitHub often has no such machine free, and that must not fail main.
 name: Tests
 
 on:
@@ -15,11 +14,6 @@ on:
       - '*.md'
       - 'docs/**'
   workflow_dispatch:
-    inputs:
-      mac:
-        description: 'Only these stages of the mac job, such as "build check", and no other job (empty: everything)'
-      machines:
-        description: 'Other machines for the mac job, such as ["macos-15", "macos-26"] when no macos-latest is free'
 
 # A new push to a pull request replaces its running tests. Every commit on main keeps its own run.
 concurrency:
@@ -35,7 +29,6 @@ permissions:
 
 jobs:
   python:
-    if: ${{ !inputs.mac }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -50,6 +43,15 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: ${{ matrix.python }}
+      - name: Install Lune for the plugin tests
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.10.5 --repo lune-org/lune --pattern lune-0.10.5-linux-x86_64.zip --dir "$RUNNER_TEMP/lune"
+          unzip "$RUNNER_TEMP/lune/lune-0.10.5-linux-x86_64.zip" -d "$RUNNER_TEMP/lune/bin"
+          chmod +x "$RUNNER_TEMP/lune/bin/lune"
+          echo "$RUNNER_TEMP/lune/bin" >> "$GITHUB_PATH"
       - run: python -m pip install .
       - run: python tests/run.py -j 4 --slowest 20
       - run: studioworkflow --version
@@ -60,7 +62,6 @@ jobs:
 
   tools:
     name: ${{ matrix.crate }} (${{ matrix.os }})
-    if: ${{ !inputs.mac }}
     timeout-minutes: 45
     env:
       CRATE: ${{ matrix.crate }}
@@ -78,10 +79,13 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.14"
-      - name: Read the compiler version for the cache key
+      # Without the version of this crate, which every release changes in its own lock file.
+      - name: Read the compiler and the dependencies for the cache key
         id: rust
         shell: bash
-        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+        run: |
+          deps=$(sed '/^name = "studioworkflow/{n;d;}' ${{ matrix.crate }}/Cargo.lock | git hash-object --stdin)
+          echo "key=$(rustc --version | cut -d ' ' -f 2)-$deps" >> "$GITHUB_OUTPUT"
       # Cargo rebuilds this crate itself, since a checkout is always newer than the cache. Dependencies are reused.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -89,44 +93,27 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ${{ matrix.crate }}/target
-          key: cargo-${{ matrix.crate }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles(format('{0}/Cargo.lock', matrix.crate)) }}
+          key: cargo-${{ matrix.crate }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.key }}
       - run: cargo test --release --locked --manifest-path ${{ matrix.crate }}/Cargo.toml -- --test-threads=1
       - run: cargo build --release --locked --manifest-path ${{ matrix.crate }}/Cargo.toml
       - name: Require the release binaries and run their Python tests without skips
         run: python -I tests/check_native.py ${{ matrix.crate }}
 
-  plugin:
-    if: ${{ !inputs.mac }}
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.14"
-      - name: Install Lune for mocked plugin tests
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download v0.10.5 --repo lune-org/lune --pattern lune-0.10.5-linux-x86_64.zip --dir "$RUNNER_TEMP/lune"
-          unzip "$RUNNER_TEMP/lune/lune-0.10.5-linux-x86_64.zip" -d "$RUNNER_TEMP/lune/bin"
-          chmod +x "$RUNNER_TEMP/lune/bin/lune"
-          echo "$RUNNER_TEMP/lune/bin" >> "$GITHUB_PATH"
-      - run: python -m unittest discover -s tests -v
-
   # tests/mac_job.py runs each stage with its own limit, writes the summary as it goes and fails at the end.
-  # tc needs a private repository, so a Play runs here only from the published package.
   mac:
-    name: mac (${{ matrix.os }})
+    name: mac ${{ matrix.part }}
     if: github.event_name != 'pull_request'
-    timeout-minutes: 180
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.machines || '["macos-latest", "macos-26-intel"]') }}
-    runs-on: ${{ matrix.os }}
+        part: [user, suite, tools, rust]
+        include:
+          - part: user
+            python: python3.14
+          - part: suite
+            python: python3.11
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -136,24 +123,25 @@ jobs:
           python-version: |
             3.11
             3.14
-      - name: Read the compiler version for the cache key
+      - name: Read the compiler and the dependencies for the cache key
         id: rust
-        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+        run: |
+          deps=$(cat tools/Cargo.lock core/Cargo.lock | sed '/^name = "studioworkflow/{n;d;}' | git hash-object --stdin)
+          echo "key=$(rustc --version | cut -d ' ' -f 2)-$deps" >> "$GITHUB_OUTPUT"
       # Saved after a failure too, so the run that checks the fix does not compile the dependencies again.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
+        if: ${{ !matrix.python }}
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             tools/target
             core/target
-          key: cargo-mac-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/Cargo.lock', 'core/Cargo.lock') }}
-      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11 ${STAGES:+--only $STAGES}
-        env:
-          STAGES: ${{ inputs.mac }}
+          key: cargo-mac-${{ matrix.part }}-${{ runner.arch }}-${{ steps.rust.outputs.key }}
+      - run: python3.14 -u tests/mac_job.py --python ${{ matrix.python || 'python3.14' }} --part ${{ matrix.part }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && steps.cache.outputs.cache-hit != 'true'
+        if: always() && !matrix.python && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/index
@@ -165,7 +153,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: mac-job-${{ matrix.os }}
+          name: mac-job-${{ matrix.part }}
           path: build/mac-job
           if-no-files-found: ignore
           retention-days: 14
