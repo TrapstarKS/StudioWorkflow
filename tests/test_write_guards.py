@@ -162,7 +162,7 @@ class ReplyTests(unittest.TestCase):
             message, details = studio_reply.refusal("generate_mesh", text)
             self.assertIn("may have been done", message)
             self.assertEqual(details["code"], "delivery_unknown")
-            self.assertEqual(studio_reply.refusal("search_game_tree", text)[1]["code"], "studio_refused")
+            self.assertEqual(studio_reply.refusal("search_game_tree", text)[1]["code"], "studio_no_answer")
         self.assertEqual(studio_reply.refusal("generate_mesh", "prompt is required")[1]["code"], "studio_refused")
 
 
