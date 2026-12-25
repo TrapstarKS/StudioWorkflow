@@ -220,6 +220,8 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 | `modified` | Check the local change, base and any Studio change before delivery. |
 | `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
 
+`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. A file that has a base is sent exactly as saved, with its line endings.
+
 ### Deliver linked edits
 
 Hold the affected files **before editing**. By default, automatic sync can keep a consumer `waiting` or `blocked` when it recognizes a static `require` of a module with outstanding local edits. Manual `apply` can also refuse the consumer, even with `force`. A `required_module_pending` or `required_module_blocked` refusal queues nothing for that attempt and does not submit the dependency.

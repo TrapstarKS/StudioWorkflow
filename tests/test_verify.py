@@ -33,6 +33,28 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(result["missing_local"], [other])
         self.assertEqual(result["matching"], 0)
 
+    def test_line_endings_are_listed_apart_and_only_an_edit_that_would_not_leave_counts(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.snapshot([self.record("return 1\n-- end\n"), self.record("return 2\n", path=other)])
+        self.local("return 1\r\n-- end\r\n")
+        result = self.workspace.verify("main")
+        self.assertTrue(result["in_sync"])
+        self.assertEqual((result["matching"], result["differing_count"], result["line_endings_only_count"]), (1, 0, 1))
+        self.assertEqual(result["line_endings_only"], [{"path": self.path, "sync": "not_scanned"}])
+        atomic_write(self.workspace.work_file("main", other), "return 3\r\n")
+        result = self.workspace.verify("main")
+        self.assertFalse(result["in_sync"])
+        self.assertEqual([item["path"] for item in result["differing"]], [other])
+        self.assertEqual(result["line_endings_only_count"], 1)
+        atomic_write(self.workspace.work_file("main", other), "return 2\n")
+        with self.workspace.connect() as connection:
+            connection.execute("DELETE FROM file_bases WHERE path=?", (self.path,))  # an index of an older bridge
+        result = self.workspace.verify("main")
+        self.assertFalse(result["in_sync"], "No later save of this file would be sent")
+        self.assertEqual(result["line_endings_only"], [{"path": self.path, "sync": "unbased"}])
+        self.assertEqual(self.workspace.rebase("main", self.path)["action"], "take_studio")
+        self.assertTrue(self.workspace.verify("main")["in_sync"])
+
     def test_groups_ambiguous_siblings_with_a_rename_suggestion(self):
         records = []
         for number in (1, 2):

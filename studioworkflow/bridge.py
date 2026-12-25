@@ -549,9 +549,17 @@ def read_ahead(pool, reads, window=64):
         yield content
 
 
+def same_but_line_endings(one, other):
+    """Whether two texts differ, and only in CRLF against LF. A long string of Luau, for one, always holds LF."""
+    return (isinstance(one, str) and isinstance(other, str) and one != other
+            and one.replace("\r\n", "\n") == other.replace("\r\n", "\n"))
+
+
 def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
     if local == remote:
         return {"action": "equal", "content": local}
+    if base is None and same_but_line_endings(local, remote):
+        return {"action": "take_studio", "content": remote}
     if local == base:
         return {"action": "take_studio", "content": remote}
     if remote == base:
@@ -1567,7 +1575,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 and self._edit_never_saved(connection, place, session["session"], record, base["source"])):
             self._keep_unsaved_edit(connection, place, session["session"], record, local,
                                     bool(held) or local != base["source"])
-        elif not replaced_identity and ((not held and ((base is None and local is None) or (base is not None and local == base["source"]))) or local == record["source"]):
+        elif not replaced_identity and (local == record["source"] or not held and (
+                # Without a base no later save would be sent, and line endings alone are no edit to keep.
+                local is None or same_but_line_endings(local, record["source"]) if base is None else local == base["source"])):
             if local != record["source"]:
                 write(work_file, record["source"], 0o644, previous=local)
             self.set_file_base(connection, place, record["path"], record["source"],
@@ -3896,8 +3906,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         """Every file whose local copy is not known to equal the place. `state` says why: modified (differs
         from its base), place_ahead or deleted_in_studio (the place moved, the file did not), unbased (differs
         from the place and no base dates either), local_only (not in the place) or unknown (no inventory yet).
-        `inventory` says whether the place side is being observed now; when it is not, nothing here is current."""
+        `inventory` says whether the place side is being observed now; when it is not, nothing here is current.
+        `line_endings_only` marks, and counts, the files whose code is that of the place."""
         changes = []
+
+        def add(change, local, remote):
+            if same_but_line_endings(local, remote):
+                change["line_endings_only"] = True
+            changes.append(change)
+
         with self.connect() as connection:
             session, readiness = self._readiness(connection, place)
             inventory = self._inventory(connection, place, session, readiness)
@@ -3925,10 +3942,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     state = "modified"
                 else:
                     state = "place_ahead" if row["remote"] is not None else "deleted_in_studio"
-                changes.append({"path": row["path"], "state": state,
-                                "local_hash": digest(local) if local is not None else None,
-                                "baseline_hash": digest(row["source"]),
-                                "studio_changed": (row["remote"] != row["source"]) if current else "unknown"})
+                add({"path": row["path"], "state": state, "local_hash": digest(local) if local is not None else None,
+                     "baseline_hash": digest(row["source"]),
+                     "studio_changed": (row["remote"] != row["source"]) if current else "unknown"}, local, row["remote"])
             observed = {row["path"] for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))}
             for path in sorted(seen):
                 if path in based:
@@ -3938,6 +3954,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 except (OSError, UnicodeError, ValueError):
                     local = None
                 change = {"path": path, "state": "local_only", "local_hash": digest(local) if local is not None else None}
+                remote = None
                 if path in observed:
                     remote = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
                     if remote is None or local == remote["source"]:
@@ -3945,12 +3962,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     change.update(state="unbased", studio_hash=digest(remote["source"]))
                 elif inventory["state"] == "absent":
                     change["state"] = "unknown"
-                changes.append(change)
-        return {"status": self.status(place), "inventory": inventory, "changes": changes}
+                add(change, local, remote["source"] if remote else None)
+        return {"status": self.status(place), "inventory": inventory, "changes": changes,
+                "line_endings_only": sum("line_endings_only" in change for change in changes)}
 
     @batch_paths
     def verify(self, place, limit=20):
-        """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion."""
+        """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion. A file that differs from
+        the place only in its line endings holds the same code: it is listed apart, and is out of sync only while no
+        later edit of it would be sent."""
         files = self.root / "studio" / place / "Files"
         with self.connect() as connection:
             status = self._status(connection, place, compact=True)[place]
@@ -3960,8 +3980,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
-        matching, differing, missing_local, groups = 0, [], [], {}
-        identified = 0
+        matching, differing, line_endings, missing_local, groups = 0, [], [], [], {}
+        identified, unsent = 0, False
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
             texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
@@ -3989,7 +4009,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 state, detail = sync.get(row["path"], (None, None))
                 # Without a base nothing is ever sent or refreshed: only an explicit rebase binds the file.
                 state = state or ("not_scanned" if row["path"] in based else "unbased")
-                differing.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
+                listed = differing
+                if same_but_line_endings(local, row["source"]):
+                    listed = line_endings
+                    unsent = unsent or row["path"] not in based or state == "blocked"
+                listed.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
         local_only = sorted(path for path in bridge_files.listing(files) if path not in observed)
         categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
@@ -4006,9 +4030,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                       "in Studio after checking their references. Ordinal paths cannot receive edits."})
         return {
             "place": place, "state": status.get("state"), "inventory": inventory,
-            "in_sync": status.get("state") == "ready" and not differing and not local_only and not missing_local,
+            "in_sync": (status.get("state") == "ready" and not differing and not local_only and not missing_local
+                        and not unsent),
             "scripts": len(rows), "matching": matching,
             "differing": differing[:limit], "differing_count": len(differing),
+            "line_endings_only": line_endings[:limit], "line_endings_only_count": len(line_endings),
             "local_only": local_only[:limit], "local_only_count": len(local_only),
             "missing_local": missing_local[:limit], "missing_local_count": len(missing_local),
             # The list has one entry per group of same-named siblings, hence two counts.
@@ -4019,7 +4045,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                              "contain live dependencies as well as possible backups.",
             "note": "Compared with the last observed place source; differing files that are waiting or pending are "
                     "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
-                    "sent until a rebase binds them, and local_only files are not in the place at all.",
+                    "sent until a rebase binds them, and local_only files are not in the place at all. "
+                    "line_endings_only files hold the code of the place with CRLF for LF, or the other way round.",
         }
 
     def history(self, place, path):

@@ -415,6 +415,7 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 `verify_sync` (CLI `verify --place ALIAS`) only reads. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists.
 
 - Files that differ, with their sync state.
+- `line_endings_only`: files that hold the code of the place and differ only in CRLF against LF. They leave `in_sync` true, unless a later save of one would not be sent (its `sync` is `unbased` or `blocked`).
 - Files that exist only locally and scripts with no local file.
 - Unresolved ambiguous scripts, grouped by the duplicated name with a rename suggestion. `ambiguous_groups` counts the names and `ambiguous_scripts` the scripts in them. Inspect `ambiguous_by_category` and `guid_identified_scripts` for [duplicate name handling](workflow.md#review-duplicate-names).
 
