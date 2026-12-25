@@ -60,8 +60,10 @@ class SavedTargets(unittest.TestCase):
         for source, failure, said in (
                 (self.key, missing, "Set package_api_key_file with init --package-key-file PATH. "),
                 (self.fetch, answered(403), "Roblox refused the Open Cloud key (403). Run key-check. "),
-                (self.fetch, answered(404), "Roblox has no version 17 of this place. "),
-                (self.latest, answered(404), "Roblox has no saved version of this place. "),
+                (self.fetch, answered(404), "Roblox found no version 17 of this place (404). Check the number and that the key can "
+                                            "read this place. "),
+                (self.latest, answered(404), "Roblox found no saved version of this place (404). Check the number and that the key "
+                                             "can read this place. "),
                 (self.fetch, answered(503), "Roblox answered 503. Try again later. "),
                 (self.fetch, URLError("private"), "Roblox did not answer. Check the network and try again. "),
                 (self.fetch, ValueError("private"), "Check the version number and Open Cloud access. ")):

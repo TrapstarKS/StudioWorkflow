@@ -104,7 +104,8 @@ def _unread(error, version):
     if status in (401, 403):
         return f"Roblox refused the Open Cloud key ({status}). Run key-check."
     if status == 404:
-        return f"Roblox has no version {version} of this place." if version else "Roblox has no saved version of this place."
+        return (f"Roblox found {f'no version {version}' if version else 'no saved version'} of this place (404). Check the "
+                "number and that the key can read this place.")
     if status == 429 or status is not None and status >= 500:
         return f"Roblox answered {status}. Try again later."
     if status is None and isinstance(error, (OSError, HTTPException)):
