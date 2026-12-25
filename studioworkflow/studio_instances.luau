@@ -120,6 +120,8 @@ end
 local function round(number)
     if number ~= number or math.abs(number) == math.huge then
         return tostring(number)
+    elseif number % 1 == 0 then
+        return number -- the rounding below would change a long id
     end
     return math.round(number * 1000) / 1000
 end
@@ -226,7 +228,7 @@ end
 
 local function toEnum(value, current)
     for _, item in current.EnumType:GetEnumItems() do
-        if item.Name == value or item.Value == value then
+        if item.Name == value or item.Value == value or tostring(item) == value then
             return item
         end
     end
@@ -290,6 +292,14 @@ local function sameJson(left, right)
         end
     end
     return true
+end
+
+-- A clamped number is not the one that was asked for. Only what a 32-bit float loses is let through.
+local function sameValue(left, right)
+    if type(left) == "number" and type(right) == "number" then
+        return left == right or math.abs(left - right) <= 0.00001 * math.max(1, math.abs(right))
+    end
+    return sameJson(toJson(left), toJson(right))
 end
 
 -- Reads
@@ -479,10 +489,10 @@ local function planProperty(instance, name, value, cleared)
             instance[name] = current
         end,
         restored = function()
-            return instance[name] == current or sameJson(toJson(instance[name]), toJson(current))
+            return instance[name] == current or sameValue(instance[name], current)
         end,
         holds = function()
-            return sameJson(toJson(instance[name]), toJson(planned))
+            return sameValue(instance[name], planned)
         end,
     }
 end
@@ -524,7 +534,7 @@ local function planAttributes(instance, values, cleared)
         end,
         holds = function()
             for key, value in planned do
-                if not sameJson(toJson(instance:GetAttribute(key)), toJson(value)) then
+                if not sameValue(instance:GetAttribute(key), value) then
                     return false
                 end
             end

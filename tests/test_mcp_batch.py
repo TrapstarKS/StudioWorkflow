@@ -370,6 +370,21 @@ class StudioBatchTests(RouteCase):
         self.assertEqual((statuses(answer), answer["ok"]), (["applied_in_studio"] * 2, True))
         self.assertEqual(self.children(), [("Door", "MeshPart"), ("Kit", "Folder")])
 
+    def test_a_clamped_number_is_not_verified_and_a_whole_enum_name_is_taken(self):
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Humanoid", "properties": {"Slope": 89.1}},
+            {"parent": "Workspace", "class": "Humanoid", "properties": {"Slope": 45.5}},
+            {"parent": "Workspace", "class": "Part", "properties": {"Material": "Enum.Material.Neon"}},
+            {"parent": "Workspace", "class": "Part", "properties": {"Material": "Enum.Font.Neon"}}])
+        self.assertEqual(statuses(answer), ["applied_in_studio"] * 3 + ["refused"])
+        self.assertEqual([result.get("unverified_properties") for result in answer["results"]],
+                         [["Slope"], None, None, None])
+
+    def test_a_long_id_reads_whole(self):
+        self.TREE = {"Workspace": [{"name": "Rig", "class": "Humanoid"}]}
+        answer = self.call("get_instance", path="Workspace.Rig", properties=["LongId", "Slope"])
+        self.assertEqual(answer["properties"], {"LongId": 125367368550847, "Slope": 89})
+
     def test_several_reads_come_in_order_and_within_the_reply(self):
         paths = ["Workspace.Door~2", "Workspace.Nope", "Workspace.Kit"]
         answer = self.call("get_instance", paths=paths, properties=["Anchored"])
