@@ -4528,7 +4528,9 @@ def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
                 raise StudioBusy("No responsive Studio reports this place, and a Studio window is not responding "
                                  "(responsive: false), which can hide its place ID or list one it is leaving. Nothing "
                                  "was sent and nothing should be opened: wait, then check list_roblox_studios again.")
-            raise ToolError("No open Studio has this place; use studio(action=open)")
+            raise ToolError("No open Studio has this place. Nothing was sent. explorer, get_instance and find_instances "
+                            "read it without Studio, and live_luau or set_properties edit it while the observer has it. "
+                            "studio action=open opens it and needs the user's approval.")
         pause(delays, deadline)
 
 
