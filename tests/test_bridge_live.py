@@ -325,6 +325,18 @@ class Wait(LiveCase):
         answer = self.ask(self.path, others=True, flush=False)
         self.assertEqual((answer["done"], "others" in answer), (True, False), "nobody can read the other file")
 
+    def test_a_clock_that_went_back_leaves_no_silent_observer_connected(self):
+        self.open()
+        self.ws.archive_local_changes({})
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE sessions SET heartbeat=heartbeat+3600")
+        checked = self.ws.verify("main")
+        self.assertEqual((checked["state"], checked["in_sync"], checked["inventory"]["state"]), ("offline", False, "stale"))
+        self.assertEqual((self.state(), self.info()["heartbeat_age_seconds"]), ("waiting_for_editor", None))
+        self.assertIsNone(self.ws._other_files("main", {"ReplicatedStorage/Other.luau"}))
+        self.post("/heartbeat")  # an observer that lives needs no new session
+        self.assertIs(self.ws.verify("main")["in_sync"], True)
+
     def test_line_endings_of_another_file_count_only_when_verify_counts_them(self):
         other = "ReplicatedStorage/Other.luau"
         self.open(self.record(), self.record("return 5\n", other))

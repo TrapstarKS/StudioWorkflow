@@ -2461,10 +2461,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             END AS staged FROM sessions AS s WHERE place=?
         """, (place,)).fetchone()
         age = time.time() - session["heartbeat"] if session else None
-        if age is None or age >= self.config["heartbeat_timeout_seconds"]:
+        timeout = self.config["heartbeat_timeout_seconds"]
+        ahead = age is not None and age <= -timeout  # the clock went back, and an observer that lives writes a new one
+        if age is None or ahead or age >= timeout:
             state = "offline"
-            reason = "No observer session" if age is None else self._offline_reason(place, session, age)
-            if session and not session["heartbeat"]:
+            reason = ("No observer session" if age is None else "The clock of this computer went back since the last "
+                      "observer heartbeat, so nothing dates it" if ahead else self._offline_reason(place, session, age))
+            if ahead or session and not session["heartbeat"]:
                 age = None  # an ended session has no last heartbeat to date
         elif not session["complete"]:
             state = "refreshing"
