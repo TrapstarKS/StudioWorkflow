@@ -5278,9 +5278,11 @@ def tool_badges(game, a):
     place = game.place(a.get("place"))
     action = a.get("action")
     if action == "create":
+        if not isinstance(a.get("name"), str) or not a["name"].strip():
+            raise ToolError("badges create needs name. Nothing was created.")
+        fields = {k: a.get(k) for k in ("name", "description", "image", "expected_cost", "enabled")}
         require_confirm(a, "Creating a badge can spend Robux.")
-        return game.cloud().create_badge(game.universe(place), a.get("name"), a.get("description", ""), a.get("image"),
-                                         int(a.get("expected_cost", 0)))
+        return game.cloud().create_badge(game.universe(place), **fields)
     if action == "update":
         fields = {k: a.get(k) for k in ("name", "description", "enabled")}
         if a.get("image") or all(value is None for value in fields.values()):

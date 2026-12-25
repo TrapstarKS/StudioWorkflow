@@ -144,6 +144,24 @@ class LiveDataTests(unittest.TestCase):
                 self.assertIn("Do not run it again", answer["note"])
                 self.assertEqual([one.args[0] for one in call.call_args_list], ["POST", "GET"])
 
+    def test_a_badge_is_created_as_asked_or_not_at_all(self):
+        cloud, sent = object.__new__(opencloud.OpenCloud), []
+        game = mock.Mock(spec=mcp.Game, **{"cloud.return_value": cloud, "universe.return_value": 1})
+        with mock.patch.object(cloud, "call", side_effect=lambda *_, form, **__: sent.append(form) or {}):
+            for name in ({}, {"name": None}, {"name": " "}, {"name": 5}):
+                with self.subTest(name=name), self.assertRaisesRegex(mcp.ToolError, "needs name. Nothing was created"):
+                    mcp.call_tool(game, "badges", {"action": "create", "confirm": True, **name})
+            with self.assertRaisesRegex(opencloud.CloudError, "expected_cost must be a whole number"):
+                mcp.call_tool(game, "badges", {"action": "create", "confirm": True, "name": "B", "expected_cost": 99.5})
+            self.assertEqual(sent, [])
+            for given, expected in (({}, ("", True, 0)),
+                                    ({"description": None, "enabled": True, "expected_cost": None}, ("", True, 0)),
+                                    ({"description": "d", "enabled": False, "expected_cost": 100}, ("d", False, 100))):
+                mcp.call_tool(game, "badges", {"action": "create", "confirm": True, "name": "B", **given})
+                form = sent.pop()
+                self.assertEqual((form["name"], form["description"], form["isActive"], form["expectedCost"]), ("B", *expected))
+        self.assertNotIn(b"None", opencloud._multipart({"name": "B", "description": None}, {})[0])
+
     def test_a_grace_period_that_cannot_be_given_restarts_nothing(self):
         game = mock.Mock(spec=mcp.Game, **{"place.return_value": "main"})
         restart = {"action": "restart_servers", "confirm": True}
@@ -154,6 +172,15 @@ class LiveDataTests(unittest.TestCase):
         for minutes, sent in ((5, ("--bleed-minutes", 5)), ("5.0", ("--bleed-minutes", 5)), (None, ())):
             mcp.call_tool(game, "experience", {**restart, "bleed_minutes": minutes})
             self.assertEqual(game.cli.call_args.args, ("servers-restart", "--place", "main", *sent, "--confirm"))
+
+    def test_cloud_code_runs_on_the_version_asked_for(self):
+        cloud = object.__new__(opencloud.OpenCloud)
+        with mock.patch.object(cloud, "call", return_value={"path": "tasks/7", "state": "COMPLETE"}) as call:
+            with self.assertRaisesRegex(opencloud.CloudError, "version must be a whole number"):
+                cloud.run_luau(1, 2, "return 1", version=12.7)
+            call.assert_not_called()
+            cloud.run_luau(1, 2, "return 1", version="12")
+        self.assertIn("/versions/12/", call.call_args_list[0].args[1])
 
     def test_a_blank_place_does_not_pause_every_place(self):
         game = mock.Mock(spec=mcp.Game, config={"places": {"lobby": {}, "arena": {}}})

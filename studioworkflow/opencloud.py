@@ -147,8 +147,8 @@ class OpenCloud:
         if action == "create":
             if item_id:
                 raise CloudError("create makes a new item and takes no id. Use update to change one. Nothing was created.")
-            if not form.get("name"):
-                raise CloudError("name is required")
+            if not str(form.get("name") or "").strip():
+                raise CloudError("name is required. Nothing was created.")
             return self.call("POST", root, form=form, files=files)
         if action == "update":
             if not form and not files:
@@ -164,7 +164,7 @@ class OpenCloud:
 
     def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=90):
         wait_seconds = 90 if wait_seconds is None else float(wait_seconds)  # before the POST: after it the script runs
-        base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{int(version)}" if version else "")
+        base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{_whole('version', version)}" if version else "")
         task = self.call("POST", f"{base}/luau-execution-session-tasks",
                          body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
         path = task.get("path")
@@ -242,9 +242,12 @@ class OpenCloud:
         return self.call("PATCH", f"/cloud/v2/universes/{universe}/places/{place}",
                          query={"updateMask": ",".join(fields)}, body=fields)
 
-    def create_badge(self, universe, name, description="", image=None, expected_cost=0, payment_source=1):
-        form = {"name": name, "description": description, "paymentSourceType": payment_source,
-                "expectedCost": expected_cost, "isActive": True, "idempotencyKey": str(uuid.uuid4())}
+    def create_badge(self, universe, name, description="", image=None, expected_cost=0, payment_source=1, enabled=True):
+        if not isinstance(name, str) or not name.strip():
+            raise CloudError("name is required. Nothing was created.")
+        form = {"name": name, "description": "" if description is None else description, "paymentSourceType": payment_source,
+                "expectedCost": 0 if expected_cost is None else _whole("expected_cost", expected_cost),
+                "isActive": enabled is not False, "idempotencyKey": str(uuid.uuid4())}
         return self.call("POST", f"/legacy-badges/v1/universes/{universe}/badges", form=form,
                          files={"files": Path(image)} if image else {})
 
@@ -302,6 +305,8 @@ def _multipart(fields, files):
     boundary = "----studioworkflow" + secrets.token_hex(12)
     parts = []
     for name, value in fields.items():
+        if value is None:
+            continue  # it would be sent as the word None
         if isinstance(value, bool):
             value = "true" if value else "false"
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
