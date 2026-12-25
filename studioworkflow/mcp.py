@@ -2862,7 +2862,9 @@ def read_instances(game, a, operation, **fields):
 
 def edit_instances(game, a, operation, **fields):
     place = game.place(a.get("place"))
-    for path in (fields.get("path"), fields.get("parent")):
+    properties = fields.get("properties")
+    for path in (fields.get("path"), fields.get("parent"),
+                 properties.get("Parent") if isinstance(properties, dict) else None):
         if instance := isinstance(path, str) and instance_paths.script_file(path):
             raise ToolError(f"{path} is a script file. An edit names the instance: {instance}. A folder beside the script "
                             f"can have the same name, so check its class with get_instance first. {mcp_route.NOT_SENT}")

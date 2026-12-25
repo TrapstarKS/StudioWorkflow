@@ -75,6 +75,7 @@ class LiveTools(unittest.TestCase):
         file = "ReplicatedStorage/Shared/Config.luau"
         for tool, arguments in ((mcp.tool_delete_instance, {"path": file, "confirm": True}),
                                 (mcp.tool_set_properties, {"path": file, "properties": {"Name": "New"}}),
+                                (mcp.tool_set_properties, {"path": "Workspace.A", "properties": {"Parent": file}}),
                                 (mcp.tool_create_instance, {"parent": file, "class": "Folder"})):
             with self.subTest(tool=tool.__name__), self.assertRaisesRegex(
                     mcp.ToolError, "names the instance: ReplicatedStorage.Shared.Config. A folder.*Nothing was sent"):
