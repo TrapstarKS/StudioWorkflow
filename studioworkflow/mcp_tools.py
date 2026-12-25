@@ -48,7 +48,7 @@ SHORT = {
                       "undo_history": ("undo", {"action": "history"})}),
     "luau": ("action: live (code on the open place, Edit; its changes replicate, so confirm, or read_only=true for a "
              "scratch copy in the observer), cloud (script on a Roblox server against the saved place; data stores are "
-             "real).", None, {"live": ("live_luau", {}), "cloud": ("cloud_luau", {})}),
+             "real, so confirm).", None, {"live": ("live_luau", {}), "cloud": ("cloud_luau", {})}),
     "play": ("The game without Studio. action: run (default: file, or place with source=saved while Studio has it open; "
              "seconds, steps, mode), assets (prepares authorized assets and runs nothing). A long run returns run_id to "
              "read later.", "run", {"run": ("play_test", {}), "assets": ("seed_assets", {})}),
@@ -64,7 +64,7 @@ SHORT = {
                    same("rbxl_query", "tree", "find", "scan", "get", "export", "run")),
     "console": ("New Studio Output lines from Edit and Play. since=0 reads all that is kept.", None, {}),
     "cloud": ("Open Cloud, as service.action. Anything that writes acts on the live game and needs confirm=true for that "
-              "exact action, or shows a preview without it.", None, {
+              "exact action. Without it nothing is sent: a preview, or a refusal that names it.", None, {
                   **{f"{tool}.{action}": (tool, {"action": action}) for tool, actions in (
                       ("experience", ("info", "update_place", "restart_servers", "publish", "publish_history", "key_check")),
                       ("datastore", ("list_stores", "list", "get", "set", "increment", "delete")),
@@ -78,15 +78,6 @@ SHORT = {
     "help": ("The full text and fields of a tool or action: topic such as edit, edit.checkout, an older name such as "
              "wait_synced, or a guide such as pages/save. Without topic: the index.", None, {}),
 }
-
-# Writes to the live game whose older tool has no confirmation. It keeps working as it did under its own name.
-CONFIRMED = {"cloud": {"game_passes.create", "game_passes.update", "developer_products.create",
-                       "developer_products.update", "badges.update"}}
-
-
-def confirms(name, action):
-    return action in CONFIRMED.get(name, ())
-
 
 INSTRUCTIONS = (
     "In a Roblox game folder call status once. Outside one, admin action=setup with the place_id. place is an alias "
@@ -126,13 +117,7 @@ def resolve(name, arguments):
             return name, arguments  # it says what it accepts
         raise ValueError(f"{name} has no action {action!r}. Choose one of: {', '.join(actions)}")
     tool, fixed = actions[action]
-    dropped = {"action"}
-    if confirms(name, action):
-        if arguments.get("confirm") is not True:
-            raise ValueError(f"{name} {action} changes the live game. Nothing was sent. Repeat the call with confirm: true "
-                             "only after the user explicitly asked for it.")
-        dropped.add("confirm")
-    return tool, {**{key: value for key, value in arguments.items() if key not in dropped}, **fixed}
+    return tool, {**{key: value for key, value in arguments.items() if key != "action"}, **fixed}
 
 
 def chosen(tools, name, arguments):
@@ -245,9 +230,8 @@ def help_text(tools, arguments):
         chosen = {action: actions[action]} if action else actions
         if len({tool for tool, _ in chosen.values()}) <= 1:
             tool = next(iter(chosen.values()))[0] if chosen else name
-            needs = {"needs_confirm": True} if confirms(name, action) else {}
             text, accepted = tool_texts.whole(tool, *tools[tool][1:])
-            return {"tool": name, "actions": list(chosen), **needs, "text": text, "fields": accepted}
+            return {"tool": name, "actions": list(chosen), "text": text, "fields": accepted}
         return {"tool": name, "default": default, "next": f"help topic={name}.<action> has the full text",
                 "actions": {one: {"older_name": tool, "fields": [f for f in tools[tool][2] if f not in fixed]}
                             for one, (tool, fixed) in chosen.items()}}

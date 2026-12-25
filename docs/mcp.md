@@ -75,7 +75,7 @@ The table above names 45 tools, whose texts and fields fill a client's context b
 - Most take an `action`, and each action is one of the other 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - The list shows the fields of every action together. One that the action called does not take, such as `save` on `wait`, is refused before anything runs, and the answer names the action that takes it.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
-- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 45 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 45 names as before, so an installed skill, a permission rule or a script that uses them keeps working. Both ask for the same confirmations.
 
 #### Rules to redo for the short list
 
@@ -98,7 +98,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
-Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
+Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Every other Open Cloud write refuses without it, and the refusal shows what the call would send: `cloud_luau` with a script, `create` and `update` of `game_passes`, `developer_products` and `badges`, and the writes of `datastore`, `bans`, `publish_message` and `experience`. Nothing is sent by then. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
 
 ## CLI and MCP coverage
 
