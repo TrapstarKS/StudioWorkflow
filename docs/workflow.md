@@ -94,7 +94,7 @@ Open, save, close, batch apply and wait-ready stream progress events to interact
 
 A confirmed apply returns `confirmed_sha256`. A timeout returns the operation ID and exits nonzero, including when Studio acknowledged the write but observation is pending. Inspect `operation ID` (MCP `history` with `operation`). Do not resend under uncertainty. `unchanged` means the local file already equals the observed source. An existing operation is identified by `operation_id` in the error.
 
-The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued script edits can be applied back to back. With nothing queued it sends one heartbeat per second. This exchange covers script delivery only.
+The bridge hands out one queued operation per heartbeat. After each one the plugin asks for the next at once, so several queued script edits can be applied back to back. With nothing queued it sends one heartbeat per second. The Team Create observer does the same. While its queue is empty the bridge calls it through `.studio-workflow/tc-PLACE.call`, a file whose time changes with every queued edit, so that the first one does not wait for that second either. `checkout` takes a file out of the queue while no heartbeat has handed it out. This exchange covers script delivery only.
 
 Batch apply pins one source and each known destination's initial observed hash. It waits for each target (120 seconds by default) and applies the delivery timeout separately. If the first place cannot confirm the pinned source, the remaining places are skipped. Later destination failures are reported independently. Open sessions stay available for reuse.
 

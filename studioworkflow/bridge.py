@@ -2897,7 +2897,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             if not record:
                 raise ValueError("Script not found")
-            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+            if connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time())).rowcount:
+                self._withdraw(connection, place, path, "Checkout took this file before it was sent")
         return {"file": str(self.work_file(place, path)), "studio_hash": record["hash"],
                 "held": True, "note": "Automatic refresh preserves this file until apply or release"}
 
@@ -3120,6 +3121,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             # Whoever queued it: without this link a refused write would look like one never sent.
             connection.execute("UPDATE deferred_edits SET operation_id=? WHERE place=? AND path=?",
                                (operation, place, path))
+        if session["session"].startswith("tc"):
+            self._call_observer(place)
         return {"id": operation, "state": "queued"}
 
     def defer_apply(self, place, path):
@@ -3439,7 +3442,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return ("waiting", waiting, "") if waiting else None
 
     def _batches(self, session):
-        return "operation_batch" in self.session_capabilities(session)
+        """Whether several files may wait in the queue. A Team Create observer takes them one by one, without a pause."""
+        return session["session"].startswith("tc") or "operation_batch" in self.session_capabilities(session)
+
+    def _call_observer(self, place):
+        """The observer sees this file change within its next turn, well before its one-second heartbeat."""
+        with suppress(OSError):
+            (self.state / f"tc-{place}.call").touch(mode=0o600)
 
     def _queued_modules(self, connection, session, path, source):
         """The operations that carry every module edit `path` waits for; none while one is not on its way."""
@@ -3929,14 +3938,20 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         "hint": f"operation {operation_id}"}
             time.sleep(min(0.2, remaining))
 
-    @batch_paths
     def changes(self, place):
         """Every file whose local copy is not known to equal the place. `state` says why: modified (differs
         from its base), place_ahead or deleted_in_studio (the place moved, the file did not), unbased (differs
         from the place and no base dates either), local_only (not in the place) or unknown (no inventory yet).
         `inventory` says whether the place side is being observed now; when it is not, nothing here is current.
         `line_endings_only` marks, and counts, the files whose code is that of the place."""
-        changes = []
+        inventory, changes = self.differing_files(place)
+        return {"status": self.status(place), "inventory": inventory, "changes": changes,
+                "line_endings_only": sum("line_endings_only" in change for change in changes)}
+
+    @batch_paths
+    def differing_files(self, place, most=math.inf):
+        """(inventory, changes). The changes are None when the index leaves more than `most` files to open."""
+        changes, opened = [], 0
 
         def add(change, local, remote):
             if same_but_line_endings(local, remote):
@@ -3956,13 +3971,14 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 path = row["path"]
                 based.add(path)
                 file = known.get(path)
-                if (row["same"] and file and file.hash == row["hash"] and file.settled and file.seen == seen.get(path)
-                        and (place, path) not in doubtful):
+                if row["same"] and self._recorded(file, seen.get(path), row["hash"]) and (place, path) not in doubtful:
                     continue
                 row = connection.execute("""SELECT b.path,b.source,s.source AS remote FROM file_bases b LEFT JOIN scripts s
                     ON b.place=s.place AND b.path=s.path WHERE b.place=? AND b.path=?""", (place, path)).fetchone()
                 if row is None:
                     continue
+                if (opened := opened + 1) > most:
+                    return inventory, None
                 local = read_text(self.work_file(place, path))
                 if local == row["source"] == row["remote"]:
                     continue
@@ -3977,6 +3993,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             for path in sorted(seen):
                 if path in based:
                     continue
+                if (opened := opened + 1) > most:
+                    return inventory, None
                 try:
                     local = read_text(self.work_file(place, path))
                 except (OSError, UnicodeError, ValueError):
@@ -3991,29 +4009,47 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 elif inventory["state"] == "absent":
                     change["state"] = "unknown"
                 add(change, local, remote["source"] if remote else None)
-        return {"status": self.status(place), "inventory": inventory, "changes": changes,
-                "line_endings_only": sum("line_endings_only" in change for change in changes)}
+        return inventory, changes
+
+    @staticmethod
+    def _recorded(file, seen, source_hash):
+        """Whether the record of a file proves that it holds this text without opening it."""
+        return file is not None and file.hash == source_hash and file.settled and file.seen == seen
+
+    def _opened(self, place, paths):
+        identities = [(place, path) for path in paths]
+        if len(identities) <= bridge_files.FEW_FILES:
+            return list(self._texts(None, identities))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
+            return list(self._texts(pool, identities))
 
     @batch_paths
     def verify(self, place, limit=20):
         """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion. A file that differs from
         the place only in its line endings holds the same code: it is listed apart, and is out of sync only while no
-        later edit of it would be sent."""
-        files = self.root / "studio" / place / "Files"
+        later edit of it would be sent. A file whose size and time are those of its record is compared by the hash
+        recorded for it, and only the others are opened."""
+        seen = self.local_files.look([place])[place]
         with self.connect() as connection:
+            connection.execute("BEGIN")
             status = self._status(connection, place, compact=True)[place]
             inventory = self._inventory(connection, place, *self._readiness(connection, place))
-            rows = connection.execute("SELECT path,source,metadata,instance_path FROM scripts WHERE place=? ORDER BY path",
-                                      (place,)).fetchall()
+            rows = connection.execute("SELECT path,hash,metadata FROM scripts WHERE place=? ORDER BY path", (place,)).fetchall()
             sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
+            known, doubtful = self.known_files(connection, place), self.local_files.read_again()
+            unread = [row["path"] for row in rows if (place, row["path"]) in doubtful
+                      or not self._recorded(known.get(row["path"]), seen.get(row["path"]), row["hash"])]
+            opened = {}  # {path: (its text here, its text in the place)}
+            for path, local in zip(unread, self._opened(place, unread)):
+                text = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()[0]
+                opened[path] = local, text
         matching, differing, line_endings, missing_local, groups = 0, [], [], [], {}
         identified, unsent = 0, False
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
-            texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
-        for row, local in zip(rows, texts):
+        for row in rows:
+            local, source = opened.get(row["path"], ("", ""))  # equal text needs no file opened
             metadata = json.loads(row["metadata"]) if row["metadata"] else {}
             if metadata.get("script_guid"):
                 identified += 1
@@ -4031,19 +4067,19 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 group["scripts"].append(row["path"])
             if local is None or local is False:
                 missing_local.append(row["path"])
-            elif local == row["source"]:
+            elif local == source:
                 matching += 1
             else:
                 state, detail = sync.get(row["path"], (None, None))
                 # Without a base nothing is ever sent or refreshed: only an explicit rebase binds the file.
                 state = state or ("not_scanned" if row["path"] in based else "unbased")
                 listed = differing
-                if same_but_line_endings(local, row["source"]):
+                if same_but_line_endings(local, source):
                     listed = line_endings
                     unsent = unsent or row["path"] not in based or state in ("blocked", "package")
                 listed.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
-        local_only = sorted(path for path in bridge_files.listing(files) if path not in observed)
+        local_only = sorted(path for path in seen if path not in observed)
         categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
         ambiguous = []
         for category, totals in categories.items():

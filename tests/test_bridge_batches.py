@@ -127,6 +127,115 @@ class Batches(BatchCase):
         self.assertEqual(self.states(second), ["delivered"])
 
 
+class ObserverQueue(BatchCase):
+    """The Team Create observer takes one operation in each heartbeat and asks again right after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.session = "tc2a1234-s1"
+        self.sources[SECOND] = "return require(script.Parent.First)\n"
+        self.snapshot(*map(self.script, self.sources))
+
+    def take(self):
+        return self.post("/heartbeat", operation_chunks=True, package_exports=False)["operations"]
+
+    def settle(self, job):
+        self.echo(job)
+        self.post("/operation/result", id=job["id"], outcome="applied")
+
+    def called(self):
+        call = self.ws.state / "tc-main.call"
+        return call.stat().st_mtime_ns if call.exists() else None
+
+    def test_files_saved_together_wait_in_the_queue_together(self):
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(FIRST, "return { value = 1 }\n")
+        self.save(THIRD, "return 'independent'\n")
+        self.ws.auto_sync()
+        taken = []
+        for _ in self.sources:  # no scan runs between these heartbeats
+            job, = self.take()
+            self.assertNotIn("after", job)
+            taken.append(job["path"])
+            self.settle(job)
+        self.assertEqual(self.take(), [])
+        self.assertEqual(set(taken), set(self.sources))
+        self.assertLess(taken.index(FIRST), taken.index(SECOND))
+
+    def test_a_file_is_not_handed_out_before_the_module_it_requires_is_applied(self):
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(FIRST, "return { value = 1 }\n")
+        self.ws.auto_sync()
+        module, = self.take()
+        self.assertEqual((module["path"], self.take()), (FIRST, []))
+        self.post("/operation/result", id=module["id"], outcome="rejected", details={"message": "Studio source changed"})
+        self.assertEqual(self.take(), [])
+
+    def queue(self, *paths):
+        for path in paths:
+            self.save(path, f"return 'new {path}'\n")
+        self.ws.auto_sync()
+        with self.ws.connect() as connection:
+            return {row["path"]: row["id"] for row in connection.execute("SELECT id,path FROM operations WHERE state='queued'")}
+
+    def test_a_file_put_on_hold_while_it_waits_in_the_queue_does_not_leave(self):
+        queued = self.queue(FIRST, THIRD)
+        self.assertEqual(set(queued), {FIRST, THIRD})
+        self.ws.checkout("main", FIRST)
+        self.assertEqual(self.row(queued[FIRST])["result"]["delivery"], "not_delivered")
+        job, = self.take()
+        self.assertEqual((job["path"], self.take()), (THIRD, []))
+        self.settle(job)
+        self.ws.auto_sync()
+        self.assertEqual(self.take(), [])
+        kept = self.ws.queue_apply("main", FIRST)["id"]
+        self.ws.checkout("main", FIRST)  # it was on hold already, and this edit was sent on purpose
+        job, = self.take()
+        self.assertEqual((job["id"], job["source"]), (kept, f"return 'new {FIRST}'\n"))
+
+    def test_a_file_that_waited_too_long_in_the_queue_is_queued_again(self):
+        queued = self.queue(FIRST, THIRD)
+        job, = self.take()
+        late, = {FIRST, THIRD} - {job["path"]}
+        self.settle(job)
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE operations SET created=created-? WHERE state='queued'", (bridge.OPERATION_TIMEOUT_SECONDS + 1,))
+        self.assertEqual((self.take(), self.states(queued[late])), ([], ["expired"]))
+        self.ws.auto_sync()
+        job, = self.take()
+        self.assertEqual((job["path"], job["source"]), (late, f"return 'new {late}'\n"))
+
+    def test_a_file_saved_again_while_it_waits_ends_with_the_last_text(self):
+        self.queue(FIRST, THIRD)
+        self.save(THIRD, "return 'last'\n")
+        for _ in range(3):
+            self.ws.auto_sync()
+            for job in self.take():
+                self.settle(job)
+        self.assertEqual(self.sources[THIRD], "return 'last'\n")
+        self.assertIs(self.ws.verify("main")["in_sync"], True)
+
+    def test_each_queued_write_calls_the_observer_and_nothing_else_does(self):
+        self.take()
+        self.assertIsNone(self.called())
+        self.edit(FIRST)
+        first = self.called()
+        self.assertIsNotNone(first)
+        job, = self.take()
+        self.settle(job)
+        self.assertEqual(self.called(), first)
+        os.utime(self.ws.state / "tc-main.call", (1, 1))
+        self.edit(THIRD)
+        self.assertGreater(self.called(), 10 ** 12)
+
+    def test_the_plugin_is_not_called(self):
+        self.post("/disconnect")
+        self.session = "plugin-a"
+        self.open()
+        self.edit(FIRST)
+        self.assertIsNone(self.called())
+
+
 class UnreadableFile(BatchCase):
     """One bad file is reported and never holds the others."""
 
