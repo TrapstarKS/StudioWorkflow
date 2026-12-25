@@ -375,6 +375,16 @@ class RealBridgeTests(live.LiveCase):
         self.confirm(job)
         self.assertEqual(self.ws.verify("main")["differing_count"], 1)
 
+    def test_a_write_whose_answer_was_lost_is_told_with_and_without_paths(self):
+        self.local("return 1\n")
+        self.sent("return 2\n")
+        self.local("return 1\n")
+        self.open()  # a new inventory: the write of the old one never answered
+        self.ws.auto_sync()
+        for arguments in ({"paths": [self.path]}, {}):
+            result = self.finish(**arguments)
+            self.assertEqual((result["ok"], result["verdict"], result["files"][0]["state"]), (False, "not_in_place", "uncertain"))
+
     def test_without_paths_a_place_nobody_observes_says_so_and_counts_no_file(self):
         self.local("return 1\n")
         self.post("/heartbeat", mode="Play", epoch=3)

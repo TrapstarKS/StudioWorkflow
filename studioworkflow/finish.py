@@ -26,7 +26,7 @@ NEXT = {
     "offline": "status says what is connected and what to call. Do not report the files as delivered.",
     "not_in_place": "Settle each file by its state, then call finish again. Do not report them as delivered.",
 }
-ON_ITS_WAY = "A write that was already sent has no answer yet and can still change the place. Call finish again."
+ON_ITS_WAY = "The bridge has not closed an earlier edit, which can still reach the place. Call finish again."
 CHANGED = "A file changed while it was being checked. Call finish again."
 NEVER_AGAIN = "Do not save again. "
 SETTLE = NEVER_AGAIN + "studio action=resolve_save settles it: it reads the saved versions and saves nothing."
@@ -94,10 +94,13 @@ def in_place(core, game, place, paths, deadline, offline_wait):
     phase("checking_files")
     base, whole = {"ok": False, "place": place}, not paths
     if whole:
-        listed = core.differing_files(game.cli("changes", "--place", place))
+        reply = game.cli("changes", "--place", place)
+        listed = core.differing_files(reply)
         if listed is None:
             raise core.ToolError(core.UNDATED_NOTE)
-        paths = sorted(listed)
+        # A blocked file is asked about by name: its text can equal the place's while the answer to a write is unknown.
+        blocked = ((reply.get("status") or {}).get(place) or {}).get("sync_issues") or []
+        paths = sorted({*listed, *(issue["path"] for issue in blocked if issue.get("path"))})
     files, watched = core.place_files(game, place), None if whole else paths
     before = stamps(core, files, watched)
     present = [] if whole else [path for path in paths if before[path]]
@@ -126,7 +129,7 @@ def in_place(core, game, place, paths, deadline, offline_wait):
     if whole:
         if compared.get("in_sync") is not True or (compared.get("inventory") or {}).get("state") != "current":
             return {**base, **unchecked, **different(compared, core.mcp_bridge.in_play(status))}
-        if status.get("sync_pending"):  # every text is equal now, and a write that already left can still change the place
+        if status.get("sync_pending"):  # every text is equal now, but a write that already left can still land
             return {**base, **unchecked, "verdict": "pending", "next": ON_ITS_WAY}
     return {"ok": True, "verdict": "in_place", "place": place, "checked": compared["matching"] if whole else len(paths),
             **unchecked, "delivered": paths, "checked_files": ((files,), before, watched),
