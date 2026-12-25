@@ -5418,23 +5418,26 @@ def render(value):
     return text
 
 
-INSTRUCTIONS = ("In a Roblox game workspace, call status first. Outside one, call setup with the place_id first. "
-                "For edits or checks in a running Studio playtest, keep Play running and leave Files/ untouched. "
-                "Check studio_tools. Use studio_call with list_roblox_studios and get_studio_state. Pin arguments.studio_id "
-                "and explicitly choose arguments.datamodel_type where supported. Read back in the same window and target. "
-                "Do not stop Play, save, close or reconnect as part of an edit or check. Get separate user approval for each action and target. "
-                "For file sync outside Play, read and edit local .luau files under studio/<place>/Files with "
-                "normal file tools, then call wait_synced once with every saved path (paths). studio/<place>/Source is a read-only "
-                "mirror of the place: never edit it and leave it out of searches. If status warns about versions, use update "
-                "when authorized outside Play. explorer, get_instance and find_instances answer with the place in the observer, "
-                "open in Studio or closed: read source and age_seconds. set_properties, create_instance, delete_instance "
-                "and live_luau go once to the editor that has the place; never repeat one whose result is unknown. "
-                "connect reuses the Edit owner. play_test runs a headless Play without "
-                "Studio (source=\"saved\" when Studio has the place open: never take_over a Studio the user works in). "
-                "Open Studio only when authorized for work that requires it. verify_sync checks that files and place match. "
-                "Never pass confirm=true unless the user asked for that action. These tools are already registered: the client "
-                "prefixes their names (Claude Code plugin: mcp__plugin_studioworkflow_studioworkflow__<tool>; Synara connector: "
-                "mcp__studioworkflow_connector__<tool>). Call them by that full name; do not register the server again or fall back to the CLI.")
+INSTRUCTIONS = ("Load deferred tools in one ToolSearch with every name the task needs. In a Roblox game folder call "
+                "status first and check that its place_id is the game you were asked about. Outside one, call setup "
+                "with the place_id only if the game has no studio-workflow.json yet. In a running Studio playtest "
+                "keep Play running, leave Files/ untouched and use studio_call with arguments.studio_id and "
+                "arguments.datamodel_type. Do not stop Play, save, close or reconnect as part of an edit or check. "
+                "Get separate user approval for each action and target. Otherwise edit local .luau files under "
+                "studio/<place>/Files with normal file tools, then call wait_synced once with every saved path "
+                "(paths). studio/<place>/Source is a read-only mirror: never edit it and leave it out of searches. "
+                "explorer, get_instance and find_instances answer with the place in the observer, in Studio or "
+                "closed: read source and age_seconds. set_properties, create_instance, delete_instance and live_luau "
+                "go once to the editor that has the place: never repeat one whose result is unknown. If connect "
+                "refuses, read status once and report. play_test runs a headless Play without Studio (source=\"saved\" "
+                "when Studio has the place open: never take_over a Studio the user works in). Put every check and "
+                "camera angle in the steps of one run, and run again only after the game changed or a check failed. "
+                "Open Studio only when authorized for work that requires it. verify_sync checks that files and place "
+                "match. Never pass confirm=true unless the user asked for that action. Keep wait and timeout at 50 s "
+                "or less: clients drop a call after about 60. The client prefixes these names "
+                "(mcp__plugin_studioworkflow_studioworkflow__<tool> or mcp__studioworkflow_connector__<tool>). Do "
+                "not register the server again. A StudioWorkflow command named in CLAUDE.md or AGENTS.md comes "
+                "first. On \"session expired\" use the other prefix, or the CLI with --root GAME_FOLDER.")
 
 
 def handle(game, message):

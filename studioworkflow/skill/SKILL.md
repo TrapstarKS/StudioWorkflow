@@ -16,14 +16,14 @@ description: Edit, hotfix, test or optimize Roblox game scripts in a StudioWorkf
 
 | Goal | Call |
 |---|---|
-| Find and read scripts | `search`, `read_script` with `paths`, `changes`, `history` |
+| Find and read scripts | Your file tools under `Files/`. `search` for the last observed copy, `changes` for unsent work, `history` for older versions |
 | Change scripts | Edit under `Files/`, then one `wait_synced` with every saved path in `paths`. For small exact replacements use `change` |
 | Look at instances | `explorer`, `find_instances`, `get_instance`. They work with the place in the observer, in Studio or closed |
 | Change instances | `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
 | Run the game without Studio | `play_test` with `file`, or `source: "saved"` while Studio has the place |
 | Use the open Studio | `studio_tools`, then `studio_call` with a pinned `studio_id` |
 | Save the place once | `studio(action="save", place=ALIAS)`, then `studio(action="saved", ...)` to check |
-| Look inside a place or model file | `rbxl_query` |
+| Look inside a place or model file | `rbxl_query`. It keeps the file open between calls. A Lune script opens the whole place again every time, so put all its questions in one script |
 | Roblox cloud | `cloud_luau`, `datastore`, `game_passes`, `developer_products`, `experience` and others |
 
 Inspect the loaded schema before using an option. An older connector can miss a field that this page names.
@@ -45,7 +45,7 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 
 1. Read the script and what depends on it. For work that spans several files, or that needs tests before delivery, take `hold(action="checkout", place=ALIAS, path=PATH)` first and release it with `apply`.
 2. Edit only what the task needs, under `Files/`. Creating or deleting a file never creates or deletes the script.
-3. Call `check_syntax` on the changed `paths`, then the project's own tests or `play_test`.
+3. Held files: call `check_syntax` on the changed `paths`, then the project's own tests or `play_test`, then `apply`. Files without a hold are sent as you save them, so check them with `check_syntax: true` in step 4.
 4. Call `wait_synced` once with all the `paths`. Only `in_sync` and `applied` are delivered, file by file.
 5. Save once if that is authorized. A delivery is not a save and a save is not a publication.
 
@@ -69,6 +69,7 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 - With the shared bridge, `rust_fallback` means Python took over this workspace. Keep the index and receipts. Check pending operations before retrying an edit.
 - Send independent reads together. Edits to one place run in the order sent.
 - A stopped or refused action never justifies another account, another tool or a workaround.
+- `ok: false` with `steps_ok: true` and no `errors` is not a failed test: only a picture or an asset is missing. Report what `missing` and `assets_failed` name and go on. Run again only if that picture is what you were asked to show.
 
 ## Pages
 
