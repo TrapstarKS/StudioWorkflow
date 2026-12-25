@@ -252,7 +252,8 @@ class SaveTests(FinishCase):
             self.assertNotIn("studio-saved", game.commands)
 
     def test_a_save_that_the_observer_refused_says_what_ends_the_refusal(self):
-        for code, needed in (("save_state_busy", "resolve_save"), ("unsupported_notes", "without notes")):
+        for code, needed in (("save_state_busy", "resolve_save"), ("prior_save_uncertain", "resolve_save"),
+                             ("sync_paused", "pause_sync paused=false"), ("unsupported_notes", "without notes")):
             result = self.save(self.desk(receipt=observer_save._answer("lobby", "blocked", code)))
             self.assertEqual((result["verdict"], result["save"], result["code"]), ("not_saved", "blocked", code))
             self.assertIn(needed, result["next"])

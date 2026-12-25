@@ -118,7 +118,7 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
-The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which a settled save lifts. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which `resolve_save` lifts once the save is settled. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 
