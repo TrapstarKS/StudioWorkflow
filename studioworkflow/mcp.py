@@ -672,8 +672,11 @@ def call_local(game, name, function, arguments):
     if mcp_bridge.AUTO_START and isinstance(game, Game) and name not in BRIDGE_OWNERS:
         if name in BRIDGE_TOOLS:
             started = mcp_bridge.ensure(game)
-        elif CALLS.current() is not None and mcp_bridge.due(game):  # the command line ends before a thread would
-            threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+        elif mcp_bridge.due(game):
+            if CALLS.current() is None:  # the command line ends before a thread would
+                mcp_bridge.ensure(game, LOCAL_POLL_SECONDS)
+            else:
+                threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
     value = run_local(game, name, function, arguments)
     return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
 

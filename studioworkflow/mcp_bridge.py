@@ -179,24 +179,24 @@ def held_back(workspace):
     return None
 
 
-def _start(workspace):
+def _start(workspace, seconds):
     """("running", "starting" or "stopped", reason). One launcher across processes when the supervisor offers it."""
     from . import installation, supervisor
     elect = getattr(supervisor, "ensure_bridge", None)
     if elect is not None:
-        answer = elect(workspace, timeout=START_SECONDS)
+        answer = elect(workspace, timeout=seconds)
         state = "running" if answer.get("ok") is True else "starting" if answer.get("state") == "starting" else "stopped"
         return state, str(answer.get("reason") or answer.get("state") or "no answer")
     # A supervisor that runs restarts its own bridge.
     if not installation._supervisor_running(workspace):
         installation._start_direct(workspace)
-    deadline = time.monotonic() + START_SECONDS
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if installation.bridge_health(workspace, 1) is not None:
             return "running", None
         time.sleep(0.1)
     alive = bridge_ports.bridge_locked(workspace) or installation._supervisor_running(workspace)
-    return "starting" if alive else "stopped", f"no answer within {START_SECONDS:g} s"
+    return "starting" if alive else "stopped", f"no answer within {seconds:g} s"
 
 
 def due(workspace):
@@ -204,7 +204,7 @@ def due(workspace):
     return AUTO_START and time.monotonic() >= _watch(workspace).until
 
 
-def ensure(workspace):
+def ensure(workspace, seconds=START_SECONDS):
     """Starts a bridge that ran here and stopped, once however many calls notice it. None when there is nothing to
     say: it runs, or it never ran in this workspace."""
     if not AUTO_START:
@@ -227,7 +227,7 @@ def ensure(workspace):
             reason = older[0] if older else held_back(workspace)
             state = "stopped"
             if reason is None:
-                state, reason = _start(workspace)
+                state, reason = _start(workspace, seconds)
         except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             state, reason = "stopped", type(error).__name__
         now = time.monotonic()
