@@ -243,7 +243,7 @@ An agent can be opened in a folder that is no game, such as the folder of a team
 studioworkflow --root FOLDER_OF_THE_AGENT projects add game-a /path/to/GameA
 ```
 
-It only writes a `studio-workflows.json` in the folder of the agent. The game is not changed and nothing starts. The next call finds it, with no restart of the MCP server. A game that is not listed takes the same command. With more than one game linked, `place` is `project/alias`.
+It only writes `studio-workflows.json` and its lock file in the folder of the agent. The game is not changed and nothing starts. The next call finds it, with no restart of the MCP server. A game that is not listed takes the same command. With more than one game linked, `place` is `project/alias`.
 
 ## Stage a separate installation
 
