@@ -167,9 +167,9 @@ To build `tc/` with a local engine checkout, keep a Cargo configuration outside 
 
 A stopped or failed run continues where it was: run the command again. A suite that failed repeats only the tests that failed or skipped, if the wheel, the executables and the interpreter are the same, and `retried` in the result names the ones that failed. After a crash or a test without an outcome the whole suite runs. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
 
-A pull request runs Linux only on GitHub, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
+A pull request runs Linux only on GitHub, and `main` adds Windows and an Intel Mac, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
 
-macOS runs in the GitHub job `mac`, on Apple Silicon and Intel. It is one script, `python3 tests/mac_job.py`, that installs StudioWorkflow like a user, runs both suites and the Rust tests, never stops at the first failure and writes `build/mac-job/summary.md`. The run keeps that folder as an artifact, with the picture of the published package's Play. A test that needs something a Mac may lack (Accessibility, a login session, Metal, FFmpeg) skips with the reason written, and never fails because of the machine.
+macOS runs on GitHub in two places: `test.yml` on Intel after each merge, in four parts side by side, and `mac-arm.yml` on Apple Silicon every night when `main` changed. GitHub often has no Apple Silicon machine free and cancels the job after 15 minutes, so run **Mac ARM** by hand before a release and name other machines if none comes. Both run one script, `python3 tests/mac_job.py`, that installs StudioWorkflow like a user, runs both suites and the Rust tests, never stops at the first failure and writes `build/mac-job/summary.md`. The run keeps that folder as an artifact, with the picture of the published package's Play. A test that needs something a Mac may lack (Accessibility, a login session, Metal, FFmpeg) skips with the reason written, and never fails because of the machine.
 
 - The Python integration tests open a loopback server on a free port and simulate observers. Login startup tests use temporary folders and mocks.
 - `tests.test_rbxl`, `tests.test_syntax`, `tests.test_core_protocol`, `tests.test_core_supervisor` and `tests.test_playtest` run the real binaries and skip when they are not built. Do not run them while cargo is writing to the same target folder.
@@ -180,6 +180,8 @@ macOS runs in the GitHub job `mac`, on Apple Silicon and Intel. It is one script
 - Never install a test plugin into a real Studio plugins folder, and never test against a real game. Use mocks, or a place made for the test.
 
 The regression tests cover concurrent edits, lost acknowledgments, stale sessions, Play transitions, chunk transport, deleted and renamed scripts, portable paths, private history, bounded search and read output, installation rollback, ownership and supervisor restarts. A fix for a sync bug comes with a test that fails without it.
+
+[tests/good_tests.md](tests/good_tests.md) lists the tests that already found a real mistake. Keep those. Do not write a test that no change to the product can fail, that checks a library or a test helper, that repeats the wording of a description, or that another test already covers.
 
 ## Rules for a change
 

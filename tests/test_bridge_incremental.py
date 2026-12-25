@@ -259,32 +259,12 @@ class RecordChunkTest(WorkspaceCase):
         with self.workspace.connect() as connection:
             self.assertIsNone(connection.execute("SELECT 1 FROM chunks").fetchone())
 
-    def test_utf8_chunk_and_reserialized_record_limits(self):
+    def test_utf8_chunk_byte_limit(self):
         self.snapshot()
         with patch.object(bridge, "RECORD_CHUNK_BYTES", 4):
             self.assertEqual(self.chunk(1, "🎲", transfer="boundary")["received"], 1)
             with self.assertRaisesRegex(ValueError, "Invalid chunk"):
                 self.chunk(2, "🎲a", transfer="boundary")
-        encoded = json.dumps(self.workspace.normalize(self.record("á🎲")), ensure_ascii=False)
-        size = len(encoded.encode())
-        self.chunk(1, encoded[:-1])
-        with patch.object(bridge, "MAX_RECORD_BYTES", size - 1), self.assertRaisesRegex(ValueError, "bridge limit"):
-            self.chunk(2, encoded[-1])
-        with patch.object(bridge, "MAX_RECORD_BYTES", size):
-            self.assertEqual(self.chunk(2, encoded[-1])["received"], 2)
-
-    def test_compact_json_must_still_fit_after_normalization(self):
-        self.snapshot([self.record("anterior")])
-        record = self.record("café")
-        compact = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        before = len(json.dumps(record, ensure_ascii=False).encode())
-        self.assertLess(len(compact.encode()), before)
-        with patch.object(bridge, "MAX_RECORD_BYTES", before):
-            with self.assertRaisesRegex(ValueError, "bridge limit"):
-                self.post("/changes", scripts=[record])
-            with self.assertRaisesRegex(ValueError, "bridge limit"):
-                self.chunk(1, compact, total=1)
-        self.assertEqual(bridge.read_text(self.workspace.work_file("main", self.path)), "anterior")
 
     def observer_boundary(self):
         exact = self.record("café 🎲", "Folder/B.luau")

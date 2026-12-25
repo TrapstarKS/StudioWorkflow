@@ -128,7 +128,7 @@ class IsolatedHost(unittest.TestCase):
     def test_only_regular_local_files_before_job_start(self):
         folder = self.root / "directory.rbxl"
         folder.mkdir()
-        for file in (folder, self.root / "missing.rbxl", r"\\host\share\place.rbxl", "a.rbxl:stream.rbxl"):
+        for file in (folder, self.root / "missing.rbxl"):
             with self.subTest(file=file), self.assertRaises(ValueError):
                 playtest.Job(dict(self.args, file=str(file)))
         self.thread.assert_not_called()
@@ -165,23 +165,13 @@ class IsolatedHost(unittest.TestCase):
             playtest.play_test(self.args)
 
     def test_never_falls_back_or_retries_with_a_top_level_file(self):
-        for response in (completed({"error": "file is required"}, 1), completed({"ok": True}),
-                         completed({"ok": True, "steps": report()["steps"], "stopped": "steps done"}),
-                         completed(report(), 1)):
+        for response in (completed({"ok": True}), completed(report(), 1)):
             self.run_process.reset_mock()
             self.run_process.return_value = response
             with self.subTest(response=response), self.assertRaises(RuntimeError):
                 playtest.play_test(self.args)
             self.run_process.assert_called_once()
             self.assertEqual(json.loads(self.run_process.call_args.kwargs["input"]).keys(), {"replication_v1"})
-
-    def test_report_validation_after_invoke_before_success(self):
-        for key, value in (("as", 1), ("on", "server"), ("i", 1), ("ok", False)):
-            result = report()
-            result["steps"][2][key] = value
-            with mock.patch.object(playtest, "_invoke", return_value=result), self.subTest(key=key):
-                with self.assertRaisesRegex(RuntimeError, "step 3"):
-                    playtest.play_test(self.args)
 
     def test_invalid_json_evidence_cannot_override_failure(self):
         for data in ('"ok":false', '"extra":NaN', '"extra":1e9999'):

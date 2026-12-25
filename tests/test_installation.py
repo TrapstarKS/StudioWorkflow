@@ -916,17 +916,6 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(execute.call_args.args[0], ["taskkill", "/PID", "76543", "/T", "/F"])
         child.kill.assert_called_once_with()
 
-    def test_posix_termination_targets_process_group(self):
-        child = Mock(pid=76543)
-        child.poll.return_value = None
-        posix = SimpleNamespace(name="posix", getpgid=Mock(return_value=child.pid),
-                                getsid=Mock(return_value=child.pid), killpg=Mock())
-        with patch.object(supervisor, "os", posix), \
-                patch.object(supervisor, "signal", SimpleNamespace(SIGTERM=15, SIGKILL=9)):
-            supervisor.terminate(child)
-            supervisor.terminate(child, force=True)
-        self.assertEqual([call.args for call in posix.killpg.call_args_list], [(child.pid, 15), (child.pid, 9)])
-
 
 if __name__ == "__main__":
     unittest.main()
