@@ -20,7 +20,7 @@ _HANDOVER = ("import os,subprocess,sys\n"
 
 
 def start(command, *, log=subprocess.DEVNULL, cwd=None, env=None):
-    """A handle with pid, poll, wait and returncode. `log` takes the output of the service."""
+    """A handle with pid, poll and returncode. `log` takes the output of the service."""
     command = [str(part) for part in command]
     if os.name == "nt":
         return _below_shell(command, log, cwd, env) or _direct(command, log, cwd, env)
@@ -121,7 +121,7 @@ if os.name == "nt":
         _function.restype, _function.argtypes = _result, _arguments
 
     class Service:
-        """What a caller reads of a subprocess.Popen."""
+        """What a caller here reads of a subprocess.Popen. Nothing waits for a service or ends it by its handle."""
 
         def __init__(self, handle, pid):
             self._handle, self.pid, self.returncode = handle, pid, None

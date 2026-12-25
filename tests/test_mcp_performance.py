@@ -501,6 +501,10 @@ class PollingTests(unittest.TestCase):
             result = mcp.tool_disconnect(self.game, {"place": "lobby"})
         self.assertEqual(result, {"stopped": True, "waited_seconds": 0.3})
         self.assertTrue((self.game.state / "tc-lobby.stop").is_file())
+        with Clock().installed() as clock, mock.patch.object(
+                mcp, "process_identity", lambda pid: (None, None) if clock.elapsed() < 0.75 else None):
+            mcp.tool_disconnect(self.game, {"place": "lobby"})
+            self.assertLessEqual(clock.elapsed(), 0.85)
 
     def test_disconnect_timeout_is_not_mistaken_for_nothing_running(self):
         self.write_observer()

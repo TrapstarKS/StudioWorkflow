@@ -121,7 +121,7 @@ def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
 
 # --- a bridge that stopped ---
 
-AUTO_START = False  # the MCP server turns it on, so that a test or a script never starts a bridge by reading
+AUTO_START = False  # the MCP server and `call` turn it on, so that a test or a script never starts a bridge by reading
 START_SECONDS = 5.0
 RUNNING_SECONDS = 2.0  # how long a bridge seen running is not looked at again
 FAILED_SECONDS = 30.0
