@@ -3,7 +3,7 @@
     python3 tests/mac_job.py
     python3 tests/mac_job.py --only build check
 
-.github/workflows/test.yml runs this on Apple Silicon and on Intel. It installs StudioWorkflow like a user, in
+.github/workflows/mac-arm.yml runs this on Apple Silicon, and test.yml runs its PARTS on Intel. It installs StudioWorkflow like a user, in
 temporary folders, and removes its own login item. Logs and summary.md go to build/mac-job. The exit code is 1 when
 any stage failed. tests/mac_check.py is the short check for a Mac with Studio."""
 
@@ -26,6 +26,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "build/mac-job"
 KINDS = ("install", "suite", "build", "check", "rust", "native", "play")
+# Side by side on GitHub. play needs the installation of install, and check the executables of build.
+PARTS = {"user": ("install", "suite", "play"), "tools": ("build", "check"), "rust": ("rust", "native")}
 CRATES = ("tools", "core")
 TAIL_LINES, TAIL_CHARACTERS = 120, 12_000
 SUMMARY_LIMIT = 900_000  # GitHub drops a step summary above 1 MiB
@@ -296,7 +298,9 @@ def main(argv=None):
     parser.add_argument("--python", action="append", help="interpreter for the suite, repeatable (default: this one)")
     parser.add_argument("--only", action="extend", nargs="+", choices=KINDS,
                         help="stages to run. check uses the executables of build, and play the installation of install")
+    parser.add_argument("--part", choices=PARTS, help="the stages of one GitHub job. Those this Mac cannot run are skipped")
     args = parser.parse_args(argv)
+    kinds = args.only or PARTS.get(args.part, KINDS)
     shutil.rmtree(OUTPUT, ignore_errors=True)
     OUTPUT.mkdir(parents=True)
     host, results = facts(), []
@@ -305,7 +309,7 @@ def main(argv=None):
         print("::remove-matcher owner=python::", flush=True)
     with tempfile.TemporaryDirectory(prefix="sw-mac-job-", ignore_cleanup_errors=True) as scratch:
         waiting = [stage for stage in stages(args.python or [sys.executable], Path(scratch).resolve())
-                   if not args.only or stage.kind in args.only]
+                   if stage.kind in kinds]
         if args.only and "build" not in args.only:
             for stage in waiting:
                 if stage.kind == "check":

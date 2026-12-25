@@ -1,5 +1,6 @@
 """Synthetic Windows events and network replies. No Studio process or HTTP connection."""
 
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -187,6 +188,8 @@ class WindowsTest(unittest.TestCase):
         with patch.object(studio, "time", time), patch.object(packages, "read_key", return_value="unused"), \
                 patch.object(packages, "call", return_value={"displayName": "Example"}) as api:
             self.assertEqual(studio.place_window_title(self.ws, 7), TITLE)
+            past = time.time() - 5  # the disk's clock can be some milliseconds ahead of time.time()
+            os.utime(self.ws.state / "studio-title-7", (past, past))
             self.assertEqual(studio.place_window_title(self.ws, 7), TITLE)
         self.assertEqual(api.call_count, 1)
         self.assertLessEqual(api.call_args.kwargs["timeout"], 10)
