@@ -2896,7 +2896,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             if not record:
                 raise ValueError("Script not found")
-            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+            if connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time())).rowcount:
+                self._withdraw(connection, place, path, "Checkout took this file before it was sent")
         return {"file": str(self.work_file(place, path)), "studio_hash": record["hash"],
                 "held": True, "note": "Automatic refresh preserves this file until apply or release"}
 

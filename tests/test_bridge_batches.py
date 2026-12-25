@@ -171,6 +171,50 @@ class ObserverQueue(BatchCase):
         self.post("/operation/result", id=module["id"], outcome="rejected", details={"message": "Studio source changed"})
         self.assertEqual(self.take(), [])
 
+    def queue(self, *paths):
+        for path in paths:
+            self.save(path, f"return 'new {path}'\n")
+        self.ws.auto_sync()
+        with self.ws.connect() as connection:
+            return {row["path"]: row["id"] for row in connection.execute("SELECT id,path FROM operations WHERE state='queued'")}
+
+    def test_a_file_put_on_hold_while_it_waits_in_the_queue_does_not_leave(self):
+        queued = self.queue(FIRST, THIRD)
+        self.assertEqual(set(queued), {FIRST, THIRD})
+        self.ws.checkout("main", FIRST)
+        self.assertEqual(self.row(queued[FIRST])["result"]["delivery"], "not_delivered")
+        job, = self.take()
+        self.assertEqual((job["path"], self.take()), (THIRD, []))
+        self.settle(job)
+        self.ws.auto_sync()
+        self.assertEqual(self.take(), [])
+        kept = self.ws.queue_apply("main", FIRST)["id"]
+        self.ws.checkout("main", FIRST)  # it was on hold already, and this edit was sent on purpose
+        job, = self.take()
+        self.assertEqual((job["id"], job["source"]), (kept, f"return 'new {FIRST}'\n"))
+
+    def test_a_file_that_waited_too_long_in_the_queue_is_queued_again(self):
+        queued = self.queue(FIRST, THIRD)
+        job, = self.take()
+        late, = {FIRST, THIRD} - {job["path"]}
+        self.settle(job)
+        with self.ws.connect() as connection:
+            connection.execute("UPDATE operations SET created=created-? WHERE state='queued'", (bridge.OPERATION_TIMEOUT_SECONDS + 1,))
+        self.assertEqual((self.take(), self.states(queued[late])), ([], ["expired"]))
+        self.ws.auto_sync()
+        job, = self.take()
+        self.assertEqual((job["path"], job["source"]), (late, f"return 'new {late}'\n"))
+
+    def test_a_file_saved_again_while_it_waits_ends_with_the_last_text(self):
+        self.queue(FIRST, THIRD)
+        self.save(THIRD, "return 'last'\n")
+        for _ in range(3):
+            self.ws.auto_sync()
+            for job in self.take():
+                self.settle(job)
+        self.assertEqual(self.sources[THIRD], "return 'last'\n")
+        self.assertIs(self.ws.verify("main")["in_sync"], True)
+
     def test_each_queued_write_calls_the_observer_and_nothing_else_does(self):
         self.take()
         self.assertIsNone(self.called())
