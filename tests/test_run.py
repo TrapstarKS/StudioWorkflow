@@ -1,5 +1,6 @@
 """The parallel runner and its map of what each test depends on, in a small checkout of its own."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest import mock
 
 import impact
 import run
+import turn
 
 TESTS = Path(__file__).resolve().parent
 SOURCE = """\
@@ -87,13 +89,33 @@ class StallTest(unittest.TestCase):
         self.assertEqual([self.ahead(after) for after in (10, 0)], [0, 3], "no time left")
 
 
+class TurnTest(unittest.TestCase):
+    def test_only_a_run_of_every_test_takes_a_turn(self):
+        held = []
+
+        @contextmanager
+        def hold():
+            held.append(True)
+            yield
+            held.pop()
+
+        self.enterContext(mock.patch.object(turn, "hold", hold))
+        execute = self.enterContext(mock.patch.object(run, "execute", side_effect=lambda args: len(held)))
+        for arguments in ([], ["-j", "2", "--slowest", "3"], ["--repeat", "2"]):
+            self.assertEqual(run.main(arguments), 1, arguments)
+        for arguments in (["test_run"], ["--changed"], ["--changed", "--list"], ["--now"]):
+            self.assertEqual(run.main(arguments), 0, arguments)
+        self.assertEqual(execute.call_count, 7)
+
+
 class RunTest(unittest.TestCase):
     """Each step starts the real command, because its worker processes are what can go wrong."""
 
     def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {turn.MARK: "1"}))  # the turn of this computer is not for these
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "área"
         (self.root / "tests").mkdir(parents=True)
-        for name in ("run.py", "impact.py"):
+        for name in ("run.py", "impact.py", "turn.py"):
             shutil.copy(TESTS / name, self.root / "tests" / name)
         self.write("studioworkflow/__init__.py", "")
         self.write("studioworkflow/binaries.py", "OVERRIDES = {}\n")
@@ -287,6 +309,7 @@ class RunTest(unittest.TestCase):
                          {"Crash.test_crash", "Fatal.test_one", "Fatal.test_two", "Broken.test_one", "Broken.test_two",
                           "unittest.loader._FailedTest.test_bad"})
         self.assertEqual(len(ran), 11)
+        self.assertEqual(json.loads((self.root / "report.json").read_text(encoding="utf-8"))["crashes"], 3)
         self.assertIn("ended with code 7", output)
         self.assertIn("nothing_with_this_name", output)
 

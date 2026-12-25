@@ -1,9 +1,15 @@
 //! Offline queries on a Roblox place or model file (.rbxl/.rbxm binary, .rbxlx/.rbxmx XML).
 //!
 //! usage: rbx_query < request.json
-//! request: {"file": "...", "action": "tree"|"find"|"get"|"export", ...}
+//! request: {"file": "...", "action": "tree"|"find"|"scan"|"get"|"export", ...}
 //!   tree:   {path?, depth? (2), limit? (200)}
 //!   find:   {name? (case-insensitive substring), class? (exact ClassName), under?, limit? (100)}
+//!   scan:   {under?, class? (IsA), name? (as in find), properties?: [names], pattern? (regular expression),
+//!            group_by?: "value"|"match"|"class"|"property"|"parent", limit? (50), context? (60)}
+//!           Reads the named properties of every instance below under as text, or without names every stored
+//!           text, font family and 64-bit number but those in not_read, and keeps what the pattern matches.
+//!           Name, ClassName, Tags, Attributes and Attributes.<name> count as properties. group_by=match
+//!           counts the first capture group.
 //!   get:    {path, properties?: [names], offset?: 0, max_chars?: 2000, decode_attributes?: false}
 //!           Select Source explicitly. Text pages count Unicode scalar values, starting at zero.
 //!   export: {path, out}   (writes the subtree as .rbxm, or .rbxmx when out ends with .rbxmx)
@@ -33,6 +39,15 @@ const MAX_OFFSET: usize = 2_147_483_647;
 
 #[path = "../attributes.rs"]
 mod attributes;
+#[path = "../scan.rs"]
+mod scan;
+
+fn bounded(request: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
+    let Some(value) = request.get(key) else { return Ok(default) };
+    value.as_u64().and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{key} must be an integer from {min} to {max}"))
+}
 
 #[derive(Clone, Copy)]
 struct GetOptions {
@@ -44,20 +59,14 @@ struct GetOptions {
 
 impl GetOptions {
     fn parse(request: &Value) -> Result<Self, String> {
-        let number = |key: &str, default: usize, min: usize, max: usize| {
-            let Some(value) = request.get(key) else { return Ok(default) };
-            value.as_u64().and_then(|n| usize::try_from(n).ok())
-                .filter(|n| (min..=max).contains(n))
-                .ok_or_else(|| format!("{key} must be an integer from {min} to {max}"))
-        };
         if let Some(names) = request.get("properties")
             && !names.as_array().is_some_and(|list| list.iter().all(Value::is_string))
         {
             return Err("properties must be an array of names".into());
         }
         Ok(Self {
-            offset: number("offset", 0, 0, MAX_OFFSET)?,
-            max_chars: number("max_chars", STRING_LIMIT, 1, MAX_CHARS)?,
+            offset: bounded(request, "offset", 0, 0, MAX_OFFSET)?,
+            max_chars: bounded(request, "max_chars", STRING_LIMIT, 1, MAX_CHARS)?,
             paged: request.get("offset").is_some() || request.get("max_chars").is_some(),
             decode_attributes: match request.get("decode_attributes") {
                 None => false,
@@ -550,8 +559,8 @@ fn export(dom: &WeakDom, request: &Value) -> Result<Value, String> {
 fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     let file = get_str(request, "file").ok_or("request needs file")?;
     let action = get_str(request, "action").unwrap_or("tree");
-    if !matches!(action, "tree" | "find" | "get" | "export") {
-        return Err(format!("unknown action {action:?}: use tree, find, get or export"));
+    if !matches!(action, "tree" | "find" | "scan" | "get" | "export") {
+        return Err(format!("unknown action {action:?}: use tree, find, scan, get or export"));
     }
     let options = if action == "get" {
         Some(GetOptions::parse(request)?)
@@ -563,10 +572,18 @@ fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
         }
         None
     };
+    let scanning = if action == "scan" {
+        Some(scan::Options::parse(request)?)
+    } else if ["pattern", "group_by", "context"].iter().any(|key| request.get(key).is_some()) {
+        return Err("pattern, group_by and context require action=scan".into());
+    } else {
+        None
+    };
     let dom = cache.dom(file)?;
     let mut result = match action {
         "tree" => tree(dom, request)?,
         "find" => find(dom, request)?,
+        "scan" => scan::scan(dom, request, &scanning.unwrap())?,
         "get" => get(dom, request, options.unwrap())?,
         _ => export(dom, request)?,
     };

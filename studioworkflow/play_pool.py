@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -24,13 +25,14 @@ IDLE_SECONDS = 60
 MAX_SECONDS = 300
 MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
-MAX_RESIDENT = 1024 << 20
+MAX_RESIDENT = 1536 << 20  # measured after play_test gave back what it could, the same limit as in play_serve.rs
 REAP_SECONDS = 120
 EXIT_SECONDS = 1  # what a folder still held may add to the end of the server
 FOLDERS = "sw-play-worker-", "sw-guest-assets-"
 LEFTOVER_SECONDS = 24 * 60 * 60  # far past the longest life of a worker
 RETRY_SECONDS = 15
 HANDSHAKE_BACKOFF = 10 * 60
+WHY = re.compile(r"[a-z ]{1,40}")
 
 _lock = threading.Lock()
 _workers = []
@@ -150,22 +152,22 @@ def guest_support(key, environment):
             _discard_support(key, cache)
 
 
-def _large(process):
+def _resident(process):
+    """Bytes in memory, None when they cannot be read and 0 on a system that does not tell."""
     if sys.platform == "darwin":
         from . import mac_process
         try:
-            resident = mac_process.resident_bytes(process.pid)
+            return mac_process.resident_bytes(process.pid)
         except (OSError, AttributeError):
-            return True
-        return resident is None or resident > MAX_RESIDENT
+            return None
     if os.name != "nt":
         if os.path.isfile("/proc/self/statm"):
             try:
                 resident = int(Path(f"/proc/{process.pid}/statm").read_text().split()[1])
-                return resident * os.sysconf("SC_PAGE_SIZE") > MAX_RESIDENT
+                return resident * os.sysconf("SC_PAGE_SIZE")
             except (IndexError, ValueError, OSError):
-                return True
-        return False
+                return None
+        return 0
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -177,8 +179,18 @@ def _large(process):
     query.argtypes = (w.HANDLE, c.POINTER(Counters), w.DWORD)
     info = Counters()
     info.size = c.sizeof(info)
-    return (not query(int(process._handle), c.byref(info), c.sizeof(info))
-            or info.resident > MAX_RESIDENT)
+    return info.resident if query(int(process._handle), c.byref(info), c.sizeof(info)) else None
+
+
+def _large(process):
+    """What the process holds in memory when that is too much to keep waiting, or None."""
+    try:
+        resident = _resident(process)
+    except (OSError, AttributeError):
+        resident = None
+    if resident is None:
+        return "memory unknown"
+    return f"memory {resident >> 20} MB" if resident > MAX_RESIDENT else None
 
 
 def _line(process, limit):
@@ -414,22 +426,45 @@ def _sweep():
 
 
 def _release(worker, keep, reported=False):
+    """Returns why a process that could wait for the next Play ended all the same."""
+    ended = None
     with _lock:
         now = time.monotonic()
         worker.used = now
-        if (keep and not _closed and not worker.stale(now)
-                and not any(w.key == worker.key and not w.busy for w in _workers)):
-            worker.busy = False
-            worker.timer = threading.Timer(min(IDLE_SECONDS, MAX_SECONDS - (now - worker.born)),
-                                           _expire, (worker, now))
-            worker.timer.daemon = True
-            worker.timer.start()
-            return
+        if keep:
+            if _closed:
+                ended = "server closing"
+            elif worker.stale(now):
+                ended = "run limit" if worker.count >= MAX_JOBS else "age limit"
+            elif any(w.key == worker.key and not w.busy for w in _workers):
+                ended = "another process waits for this place"
+            else:
+                worker.busy = False
+                worker.timer = threading.Timer(min(IDLE_SECONDS, MAX_SECONDS - (now - worker.born)),
+                                               _expire, (worker, now))
+                worker.timer.daemon = True
+                worker.timer.start()
+                return None
         _workers.remove(worker)
     failure = _finish(worker.close)
     # A whole report stays valid when its process ends slowly on a busy computer.
     if failure is not None and not reported:
         raise failure
+    return ended
+
+
+def _spent(job, worker, frame, report, studio):
+    """Why this process may not serve another Play, or None. A failed test alone is no reason."""
+    if report.get("error"):
+        return "run error"
+    if frame["retire"]:
+        why = frame.get("why")
+        return why if isinstance(why, str) and WHY.fullmatch(why) else "told by play_test"
+    if studio and report.get("asset_auth") != "studio":
+        return "account not confirmed"
+    if getattr(job, "one_use_place", False):
+        return "live export used once"
+    return _large(worker.process)
 
 
 def close_idle(workspace=None):
@@ -493,6 +528,7 @@ def run(job, command, request, text, deadline, environment):
     if worker is None:
         return None
     keep = reported = False
+    spent = None
     try:
         job.raise_if_cancelled()
         if worker.process is None:
@@ -539,14 +575,14 @@ def run(job, command, request, text, deadline, environment):
             raise play_process.MissingReport("Invalid play_test worker frame.", worker.process.poll())
         reported = True
         job.raise_if_cancelled()
-        if (report.get("ok") is True and not frame["retire"] and not report.get("error")
-                and (not studio or report.get("asset_auth") == "studio")):
-            with contextlib.suppress(OSError, AttributeError):
-                keep = not _large(worker.process)
+        spent = _spent(job, worker, frame, report, studio)
+        keep = spent is None
         return (1 if report.get("error") else 0), report, ""
     finally:
         if worker is not None:
-            _release(worker, keep, reported)
+            spent = _release(worker, keep, reported) or spent
+            if spent:
+                report["worker_retired"] = spent
         with job.lock:
             job.raise_if_cancelled()
             job._io_ready.clear()

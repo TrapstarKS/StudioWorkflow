@@ -102,7 +102,8 @@ def validate_config(config):
         settings = config["play_test"]
         if not isinstance(settings, dict):
             raise ValueError("play_test must be an object")
-        for field, low, high in (("max_project_plays", 1, 16), ("play_wait_seconds", 0, 600)):
+        for field, low, high in (("max_project_plays", 1, 16), ("play_wait_seconds", 0, 600),
+                                 ("capture_days", 0, 365)):
             if field in settings and (type(settings[field]) is not int or not low <= settings[field] <= high):
                 raise ValueError(f"play_test.{field} must be an integer between {low} and {high}")
     if "video" in config:

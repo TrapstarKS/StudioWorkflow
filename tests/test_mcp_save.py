@@ -149,7 +149,7 @@ class SaveRequestTests(StudioCase):
                          {"place", "action", "notes", "paths", "targets", "version", "sha256", "reconnect",
                           "background", "job_id", "wait"})
         fields = mcp.TOOLS["studio"][2]
-        self.assertEqual(fields["action"]["enum"], ["open", "save", "saved", "close", "wait"])
+        self.assertEqual(fields["action"]["enum"], ["open", "save", "resolve_save", "saved", "close", "wait"])
         self.assertEqual(fields["background"]["type"], "boolean")
         self.assertEqual(fields["job_id"]["type"], "string")
         self.assertEqual((fields["wait"]["minimum"], fields["wait"]["maximum"]), (0, 50))

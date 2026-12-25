@@ -2,13 +2,16 @@
 
 import contextlib
 from contextlib import redirect_stdout
+import functools
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import types
 import unittest
 from unittest import mock
@@ -16,6 +19,7 @@ from unittest import mock
 import edit_cycle
 import local_ci
 import package
+import turn
 from studioworkflow import prebuilt
 
 COMMIT = "a" * 40
@@ -24,6 +28,7 @@ COMMIT = "a" * 40
 class LocalCiTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {turn.MARK: "1"}))  # the turn of this computer is not for these
 
     def git(self, *arguments):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments],
@@ -50,6 +55,53 @@ class LocalCiTest(unittest.TestCase):
             local_ci.clean_copy(first, copy)
         self.assertEqual({path.name for path in copy.iterdir()}, {".git", "kept.txt"})
         self.assertEqual((copy / "kept.txt").stat().st_mtime_ns, dated, "Cargo would build it again")
+        # The next version may come from another clone, with the first one deleted.
+        self.assertFalse((copy / ".git/objects/info/alternates").exists(), "the copy needs the checkout that made it")
+        other = self.root / "other"
+        self.git("clone", "-q", ".", str(other))
+        self.git("-C", str(other), "commit", "-q", "--allow-empty", "-m", "three")
+        third = self.git("-C", str(other), "rev-parse", "HEAD")
+        repo.rename(self.root / "gone")
+        with mock.patch.object(local_ci, "ROOT", other):
+            local_ci.clean_copy(third, copy)
+        self.assertEqual({path.name for path in copy.iterdir()}, {".git", "kept.txt", "new.txt"})
+
+    def test_the_variable_beats_the_git_setting_which_beats_the_folder_of_the_checkout(self):
+        repo, shared = self.root / "repo", self.root / "shared"
+        repo.mkdir()
+        self.enterContext(mock.patch.object(local_ci, "ROOT", repo))
+        self.enterContext(mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+        os.environ.pop("STUDIOWORKFLOW_CI_FOLDER", None)
+        with mock.patch.object(local_ci.subprocess, "run", side_effect=AssertionError("not a checkout")):
+            self.assertEqual(local_ci.chosen_folder(), repo / "build" / "ci")
+        self.git("init", "-q")
+        self.assertEqual(local_ci.chosen_folder(), repo / "build" / "ci")
+        self.git("config", "studioworkflow.ciFolder", str(shared))
+        self.assertEqual(local_ci.chosen_folder(), shared)
+        with mock.patch.object(local_ci.subprocess, "run", side_effect=FileNotFoundError("git")):
+            self.assertEqual(local_ci.chosen_folder(), repo / "build" / "ci")
+        os.environ["STUDIOWORKFLOW_CI_FOLDER"] = str(self.root / "named")
+        self.assertEqual(local_ci.chosen_folder(), self.root / "named")
+
+    def test_one_command_at_a_time_uses_a_folder_and_a_cold_one_is_announced(self):
+        def git(*arguments, **options):
+            return '[project]\nversion = "9.8.7"' if arguments[0] == "show" else COMMIT
+
+        work = self.root / "ci"
+        self.enterContext(mock.patch.multiple(local_ci, WORK=work, git=git, clean_copy=mock.Mock(
+            side_effect=local_ci.Failed("far enough"))))
+        self.enterContext(mock.patch("sys.stderr", io.StringIO()))
+        with local_ci.alone():
+            for command, arguments in ((local_ci.main, []), (package.main, ["--legal", str(self.root)])):
+                with self.subTest(command=command.__module__), self.assertRaisesRegex(SystemExit, "Another run is using"):
+                    command(arguments)
+            self.assertEqual([path.name for path in work.iterdir()], ["run.lock"])
+        for cold in (True, False):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(local_ci.main([]), 1)
+            self.assertIs("is cold" in output.getvalue(), cold)
+            (work / "target").mkdir(exist_ok=True)
 
     def test_a_failed_step_shows_its_log_and_is_kept(self):
         report = local_ci.Report(self.root, COMMIT, "tree", "1.0.0", False)
@@ -115,22 +167,61 @@ class LocalCiTest(unittest.TestCase):
         self.assertEqual(list(second.data["python"]), ["3.14"])
         self.assertEqual(self.report("b" * 40).data["python"], {}, "another commit")
 
-    def test_the_sources_of_a_crate_include_what_its_tests_read(self):
-        asked = []
+    def test_only_what_can_change_a_build_changes_its_key(self):
+        others = {"linux-x64", "macos-arm64"}
+        everything = ["tools/main.rs", "core/main.rs", "tc/main.rs", "tc/linux/build.py", "tc/mac/build.py",
+                      "studioworkflow/prebuilt.py", "tests/fixtures/one.luau"]
+        changes = [(["studioworkflow/prebuilt.py", "tests/fixtures/one.luau"], {"core", "tc"}),
+                   (["tc/mac/build.py"], {"macos-arm64"}), (["tc/linux/asound.c"], {"linux-x64"}),
+                   (["tc/main.rs"], {"tc", *others}),
+                   (["tools/Cargo.lock", "core/build.rs"], {"tools", "core", *others})]
+        (self.root / "repo").mkdir()
+        self.git("init", "-q")
+        script = "".join(f"commit refs/heads/{name}\ncommitter t <t> 0 +0000\ndata 0\n{start}"
+                         + "".join(f"M 100644 inline {path}\ndata {len(name)}\n{name}\n" for path in paths)
+                         for name, start, paths in [("old", "", everything)] + [
+                             (f"new{number}", "from refs/heads/old\n", paths)
+                             for number, (paths, _) in enumerate(changes)])
+        subprocess.run(["git", "fast-import", "--quiet"], cwd=self.root / "repo", input=script.encode(), check=True)
 
-        def git(*arguments, **options):
-            asked.extend(arguments[1:])
-            return "ids"
+        def keys(commit):
+            found = {}
+            for name in ("tools", "core", "tc", *others):
+                report = mock.Mock(data={"commit": commit, "cross": {}})
+                report.crate.return_value = {"passed": 1, "commit": commit, "files": {}}
+                if name in others:
+                    self.quiet(local_ci.cross, report, name, self.root, self.root, {})
+                else:
+                    local_ci.rust(report, name, self.root, self.root, {}, [], 1)
+                found[name] = report.crate.call_args.args[1]
+            return found
 
-        with mock.patch.object(local_ci, "git", git), \
-                mock.patch.object(local_ci.subprocess, "run", return_value=mock.Mock(stdout=b"rustc")):
-            keys = {crate: local_ci.sources(COMMIT, crate) for crate in ("tools", "core", "tc")}
-        self.assertEqual(asked, [f"{COMMIT}:{path}" for path in ("tools", "core", "studioworkflow", "tc", "tests/fixtures")])
-        self.assertTrue(all(keys.values()))
+        rustc = mock.Mock(**{"run.return_value.stdout": b"rustc"})
+        self.enterContext(mock.patch.multiple(local_ci, git=functools.cache(self.git), subprocess=rustc))
+        before = keys("old")
+        for number, (paths, wanted) in enumerate(changes):
+            with self.subTest(paths=paths):
+                self.assertEqual({name for name, key in keys(f"new{number}").items() if key != before[name]}, wanted)
+
+    def test_a_crate_reads_outside_its_folder_only_what_its_key_covers(self):
         for crate, folders in local_ci.INPUTS.items():
-            text = "".join(path.read_text(encoding="utf-8") for path in (local_ci.ROOT / crate / "src").rglob("*.rs"))
-            for outside in re.findall(r'include_(?:str|bytes)!\("(?:\.\./)+([^"]+)"\)', text):
-                self.assertTrue(outside.startswith(folders), f"{crate} reads {outside}")
+            for path in (local_ci.ROOT / crate / "src").rglob("*.rs"):
+                text = path.read_text(encoding="utf-8")
+                for found in re.finditer(r'include(?:_str|_bytes)?!\("(?:\.\./)+([^"]+)"\)', text):
+                    self.assertTrue(found[1].startswith(folders), f"{path} reads {found[1]}")
+                    # INPUTS are not in the key of the builds for other systems, which run no test.
+                    self.assertRegex(text[:found.start()], r"(?m)^#\[cfg\(test\)\]\nmod ", f"{path} ships {found[1]}")
+
+    def test_the_job_count_reaches_the_builds_for_other_systems(self):
+        def git(*arguments, **options):
+            return '[project]\nversion = "9.8.7"' if arguments[0] == "show" else COMMIT
+
+        with mock.patch.multiple(local_ci, WORK=self.root, git=git, clean_copy=mock.DEFAULT,
+                                 rust=mock.Mock(return_value={}), unchanged=mock.Mock(return_value=True)), \
+                mock.patch.object(local_ci, "cross", side_effect=local_ci.Failed("far enough")) as cross, \
+                mock.patch.dict(os.environ, CARGO_BUILD_JOBS="12"), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.quiet(local_ci.main, ["--cross", "linux-x64", "-j", "3"]), 1)
+        self.assertEqual(cross.call_args.args[-1]["CARGO_BUILD_JOBS"], "3")
 
     def test_a_download_with_other_bytes_is_refused(self):
         answer = mock.MagicMock()
@@ -212,14 +303,15 @@ class LocalCiTest(unittest.TestCase):
         self.enterContext(redirect_stdout(io.StringIO()))
 
         def build(command, env, **_):
-            self.assertEqual(env, {"RUSTC_WRAPPER": "", "CARGO_TARGET_DIR": str(local_ci.WORK / "target" / "linux-x64")})
+            self.assertEqual(env, {"RUSTC_WRAPPER": "", "CARGO_TARGET_DIR": str(local_ci.WORK / "target" / "linux-x64"),
+                                   turn.MARK: "1"})
             output.mkdir()
             (output / "play_test").write_bytes(next(contents))
             return mock.Mock(returncode=0)
 
         def run(commit, code="same"):
             report = local_ci.Report(root / "results", commit, "tree", "9.8.7", True)
-            with mock.patch.object(local_ci, "sources", side_effect=lambda _, crate: f"{crate} {code}"), \
+            with mock.patch.object(local_ci, "sources", side_effect=lambda _, crate, *others: f"{crate} {code}"), \
                     mock.patch.object(local_ci.subprocess, "run", side_effect=build) as cargo:
                 local_ci.cross(report, "linux-x64", root, output, {"RUSTC_WRAPPER": "sccache"})
             self.assertEqual(report.data["cross"], {"linux-x64": {"play_test": local_ci.digest(output / "play_test")}})
@@ -229,6 +321,69 @@ class LocalCiTest(unittest.TestCase):
         self.assertEqual([run(COMMIT), run(COMMIT), run("b" * 40), run("b" * 40, "changed")], [1, 0, 0, 1])
         (output / "play_test").write_bytes(b"another build")
         self.assertEqual(run("b" * 40, "changed"), 1)
+
+    def suite(self, outcomes, *, commit=COMMIT, wheel="1", fresh=False, interpreter="3.14.0", **changes):
+        """The names that run.py was asked for, and what the report counts for this Python."""
+        asked = []
+
+        def process(command, **_):
+            if "venv" in command:
+                Path(command[-1]).mkdir()
+                (Path(command[-1]) / "pyvenv.cfg").write_text(interpreter)
+            if "tests/run.py" not in command:
+                return mock.Mock(returncode=0)
+            asked.extend(command[command.index("--memory") + 2:])
+            tests = {name: [outcome, 0.1] for name, outcome in outcomes.items() if not asked or name in asked}
+            failures = [name for name, (outcome, _) in tests.items() if outcome in ("failed", "error")]
+            Path(command[command.index("--report") + 1]).write_text(json.dumps({
+                "python": "3.14.0", "seconds": 1, "failures": failures, "crashes": 0, "tests": tests,
+                "skipped": {"no GPU": 1}, **changes}))
+            return mock.Mock(returncode=bool(failures))
+
+        report = self.report(commit, fresh=fresh)
+        report.data["files"] = {"a.whl": wheel}
+        # suite() deletes the environment in this folder, which could be that of a real run.
+        with mock.patch.object(local_ci, "WORK", self.root), \
+                mock.patch.object(local_ci.subprocess, "run", side_effect=process), \
+                mock.patch.object(local_ci, "interpreter", return_value=Path("python")), \
+                contextlib.suppress(local_ci.Failed):
+            self.quiet(local_ci.suite, report, "3.14", self.root, self.root, {}, {}, 2)
+        return asked, report.data["python"].get("3.14", {}).get("outcomes")
+
+    def test_a_retry_repeats_what_did_not_pass_and_keeps_the_rest(self):
+        (self.root / "a.whl").touch()
+        good, bad, skipped = "test_a.A.test_good", "test_a.A.test_bad", "test_b.B.test_skipped"
+        failing = {good: "passed", bad: "failed", skipped: "skipped"}
+        self.assertEqual(self.suite(failing), ([], None))
+        self.assertEqual(self.suite(failing), ([bad, skipped], None))
+        # The report of a retry names two tests. The next retry still knows all three.
+        self.assertEqual(self.suite({**failing, bad: "passed"}), ([bad, skipped], {"passed": 2, "skipped": 1}))
+        report = self.report()
+        self.assertEqual(report.data["python"]["3.14"]["retried"], [bad])
+
+    def test_a_result_that_leaves_a_doubt_repeats_the_whole_suite(self):
+        (self.root / "a.whl").touch()
+        good, bad = "test_a.A.test_good", "test_a.A.test_bad"
+        failing, saved = {good: "passed", bad: "failed"}, self.root / COMMIT[:12] / "python-3.14.json"
+        for reason, more, changes in (
+                ("a crash", {}, {"crashes": 1}), ("another wheel", {}, {"wheel": "2"}),
+                ("another interpreter", {}, {"interpreter": "3.14.1"}),
+                ("a test without an outcome", {}, {"failures": [bad, "test_a.A.test_lost"]}),
+                ("a module that did not load", {"test_c.unittest.loader._FailedTest.test_c": "error"}, {}),
+                ("a broken shared fixture", {"tearDownClass (test_a.A)": "error"}, {}),
+                ("a damaged result", {}, {}), ("a result of something else", {}, {}), ("no result", {}, {})):
+            with self.subTest(reason):
+                self.suite({**failing, **more}, fresh=True, **changes)
+                if reason == "a damaged result":
+                    saved.write_text(saved.read_text()[:-20])
+                elif reason == "a result of something else":
+                    saved.write_text("[]")
+                elif reason == "no result":
+                    saved.unlink()
+                self.assertEqual(self.suite({good: "passed", bad: "passed"}), ([], {"passed": 2}))
+        self.suite(failing, fresh=True)
+        self.assertEqual(self.suite(failing, fresh=True), ([], None))
+        self.assertEqual(self.suite(failing, commit="b" * 40), ([], None))
 
     def test_a_skip_in_the_suite_of_a_built_executable_is_not_a_pass(self):
         suites = edit_cycle.SUITES["rbx_query"]
@@ -242,6 +397,82 @@ class LocalCiTest(unittest.TestCase):
         reasons = {"play_test is not built": 3, "requires explicit GPU capture": 2}
         self.assertEqual(local_ci.unproved(tests, {"play_test": "path"}, reasons), ["play_test is not built"])
         self.assertEqual(local_ci.unproved(tests, {}, reasons), [])
+
+    def test_another_run_can_enter_between_two_heavy_steps(self):
+        events = []
+
+        @contextlib.contextmanager
+        def hold():
+            events.append("take")
+            yield
+            events.append("free")
+
+        report = local_ci.Report(self.root, COMMIT, "tree", "9.8.7", True)
+        (self.root / "release").mkdir()
+        with mock.patch.object(turn, "hold", hold), mock.patch.object(local_ci, "sources", return_value="key" * 20), \
+                mock.patch.object(edit_cycle, "cargo_build", side_effect=lambda *_: events.append("build") or []), \
+                mock.patch.object(edit_cycle, "run_rust_tests",
+                                  side_effect=lambda *_: events.append("tests") or (3, 1)), \
+                redirect_stdout(io.StringIO()):
+            local_ci.rust(report, "tc", self.root, self.root, {}, [], 4)
+        self.assertEqual(events, ["take", "build", "free", "take", "build", "free", "take", "tests", "free"])
+
+    def main(self, *arguments):
+        """A run of its own folder and its own turn, without Git, Cargo, a download or a wheel."""
+        answers = {"rev-parse": COMMIT, "status": "", "show": 'project.version = "9.8.7"'}
+        for name, value in (("WORK", self.root / "work"), ("git", lambda name, *_: answers[name]),
+                            ("clean_copy", lambda *_: None), ("unchanged", lambda *_: True), ("rust", lambda *_: {}),
+                            ("sources", lambda *_: "key"), ("fetch", lambda *_: self.root),
+                            ("CROSS", {"linux-x64": ["build.py"]})):
+            self.enterContext(mock.patch.object(local_ci, name, value))
+        self.enterContext(mock.patch.object(turn, "folder", lambda: self.root))
+        for name in (turn.MARK, "CI"):
+            os.environ.pop(name, None)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            return local_ci.main(arguments), output.getvalue()
+
+    def test_a_whole_suite_inside_a_step_does_not_wait_for_that_step(self):
+        # This checkout has no lock to ask for, so a run.py that does not know about the turn fails instead of waiting.
+        tests = Path(local_ci.__file__).parent
+        for name, text in {
+                "source/studioworkflow/__init__.py": "", "source/studioworkflow/binaries.py": "OVERRIDES = {}\n",
+                "source/tests/test_one.py": """
+                    import unittest
+
+                    class One(unittest.TestCase):
+                        def test_one(self):
+                            pass
+                    """,
+                "source/build.py": """
+                    from pathlib import Path
+                    import subprocess
+                    import sys
+                    subprocess.run([sys.executable, "tests/run.py", "-j", "1"], check=True)
+                    Path(sys.argv[-1]).mkdir(parents=True)
+                    """,
+                "dist/one.whl": "", "dist/one.tar.gz": ""}.items():
+            path = self.root / "work" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(text), encoding="utf-8")
+        for name in ("run.py", "impact.py", "turn.py"):
+            shutil.copy(tests / name, self.root / "work/source/tests" / name)
+        code, output = self.main("--native", "--cross", "linux-x64")
+        self.assertEqual(code, 0, output)
+        log, = (self.root / "work/results").glob("*/*-linux-x64-build.log")
+        self.assertIn("Ran 1 tests", log.read_text(encoding="utf-8"))
+        self.assertNotIn(turn.MARK, os.environ)
+
+    def test_a_run_waits_for_its_turn_unless_told_not_to(self):
+        (self.root / "work/dist").mkdir(parents=True)
+        for name in ("one.whl", "one.tar.gz"):
+            (self.root / "work/dist" / name).touch()
+        with (self.root / "heavy.lock").open("a+b") as other, mock.patch.object(turn, "LIMIT", 0), \
+                mock.patch("sys.stderr", io.StringIO()) as said:
+            self.assertTrue(turn.locked(other))
+            self.assertEqual(self.main("--native")[0], 1)
+            self.assertIn("Stopped: Gave up", said.getvalue())
+            self.assertEqual(self.main("--native", "--now")[0], 0)
 
     def test_the_local_run_covers_what_github_runs_on_windows(self):
         workflow = local_ci.ROOT / ".github/workflows/test.yml"

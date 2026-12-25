@@ -687,11 +687,13 @@ class WrongRequests(FilesCase):
         self.assertIn("local_hash", few["changes"][0])
         for path in paths:
             self.file(path).write_text("return 1\n", encoding="utf-8")
+        self.file(paths[-1]).write_bytes(b"return 0\r\n")
         first = json.loads(self.call("changes", place="main")[1])
         rest = json.loads(self.call("changes", place="main", offset=first["next_offset"])[1])
         self.assertEqual((first["total"], first["by_state"]), (230, {"modified": 230}))
         self.assertEqual([row["path"] for row in first["changes"] + rest["changes"]], paths)
         self.assertNotIn("next_offset", rest)
+        self.assertEqual([row["path"] for row in rest["changes"] if row.get("line_endings_only")], paths[-1:])
         with self.ws.connect() as connection:
             connection.execute("UPDATE sessions SET heartbeat=1")
         failed, text = self.call("wait_synced", place="main", paths=paths[:120], timeout=1)

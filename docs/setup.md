@@ -57,16 +57,16 @@ An explicit `--place` avoids the optional key prompt. A configured key triggers 
 
 ## Native tools
 
-Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.8.2, native setup stops without a matching pin or verified local package. An older ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
+Both scripts verify or download the native tools inside the setup venv before pip replaces an older version, then run `python -I -m studioworkflow.prebuilt` once more. It selects by Python package version and interpreter architecture. It never builds from source. Before native setup, verify a matching release pin or use an approved [local manifest](#qualify-an-offline-package) and archive. For Windows x64 1.8.3, native setup stops without a matching pin or verified local package. An older ZIP and its executables cannot substitute. For [plugin-only setup](#repair-and-selection) skip native installation explicitly. A supplied archive that fails verification stops setup before `init`.
 
 | Host | What to expect |
 | --- | --- |
-| Windows x64 | For 1.8.2 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
-| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. The 1.8.2 package is experimental: see [Install on a Mac](mac.md). |
+| Windows x64 | For 1.8.3 verify the pins for the Windows ZIP and all four executables. For offline setup, supply the matching ZIP. A verified installation prints `Windows tools ready` and the directory on stderr. |
+| macOS Apple Silicon | Use native arm64 Python. A translated x86_64 interpreter may select Intel. The 1.8.3 package is experimental: see [Install on a Mac](mac.md). |
 | macOS Intel | Experimental only. Requires a separate x64 build and native qualification. |
 | Linux x64 | Needs glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04). See [Linux](#linux). |
 
-A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.2.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
+A matching archive provides `luau_check`, `rbx_query`, `studioworkflow-tc` and `play_test` (Windows adds `.exe`). Installing these tools needs no private repository access. Check [release notes](release-1.8.3.md) for availability. Require native qualification on each host. An older package does not supply the new Play contract.
 
 Network downloads have a five-minute budget and a 60-second socket inactivity timeout. Detection can wait for a blocked read to return. The installer discards late downloads. For offline installation on either platform, pass the matching ZIP to `prebuilt` or set `STUDIOWORKFLOW_PREBUILT_ZIP` to its absolute path for setup. The command argument takes precedence. Clear the variable after installation.
 
@@ -169,13 +169,14 @@ Each Open Cloud tool needs its own scopes, listed in [agent tools](mcp.md#open-c
 | `auto_reconnect` | `true` | Allow [recovery after verified manual closure](studio.md#after-a-manual-close) where supported. Set to `false` to disable automatic rejoining. Apply configuration changes at a safe bridge restart. Managed close uses a separate opt-in. |
 | `play_test.max_project_plays` | `5` | Integer 1–16. [MCP active jobs](mcp.md#independent-plays) per workspace, including preparation and `seed_assets`. The server limit stays at 16. |
 | `play_test.play_wait_seconds` | `45` | Integer 0–600. Default wait per MCP Play or asset preparation call. A shorter wait returns a handle sooner. It leaves the simulation budget unchanged. |
+| `play_test.capture_days` | `0` | Integer 0–365. Days that ordinary PNGs stay in `.studio-workflow/captures`, counted from the last change or comparison of their run. `0` never deletes them. The middle frames of a finished video [go after a day](recording.md#what-stays-on-disk) with any value. |
 | `auto_sync` | `true` | `init --no-auto-sync` sends only on `apply`. |
 | `sync_debounce_seconds` | `1.5` | How long a file saved again and again has to stay quiet before it is sent. A single save goes after 0.3 seconds. A value above 1.5, such as `init --debounce 2`, applies to every save. |
 | `heartbeat_timeout_seconds` | `20` | A plugin silent for this long blocks writes. 5 to 300 seconds. |
 | `places` | From setup | Alias to Place ID, separate for each game folder. |
 | `minimum_observer_protocol` | `3` | Blocks writes from older plugins. Setup restores the supported version. |
 
-The two Play settings belong inside the existing `play_test` object, for example `"play_test":{"max_project_plays":2,"play_wait_seconds":5}`. Preserve other keys. Coordinate changes with active sessions and refresh the MCP connector after draining jobs.
+The Play settings belong inside the existing `play_test` object, for example `"play_test":{"max_project_plays":2,"play_wait_seconds":5}`. Preserve other keys. Coordinate changes with active sessions and refresh the MCP connector after draining jobs.
 
 For example, configure a place for manual sync with the CLI.
 
@@ -235,20 +236,30 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 - Login startup or a plain `run` for one game still works. Pick one owner for each game folder instead of also starting it through a group.
 - A big catalog does not need every game running. Each active bridge uses resources, and how many Studio windows fit depends on the machine.
 
+### Work from another folder
+
+An agent can be opened in a folder that is no game, such as the folder of a team or of a chat. Its tools then answer `workspace_missing` and list the games found on this computer, from the folders right inside that one, the catalogs beside known games, the folders that `setup` linked and the login launchers. Each game comes with its command:
+
+```sh
+studioworkflow --root FOLDER_OF_THE_AGENT projects add game-a /path/to/GameA
+```
+
+It only writes `studio-workflows.json` and its lock file in the folder of the agent. The game is not changed and nothing starts. The next call finds it, with no restart of the MCP server. A game that is not listed takes the same command. With more than one game linked, `place` is `project/alias`.
+
 ## Stage a separate installation
 
-Use this path to prepare 1.8.2 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
+Use this path to prepare 1.8.3 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
 
 1. Record the current interpreter and module directory from `.studio-workflow/installation.json` and the actual MCP launch command, working directory and workspace route. A shared connector can serve other projects. Check [overrides and the workspace Play copy](mcp.md#binaries) under the connector's OS user. Keep a private backup of owned skills, instructions, staged executable, their permissions and the previous launch settings. Record hashes before switching. Keep credentials, plugin contents and game data out of reports and release files.
 2. Obtain the reviewed wheel and native ZIP for the host. Verify both against independently approved release hashes before use. Use `Get-FileHash -Algorithm SHA256 -LiteralPath PATH` on Windows or `shasum -a 256 "PATH"` on macOS. Check the wheel's version and the ZIP's architecture. For an unpublished candidate, configure the [approved local manifest](#qualify-an-offline-package) for this process only. A ZIP alone cannot establish trust.
 3. In a new private folder containing just the approved artifacts, use the Windows example below. The macOS example requires a separately qualified local build and manifest. Use native Python 3.11+ and a **new** environment. Stop on any error. These commands only install into the separate environment.
 
 ```powershell
-if (Test-Path -LiteralPath .\sw-182) { throw "Use a fresh destination" }
-py -3 -I -m venv .\sw-182
+if (Test-Path -LiteralPath .\sw-183) { throw "Use a fresh destination" }
+py -3 -I -m venv .\sw-183
 if ($LASTEXITCODE) { throw "venv failed" }
-$python = (Get-Item -LiteralPath .\sw-182\Scripts\python.exe).FullName
-& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.8.2-py3-none-any.whl
+$python = (Get-Item -LiteralPath .\sw-183\Scripts\python.exe).FullName
+& $python -I -m pip --isolated install --no-index --no-deps .\studioworkflow-1.8.3-py3-none-any.whl
 if ($LASTEXITCODE) { throw "wheel failed" }
 & $python -I -m studioworkflow.prebuilt .\StudioWorkflow-windows-x64.zip
 if ($LASTEXITCODE) { throw "native tools failed" }
@@ -258,16 +269,16 @@ if ($LASTEXITCODE) { throw "native tools failed" }
 ```sh
 (
   set -e
-  mkdir sw-182
-  python3 -I -m venv sw-182
-  python="$PWD/sw-182/bin/python"
-  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.8.2-py3-none-any.whl
+  mkdir sw-183
+  python3 -I -m venv sw-183
+  python="$PWD/sw-183/bin/python"
+  "$python" -I -m pip --isolated install --no-index --no-deps ./studioworkflow-1.8.3-py3-none-any.whl
   "$python" -I -m studioworkflow.prebuilt ./StudioWorkflow-macos-arm64.zip
   "$python" -I -m studioworkflow --version
 )
 ```
 
-Expect `1.8.2` and a verified tool directory under `sw-182/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
+Expect `1.8.3` and a verified tool directory under `sw-183/studioworkflow-bin/<target>/<ZIP SHA-256>/`. Confirm all four file hashes. Test the new interpreter and MCP configuration on a [disposable workspace](#isolated-setup) with a temporary plugin destination and a local fixture. Keep all four overrides clear for that trial. Use the new interpreter directly for the trial's `init` command in place of the setup scripts.
 
 ### Activate and roll back
 
@@ -300,6 +311,18 @@ Substitute the configured folder. Skip the prebuilt command for an intentional p
 An `update` that changes the Studio plugin reaches a game only when its Studio is opened again. Until then the older plugin keeps syncing as before, without the faster delivery of saves.
 
 Refresh the Claude Code plugin separately with `studioworkflow claude-plugin --install` if installed. Refresh any [workspace-specific Play binary](mcp.md#workspace-specific-play-binary) and restart MCP. For builds from source and platform qualification, see [contributing](../CONTRIBUTING.md#release-checks).
+
+### One version everywhere
+
+A computer can hold several copies of StudioWorkflow: the one that set a game up, the one behind an MCP connector and the one a running bridge started from. `status` compares them in both modes, and each warning ends with the command to run.
+
+| What differs | What happens |
+| --- | --- |
+| The bridge or the Studio plugin is older than the MCP server | The warning gives `update` and its command line, with this server's Python. Run it when authorized and outside Play. |
+| The game was set up by an older copy and its bridge is stopped | The server starts the bridge, with its own version unless a login supervisor of that copy still runs. The answer carries `versions` with the same `update` step. |
+| The game was set up by a newer copy, or its bridge is newer | An older server never starts that bridge: the call fails with `server_older`. Do not call `update` from there, it would take the game back. Run `claude-plugin --install` with the newer copy's Python, or make that Python the connector's command, and restart the session. |
+
+The copy that set a game up is the `module_directory` of `.studio-workflow/installation.json`. A copy that is no longer on the disk is not compared.
 
 ### Login and bridge recovery
 

@@ -2552,15 +2552,21 @@ mod tests {
         // A hit downloads nothing, so it costs none of the budget.
         assert_eq!((bytes.unwrap(), access.hits, access.bytes, access.read), (SOUND.to_vec(), 1, 0, SOUND.len()));
         assert_eq!(run("one.rbxl", 8, false).1.hits, 0);
-        assert_eq!(run("two.rbxl", 7, false).1.hits, 0);
+        // Another file of the workspace finds the bytes, and only with a grant of its own.
+        let (bytes, access) = run("two.rbxl", 7, true);
+        assert_eq!((bytes, access.hits, access.read), (Err(DENIED), 0, 0));
+        assert_eq!(run("two.rbxl", 7, false).1.hits, 1);
+        let other = workspace();
+        assert_eq!(run(other.join("one.rbxl").to_str().unwrap(), 7, false).1.hits, 0);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
         // Each run, including a cache hit, starts with a grant request.
-        assert_eq!(grants.load(Ordering::SeqCst), 5);
+        assert_eq!(grants.load(Ordering::SeqCst), 7);
         let stored = fs::read_dir(root.join(".studio-workflow/private-play-assets-v2")).unwrap()
             .map(|entry| fs::read(entry.unwrap().path()).unwrap()).collect::<Vec<_>>().concat();
         assert!(stored.windows(SOUND.len()).any(|part| part == SOUND));
         assert!(!stored.windows(7).any(|part| part == b"discard"));
         fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other).unwrap();
     }
 
     #[test]
@@ -2733,7 +2739,7 @@ mod tests {
         assert_eq!((sent.load(Ordering::SeqCst), grants.load(Ordering::SeqCst)), (6, 1));
 
         let refused = open(Fake { check: signed_in, grant: granted, content: |_: &Location, _: usize| Err(NETWORK) },
-            &root.join("b.rbxl"), 7, assets(), false, soon());
+            &root.join("a.rbxl"), 8, assets(), false, soon());
         assert_eq!(refused.fetch(12, soon()), Err(NETWORK), "it gives up, and says so");
         drop(refused);
         fs::remove_dir_all(root).unwrap();
@@ -3430,7 +3436,8 @@ mod tests {
         let size = png.len();
         let asked = Mutex::new(Vec::<u64>::new());
         // What is asked before the Play, what the engine then gets, every grant asked for, and the report.
-        let run = |file: &str, request: Value, engine: &[u64]| -> (Vec<u64>, Vec<Checked<usize>>, usize, Value) {
+        // Each account starts with nothing stored.
+        let run = |account: u64, request: Value, engine: &[u64]| -> (Vec<u64>, Vec<Checked<usize>>, usize, Value) {
             held(&asked).clear();
             let options = options_of(request);
             let source = Fake {
@@ -3445,7 +3452,7 @@ mod tests {
                 },
                 content: |_: &Location, _: usize| -> Checked<Vec<u8>> { Ok(png.clone()) },
             };
-            let store = cache::Cache::new(&root.join(file), 7, None).unwrap();
+            let store = cache::Cache::new(&root.join("one.rbxl"), account, None).unwrap();
             let broker = Broker::new(source, store, scope(&doc, &options).unwrap(), None).with(&options, true);
             broker.warm(Duration::from_secs(60));
             let mut ahead = held(&asked).clone();
@@ -3455,7 +3462,7 @@ mod tests {
             (ahead, answers, held(&asked).len(), report)
         };
         let chosen = json!({"asset_auth":"studio","asset_paths":["StarterGui/Hud"],"follow_requires":1,"asset_rest":"skip"});
-        let (ahead, answers, grants, report) = run("one.rbxl", chosen, &[301, 101, 204, 201, 999]);
+        let (ahead, answers, grants, report) = run(7, chosen, &[301, 101, 204, 201, 999]);
         assert_eq!(ahead, (101..=125).chain(201..=207).collect::<Vec<u64>>());
         assert_eq!(answers, [Err(NOT_SELECTED), Ok(size), Err(DENIED), Ok(size), Err(OUTSIDE)]);
         // The warm grants and the final refusals both last for this run.
@@ -3489,7 +3496,7 @@ mod tests {
             (&json!(TOTAL_BYTES), &json!(30 * size), &json!(0), &json!("use")));
 
         // Without the paths the scope is what the properties of the place name, as before: the 7 are outside it.
-        let (ahead, answers, grants, report) = run("two.rbxl", json!({"asset_auth":"studio"}), &[201, 204, 101]);
+        let (ahead, answers, grants, report) = run(8, json!({"asset_auth":"studio"}), &[201, 204, 101]);
         assert!(ahead.is_empty());
         assert_eq!((answers, grants), (vec![Err(OUTSIDE), Err(OUTSIDE), Ok(size)], 1));
         assert_eq!(report["asset_scope"], json!({"static":65,"asked":1,"outside":2,"time_limit":0,"byte_limit":0,"mode":"on_demand"}));
@@ -3498,12 +3505,12 @@ mod tests {
         assert_eq!(report["asset_report"]["reserve_bytes"], VISIBLE_BYTES);
 
         // preload_ui asks ahead for the images of the interface, and for nothing of the map.
-        let (ahead, _, _, report) = run("three.rbxl", json!({"asset_auth":"studio","preload_ui":true}), &[]);
+        let (ahead, _, _, report) = run(9, json!({"asset_auth":"studio","preload_ui":true}), &[]);
         assert_eq!(ahead, (101..=125).collect::<Vec<u64>>());
         assert_eq!(report["asset_report"]["by_tier"]["visible"], json!({"asked":25,"loaded":25,"failed":0,"cache_hits":0,"bytes":25 * size}));
 
         // asset_scope place reads every script: the 7 are in the scope without a path, asked for when needed.
-        let (ahead, answers, _, report) = run("four.rbxl", json!({"asset_auth":"studio","asset_scope":"place"}), &[201, 205]);
+        let (ahead, answers, _, report) = run(10, json!({"asset_auth":"studio","asset_scope":"place"}), &[201, 205]);
         assert!(ahead.is_empty());
         assert_eq!(answers, [Ok(size), Ok(size)]);
         assert_eq!((&report["asset_access"]["scope"], &report["asset_scope"]["static"]), (&json!("place"), &json!(72)));
@@ -3668,7 +3675,7 @@ mod tests {
         loose.warm(Duration::from_secs(60));
         assert_eq!(counted(), (10, 5));
         // A time limit that is over leaves the chosen for when the engine asks.
-        let late = Broker::new(source(), cache::Cache::new(&root.join("two.rbxl"), 7, None).unwrap(), tiered(6, 3), None);
+        let late = Broker::new(source(), cache::Cache::new(&root.join("one.rbxl"), 8, None).unwrap(), tiered(6, 3), None);
         late.warm(Duration::ZERO);
         assert_eq!((counted(), late.state(1)), ((10, 5), Some("time_limit")));
         assert_eq!(late.deliver(1).unwrap(), SOUND);
@@ -3783,7 +3790,7 @@ mod tests {
         assert_eq!(*held(&broker.shown), BTreeSet::from([3]));
         drop(broker);
 
-        let lazy = open(Fake { check: signed_in, grant: granted, content: sound }, &root.join("two.rbxl"), 7, sounds(1..=2), false, soon());
+        let lazy = open(Fake { check: signed_in, grant: granted, content: sound }, &root.join("one.rbxl"), 8, sounds(1..=2), false, soon());
         assert!(!Deliver::urgent(&lazy, 1));
         Deliver::prefer(&lazy, &[1]);
         assert!(Deliver::urgent(&lazy, 1) && !Deliver::urgent(&lazy, 2));

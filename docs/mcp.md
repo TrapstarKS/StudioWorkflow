@@ -13,11 +13,12 @@ This writes a local marketplace (`~/.studio-workflow/claude-marketplace`) with t
 - `--install` needs the `claude` command on PATH. Without the flag the command prints the two `claude plugin` commands to run yourself.
 - `--config-dir DIR`, repeated, installs into several Claude Code configurations (`CLAUDE_CONFIG_DIR`).
 - The plugin loads in place from the marketplace folder, and its version carries a digest of its contents. Run the command again after you update StudioWorkflow and every configuration is refreshed.
+- On Windows, when StudioWorkflow is in a virtual environment, the generated `.mcp.json` names the Python that the environment was made from and sets `__PYVENV_LAUNCHER__`, so no launcher process stays beside the server. The packages are still those of the environment. Run the command again after you recreate the environment or remove that Python.
 - Restart Claude Code afterwards. The tools and the skill load in any StudioWorkflow game folder.
 
 To set up a game from Claude Code, open its folder and run `/studioworkflow:setup`. MCP `setup` calls `init --agent none`. It installs a Studio plugin, writes the workspace configuration and can add places. It does not install native tools, a project skill or an MCP client. Provide `startup: true` only for requested login startup. `team_create_observer: "ready"` indicates binary discovery only. For a trial with a temporary plugin destination, use [isolated setup](setup.md#isolated-setup) instead.
 
-Opened in a [projects catalog](setup.md#several-games) folder, the server reaches every registered game. Use `project/alias` for `place`. Ordinary routing also accepts an unambiguous alias or project name. [Isolated Play](#route-isolated-play) has stricter rules. `status` without a place covers all projects. There `setup` registers a new game as a project. Outside a game folder or a catalog, the tools explain how to set one up.
+Opened in a [projects catalog](setup.md#several-games) folder, the server reaches every registered game. Use `project/alias` for `place`. Ordinary routing also accepts an unambiguous alias or project name. [Isolated Play](#route-isolated-play) has stricter rules. `status` without a place covers all projects. There `setup` registers a new game as a project. Outside a game folder or a catalog, the tools answer `workspace_missing` with the games found on this computer and [the command that links the folder](setup.md#work-from-another-folder) to one of them.
 
 ## Other MCP clients
 
@@ -37,10 +38,10 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 
 | Group | Tools |
 | --- | --- |
-| Session | `setup`, `update`, `status`, `studio` (open the right place, save, saved, close, wait) |
+| Session | `setup`, `update`, `status`, `studio` (open the right place, save, resolve_save, saved, close, wait) |
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
-| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
@@ -99,7 +100,7 @@ Use the contract the connector actually exposes. Keep jobs and sessions intact. 
 | [Batch reads and script events](workflow.md#read-several-scripts) | `read --batch -`, `place-diff [--since N]` | `read` or `read_script` with `paths`, `place_diff` with the previous `cursor` as `since`. |
 | [Guarded replacements](workflow.md#change-scripts) | `change --json -` | `change` with `edits`. Syntax is mandatory. Sync defaults on. Saving requires approval and `save: true, confirm: true`. |
 | [Render-free Play](play-test.md#check-a-local-file) | `play-test --file sample.rbxl --mode check --report verdict` | `play_test` with explicit `file`, `mode: "check"` and optional `report: "verdict"`. |
-| Separate headless Play | `play-test --file sample.rbxl` or `play-test --source saved --place demo` | `play_test` with `file` or `source: "saved"` and `place`. Supply the source explicitly to avoid default live access. |
+| Separate headless Play | `play-test --file sample.rbxl`, `play-test --source saved --place demo` or `play-test --source live --place demo` | `play_test` with `file` or `source` and `place`. Supply the source explicitly to avoid default live access. |
 | Prepare authorized assets only | `seed-assets --file sample.rbxl --asset-auth studio` (alias `seed_assets`) | `seed_assets` with `file` and `asset_auth: "studio"`, where advertised. Keep permission explicit. [Supported sources and scope](recording.md#prepare-assets-without-play). |
 | Optional access and player | `--asset-auth studio` (alias `--asset-account studio`), `--user` for Play | `asset_auth` (alias `asset_account`), `user` for Play. Conflicting access options are rejected. |
 | Script selection | `--place demo` and repeated `--script PATH` for Play | `place` with a `local_scripts` array. Check the applied paths. |
@@ -123,6 +124,37 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 ```
 
 Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow the current authorized selection. `from_run` selects only eligible transient failures from an intact local record. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
+
+### Scan a whole file
+
+`scan` reads every instance once and answers what `tree` and `find` cannot: which instances use an asset, what a property is set to across a map, which scripts mention a word, how many instances each folder holds. `rbxl_query` keeps the file decoded, so each question after the first costs only the pass.
+
+```json
+{"file":"sample.rbxl","action":"scan","pattern":"rbxassetid://(\\d+)","group_by":"match"}
+{"file":"sample.rbxl","action":"scan","class":"BasePart","under":"Workspace.Map","properties":["Material"],"group_by":"value"}
+{"file":"sample.rbxl","action":"scan","class":"LuaSourceContainer","properties":["Source"],"pattern":"(?i)datastore"}
+{"file":"sample.rbxl","action":"scan","under":"ServerStorage","group_by":"parent"}
+```
+
+```sh
+studioworkflow rbxl --file sample.rbxl --action scan --class Sound --property SoundId --property Volume
+```
+
+| Field | Meaning |
+| --- | --- |
+| `under`, `class`, `name` | Which instances to read: below this path, of this class or a subclass, with this text in the name in any case. For one exact class match `ClassName` with `^Script$` |
+| `properties` | What to read. `Name`, `ClassName`, `Source`, `Tags`, `Attributes` (each as `Name=value`) and `Attributes.<name>` count as properties. Left out, a `pattern` is tried on every stored text, font family and 64-bit number (`HumanoidDescription.Shirt`), except the properties the answer lists in `not_read` |
+| `pattern` | A regular expression on the value as text. Values that are not text are written as `get` shows them, such as `Enum.Material.Neon`, `true` or `[4.0,1.0,2.0]`. `(?i)` ignores case. Look-around and back-references are not supported |
+| `group_by` | Counts in place of instances. `value` and `match` count values and hits, `match` by the first capture group. `class` and `parent` count instances, `parent` by the name of the child of `under` they are in, itself included. Children with the same name share a row |
+| `limit`, `context` | Rows in the answer (50, up to 1,000) and characters around each hit in `Source` or a long text (60, up to 500) |
+
+- Each class answers with the name it stores. `MeshId` reads `MeshContent` and `SoundId` reads `AudioContent`. `stored_as` lists these names, and `missing` the properties that no scanned instance stores.
+- `total` and `total_groups` count the whole pass. `truncated` says that rows were left out, by `limit` or because rows stop at about 40,000 bytes. Narrow `under` or group instead of raising the limit.
+- Before you call an asset unused, scan again with `"properties":["Source","Attributes"]`. A `pattern` alone does not read them.
+- When nothing matches, `note` gives the reason: no such class, no such property or no such text.
+- A text over 200 characters comes as `chars`, `hits` and up to five `excerpts` with their line. Read the rest with `get`.
+
+A scan never writes. Geometry, comparisons between properties and changes to a copy still need a script of your own.
 
 ### Read long text and attributes
 
@@ -158,16 +190,19 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 
 | Field | What to check |
 | --- | --- |
-| `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
+| `versions`, `warnings` | When this server, the bridge, the Studio plugin or the copy that set the game up differ, `warnings` names each version and the exact command that [brings them together](setup.md#one-version-everywhere). Compare `loaded`, `installed`, `bridge` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
 | `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
-| `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. An absent flag alone cannot authorize closure. |
+| `places[alias].edit_refusal` | Present while no editor can be used for this place. `code` and `reason` name the proof that is missing, such as `observer_process_running`, `pending_operation` or `play`. `next` is the one step that follows. `connect`, `change`, `studio` and the instance writes refuse with the same code and wording. With `observer_exited` the exit is proven, so `connect` goes on to its other checks. |
+| `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. For a Team Create save, [`resolve_save`](studio.md#save-through-team-create) settles it. An absent flag alone cannot authorize closure. |
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
 
 Use full MCP `status` for binary paths and detailed sync issues. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
 
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
+
+The proxy ends a worker that received no tool call in its first two minutes, so a chat that only listed the tools holds about 25 MB less. The next tool call or listing starts a worker again, with the code now on disk. If that is another release, `versions.restart_required` is `true`, because the client still has the tools of the old one. The price is one Python start: the first tool call after that rest waits about 0.3 seconds, and up to 2 seconds on a busy PC. After its first tool call a worker stays until the session ends.
 
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 
@@ -204,7 +239,9 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 
 - The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
-- With the place in Play, in a handoff or closed, nothing is sent and the error says so. An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
+- `delivery.status` is the result of an edit through the observer. `sent`: the whole edit left. `partial`: a part did not, and `warnings`, `not_replicated` or `unverified_properties` name it. `failed`: nothing changed. `session_ended`: the session ended during the edit, so what the place kept is unknown. `ok` stays false and `server_confirmed` false after any change, also with `sent`, because Team Create acknowledges no instance change. Read the instance back before relying on it.
+- New script files need no `create_instance`: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) reads them itself.
+- With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
 
@@ -306,7 +343,7 @@ For [place and permission workflows](studio.md#start-page-and-place-changes), ch
 
 ### Monitor an approved Studio operation
 
-Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. The default is synchronous. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
+Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. Without `background` the call answers with the outcome when Studio takes less than 50 seconds. After that the work goes on and the answer is `state: "running"` with a `job_id`. Do not repeat the open or close: a second one is refused with `studio_busy` and the same `job_id`. So is an instance edit, or a `studio_call` edit, of a place that is closing: it could be lost with the window. The command line has no such limit and waits to the end. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
 
 ```json
 {"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}
@@ -403,11 +440,13 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 | `not_found` or `unverified` | With no pending operation or listed change, a missing local file gives `not_found`. A missing mirror, incomplete reply or stale inventory can leave the comparison `unverified`. Check the path and observation before drawing conclusions about the remote instance. |
 | `waiting_for_editor` | No editor has the place open. The file is safe on disk and the bridge sends it by itself when one opens, unless the script changed there first. This is not an error and not a delivery. Do not repeat the save. |
 | `uncertain` | The edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script in the place with the file. |
-| Other states | Inspect `local_only`, `unbased`, `deleted_in_studio`, `place_ahead` and `unknown` separately. Even matching text can be `blocked` if an instance was replaced. Check `next` when present. For `busy` retry only the read after `retry_after` seconds. Never replay a mutation with an uncertain outcome. |
+| `local_only` | A new file. A save never creates a script: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) does, when the user wants it in the place. |
+| Other states | Inspect `unbased`, `deleted_in_studio`, `place_ahead` and `unknown` separately. Even matching text can be `blocked` if an instance was replaced. Check `next` when present. For `busy` retry only the read after `retry_after` seconds. Never replay a mutation with an uncertain outcome. |
 
 For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync`. Rows may resolve on different polls. A legacy caller without a workspace (`Files/` unavailable and no inventory date) can still receive bare `in_sync` or an empty success. Older operation replies can omit `observed`. Treat these as unverified. Check [each intended dependency](workflow.md#deliver-linked-edits) and [content in the exact cloud save](workflow.md#verify-a-saved-script) separately.
 
 - A bridge that lists `wait` in its `routes` holds the call and answers as soon as every file settles. With an older bridge the call polls from 0.1 s up to once a second, never faster than a poll takes. Both answer in the same words. `waited_seconds` is there when it really waited, and the call honours its timeout.
+- One MCP call of `wait_synced` or `connect` waits at most 50 seconds, whatever the timeout, because clients drop a request after a minute. The sync and the join go on by themselves. `continues` says that a longer `timeout` was cut: call `wait_synced` again with the same paths. The command line keeps the timeout it gets.
 - Offline or Play can return immediately. Treat missing paths, stale observations and results from earlier operations as unconfirmed. Inspect the [operation and evidence for each file](workflow.md#what-the-evidence-proves).
 - For pending files and a brief interruption, use `{"place":"demo","paths":["ReplicatedStorage/Inventory.luau"],"timeout":20,"offline_wait":5}` if the schema advertises `offline_wait`. It allows 0–120 seconds per offline gap (default 0), bounded by the overall timeout. Play can still end the wait early. Waiting never reconnects the observer or establishes persistence.
 - [Diagnose offline sync](workflow.md#recover-an-expired-heartbeat) before changing sessions. Read `next` at the top level of a workspace's `status` response for a stopped bridge, or `places[alias].next` for offline sync. These are suggestions. A `live` observer can have a stale heartbeat or a busy index. Allow the current transaction to finish and recheck status. A heartbeat gap alone never warrants a join. For a manual close, inspect [recovery](studio.md#after-a-manual-close) before any connection change.
@@ -415,6 +454,7 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 `verify_sync` (CLI `verify --place ALIAS`) only reads. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists.
 
 - Files that differ, with their sync state.
+- `line_endings_only`: files that hold the code of the place and differ only in CRLF against LF. They leave `in_sync` true, unless a later save of one would not be sent (its `sync` is `unbased`, `blocked` or `package`).
 - Files that exist only locally and scripts with no local file.
 - Unresolved ambiguous scripts, grouped by the duplicated name with a rename suggestion. `ambiguous_groups` counts the names and `ambiguous_scripts` the scripts in them. Inspect `ambiguous_by_category` and `guid_identified_scripts` for [duplicate name handling](workflow.md#review-duplicate-names).
 
@@ -470,7 +510,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target`, `core/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.2 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.2 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.3 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.3 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 

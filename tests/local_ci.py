@@ -8,13 +8,14 @@ the commit, and a crate tested with the same sources counts while its executable
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -29,10 +30,24 @@ if __name__ == "__main__":
 sys.path.insert(0, str(ROOT / "tests"))
 
 import edit_cycle
+import turn
 from studioworkflow import binaries, prebuilt
 
+
+def chosen_folder():
+    """The variable, then `git config studioworkflow.ciFolder`, which all worktrees of a clone share, then build/ci."""
+    if folder := os.environ.get("STUDIOWORKFLOW_CI_FOLDER"):
+        return Path(folder).resolve()
+    found = ""
+    if (ROOT / ".git").exists():  # the source archive has none, and its suite imports this module
+        with suppress(OSError):
+            found = subprocess.run(["git", "config", "--get", "studioworkflow.ciFolder"], cwd=ROOT,
+                                   stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout.strip()
+    return (ROOT / (found or "build/ci")).resolve()
+
+
 # A release executable keeps the path of its build folder in it. Name one outside your home folder for a release.
-WORK = Path(os.environ.get("STUDIOWORKFLOW_CI_FOLDER") or ROOT / "build" / "ci").resolve()
+WORK = chosen_folder()
 PYTHONS = ("3.11", "3.14")
 CRATES = ("tools", "core")
 # What the tests of a crate read outside its folder, besides the scripts that run them.
@@ -119,12 +134,19 @@ class Report:
 
     @contextmanager
     def step(self, name):
+        """Each step is a turn, so another heavy command can enter between two."""
+        with turn.hold():
+            yield from self.logged(name)
+
+    def logged(self, name):
         """Its output goes to a log. Only a failure prints it."""
         log = self.logs / f"{len(list(self.logs.glob('*.log'))) + 1:02}-{name.replace(' ', '-')}.log"
         started, entry = time.monotonic(), {"name": name, "passed": False}
         self.data["steps"] = [step for step in self.data["steps"] if step["name"] != name] + [entry]
         with log.open("w", encoding="utf-8", errors="replace") as stream:
             def run(command, **options):
+                if options.get("env") and turn.MARK in os.environ:  # that copy is older than this turn
+                    options["env"] = {**options["env"], turn.MARK: os.environ[turn.MARK]}
                 stream.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
                 stream.flush()
                 done = subprocess.run(list(map(str, command)), stdin=subprocess.DEVNULL, stdout=stream,
@@ -160,13 +182,29 @@ def git(*arguments, cwd=ROOT):
                           text=True, encoding="utf-8").stdout.strip()
 
 
+@contextmanager
+def alone():
+    """Worktrees share this folder, so one run at a time. The system frees the lock of a run that dies."""
+    from studioworkflow.bridge import lock_file
+    WORK.mkdir(parents=True, exist_ok=True)
+    with (WORK / "run.lock").open("a+b") as lock:
+        try:
+            lock_file(lock, blocking=False)
+        except BlockingIOError:
+            raise SystemExit(f"Another run is using {WORK}. Wait for it, or set STUDIOWORKFLOW_CI_FOLDER to another "
+                             "folder, where everything compiles from zero.") from None
+        yield
+
+
 def clean_copy(commit, folder):
-    """A clone that borrows this checkout's objects. Files that did not change keep their dates, so Cargo reuses work."""
+    """A clone with objects of its own: it outlives the checkout that made it, and another one can use it. Files that
+    did not change keep their dates, so Cargo reuses work."""
     if not (folder / ".git").exists():
         folder.parent.mkdir(parents=True, exist_ok=True)
         # Git for Windows would turn the files into CRLF, and the release ships the bytes of the commit.
-        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", "-c", "core.autocrlf=false",
+        subprocess.run(["git", "clone", "-q", "--no-local", "--no-checkout", "-c", "core.autocrlf=false",
                         str(ROOT), str(folder)], check=True)
+    git("fetch", "-q", ROOT, commit, cwd=folder)
     git("checkout", "-q", "--force", "--detach", commit, cwd=folder)
     git("clean", "-ffdxq", cwd=folder)
     if git("rev-parse", "HEAD", cwd=folder) != commit or git("status", "--porcelain", cwd=folder):
@@ -213,9 +251,13 @@ def program(environment, name):
     return scripts(environment) / binaries.file_name(name)
 
 
-def sources(commit, crate):
-    """Changes with anything that can change the executables of a crate or the result of its tests."""
-    found = hashlib.sha256(git("rev-parse", *(f"{commit}:{path}" for path in (crate, *INPUTS[crate]))).encode())
+def sources(commit, crate, *others):
+    """Changes with anything in the crate, known or new, except the scripts of the other systems, and with `others`."""
+    scripts = {script.rpartition("/")[0] for script, *_ in CROSS.values()}
+    parts = [entry for entry in git("ls-tree", f"{commit}:{crate}").splitlines()
+             if f"{crate}/{entry.split(maxsplit=3)[3]}" not in scripts]
+    parts.append(git("rev-parse", *(f"{commit}:{path}" for path in others)))
+    found = hashlib.sha256("\n".join(parts).encode())
     for script in (__file__, edit_cycle.__file__):
         found.update(Path(script).read_bytes())
     found.update(os.environ.get("RUSTFLAGS", "").encode())
@@ -226,7 +268,7 @@ def sources(commit, crate):
 def rust(report, crate, source, target, env, names, jobs):
     """The tests and the release build of one crate, and the path of each executable."""
     built = {name: target / "release" / binaries.file_name(name) for name in names}
-    key = sources(report.data["commit"], crate)
+    key = sources(report.data["commit"], crate, *INPUTS[crate])
     found = report.crate(crate, key, target / "release")
     if "passed" in found:
         return built
@@ -256,7 +298,8 @@ def rust(report, crate, source, target, env, names, jobs):
 
 def cross(report, target, source, output, env):
     """The executables for another system, built and not run. The commit that pins them changes no crate: they stay."""
-    keys = "".join(sources(report.data["commit"], crate) for crate in (*CRATES, "tc"))
+    folder = CROSS[target][0].rpartition("/")[0]
+    keys = "".join(sources(report.data["commit"], crate, folder) for crate in (*CRATES, "tc"))
     key = hashlib.sha256(keys.encode()).hexdigest()
     found = report.crate(target, key, output)
     if found:
@@ -289,23 +332,54 @@ def suite(report, version, source, dist, env, native, jobs):
         run([program(environment, "python"), "-I", "-m", "pip", "install", "-q", "--no-index", "--no-deps", wheel])
         run([program(environment, "studioworkflow"), "--version"], cwd=WORK)
         run([program(environment, "python"), "-I", source / "tests" / "check_install.py"], cwd=WORK)
-    results = report.logs / f"python-{version}.json"
+    results, answers = report.logs / f"python-{version}.json", report.logs / f"python-{version}-last.json"
+    # The interpreter and its exact version. With --python PATH two of them can have the same name here.
+    made = environment / "pyvenv.cfg"
+    ran = {"files": report.data["files"], "interpreter": made.read_text(encoding="utf-8") if made.is_file() else ""}
+    earlier = None if report.fresh else report.read(results)
+    if names := unfinished(earlier, ran):
+        print(f"retry         {len(names)} of the {len(earlier['tests'])} tests on python {version}", flush=True)
     with report.step(f"python {version} tests") as run:
-        run([program(environment, "python"), "tests/run.py", "-j", jobs, "--slowest", 15, "--report", results,
-             "--memory", WORK / f"memory-{version}.json"],
-            cwd=source, env=env)
-        found = json.loads(results.read_text(encoding="utf-8"))
+        answers.unlink(missing_ok=True)
+        try:
+            run([program(environment, "python"), "tests/run.py", "-j", jobs, "--slowest", 15, "--report", answers,
+                 "--memory", WORK / f"memory-{version}.json", *names],
+                cwd=source, env=env)
+        finally:
+            if found := report.read(answers):
+                if names:
+                    found["tests"] = {**earlier["tests"], **found["tests"]}
+                    found["retried"] = sorted({*earlier.get("retried", ()), *earlier["failures"]})
+                report.write(results, {**found, **ran})
+            else:  # the next run must not ask for the same names again
+                results.unlink(missing_ok=True)
+        if not found or {outcome for outcome, _ in found["tests"].values()} - {"passed", "skipped"}:
+            raise Failed("The suite left tests without a pass")
         if left_out := unproved(found["tests"], native, found["skipped"]):
             raise Failed(f"Tests of a built executable did not run: {', '.join(left_out)}")
     outcomes = Counter(outcome for outcome, _ in found["tests"].values())
     report.data["python"][version] = {"version": found["python"], "seconds": found["seconds"],
                                       "outcomes": dict(outcomes), "skipped": found["skipped"],
+                                      "retried": found.get("retried", []),
                                       "files": dict(report.data["files"])}
     report.save()
 
 
 # Suites of the public executables. With those built, none of their tests has a reason to skip.
 STRICT = {name for tool in ("luau_check", "rbx_query", "sw_core") for name in edit_cycle.SUITES[tool]}
+
+
+def unfinished(earlier, ran):
+    """The tests that did not pass with these files and this Python. Empty, for the whole suite, when some may have no
+    outcome: after a crash, or when a module did not load or a shared fixture failed."""
+    try:
+        names = [name for name, (outcome, _) in earlier["tests"].items() if outcome != "passed"]
+        known = (all(earlier[name] == value for name, value in ran.items()) and earlier["crashes"] == 0
+                 and set(earlier["failures"]) <= set(names))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
+    known = known and all(re.fullmatch(r"test_\w+\.\w+\.test\w*", name) for name in names)
+    return names if known and len(" ".join(names)) < 20_000 else []  # Windows takes 32,767 characters in a command
 
 
 def unproved(tests, native, reasons=()):
@@ -327,10 +401,14 @@ def main(argv=None):
                         help=f"also build, without running, {', '.join(CROSS)}")
     parser.add_argument("--python", action="append", help=f"version or path, repeatable (default {', '.join(PYTHONS)})")
     parser.add_argument("--fresh", action="store_true", help="run every step again, whatever passed before")
+    parser.add_argument("--now", action=turn.Now)
     parser.add_argument("-j", "--jobs", type=int, default=6, help="compiler jobs and tests at the same time")
     args = parser.parse_args(argv)
+    with alone():
+        return check(args)
 
-    WORK.mkdir(parents=True, exist_ok=True)
+
+def check(args):
     (WORK / "downloads").mkdir(exist_ok=True)
     commit = git("rev-parse", "--verify", f"{args.commit}^{{commit}}")
     if git("status", "--porcelain"):
@@ -338,10 +416,13 @@ def main(argv=None):
     version = tomllib.loads(git("show", f"{commit}:pyproject.toml"))["project"]["version"]
     report = Report(WORK / "results", commit, git("rev-parse", f"{commit}^{{tree}}"), version, args.engine, args.fresh)
     print(f"Testing {commit[:12]}, version {version}", flush=True)
+    if not (WORK / "target").is_dir():
+        print(f"{WORK} is cold: everything compiles once. Keep one folder for all versions.", flush=True)
     source, dist = WORK / "source", WORK / "dist"
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(("STUDIOWORKFLOW_", "SW_", "CARGO_TARGET_DIR"))}
-    env.update(RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1", SW_TEST_GPU="0")
+    # The scripts of the other systems have no option for the jobs.
+    env.update(CARGO_BUILD_JOBS=str(args.jobs), RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1", SW_TEST_GPU="0")
     try:
         with report.step("clean copy"):
             clean_copy(commit, source)
@@ -388,4 +469,5 @@ def main(argv=None):
 if __name__ == "__main__":
     for output in (sys.stdout, sys.stderr):
         output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
+    turn.lower_priority()
     sys.exit(main())

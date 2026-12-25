@@ -236,6 +236,29 @@ class ChangesTest(SyncCase):
         self.post("/changes", scripts=[self.script(new, "return { new = true }\n")])
         self.assertEqual(self.changes()[0], {})
 
+    def test_a_script_made_from_a_file_with_other_line_endings_gets_a_base(self):
+        """The text of a script made through a long string of Luau has LF, whatever its file has."""
+        new, held = SHARED + "New.luau", SHARED + "Held.luau"
+        self.place(self.script(RULES))
+        self.save(new, "local a = 1\r\nreturn a\r\n")
+        self.post("/changes", scripts=[self.script(new, "local a = 1\nreturn a\n")])
+        self.assertEqual(read_text(self.workspace.work_file("main", new)), "local a = 1\nreturn a\n")
+        self.assertEqual(self.changes()[0], {})
+        self.tick()
+        self.assertEqual(self.queued(), [], "Line endings are not sent by themselves")
+        self.save(new, "local a = 2\r\nreturn a\r\n")
+        self.tick()
+        self.assertEqual(self.deliver(), new)
+        self.save(held, "return 1\r\n")
+        with self.workspace.connect() as connection:
+            connection.execute("INSERT INTO leases VALUES('main',?,0)", (held,))
+        self.post("/changes", scripts=[self.script(held, "return 1\n")])
+        self.assertEqual(read_text(self.workspace.work_file("main", held)), "return 1\r\n")
+        self.assertTrue(self.changes()[0][held]["line_endings_only"])
+        self.assertEqual(self.workspace.changes("main")["line_endings_only"], 1)
+        self.workspace.release("main", held)
+        self.assertEqual(self.changes()[0], {})
+
     def test_a_stale_inventory_is_dated_and_its_place_side_is_unknown(self):
         self.place(self.script(RULES))
         self.save(RULES, "return { edited = true }\n")

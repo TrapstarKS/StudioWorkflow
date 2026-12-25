@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import base64
 import binascii
 import bisect
@@ -111,6 +111,29 @@ def index_busy(error):
     return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(error) == "database is locked"
 
 
+FAILURE_PHASES = ("serve", "maintenance", "checkpoint", "request")
+
+
+def report_failure(phase, error):
+    """One line for serve.log about an error of the bridge. The supervisor lets only this shape through, so it has no
+    message: that can hold a path, a source or a key."""
+    package = Path(__file__).parent
+    file, line, trace = "bridge.py", 0, error.__traceback__
+    while trace is not None:
+        module = Path(trace.tb_frame.f_code.co_filename)
+        if module.parent == package:
+            file, line = module.name, trace.tb_lineno
+        trace = trace.tb_next
+    codes = (getattr(error, name, None) for name in ("sqlite_errorname", "winerror", "errno"))
+    failure = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "phase": phase, "file": file, "line": line,
+               "type": type(error).__name__, "code": next((code for code in codes if code), None)}
+    with suppress(OSError, ValueError, AttributeError):  # nobody reads it, or there is no output
+        if sys.stderr.isatty():
+            sys.stderr.write(f"{phase}: {error}\n")
+        sys.stderr.write(json.dumps({"failure": failure}) + "\n")  # one write: other threads report too
+        sys.stderr.flush()
+
+
 def closed_marker(state, place):
     """Written by studio-close once the place has verifiably left Studio."""
     return state / f"studio-closed-{place}"
@@ -128,6 +151,8 @@ def closed_after(state, place, heartbeat):
         return False
 
 
+MISSING_SCRIPT = ("Script missing or unbased. For a file that has no script in the place yet use apply with create=true "
+                  "and paths (CLI: call apply). For an unbased file use rebase")
 UNSAVED_EDIT = ("Studio took this edit and was closed without saving the place, which now has an older text. The file keeps "
                 "the edit: apply sends it again, and rebase with keep=studio takes the text of the place")
 
@@ -351,6 +376,20 @@ def atomic_write(path: Path, content: str, mode: int = 0o600, *, durable: bool =
             os.unlink(temporary)
 
 
+def finish_write(write, refused=None):
+    """`refused` answers, in place of the error, for a file that another program holds open."""
+    try:
+        write()
+    except PermissionError:
+        if refused is None:
+            raise
+        refused()
+
+
+def write_now(*arguments, refused=None, **options):
+    finish_write(functools.partial(atomic_write, *arguments, **options), refused)
+
+
 def prune_empty_directories(directory: Path, stop: Path) -> None:
     """Stops below `stop`, which is never removed."""
     try:
@@ -526,9 +565,17 @@ def read_ahead(pool, reads, window=64):
         yield content
 
 
+def same_but_line_endings(one, other):
+    """Whether two texts differ, and only in CRLF against LF. A long string of Luau, for one, always holds LF."""
+    return (isinstance(one, str) and isinstance(other, str) and one != other
+            and one.replace("\r\n", "\n") == other.replace("\r\n", "\n"))
+
+
 def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
     if local == remote:
         return {"action": "equal", "content": local}
+    if base is None and same_but_line_endings(local, remote):
+        return {"action": "take_studio", "content": remote}
     if local == base:
         return {"action": "take_studio", "content": remote}
     if remote == base:
@@ -541,7 +588,7 @@ def reconcile(base: str | None, local: str | None, remote: str | None) -> dict:
             path.write_text(content, encoding="utf-8", newline="")
         process = subprocess.run(
             ["git", "merge-file", "-p", "-L", "local", "-L", "baseline", "-L", "Studio",
-             *(str(path) for path in paths)], capture_output=True, timeout=10,
+             *(str(path) for path in paths)], stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
         )
     if process.returncode == 0:
         return {"action": "merge", "content": process.stdout.decode("utf-8")}
@@ -1205,6 +1252,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return {
             "ok": True,
             "complete": True,
+            "busy": True,  # The rest of a heartbeat was not looked at: this says nothing about pending edits.
             "operations": [],
             "snapshot_required": False,
             "restart_required": restart_required,
@@ -1344,6 +1392,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         if not identity or (identity["session"], identity["instance_id"]) != (session, instance_id or ""):
             connection.execute("INSERT OR REPLACE INTO file_identities VALUES(?,?,?,?)",
                                (place, path, session, instance_id or ""))
+
+    @staticmethod
+    def _unbind(connection, place, path):
+        for table in ("file_bases", "file_identities"):
+            connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
 
     def advance_operation_base(self, connection, operation, *, observed=False):
         try:
@@ -1501,7 +1554,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             AND state='conflict' AND detail=?""", (place, path, source_hash, UNSAVED_EDIT)).fetchone() is not None
 
     def apply_record(self, connection, place: str, record: dict, *, snapshot=False, observed=True, prevalidated=False,
-                     write=atomic_write, local=UNREAD, mirrored=UNREAD):
+                     write=write_now, local=UNREAD, mirrored=UNREAD):
         """apply_snapshot passes `write` to overlap file writes, plus the local file and Source mirror
         contents it has already read."""
         if not prevalidated:
@@ -1550,6 +1603,14 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             self.set_file_base(connection, place, record["path"], record["source"],
                                session["session"] if session else "", record["metadata"].get("instance_id"),
                                current=(base, identity))
+        elif not replaced_identity and not held and base is None and same_but_line_endings(local, record["source"]):
+            # Without a base no later save would be sent, and line endings alone are no edit to keep. A file that is
+            # open elsewhere waits for the next inventory: it must not hold up the scripts that came with it.
+            self.set_file_base(connection, place, record["path"], record["source"],
+                               session["session"] if session else "", record["metadata"].get("instance_id"),
+                               current=(base, identity))
+            write(work_file, record["source"], 0o644, previous=local,
+                  refused=functools.partial(self._unbind, connection, place, record["path"]))
         elif not replaced_identity and base and base["source"] == record["source"] and session:
             # Instance IDs are local to an observer session. On an unchanged full reconnect the
             # preserved source base can be bound to the new identity.
@@ -1582,8 +1643,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         with ThreadPoolExecutor(max_workers=SNAPSHOT_WRITERS) as pool:
             writes = []
 
-            def write(*arguments, **options):
-                writes.append(pool.submit(atomic_write, *arguments, **options))
+            def write(*arguments, refused=None, **options):
+                writes.append((pool.submit(atomic_write, *arguments, **options), refused))
 
             reads = [read for record in records for read in (
                 (read_local, self.work_file(place, record["path"])), (read_mirror, self.source_file(place, record["path"])))]
@@ -1592,8 +1653,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 local, mirrored = next(contents), next(contents)
                 self.apply_record(connection, place, record, snapshot=True, prevalidated=True,
                                   write=write, local=local, mirrored=mirrored)
-            for pending in writes:
-                pending.result()
+            for pending, refused in writes:
+                finish_write(pending.result, refused)
 
     @staticmethod
     def _unindex(connection, place, path):
@@ -2958,7 +3019,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             if deferred is not None and not self._still_deferred(connection, deferred, base):
                 return {"state": "withdrawn"}
             if not record or not base:
-                raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
+                raise ValueError(MISSING_SCRIPT)
             if expected_studio_hash is not None and record["hash"] != expected_studio_hash:
                 raise ApplyConflict("Studio source changed while preparing this delivery; inspect and retry from the current source",
                                     code="source_changed", place=place, path=path,
@@ -3073,7 +3134,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             reason = self._readiness(connection, place)[1]["reason"]
             base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
             if not base:
-                raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
+                raise ValueError(MISSING_SCRIPT)
             local = read_text(self.work_file(place, path))
             if local is None:
                 raise ValueError("Local file deleted; no implicit Studio deletion")
@@ -3873,8 +3934,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         """Every file whose local copy is not known to equal the place. `state` says why: modified (differs
         from its base), place_ahead or deleted_in_studio (the place moved, the file did not), unbased (differs
         from the place and no base dates either), local_only (not in the place) or unknown (no inventory yet).
-        `inventory` says whether the place side is being observed now; when it is not, nothing here is current."""
+        `inventory` says whether the place side is being observed now; when it is not, nothing here is current.
+        `line_endings_only` marks, and counts, the files whose code is that of the place."""
         changes = []
+
+        def add(change, local, remote):
+            if same_but_line_endings(local, remote):
+                change["line_endings_only"] = True
+            changes.append(change)
+
         with self.connect() as connection:
             session, readiness = self._readiness(connection, place)
             inventory = self._inventory(connection, place, session, readiness)
@@ -3902,10 +3970,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     state = "modified"
                 else:
                     state = "place_ahead" if row["remote"] is not None else "deleted_in_studio"
-                changes.append({"path": row["path"], "state": state,
-                                "local_hash": digest(local) if local is not None else None,
-                                "baseline_hash": digest(row["source"]),
-                                "studio_changed": (row["remote"] != row["source"]) if current else "unknown"})
+                add({"path": row["path"], "state": state, "local_hash": digest(local) if local is not None else None,
+                     "baseline_hash": digest(row["source"]),
+                     "studio_changed": (row["remote"] != row["source"]) if current else "unknown"}, local, row["remote"])
             observed = {row["path"] for row in connection.execute("SELECT path FROM scripts WHERE place=?", (place,))}
             for path in sorted(seen):
                 if path in based:
@@ -3915,6 +3982,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 except (OSError, UnicodeError, ValueError):
                     local = None
                 change = {"path": path, "state": "local_only", "local_hash": digest(local) if local is not None else None}
+                remote = None
                 if path in observed:
                     remote = connection.execute("SELECT source FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
                     if remote is None or local == remote["source"]:
@@ -3922,12 +3990,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     change.update(state="unbased", studio_hash=digest(remote["source"]))
                 elif inventory["state"] == "absent":
                     change["state"] = "unknown"
-                changes.append(change)
-        return {"status": self.status(place), "inventory": inventory, "changes": changes}
+                add(change, local, remote["source"] if remote else None)
+        return {"status": self.status(place), "inventory": inventory, "changes": changes,
+                "line_endings_only": sum("line_endings_only" in change for change in changes)}
 
     @batch_paths
     def verify(self, place, limit=20):
-        """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion."""
+        """Read-only. Ambiguous paths (siblings sharing a name) come with a rename suggestion. A file that differs from
+        the place only in its line endings holds the same code: it is listed apart, and is out of sync only while no
+        later edit of it would be sent."""
         files = self.root / "studio" / place / "Files"
         with self.connect() as connection:
             status = self._status(connection, place, compact=True)[place]
@@ -3937,8 +4008,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
-        matching, differing, missing_local, groups = 0, [], [], {}
-        identified = 0
+        matching, differing, line_endings, missing_local, groups = 0, [], [], [], {}
+        identified, unsent = 0, False
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=bridge_files.READERS) as pool:
             texts = list(self._texts(pool, ((place, row["path"]) for row in rows)))
@@ -3966,7 +4037,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 state, detail = sync.get(row["path"], (None, None))
                 # Without a base nothing is ever sent or refreshed: only an explicit rebase binds the file.
                 state = state or ("not_scanned" if row["path"] in based else "unbased")
-                differing.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
+                listed = differing
+                if same_but_line_endings(local, row["source"]):
+                    listed = line_endings
+                    unsent = unsent or row["path"] not in based or state in ("blocked", "package")
+                listed.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
         local_only = sorted(path for path in bridge_files.listing(files) if path not in observed)
         categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
@@ -3983,9 +4058,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                       "in Studio after checking their references. Ordinal paths cannot receive edits."})
         return {
             "place": place, "state": status.get("state"), "inventory": inventory,
-            "in_sync": status.get("state") == "ready" and not differing and not local_only and not missing_local,
+            "in_sync": (status.get("state") == "ready" and not differing and not local_only and not missing_local
+                        and not unsent),
             "scripts": len(rows), "matching": matching,
             "differing": differing[:limit], "differing_count": len(differing),
+            "line_endings_only": line_endings[:limit], "line_endings_only_count": len(line_endings),
             "local_only": local_only[:limit], "local_only_count": len(local_only),
             "missing_local": missing_local[:limit], "missing_local_count": len(missing_local),
             # The list has one entry per group of same-named siblings, hence two counts.
@@ -3996,7 +4073,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                              "contain live dependencies as well as possible backups.",
             "note": "Compared with the last observed place source; differing files that are waiting or pending are "
                     "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
-                    "sent until a rebase binds them, and local_only files are not in the place at all.",
+                    "sent until a rebase binds them, and local_only files are not in the place at all. "
+                    "line_endings_only files hold the code of the place with CRLF for LF, or the other way round.",
         }
 
     def history(self, place, path):
@@ -4042,7 +4120,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             def git(*arguments, check=True):
                 return subprocess.run(["git", "-c", f"core.hooksPath={hooks.as_posix()}", "-c", "core.autocrlf=false",
                                        "-c", f"core.attributesFile={attributes.as_posix()}", *arguments],
-                                      cwd=repository, capture_output=True, text=True, check=check, timeout=55)
+                                      cwd=repository, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                      check=check, timeout=55)
 
             if not (repository / ".git").exists():
                 git("init", "-q")
@@ -4138,6 +4217,11 @@ def make_server(workspace: Workspace, wake=None):
         def process_request(self, request, client_address):
             workers.submit(functools.partial(self.process_request_thread, request, client_address))
 
+        def handle_error(self, request, client_address):
+            error = sys.exc_info()[1]
+            if not isinstance(error, ConnectionError):  # the client left before its request ended
+                report_failure("request", error)
+
     class IPv6Loopback(Loopback):
         address_family = socket.AF_INET6
 
@@ -4216,7 +4300,7 @@ def make_server(workspace: Workspace, wake=None):
                 self.end_headers()
                 self.wfile.write(data)
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:  # the client left before its answer
                 return False
 
         def authenticated(self):
@@ -4252,6 +4336,7 @@ def make_server(workspace: Workspace, wake=None):
                 except ValueError as error:
                     self.respond(400, {"error": str(error)})
                 except (OSError, sqlite3.Error) as error:
+                    report_failure("request", error)
                     self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
             else:
                 self.respond(404, {"error": "Not found"})
@@ -4305,6 +4390,7 @@ def make_server(workspace: Workspace, wake=None):
                 except (ValueError, KeyError, TypeError, AttributeError) as error:
                     self.respond(400, {"error": str(error)})
                 except (OSError, sqlite3.Error) as error:
+                    report_failure("request", error)
                     self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
                 return
             # A heartbeat brings nothing to scan for, except the first one after a time without Studio.
@@ -4332,6 +4418,7 @@ def make_server(workspace: Workspace, wake=None):
             except (ValueError, KeyError, TypeError) as error:
                 self.respond(409, {"error": str(error)})
             except Exception as error:
+                report_failure("request", error)
                 self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
 
         def log_message(self, *args):
@@ -4424,7 +4511,7 @@ class _Checkpoints:
             try:
                 self.workspace.checkpoint(place, self.known.setdefault(place, {}))
             except Exception as error:
-                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+                report_failure("checkpoint", error)
 
 
 class _RecoverySchedule:
@@ -4488,7 +4575,7 @@ def serve(workspace: Workspace):
         try:
             fingerprints = workspace.known_fingerprints()
         except (OSError, sqlite3.Error) as error:
-            print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+            report_failure("maintenance", error)
         saves = SaveClock(workspace)
         checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
@@ -4528,7 +4615,7 @@ def serve(workspace: Workspace):
                                                    (time.time() - workspace.config["heartbeat_timeout_seconds"],)).fetchone())
                 workspace.scans_live = live
             except Exception as error:
-                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+                report_failure("maintenance", error)
             if not live:
                 scope.forget()  # full scan as soon as Studio reconnects
             now = time.monotonic()

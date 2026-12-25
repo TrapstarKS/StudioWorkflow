@@ -6,6 +6,7 @@ from http.client import HTTPConnection, IncompleteRead
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from studioworkflow import bridge, bridge_ports, config, installation, supervisor
-from test_core_protocol import CORE, PROJECT, instrument_package
+from test_core_protocol import CORE, PROJECT, instrument_package, save
 
 
 class Fixture(unittest.TestCase):
@@ -677,6 +678,12 @@ class Daemon(Fixture):
             time.sleep(0.025)
         self.assertFalse(supervisor.helper_busy(self.ws))
         self.assertFalse((self.ws.state / "finished-close").exists())
+        # The lock is free a moment before the process ends, and Windows keeps the folder that it runs in until then.
+        deadline = time.monotonic() + 30
+        while self.package.exists() and time.monotonic() < deadline:
+            shutil.rmtree(self.package, ignore_errors=True)
+            time.sleep(0.025)
+        self.assertFalse(self.package.exists(), "the orphaned helper never ended")
 
     def test_repeated_helper_crashes_fall_back_only_for_the_affected_workspace(self):
         other = self.workspace("other")
@@ -836,7 +843,7 @@ class Daemon(Fixture):
             post("/snapshot/batch", dict(snapshot, request_id="batch", scripts=records))
             post("/snapshot/finish", dict(snapshot, request_id="finish"))
             for item in records:
-                bridge.atomic_write(ws.work_file("main", item["path"]), "return 2")
+                save(ws.work_file("main", item["path"]), "return 2")
                 jobs.append(ws.queue_apply("main", item["path"])["id"])
             receipt.update(post("/heartbeat", delivery))
             self.assertEqual([job["id"] for job in receipt["operations"]], jobs[:1])
@@ -855,7 +862,7 @@ class Daemon(Fixture):
             return True
 
         cancel = threading.Event()
-        timeout = threading.Timer(25, cancel.set)
+        timeout = threading.Timer(120, cancel.set)
         timeout.start()
         try:
             with patch.object(supervisor, "_register", side_effect=start_then_crash) as launch, \

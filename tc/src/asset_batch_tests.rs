@@ -98,12 +98,16 @@ impl Source for Server {
         self.check(false)?;
         self.bodies.fetch_add(1, Ordering::SeqCst);
         let id = u64::from_str_radix(&location.content, 16).unwrap();
-        if id == 1 && let Some(gate) = &self.first_body {
+        if matches!(id, 1 | LATE) && let Some(gate) = &self.first_body {
             held(gate).recv_timeout(Duration::from_secs(5)).map_err(|_| SLOW)?;
         }
         Ok(self.files.get(&id).map_or_else(|| sound(id), |(_, bytes)| bytes.clone()))
     }
 }
+
+// The process keeps one list of the files that scripts wait for, by asset id. Another test that ends with the same
+// id would let the clock of this one go.
+const LATE: u64 = 900_001;
 
 struct Folder(PathBuf);
 
@@ -913,7 +917,7 @@ fn a_wait_does_not_expire_while_the_file_a_script_asked_for_is_on_its_way() {
     let mut broker = home.open(7, None, shirt);
     broker.direct = true;
     broker.scope = Scope::default();
-    broker.source.files.insert(1, (11, br#"<roblox version="4"><Item class="Shirt" referent="RBX0"><Properties><Content name="ShirtTemplate"><url>rbxassetid://2</url></Content></Properties></Item></roblox>"#.to_vec()));
+    broker.source.files.insert(LATE, (11, br#"<roblox version="4"><Item class="Shirt" referent="RBX0"><Properties><Content name="ShirtTemplate"><url>rbxassetid://2</url></Content></Properties></Item></roblox>"#.to_vec()));
     let (arrive, gate) = std::sync::mpsc::channel();
     broker.source.first_body = Some(Mutex::new(gate));
     let broker = Arc::new(broker);
@@ -924,7 +928,7 @@ fn a_wait_does_not_expire_while_the_file_a_script_asked_for_is_on_its_way() {
     let load = || {
         let mut doc = Doc::new(io::new_place(true));
         let scripts = doc.service("ServerScriptService").unwrap();
-        let source = "local look = Instance.new('HumanoidDescription') look.Shirt = 1 \
+        let source = "local look = Instance.new('HumanoidDescription') look.Shirt = 900001 \
             game.Players:CreateHumanoidModelFromDescription(look, Enum.HumanoidRigType.R6).Parent = workspace \
             workspace:SetAttribute('Ready', true)";
         doc.dom.insert(scripts, InstanceBuilder::new("Script").with_property("Source", Variant::String(source.into())));

@@ -1,6 +1,6 @@
 [package]
 name = "studioworkflow-tools"
-version = "1.8.2"
+version = "1.8.3"
 edition = "2024"
 description = "Offline tools of StudioWorkflow: a Luau syntax check and a reader for Roblox place and model files"
 license = "MIT"
@@ -14,6 +14,7 @@ mlua = { version = "0.12", features = ["luau", "vendored"] }
 rbx_dom_weak = "4"
 rbx_binary = "3"
 rbx_xml = "3"
+regex = "1"
 rbx_reflection = "7"
 # Enum names and property aliases (the same database rbx_binary reads).
 rbx_reflection_database = "3"

@@ -57,15 +57,15 @@ class InstalledVersion(unittest.TestCase):
         self.read = self.enterContext(patch("importlib.metadata.version", return_value="9.9.9"))
 
     def test_it_comes_from_the_name_of_the_folder_pip_leaves(self):
-        (self.site / "studioworkflow-1.8.2.dist-info").mkdir()
+        (self.site / "studioworkflow-1.8.3.dist-info").mkdir()
         (self.site / "studioworkflowish-3.0.dist-info").mkdir()
-        self.assertEqual(mcp_health.installed_version(), "1.8.2")
+        self.assertEqual(mcp_health.installed_version(), "1.8.3")
         self.read.assert_not_called()
 
     def test_none_or_two_are_left_to_the_library(self):
         import importlib.metadata
         self.assertEqual(mcp_health.installed_version(), "9.9.9")
-        for version in ("1.8.1", "1.8.2"):  # an update that was interrupted
+        for version in ("1.8.2", "1.8.3"):  # an update that was interrupted
             (self.site / f"studioworkflow-{version}.dist-info").mkdir()
         self.assertEqual(mcp_health.installed_version(), "9.9.9")
         self.read.side_effect = importlib.metadata.PackageNotFoundError
@@ -112,7 +112,7 @@ class InstalledTools(unittest.TestCase):
         prebuilt._machine.cache_clear()
         with patch.object(platform, "machine", side_effect=AssertionError("asked WMI")):
             found = prebuilt._machine()
-        self.assertEqual(found, platform.machine().lower())
+        self.assertIn(found, ("amd64", "arm64", "x86"))  # platform.machine() itself is empty when WMI is busy
 
 
 @unittest.skipUnless(os.name == "nt", "Windows")
@@ -132,6 +132,28 @@ class WindowsProcesses(unittest.TestCase):
             self.assertTrue(os.path.samefile(prefix, folder))
             self.assertTrue(os.path.samefile(executable, scripts))
             self.assertFalse(os.path.samefile(started, scripts))
+
+    def test_the_server_of_the_plugin_is_one_process_and_still_in_the_venv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            venv.create(folder, with_pip=False)
+            scripts = Path(folder) / "Scripts/python.exe"
+            environment = {**os.environ, "PYTHONPATH": str(ROOT), "PYTHONUTF8": "1"}
+            code = "import sys; from studioworkflow.installation import claude_plugin as p; print(p(sys.argv[1])['plugin'])"
+            made = subprocess.run([scripts, "-c", code, Path(folder) / "market"], cwd=ROOT, capture_output=True,
+                                  text=True, timeout=60, env=environment, encoding="utf-8")
+            self.assertEqual(made.returncode, 0, made.stderr)
+            registered = json.loads((Path(made.stdout.strip()) / ".mcp.json").read_text(encoding="utf-8"))
+            server = registered["mcpServers"]["studioworkflow"]
+            code = ("import os, sys; from studioworkflow.mcp_transport import Proxy; print(os.getpid(), sys.prefix, "
+                    "sys.executable, Proxy(None, None).command[0], os.environ.get('__PYVENV_LAUNCHER__'), sep=chr(10))")
+            with subprocess.Popen([server["command"], "-c", code], cwd=ROOT, stdout=subprocess.PIPE, text=True,
+                                  env={**environment, **server.get("env", {})}, encoding="utf-8") as process:
+                pid, prefix, executable, worker, inherited = process.communicate(timeout=60)[0].splitlines()
+            self.assertEqual(int(pid), process.pid)
+            self.assertTrue(os.path.samefile(prefix, folder))
+            self.assertTrue(os.path.samefile(executable, scripts))
+            self.assertTrue(os.path.samefile(worker, server["command"]), "its worker has no launcher either")
+            self.assertEqual(inherited, "None")
 
     def test_both_processes_ask_for_turns(self):
         import ctypes

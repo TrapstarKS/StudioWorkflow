@@ -92,7 +92,7 @@ def source(ws, db, place, path):
     session = ws.require_ready(db, place)
     generation = edit_owner.generation(session)
     if not generation:
-        raise ValueError(edit_owner.WAIT)
+        raise edit_owner.refusal(None, code="inventory_incomplete")
     if ws.outbound_pause(db, place)["paused"]:
         raise ValueError("Outbound delivery is paused")
     record = db.execute("""SELECT s.source,s.metadata,b.source AS base,i.session,i.instance_id
@@ -119,7 +119,7 @@ def source(ws, db, place, path):
 def require_owner(ws, db, place, expected=None):
     owner = edit_owner.read(ws, place, db=db)
     if not owner.ready or owner.read_only or (expected is not None and owner.identity != expected):
-        raise ValueError(edit_owner.WAIT)
+        raise edit_owner.refusal(owner)
 
 
 def prepare(ws, place, entries):
@@ -339,12 +339,13 @@ def run(game, args, *, wait, save, proof, cancelled):
                 if state in ("saved", "nothing_new", "unconfirmed"):
                     try:
                         require_owner(ws, None, place, owner)
-                    except ValueError:
+                    except ValueError as lost:
                         if team or via == "studio-mcp":
                             operation.finish({"state": "unconfirmed", "via": observer_save.VIA if team else via,
                                               "code": "save_unconfirmed"})
-                        return {**report, **mcp_health.issue(edit_owner.WAIT, "save", code="save_unconfirmed"),
-                                "receipt_confirmed": False, "retryable": False, "action": edit_owner.WAIT}
+                        return {**report, **mcp_health.issue(lost, "save", code="save_unconfirmed"),
+                                "receipt_confirmed": False, "retryable": False,
+                                "action": "Do not resend or close. Inspect saved content."}
                 report.update(save=state or "unconfirmed", receipt_confirmed=False, instance_edits_verified=False)
                 if via:
                     report["save_via"] = via

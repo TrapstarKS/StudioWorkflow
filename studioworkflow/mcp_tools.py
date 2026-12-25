@@ -29,8 +29,8 @@ SHORT = {
                  "read": ("read_script", {}), "search": ("search", {}), "changes": ("changes", {}),
                  "diff": ("place_diff", {}), "history": ("history", {}), "syntax": ("check_syntax", {})}),
     "edit": ("Script edits with a base. action: change (default: edits [{path, old, new}], checked and delivered), "
-             "checkout, release, rebase or resume a path, apply (sends one held path), pause, unpause, checkpoint. For "
-             "free edits write under Files/ and call sync.", "change", {
+             "checkout, release, rebase or resume a path, apply (sends one held path, or create=true and paths for new "
+             "files), pause, unpause, checkpoint. For free edits write under Files/ and call sync.", "change", {
                  "change": ("change", {}), **same("hold", "checkout", "release", "rebase", "resume"),
                  "apply": ("apply", {}), "pause": ("pause_sync", {"paused": True}),
                  "unpause": ("pause_sync", {"paused": False}), "checkpoint": ("checkpoint", {})}),
@@ -52,13 +52,15 @@ SHORT = {
     "play": ("The game without Studio. action: run (default: file, or place with source=saved while Studio has it open; "
              "seconds, steps, mode), assets (prepares authorized assets and runs nothing). A long run returns run_id to "
              "read later.", "run", {"run": ("play_test", {}), "assets": ("seed_assets", {})}),
-    "studio": ("The open Studio. action: open, save, saved (checks a version: paths), close, wait, tools (what Studio "
-               "offers now), call (tool, arguments with a pinned studio_id). Opening, saving and closing each need the "
+    "studio": ("The open Studio. action: open, save, resolve_save (settles a save without receipt), saved "
+               "(checks a version: paths), close, wait, tools (what Studio offers now), call (tool, arguments with a "
+               "pinned studio_id). Opening, saving and closing each need the "
                "user's approval. Never stop someone's Play.", None, {
-                   **same("studio", "open", "save", "saved", "close", "wait"),
+                   **same("studio", "open", "save", "resolve_save", "saved", "close", "wait"),
                    "tools": ("studio_tools", {}), "call": ("studio_call", {})}),
-    "place_file": ("Reads a .rbxl or .rbxm file offline. action: tree (default), find (name, class), get (path, "
-                   "properties), export (out).", "tree", same("rbxl_query", "tree", "find", "get", "export")),
+    "place_file": ("Reads a .rbxl or .rbxm file offline. action: tree (default), find (name, class), scan (properties, "
+                   "pattern, class, under, group_by), get (path, properties), export (out).", "tree",
+                   same("rbxl_query", "tree", "find", "scan", "get", "export")),
     "console": ("New Studio Output lines from Edit and Play. since=0 reads all that is kept.", None, {}),
     "cloud": ("Open Cloud, as service.action. Anything that writes acts on the live game and needs confirm=true for that "
               "exact action, or shows a preview without it.", None, {
@@ -94,7 +96,8 @@ INSTRUCTIONS = (
     "whose result is unknown: read the target first. Never stop a Play, save, close, connect or publish without the "
     "user's approval of that action, and pass confirm=true only for it. Answers, hints and guides can use older names "
     "(wait_synced, explorer, studio_call): help says which tool and action each one is. The client prefixes these names. "
-    "Do not register the server again or fall back to the CLI.")
+    "Do not register the server again. A StudioWorkflow command named in CLAUDE.md or AGENTS.md comes first. On "
+    "\"session expired\" use the CLI with --root GAME_FOLDER.")
 
 
 def short_list():
