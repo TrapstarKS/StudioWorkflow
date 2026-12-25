@@ -1,7 +1,8 @@
-//! One pass over the decoded file for the questions a tree or a name search cannot answer.
-use super::{COMPUTED, bounded, descriptor, get_str, path_of, render, resolve, text_of};
-use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::{Instance, Ustr, WeakDom, ustr};
+//! One pass over the file for the questions a tree or a name search cannot answer.
+use super::tree::{Id, Tree};
+use super::{COMPUTED, below, bounded, children_of, descriptor, get_str, path_of, render, resolve, target, text_of};
+use rbx_dom_weak::types::{Variant, VariantType};
+use rbx_dom_weak::{Ustr, ustr};
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -18,6 +19,9 @@ const SHORT_TEXT: usize = 200;
 const MAX_EXCERPTS: usize = 5;
 // a pattern without properties leaves these out, and the answer says so
 const NOT_READ: [&str; 5] = ["Attributes", "Name", "Source", "SourceAssetId", "Tags"];
+// what every_text can read
+const TEXTS: [VariantType; 5] =
+    [VariantType::String, VariantType::ContentId, VariantType::Content, VariantType::Int64, VariantType::Font];
 // the MCP server cuts a reply at 60,000 characters
 const MAX_ROWS_BYTES: usize = 40_000;
 
@@ -103,7 +107,7 @@ struct Hit<'a> {
 
 struct Tally<'a> {
     count: usize,
-    first: Ref,
+    first: Id,
     properties: BTreeSet<&'a str>,
 }
 
@@ -168,58 +172,61 @@ fn column<'a>(class: &str, asked: &'a str) -> Column<'a> {
     Column::Stored(stored)
 }
 
-fn text<'a>(dom: &WeakDom, value: &'a Variant, kind: Option<&str>) -> (Cow<'a, str>, bool) {
-    if let Some(text) = text_of(value) {
-        return (Cow::Borrowed(text), false);
+fn text(value: Variant, kind: Option<&str>, target: &dyn Fn(bool) -> Value) -> (String, bool) {
+    if let Variant::String(text) = value {
+        return (text, false);
     }
-    match render(dom, value, kind) {
-        Value::String(text) => (Cow::Owned(text), false),
-        other => (Cow::Owned(other.to_string()), true),
+    if let Some(text) = text_of(&value) {
+        return (text.to_string(), false);
+    }
+    match render(&value, kind, target) {
+        Value::String(text) => (text, false),
+        other => (other.to_string(), true),
     }
 }
 
-fn attribute<'a>(dom: &WeakDom, value: &'a Variant) -> (Cow<'a, str>, bool) {
+fn attribute(value: &Variant) -> (String, bool) {
     // attributes keep their strings as bytes
     if let Variant::BinaryString(bytes) = value
         && let Ok(text) = std::str::from_utf8(bytes.as_ref())
     {
-        return (Cow::Borrowed(text), false);
+        return (text.to_string(), false);
     }
-    text(dom, value, None)
+    text(value.clone(), None, &|_| Value::Null)
 }
 
 struct Reader<'a> {
-    dom: &'a WeakDom,
+    tree: &'a dyn Tree,
     asked: Vec<&'a str>,
     found: Vec<bool>,
     stored_as: Vec<BTreeSet<&'static str>>,
 }
 
 impl<'a> Reader<'a> {
-    fn read(&mut self, instance: &'a Instance, columns: &[Column<'a>], hits: &mut Vec<Hit<'a>>) {
+    fn read(&mut self, id: Id, columns: &[Column<'a>], hits: &mut Vec<Hit<'a>>) {
         for (index, column) in columns.iter().enumerate() {
             let asked = self.asked[index];
             match column {
-                Column::Name => hits.push(Hit { property: asked, text: Cow::Borrowed(&instance.name), json: false }),
+                Column::Name => hits.push(Hit { property: asked, text: Cow::Borrowed(self.tree.name(id)), json: false }),
                 Column::ClassName => {
-                    hits.push(Hit { property: asked, text: Cow::Borrowed(instance.class.as_str()), json: false });
+                    hits.push(Hit { property: asked, text: Cow::Borrowed(self.tree.class(id)), json: false });
                 }
                 Column::Attribute(name) => {
-                    let Some(Variant::Attributes(all)) = instance.properties.get(&ustr("Attributes")) else { continue };
+                    let Some(Variant::Attributes(all)) = self.tree.value(id, "Attributes") else { continue };
                     let Some(value) = all.get(*name) else { continue };
-                    let (text, json) = attribute(self.dom, value);
-                    hits.push(Hit { property: asked, text, json });
+                    let (text, json) = attribute(value);
+                    hits.push(Hit { property: asked, text: Cow::Owned(text), json });
                 }
                 Column::Stored(names) => {
                     let Some((name, kind, value)) = names.iter()
-                        .find_map(|(name, kind)| instance.properties.get(name).map(|value| (name.as_str(), *kind, value)))
+                        .find_map(|(name, kind)| self.tree.value(id, name).map(|value| (name.as_str(), *kind, value)))
                     else { continue };
                     if name != asked {
                         self.stored_as[index].insert(name);
                     }
                     // two asked names can lead to one stored property
                     if !hits.iter().any(|hit| hit.property == name) {
-                        self.stored(name, value, kind, hits);
+                        self.stored(id, name, value, kind, hits);
                     }
                 }
             }
@@ -227,31 +234,38 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn stored(&self, property: &'a str, value: &'a Variant, kind: Option<&str>, hits: &mut Vec<Hit<'a>>) {
+    fn stored(&self, id: Id, property: &'a str, value: Variant, kind: Option<&str>, hits: &mut Vec<Hit<'a>>) {
+        let mut add = |text: String, json| hits.push(Hit { property, text: Cow::Owned(text), json });
         match value {
-            Variant::Attributes(all) => hits.extend(all.iter().map(|(name, value)| {
-                Hit { property, text: Cow::Owned(format!("{name}={}", attribute(self.dom, value).0)), json: false }
-            })),
-            Variant::Tags(tags) => hits.extend(tags.iter().map(|tag| Hit { property, text: Cow::Borrowed(tag), json: false })),
-            _ => {
-                let (text, json) = text(self.dom, value, kind);
-                hits.push(Hit { property, text, json });
+            Variant::Attributes(all) => all.iter().for_each(|(name, value)| add(format!("{name}={}", attribute(value).0), false)),
+            Variant::Tags(tags) => tags.iter().for_each(|tag| add(tag.to_string(), false)),
+            value => {
+                let (text, json) = text(value, kind, &|known| target(self.tree, id, property, known));
+                add(text, json);
             }
         }
     }
 }
 
+/// The names of an instance that every_text reads.
+fn text_names(tree: &dyn Tree, id: Id) -> Vec<&str> {
+    let mut names = tree.stored(id);
+    names.retain(|name| !NOT_READ.contains(name) && tree.may_be(id, name, &TEXTS));
+    names.sort_unstable();
+    names
+}
+
 // without properties: every text but NOT_READ, and what else names an asset, as FontFace and HumanoidDescription.Shirt do
-fn every_text<'a>(instance: &'a Instance, hits: &mut Vec<Hit<'a>>) {
-    hits.extend(instance.properties.iter().filter_map(|(name, value)| {
-        let (text, json) = match value {
-            Variant::Int64(number) if *number > 0 => (Cow::Owned(number.to_string()), true),
-            Variant::Font(font) => (Cow::Borrowed(font.family.as_str()), false),
-            _ => (Cow::Borrowed(text_of(value)?), false),
+fn every_text<'a>(tree: &'a dyn Tree, id: Id, names: &[&'a str], hits: &mut Vec<Hit<'a>>) {
+    hits.extend(names.iter().filter_map(|property| {
+        let (text, json) = match tree.value(id, property)? {
+            Variant::Int64(number) if number > 0 => (number.to_string(), true),
+            Variant::Font(font) => (font.family, false),
+            Variant::String(text) => (text, false),
+            value => (text_of(&value)?.to_string(), false),
         };
-        (!NOT_READ.contains(&name.as_str())).then_some(Hit { property: name.as_str(), text, json })
+        Some(Hit { property, text: Cow::Owned(text), json })
     }));
-    hits.sort_unstable_by_key(|hit| hit.property);
 }
 
 fn clip(text: &str, characters: usize) -> &str {
@@ -303,9 +317,9 @@ fn page(rows: impl Iterator<Item = Value>, limit: usize) -> Vec<Value> {
     kept
 }
 
-fn row(dom: &WeakDom, instance: &Instance, hits: &[Hit], options: &Options) -> Value {
-    let mut result = json!({"path": path_of(dom, instance.referent()), "class": instance.class.as_str()});
-    let below = dom.descendants_of(instance.referent()).count() - 1;
+fn row(tree: &dyn Tree, id: Id, hits: &[Hit], options: &Options) -> Value {
+    let mut result = json!({"path": path_of(tree, Some(id)), "class": tree.class(id)});
+    let below = below(tree, tree.children(id)).count();
     if below > 0 {
         result["descendants"] = json!(below);
     }
@@ -355,8 +369,8 @@ fn nothing(class: Option<&str>, name: Option<&str>, selected: usize, read: usize
     note
 }
 
-pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) -> Result<Value, String> {
-    let (start, ambiguous) = resolve(dom, get_str(request, "under").unwrap_or(""))?;
+pub(super) fn scan<'a>(tree: &'a dyn Tree, request: &'a Value, options: &Options) -> Result<Value, String> {
+    let (start, ambiguous) = resolve(tree, get_str(request, "under").unwrap_or(""))?;
     let class = get_str(request, "class");
     let name = get_str(request, "name").map(str::to_lowercase);
     let mut asked: Vec<&str> = Vec::new();
@@ -366,32 +380,36 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
         }
     }
     let count = asked.len();
-    let mut reader = Reader { dom, asked, found: vec![false; count], stored_as: vec![BTreeSet::new(); count] };
+    let mut reader = Reader { tree, asked, found: vec![false; count], stored_as: vec![BTreeSet::new(); count] };
     let reads = count > 0 || options.pattern.is_some();
-    let mut classes: HashMap<Ustr, Option<Vec<Column>>> = HashMap::new();
+    let mut classes: HashMap<&str, Option<Vec<Column>>> = HashMap::new();
+    let mut shapes: HashMap<usize, Vec<&str>> = HashMap::new();
     let mut groups: HashMap<String, Tally> = HashMap::new();
-    let mut matches: Vec<(&Instance, Vec<Hit>)> = Vec::new();
+    let mut matches: Vec<(Id, Vec<Hit>)> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     let (mut scanned, mut selected, mut read, mut total) = (0usize, 0usize, 0usize, 0usize);
-    for child in dom.get_by_ref(start).expect("resolved instance is in the DOM").children() {
-        let branch = &dom.get_by_ref(*child).expect("a child is in the DOM").name;
-        for instance in dom.descendants_of(*child) {
+    for child in children_of(tree, start) {
+        let branch = tree.name(*child);
+        for id in below(tree, std::slice::from_ref(child)) {
             scanned += 1;
-            let columns = classes.entry(instance.class).or_insert_with(|| {
-                let own = instance.class.as_str();
+            let own = tree.class(id);
+            let columns = classes.entry(own).or_insert_with(|| {
                 class.is_none_or(|wanted| is_a(own, wanted)).then(|| reader.asked.iter().map(|name| column(own, name)).collect())
             });
             let Some(columns) = columns else { continue };
-            if name.as_ref().is_some_and(|part| !instance.name.to_lowercase().contains(part.as_str())) {
+            if name.as_ref().is_some_and(|part| !tree.name(id).to_lowercase().contains(part.as_str())) {
                 continue;
             }
             selected += 1;
             hits.clear();
             if reads {
                 if count == 0 {
-                    every_text(instance, &mut hits);
+                    match tree.shape(id) {
+                        Some(shape) => every_text(tree, id, shapes.entry(shape).or_insert_with(|| text_names(tree, id)), &mut hits),
+                        None => every_text(tree, id, &text_names(tree, id), &mut hits),
+                    }
                 } else {
-                    reader.read(instance, columns, &mut hits);
+                    reader.read(id, columns, &mut hits);
                 }
                 read += hits.len();
                 if let Some(pattern) = &options.pattern {
@@ -404,7 +422,7 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
             total += 1;
             let Some((_, group)) = options.group else {
                 if matches.len() < options.limit {
-                    matches.push((instance, std::mem::take(&mut hits)));
+                    matches.push((id, std::mem::take(&mut hits)));
                 }
                 continue;
             };
@@ -412,13 +430,13 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
                 let tally = match groups.get_mut(key) {
                     Some(tally) => tally,
                     None => groups.entry(key.to_string())
-                        .or_insert(Tally { count: 0, first: instance.referent(), properties: BTreeSet::new() }),
+                        .or_insert(Tally { count: 0, first: id, properties: BTreeSet::new() }),
                 };
                 tally.count += 1;
                 tally.properties.extend(property);
             };
             match (group, &options.pattern) {
-                (Group::Class, _) => add(instance.class.as_str(), None),
+                (Group::Class, _) => add(own, None),
                 (Group::Parent, _) => add(branch, None),
                 (Group::Property, _) => hits.iter().for_each(|hit| add(hit.property, None)),
                 (Group::Match, Some(pattern)) => for hit in &hits {
@@ -439,7 +457,7 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
     }
     let (key, rows, all) = match options.group {
         None => {
-            let rows = page(matches.iter().map(|(instance, hits)| row(dom, instance, hits, options)), options.limit);
+            let rows = page(matches.iter().map(|(id, hits)| row(tree, *id, hits, options)), options.limit);
             ("matches", rows, total)
         }
         Some((label, group)) => {
@@ -453,7 +471,7 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
                     row["chars"] = json!(name.chars().count());
                 }
                 if group != Group::Parent {
-                    row["example"] = json!(path_of(dom, tally.first));
+                    row["example"] = json!(path_of(tree, Some(tally.first)));
                 }
                 if count != 1 && !tally.properties.is_empty() {
                     row["properties"] = json!(tally.properties);
@@ -487,7 +505,8 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbx_dom_weak::InstanceBuilder;
+    use crate::{dom::Dom, place::Place};
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
     use rbx_dom_weak::types::{Attributes, BinaryString, CFrame, ContentId, Enum, Font, Matrix3, Tags, Vector3};
 
     fn new(class: &str, name: &str) -> InstanceBuilder {
@@ -498,8 +517,14 @@ mod tests {
         format!("rbxassetid://{number}").into()
     }
 
-    /// Through a binary file, where the old content names become the new ones.
-    fn place() -> WeakDom {
+    type Readers = Vec<Box<dyn Tree>>;
+
+    fn decoded(dom: WeakDom) -> Readers {
+        vec![Box::new(Dom::new(dom))]
+    }
+
+    /// Through a binary file, where the old content names become the new ones, with each of its readers.
+    fn place() -> Readers {
         let source = format!("local a = 1\n{}\nlocal key = \"é🪐Key\"\nreturn key", "-- filler\n".repeat(40));
         let map = new("Model", "Map").with_children([
             new("MeshPart", "Door").with_property("MeshId", id(1111111)).with_property("TextureID", id(2222222))
@@ -526,11 +551,16 @@ mod tests {
         let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([new("Workspace", "Workspace").with_child(map), storage]));
         let mut file = Vec::new();
         rbx_binary::to_writer(&mut file, &dom, dom.root().children()).unwrap();
-        rbx_binary::from_reader(file.as_slice()).unwrap()
+        let mut readers = decoded(rbx_binary::from_reader(file.as_slice()).unwrap());
+        readers.push(Box::new(Place::open(file).unwrap()));
+        readers
     }
 
-    fn ask(dom: &WeakDom, request: Value) -> Value {
-        scan(dom, &request, &Options::parse(&request).unwrap()).unwrap()
+    fn ask(readers: &Readers, request: Value) -> Value {
+        let mut answers = readers.iter().map(|tree| scan(tree.as_ref(), &request, &Options::parse(&request).unwrap()).unwrap());
+        let first = answers.next().unwrap();
+        answers.for_each(|other| assert_eq!(other, first, "{request}"));
+        first
     }
 
     fn paths(result: &Value) -> Vec<&str> {
@@ -565,6 +595,7 @@ mod tests {
             new("Folder", "A").with_property("FutureContent", id(4444444)),
             new("ClassFromTomorrow", "B").with_property("FutureIdContent", id(5555555)),
         ]));
+        let dom = decoded(dom);
         let result = ask(&dom, json!({"properties": ["FutureId"], "pattern": "asset"}));
         assert_eq!(result["stored_as"], json!({"FutureId": ["FutureContent", "FutureIdContent"]}));
         assert_eq!(result["total"], 2);
@@ -677,7 +708,7 @@ mod tests {
     #[test]
     fn an_answer_stays_small() {
         let parts = (0..900).map(|index| new("StringValue", &format!("V{index}")).with_property("Value", "x".repeat(150)));
-        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children(parts));
+        let dom = decoded(WeakDom::new(InstanceBuilder::new("DataModel").with_children(parts)));
         let result = ask(&dom, json!({"properties": ["Value"], "limit": 1000}));
         assert_eq!((&result["total"], &result["truncated"]), (&json!(900), &json!(true)));
         assert!((30_000..45_000).contains(&result.to_string().len()));

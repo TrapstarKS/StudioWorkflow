@@ -17,17 +17,18 @@
 //!
 //! usage: rbx_query --serve
 //! Prints {"ready": "rbx_query"}, then one answer line per request line until stdin closes. The last
-//! file stays decoded until it changes on disk (a large place takes tens of seconds to decode).
+//! file stays open until it changes on disk.
 //! Errors are {"error": "..."} lines.
 //!
 //! Paths are dot-separated from the top-level instances ("Workspace.Map.Door"); enums read as
 //! "Enum.Material.Neon". A property the file does not store under that name (deprecated, or computed
 //! like ClockTime) is answered from the stored one and named in stored_as.
 
-use rbx_dom_weak::types::{ContentType, Matrix3, Ref, Variant};
-use rbx_dom_weak::{Instance, WeakDom};
+use rbx_dom_weak::types::{Content, ContentType, Matrix3, Ref, Variant};
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization};
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -39,8 +40,18 @@ const MAX_OFFSET: usize = 2_147_483_647;
 
 #[path = "../attributes.rs"]
 mod attributes;
+#[path = "../dom.rs"]
+mod dom;
+#[path = "../place.rs"]
+mod place;
 #[path = "../scan.rs"]
 mod scan;
+#[path = "../tree.rs"]
+mod tree;
+
+use dom::Dom;
+use place::{Place, Refusal};
+use tree::{Id, Tree};
 
 fn bounded(request: &Value, key: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
     let Some(value) = request.get(key) else { return Ok(default) };
@@ -115,13 +126,25 @@ fn format_of(path: &str) -> Result<Format, String> {
     }
 }
 
-fn load(path: &str) -> Result<WeakDom, String> {
+fn load(path: &str) -> Result<Box<dyn Tree>, String> {
     let format = format_of(path)?;
-    let file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-    let reader = BufReader::new(file);
-    match format {
-        Format::Binary => rbx_binary::from_reader(reader).map_err(|_| "cannot decode binary place or model".into()),
-        Format::Xml => rbx_xml::from_reader_default(reader).map_err(|_| "cannot decode XML place or model".into()),
+    let mut file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    if format == Format::Xml {
+        let dom = rbx_xml::from_reader_default(BufReader::new(file)).map_err(|_| "cannot decode XML place or model")?;
+        return Ok(Box::new(Dom::new(dom)));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
+    match Place::open(bytes) {
+        Ok(place) => Ok(Box::new(place)),
+        Err(Refusal::Broken(why)) => Err(format!("cannot decode binary place or model: {why}")),
+        Err(Refusal::Unusual) => {
+            let file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+            // it panics on some malformed files
+            let read = std::panic::catch_unwind(|| rbx_binary::from_reader(BufReader::new(file)));
+            let dom = read.ok().and_then(Result::ok).ok_or("cannot decode binary place or model")?;
+            Ok(Box::new(Dom::new(dom)))
+        }
     }
 }
 
@@ -130,22 +153,22 @@ type Stamp = (Option<SystemTime>, u64);
 
 #[derive(Default)]
 struct Cache {
-    entry: Option<(String, Stamp, WeakDom)>,
+    entry: Option<(String, Stamp, Box<dyn Tree>)>,
     loads: usize,
 }
 
 impl Cache {
-    fn dom(&mut self, path: &str) -> Result<&WeakDom, String> {
+    fn tree(&mut self, path: &str) -> Result<&dyn Tree, String> {
         format_of(path)?;
         let metadata = std::fs::metadata(path).map_err(|e| format!("cannot open {path}: {e}"))?;
         let stamp = (metadata.modified().ok(), metadata.len());
         if !self.entry.as_ref().is_some_and(|(file, seen, _)| file == path && *seen == stamp) {
-            // drop the old dom first; a decoded place is many times its file size
+            // drop the old one first; a decoded XML place is many times its file size
             self.entry = None;
             self.entry = Some((path.to_string(), stamp, load(path)?));
             self.loads += 1;
         }
-        Ok(&self.entry.as_ref().expect("the file was just read").2)
+        Ok(self.entry.as_ref().expect("the file was just read").2.as_ref())
     }
 }
 
@@ -165,12 +188,12 @@ fn enum_item(name: Option<&str>, value: u32) -> Value {
     item.map(Value::String).unwrap_or_else(|| json!(value))
 }
 
-fn stored_name(instance: &Instance, property: &str) -> Option<&'static str> {
-    let stored = |name: &str| instance.properties.contains_key(&rbx_dom_weak::ustr(name));
+fn stored_name(tree: &dyn Tree, id: Id, property: &str) -> Option<&'static str> {
+    let stored = |name: &str| tree.value(id, name).is_some();
     if property == "AttributesSerialize" && stored("Attributes") {
         return Some("Attributes");
     }
-    let known = descriptor(instance.class.as_str(), property).and_then(|descriptor| match &descriptor.kind {
+    let known = descriptor(tree.class(id), property).and_then(|descriptor| match &descriptor.kind {
         PropertyKind::Alias { alias_for } => Some(*alias_for),
         PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(name) } => Some(*name),
         PropertyKind::Canonical { serialization: PropertySerialization::Migrate(migration) } => {
@@ -182,16 +205,37 @@ fn stored_name(instance: &Instance, property: &str) -> Option<&'static str> {
     known.filter(|name| stored(name)).or_else(computed).filter(|name| stored(name))
 }
 
+// None is the root of the file, which no reader numbers
+fn children_of(tree: &dyn Tree, id: Option<Id>) -> &[Id] {
+    id.map_or_else(|| tree.roots(), |id| tree.children(id))
+}
+
+fn class_of(tree: &dyn Tree, id: Option<Id>) -> &str {
+    id.map_or("DataModel", |id| tree.class(id))
+}
+
+/// These and all that is below them, level by level.
+fn below<'a>(tree: &'a dyn Tree, ids: &[Id]) -> impl Iterator<Item = Id> + use<'a> {
+    let mut queue: VecDeque<Id> = ids.iter().copied().collect();
+    std::iter::from_fn(move || {
+        let id = queue.pop_front()?;
+        queue.extend(tree.children(id));
+        Some(id)
+    })
+}
+
 // the root itself is ""
-fn path_of(dom: &WeakDom, referent: Ref) -> String {
-    dom.full_path_of(referent, ".")
+fn path_of(tree: &dyn Tree, id: Option<Id>) -> String {
+    let mut names: Vec<&str> = std::iter::successors(id, |id| tree.parent(*id)).map(|id| tree.name(id)).collect();
+    names.reverse();
+    names.join(".")
 }
 
 // names with dots match by joining segments; the first of same-named siblings wins and the bool
 // reports such ambiguity anywhere on the path
-fn resolve(dom: &WeakDom, path: &str) -> Result<(Ref, bool), String> {
+fn resolve(tree: &dyn Tree, path: &str) -> Result<(Option<Id>, bool), String> {
     let path = path.trim();
-    let mut current = dom.root_ref();
+    let mut current = None;
     let mut ambiguous = false;
     if path.is_empty() {
         return Ok((current, false));
@@ -199,14 +243,10 @@ fn resolve(dom: &WeakDom, path: &str) -> Result<(Ref, bool), String> {
     let segments: Vec<&str> = path.split('.').collect();
     let mut index = 0;
     while index < segments.len() {
-        let instance = dom.get_by_ref(current).expect("resolved instance is in the DOM");
         let mut found = None;
         for end in index + 1..=segments.len() {
             let name = segments[index..end].join(".");
-            let mut matches = instance
-                .children()
-                .iter()
-                .filter(|child| dom.get_by_ref(**child).is_some_and(|c| c.name == name));
+            let mut matches = children_of(tree, current).iter().filter(|child| tree.name(**child) == name);
             if let Some(first) = matches.next() {
                 found = Some((*first, matches.next().is_some(), end));
                 break;
@@ -215,11 +255,11 @@ fn resolve(dom: &WeakDom, path: &str) -> Result<(Ref, bool), String> {
         match found {
             Some((child, duplicate, end)) => {
                 ambiguous |= duplicate;
-                current = child;
+                current = Some(child);
                 index = end;
             }
             None => {
-                let parent = path_of(dom, current);
+                let parent = path_of(tree, current);
                 let parent = if parent.is_empty() { "the file root".to_string() } else { parent };
                 return Err(format!("no instance named {:?} under {parent}", segments[index]));
             }
@@ -236,39 +276,38 @@ fn get_str<'a>(request: &'a Value, key: &str) -> Option<&'a str> {
     request.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn node(dom: &WeakDom, instance: &Instance, depth: usize) -> Value {
+fn node(tree: &dyn Tree, id: Id, depth: usize) -> Value {
     json!({
-        "name": instance.name,
-        "class": instance.class.as_str(),
-        "path": path_of(dom, instance.referent()),
-        "children": instance.children().len(),
+        "name": tree.name(id),
+        "class": tree.class(id),
+        "path": path_of(tree, Some(id)),
+        "children": tree.children(id).len(),
         "depth": depth,
     })
 }
 
-fn tree(dom: &WeakDom, request: &Value) -> Result<Value, String> {
-    let (start, ambiguous) = resolve(dom, get_str(request, "path").unwrap_or(""))?;
+fn list(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
+    let (start, ambiguous) = resolve(tree, get_str(request, "path").unwrap_or(""))?;
     let max_depth = get_usize(request, "depth", 2).max(1);
     let limit = get_usize(request, "limit", 200).max(1);
     let mut nodes = Vec::new();
     let mut truncated = false;
-    let mut stack: Vec<(Ref, usize)> = dom.get_by_ref(start).unwrap().children().iter().rev().map(|r| (*r, 1)).collect();
-    while let Some((referent, depth)) = stack.pop() {
+    let top = children_of(tree, start);
+    let mut stack: Vec<(Id, usize)> = top.iter().rev().map(|id| (*id, 1)).collect();
+    while let Some((id, depth)) = stack.pop() {
         if nodes.len() >= limit {
             truncated = true;
             break;
         }
-        let instance = dom.get_by_ref(referent).unwrap();
-        nodes.push(node(dom, instance, depth));
+        nodes.push(node(tree, id, depth));
         if depth < max_depth {
-            stack.extend(instance.children().iter().rev().map(|r| (*r, depth + 1)));
+            stack.extend(tree.children(id).iter().rev().map(|id| (*id, depth + 1)));
         }
     }
-    let root = dom.get_by_ref(start).unwrap();
     let mut result = json!({
-        "path": path_of(dom, start),
-        "class": root.class.as_str(),
-        "children": root.children().len(),
+        "path": path_of(tree, start),
+        "class": class_of(tree, start),
+        "children": top.len(),
         "nodes": nodes,
         "truncated": truncated,
     });
@@ -278,8 +317,8 @@ fn tree(dom: &WeakDom, request: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
-fn find(dom: &WeakDom, request: &Value) -> Result<Value, String> {
-    let (start, ambiguous) = resolve(dom, get_str(request, "under").unwrap_or(""))?;
+fn find(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
+    let (start, ambiguous) = resolve(tree, get_str(request, "under").unwrap_or(""))?;
     let name = get_str(request, "name").map(str::to_lowercase);
     let class = get_str(request, "class");
     if name.is_none() && class.is_none() {
@@ -288,19 +327,19 @@ fn find(dom: &WeakDom, request: &Value) -> Result<Value, String> {
     let limit = get_usize(request, "limit", 100).max(1);
     let mut matches = Vec::new();
     let mut total = 0usize;
-    for instance in dom.descendants_of(start).skip(1) {
-        if class.is_some_and(|c| instance.class.as_str() != c) {
+    for id in below(tree, children_of(tree, start)) {
+        if class.is_some_and(|c| tree.class(id) != c) {
             continue;
         }
-        if name.as_ref().is_some_and(|n| !instance.name.to_lowercase().contains(n.as_str())) {
+        if name.as_ref().is_some_and(|n| !tree.name(id).to_lowercase().contains(n.as_str())) {
             continue;
         }
         total += 1;
         if matches.len() < limit {
             matches.push(json!({
-                "name": instance.name,
-                "class": instance.class.as_str(),
-                "path": path_of(dom, instance.referent()),
+                "name": tree.name(id),
+                "class": tree.class(id),
+                "path": path_of(tree, Some(id)),
             }));
         }
     }
@@ -350,13 +389,12 @@ fn short_debug<T: std::fmt::Debug>(value: &T) -> Value {
     Value::String(text)
 }
 
-fn reference(dom: &WeakDom, referent: Ref) -> Value {
-    if referent.is_none() {
-        return Value::Null;
-    }
-    match dom.get_by_ref(referent) {
-        Some(_) => Value::String(path_of(dom, referent)),
-        None => Value::String("<outside this file>".into()),
+/// The path that a reference leads to. `known`: the value names an instance.
+fn target(tree: &dyn Tree, id: Id, stored: &str, known: bool) -> Value {
+    match tree.reference(id, stored) {
+        Some(target) => Value::String(path_of(tree, Some(target))),
+        None if known => Value::String("<outside this file>".into()),
+        None => Value::Null,
     }
 }
 
@@ -372,7 +410,7 @@ fn text_of(value: &Variant) -> Option<&str> {
     }
 }
 
-fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>) -> Value {
+fn render(value: &Variant, kind: Option<&str>, target: &dyn Fn(bool) -> Value) -> Value {
     match value {
         Variant::Bool(v) => json!(v),
         Variant::Int32(v) => json!(v),
@@ -397,10 +435,10 @@ fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>) -> Value {
         Variant::Enum(e) => enum_item(kind, e.to_u32()),
         Variant::EnumItem(e) => enum_item(Some(e.ty.as_str()), e.value),
         Variant::Content(c) => match c.value() {
-            ContentType::Object(referent) => reference(dom, *referent),
+            ContentType::Object(referent) => target(referent.is_some()),
             _ => Value::String(String::new()),
         },
-        Variant::Ref(r) => reference(dom, *r),
+        Variant::Ref(r) => target(r.is_some()),
         Variant::UDim(u) => json!([float(u.scale), u.offset]),
         Variant::UDim2(u) => json!([[float(u.x.scale), u.x.offset], [float(u.y.scale), u.y.offset]]),
         Variant::NumberRange(r) => json!([float(r.min), float(r.max)]),
@@ -411,10 +449,9 @@ fn render(dom: &WeakDom, value: &Variant, kind: Option<&str>) -> Value {
     }
 }
 
-fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, String> {
+fn get(tree: &dyn Tree, request: &Value, options: GetOptions) -> Result<Value, String> {
     let path = get_str(request, "path").ok_or("get needs path")?;
-    let (referent, ambiguous) = resolve(dom, path)?;
-    let instance = dom.get_by_ref(referent).unwrap();
+    let (id, ambiguous) = resolve(tree, path)?;
     let wanted = request.get("properties").and_then(Value::as_array);
     let requested = |name: &str| wanted.is_some_and(|list| list.iter().any(|v| v == name));
     let mut properties = Map::new();
@@ -431,19 +468,19 @@ fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, Str
         if properties.contains_key(name) {
             return true;
         }
-        if let Some(value) = instance.properties.get(&rbx_dom_weak::ustr(name)) {
+        if let Some((id, value)) = id.and_then(|id| Some((id, tree.value(id, name)?))) {
             if matches!(name, "Attributes" | "AttributesSerialize") || matches!(value, Variant::Attributes(_)) {
                 if !options.decode_attributes && wanted.is_none() {
                     return false;
                 }
-                let output = attributes::read(dom, value, options, &mut attribute_info);
+                let output = attributes::read(&value, options, &mut attribute_info);
                 if attribute_info.get("attribute_next_offset").is_some_and(Value::is_number) {
                     next_offset = Some(options.offset + options.max_chars);
                 }
                 properties.insert(name.to_string(), output);
                 return true;
             }
-            if let Some(text) = text_of(value) {
+            if let Some(text) = text_of(&value) {
                 let (slice, page) = options.page(text);
                 if let Some(page) = page {
                     if page["truncated"] == true {
@@ -455,11 +492,11 @@ fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, Str
                 properties.insert(name.into(), slice);
                 return true;
             }
-            let kind = match descriptor(instance.class.as_str(), name).map(|descriptor| &descriptor.data_type) {
+            let kind = match descriptor(tree.class(id), name).map(|descriptor| &descriptor.data_type) {
                 Some(DataType::Enum(kind)) => Some(*kind),
                 _ => None,
             };
-            properties.insert(name.to_string(), render(dom, value, kind));
+            properties.insert(name.to_string(), render(&value, kind, &|known| target(tree, id, name, known)));
             true
         } else {
             false
@@ -474,7 +511,7 @@ fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, Str
                 if select(name) {
                     continue;
                 }
-                match stored_name(instance, name) {
+                match id.and_then(|id| stored_name(tree, id, name)) {
                     Some(stored) if select(stored) => {
                         stored_as.insert(name.to_owned(), json!(stored));
                     }
@@ -483,19 +520,19 @@ fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, Str
             }
         }
         None => {
-            for name in instance.properties.keys() {
-                select(name.as_str());
+            for name in id.map(|id| tree.stored(id)).into_iter().flatten() {
+                select(name);
             }
         }
     }
     let mut result = json!({
-        "path": path_of(dom, referent),
-        "name": instance.name,
-        "class": instance.class.as_str(),
-        "children": instance.children().len(),
+        "path": path_of(tree, id),
+        "name": id.map_or("DataModel", |id| tree.name(id)),
+        "class": class_of(tree, id),
+        "children": children_of(tree, id).len(),
         "properties": properties,
     });
-    if let Some(Variant::String(source)) = instance.properties.get(&rbx_dom_weak::ustr("Source")) {
+    if let Some(Variant::String(source)) = id.and_then(|id| tree.value(id, "Source")) {
         result["source_length"] = pages.get("Source")
             .map(|page| page["total_chars"].clone())
             .unwrap_or_else(|| json!(source.chars().count()));
@@ -525,30 +562,59 @@ fn get(dom: &WeakDom, request: &Value, options: GetOptions) -> Result<Value, Str
     Ok(result)
 }
 
-fn export(dom: &WeakDom, request: &Value) -> Result<Value, String> {
+/// The instance and all below it, alone in a DOM that the writers take.
+fn copy(tree: &dyn Tree, top: Id) -> (WeakDom, Vec<Ref>) {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let ids: Vec<Id> = below(tree, &[top]).collect();
+    let mut refs: HashMap<Id, Ref> = ids.iter().map(|id| (*id, Ref::new())).collect();
+    for id in &ids {
+        let mut builder = InstanceBuilder::new(tree.class(*id)).with_referent(refs[id]).with_name(tree.name(*id));
+        for name in tree.stored(*id) {
+            let Some(mut value) = tree.value(*id, name) else { continue };
+            // one that leads out of the subtree keeps leading to an instance that is not there
+            let mut moved = || tree.reference(*id, name).map(|target| *refs.entry(target).or_insert_with(Ref::new));
+            match &value {
+                Variant::Ref(_) => value = Variant::Ref(moved().unwrap_or(Ref::none())),
+                Variant::Content(content) if matches!(content.value(), ContentType::Object(_)) => {
+                    value = moved().map_or(Content::none(), Content::from_referent).into();
+                }
+                _ => {}
+            }
+            builder.add_property(name, value);
+        }
+        let parent = tree.parent(*id).filter(|_| *id != top).map_or(root, |parent| refs[&parent]);
+        dom.insert(parent, builder);
+    }
+    (dom, ids.iter().map(|id| refs[id]).collect())
+}
+
+fn export(tree: &dyn Tree, request: &Value) -> Result<Value, String> {
     let path = get_str(request, "path").ok_or("export needs path")?;
     let out = get_str(request, "out").ok_or("export needs out")?;
-    let (referent, ambiguous) = resolve(dom, path)?;
-    if referent == dom.root_ref() {
-        return Err("export needs the path of an instance, not the file root".into());
-    }
+    let (id, ambiguous) = resolve(tree, path)?;
+    let id = id.ok_or("export needs the path of an instance, not the file root")?;
     let format = match format_of(out)? {
         Format::Binary if out.to_ascii_lowercase().ends_with(".rbxm") => Format::Binary,
         Format::Xml if out.to_ascii_lowercase().ends_with(".rbxmx") => Format::Xml,
         _ => return Err("out must end with .rbxm or .rbxmx".into()),
     };
+    let (dom, refs) = copy(tree, id);
+    if let Some(fault) = tree.fault() {
+        return Err(fault.into());
+    }
     let file = File::create(out).map_err(|e| format!("cannot create {out}: {e}"))?;
     let mut writer = BufWriter::new(file);
     match format {
-        Format::Binary => rbx_binary::to_writer(&mut writer, dom, &[referent]).map_err(|e| format!("cannot encode: {e}"))?,
-        Format::Xml => rbx_xml::to_writer_default(&mut writer, dom, &[referent]).map_err(|e| format!("cannot encode: {e}"))?,
+        Format::Binary => rbx_binary::to_writer(&mut writer, &dom, &refs[..1]).map_err(|e| format!("cannot encode: {e}"))?,
+        Format::Xml => rbx_xml::to_writer_default(&mut writer, &dom, &refs[..1]).map_err(|e| format!("cannot encode: {e}"))?,
     }
     writer.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
     let mut result = json!({
         "out": out,
-        "path": path_of(dom, referent),
-        "class": dom.get_by_ref(referent).unwrap().class.as_str(),
-        "instances": dom.descendants_of(referent).count(),
+        "path": path_of(tree, Some(id)),
+        "class": tree.class(id),
+        "instances": refs.len(),
     });
     if ambiguous {
         result["ambiguous"] = json!(true);
@@ -579,14 +645,17 @@ fn answer(request: &Value, cache: &mut Cache) -> Result<Value, String> {
     } else {
         None
     };
-    let dom = cache.dom(file)?;
+    let tree = cache.tree(file)?;
     let mut result = match action {
-        "tree" => tree(dom, request)?,
-        "find" => find(dom, request)?,
-        "scan" => scan::scan(dom, request, &scanning.unwrap())?,
-        "get" => get(dom, request, options.unwrap())?,
-        _ => export(dom, request)?,
+        "tree" => list(tree, request)?,
+        "find" => find(tree, request)?,
+        "scan" => scan::scan(tree, request, &scanning.unwrap())?,
+        "get" => get(tree, request, options.unwrap())?,
+        _ => export(tree, request)?,
     };
+    if let Some(fault) = tree.fault() {
+        return Err(fault.into());
+    }
     result["file"] = json!(file);
     result["action"] = json!(action);
     Ok(result)
@@ -695,10 +764,10 @@ mod tests {
 
     #[test]
     fn resolves_paths_with_duplicates_and_dotted_names() {
-        let dom = sample();
+        let dom = Dom::new(sample());
         let (door, ambiguous) = resolve(&dom, "Workspace.Map.Door").unwrap();
         assert!(ambiguous);
-        assert!(dom.get_by_ref(door).unwrap().properties.contains_key(&rbx_dom_weak::ustr("Size")));
+        assert!(dom.value(door.unwrap(), "Size").is_some());
         let (inner, ambiguous) = resolve(&dom, "Workspace.Map.My.Dotted.Inner").unwrap();
         assert!(!ambiguous);
         assert_eq!(path_of(&dom, inner), "Workspace.Map.My.Dotted.Inner");
@@ -815,6 +884,7 @@ mod tests {
                 .with_property("Second", "βçde")
                 .with_property("Source", "hidden"),
         ));
+        let dom = Dom::new(dom);
         let first = inspect(&dom, json!({"offset":1,"max_chars":2,"decode_attributes":true}));
         assert_eq!(first["properties"], json!({"First":"ab","Second":"çd"}));
         assert_eq!(first["truncated"], json!({"Second":4}));
@@ -852,10 +922,10 @@ mod tests {
         ))
     }
 
-    fn inspect(dom: &WeakDom, args: Value) -> Value {
+    fn inspect(tree: &dyn Tree, args: Value) -> Value {
         let mut request = json!({"path":"Test","action":"get"});
         request.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
-        get(dom, &request, GetOptions::parse(&request).unwrap()).unwrap()
+        get(tree, &request, GetOptions::parse(&request).unwrap()).unwrap()
     }
 
     #[test]
@@ -873,13 +943,19 @@ mod tests {
         rbx_binary::to_writer(&mut binary, &dom, dom.root().children()).unwrap();
         let mut xml = Vec::new();
         rbx_xml::to_writer_default(&mut xml, &dom, dom.root().children()).unwrap();
-        for saved in [rbx_binary::from_reader(binary.as_slice()).unwrap(), rbx_xml::from_reader_default(xml.as_slice()).unwrap()] {
-            assert!(inspect(&saved, json!({}))["properties"].get("Attributes").is_none());
-            let skipped = inspect(&saved, json!({"properties":["Name"],"decode_attributes":true}));
+        let saved: [Box<dyn Tree>; 3] = [
+            Box::new(Dom::new(rbx_binary::from_reader(binary.as_slice()).unwrap())),
+            Box::new(Dom::new(rbx_xml::from_reader_default(xml.as_slice()).unwrap())),
+            Box::new(Place::open(binary).unwrap()),
+        ];
+        for saved in saved {
+            let saved = saved.as_ref();
+            assert!(inspect(saved, json!({}))["properties"].get("Attributes").is_none());
+            let skipped = inspect(saved, json!({"properties":["Name"],"decode_attributes":true}));
             assert_eq!(skipped["attribute_status"], "not_selected");
-            let raw = inspect(&saved, json!({"properties":["Attributes"]}));
+            let raw = inspect(saved, json!({"properties":["Attributes"]}));
             assert_eq!(raw["properties"]["Attributes"]["Label"], "<8 bytes>");
-            let first = inspect(&saved, json!({"properties":["AttributesSerialize"],"decode_attributes":true,"max_chars":2}));
+            let first = inspect(saved, json!({"properties":["AttributesSerialize"],"decode_attributes":true,"max_chars":2}));
             assert_eq!(first["stored_as"]["AttributesSerialize"], "Attributes");
             assert_eq!(first["attribute_status"], "ok");
             let values = &first["properties"]["Attributes"];
@@ -890,7 +966,7 @@ mod tests {
             assert_eq!(values["Colors"]["value"]["keypoints"][1]["color"], json!([0.0,1.0,0.0]));
             assert_eq!(first["attribute_pages"]["Label"]["total_chars"], 4);
             assert_eq!(first["next_offset"], 2);
-            let last = inspect(&saved, json!({"decode_attributes":true,"offset":first["next_offset"]}));
+            let last = inspect(saved, json!({"decode_attributes":true,"offset":first["next_offset"]}));
             assert_eq!(last["properties"]["Attributes"]["Label"]["value"], "bc");
             assert_eq!(last.get("next_offset"), Some(&Value::Null));
         }
@@ -904,7 +980,7 @@ mod tests {
                 <Properties><string name="Name">Test</string>
                 <BinaryString name="AttributesSerialize">{blob}</BinaryString></Properties>
                 </Item></roblox>"#);
-            let dom = rbx_xml::from_str_default(&xml).unwrap();
+            let dom = Dom::new(rbx_xml::from_str_default(&xml).unwrap());
             let result = inspect(&dom, json!({"decode_attributes":true}));
             assert_eq!(result["attribute_status"], "invalid_or_unsupported");
             assert_eq!(result["properties"].get("Attributes"), Some(&Value::Null));
@@ -912,7 +988,7 @@ mod tests {
         }
         let attrs = Attributes::new().with("Reference", Ref::none()).with("Broken", BinaryString::from(vec![255]))
             .with("InvalidNumber", f64::NAN).with("Valid", true);
-        let result = inspect(&attribute_dom(attrs), json!({"decode_attributes":true}));
+        let result = inspect(&Dom::new(attribute_dom(attrs)), json!({"decode_attributes":true}));
         assert_eq!(result["attribute_status"], "partial");
         let entries = &result["properties"]["Attributes"];
         assert_eq!(entries["Reference"]["error"], "unsupported_type");
@@ -933,13 +1009,13 @@ mod tests {
             Attributes::new().with("a".repeat(257), true),
             Attributes::new().with("A", "🧭".repeat(9000)),
         ] {
-            let reply = inspect(&attribute_dom(attrs), json!({"decode_attributes":true,"max_chars":16000}));
+            let reply = inspect(&Dom::new(attribute_dom(attrs)), json!({"decode_attributes":true,"max_chars":16000}));
             assert_eq!(reply["attribute_status"], "limit_exceeded");
             assert_eq!(reply["properties"]["Attributes"], Value::Null);
         }
         let points = vec![ColorSequenceKeypoint::new(0., Color3::new(1., 0., 0.)); 65];
         let attrs = Attributes::new().with("Long", "a".repeat(1_048_577)).with("Seq", ColorSequence { keypoints:points });
-        let result = inspect(&attribute_dom(attrs), json!({"decode_attributes":true}));
+        let result = inspect(&Dom::new(attribute_dom(attrs)), json!({"decode_attributes":true}));
         assert_eq!(result["attribute_status"], "partial");
         for name in ["Long", "Seq"] {
             assert_eq!(result["properties"]["Attributes"][name]["error"], "limit_exceeded");
@@ -958,6 +1034,84 @@ mod tests {
         run(&json!({"file": file, "action": "export", "path": "Workspace.Map", "out": xml_out})).unwrap();
         let reread = run(&json!({"file": xml_out, "action": "find", "class": "Script"})).unwrap();
         assert_eq!(reread["matches"][0]["path"], json!("Map.Logic"));
+    }
+
+    #[test]
+    fn an_export_is_the_one_that_the_whole_decoded_file_gives() {
+        let (door, frame) = (Ref::new(), Ref::new());
+        let weld = |name: &str, to: Ref| {
+            InstanceBuilder::new("WeldConstraint").with_name(name).with_property("Part0", to).with_property("Part1", frame)
+        };
+        let map = InstanceBuilder::new("Model").with_name("Map").with_property("PrimaryPart", door).with_children([
+            InstanceBuilder::new("Part").with_name("Door").with_referent(door).with_property("Transparency", 0.5f32),
+            weld("In", door), weld("Out", frame),
+        ]);
+        let outside = InstanceBuilder::new("Part").with_name("Frame").with_referent(frame);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([outside, map]));
+        let path = temp("export-refs.rbxl");
+        rbx_binary::to_writer(File::create(&path).unwrap(), &dom, dom.root().children()).unwrap();
+        let whole = rbx_binary::from_reader(File::open(&path).unwrap()).unwrap();
+        let top = &whole.root().children()[1..];
+        let (mut binary, mut xml) = (Vec::new(), Vec::new());
+        rbx_binary::to_writer(&mut binary, &whole, top).unwrap();
+        rbx_xml::to_writer_default(&mut xml, &whole, top).unwrap();
+        for (name, expected) in [("refs.rbxm", binary), ("refs.rbxmx", xml)] {
+            let out = temp(name);
+            let done = run(&json!({"file": path, "action": "export", "path": "Map", "out": out})).unwrap();
+            assert_eq!(done["instances"], 4);
+            assert!(std::fs::read(&out).unwrap() == expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_only_rbx_binary_takes_is_still_answered() {
+        let path = written("orphan.rbxl");
+        let bytes = std::fs::read(&path).unwrap();
+        // the last block before END lists the parents; one instance less in it is an orphan
+        let at = bytes.windows(4).rposition(|name| name == b"PRNT").unwrap();
+        let dom = sample();
+        let count = dom.descendants().count() as u32 - 1;
+        let mut parents = vec![0u8];
+        parents.extend((count - 1).to_le_bytes());
+        // 0, 1, 2... below nothing
+        for first in [0u8, 1] {
+            let row = |id: u32| if id == 0 { first } else if first == 0 { 2 } else { 0 };
+            parents.extend(std::iter::repeat_n(0, 3 * (count as usize - 1)));
+            parents.extend((0..count - 1).map(row));
+        }
+        let mut changed = bytes[..at].to_vec();
+        changed.extend(b"PRNT\0\0\0\0");
+        changed.extend((parents.len() as u32).to_le_bytes());
+        changed.extend([0; 4]);
+        changed.extend(parents);
+        changed.extend(b"END\0\0\0\0\0\x09\0\0\0\0\0\0\0</roblox>");
+        std::fs::write(&path, changed).unwrap();
+        assert!(matches!(Place::open(std::fs::read(&path).unwrap()), Err(Refusal::Unusual)));
+        let all = run(&json!({"file": path, "action": "tree", "depth": 9})).unwrap();
+        assert_eq!(all["nodes"].as_array().unwrap().len(), count as usize - 1, "{all}");
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(run(&json!({"file": path, "action": "tree"})).unwrap_err().starts_with("cannot decode binary place or model"));
+    }
+
+    #[test]
+    fn a_property_that_cannot_be_decoded_spoils_only_the_answers_that_need_it() {
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("Part").with_name("Ball").with_property("Transparency", 0.5f32)
+                .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity())),
+        ));
+        let path = temp("rotation.rbxl");
+        rbx_binary::Serializer::new().compression_type(rbx_binary::CompressionType::None)
+            .serialize(File::create(&path).unwrap(), &dom, dom.root().children()).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(7).position(|name| name == b"CFrame\x10").unwrap() + 7;
+        // no rotation has this number
+        bytes[at] = 1;
+        std::fs::write(&path, bytes).unwrap();
+        let mut cache = Cache::default();
+        let mut ask = |properties: Value| answer(&json!({"file": path, "action": "get", "path": "Ball", "properties": properties}), &mut cache);
+        assert_eq!(ask(json!(["Transparency"])).unwrap()["properties"]["Transparency"], 0.5);
+        assert!(ask(json!(["CFrame"])).unwrap_err().starts_with("cannot decode binary place or model"));
+        assert_eq!(ask(json!(["Transparency"])).unwrap()["properties"]["Transparency"], 0.5);
     }
 
     fn settings(name: &str, hour: &str) -> String {
