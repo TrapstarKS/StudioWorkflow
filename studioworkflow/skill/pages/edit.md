@@ -1,6 +1,6 @@
 # Edit scripts and prove delivery
 
-The usual way is in the skill: edit, one `wait_synced`, stop. This page is for the rest.
+The usual way is in the skill: edit, one `finish`, stop. This page is for the rest.
 
 ## Before an edit
 

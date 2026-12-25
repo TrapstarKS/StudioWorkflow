@@ -555,7 +555,7 @@ After the last edit of a script task call `finish` once with every changed file 
 
 | `verdict` | Meaning |
 | --- | --- |
-| `in_place` | The files compile and the place was seen holding their text. `syntax: "not_checked"` says that `luau_check` is missing. |
+| `in_place` | The files compile and the place was seen holding their text. `syntax: "not_checked"` says that nothing compiled them and `syntax_note` why: with `save`, nothing is then saved. |
 | `syntax_error` | `errors` has the file, line and message. The bridge sends what is saved, so the place can already hold that text. |
 | `pending` | An edit is on its way, the place is in Play, the index was busy or a file changed during the check. Call it again, after Play in that case. |
 | `offline` | No editor observes the place. |
@@ -568,10 +568,11 @@ Without `paths` it covers the whole place: every file is compiled and compared, 
 | `verdict` with `save` | Meaning |
 | --- | --- |
 | `saved` | The save has a receipt and `version` holds the files. `saved_files` counts the ones compared. |
-| `content_saved` | `version` holds the files, but nothing proves that this call saved it or that it has the latest instance edits. |
+| `content_saved` | `version` holds the files, but nothing proves that this call saved it or that it has the latest instance edits. After a Team Create save without a receipt, `studio` action `resolve_save` still has to settle it: until then the next save is refused. |
 | `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or could not be compared with it. `files` or `note` says which and why, and `not_proven` counts them. |
+| `saved_newer_text` | A file changed during the save, so the version can hold a text that nobody compiled. Do what `next` says, then call `finish` again with the same paths, without `save`. |
 | `not_saved` | This call saved nothing. `next` says why. |
-| `save_unknown` | The answer was lost, now or in an earlier save that holds this one back, or another call is saving. Do not save again: `studio` action `saved` with the same `paths` compares them, and `next` names `resolve_save` when only that ends the block. |
+| `save_unknown` | The answer was lost, now or in an earlier save that holds this one back, or another call is saving. Do not save again, and do what `next` says: `studio` action `saved` with the same `paths` compares the files, and `next` names `resolve_save` when a Team Create save has to be settled before the next one. |
 
 A call answers within 50 seconds. A save that needs longer goes on and leaves a `job_id` for `studio` action `wait`. From a terminal, `finish --path FILE --path FILE [--save --confirm]` does the same, waits for the end and exits with 1 unless `ok` is true.
 
@@ -598,9 +599,7 @@ For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync
 - For pending files and a brief interruption, use `{"place":"demo","paths":["ReplicatedStorage/Inventory.luau"],"timeout":20,"offline_wait":5}` if the schema advertises `offline_wait`. It allows 0–120 seconds per offline gap (default 0), bounded by the overall timeout. Play can still end the wait early. Waiting never reconnects the observer or establishes persistence.
 - [Diagnose offline sync](workflow.md#recover-an-expired-heartbeat) before changing sessions. Read `next` at the top level of a workspace's `status` response for a stopped bridge, or `places[alias].next` for offline sync. These are suggestions. A `live` observer can have a stale heartbeat or a busy index. Allow the current transaction to finish and recheck status. A heartbeat gap alone never warrants a join. For a manual close, inspect [recovery](studio.md#after-a-manual-close) before any connection change.
 
-`verify_sync` (CLI `verify --place ALIAS`) only reads. It opens the files that changed since the index last read them, and compares the others by their recorded hash. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists.
-
-`verify_sync` (CLI `verify --place ALIAS`) only reads. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists. An empty list comes as its count alone. `full: true` returns [every list and note](#short-texts-and-short-answers).
+`verify_sync` (CLI `verify --place ALIAS`) only reads. It opens the files that changed since the index last read them and compares the others by their recorded hash. On Windows it opens every file while the bridge does not watch the folder. Check [inventory freshness and change states](workflow.md#what-the-evidence-proves). Compare the requested paths to the last observed place source using these lists. An empty list comes as its count alone. `full: true` returns [every list and note](#short-texts-and-short-answers).
 
 - Files that differ, with their sync state.
 - `line_endings_only`: files that hold the code of the place and differ only in CRLF against LF. They leave `in_sync` true, unless a later save of one would not be sent (its `sync` is `unbased`, `blocked` or `package`).

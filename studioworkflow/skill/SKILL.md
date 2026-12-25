@@ -14,31 +14,31 @@ description: Edit, hotfix, test or optimize Roblox game scripts in a StudioWorkf
 
 Follow the line of your task and stop at **Done**. Send independent calls in one message.
 
-1. **Edit scripts.** Make every edit under `Files/` with your file tools, then one `finish` with all the `paths`: it compiles, delivers and proves them. **Done:** `verdict: "in_place"`.
+1. **Edit scripts.** Make every edit under `Files/` with your file tools, then one `finish` with all the `paths`: it compiles, delivers and proves them. **Done:** `verdict: "in_place"`. If `syntax` is `not_checked`, say so.
 2. **New scripts.** Write all the new files, `check_syntax` on their `paths`, then one `apply` with `create: true` and the same `paths`. Only then edit the existing scripts that require them, and follow line 1 for those. **Done:** each new file is `created` with `confirmed: true`. A saved file alone never creates its script, and a deleted file never deletes one.
 3. **Interface or behavior.** One `play_test` with `source: "saved"`, or a `file`, and the changed files in `local_scripts`. Put every screen, check and camera angle in its `steps`. Pictures take one device per run: launch two runs together. List all that is wrong, fix it all, run once more, then line 1. **Done:** the last run shows it. If the code must not reach the place before the test, take `hold(action="checkout", path=PATH)` before the edit and deliver with `apply`.
 4. **Instances.** `find_instances` or `explorer` for the exact paths, then one `set_properties` or `create_instance` with all the changes in `edits`, and one `get_instance` with all the `paths`. `live_luau` only for what these cannot do. **Done:** the values are right and `delivery.status` is not `partial`.
 5. **Read a place or model.** `rbxl_query` with `action: "scan"` answers one question about the whole file in one call: every use of an asset, every value of a property. `action: "run"` runs a Luau script on the file, in place of Lune. `explorer`, `find_instances` and `get_instance` read the place in the observer, in Studio or closed.
-6. **Save.** Give the last `finish` `save: true, confirm: true`, or without scripts call `studio(action="save", place=ALIAS)` once. **Done:** `verdict` is `saved` or `content_saved`, or `state` is `saved` or `nothing_new` without `receipt_confirmed: false` or `read_only: true`. A save is not a publication.
+6. **Save.** Give the last `finish` `save: true, confirm: true`, or without scripts call `studio(action="save", place=ALIAS)` once. **Done:** `verdict` is `saved`, or `state` is `saved` or `nothing_new` without `receipt_confirmed: false` or `read_only: true`. `content_saved` proves only the scripts: do what `next` says. A save is not a publication.
 
 ## Do not do again
 
 - `verify_sync` or `check_syntax` around a `finish`. The first compares the whole place: use it when you do not know what differs.
-- `finish` file by file, or for files already delivered.
+- `finish` file by file, or for delivered files.
 - `play_test` when nothing changed since a good run. Wait inside the call, then by its `run_id`.
 - A call that was refused. The refusal names its reason, a code in brackets and `Next:`. It never justifies another account, another tool or a workaround.
-- Waiting for what comes by itself: `waiting_for_editor`, `blocked_by: "play"`, a background job. Report it as pending.
-- Opening Studio for what `play_test` shows. Open it, with permission, for terrain, plugins or a real network.
+- Waiting for what comes by itself: `waiting_for_editor`, an edit during Play, a background job. Report it as pending.
+- Opening Studio for what `play_test` shows. It is for terrain, plugins or a real network.
 
 | A file in `finish` is | Do |
 |---|---|
 | `waiting_for_editor` | Nobody has the place open. It goes by itself later |
-| `pending` with `blocked_by: "play"` | Leave Play running. It goes when Edit is back |
-| `offline` | Not delivered. The file is kept: do what `next` says |
+| `pending` | In Play, leave it running and report. Else `finish` again |
+| `pending`, `sync: "held"` | Your hold: `apply` sends it |
+| `offline` | Not delivered, file kept: do what `next` says |
 | `local_only` | A new file: line 2 |
 | `blocked`, `unbased`, `place_ahead` | Read `detail` and `next`. Settle it with `hold`, never by force |
-| `continues` | Call it again with the same paths |
-| `uncertain` | It was sent and the answer is unknown. Compare the script in the place |
+| `uncertain` | Sent, answer unknown. Compare the script in the place |
 
 ## Rules that hold everywhere
 
@@ -70,4 +70,4 @@ The lines above need no page. Open one, beside this file or with `help`, for its
 
 `help` has the whole text of a tool.
 
-At the end say what was delivered, tested and saved, what is pending, and what could not be checked.
+At the end say what was delivered, tested and saved, what is pending, and what was not checked.
