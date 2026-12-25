@@ -35,7 +35,7 @@ local function isScript(instance)
     return instance:IsA("LuaSourceContainer")
 end
 
--- Same-named siblings read Name~1, Name~2, as in the observer API.
+-- Same-named siblings read Name~1, Name~2, as in the observer API. A name that ends like that itself reads Name~2~1.
 local function segmentOf(instance, parent)
     local known = segments[parent]
     if not known then
@@ -49,7 +49,7 @@ local function segmentOf(instance, parent)
             end
         end
         for child, entry in ordinals do
-            known[child] = if counts[entry[1]] > 1 then `{entry[1]}~{entry[2]}` else entry[1]
+            known[child] = if counts[entry[1]] > 1 or entry[1]:match("~%d+$") then `{entry[1]}~{entry[2]}` else entry[1]
         end
         segments[parent] = known
     end

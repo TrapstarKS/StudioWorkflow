@@ -465,6 +465,13 @@ class StudioBatchTests(RouteCase):
         self.assertEqual([result.get("unverified_properties") for result in answer["results"]],
                          [["Slope"], None, None, None])
 
+    def test_a_name_that_ends_like_a_sibling_number_has_its_own_path(self):
+        self.TREE = {"Workspace": [{"name": name, "class": "Part"} for name in ("Door", "Door", "Door~2")]}
+        paths = [match["path"] for match in self.call("find_instances", name="Door")["results"]]
+        self.assertEqual(paths, ["Workspace.Door~1", "Workspace.Door~2", "Workspace.Door~2~1"])
+        self.call("set_properties", path=paths[2], properties={"Anchored": True})
+        self.assertEqual([part["anchored"] for part in self.after["tree"]["Workspace"]], [False, False, True])
+
     def test_a_long_id_reads_whole(self):
         self.TREE = {"Workspace": [{"name": "Rig", "class": "Humanoid"}]}
         answer = self.call("get_instance", path="Workspace.Rig", properties=["LongId", "Slope"])
