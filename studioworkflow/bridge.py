@@ -4190,7 +4190,9 @@ def make_server(workspace: Workspace, wake=None):
             workers.submit(functools.partial(self.process_request_thread, request, client_address))
 
         def handle_error(self, request, client_address):
-            report_failure("request", sys.exc_info()[1])
+            error = sys.exc_info()[1]
+            if not isinstance(error, ConnectionError):  # the client left before its request ended
+                report_failure("request", error)
 
     class IPv6Loopback(Loopback):
         address_family = socket.AF_INET6

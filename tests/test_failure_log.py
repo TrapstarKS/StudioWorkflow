@@ -154,9 +154,10 @@ class Requests(unittest.TestCase):
 
     def test_a_client_that_left_is_no_failure(self):
         for error in (ConnectionAbortedError(10053, "aborted"), BrokenPipeError(32, "broken")):
-            with patch.object(bridge.BaseHTTPRequestHandler, "end_headers", side_effect=error):
-                with self.assertRaises((URLError, ConnectionError, OSError)):
-                    self.get("/health?status=0")
+            for step in ("parse_request", "end_headers"):
+                with patch.object(bridge.BaseHTTPRequestHandler, step, side_effect=error):
+                    with self.assertRaises((URLError, ConnectionError, OSError)):
+                        self.get("/health?status=0")
         self.assertTrue(self.get("/health?status=0")["ok"])
         self.assertEqual(self.output.getvalue(), "")
 
