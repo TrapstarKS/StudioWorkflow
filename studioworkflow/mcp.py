@@ -5867,7 +5867,7 @@ def handle(game, message):
         if name not in TOOLS and name not in mcp_tools.SHORT:
             raise LookupError(f"Unknown tool {name}")
         try:
-            name, arguments = mcp_tools.resolve(name, arguments)
+            name, arguments = mcp_tools.chosen(TOOLS, name, arguments)
             value = (tool_help(game, arguments) if name == "help" else
                      mcp_brief.shorten(name, arguments, call_tool(game, name, arguments)))
             if isinstance(value, studio_session.Capture):

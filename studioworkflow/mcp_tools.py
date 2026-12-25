@@ -135,6 +135,24 @@ def resolve(name, arguments):
     return tool, {**{key: value for key, value in arguments.items() if key not in dropped}, **fixed}
 
 
+def chosen(tools, name, arguments):
+    """resolve for a call about to run. The list shows the fields of every action together, so one that this action
+    does not take is refused: ignored, a save or a path asked for would read as done."""
+    tool, sent = resolve(name, arguments)
+    if sent is arguments:
+        return tool, sent
+    actions = SHORT[name][2]
+    owners = {field: [action for action, (other, fixed) in actions.items()
+                      if field in tools[other][2] and field not in fixed]
+              for field, value in sent.items() if value and field != "confirm" and field not in tools[tool][2]}
+    unused = {field: taken for field, taken in owners.items() if taken}
+    if unused:
+        told = ". ".join(f"{field} goes with action={', '.join(taken[:6])}" for field, taken in unused.items())
+        raise ValueError(f"{name} action={arguments.get('action', SHORT[name][1])} takes no {', '.join(unused)}. "
+                         f"Nothing was run. {told}")
+    return tool, sent
+
+
 def canonical(message):
     """The request in the older names, which every rule about order and retries knows. A bad one stays as it is and
     the call itself says what is wrong."""
@@ -155,13 +173,16 @@ def is_help(message):
 
 def compact(schema):
     kept = {key: schema[key] for key in ("type", "enum", "const") if key in schema}
+    if "type" not in kept and all("type" in one for one in schema.get("oneOf", [{}])):
+        kept["type"] = [one["type"] for one in schema["oneOf"]]
     if isinstance(schema.get("items"), dict) and schema["items"].get("type"):
         kept["items"] = {"type": schema["items"]["type"]}
     return kept
 
 
 def fields(tools, name):
-    """The fields of every action together, without their texts. One that differs between actions keeps its type."""
+    """The fields of every action together, without their texts. One that differs between actions keeps its types: a
+    client sends text for a field without any."""
     _, _, actions = SHORT[name]
     merged = {}
     for tool, fixed in list(actions.values()) or [(name, {})]:
@@ -170,8 +191,11 @@ def fields(tools, name):
                 continue
             one = compact(schema)
             if merged.setdefault(field, one) != one:
-                alike = one.get("type") and one["type"] == merged[field].get("type")
-                merged[field] = {"type": one["type"]} if alike else {}
+                both = [merged[field].get("type"), one.get("type")]
+                types = sorted({name for kind in both for name in (kind if isinstance(kind, list) else [kind]) if name})
+                if "number" in types and "integer" in types:
+                    types.remove("integer")
+                merged[field] = {"type": types[0] if len(types) == 1 else types} if all(both) else {}
     if actions:
         merged = {"action": {"type": "string", "enum": list(actions)}, **merged}
     return merged
@@ -197,6 +221,8 @@ def help_text(tools, arguments):
     if topic is not None and not isinstance(topic, str):
         raise ValueError("topic must be text")
     topic = (topic or "").strip()
+    if topic.startswith("mcp__"):
+        topic = topic.rpartition("__")[2]  # the name with the prefix the client shows
     guides = {f"pages/{page.stem}": page for page in sorted(PAGES.glob("*.md"))}
     older = {}
     for name, (_, _, actions) in SHORT.items():
