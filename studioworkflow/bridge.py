@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import base64
 import binascii
 import bisect
@@ -109,6 +109,29 @@ class IndexBusy(sqlite3.OperationalError):
 def index_busy(error):
     code = getattr(error, "sqlite_errorcode", 0) or 0
     return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(error) == "database is locked"
+
+
+FAILURE_PHASES = ("serve", "maintenance", "checkpoint", "request")
+
+
+def report_failure(phase, error):
+    """One line for serve.log about an error of the bridge. The supervisor lets only this shape through, so it has no
+    message: that can hold a path, a source or a key."""
+    package = Path(__file__).parent
+    file, line, trace = "bridge.py", 0, error.__traceback__
+    while trace is not None:
+        module = Path(trace.tb_frame.f_code.co_filename)
+        if module.parent == package:
+            file, line = module.name, trace.tb_lineno
+        trace = trace.tb_next
+    codes = (getattr(error, name, None) for name in ("sqlite_errorname", "winerror", "errno"))
+    failure = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "phase": phase, "file": file, "line": line,
+               "type": type(error).__name__, "code": next((code for code in codes if code), None)}
+    with suppress(OSError, ValueError, AttributeError):  # nobody reads it, or there is no output
+        if sys.stderr.isatty():
+            sys.stderr.write(f"{phase}: {error}\n")
+        sys.stderr.write(json.dumps({"failure": failure}) + "\n")  # one write: other threads report too
+        sys.stderr.flush()
 
 
 def closed_marker(state, place):
@@ -4139,6 +4162,9 @@ def make_server(workspace: Workspace, wake=None):
         def process_request(self, request, client_address):
             workers.submit(functools.partial(self.process_request_thread, request, client_address))
 
+        def handle_error(self, request, client_address):
+            report_failure("request", sys.exc_info()[1])
+
     class IPv6Loopback(Loopback):
         address_family = socket.AF_INET6
 
@@ -4217,7 +4243,7 @@ def make_server(workspace: Workspace, wake=None):
                 self.end_headers()
                 self.wfile.write(data)
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:  # the client left before its answer
                 return False
 
         def authenticated(self):
@@ -4253,6 +4279,7 @@ def make_server(workspace: Workspace, wake=None):
                 except ValueError as error:
                     self.respond(400, {"error": str(error)})
                 except (OSError, sqlite3.Error) as error:
+                    report_failure("request", error)
                     self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
             else:
                 self.respond(404, {"error": "Not found"})
@@ -4306,6 +4333,7 @@ def make_server(workspace: Workspace, wake=None):
                 except (ValueError, KeyError, TypeError, AttributeError) as error:
                     self.respond(400, {"error": str(error)})
                 except (OSError, sqlite3.Error) as error:
+                    report_failure("request", error)
                     self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
                 return
             # A heartbeat brings nothing to scan for, except the first one after a time without Studio.
@@ -4333,6 +4361,7 @@ def make_server(workspace: Workspace, wake=None):
             except (ValueError, KeyError, TypeError) as error:
                 self.respond(409, {"error": str(error)})
             except Exception as error:
+                report_failure("request", error)
                 self.respond(500, {"error": type(error).__name__ + ": " + str(error)})
 
         def log_message(self, *args):
@@ -4425,7 +4454,7 @@ class _Checkpoints:
             try:
                 self.workspace.checkpoint(place, self.known.setdefault(place, {}))
             except Exception as error:
-                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+                report_failure("checkpoint", error)
 
 
 class _RecoverySchedule:
@@ -4489,7 +4518,7 @@ def serve(workspace: Workspace):
         try:
             fingerprints = workspace.known_fingerprints()
         except (OSError, sqlite3.Error) as error:
-            print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+            report_failure("maintenance", error)
         saves = SaveClock(workspace)
         checkpoints = _Checkpoints(workspace)
         next_scan = earliest_scan = 0
@@ -4529,7 +4558,7 @@ def serve(workspace: Workspace):
                                                    (time.time() - workspace.config["heartbeat_timeout_seconds"],)).fetchone())
                 workspace.scans_live = live
             except Exception as error:
-                print("Maintenance: " + str(error), file=sys.stderr, flush=True)
+                report_failure("maintenance", error)
             if not live:
                 scope.forget()  # full scan as soon as Studio reconnects
             now = time.monotonic()

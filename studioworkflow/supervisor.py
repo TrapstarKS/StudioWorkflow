@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
 import errno
@@ -21,7 +22,7 @@ import threading
 import time
 
 from . import __version__
-from .bridge import atomic_write, index_busy, is_link, lock_file
+from .bridge import FAILURE_PHASES, atomic_write, index_busy, is_link, lock_file
 from .bridge_ports import bind_failure
 from .installation import module_environment
 
@@ -246,8 +247,23 @@ def _stop_child(child, log):
             raise RuntimeError(f"Bridge exit unconfirmed ({error})") from error
 
 
+_PRIVATE = re.compile(rb"(?i)key|token|cookie|auth|session|password|secret|security|bearer|credential")
+_FAILURE = re.compile(rb'''\{"failure": \{"at": "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", "phase": "(?:%s)",'''
+                      rb''' "file": "([a-z_]{1,40}\.py)", "line": \d{1,6}, "type": "([A-Za-z_]{1,48})",'''
+                      rb''' "code": (?:null|\d{1,10}|"SQLITE_[A-Z_]{1,40}")\}\}''' % "|".join(FAILURE_PHASES).encode())
+
+
+def _failure(line):
+    """Whether this is a line of bridge.report_failure: fixed fields, a file of this package and the name of an error."""
+    match = _FAILURE.fullmatch(line)
+    return bool(match) and Path(__file__).with_name(match[1].decode()).is_file() and (
+        not _PRIVATE.search(match[2]) or hasattr(builtins, match[2].decode()))  # KeyError names no key
+
+
 def _diagnostic(line):
-    if re.search(rb"(?i)key|token|cookie|auth|session|password|secret|security|bearer|credential", line):
+    if _failure(line):
+        return line + b"\n"
+    if _PRIVATE.search(line):
         return b"[redacted]\n"
     if re.fullmatch(rb"(?i)(?:bridge|server|observer|supervisor|startup|shutdown|short) "
                     rb"(?:diagnostic|log|output|started|stopped|failed|online|offline)", line):
@@ -458,7 +474,7 @@ def end_with_supervisor():
 
 
 def _serve_fallback(root):
-    from .bridge import Workspace, serve
+    from .bridge import Workspace, report_failure, serve
     end_with_supervisor()
 
     class FallbackWorkspace(Workspace):
@@ -469,11 +485,12 @@ def _serve_fallback(root):
                 info["core_runtime"] = status
             return result
 
-    workspace = FallbackWorkspace(Path(root))
     try:
-        serve(workspace)
-    finally:
-        workspace.close()
+        with closing(FallbackWorkspace(Path(root))) as workspace:
+            serve(workspace)
+    except Exception as error:
+        report_failure("serve", error)
+        raise
 
 
 def _private_dir():
