@@ -150,7 +150,7 @@ To build `tc/` with a local engine checkout, keep a Cargo configuration outside 
 3. It installs that wheel for Python 3.11 and 3.14, compares it with the checkout and runs the whole suite on each with the built executables. The suites of a public executable may not skip. On Windows it downloads the pinned official Python and Lune builds it does not find.
 4. It writes `build/ci/results/<commit>.json` with the steps, counts, skips and the SHA-256 of every file it built.
 
-A stopped or failed run continues where it was: run the command again. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
+A stopped or failed run continues where it was: run the command again. A suite that failed repeats only the tests that failed or skipped, if the wheel, the executables and the interpreter are the same, and `retried` in the result names the ones that failed. After a crash or a test without an outcome the whole suite runs. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
 
 A pull request runs Linux only on GitHub, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
 

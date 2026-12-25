@@ -277,7 +277,7 @@ class Run:
         self.workers, self.folder, self.memory, self.repeat, self.stall = workers, folder, memory, repeat, stall
         self.events, self.children, self.started = queue.Queue(), [], 0
         self.results, self.listed, self.eager = {}, {}, {}
-        self.runs, self.failures = Counter(), []
+        self.runs, self.failures, self.crashes = Counter(), [], 0
 
     def spawn(self):
         self.children.append(Child(self.started, self.folder, self.events, self.stall))
@@ -359,6 +359,7 @@ class Run:
         code = child.process.wait()
         if not child.job:
             return
+        self.crashes += 1
         tests = child.job.get("tests", ())
         name = child.current or (tests[0] if tests else child.job["module"])  # a fixture runs before the first test
         self._finished(child, {"test": name, "outcome": "error", "seconds": 0, "extra": [], "entered": None,
@@ -466,6 +467,7 @@ def summary(args, run, elapsed):
     if args.report:
         args.report.write_text(json.dumps({
             "python": sys.version.split()[0], "seconds": round(elapsed, 1), "failures": sorted(set(run.failures)),
+            "crashes": run.crashes,
             "tests": {name: [result["outcome"], result["seconds"]] for name, result in sorted(run.results.items())},
             "skipped": dict(skipped)}, indent=1) + "\n", encoding="utf-8")
     total = sum(run.runs.values())

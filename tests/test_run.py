@@ -287,6 +287,7 @@ class RunTest(unittest.TestCase):
                          {"Crash.test_crash", "Fatal.test_one", "Fatal.test_two", "Broken.test_one", "Broken.test_two",
                           "unittest.loader._FailedTest.test_bad"})
         self.assertEqual(len(ran), 11)
+        self.assertEqual(json.loads((self.root / "report.json").read_text(encoding="utf-8"))["crashes"], 3)
         self.assertIn("ended with code 7", output)
         self.assertIn("nothing_with_this_name", output)
 
