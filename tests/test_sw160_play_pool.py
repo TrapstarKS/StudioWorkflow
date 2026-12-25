@@ -288,6 +288,20 @@ class PoolContracts(unittest.TestCase):
                 self.assertEqual(self.dispatch()[1]["worker_retired"], why)
                 self.assertFalse(play_pool._workers)
 
+    def test_a_slow_start_on_a_busy_computer_still_serves(self):
+        def answer(worker, job, payload, deadline):
+            if deadline - time.monotonic() < 5:
+                raise subprocess.TimeoutExpired("play_test", 0)
+            return {"serve": 2, "asset_auth": "studio"}
+
+        worker = play_pool._Worker(self.key(mode="play", asset_auth="studio"))
+        self.enterContext(mock.patch.object(play_pool, "_windows_slot", return_value=mock.Mock()))
+        with mock.patch.object(play_pool.subprocess, "Popen"), mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_process, "own_group"), mock.patch.object(play_pool._Worker, "exchange", answer):
+            self.assertTrue(worker.start(self.job, [str(self.binary)], self.env, time.monotonic() + 60))
+        self.assertFalse(play_pool._unsupported_studio)
+        worker.scratch.cleanup()
+
     def test_a_kept_process_that_ends_by_its_limits_says_which(self):
         def answer(worker, *_):
             return {"seq": worker.count, "retire": False, "result": {"ok": True}}

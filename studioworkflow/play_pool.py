@@ -31,6 +31,7 @@ EXIT_SECONDS = 1  # what a folder still held may add to the end of the server
 FOLDERS = "sw-play-worker-", "sw-guest-assets-"
 LEFTOVER_SECONDS = 24 * 60 * 60  # far past the longest life of a worker
 RETRY_SECONDS = 15
+HANDSHAKE_SECONDS = 8  # a busy computer can take over 2 s to start the binary, and a binary without --serve exits at once
 HANDSHAKE_BACKOFF = 10 * 60
 WHY = re.compile(r"[a-z ]{1,40}")
 
@@ -313,7 +314,7 @@ class _Worker:
             self.close_tree = play_process._windows_job(self.process, memory_limit=3 << 30)
         else:
             self.close_tree = play_process.own_group(self.process)
-        handshake = time.monotonic() + 2
+        handshake = time.monotonic() + HANDSHAKE_SECONDS
         try:
             reply = self.exchange(job, None, min(deadline, handshake))
         except subprocess.TimeoutExpired:
