@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-from studioworkflow import bridge, mcp, mcp_jobs, mcp_lanes, mcp_transport, studio_lifecycle, syntax
+from studioworkflow import bridge, finish, mcp, mcp_jobs, mcp_lanes, mcp_transport, studio_lifecycle, syntax
 
 import test_bridge_live as live
 from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
@@ -77,7 +77,7 @@ class InPlaceTests(FinishCase):
 
     def test_without_the_compiler_the_delivery_is_answered_and_says_so(self):
         result = self.finish(self.desk(syntax=RuntimeError("luau_check is not built")))
-        self.assertEqual((result["ok"], result["syntax"], result["syntax_error"]),
+        self.assertEqual((result["ok"], result["syntax"], result["syntax_note"]),
                          (True, "not_checked", "luau_check is not built"))
 
     def test_an_edit_on_its_way_is_pending_and_names_only_the_files_left(self):
@@ -189,6 +189,14 @@ class SaveTests(FinishCase):
         self.assertEqual((result["verdict"], result["version"]), ("saved", 12))
         self.assertEqual(game.commands.count("studio-saved"), 2)
 
+    def test_a_sync_that_does_not_end_is_answered_by_the_call_that_asked_for_the_save(self):
+        game = self.desk({"changes": [edited("A.luau", "modified")]})
+        call = mock.Mock(abandoned=False)
+        with mock.patch.object(mcp, "CALL_SECONDS", 5.05), mock.patch.object(mcp.Calls, "current", return_value=call):
+            result = self.save(game, timeout=600)
+        self.assertEqual((result.get("verdict"), result.get("save")), ("pending", "not_asked"))
+        self.assertNotIn("studio-save", game.commands)
+
     def test_a_cancelled_call_saves_nothing(self):
         game = self.desk()
         with mock.patch.object(mcp.Calls, "gave_up", return_value=True):
@@ -197,6 +205,7 @@ class SaveTests(FinishCase):
         self.assertNotIn("studio-save", game.commands)
 
     def test_a_save_longer_than_a_call_answers_its_handle_and_goes_on(self):
+        self.enterContext(mock.patch.object(finish, "SAVE_MARGIN", 0))
         game, release = self.desk(), threading.Event()
         original = game.cli
         game.cli = lambda command, *rest: (command == "studio-save" and release.wait(30), original(command, *rest))[1]

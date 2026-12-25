@@ -10,6 +10,7 @@ from . import mcp_jobs, observer_save
 from .change import CLOUD_VERSION_PROOF
 
 LISTED = 20
+SAVE_MARGIN = 5  # seconds that keep the verdict of a sync that did not end inside the call that asked for a save
 SAVED_PATHS = 32  # files that one read of a saved version compares
 IN_PLACE = ("in_sync", "applied")
 AGAIN = "The sync goes on by itself. Call finish again with the same paths."
@@ -51,7 +52,9 @@ def run(core, game, a):
 
 def finish(core, game, a, place, paths, saving):
     began = time.monotonic()
-    seconds = core.call_seconds(core.CALL_SECONDS if a.get("timeout") is None else float(a["timeout"]))
+    seconds = core.CALL_SECONDS if a.get("timeout") is None else float(a["timeout"])
+    if core.CALLS.current() is not None:
+        seconds = min(seconds, core.CALL_SECONDS - (SAVE_MARGIN if saving else 0))
     report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0)
     delivered = report.pop("delivered", paths)
     if saving:
@@ -81,7 +84,7 @@ def in_place(core, game, place, paths, deadline, offline_wait):
         return {**base, "verdict": "syntax_error", "errors": syntax.get("errors"),
                 "next": "Fix these lines and call finish again. A saved file is sent as it is, so the place can already "
                         "hold this text."}
-    unchecked = {} if syntax.get("ok") else {"syntax": "not_checked", "syntax_error": syntax.get("error")} if syntax else {}
+    unchecked = {} if syntax.get("ok") else {"syntax": "not_checked", "syntax_note": syntax.get("error")} if syntax else {}
     if paths:
         phase("waiting_for_sync")
         answer = core.tool_wait_synced(game, {"place": place, "paths": paths, "offline_wait": offline_wait,
