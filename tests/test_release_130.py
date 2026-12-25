@@ -92,7 +92,7 @@ class ReleaseContractTest(unittest.TestCase):
     def test_the_skill_has_a_short_core_and_every_page_is_linked_and_shipped(self):
         folder = ROOT / "studioworkflow/skill"
         core = (folder / "SKILL.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(core.encode("utf-8")), 8192)
+        self.assertLessEqual(len(core.encode("utf-8")), 7168)
         self.assertCountEqual([page.stem for page in (folder / "pages").iterdir()], SKILL_PAGES)
         links = r"\]\(([\w/]+\.md)?(?:#([\w-]+))?\)"
         self.assertCountEqual({name for name, _ in re.findall(links, core) if name},

@@ -1,23 +1,25 @@
 # Instances, Team Create observer, packages and cloud
 
-## Any state of the place
+## Reads and writes in any state
 
-`explorer`, `get_instance` and `find_instances` take the same call with the place in the observer, open in Studio or closed. Read `source` and `age_seconds` in every answer.
+- `observer` and `studio` in `source` are the place now. `saved_version` and `last_export` are a file: `age_seconds` says how old it is, and `live` why no editor answered. In a file a class matches its exact name, except bases such as `BasePart` and `GuiObject`, and a path with `~2` is refused.
+- `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place. Without an editor, in Play or during a handoff nothing is sent and the error says so: do not look for another way in.
+- Read `delivery.status`, not `ok`: `sent` left whole, `partial` names what did not, `failed` changed nothing. `session_ended` and the code `delivery_unknown` are unknown: read the instance back, never repeat it and never send it through another tool.
+- For several changes prefer one `live_luau` with `confirm: true` that returns the values read back, in code that can stop halfway without harm. An error in the middle keeps what already ran. `delete_instance` always needs `confirm: true`.
+- `read_only: true` runs on a scratch copy. Check `read_only: true` in the answer. On `scratch_confirmed: false` stop: the place may have changed.
+- `undo` takes back what this connection did in the observer. In Studio an edit is one undo step there. Nothing is saved until the place is.
+- A saved script file becomes a script with `apply` and `create: true`, not with `create_instance`: do not paste its source again.
 
-- `observer` and `studio` are the place now. `saved_version` and `last_export` are a file: newer edits are missing, `age_seconds` says how old it is (null when unknown), and `live` says why no editor answered. Never report a file's values as the current ones.
-- In a file a class matches its exact name, except for common bases such as `BasePart` and `GuiObject`. A path with `~2` is refused there.
-- `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place, the observer or the Studio window. With no editor, in Play or during a handoff nothing is sent and the error says so.
-- Code `delivery_unknown` means that all, part or none of the edit may be there. Read the instance back with `get_instance` or `explorer` first. Never repeat it, and never send it through another tool.
-- Read `delivery.status`, not `ok`: `sent` is a whole edit that left, `partial` names what did not, `failed` changed nothing, `session_ended` is unknown. Read the instance back before relying on it.
-- For saved script files use `apply` with `create: true`, not `create_instance`.
-- In Studio an edit is one undo step there, which the `undo` tool does not reach. It is not saved until the place is.
+## The observer
 
-## Observer, packages and cloud
+- `connect(place=ALIAS)` joins without Studio with the account signed in to it, and starts the bridge. It needs approval, reuses a live owner and sends the files that wait. `already_running` with `joining` or `reconnecting` goes on by itself.
+- A refusal keeps its reason until something changes: see [refused connect](recovery.md#refused-connect). Never use `take_over`, force a disconnect or open Studio to get the place back.
+- After Studio closes, the bridge joins again by itself once the end of Edit is proven, or after about 20 seconds without it. `auto_reconnect` in `status` gives `state` and `reason`. With `waiting_for_edit` it waits for an Edit inventory after a Play, and `unverified` keeps everything as it is.
+- `disconnect` releases the place. Ask first when others use it.
 
-- Joining is separate from saving. For a separately approved join only, `connect(place=ALIAS)` uses the signed-in Studio account. It can start the bridge, deliver pending edits and trigger Cargo for stale source. First rule out a concurrent owner, recovery or pending join. Check authentication, pending work, collaborators, `users` and leases. `read_only` configures a new observer only. A join may outlast a timeout. Inspect status before further action. Preserve uncertain leases. Release shared use normally with `disconnect` only when authorized. Never set `take_over`, force a disconnect or use `studio` open to recover.
-- **Manual close.** Keep a valid observer. Inspect `places[alias].auto_reconnect.state` and `reason` where supported. On `monitoring` with `waiting_for_edit`, automatic recovery is suspended. After Play the bridge must see a complete Edit inventory in a later epoch of the same session and live Studio process. Closing sooner prevents automatic rejoining.
-- **Verified handoff.** A fresh, accepted Edit unload and proven exit can allow an attempt in the same cycle. Without unload, require at least 20 seconds of observed absence and heartbeat expiry. Let the bridge handle verification and joining. On `unverified`, preserve leases and work locally. Respect `auto_reconnect: false`, read-only mode and separate managed close approvals. Never force a join.
-- Inspect with `explorer`, `find_instances` and `get_instance`. Prefer files for scripts. `live_luau` runs on the observer's local document. Mutations can replicate to collaborators even on error. `local_ok` covers that copy only. Check `delivery.status`, `warnings`, `not_replicated`, `server_confirmed` and `save_confirmed`. A read on this connection can lag or reflect only a local change. Verify remote and saved properties independently. Never replay uncertain batches.
-- `live_luau(read_only=true)` requests a scratch copy. Verify `read_only: true` in the reply. On `scratch_confirmed: false` or uncertainty stop and investigate possible live effects. Mutating `live_luau` requires `confirm: true`. CLI `live-luau` needs a connected observer and explicit intent (`--read-only` for scratch, `--confirm` for approved writes). `delete_instance` always requires `confirm: true`. `undo` depends on this connection. Never use live writes as diagnostics.
-- For packages edit only in `package_owner`. Offline package mode keeps edits local until package publication. `package-refresh` caches the published base through Studio. Preview `package-publish --place OWNER --package NAME` with `--offline` when appropriate. PackageLink updates are separate from place publication.
-- Require explicit authorization for each exact live action, target and cost, including cloud execution, data changes, bans, messaging, badge creation, publishing and restarts. `key-check` diagnoses scope and place access. Preview `studio-publish --place DEST --from SOURCE` and `servers-restart --place ALIAS` without confirmation. Publication uploads the **entire saved place**. Review the saved version and expected script differences. Cross-place confirmation requires `--only PATH ...` or an empty `--only` for none. Use `--confirm` or literal MCP `confirm: true` only after approval. Never use a real action as a test.
+## Packages and cloud
+
+- Edit a package only in its `package_owner`. In offline mode the edits stay local until the package is published. `package-refresh` keeps the published base through Studio. See `package-publish --place OWNER --package NAME` without confirmation first.
+- Cloud code, data stores, bans, messages, badges, products, publishing and restarts are live. Each needs approval for that target and cost, never as a test. Without confirmation the call is a preview.
+- `studio-publish --place DEST --from SOURCE` sends the **whole saved place**. Check the version and the script differences first. Between places it needs `--only PATH ...`, or an empty `--only` for none.
+- `key-check` tells what the key can do. Its denial is not a reason to try another key.
