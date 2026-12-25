@@ -3,6 +3,7 @@
 import difflib
 from pathlib import Path
 import re
+from urllib.parse import unquote
 
 
 SERVICES = ("Workspace", "Players", "Lighting", "MaterialService", "ReplicatedFirst", "ReplicatedStorage",
@@ -27,8 +28,16 @@ def normal(path):
     names = text.removeprefix("game/").removeprefix("game.").strip("/").split("/")
     if len(names) < 2 or names[0] not in SERVICES or not all(names):
         return text
-    names[-1] = _SCRIPT_FILE.sub("", names[-1]) or names[-1]
+    stem = _SCRIPT_FILE.sub("", names[-1])
+    if stem and stem != names[-1]:  # a file path holds the unsafe characters of a name percent-encoded
+        names = [unquote(name) for name in (*names[:-1], stem)]
     return names
+
+
+def script_file(path):
+    """The dotted path of the instance that a script file stands for, or None for any other path. The first of the
+    siblings with one name answers to it, which can be a folder, so an edit does not take the file for the instance."""
+    return dotted(path) if isinstance(normal(path), list) and _SCRIPT_FILE.search(str(path).strip()) else None
 
 
 def dotted(path):

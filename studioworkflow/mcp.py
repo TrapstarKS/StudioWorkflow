@@ -2862,6 +2862,10 @@ def read_instances(game, a, operation, **fields):
 
 def edit_instances(game, a, operation, **fields):
     place = game.place(a.get("place"))
+    for path in (fields.get("path"), fields.get("parent")):
+        if instance := isinstance(path, str) and instance_paths.script_file(path):
+            raise ToolError(f"{path} is a script file. An edit names the instance: {instance}. A folder beside the script "
+                            f"can have the same name, so check its class with get_instance first. {mcp_route.NOT_SENT}")
     with explained_paths(game, place) if operation != "run" else contextlib.nullcontext():
         return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields))
 
@@ -5102,7 +5106,7 @@ S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"
 PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
 CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
 PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name). A "
-                          "script file path, ReplicatedStorage/Shared/Config.luau, names its instance"}}
+                          "read also takes a script file path, ReplicatedStorage/Shared/Config.luau"}}
 FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
     "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,

@@ -15,6 +15,8 @@ class PathForms(unittest.TestCase):
                 ("ReplicatedStorage/Shared/Config.luau", ["ReplicatedStorage", "Shared", "Config"]),
                 ("ServerScriptService/Main.server.luau", ["ServerScriptService", "Main"]),
                 ("StarterPlayer/StarterPlayerScripts/Run.legacy.luau", ["StarterPlayer", "StarterPlayerScripts", "Run"]),
+                ("ReplicatedStorage/Tiers %28new%29/v1%2E2.luau", ["ReplicatedStorage", "Tiers (new)", "v1.2"]),
+                ("ReplicatedStorage/100%25/Door", ["ReplicatedStorage", "100%25", "Door"]),
                 ("game/Workspace/v1.2/Door", ["Workspace", "v1.2", "Door"]),
                 ("workspace/Map", ["Workspace", "Map"]),
                 ("workspace.Map.Door", "Workspace.Map.Door"),
@@ -67,6 +69,19 @@ class LiveTools(unittest.TestCase):
         mcp.tool_set_properties(self.game, {"path": "Workspace.A", "properties": {"Parent": "ReplicatedStorage/Shared",
                                                                                 "Name": "a/b"}})
         self.assertEqual(self.game.live.call_args.kwargs["properties"], {"Parent": names, "Name": "a/b"})
+
+    def test_an_edit_does_not_take_a_script_file_for_its_instance(self):
+        self.game.live.return_value = {"ok": True}
+        file = "ReplicatedStorage/Shared/Config.luau"
+        for tool, arguments in ((mcp.tool_delete_instance, {"path": file, "confirm": True}),
+                                (mcp.tool_set_properties, {"path": file, "properties": {"Name": "New"}}),
+                                (mcp.tool_create_instance, {"parent": file, "class": "Folder"})):
+            with self.subTest(tool=tool.__name__), self.assertRaisesRegex(
+                    mcp.ToolError, "names the instance: ReplicatedStorage.Shared.Config. A folder.*Nothing was sent"):
+                tool(self.game, arguments)
+        self.game.live.assert_not_called()
+        mcp.tool_get_instance(self.game, {"path": file})
+        self.assertEqual(self.game.live.call_args.kwargs["path"], ["ReplicatedStorage", "Shared", "Config"])
 
     def test_a_missing_name_is_answered_with_the_ones_that_are_there(self):
         def live(place, operation, **fields):

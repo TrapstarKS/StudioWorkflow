@@ -124,6 +124,8 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 
 A path that names nothing is answered with the close names under its last known parent, or with what is there. A file that does not exist is answered with the close or newest place files of its folder. `export` creates the folder of `out` inside the game folder.
 
+`explorer`, `get_instance`, `find_instances` and `rbxl_query` also take the path of a script file, `ReplicatedStorage/Shared/Config.luau`. An instance edit refuses that form and answers with the instance path, because a folder beside the script can have the same name.
+
 Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved properties only. An ID in a file cannot establish ownership, permission, live state or correct rendering. To check supported static references with permission, inspect the preparation report for that file. `seed_assets` requires a saved document. Use [`ids` or `from_run`](recording.md#retry-a-subset) to narrow the current authorized selection. `from_run` selects only eligible transient failures from an intact local record. Positive asset IDs are limited to 2⁶³ − 1. Check `asset_scope` for partial coverage and `asset_failures_reset` for the number of cleared public failures. Studio requests reauthorize and clear none.
 
 ### Scan a whole file
