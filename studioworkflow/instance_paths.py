@@ -51,6 +51,7 @@ def near(name, names):
 
 def hint(parent, name, names, truncated=False):
     """One sentence about what is there instead."""
+    parent = "The top level" if parent == "the file root" else parent
     if not names:
         return f"{parent} has no children."
     alike = near(name, names)

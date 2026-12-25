@@ -466,13 +466,16 @@ def target(name, args, props, playing, models):
     if name in EDITS or field in props or name == "open_plugin" and playing:
         if field not in props:
             raise ValueError(f"Studio does not advertise {field} for {name}.")
+        offered = f" Studio offers {', '.join(sorted(models))} now." if models else ""
         if playing and field not in args:
-            raise ValueError(f"Choose {field} explicitly during Play. Edit persists after Stop. Server and Client are temporary.")
+            raise ValueError(f"Choose {field} explicitly during Play. Edit persists after Stop. Server and Client are "
+                             f"temporary.{offered}")
         model = args.setdefault(field, "Edit")
         if model not in MODELS or name == "multi_edit" and model != "Edit":
-            raise ValueError("multi_edit requires Edit." if name == "multi_edit" else "Invalid Studio data model.")
+            raise ValueError("multi_edit requires Edit." if name == "multi_edit" else
+                             f"Invalid Studio data model. {field} is {', '.join(MODELS[:-1])} or {MODELS[-1]}, spelled so.")
         if not models or model not in models:
-            raise ValueError(f"Cannot verify that {model} is available. Inspect get_studio_state.")
+            raise ValueError(f"Cannot verify that {model} is available.{offered} Inspect get_studio_state.")
     if name in ("save_place", "close_place") and (playing or models != {"Edit"}):
         raise ValueError("Saving or closing requires verified Edit mode with Play stopped.")
     if name == "start_stop_play":

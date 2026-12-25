@@ -124,6 +124,15 @@ class StudioCallTest(unittest.TestCase):
                          "Studio rejected the request. Inspect the selected Studio and its dialogs.")
         self.assertEqual(str(self.refusal(game, "access denied")), "Studio access denied.")
 
+    def test_a_refused_data_model_lists_the_ones_there_are(self):
+        game = self.game([[{"placeId": 7, "id": "s1"}]])
+        game.playing = True
+        with self.assertRaisesRegex(mcp.ToolError, "Studio offers Client, Edit, Server now"):
+            mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {"code": "return 1"}})
+        with self.assertRaisesRegex(mcp.ToolError, "datamodel_type is Edit, Server or Client, spelled so"):
+            mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {"code": "return 1", "datamodel_type": "edit"}})
+        self.assertEqual(game.calls, [])
+
     def test_a_protocol_error_says_what_studio_refused(self):
         for raised, said in (("StudioMCP tools/call (-32602): Missing required argument: is_start",
                               "Studio refused screen_capture: Missing required argument: is_start"),
