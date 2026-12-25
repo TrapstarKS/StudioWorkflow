@@ -139,7 +139,7 @@ class Stand:
 
     def tool(self, name):
         def body(game, a):
-            label = a.get("path") or a.get("tool") or f"{name}:{game.root.name}"
+            label = a.get("path") or a.get("code") or a.get("tool") or f"{name}:{game.root.name}"
             with self.lock:
                 self.started.append(label)
             while label in self.held and not self.gate(label).wait(0.01):
@@ -210,7 +210,7 @@ class TwoGamesTests(unittest.TestCase):
         first = self.call("apply", "alpha/main", path="first")
         self.running("first")
         second = self.call("apply", "alpha/main", path="second")
-        third = self.call("live_luau", "alpha/main", path="third")
+        third = self.call("live_luau", "alpha/main", code="third")
         elsewhere = self.call("apply", "beta/main", path="elsewhere")
         self.assertEqual(self.client.answer(elsewhere)["game"], "beta")
         self.waiting(second), self.waiting(third)
@@ -350,7 +350,7 @@ class TwoGamesTests(unittest.TestCase):
         with mock.patch.dict(mcp.TOOLS, {"apply": (broken, *mcp.TOOLS["apply"][1:])}):
             failed = self.client.reply(self.call("apply", "alpha/main", path="A.luau"))
         self.assertTrue(failed["result"]["isError"])
-        self.assertEqual(self.client.answer(self.call("live_luau", "alpha/main", path="next"))["label"], "next")
+        self.assertEqual(self.client.answer(self.call("live_luau", "alpha/main", code="next"))["label"], "next")
 
 
 class SharedStateTests(unittest.TestCase):
