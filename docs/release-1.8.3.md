@@ -27,6 +27,21 @@ Saving a new file never created a script. `apply` with `create: true` now makes 
 - A picture of the live place can come from the copy that the observer exports.
 - A failure without an asset ID says its address, instance and reason.
 
+## Old captures are deleted
+
+**Copy out what you want to keep before you update.** There is no undo.
+
+- A day after a finished video, the next Play deletes its frames between the first and the last one. The MP4, the report, both frames and every ordinary picture stay. The next report says so in `captures_removed`. Ordinary pictures expire only with [`play_test.capture_days`](setup.md#configuration), which is off by default. See [what stays on disk](recording.md#what-stays-on-disk).
+- Captures and `seed_assets` with `source: "saved"` keep only the newest saved copy of a place. An older one stays while a run plays it, and for an hour after its last use.
+
+## Assets of test places
+
+The local files of one workspace share downloaded assets under the same account, so a new variant of a test place downloads only what it adds. Before, each path started with an empty cache. A permission still belongs to one file, and every run asks for its own. Each workspace downloads its assets once more after the update.
+
+## Idle chats
+
+A chat that never calls a tool holds about 12 MB instead of 39 MB on Windows. The price is one Python start, about 0.3 seconds, when its first call comes after two idle minutes. Run `studioworkflow claude-plugin --install` again to get all of it.
+
 ## Place files
 
 `rbxl_query` has `action: "scan"`, which answers about every instance of a file in one pass. A pattern alone finds an asset ID in every stored text, font and ID number, and `not_read` lists what it leaves out. See [place files](mcp.md).

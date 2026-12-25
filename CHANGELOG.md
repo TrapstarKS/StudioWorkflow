@@ -11,6 +11,9 @@ See [what 1.8.3 changes](docs/release-1.8.3.md).
 - A failed Play keeps its process, and a failure without an asset ID says where it happened.
 - `rbxl_query` can scan a whole place file in one pass.
 - `git` no longer stalls a `hold` or a checkpoint inside the MCP server.
+- Frames of a finished video go after a day, and captures keep only the newest saved copy of a place. This deletes files.
+- Local files of one workspace share downloaded assets.
+- A chat that never calls a tool holds a third of the memory.
 - Apple Silicon keeps its experimental package.
 
 ## 1.8.2 · Windows x64 and Linux x64
