@@ -5769,8 +5769,10 @@ TOOLS = {
                               "description": "seconds to wait before answering run_id"},
                      "run_id": {**S},
                      "cancel": B}),
-    "undo": (tool_undo, "Undo or redo this session's instance and live_luau edits (steps of them, default 1; each edit of "
-                        "a list is one step; skips what a collaborator changed since). history shows the next labels.",
+    "undo": (tool_undo, "Undo or redo the last instance and live_luau edits of the observer, also those of another agent "
+                        "or session. history names the next one: check it first and go one at a time while it is yours. "
+                        "steps (default 1; each edit of a list is one step) is for a place that nobody else edits. It "
+                        "skips what a collaborator changed since.",
              {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "steps": N}),
     "studio_tools": (tool_studio_tools, "List live Studio MCP tools: names_only=true for the names, tool for the "
                                         "fields of one (full=true: its schema as Studio sends it).",

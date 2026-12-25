@@ -34,7 +34,8 @@ UNKNOWN_NOTE = ("One edit left and no valid answer came back, so it may have bee
                 "Read it back with get_instance before any other edit and do not repeat it. ")
 ENDED_NOTE = ("The Team Create session ended during the last edit that left, so what the place kept of it is unknown. Call "
               "status and read it back once the observer is live again. ")
-UNDO = {mcp_route.OBSERVER: " undo with steps takes them back, the last one first.",
+UNDO = {mcp_route.OBSERVER: " undo takes back the last edits of the observer, also those of another agent: action=history names "
+                            "the next one. Go one at a time while it is yours. steps is for a place that nobody else edits.",
         mcp_route.STUDIO: " One Ctrl+Z in Studio undoes them all."}
 
 

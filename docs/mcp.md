@@ -369,7 +369,7 @@ With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use th
 | `explorer` | `tree` | Instance hierarchy |
 | `get_instance` | `get` | Instance properties |
 | `find_instances` | `find` | Matching instances. With `properties`, one more `get` for each, so keep `limit` near 50 |
-| `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
+| `undo` with `{"action":"history"}` | `history` | The next undo and redo label of the observer, whoever made the edit |
 | `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
 
 Require a boolean `true` for the scratch run and verify `read_only: true` in the reply. Stop if the copy is unconfirmed. Never omit `action` on `undo`, which defaults to a mutation. Writes, undo, redo and exports remain blocked even with confirmation. Recheck status after an expired request or session change.

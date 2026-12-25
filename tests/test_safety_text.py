@@ -7,7 +7,8 @@ import re
 import unittest
 from unittest import mock
 
-from studioworkflow import mcp, mcp_tools, opencloud, packages
+from studioworkflow import mcp, mcp_batch, mcp_tools, mcp_transport, opencloud, packages, tool_texts
+import test_mcp_batch
 import test_packages
 from test_skill_text import CORE, PAGES, ROOT, flat
 
@@ -170,6 +171,53 @@ class LiveWriteTests(LiveCase):
         gated = {tool for tool, spec in mcp.TOOLS.items() if "confirm" in spec[2]}
         tried = {tool for calls in ASKED.values() for tool, _ in calls} | {"game_passes", "developer_products", "cloud_luau"}
         self.assertEqual(gated - tried, {"change", "finish", "live_luau", "update"})
+
+
+class SharedObserverTests(test_mcp_batch.ObserverCase):
+    def setUp(self):
+        super().setUp()
+        self.stack = []
+        self.game.live.side_effect = self.shared
+
+    def shared(self, place, operation, **fields):
+        """The observer has one list of undo steps, whoever sent the edit."""
+        following = self.stack[-1] if self.stack else None
+        if operation == "history":
+            return {"undo": following, "redo": None}
+        if operation == "undo":
+            return {**test_mcp_batch.sent(None), "undone": self.stack.pop(), "next_undo": self.stack[-1] if self.stack else None}
+        self.stack.append(f"set {fields['path']}")
+        return test_mcp_batch.sent(fields["path"])
+
+    def test_undo_is_told_as_the_undo_of_every_agent(self):
+        """A text that offers undo either says whose steps they can be or names an undo of that call alone."""
+        shared = r"(another|other|every|any) agent|whoever made|another call|no others|nothing else|does not reach"
+        for agent in "AB":
+            answer = self.call("set_properties", edits=[{"path": f"Workspace.{agent}{index}", "properties": {"Anchored": True}}
+                                                        for index in (1, 2)])
+        self.assertEqual(self.call("undo", action="history")["undo"], "set Workspace.B2")  # what A reads before it undoes
+        self.call("undo")
+        self.assertEqual(self.stack, ["set Workspace.A1", "set Workspace.A2", "set Workspace.B1"])
+        page = next(line for line in PAGES["instances.md"].split("\n") if line.startswith("- `undo`"))
+        for name, text in (("note", answer["note"]), ("tool", tool_texts.whole("undo", *mcp.TOOLS["undo"][1:])[0]), ("page", page),
+                           ("short list", mcp_tools.SHORT["instances"][0])):
+            with self.subTest(text=name):
+                if name != "note" or "undo" in text:
+                    self.assertRegex(text, shared)
+                if name != "note":
+                    self.assertRegex(text, "history|that call")
+
+    def test_an_edit_that_left_is_never_told_to_go_again(self):
+        answer = self.call("set_properties", path="Workspace.A", properties={"Anchored": True})
+        self.assertIs(answer["delivery"]["retry_safe"], False)
+        for name in ("set_properties", "create_instance", "delete_instance", "live_luau", "undo"):
+            self.assertFalse(mcp_transport.retry_safe(name, {}))
+        for name, text in (("note", answer["note"]), ("tool", mcp.TOOLS["set_properties"][1]),
+                           ("help", tool_texts.TEXTS["set_properties"]), ("live_luau", mcp.TOOLS["live_luau"][1]),
+                           ("batch", mcp_batch.UNKNOWN_NOTE), ("page", PAGES["instances.md"]),
+                           ("lost session", PAGES["recovery.md"].split("| `session_lost`")[1].split("\n")[0])):
+            with self.subTest(text=name):
+                self.assertRegex(flat(text), r"(do not|never|must not be) (repeat|send it)|Never send it|must not be repeated")
 
 
 if __name__ == "__main__":
