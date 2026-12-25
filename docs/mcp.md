@@ -349,7 +349,7 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 - A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children.
 - In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
 - A rename or a move changes what later paths mean, also those in `Parent`, `PrimaryPart` and the like. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first. They also change the paths of earlier results: Studio gives each `path` as it is after the whole list, and the observer marks those with `path_changed`. Find a marked instance again before the next call.
-- An edit names one instance. The path of a script file, a `Parent` that is empty, `null` or `game`, and a `source` for a class that is no script are refused before anything is sent, here and in a call with one edit.
+- An edit names one instance. The path of a script file, a `Parent` that is empty, `null` or `game`, a `source` for a class that is no script, and an object for a `CFrame` without `position` or `rotation` are refused before anything is sent, here and in a call with one edit.
 - In `create_instance` a reference such as `PrimaryPart` or `Value` cannot name what the same list creates: create first, then set it with the path from the result.
 - `undo` with `steps` takes back that many edits of the observer, the last one first. Call it with `{"action":"history"}` first when other sessions share the observer, because the steps are the observer's, not only yours.
 

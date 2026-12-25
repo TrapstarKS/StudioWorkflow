@@ -208,6 +208,14 @@ local function toCFrame(value, current)
         return CFrame.new(Vector3.new(table.unpack(numbers(value, 3, "[x, y, z] or {position, rotation}"))))
             * current.Rotation
     end
+    for key in value do
+        if key ~= "position" and key ~= "rotation" then
+            fail(`expected [x, y, z] or \{position, rotation}, not \{{key}}`)
+        end
+    end
+    if next(value) == nil then
+        fail("expected [x, y, z] or {position, rotation}")
+    end
     local position = current.Position
     if value.position ~= nil then
         position = Vector3.new(table.unpack(numbers(value.position, 3, "position as [x, y, z]")))
@@ -594,7 +602,7 @@ local function planTags(instance, tags)
 end
 
 local function planProperties(instance, creating)
-    local plan = {}
+    local plan, move = {}, nil
     local properties = request.properties or {}
     if properties.Source ~= nil then
         fail("edit the script file instead (studio/<place>/Files); it syncs with conflict checks")
@@ -621,12 +629,18 @@ local function planProperties(instance, creating)
                 if parent == instance or parent:IsDescendantOf(instance) then
                     fail("cannot parent an instance to itself or a descendant")
                 end
+                move = step
+            else
+                table.insert(plan, step)
             end
-            table.insert(plan, step)
         end
     end
     for _, name in request.cleared do
         table.insert(plan, planProperty(instance, name, nil, true))
+    end
+    -- Last, because moving back would put the instance after its siblings and change their ~numbers.
+    if move then
+        table.insert(plan, move)
     end
     return plan
 end

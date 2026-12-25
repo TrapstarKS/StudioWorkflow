@@ -23,6 +23,7 @@ KEPT = ("path", "file", "descendants", "unverified_properties", "not_replicated"
 USUAL = "Delivery and save are unconfirmed"
 SCRIPTS = ("Script", "LocalScript", "ModuleScript")
 TEXTS = ("Name", "Text", "PlaceholderText", "ActionText", "ObjectText", "DisplayName", "ToolTip")  # never an instance
+CFRAMES = ("C0", "C1", "CoordinateFrame", "Focus", "Grip", "PivotOffset", "Transform", "Value", "WorldPivot")
 MADE = ("sent", "partial", "unconfirmed", "not_needed", "applied_in_studio")
 SENT_NOTE = ("Every edit was made in this observer's copy and sent. ok stays false only because Team Create acknowledges "
              "no instance change. Read them back (get_instance with paths) before relying on them and do not repeat the "
@@ -74,6 +75,13 @@ def check_target(host, edit, called=""):
     # An editor reads null, "" and "game" as the place itself and would move the instance out of every service.
     if moves and not (valid_path(properties["Parent"]) and any(names_of(properties["Parent"]))):
         refuse("properties.Parent must name one instance, such as Workspace.Map. delete_instance removes one.")
+    for name, value in properties.items() if isinstance(properties, dict) else ():
+        # An editor would leave out the names it does not know and call an unchanged CFrame done.
+        if isinstance(value, dict) and name != "Attributes" and not (
+                value and value.keys() <= {"position", "rotation"} or
+                value.keys() <= {"x", "y", "z"} and "CFrame" not in name and name not in CFRAMES):
+            refuse(f"properties.{name} takes a list such as [x, y, z], or an object with position and/or rotation for a "
+                   "CFrame.")
     if edit.get("source") and edit.get("class") not in SCRIPTS:
         refuse(f"source is only for {', '.join(SCRIPTS)}, and class is {edit.get('class')}.")
 

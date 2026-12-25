@@ -195,6 +195,18 @@ class ObserverEditTests(ObserverCase):
                 self.call("delete_instance", confirm=True, **arguments)
         self.assertEqual(self.asked, [])
 
+    def test_an_object_that_no_editor_reads_as_a_value_sends_nothing(self):
+        # Both editors took these for a CFrame without position and rotation, changed nothing and called it done.
+        for value in ({"x": 1, "y": 2, "z": 3}, {"Position": [1, 2, 3]}, {"position": [1, 2, 3], "angle": 90}, {}):
+            for arguments in ({"path": "Workspace.A", "properties": {"CFrame": value}},
+                              {"edits": [{"path": "Workspace.A", "properties": {"CFrame": value}}]}):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "CFrame.*Nothing was sent"):
+                    self.call("set_properties", **arguments)
+        self.assertEqual(self.asked, [])
+        self.call("set_properties", path="Workspace.A", properties={
+            "CFrame": {"position": [1, 2, 3]}, "Size": {"x": 1, "y": 2, "z": 3}, "Attributes": {"Level": 3}})
+        self.assertEqual(len(self.asked), 1)
+
     def test_a_reference_to_what_the_call_creates_is_refused_and_a_text_is_not(self):
         def create(kind, **properties):
             self.call("create_instance", edits=[{"parent": "Workspace", "class": "Folder", "name": "Kit"},
@@ -413,6 +425,20 @@ class StudioBatchTests(RouteCase):
             {"path": f"Workspace.Door~{number}", "properties": {"Name": "Gate"}} for number in (3, 2, 1)])
         self.assertEqual([result["path"] for result in answer["results"]], [f"Workspace.Gate~{n}" for n in (3, 2, 1)])
         self.assertIs(answer["ok"], True)
+
+    def test_an_edit_that_fails_in_the_middle_keeps_the_order_of_the_siblings(self):
+        # After it, Door~1 must still be the same instance: the caller is told to correct the edit and send it again.
+        answer = self.call("set_properties", edits=[{"path": "Workspace.Door~1", "properties": {
+            "Parent": "Workspace.Kit", "Anchored": True, "Attributes": {"no such name!": 1}}}])
+        self.assertEqual(statuses(answer), ["refused"])
+        self.assertEqual(self.children(), [(child["name"], child["class"]) for child in self.TREE["Workspace"]])
+        self.assertIs(self.after["tree"]["Workspace"][0]["anchored"], False)
+
+    def test_studio_knows_a_cframe_by_its_type(self):
+        with mock.patch.object(mcp_batch, "check_target"):
+            answer = self.call("set_properties", edits=[{"path": "Workspace.Door", "properties": {"CFrame": value}}
+                                                        for value in ({"x": 1, "y": 2, "z": 3}, {}, {"position": [1, 2, 3]})])
+        self.assertEqual(statuses(answer), ["refused", "refused", "applied_in_studio"])
 
     def test_a_reference_never_means_the_place_itself(self):
         answer = self.call("create_instance", edits=[
