@@ -235,6 +235,8 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 
 - The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
+- `delivery.status` is the result of an edit through the observer. `sent`: the whole edit left. `partial`: a part did not, and `warnings`, `not_replicated` or `unverified_properties` name it. `failed`: nothing changed. `session_ended`: the session ended during the edit, so what the place kept is unknown. `ok` stays false and `server_confirmed` false after any change, also with `sent`, because Team Create acknowledges no instance change. Read the instance back before relying on it.
+- New script files need no `create_instance`: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) reads them itself.
 - With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
@@ -434,7 +436,8 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 | `not_found` or `unverified` | With no pending operation or listed change, a missing local file gives `not_found`. A missing mirror, incomplete reply or stale inventory can leave the comparison `unverified`. Check the path and observation before drawing conclusions about the remote instance. |
 | `waiting_for_editor` | No editor has the place open. The file is safe on disk and the bridge sends it by itself when one opens, unless the script changed there first. This is not an error and not a delivery. Do not repeat the save. |
 | `uncertain` | The edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script in the place with the file. |
-| Other states | Inspect `local_only`, `unbased`, `deleted_in_studio`, `place_ahead` and `unknown` separately. Even matching text can be `blocked` if an instance was replaced. Check `next` when present. For `busy` retry only the read after `retry_after` seconds. Never replay a mutation with an uncertain outcome. |
+| `local_only` | A new file. A save never creates a script: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) does, when the user wants it in the place. |
+| Other states | Inspect `unbased`, `deleted_in_studio`, `place_ahead` and `unknown` separately. Even matching text can be `blocked` if an instance was replaced. Check `next` when present. For `busy` retry only the read after `retry_after` seconds. Never replay a mutation with an uncertain outcome. |
 
 For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync`. Rows may resolve on different polls. A legacy caller without a workspace (`Files/` unavailable and no inventory date) can still receive bare `in_sync` or an empty success. Older operation replies can omit `observed`. Treat these as unverified. Check [each intended dependency](workflow.md#deliver-linked-edits) and [content in the exact cloud save](workflow.md#verify-a-saved-script) separately.
 

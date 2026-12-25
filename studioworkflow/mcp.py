@@ -2077,7 +2077,27 @@ def with_next(result):
     return result
 
 
+def create_scripts(game, a):
+    from . import new_scripts
+    many = a.get("paths") or []
+    if not isinstance(many, list):
+        raise ToolError("paths must be a list of file paths")
+    if flag(a, "force"):
+        raise ToolError("create never replaces a script, so force does not go with it. Nothing was sent.")
+    place, paths = mcp_reads.scripts(game, a, ([a["path"]] if a.get("path") else []) + many)
+    for path in paths:
+        if owned_by_change(game, place, path):
+            raise ToolError(f"A change owns {path}. Nothing was sent. Inspect history after it finishes.")
+    return new_scripts.run(sys.modules[__name__], game, place, list(dict.fromkeys(paths)),
+                           wait=a.get("wait", new_scripts.WAIT_SECONDS))
+
+
 def tool_apply(game, a):
+    if flag(a, "create"):
+        return create_scripts(game, a)
+    if a.get("paths"):
+        raise ToolError("paths goes with create=true, for files whose script is not in the place yet. Saved edits of "
+                        "scripts that are there go by themselves: wait_synced takes them all in paths. Nothing was sent.")
     place, [path] = mcp_reads.scripts(game, a, [a.get("path")])
     if owned_by_change(game, place, path):
         raise ToolError("A change owns this file. Inspect history after it finishes.")
@@ -2220,13 +2240,12 @@ REPEATED_NOTES = 8  # files in one answer
 
 # What a save alone never sends, by the state the bridge gives the file. Each is final while the place is observed.
 UNSENT_FILES = {
-    "local_only": ("This file is not in the place: saving a file never creates a script. Create the script "
-                   "explicitly (create_instance with class, parent, name and source while an observer is connected, "
-                   "or in Studio). Do not report it as synced."),
+    "local_only": ("This file is not in the place: saving a file never creates a script. When the user wants it there, "
+                   "apply with create=true and every new file in paths creates them. Do not report it as synced."),
     "unbased": ("This file differs from the script in the place and has no recorded base, so it is never sent. hold "
                 "action=rebase with keep=local (then apply) or keep=studio binds it. Do not report it as synced."),
     "deleted_in_studio": ("The script no longer exists in the place and this file has no edit of its own, so nothing "
-                          "is sent. Recreate the script explicitly (create_instance) or delete the file."),
+                          "is sent. Recreate the script explicitly (apply with create=true) or delete the file."),
     "place_ahead": ("The place holds another version of this script and this file has no edit of its own, so nothing "
                     "is sent. The bridge takes the place's version by itself unless the file is held or the script "
                     "was replaced: hold action=rebase settles it. Do not report it as synced."),
@@ -2813,13 +2832,13 @@ def tool_find_instances(game, a):
                           limit=a.get("limit"), **{"class": a.get("class")})
 
 
-DELIVERY_FIELDS = ("ok", "local_ok", "server_confirmed", "save_confirmed", "delivery", "warnings", "not_replicated",
+DELIVERY_FIELDS = ("ok", "delivery", "local_ok", "server_confirmed", "save_confirmed", "warnings", "not_replicated",
                    "unverified_properties")
 DELIVERY_NOTES = {
-    "unconfirmed": ("The edit was made in this observer's copy and sent, but Team Create acknowledges no instance "
-                    "change, so ok stays false. Read it back (get_instance or explorer) before relying on it and do "
-                    "not repeat the call: delivery.retry_safe is false. Whether a saved version holds it is a "
-                    "separate question (studio action=saved)."),
+    "sent": ("delivery.status sent: the whole edit was made in this observer's copy and sent, with nothing left out. "
+             "ok stays false only because Team Create acknowledges no instance change, so it is no failure. Read it "
+             "back (get_instance or explorer) before relying on it and do not repeat the call: delivery.retry_safe "
+             "is false. Whether a saved version holds it is a separate question (studio action=saved)."),
     "partial": ("Part of this edit did not reach the place: warnings, not_replicated and scripts say what. Read the "
                 "instance back before any retry, since repeating the call would apply the rest twice."),
     "failed": "This call changed nothing in the place: error or warnings say why.",
@@ -2857,8 +2876,15 @@ def live_write(game, place, operation, **fields):
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
     if status not in ("not_needed", "failed") and not scratch:
         LIVE_EDITS[key] = time.time()
+    if status == "unconfirmed":  # the observer's word for an edit that left whole
+        status = "sent" if result.get("local_ok") is True and not result.get("not_replicated") else "partial"
     if status not in DELIVERY_NOTES:
         return result
+    batches = delivery.get("batches")
+    if isinstance(batches, list):
+        delivery = {**delivery, "batches": [{**batch, "status": status} if isinstance(batch, dict) else batch
+                                            for batch in batches]}
+    result = {**result, "delivery": {"status": status, **{key: delivery[key] for key in delivery if key != "status"}}}
     verdict = {field: result[field] for field in DELIVERY_FIELDS if field in result}
     said = result.get("note")
     verdict["note"] = " ".join(filter(None, (DELIVERY_NOTES[status], said if isinstance(said, str) else None)))
@@ -5157,8 +5183,15 @@ TOOLS = {
     "apply": (tool_apply, "Send one held or pending script file now and wait for confirmation (auto-sync normally does "
               "this). force overwrites a place-side change and needs confirm. confirmed=false means the place was not "
               "seen holding the source yet; state=busy with retry_after means the index was locked after queueing: "
-              "read the operation named in next and do not apply again.",
-              {**PLACE, **FILE, "wait": N, "force": B, **CONFIRM}),
+              "read the operation named in next and do not apply again. create=true makes the scripts that are only "
+              "files yet, up to 100 in paths, when the user wants them in the place: class from the ending of the file, "
+              "missing folders and parents first, each sent once. files answers each one: created (confirmed=true when "
+              "the place was seen holding the text), already_exists, refused (nothing was sent for it) or unknown "
+              "(read it back, never repeat). wait is then the time of the whole call (default 45).",
+              {**PLACE, **FILE, "paths": {**A, "items": S, "minItems": 1, "maxItems": 100,
+                                          "description": "with create=true: the new script files"},
+               "create": {**B, "description": "create scripts that exist only as files"},
+               "wait": N, "force": B, **CONFIRM}),
     "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase merges "
              "place changes into the local file (keep=local|studio settles a conflict with one whole version; the other "
              "stays in history; after keep=local call apply); resume retries a blocked file. checkout and resume "
@@ -5295,12 +5328,14 @@ TOOLS = {
                        "strings, booleans, [x,y,z], [r,g,b] or \"#rrggbb\", UDim2 [xs,xo,ys,yo], enum item names, "
                        "instance paths for refs; Name, Parent (path), Attributes {k: v|null}, Tags [..]. Edit script source through its file. "
                        "The observer's answer tells its copy (local_ok) from the server: after a change ok is false "
-                       "and server_confirmed false, because Team Create acknowledges no instance change. Read the "
+                       "and server_confirmed false, because Team Create acknowledges no instance change. "
+                       "delivery.status is the result: sent (all of it left), partial, failed or session_ended. Read the "
                        "instance back and do not repeat the call (delivery.retry_safe false); warnings and "
                        "not_replicated name what was not sent.",
                        {**PLACE, **PATH, "properties": O}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
-                        "files). Same editors and answer as set_properties.",
+                        "files; for script files already saved use apply create=true). Same editors and answer as "
+                        "set_properties.",
                         {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S}),
     "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has the place "
                         "(undo can restore it while the observer is connected, Ctrl+Z in Studio). confirm is needed every time, also for an instance this session created.",
