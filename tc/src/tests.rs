@@ -1414,6 +1414,7 @@ mod observer {
             initialized: false,
             scanned_version: None,
             last_heartbeat: Instant::now(),
+            call: Default::default(),
             pause_until: None,
             read_only: false,
             api_writable: false,
@@ -2253,6 +2254,57 @@ mod observer {
         assert!(observer.save_ready && agree(&observer, &bridge));
         assert!(rx.try_recv().is_err());
         assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+    }
+
+    #[test]
+    fn a_queued_write_brings_the_next_heartbeat_forward() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("call", &bridge);
+        std::fs::create_dir_all(&*live.root).unwrap();
+        observer.call.file = live.root.join("tc-test.call");
+        assert!(!observer.call.due(), "no write was ever queued");
+        std::fs::write(&observer.call.file, "").unwrap();
+        assert!(observer.call.due());
+        assert!(!observer.call.due(), "one touch is one heartbeat");
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        let stop = live.root.join("stop");
+        for brought in [true, true, false] {
+            assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+            assert_eq!(observer.call.due(), brought, "asks again until a heartbeat brings nothing");
+        }
+        let later = std::time::SystemTime::now() + Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&observer.call.file).unwrap().set_modified(later).unwrap();
+        assert!(observer.call.due());
+    }
+
+    #[test]
+    fn a_queue_of_writes_does_not_wait_a_second_for_each() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("queue", &bridge);
+        let identity = observer.sent[MAIN].1["instance_id"].clone();
+        bridge.operations.lock().unwrap().extend((2..8).map(|step| json!({ "id": format!("more-{step}"), "instance_id": identity,
+            "path": MAIN, "baseline": format!("print({step})"), "source": format!("print({})", step + 1) })));
+        std::fs::create_dir_all(&*live.root).unwrap();
+        let (mut status, stop) = (crate::Status::new(&live.root, "test", 20, false), live.root.join("stop"));
+        let (requests, started) = (bridge.requests.clone(), Instant::now());
+        let results = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let mut results = Vec::new();
+                while results.len() < 8 && started.elapsed() < Duration::from_secs(40) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let taken = std::mem::take(&mut *requests.lock().unwrap());
+                    results.extend(taken.into_iter().filter(|(endpoint, ..)| endpoint == "/operation/result"));
+                }
+                std::fs::write(&stop, "").unwrap();
+                results
+            });
+            crate::run(&mut live.session, &mut observer, &mut status, &stop, None, &mut crate::save::Saves::default());
+            watcher.join().unwrap()
+        });
+        assert_eq!(results.len(), 8);
+        assert!(results.iter().all(|(_, _, result)| result["outcome"] == "applied"), "{results:?}");
+        assert!(started.elapsed() < Duration::from_secs(6), "a heartbeat a second would take 8 s");
+        assert_eq!(observer.sent[MAIN].0, "print(8)");
     }
 
     // The bridge takes the heartbeat and hands a write out, and the answer is lost. It answers the

@@ -3119,6 +3119,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             # Whoever queued it: without this link a refused write would look like one never sent.
             connection.execute("UPDATE deferred_edits SET operation_id=? WHERE place=? AND path=?",
                                (operation, place, path))
+        if session["session"].startswith("tc"):
+            self._call_observer(place)
         return {"id": operation, "state": "queued"}
 
     def defer_apply(self, place, path):
@@ -3438,7 +3440,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return ("waiting", waiting, "") if waiting else None
 
     def _batches(self, session):
-        return "operation_batch" in self.session_capabilities(session)
+        """Whether several files may wait in the queue. A Team Create observer takes them one by one, without a pause."""
+        return session["session"].startswith("tc") or "operation_batch" in self.session_capabilities(session)
+
+    def _call_observer(self, place):
+        """The observer sees this file change within its next turn, well before its one-second heartbeat."""
+        with suppress(OSError):
+            (self.state / f"tc-{place}.call").touch(mode=0o600)
 
     def _queued_modules(self, connection, session, path, source):
         """The operations that carry every module edit `path` waits for; none while one is not on its way."""

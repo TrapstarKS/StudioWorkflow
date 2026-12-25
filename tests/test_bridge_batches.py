@@ -127,6 +127,71 @@ class Batches(BatchCase):
         self.assertEqual(self.states(second), ["delivered"])
 
 
+class ObserverQueue(BatchCase):
+    """The Team Create observer takes one operation in each heartbeat and asks again right after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.session = "tc2a1234-s1"
+        self.sources[SECOND] = "return require(script.Parent.First)\n"
+        self.snapshot(*map(self.script, self.sources))
+
+    def take(self):
+        return self.post("/heartbeat", operation_chunks=True, package_exports=False)["operations"]
+
+    def settle(self, job):
+        self.echo(job)
+        self.post("/operation/result", id=job["id"], outcome="applied")
+
+    def called(self):
+        call = self.ws.state / "tc-main.call"
+        return call.stat().st_mtime_ns if call.exists() else None
+
+    def test_files_saved_together_wait_in_the_queue_together(self):
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(FIRST, "return { value = 1 }\n")
+        self.save(THIRD, "return 'independent'\n")
+        self.ws.auto_sync()
+        taken = []
+        for _ in self.sources:  # no scan runs between these heartbeats
+            job, = self.take()
+            self.assertNotIn("after", job)
+            taken.append(job["path"])
+            self.settle(job)
+        self.assertEqual(self.take(), [])
+        self.assertEqual(set(taken), set(self.sources))
+        self.assertLess(taken.index(FIRST), taken.index(SECOND))
+
+    def test_a_file_is_not_handed_out_before_the_module_it_requires_is_applied(self):
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.save(FIRST, "return { value = 1 }\n")
+        self.ws.auto_sync()
+        module, = self.take()
+        self.assertEqual((module["path"], self.take()), (FIRST, []))
+        self.post("/operation/result", id=module["id"], outcome="rejected", details={"message": "Studio source changed"})
+        self.assertEqual(self.take(), [])
+
+    def test_each_queued_write_calls_the_observer_and_nothing_else_does(self):
+        self.take()
+        self.assertIsNone(self.called())
+        self.edit(FIRST)
+        first = self.called()
+        self.assertIsNotNone(first)
+        job, = self.take()
+        self.settle(job)
+        self.assertEqual(self.called(), first)
+        os.utime(self.ws.state / "tc-main.call", (1, 1))
+        self.edit(THIRD)
+        self.assertGreater(self.called(), 10 ** 12)
+
+    def test_the_plugin_is_not_called(self):
+        self.post("/disconnect")
+        self.session = "plugin-a"
+        self.open()
+        self.edit(FIRST)
+        self.assertIsNone(self.called())
+
+
 class UnreadableFile(BatchCase):
     """One bad file is reported and never holds the others."""
 
