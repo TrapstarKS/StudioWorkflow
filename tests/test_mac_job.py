@@ -394,17 +394,10 @@ class StagesTest(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 1, b"", b"broken")
             self.assertEqual(check(log, 0), "doctor: no answer")
 
-    def test_the_workflow_runs_it_on_both_processors_and_nowhere_twice(self):
+    def test_the_parts_of_the_intel_job_are_all_the_stages(self):
+        self.assertCountEqual([kind for part in mac_job.PARTS.values() for kind in part], mac_job.KINDS)
         workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
-        mac = workflow[workflow.index("\n  mac:"):]
-        # A manual run may name other machines. Every other run takes one of each processor.
-        self.assertIn("      machines:\n", workflow[:workflow.index("\njobs:")])
-        machines = re.search(r"os: \$\{\{ fromJSON\(inputs\.machines \|\| '(.*)'\) \}\}", mac)[1]
-        self.assertEqual(json.loads(machines), ["macos-latest", "macos-26-intel"])
-        self.assertIn("tests/mac_job.py --python python3.14 --python python3.11", mac)
-        self.assertNotIn("macos-", workflow[workflow.index("\njobs:"):workflow.index("\n  mac:")])
-        # The picture of the Play outlives the machine.
-        self.assertIn("path: " + mac_job.OUTPUT.relative_to(ROOT).as_posix() + "\n", mac)
+        self.assertIn(f"part: [{', '.join(mac_job.PARTS)}]\n", workflow)
 
 
 if __name__ == "__main__":

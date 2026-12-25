@@ -28,6 +28,18 @@ CORE = os.getenv("SW_CORE_TEST_BINARY") or next(
 )
 
 
+def save(path, content):
+    """Tries again like an editor: Windows does not replace a file that the core has open to read."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return atomic_write(path, content)
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
 class URLContracts:
     post = fixtures.ProtocolIntegrationTest.post
     record = fixtures.ProtocolIntegrationTest.record
@@ -106,7 +118,7 @@ class URLContracts:
         ids = []
         for record in records:
             path = record["path"]
-            atomic_write(self.workspace.work_file("main", path), "return 100")
+            save(self.workspace.work_file("main", path), "return 100")
             ids.append(self.workspace.queue_apply("main", path)["id"])
         with self.workspace.connect() as db:
             db.execute("UPDATE operations SET depends_on=? WHERE id=?", (json.dumps(ids[:1]), ids[1]))
@@ -125,7 +137,7 @@ class URLContracts:
 
     def test_play_queue_is_rechecked_at_finish_and_cannot_cross_epochs(self):
         self.snapshot(protocol=3)
-        atomic_write(self.workspace.work_file("main", self.path), "return 77")
+        save(self.workspace.work_file("main", self.path), "return 77")
         job = self.workspace.queue_apply("main", self.path)
         self.post("/heartbeat", protocol=3, mode="Play", epoch=2)
         self.post("/heartbeat", protocol=3, epoch=3)
@@ -144,10 +156,10 @@ class URLContracts:
     def test_reverting_a_save_during_play_withdraws_the_queued_write(self):
         self.snapshot(protocol=3)
         file = self.workspace.work_file("main", self.path)
-        atomic_write(file, "return 77")
+        save(file, "return 77")
         job = self.workspace.queue_apply("main", self.path)
         self.assertEqual(self.post("/heartbeat", protocol=3, mode="Play", epoch=2)["operations"], [])
-        atomic_write(file, self.record()["source"])
+        save(file, self.record()["source"])
         self.post("/heartbeat", protocol=3, epoch=3)
         self.snapshot(protocol=3, epoch=3)
         self.assertEqual(self.post("/heartbeat", protocol=3, epoch=3)["operations"], [])
@@ -157,7 +169,7 @@ class URLContracts:
 
     def test_heartbeat_receipt_loses_permission(self):
         self.snapshot(protocol=3)
-        atomic_write(self.workspace.work_file("main", self.path), "return 42\n")
+        save(self.workspace.work_file("main", self.path), "return 42\n")
         job = self.workspace.queue_apply("main", self.path)
         request = {"protocol": 3, "request_id": "réception-🚲", "operation_chunks": True}
         self.assertEqual(self.post("/heartbeat", **request)["operations"][0]["id"], job["id"])
@@ -267,7 +279,7 @@ class RustContracts(RustServer, URLContracts, unittest.TestCase):
         self.assertIs(sock, conn.sock)
         wait = {"place": "main", "paths": [self.path], "timeout_seconds": 0}
         self.assertEqual(self.request("/wait", wait)[1]["files"][0]["state"], "missing")
-        atomic_write(self.workspace.work_file("main", self.path), self.record()["source"])
+        save(self.workspace.work_file("main", self.path), self.record()["source"])
         self.assertEqual(self.request("/wait", wait)[1]["files"][0]["state"], "waiting_for_editor")
         self.snapshot(protocol=3)
         self.assertTrue(self.request("/wait", wait)[1]["files"][0]["confirmed"])
@@ -276,7 +288,7 @@ class RustContracts(RustServer, URLContracts, unittest.TestCase):
 
     def test_return_to_python_preserves_receipt(self):
         self.snapshot(protocol=3)
-        atomic_write(self.workspace.work_file("main", self.path), "return 9")
+        save(self.workspace.work_file("main", self.path), "return 9")
         self.workspace.queue_apply("main", self.path)
         result = self.post("/heartbeat", protocol=3, request_id="switch")
         self.stop_bridge()
@@ -296,7 +308,7 @@ class WatcherContracts(RustServer, unittest.TestCase):
 
     def test_watcher_and_wait_for_echo(self):
         self.snapshot(protocol=3)
-        atomic_write(self.workspace.work_file("main", self.path), "return 2")
+        save(self.workspace.work_file("main", self.path), "return 2")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with self.workspace.connect() as db:
@@ -498,7 +510,7 @@ class LockedSaveContracts(RustServer, unittest.TestCase):
         self.snapshot(protocol=3)
         full = self.package / "disk-full"
         full.touch()
-        atomic_write(self.workspace.work_file("main", self.path), "return 987")
+        save(self.workspace.work_file("main", self.path), "return 987")
         deadline = time.monotonic() + 5
         while not (self.package / "archive-failed").exists() and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -524,7 +536,7 @@ class LockedSaveContracts(RustServer, unittest.TestCase):
         self.snapshot(protocol=3)
         lock = self.package / "locked"
         lock.touch()
-        atomic_write(self.workspace.work_file("main", self.path), "return 123")
+        save(self.workspace.work_file("main", self.path), "return 123")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with self.workspace.connect() as db:
@@ -636,7 +648,7 @@ class HelperContracts(RustServer, unittest.TestCase):
 
     def test_lost_helper_reply_does_not_reissue_operation(self):
         self.snapshot(protocol=3)
-        atomic_write(self.workspace.work_file("main", self.path), "return 9")
+        save(self.workspace.work_file("main", self.path), "return 9")
         job = self.workspace.queue_apply("main", self.path)
         (self.workspace.state / "crash").touch()
         payload = {"place_id": 1, "session": "observer-1", "mode": "Edit", "epoch": 1,

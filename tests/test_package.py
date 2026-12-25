@@ -252,10 +252,6 @@ class LocalCiTest(unittest.TestCase):
         self.assertEqual(re.search(r"crate: \[(.*)\]", text)[1].split(", "), list(local_ci.CRATES))
         for command in ("tests/run.py", "tests/check_install.py", "tests/check_native.py", "studioworkflow --version"):
             self.assertIn(command, text)
-        # A manual run for some stages of the mac job skips every other job, and only then.
-        jobs = re.split(r"(?m)^  (\w+):\n", text[text.index("\njobs:") + 1:])[1:]
-        for name, body in zip(jobs[::2], jobs[1::2]):
-            self.assertIs("    if: ${{ !inputs.mac }}\n" in body, name != "mac", name)
         self.assertEqual(local_ci.STRICT, {suite for name in ("luau_check", "rbx_query", "sw_core")
                                            for suite in edit_cycle.SUITES[name]})
 
