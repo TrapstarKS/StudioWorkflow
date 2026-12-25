@@ -134,12 +134,19 @@ class Report:
 
     @contextmanager
     def step(self, name):
+        """Each step is a turn, so another heavy command can enter between two."""
+        with turn.hold():
+            yield from self.logged(name)
+
+    def logged(self, name):
         """Its output goes to a log. Only a failure prints it."""
         log = self.logs / f"{len(list(self.logs.glob('*.log'))) + 1:02}-{name.replace(' ', '-')}.log"
         started, entry = time.monotonic(), {"name": name, "passed": False}
         self.data["steps"] = [step for step in self.data["steps"] if step["name"] != name] + [entry]
         with log.open("w", encoding="utf-8", errors="replace") as stream:
             def run(command, **options):
+                if options.get("env") and turn.MARK in os.environ:  # that copy is older than this turn
+                    options["env"] = {**options["env"], turn.MARK: os.environ[turn.MARK]}
                 stream.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
                 stream.flush()
                 done = subprocess.run(list(map(str, command)), stdin=subprocess.DEVNULL, stdout=stream,
@@ -394,6 +401,7 @@ def main(argv=None):
                         help=f"also build, without running, {', '.join(CROSS)}")
     parser.add_argument("--python", action="append", help=f"version or path, repeatable (default {', '.join(PYTHONS)})")
     parser.add_argument("--fresh", action="store_true", help="run every step again, whatever passed before")
+    parser.add_argument("--now", action=turn.Now)
     parser.add_argument("-j", "--jobs", type=int, default=6, help="compiler jobs and tests at the same time")
     args = parser.parse_args(argv)
     with alone():
