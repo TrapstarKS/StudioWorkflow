@@ -7,6 +7,7 @@ therefore never has the caller as its parent: on Windows it is born below the de
 import os
 import subprocess
 import sys
+import time
 
 UNKNOWN = "unknown"  # the exit code of a process that is nobody's child here
 OUTSIDE = False  # POSIX: the bridge has its own session already, and as the parent it can read an exit code
@@ -53,12 +54,12 @@ class Orphan:
     """A service below init. Only its parent could read an exit code."""
 
     def __init__(self, pid):
-        self.pid, self.returncode = pid, None
+        self.pid, self.started, self.returncode = pid, time.time(), None
 
     def poll(self):
         if self.returncode is None:
-            from .mcp import process_identity
-            if process_identity(self.pid) is None:
+            from .mcp import process_matches
+            if not process_matches({"pid": self.pid, "started": self.started}):  # its PID can go to a later process
                 self.returncode = UNKNOWN
         return self.returncode
 

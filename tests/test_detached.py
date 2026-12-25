@@ -152,6 +152,13 @@ class DetachedTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             detached._below_init([str(self.folder / "missing")], subprocess.DEVNULL, None, None)
 
+    def test_a_later_process_with_the_same_pid_is_not_the_service(self):
+        service = detached.Orphan(4321)
+        now = time.time()
+        for identity, code in ((("tc", now), None), ((None, None), None), (("other", now + 60), detached.UNKNOWN)):
+            with self.subTest(identity=identity), patch.object(mcp, "process_identity", return_value=identity):
+                self.assertEqual(service.poll(), code)
+
     @unittest.skipUnless(os.name == "nt", "Windows windows")
     def test_a_window_the_user_works_in_outlives_the_session_that_opened_it(self):
         quiet = Path(REAL).with_name("pythonw.exe")  # no console on the screen of whoever runs this
