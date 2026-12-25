@@ -142,13 +142,14 @@ studioworkflow rbxl --file sample.rbxl --action scan --class Sound --property So
 | Field | Meaning |
 | --- | --- |
 | `under`, `class`, `name` | Which instances to read: below this path, of this class or a subclass, with this text in the name in any case. For one exact class match `ClassName` with `^Script$` |
-| `properties` | What to read. `Name`, `ClassName`, `Source`, `Tags`, `Attributes` (each as `Name=value`) and `Attributes.<name>` count as properties. Left out, a `pattern` is tried on every stored text except `Source` and `Attributes` |
+| `properties` | What to read. `Name`, `ClassName`, `Source`, `Tags`, `Attributes` (each as `Name=value`) and `Attributes.<name>` count as properties. Left out, a `pattern` is tried on every stored text, font family and 64-bit number (`HumanoidDescription.Shirt`), except the properties the answer lists in `not_read` |
 | `pattern` | A regular expression on the value as text. Values that are not text are written as `get` shows them, such as `Enum.Material.Neon`, `true` or `[4.0,1.0,2.0]`. `(?i)` ignores case. Look-around and back-references are not supported |
-| `group_by` | Counts in place of instances. `value` and `match` count values and hits, `match` by the first capture group. `class` and `parent` count instances, `parent` by the child of `under` they are in, itself included |
+| `group_by` | Counts in place of instances. `value` and `match` count values and hits, `match` by the first capture group. `class` and `parent` count instances, `parent` by the name of the child of `under` they are in, itself included. Children with the same name share a row |
 | `limit`, `context` | Rows in the answer (50, up to 1,000) and characters around each hit in `Source` or a long text (60, up to 500) |
 
 - Each class answers with the name it stores. `MeshId` reads `MeshContent` and `SoundId` reads `AudioContent`. `stored_as` lists these names, and `missing` the properties that no scanned instance stores.
 - `total` and `total_groups` count the whole pass. `truncated` says that rows were left out, by `limit` or because rows stop at about 40,000 bytes. Narrow `under` or group instead of raising the limit.
+- Before you call an asset unused, scan again with `"properties":["Source","Attributes"]`. A `pattern` alone does not read them.
 - When nothing matches, `note` gives the reason: no such class, no such property or no such text.
 - A text over 200 characters comes as `chars`, `hits` and up to five `excerpts` with their line. Read the rest with `get`.
 

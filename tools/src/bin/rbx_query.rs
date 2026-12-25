@@ -7,8 +7,9 @@
 //!   scan:   {under?, class? (IsA), name? (as in find), properties?: [names], pattern? (regular expression),
 //!            group_by?: "value"|"match"|"class"|"property"|"parent", limit? (50), context? (60)}
 //!           Reads the named properties of every instance below under as text, or without names every stored
-//!           text but Source, and keeps what the pattern matches. Name, ClassName, Tags, Attributes and
-//!           Attributes.<name> count as properties. group_by=match counts the first capture group.
+//!           text, font family and 64-bit number but those in not_read, and keeps what the pattern matches.
+//!           Name, ClassName, Tags, Attributes and Attributes.<name> count as properties. group_by=match
+//!           counts the first capture group.
 //!   get:    {path, properties?: [names], offset?: 0, max_chars?: 2000, decode_attributes?: false}
 //!           Select Source explicitly. Text pages count Unicode scalar values, starting at zero.
 //!   export: {path, out}   (writes the subtree as .rbxm, or .rbxmx when out ends with .rbxmx)

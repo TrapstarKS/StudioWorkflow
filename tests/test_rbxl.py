@@ -221,6 +221,7 @@ class RbxlQueryTest(unittest.TestCase):
                                             "values": {"Size": [4, 7, 0.5], "Anchored": True}}])
         source = scan(properties=["Source"], pattern="hi", context=1)["matches"][0]["values"]["Source"]
         self.assertEqual(source, {"chars": 11, "hits": 1, "excerpts": [{"line": 1, "text": '"hi"'}]})
+        self.assertIn("Source", scan(pattern="hi")["not_read"])
         classes = scan(under="Map", group_by="class")
         self.assertEqual([(row["class"], row["count"]) for row in classes["groups"]], [("Part", 2), ("Script", 1)])
         self.assertIn("none matched", scan(properties=["Name"], pattern="Nope")["note"])
