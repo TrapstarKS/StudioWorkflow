@@ -3205,7 +3205,8 @@ def drop_older_saved(folder, key, version):
 
 
 def play_place(game, a, *, captures=None, hold=None):
-    """Returns (place file, profile key, origin or None, export to keep or drop afterwards, prepare step or None)."""
+    """Returns (place file, profile key, origin or None, PlaceCopy to close afterwards or None, prepare step or None)."""
+    from .play_copy import PlaceCopy
     source = a.get("source")
     if a.get("file"):
         if source:
@@ -3240,7 +3241,7 @@ def play_place(game, a, *, captures=None, hold=None):
 
     def prepare_live(job):
         job.saved_asset_place_id = place_id
-        job.one_use_place = True  # each export is a new file, so no later Play finds this one in a warm process
+        exported.settle(job)
 
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
@@ -3248,21 +3249,24 @@ def play_place(game, a, *, captures=None, hold=None):
         if not last.is_file():
             raise ToolError('No earlier export of this place is kept (a live play_test leaves one); use source="saved" '
                             "or file=")
-        return last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, None, None
+        copy = PlaceCopy(last)
+        return (last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, copy,
+                copy.settle)
     folder.mkdir(parents=True, exist_ok=True)
-    exported = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
+    path = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
+    exported = PlaceCopy(last, path)
     try:
-        game.live(key, "export", path=str(exported))
+        game.live(key, "export", path=str(path))
     except NotLive as error:
-        exported.unlink(missing_ok=True)
+        exported.close(cancelled=True)
         kept = ', source="last" the copy a play_test last exported' if last.is_file() else ""
         raise ToolError(f"play_test plays the live place and no observer is live for it ({error.detail}). Without "
                         'connect (Roblox Studio may keep the place open): source="saved" plays the version last saved '
                         f"to Roblox{kept}, file= a local .rbxl.") from error
     except BaseException:
-        exported.unlink(missing_ok=True)
+        exported.close(cancelled=True)
         raise
-    return exported, key, None, exported, prepare_live
+    return path, key, None, exported, prepare_live
 
 
 def local_scripts(game, a, key):
@@ -3272,14 +3276,6 @@ def local_scripts(game, a, key):
     if not folder.is_dir():
         raise ToolError(f"No script files of {key} in this workspace ({folder})")
     return folder
-
-
-def keep_export(exported, key):
-    """Kept as <key>-last.rbxl for source="last"."""
-    try:
-        os.replace(exported, exported.with_name(f"{key}-last.rbxl"))
-    except OSError:
-        exported.unlink(missing_ok=True)
 
 
 def pending_plays():
@@ -4201,10 +4197,7 @@ def start_kiu_play(game, a, *, visual=None):
             finally:
                 release_saved(held)
                 if exported is not None:
-                    if job.cancelled:
-                        exported.unlink(missing_ok=True)
-                    else:
-                        keep_export(exported, key)
+                    exported.close(job.cancelled)
             if job.result is not None:
                 if seed_report is not None:
                     job.result["seeded_from_real"] = seed_report
@@ -4225,7 +4218,7 @@ def start_kiu_play(game, a, *, visual=None):
         if job is None:
             release_saved(held)
             if exported is not None:
-                exported.unlink(missing_ok=True)
+                exported.close(cancelled=True)
 
 
 # --- Studio MCP proxy ---

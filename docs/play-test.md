@@ -43,8 +43,9 @@ A Play that fails its test keeps its worker. A failed step, a script error, a ki
 | `engine fault`, `graphics fault` | The simulator stopped by itself, did not confirm its stop or left a picture unfinished on the GPU. |
 | `incomplete log` | Output was lost, so the report is incomplete. See `log_incomplete`. |
 | `run error`, `account not confirmed`, `temporary files left` | The request failed, the Studio account did not match or the cleanup did not finish. |
-| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. |
-| `run limit`, `age limit`, `another process waits for this place`, `live export used once` | Normal limits. Every live run exports a new file, so no later run can reuse its worker. |
+| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. Only an older binary answers this: a current one sends its report before it frees the place, the host measures it five seconds later, and a process too large ends then without a word. |
+| `run limit`, `age limit`, `another process waits for this place` | Normal limits. |
+| `live export used once` | Another run was playing `<place>-last.rbxl`, so this one played an export of its own. |
 | `told by play_test` | An older `play_test` binary, which ends its worker after every failed test and gives no reason. [Update it](setup.md#update). |
 
 ## Asset access and player identity
@@ -314,7 +315,7 @@ On failure, check `stopped` and the optional top-level `not_stopped` array. It l
 | --- | --- |
 | `"live"` (default) | The live Team Create place. Needs `connect`. |
 | `"saved"` | The version last saved to Roblox, downloaded with the Open Cloud key. No `connect`, and it works while Roblox Studio has the place open. |
-| `"last"` | The copy the last live run exported. |
+| `"last"` | The copy the last live run exported, `.studio-workflow/play/<place>-last.rbxl`. |
 
 Use `file` for a local `.rbxl` or `.rbxlx` and omit `source`. Use `saved` only with permission to retrieve the place. Verify the version or export age in `place_source` where available. A prior export or cloud save can lag behind the workspace.
 
