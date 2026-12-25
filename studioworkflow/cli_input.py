@@ -4,7 +4,6 @@ import argparse
 import codecs
 import difflib
 import json
-import locale
 from pathlib import Path
 import re
 import sys
@@ -20,17 +19,15 @@ COMMANDS = {
 
 
 def text_of(data, source):
-    """PowerShell writes UTF-16 with a mark, editors a UTF-8 mark, and Python alone would read both in the code page."""
+    """PowerShell writes UTF-16 with a mark, editors a UTF-8 mark, and Python alone would read both in the code page.
+    A console and an editor of one PC can use different code pages, so any other encoding is refused, never guessed."""
+    marked = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     try:
-        if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-            text = data.decode("utf-16")
-        else:
-            try:
-                text = data.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = data.decode(locale.getpreferredencoding(False))
-    except (UnicodeError, LookupError):
-        raise ValueError(f"Cannot read {source}: send it as UTF-8") from None
+        text = data.decode("utf-16" if marked else "utf-8-sig")
+    except UnicodeDecodeError as error:
+        found = f"it is not {'UTF-16' if marked else 'UTF-8'} text (byte 0x{data[error.start]:02x} at {error.start})"
+        raise ValueError(f"Cannot read {source}: {found}. Nothing was run. Send it as UTF-8. In JSON a letter can also go "
+                         "as \\u00e7.") from None
     return text.replace("\r\n", "\n")
 
 

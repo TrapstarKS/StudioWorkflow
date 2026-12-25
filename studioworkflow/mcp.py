@@ -5193,7 +5193,8 @@ def tool_cloud_luau(game, a):
         return game.cloud().poll_luau(a["task"])
     script = a.get("script")
     if not script and a.get("file"):
-        script = Path(a["file"]).read_text(encoding="utf-8")
+        from .cli_input import text_of
+        script = text_of(Path(a["file"]).read_bytes(), a["file"])
     if not script:
         raise ToolError("give script (Luau source) or file")
     return game.cloud().run_luau(game.universe(place), game.place_id(place), script, version=a.get("version"),
