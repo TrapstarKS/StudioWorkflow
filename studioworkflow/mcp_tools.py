@@ -91,7 +91,7 @@ def confirms(name, action):
 INSTRUCTIONS = (
     "In a Roblox game folder call status once. Outside one, admin action=setup with the place_id. place is an alias "
     "of studio-workflow.json, or project/alias in a catalog. Make every edit in the .luau files under "
-    "studio/<place>/Files, then call sync once with all paths: only in_sync and applied are delivered, with no "
+    "studio/<place>/Files, then call sync action=finish once with all paths: only in_place is delivered, with no "
     "verify after it, and waiting_for_editor goes by itself later. New files need edit action=apply with "
     "create=true and paths. studio/<place>/Source is a read-only mirror: never edit it. instances answers with the "
     "place in the observer, in Studio or closed: read source and age_seconds. Never repeat a write whose result is "

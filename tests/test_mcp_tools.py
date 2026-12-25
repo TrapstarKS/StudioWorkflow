@@ -46,7 +46,7 @@ class ShortListTests(unittest.TestCase):
         self.assertLess(size * 3, len(json.dumps(self.listed(""), separators=(",", ":"))))
 
     def test_the_instructions_match_the_list(self):
-        for mode, name in (("", "wait_synced once"), ("short", "sync once")):
+        for mode, name in (("", "finish once"), ("short", "sync action=finish once")):
             with self.subTest(mode=mode), mock.patch.dict(os.environ, {mcp_tools.LIST: mode}):
                 self.assertIn(name, mcp.handle(self.game, {"method": "initialize", "params": {}})["instructions"])
 

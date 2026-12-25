@@ -5,7 +5,7 @@
 - `scan` answers about the whole file in one call. Where an asset is used: `pattern: "123456789"`. Which IDs and how often: `pattern: "rbxassetid://(\\d+)", group_by: "match"`. How a property is set: `class: "BasePart", properties: ["Material"], group_by: "value"`. What is heavy: `under: "ServerStorage", group_by: "parent"`.
 - Read `total`, `truncated`, `missing`, `not_read` and `note` before a conclusion. Before you call an asset unused, scan again with `properties: ["Source","Attributes"]`.
 - `get` gives one instance. Ask for the `properties` that you need, `"Source"` with `offset: 0, max_chars: 2000`. For attributes set `decode_attributes: true`. Follow `next_offset` to null and join the parts in order.
-- The file stays open between calls, while a Lune script opens it again. Send independent queries in one message.
+- `action: "run"` with `code` or `script` answers what a scan cannot. The script sees the file as `place` and `game`, `place:Query{class=, under=}` lists instances without a loop, and it cannot write. The file stays open between calls, while a Lune script opens it again. Send independent queries in one message.
 
 ## Private assets
 
@@ -26,6 +26,6 @@
 
 ## Video
 
-- `{"capture":{"video":true,"fps":60,"duration":1}}` in `mode: "play"`, in adjacent steps, up to 30 simulated seconds. Get the camera and the timing right with PNG first and record once. `preview: true` is 15 fps at half size.
-- It needs FFmpeg with libx264, outside the workspace (`status.encoder`). Never install it unasked.
-- It is good with `ok: true`, `visual.sampling_complete`, `video.ok`, and `video.png_files` equal to `requested_png_files`. Look at the motion too. Never speed up or repeat frames to fill a gap. See `docs/recording.md`.
+- `{"capture":{"video":true,"fps":60,"duration":1}}` in `mode: "play"`, in adjacent steps, up to 30 simulated seconds. Get the camera and the timing right with PNG first and record in full size once, for the clip that was asked for. What only you will watch is a short `preview: true` (15 fps, half size).
+- It needs FFmpeg with libx264, outside the workspace (`status` with `mode: "full"`, `encoder`). Never install it unasked.
+- It is good with `ok: true`, `visual.sampling_complete`, `video.ok`, and `video.png_files` equal to `requested_png_files`. Look at the motion too. Never speed up or repeat frames to fill a gap. A day later only the MP4, the report and the first and last frame are left: copy out a frame that you still need. See `docs/recording.md`.

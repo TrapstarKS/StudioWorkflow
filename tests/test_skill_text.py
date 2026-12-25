@@ -43,7 +43,7 @@ class SkillTextTest(unittest.TestCase):
     def test_nobody_is_told_to_check_twice_or_to_ask_twice(self):
         for text in (CORE, mcp.INSTRUCTIONS):
             self.assertRegex(flat(text), r"status(\(mode=\"health\", place=ALIAS\)`)? once")
-            self.assertRegex(flat(text), r"no verify_sync after it|`verify_sync` after a good `wait_synced`")
+            self.assertRegex(flat(text), r"no verify_sync or saved after it|`verify_sync` or `check_syntax` around a `finish`")
         self.assertIn("do not ask again", CORE)
         self.assertIn("Publishing, takeover, closing Studio, stopping a Play, live player data and Robux are approved each time", CORE)
         for text in (mcp.INSTRUCTIONS, mcp_tools.INSTRUCTIONS):
@@ -53,7 +53,7 @@ class SkillTextTest(unittest.TestCase):
     def test_done_is_never_said_of_an_answer_that_proves_less(self):
         done = dict(re.findall(r"(?m)^\d\. \*\*(.+?)\.\*\* .*?\*\*Done:\*\* (.+)$", CORE))
         # An older bridge can say applied before the place was seen with this text.
-        self.assertIn("none has `local_matches_place: false`", done["Edit scripts"])
+        self.assertIn('`verdict: "in_place"`', done["Edit scripts"])
         self.assertIn("`delivery.status` is not `partial`", done["Instances"])
         # A save by Studio has no receipt_confirmed, and the read that stands in for a save says read_only.
         self.assertIn("without `receipt_confirmed: false` or `read_only: true`", done["Save"])
