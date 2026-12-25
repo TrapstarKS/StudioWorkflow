@@ -1271,6 +1271,7 @@ def _asset_report(request, result):
                 report["probe_note"] = ("Script.Source requires PluginOrOpenCloud. Play probes cannot read it. "
                                         "Use the workspace's script files or rbxl_query export on an authorized local copy.")
         visual = report.get("visual")
+        no_id = play_assets.failures_without_id(report)
         play_assets.capture_details(report, visual, request)
         shots = visual.get("captures") if isinstance(visual, dict) else None
         incomplete = isinstance(shots, list) and any(
@@ -1289,7 +1290,13 @@ def _asset_report(request, result):
             hint = ("Check asset_access for the Studio account's asset request results." if authorized else
                     'For restricted assets use asset_auth="studio" with an authorized Studio account.')
             count = report.get("assets_failed")
-            heading = f"{count} asset load failures. " if _integer(count, 1, 2**64 - 1) else ""
+            counted = _integer(count, 1, 2**64 - 1)
+            heading = f"{count} asset load failures. " if counted else ""
+            if no_id and counted:
+                alone = no_id >= count
+                hint = (("None of them names an asset ID" if alone else f"{no_id} of them name no asset ID")
+                        + ", so account access does not change them. See assets_failed_no_id for each address and instance."
+                        + ("" if alone else " " + hint))
             report["asset_note"] = (f"WARNING: {heading}Some content failed to load or was pending. Missing content alone does not "
                                     "confirm a permissions issue. " + hint)
         if plain and not authorized:
@@ -1577,6 +1584,7 @@ def _play(request, job):
         if not full:
             fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
                       "visual", "video", "assets_failed", "asset_counts",
+                      "assets_failed_no_id", "assets_failed_no_id_omitted",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
                       "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",
                       "asset_scope", "asset_failures_reset", "asset_report", "error",

@@ -1,4 +1,5 @@
 //! One viewport per scenario. The simulation is paused while a frame is collected.
+pub(super) use assets::unnamed_failure;
 use super::video;
 use egui::{Pos2, Rect, Vec2};
 use glam::Vec3;

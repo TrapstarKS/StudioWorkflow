@@ -28,7 +28,7 @@ const SECRETS: [&str; 13] = [
     "roblosecurity", "bearer", "cookie", "apikey", "api_key", "api-key", "api key", "token", "signature", "secret", "password",
     "credential", "authorization",
 ];
-const FILES: [&str; 10] = ["json", "ttf", "otf", "png", "jpg", "jpeg", "bmp", "tga", "dds", "gif"];
+const FILES: [&str; 11] = ["json", "ttf", "otf", "png", "jpg", "jpeg", "bmp", "tga", "dds", "gif", "mesh"];
 /// What a reason says, and the words a report has for it. The first comes before the rest: its text repeats a name.
 const REASONS: [(&str, &str); 14] = [
     ("no font family", "no such font family"),
@@ -628,14 +628,18 @@ fn has_key(text: &str) -> bool {
         .any(|run| run.len() >= KEY && run.bytes().any(|b| b.is_ascii_digit()))
 }
 
-/// Whether a report may repeat the name of an instance, which can have dots of its own.
-fn public_name(name: &str) -> bool {
-    let whole = name.replace('.', "_").to_ascii_lowercase();
-    !has_key(&whole)
-        && !SECRETS.iter().any(|word| whole.contains(word))
-        && name.chars().all(|c| {
+fn public_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !has_key(&lower)
+        && !SECRETS.iter().any(|word| lower.contains(word))
+        && text.chars().all(|c| {
             !c.is_ascii() || c.is_ascii_control() || c.is_ascii_alphanumeric() || " ._+!(),'[]-".contains(c)
         })
+}
+
+/// Whether a report may repeat the name of an instance, which can have dots of its own.
+fn public_name(name: &str) -> bool {
+    public_text(&name.replace('.', "_"))
 }
 
 /// The path of an object, without the names that can hold an address or a key. Each is judged before they are joined:
@@ -738,6 +742,18 @@ fn public_reason(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     REASONS.iter().find(|(says, _)| lower.contains(says))
         .map_or_else(|| super::super::asset_reason(text), |(_, told)| told.to_string())
+}
+
+/// `Image "address" failed to load in "path": reason` as a row, for an address that names no asset id. The names of the
+/// path come joined, and one can have dots of its own: the path is public whole or not at all.
+pub(in crate::play) fn unnamed_failure(line: &str, reason: &str) -> Value {
+    let (head, rest) = line.split_once("\" failed to load in \"").unwrap_or((line, ""));
+    let (word, address) = head.split_once('"').unwrap_or((head, ""));
+    let path = rest.rsplit_once("\": ").or_else(|| rest.split_once('"')).map_or(rest, |(path, _)| path);
+    json!({
+        "kind": if word.trim_end().ends_with("Mesh") { "mesh" } else { "image" }, "asked": public_content(address),
+        "where": if public_text(path) { plain(path) } else { REDACTED.into() }, "reason": reason,
+    })
 }
 
 /// What is drawn in the place of what was asked for: a published face, or a file of Studio's by its name.

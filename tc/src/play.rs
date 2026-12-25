@@ -1688,6 +1688,8 @@ fn asset_reason(text: &str) -> String {
 
 // The ids one report lists as failed. A place names at most this many.
 const MAX_FAILED: usize = 16384;
+// The failures without an asset id that one report tells.
+const MAX_UNNAMED: usize = 32;
 
 // `Image "rbxassetid://123" failed to load in "Hud": http 403`
 fn failed_asset(text: &str) -> Option<u64> {
@@ -1766,6 +1768,9 @@ pub struct PlayLog {
     // Each failed asset id with its first reason.
     failed: BTreeMap<u64, String>,
     failed_lost: bool,
+    // What failed under an address that names no id.
+    unnamed: Vec<Value>,
+    unnamed_lost: usize,
     pub refused: usize,
     pub problems: engine::Problems,
     prints: Option<Prints>,
@@ -1818,7 +1823,7 @@ impl PlayLog {
         Self {
             cursor: 0, gap: false, signals: Vec::new(), signal_bytes: 0, signals_lost: 0,
             kicked: Vec::new(), kicks_seen: 0, kicks_lost: 0, assets: 0, reasons: Map::new(), reasons_dropped: 0,
-            failed: BTreeMap::new(), failed_lost: false,
+            failed: BTreeMap::new(), failed_lost: false, unnamed: Vec::new(), unnamed_lost: 0,
             refused: 0, problems: engine::Problems::new(limit), prints: full.then(Prints::default),
             muted: None, fault: None,
         }
@@ -1910,6 +1915,8 @@ impl PlayLog {
                 } else {
                     self.failed_lost = true;
                 }
+            } else {
+                self.record_unnamed(visual::unnamed_failure(&line.text, &reason));
             }
             if let Some(count) = self.reasons.get_mut(&reason) {
                 *count = json!(count.as_u64().unwrap_or(0) + 1);
@@ -1933,6 +1940,17 @@ impl PlayLog {
             && (line.kind == LogKind::Print || (line.kind == LogKind::Info && !line.text.starts_with("Stack: ")))
         {
             prints.record(line, 2000, 1024 * 1024);
+        }
+    }
+
+    fn record_unnamed(&mut self, row: Value) {
+        if self.unnamed.contains(&row) {
+            return;
+        }
+        if self.unnamed.len() < MAX_UNNAMED {
+            self.unnamed.push(row);
+        } else {
+            self.unnamed_lost += 1;
         }
     }
 
@@ -2005,6 +2023,12 @@ impl PlayLog {
             report["assets_failed_why"] = json!(self.reasons);
             if self.reasons_dropped > 0 {
                 report["assets_failed_why_dropped"] = json!(self.reasons_dropped);
+            }
+        }
+        if !self.unnamed.is_empty() {
+            report["assets_failed_no_id"] = json!(self.unnamed);
+            if self.unnamed_lost > 0 {
+                report["assets_failed_no_id_omitted"] = json!(self.unnamed_lost);
             }
         }
         if self.incomplete() {
@@ -4055,6 +4079,50 @@ mod log_tests {
         asset_failures([&full], &mut report);
         assert_eq!(report["asset_failures"].as_array().unwrap().len(), MAX_FAILED);
         assert_eq!(report["asset_failures_truncated"], true);
+    }
+
+    #[test]
+    fn a_failure_without_an_asset_id_says_where_it_is_and_nothing_private() {
+        let mut log = PlayLog::new(1, false);
+        let told = |log: &PlayLog| {
+            let mut report = json!({});
+            log.annotate(&mut report);
+            report
+        };
+        let mut seq = 0;
+        let mut fail = |log: &mut PlayLog, text: &str| {
+            seq += 1;
+            log.record(&line(seq, LogKind::Error, "kiustudio", text), &scripted());
+        };
+        for text in [
+            r#"Image "rbxasset://textures/face.png" failed to load in "Players.Guest1.PlayerGui.Hud.Icon": Request failed"#,
+            r#"Image "rbxasset://textures/face.png" failed to load in "Players.Guest1.PlayerGui.Hud.Icon": Request failed"#,
+            r#"Mesh "rbxasset://fonts/torso.mesh" failed to load in "Workspace.Rig "Old": x.Torso": HTTP 404 (Not Found)"#,
+            r#"Image "https://example.invalid/a.png?key=secret" failed to load in "Workspace.Sign.Decal": Request failed"#,
+            r#"Image "my picture" failed to load in "Workspace.https://example.invalid": private words"#,
+            r#"Image "rbxassetid://12" failed to load in "Workspace.Known": HTTP 403 (Forbidden)"#,
+            r#"6 meshes failed to load: Request failed. The first ones: Mesh "rbxasset://fonts/head.mesh" failed to load in "Workspace.A"; Mesh "id" failed to load in "Workspace.B""#,
+        ] {
+            fail(&mut log, text);
+        }
+        let report = told(&log);
+        assert_eq!(log.assets, 7, "every failure is still counted");
+        assert_eq!(report["assets_failed_no_id"], json!([
+            {"kind":"image", "asked":"rbxasset://textures/face.png", "where":"Players.Guest1.PlayerGui.Hud.Icon", "reason":"request failed"},
+            {"kind":"mesh", "asked":"rbxasset://fonts/torso.mesh", "where":"(redacted)", "reason":"HTTP 404"},
+            {"kind":"image", "asked":"a web address", "where":"Workspace.Sign.Decal", "reason":"request failed"},
+            {"kind":"image", "asked":"(redacted)", "where":"(redacted)", "reason":"unknown"},
+            {"kind":"mesh", "asked":"rbxasset://fonts/head.mesh", "where":"Workspace.A", "reason":"unknown"},
+        ]));
+        assert!(report.get("assets_failed_no_id_omitted").is_none());
+        for n in 0..40 {
+            fail(&mut log, &format!(r#"Image "rbxasset://textures/{n}.png" failed to load in "Hud": Request failed"#));
+        }
+        let report = told(&log);
+        assert_eq!(report["assets_failed_no_id"].as_array().unwrap().len(), MAX_UNNAMED);
+        assert_eq!(report["assets_failed_no_id_omitted"], 40 + 5 - MAX_UNNAMED);
+        assert_eq!(report["assets_failed_why"]["request failed"], 43);
+        assert!(told(&PlayLog::new(1, false)).as_object().unwrap().is_empty());
     }
 
     #[test]
