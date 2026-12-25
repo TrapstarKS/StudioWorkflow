@@ -5764,28 +5764,26 @@ def render(value):
     return text
 
 
-INSTRUCTIONS = ("Load deferred tools in one ToolSearch with every name the task needs. In a Roblox game folder call "
-                "status first and check that its place_id is the game you were asked about. Outside one, call setup "
-                "with the place_id only if the game has no studio-workflow.json yet. In a running Studio playtest "
-                "keep Play running, leave Files/ untouched and use studio_call with arguments.studio_id and "
-                "arguments.datamodel_type. Do not stop Play, save, close or reconnect as part of an edit or check. "
-                "Get separate user approval for each action and target. Otherwise edit local .luau files under "
-                "studio/<place>/Files with normal file tools, then call wait_synced once with every saved path "
-                "(paths). A new file creates no script: when the user wants it in the place, call apply once with "
-                "create=true and paths. studio/<place>/Source is a read-only mirror: never edit it and leave it out "
-                "of searches. explorer, get_instance and find_instances answer with the place in the observer, in "
-                "Studio or closed: read source and age_seconds. set_properties, create_instance, delete_instance and "
-                "live_luau go once to the editor that has the place: never repeat one whose result is unknown. A "
-                "refusal names its reason and Next: follow it instead of repeating the call. play_test runs a "
-                "headless Play without Studio (source=\"saved\" when Studio has the place open: never take_over a "
-                "Studio the user works in). Put every check and camera angle in the steps of one run, and run again "
-                "only after the game changed or a check failed. Open Studio only when authorized for work that "
-                "requires it. verify_sync checks that files and place match. Never pass confirm=true unless the user "
-                "asked for that action. Keep wait and timeout at 50 s or less: clients drop a call after about 60. "
-                "The client prefixes these names (mcp__plugin_studioworkflow_studioworkflow__<tool> or "
-                "mcp__studioworkflow_connector__<tool>). Do not register the server again. A StudioWorkflow command "
-                "named in CLAUDE.md or AGENTS.md comes first. On \"session expired\" use the other prefix, or the CLI "
-                "with --root GAME_FOLDER.")
+INSTRUCTIONS = ("Load the deferred tools of a task in one ToolSearch. In a Roblox game folder call status once: its "
+                "place_id must be the game you were asked about. Outside one, call setup with the place_id, only if "
+                "there is no studio-workflow.json. Scripts: make every edit in .luau files under "
+                "studio/<place>/Files, then call wait_synced once with all paths and check_syntax=true. in_sync and "
+                "applied are delivered: no verify_sync after it. A new file creates no script: apply once with "
+                "create=true and paths. studio/<place>/Source is a read-only mirror: leave it out of searches. "
+                "explorer, get_instance and find_instances answer in any state: read source and age_seconds. Never "
+                "repeat a write whose result is unknown: read the target. A refusal gives a reason and Next: follow "
+                "it, do not repeat the call. play_test runs the game without Studio (source=\"saved\" when Studio has "
+                "the place open: never take_over a Studio the user works in). Put every check and camera angle in "
+                "the steps of one run, and rerun only after a change or failed check. In a Studio playtest keep "
+                "Play running, leave Files/ alone and use studio_call with arguments.studio_id and "
+                "arguments.datamodel_type. Never stop Play, save, close or reconnect for an edit or check. Get "
+                "separate user approval for each kind of action and place, like opening Studio. One already given "
+                "for this work counts, except to publish, take over, close Studio, stop a Play, change live data or "
+                "spend Robux. confirm=true only for what was approved. A subagent delivers its own files, returns "
+                "path and state, and does not save unless told to. Keep wait and timeout at 50 s or less. Names "
+                "have a prefix (mcp__plugin_studioworkflow_studioworkflow__ or mcp__studioworkflow_connector__). Do "
+                "not register the server again. A StudioWorkflow command named in CLAUDE.md or AGENTS.md comes "
+                "first. On \"session expired\" use the other prefix, or the CLI with --root GAME_FOLDER.")
 
 
 def handle(game, message):

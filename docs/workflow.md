@@ -25,6 +25,23 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 
 `read` defaults to 60 lines and 16,000 source characters; maximums are 200 lines and 64,000 characters. `next_line` identifies remaining text. `partial_line` means the last line was cut by the character cap; increase the cap or read that line with local tools. The observed hash refers to Studio's indexed version, not the current local file.
 
+## Shortest way per task
+
+An agent gets these sequences from the skill, and the same order works from a terminal. Each ends at its last answer: the bridge checks the owner, the session, the inventory and the base of an edit by itself, and a refusal names what is missing.
+
+| Task | Calls, in order | It is done when |
+| --- | --- | --- |
+| Edit scripts | Edit all the files, then one `wait_synced` with `paths` and `check_syntax: true` | Each file is `in_sync` or `applied`, and `syntax.ok` is true |
+| New scripts | `check_syntax`, one `apply` with `create: true`, then edit the scripts that require them and one `wait_synced` | Each new file is `created` with `confirmed: true` |
+| Interface or behavior | One `play_test` with `local_scripts` and every check in `steps`. Fix all that it shows and run once more, then deliver | The last run passes and its pictures show the change |
+| Instances | One read for the exact paths, then `set_properties`, or one `live_luau` that returns what it reads back | The values are right and `delivery.status` is not `partial` |
+| Read a file | One `rbxl_query` with `action: "scan"` per question | `truncated` is false |
+| Save | `studio` with `action: "save"`, after the last delivery | `state` is `saved` or `nothing_new`, without `receipt_confirmed: false` or `read_only: true` |
+
+`status` is needed once, to see which game this is. After a delivered `wait_synced`, `verify_sync` finds nothing new about those files: it is for a place whose state nobody knows.
+
+When several agents work on one place, give each its own files and what is already known. Each one delivers and reports its files. Only the agent that divided the work saves, once, after the last of them.
+
 ## Command reference
 
 | Command | Purpose |
@@ -123,6 +140,8 @@ For CLI `read --place lobby --batch -`, pipe just the array in `paths`. Use 1–
 Call MCP `place_diff` with `{"place":"lobby"}` to get the current `cursor`. On the next read, supply that integer as `since` for the same place. Pass each new cursor back while `more` is true. The default `limit` is 40 (1–100). Expect observed script events (`added`, `changed`, `removed`) with paths and timestamps. Check `inventory` for freshness. Use `changes` for local differences and `history` for source versions.
 
 ## Edit with Studio closed
+
+Most edits need only the [shortest way](#shortest-way-per-task). The steps here are for an edit that has to be reviewed or proven operation by operation.
 
 The [Team Create observer](mcp.md#team-create-observer) already exchanges edits with collaborators while Studio is closed. It uses the signed-in Studio account. The 1.6.1 [save through Team Create](studio.md#save-through-team-create) uses that connection too. Only the separate [saved-version read](#verify-a-saved-script) in this flow needs Open Cloud access.
 
