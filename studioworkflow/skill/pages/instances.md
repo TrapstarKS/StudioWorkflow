@@ -8,6 +8,8 @@
 - In a file a class matches its exact name, except for common bases such as `BasePart` and `GuiObject`. A path with `~2` is refused there.
 - `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place, the observer or the Studio window. With no editor, in Play or during a handoff nothing is sent and the error says so.
 - Code `delivery_unknown` means that all, part or none of the edit may be there. Read the instance back with `get_instance` or `explorer` first. Never repeat it, and never send it through another tool.
+- Read `delivery.status`, not `ok`: `sent` is a whole edit that left, `partial` names what did not, `failed` changed nothing, `session_ended` is unknown. Read the instance back before relying on it.
+- For saved script files use `apply` with `create: true`, not `create_instance`.
 - In Studio an edit is one undo step there, which the `undo` tool does not reach. It is not saved until the place is.
 
 ## Observer, packages and cloud
