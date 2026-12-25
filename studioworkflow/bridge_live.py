@@ -249,6 +249,12 @@ class LiveSync:
             # verify's rule: line endings alone are the same code while a later edit of the file is still sent
             rows = [{"path": row["path"], "state": row["state"]} for row in changes
                     if not row.get("line_endings_only") or row["state"] == "unbased" or row["path"] in stuck]
+            # A write that already left the file can still reach the place, whatever the file holds now.
+            going = {row["path"] for row in connection.execute(
+                "SELECT DISTINCT path FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain')", (place,))}
+            if going & paths:
+                return None
+            rows += [{"path": path, "state": "pending"} for path in sorted(going - {row["path"] for row in rows})]
             unbased = connection.execute("""SELECT s.path FROM scripts s LEFT JOIN file_bases b
                 ON b.place=s.place AND b.path=s.path WHERE s.place=? AND b.path IS NULL""", (place,)).fetchall()
         seen = self.local_files.places.get(place, {})

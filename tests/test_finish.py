@@ -22,6 +22,9 @@ class Desk(Place):
 
     syntax, whole, receipt, holds = {"ok": True, "errors": []}, WHOLE, SAVED, True
 
+    def bridge_health(self):
+        return {"status": {"lobby": {"sync_pending": 0}}}
+
     def cli(self, command, *arguments):
         if command == "syntax":
             self.compiled = [value for flag, value in zip(arguments, arguments[1:]) if flag == "--path"]

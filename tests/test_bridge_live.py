@@ -262,6 +262,22 @@ class Wait(LiveCase):
             current = connection.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
         self.assertEqual(answer["inventory_id"], current)
 
+    def test_a_write_still_on_its_way_is_left_even_when_its_file_went_back(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
+        for state, count in (("queued", 1), ("delivered", 1), ("uncertain", 1), ("applied", 0)):
+            with self.subTest(state=state), self.ws.connect() as connection:
+                connection.execute("DELETE FROM operations")
+                session = connection.execute("SELECT session FROM sessions WHERE place='main'").fetchone()[0]
+                connection.execute("""INSERT INTO operations(id,place,session,path,instance_id,baseline,source,state,created)
+                    VALUES('one','main',?,?,'x','return 5\n','half',?,?)""", (session, other, state, time.time()))
+                connection.commit()
+                said = self.ws._other_files("main", {self.path})
+                self.assertEqual(said, {"count": count, "files": [{"path": other, "state": "pending"}] * count})
+                self.assertEqual(self.ws._other_files("main", {other}) is None, bool(count))
+
     def test_a_wait_that_ends_well_says_what_else_is_left(self):
         other, new, gone = (f"ReplicatedStorage/{name}.luau" for name in ("Other", "New", "Gone"))
         self.open(self.record(), self.record("return 5\n", other), self.record("return 6\n", gone))

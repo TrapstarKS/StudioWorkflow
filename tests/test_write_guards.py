@@ -1,0 +1,154 @@
+"""What keeps a call from writing in the wrong place, twice, or without saying so."""
+
+import unittest
+from unittest import mock
+import urllib.error
+
+from studioworkflow import finish, mcp, mcp_batch, studio_reply
+import test_finish
+import test_mcp_batch
+import test_new_scripts
+
+
+EXPIRED = 400, {"error": "Expired request or changed Team Create session; no operation started"}
+
+
+class SessionTests(test_new_scripts.NewScriptCase):
+    """The observer leaves and joins again as another session in the middle of a call."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = []
+
+    def rejoin(self):
+        self.post("/disconnect")
+        self.join("tc2a1234-s2")
+
+    def create(self, **arguments):
+        return mcp.call_tool(self.game, "create_instance", {"parent": ["ReplicatedStorage"], "class": "Folder", **arguments})
+
+    def test_the_rest_of_a_list_does_not_go_to_a_new_session(self):
+        real = mcp_batch.kept
+
+        def kept(*arguments):
+            answer = real(*arguments)
+            if len(self.log) == 1:
+                self.rejoin()
+            return answer
+        self.place.fault = lambda asked: self.log.append((self.session, asked["name"])) or None
+        with mock.patch.object(mcp_batch, "kept", kept):
+            answer = self.create(edits=[{"name": "A"}, {"name": "B"}, {"name": "C"}])
+        self.assertEqual(self.log, [("tc2a1234-s1", "A")])
+        self.assertEqual(test_mcp_batch.statuses(answer), ["sent", "not_sent", "not_sent"])
+        self.assertIn("session changed", answer["stopped"])
+
+    def test_one_edit_is_not_asked_again_in_a_new_session(self):
+        def fault(asked):
+            self.log.append((self.session, asked["name"]))
+            if len(self.log) == 1:
+                self.rejoin()
+                return EXPIRED
+        self.place.fault = fault
+        with self.assertRaisesRegex(mcp.ToolError, "session changed.*Nothing was sent"):
+            self.create(name="D")
+        self.assertEqual(self.log, [("tc2a1234-s1", "D")])
+
+
+class TargetTests(test_mcp_batch.ObserverCase):
+    def refused(self, tool, said, **arguments):
+        with self.assertRaisesRegex(mcp.ToolError, said):
+            self.call(tool, **arguments)
+        self.assertEqual(self.asked, [])
+
+    def test_no_path_never_means_the_place_itself(self):
+        wave = {"Attributes": {"Wave": 5}}
+        self.refused("set_properties", "has no field paths", paths=["Workspace.A", "Workspace.B"], properties=wave)
+        self.refused("set_properties", "path must name one instance", properties=wave)
+        self.refused("set_properties", "path must name one instance", path=" ", properties=wave)
+        self.refused("delete_instance", "path must name one instance", confirm=True)
+        self.refused("create_instance", "parent must name one instance", **{"class": "Folder"})
+
+    def test_a_reference_to_what_the_call_creates_is_refused(self):
+        door = {"parent": "Workspace", "class": "Model", "name": "Door"}
+        weld = {"parent": "Workspace.Door", "class": "WeldConstraint", "properties": {"Part0": "Workspace.Door.Hinge"}}
+        self.refused("create_instance", r"edits\[1\].properties.Part0 names what edits\[0\] creates", edits=[door, weld])
+        self.call("create_instance", edits=[door, {**weld, "properties": {"Part0": "Workspace.Doors.Hinge"}}])
+        self.assertEqual(len(self.asked), 2)
+
+    def test_lists_take_the_same_paths_as_one_instance(self):
+        self.game.live.side_effect = lambda place, operation, **fields: self.asked.append(fields) or test_mcp_batch.sent("x")
+        self.call("set_properties", edits=[{"path": "game/Workspace/Map/Door", "properties": {"Name": "x"}}])
+        self.call("delete_instance", paths=["Workspace/Map/Door"], confirm=True)
+        self.assertEqual(len(self.asked), 2)
+        for asked in self.asked:
+            self.assertEqual(mcp_batch.steps(asked["path"]), mcp_batch.steps("Workspace.Map.Door"))
+
+
+class LiveDataTests(unittest.TestCase):
+    def test_a_wrong_field_name_changes_no_data(self):
+        game = mock.Mock(spec=mcp.Game)
+        for action, field in (("increment", {"value_by": 500}), ("set", {"data": {"Coins": 1}})):
+            with self.subTest(action=action), self.assertRaisesRegex(mcp.ToolError, "has no field"):
+                mcp.call_tool(game, "datastore", {"action": action, "store": "Coins", "key": "P1", "confirm": True, **field})
+        with self.assertRaisesRegex(mcp.ToolError, "set needs value"):
+            mcp.tool_datastore(game, {"action": "set", "store": "Coins", "key": "P1", "confirm": True})
+        game.cloud.assert_not_called()
+
+
+class ReplyTests(unittest.TestCase):
+    def test_a_call_that_timed_out_was_not_refused(self):
+        for text in ("Request timed out", "Internal error: Studio connection closed before a response"):
+            message, details = studio_reply.refusal("generate_mesh", text)
+            self.assertIn("may have been done", message)
+            self.assertEqual(details["code"], "delivery_unknown")
+            self.assertEqual(studio_reply.refusal("search_game_tree", text)[1]["code"], "studio_refused")
+        self.assertEqual(studio_reply.refusal("generate_mesh", "prompt is required")[1]["code"], "studio_refused")
+
+
+class FinishTests(test_finish.FinishCase):
+    def save(self, game, **arguments):
+        return self.finish(game, save=True, confirm=True, **arguments)
+
+    def test_the_save_waits_for_the_bridge_to_close_its_rows(self):
+        game, seen = self.desk(), []
+
+        def health():
+            seen.append(len(seen))
+            self.assertNotIn("studio-save", game.commands)
+            return {"status": {"lobby": {"sync_pending": 1 if len(seen) < 3 else 0}}}
+        with mock.patch.object(game, "bridge_health", health):
+            self.assertEqual(self.save(game, paths=["A.luau"])["verdict"], "saved")
+        self.assertEqual(len(seen), 3)
+
+    def test_a_file_edited_during_the_save_is_not_called_checked(self):
+        game = self.desk()
+        real = game.cli
+
+        def cli(command, *arguments):
+            answer = real(command, *arguments)
+            if command == "studio-save":
+                self.write("A.luau", "return return\n")
+            return answer
+        with mock.patch.object(game, "cli", cli):
+            answer = self.save(game, paths=["A.luau", "B.luau"])
+        self.assertEqual((answer["ok"], answer["verdict"]), (False, "saved_newer_text"))
+        self.assertIn("without save", answer["next"])
+
+    def test_without_a_compiler_nothing_is_saved(self):
+        game = self.desk(syntax=mcp.ToolError("luau_check is missing"))
+        answer = self.save(game, paths=["A.luau"])
+        self.assertEqual((answer["ok"], answer["save"]), (False, "not_asked"))
+        self.assertNotIn("studio-save", game.commands)
+
+    def test_a_lost_team_create_save_names_the_call_that_settles_it(self):
+        for receipt in (dict(place="lobby", via="team-create", state="blocked", code=finish.EARLIER, ok=False),
+                        dict(place="lobby", via="team-create", state="unconfirmed", code="save_unconfirmed", ok=False)):
+            for holds in (True, False):
+                with self.subTest(code=receipt["code"], holds=holds):
+                    answer = self.save(self.desk(receipt=receipt, holds=holds), paths=["A.luau"])
+                    self.assertIn("resolve_save", answer["next"])
+                    self.assertIn("Do not save again", answer["next"])
+
+
+if __name__ == "__main__":
+    unittest.main()

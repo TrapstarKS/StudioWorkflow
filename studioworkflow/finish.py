@@ -26,6 +26,8 @@ NEXT = {
 }
 CHANGED = "A file changed while it was being checked. Call finish again."
 NEVER_AGAIN = "Do not save again. "
+SETTLE = NEVER_AGAIN + "studio action=resolve_save settles it: it reads the saved versions and saves nothing."
+SYNC_SETTLES = 3  # seconds. The bridge closes its own row of a file a moment after the place has the text
 COMPARE = NEVER_AGAIN + "studio action=saved with these paths shows whether a saved version holds them."
 SKIPPED = OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError
 
@@ -59,9 +61,15 @@ def finish(core, game, a, place, paths, saving):
     if core.CALLS.current() is not None:
         seconds = min(seconds, core.CALL_SECONDS - (SAVE_MARGIN if saving else 0))
     report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0)
-    delivered = report.pop("delivered", paths)
-    if saving:
+    delivered, checked = report.pop("delivered", paths), report.pop("checked_files", None)
+    if saving and report["ok"] and "syntax" in report:
+        report = {**report, "ok": False, "save": "not_asked",
+                  "next": "The place holds these files, but nothing compiled them, so nothing was saved: syntax_note says why."}
+    elif saving:
         report = save(core, game, a, place, delivered, report) if report["ok"] else {**report, "save": "not_asked"}
+        if report["ok"] and checked and checked[1] != stamps(core, *checked[0], checked[2]):
+            report.update(ok=False, verdict="saved_newer_text", next=NEVER_AGAIN + "A file changed during the save, so this "
+                          "version can hold a text that nobody compiled. Call finish again with the same paths, without save.")
     return {**report, "seconds": round(time.monotonic() - began, 1)}
 
 
@@ -115,7 +123,7 @@ def in_place(core, game, place, paths, deadline, offline_wait):
         if compared.get("in_sync") is not True or (compared.get("inventory") or {}).get("state") != "current":
             return {**base, **unchecked, **different(compared)}
     return {"ok": True, "verdict": "in_place", "place": place, "checked": compared["matching"] if whole else len(paths),
-            **unchecked, "delivered": paths,
+            **unchecked, "delivered": paths, "checked_files": ((files,), before, watched),
             "next": ("The place holds these files, but nothing compiled them: syntax_note says why." if unchecked else
                      "Nothing else to check: the place holds these files. No saved version was compared.")}
 
@@ -162,10 +170,25 @@ def receipt_confirmed(receipt, place):
             and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
 
 
+def settled(core, game, place):
+    """A save asked before the bridge closed its rows would be refused as sync_pending. The save itself still checks."""
+    until = time.monotonic() + SYNC_SETTLES
+    while time.monotonic() < until and not core.CALLS.gave_up():
+        try:
+            row = ((game.bridge_health() or {}).get("status") or {}).get(place) or {}
+        except (core.ToolError, *SKIPPED):
+            return
+        if type(row.get("sync_pending")) is not int or not row["sync_pending"]:
+            return
+        time.sleep(0.1)
+
+
 def save(core, game, a, place, paths, report):
     """One request, whatever it answers. After it only the saved version is read."""
     if core.CALLS.gave_up():
         return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "next": "The call was cancelled before the save."}
+    phase("settling")
+    settled(core, game, place)
     phase("saving")
     wanted = {"place": place, "action": "save", **({"notes": a["notes"]} if a.get("notes") else {})}
     try:
@@ -175,7 +198,7 @@ def save(core, game, a, place, paths, report):
     except core.studio_lifecycle.Busy as error:
         earlier = bool(error.status.get("unconfirmed_receipt"))
         return {**report, "ok": False, "verdict": "save_unknown" if earlier else "not_saved", "save": "not_asked",
-                "note": str(error), "next": COMPARE if earlier else
+                "note": str(error), "next": SETTLE if earlier else
                 "The files are in the place and nothing was saved: another Studio operation holds this place."}
     except (core.ToolError, *SKIPPED) as error:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "unknown", "note": str(error),
@@ -185,7 +208,7 @@ def save(core, game, a, place, paths, report):
     report = {**report, "save": state, "receipt_confirmed": confirmed, "instance_edits_verified": False,
               **{key: receipt[key] for key in ("code", "error", "instance_edits_from_this_server") if receipt.get(key)}}
     if receipt.get("code") == EARLIER:
-        return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": COMPARE}
+        return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
         return {**report, "ok": False, "verdict": "not_saved",
                 "next": receipt.get("next") or receipt.get("action") or receipt.get("note") or "status says what to do."}
@@ -194,7 +217,10 @@ def save(core, game, a, place, paths, report):
                 **({"version": version} if version else {}), "saved_content": "not_compared",
                 "next": ("" if confirmed else NEVER_AGAIN) + "studio action=saved with paths compares files with the saved version."}
     phase("checking_saved_content")
-    return {**report, **saved_content(core, game, place, paths, version, confirmed)}
+    report = {**report, **saved_content(core, game, place, paths, version, confirmed)}
+    if not confirmed and receipt.get("via") == observer_save.VIA:  # its block stays until the versions settle it
+        report["next"] = f"{SETTLE} {report['next'].removeprefix(NEVER_AGAIN)}"
+    return report
 
 
 def saved_content(core, game, place, paths, version, confirmed):

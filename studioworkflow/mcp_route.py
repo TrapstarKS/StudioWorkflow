@@ -5,6 +5,7 @@ mcp.py runs as __main__ in the server, so its functions pass their own module as
 
 from __future__ import annotations
 
+import copy
 import contextlib
 import json
 import os
@@ -157,7 +158,7 @@ def settle_seconds(view):
 # --- reads ---
 
 READ_SECONDS = 10  # a busy Studio gives way to the saved copy after this
-BUSY_SECONDS = 6  # a busy observer gives way after this, or refuses an edit
+BUSY_SECONDS = 4  # a busy observer gives way after this, or refuses an edit
 BUSY_PAUSE = 0.2
 BATCH_SECONDS = 20  # nothing more of a call with several instances starts after this: clients give up after a minute
 REPLY_CHARS = 50_000  # of those instances in one answer, which is cut a little above it
@@ -527,6 +528,15 @@ STUDIO_NOTE = "Changed in the open Studio window. It is not saved yet."
 UNKNOWN = ("The edit left for Studio and no valid answer came back, so all, part or none of it may have been made. "
            "Read the instance back (get_instance or explorer) before anything else. It was not repeated and went to no "
            "other editor. Delivery unknown.")
+
+
+def one_session(host, game):
+    """The game for one call that edits: a later edit, or the same one asked again, never goes to another session."""
+    if not isinstance(game, host.Game) or game.pinned is not None:
+        return game
+    own = copy.copy(game)
+    own.pinned = []
+    return own
 
 
 def never_started(error):

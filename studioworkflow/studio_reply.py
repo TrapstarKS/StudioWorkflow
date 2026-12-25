@@ -20,6 +20,11 @@ def reason(text):
     return said if len(said) <= LIMIT else said[:LIMIT].rstrip() + "..."
 
 
+_NO_ANSWER = re.compile(r"timed? ?out|(connection|studio|session)[^.]{0,40}(closed|lost|disconnected)|before a response", re.I)
+READS = ("list_roblox_studios", "get_studio_state", "get_console_output", "search_game_tree", "inspect_instance", "script_read",
+         "script_search", "script_grep", "screen_capture")
+
+
 def protocol_error(name, message):
     """What a JSON-RPC error says, or "" when it only says that there was one. A state read keeps to the dialogs."""
     found = re.fullmatch(r"StudioMCP tools/call(?: \(-?\d+\))?: (.+)", message, re.S)
@@ -36,6 +41,9 @@ def refusal(name, text):
         return (f"The code failed in Studio: {said}\nWhat it did before the error stays done.",
                 {"code": "studio_script_error",
                  "action": "Read back what the code may have changed, correct it and send the corrected code once."})
+    if _NO_ANSWER.search(said) and name not in READS:
+        return (f"Studio did not answer {name} in time: {said}\nIt may have been done.",
+                {"code": "delivery_unknown", "action": "Read back what it changes in Studio. Do not repeat it before that."})
     first = "Read back what it may have changed before sending it again. " if name in EDITS else ""
     return (f"Studio refused {name}: {said}",
             {"code": "studio_refused",

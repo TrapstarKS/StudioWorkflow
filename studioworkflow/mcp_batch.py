@@ -115,6 +115,19 @@ def parents_made_here(edits):
     return found
 
 
+def reference_made_here(edits):
+    """(edit, property, earlier edit) of the first property whose path starts at an instance that this call creates."""
+    made = []
+    for index, edit in enumerate(edits):
+        for name, value in edit.get("properties", {}).items():
+            path = steps(value) if isinstance(value, str) and value.strip() and "." in value else ()
+            for earlier, spot in made:
+                if path[:len(spot)] == spot:
+                    return index, name, earlier
+        made.append((index, steps(edit["parent"]) + ((created_name(edit), 1),)))
+    return None
+
+
 # --- the request ---
 
 def edits_of(host, a, operation):
@@ -131,6 +144,8 @@ def edits_of(host, a, operation):
     checked = []
     for index, edit in enumerate(edits):
         edit = {**beside, **{name: value for name, value in edit.items() if value is not None}}
+        if isinstance(edit.get("properties", {}), dict):
+            edit = host.path_fields(edit)
         if unknown := edit.keys() - set(fields):
             refuse(f"edits[{index}] has unknown fields: {', '.join(sorted(unknown))}. It takes {', '.join(fields)}.")
         for name in fields:
@@ -145,6 +160,9 @@ def edits_of(host, a, operation):
     if operation == "set" and (pair := shifted(checked)):
         refuse(f"edits[{pair[0]}] renames or moves {shown(checked[pair[0]]['path'])}, which changes what a path in "
                f"edits[{pair[1]}] means. Put renames and moves last, the highest ~number first.")
+    if operation == "create" and (found := reference_made_here(checked)):
+        refuse(f"edits[{found[0]}].properties.{found[1]} names what edits[{found[2]}] creates, and the place can already "
+               "have an older instance at that path. Create first, then set the reference with the path that the result gives.")
     small_enough(refuse, checked)
     return checked
 
@@ -154,6 +172,8 @@ def paths_of(host, a):
         raise host.ToolError(f"{message} {mcp_route.NOT_SENT}")
 
     paths = a["paths"]
+    if isinstance(paths, list):
+        paths = [host.instance_paths.normal(path) if isinstance(path, str) else path for path in paths]
     if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_EDITS or not all(map(valid_path, paths)):
         refuse(f"paths must be a list of 1 to {MAX_EDITS} instance paths.")
     if a.get("path") is not None:

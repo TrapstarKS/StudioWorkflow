@@ -197,6 +197,8 @@ class Game:
                 status["state"] = "exited"
         return status
 
+    pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
+
     def live(self, place, operation, **fields):
         if operation == "save_version":
             raise ToolError("A Team Create save requires studio action=save and its lifecycle guards.")
@@ -216,6 +218,12 @@ class Game:
             raise ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
                             "Call connect without take_over to restore the bridge, then check status.")
         writing = operation in ("set", "delete", "create", "undo", "redo", "run") and not offline_read(operation, fields)
+        if writing and self.pinned is not None:
+            seen = status.get("session"), status.get("epoch")
+            if self.pinned and self.pinned[0] != seen:
+                raise ToolError("The Team Create session changed during this call. Read the instances back first. "
+                                f"{mcp_route.NOT_SENT}")
+            self.pinned[:] = [seen]
         owner = edit_owner.read(self, place, observer=status)
         if writing and (not owner.ready or owner.source != edit_owner.OBSERVER or owner.read_only):
             raise edit_owner.refusal(owner, ToolError, note=mcp_route.NOT_SENT)
@@ -605,6 +613,9 @@ def is_number(value):
         return False
 
 
+INSTANCE_WRITES = ("set_properties", "create_instance", "undo")  # the other tools that change something ask for confirm
+
+
 def call_tool(target, name, arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
@@ -616,7 +627,10 @@ def call_tool(target, name, arguments):
             payload, _ = play_arguments(payload)
             return function(target.isolated_workspace(arguments), payload)
         play_arguments(arguments)
-    for field, schema in TOOLS[name][2].items():
+    known = TOOLS[name][2]
+    if ("confirm" in known or name in INSTANCE_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
+        raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
+    for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
             flag(arguments, field)
         elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
@@ -2913,7 +2927,15 @@ def read_instances(game, a, operation, **fields):
 
 
 def edit_instances(game, a, operation, **fields):
+    from . import mcp_batch
     place = game.place(a.get("place"))
+    # Both editors take no path for the place itself.
+    needed = {"set": "path", "delete": "path", "create": "parent"}.get(operation)
+    if needed and not mcp_batch.valid_path(fields.get(needed)):
+        several = "paths" if operation == "delete" else "edits"
+        raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. Several go in {several}. "
+                        f"{mcp_route.NOT_SENT}")
+    game = mcp_route.one_session(sys.modules[__name__], game)
     properties = fields.get("properties")
     for path in (fields.get("path"), fields.get("parent"),
                  properties.get("Parent") if isinstance(properties, dict) else None):
@@ -3013,7 +3035,21 @@ def edit_several(game, a, operation):
     from . import mcp_batch
     host = sys.modules[__name__]
     edits = mcp_batch.deletions(host, a) if operation == "delete" else mcp_batch.edits_of(host, a, operation)
-    return mcp_batch.write(host, game, game.place(a.get("place")), operation, edits)
+    place = game.place(a.get("place"))
+    return going_on(game, place, f"{operation}_instances", lambda own: mcp_batch.write(host, own, place, operation, edits))
+
+
+def going_on(game, place, action, task):
+    """Several edits can outlast a call. Past its limit they go on, and the job tells what became of each one."""
+    call = CALLS.current()
+    if call is None or not isinstance(game, Game):
+        return task(mcp_route.one_session(sys.modules[__name__], game))
+    own = mcp_route.one_session(sys.modules[__name__], game)
+
+    def work():
+        with CALLS.lent(call):
+            return task(own)
+    return mcp_jobs.answer(game.root, place, action, work, CALL_SECONDS, CALLS)
 
 
 def tool_set_properties(game, a):
@@ -3036,7 +3072,8 @@ def tool_undo(game, a):
     place = game.place(a.get("place"))
     if a.get("steps") not in (None, 1) and action != "history":
         from . import mcp_batch
-        return mcp_batch.take_back(sys.modules[__name__], game, place, action, a["steps"])
+        return going_on(game, place, action, lambda own: mcp_batch.take_back(
+            sys.modules[__name__], own, place, action, a["steps"]))
     result = game.live(place, action) if action == "history" else live_write(game, place, action)
     return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 
@@ -5135,6 +5172,8 @@ def tool_datastore(game, a):
     action = a.get("action", "list_stores")
     if action in ("set", "delete", "increment"):
         require_confirm(a, f"{action} changes live player data.")
+    if action == "set" and a.get("value") is None:
+        raise ToolError("set needs value. Nothing was changed.")
     return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
                                   a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
 
