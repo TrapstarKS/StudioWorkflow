@@ -1676,6 +1676,8 @@ def connect_locked(game, a):
 def tool_disconnect(game, a):
     place = game.place(a.get("place"))
     force = flag(a, "force")
+    if not force:
+        refuse_during_edits(game, place)
     status = game.observer_status(place)
     missing = status.get("state") == "not-started"
     others = live_leases(game, place, release_self=True) if missing or not force else []
@@ -1726,6 +1728,8 @@ def tool_studio(game, a):
         flag(a, "reconnect")
     if "background" in a and action not in ("open", "close"):
         raise ToolError("background requires open or close")
+    if action in ("open", "save", "resolve_save", "close"):
+        refuse_during_edits(game, place)  # before anything closes the connection that the edits use
     if flag(a, "background"):
         if CALLS.gave_up():
             raise ToolError("Studio request cancelled")
@@ -2935,6 +2939,9 @@ def edit_instances(game, a, operation, **fields):
         several = "paths" if operation == "delete" else "edits"
         raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. Several go in {several}. "
                         f"{mcp_route.NOT_SENT}")
+    refuse_script_files(fields)
+    if not (operation == "run" and fields.get("read_only") is True):
+        refuse_during_edits(game, place)
     game = mcp_route.one_session(sys.modules[__name__], game)
     properties = fields.get("properties")
     for path in (fields.get("path"), fields.get("parent"),
@@ -3031,6 +3038,20 @@ def live_write(game, place, operation, **fields):
     return {**verdict, **{key: value for key, value in result.items() if key not in verdict}}
 
 
+EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo"}
+
+
+def refuse_during_edits(game, place):
+    """A call with several edits answers while its last one is still on its way when it takes too long or is cancelled.
+    Until that one ends nothing else may go after it, as in a call with one edit."""
+    job = mcp_jobs.running(game.root, place) if isinstance(game, Game) else None
+    if job and job.action in EDIT_JOBS:
+        step = f"studio action=wait job_id={job.id}"
+        error = ToolError(f"An earlier call still edits this place ({job.action}). {mcp_route.NOT_SENT} Next: {step}")
+        error.details = {"code": "studio_busy", "action": step}
+        raise error
+
+
 def edit_several(game, a, operation):
     from . import mcp_batch
     host = sys.modules[__name__]
@@ -3074,6 +3095,8 @@ def tool_undo(game, a):
         from . import mcp_batch
         return going_on(game, place, action, lambda own: mcp_batch.take_back(
             sys.modules[__name__], own, place, action, a["steps"]))
+    if action != "history":
+        refuse_during_edits(game, place)
     result = game.live(place, action) if action == "history" else live_write(game, place, action)
     return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 

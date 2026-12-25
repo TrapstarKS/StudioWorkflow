@@ -6,12 +6,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 import urllib.error
 
-from studioworkflow import edit_owner, mcp, mcp_batch, mcp_route
+from studioworkflow import edit_owner, mcp, mcp_batch, mcp_jobs, mcp_route
 import test_new_scripts
 from test_mcp_route import PART, RouteCase, refused
 
@@ -241,6 +242,43 @@ class OwnerTests(test_new_scripts.NewScriptCase):
         self.assertIn("workspace_changed", answer["stopped"])
         self.assertEqual(len(self.place.creates), 1)
 
+    def test_nothing_goes_after_an_edit_that_is_still_on_its_way(self):
+        # The list was handed over, or its client gave up, while the observer still works on B.
+        base = {"parent": ["ReplicatedStorage"], "class": "Folder"}
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled), mock.patch.object(mcp_jobs, "_JOBS", {}):
+                self.place.requests.clear()
+                arrived, gate = threading.Event(), threading.Event()
+                self.addCleanup(gate.set)
+                self.place.fault = lambda request: request["name"] == "B" and (arrived.set(), gate.wait(30)) and None
+                replies = []
+
+                def ask(number, name, /, **arguments):
+                    mcp.respond(self.game, {"id": number, "method": "tools/call", "params": {
+                        "name": name, "arguments": arguments}}, replies.append)
+                with mock.patch.object(mcp, "CALL_SECONDS", 30 if cancelled else 0):
+                    first = threading.Thread(target=ask, args=(1, "create_instance"), kwargs={**base, "edits": [
+                        {"name": "A"}, {"name": "B"}]})
+                    first.start()
+                    self.assertTrue(arrived.wait(30))
+                    if cancelled:
+                        mcp.CALLS.cancel(1)
+                    first.join(30)
+                    replies.clear()
+                    ask(2, "create_instance", **base, name="Z")
+                    ask(3, "undo")
+                    ask(4, "live_luau", code="workspace.Name = 'x'", confirm=True)
+                    ask(5, "disconnect")
+                    ask(6, "studio", action="save")
+                    ask(8, "studio", action="open")
+                gate.set()
+                mcp_jobs.drain(30)
+                for reply in replies:
+                    self.assertEqual(reply["result"]["_meta"]["code"], "studio_busy", reply)
+                    self.assertIn("Nothing was sent", reply["result"]["content"][0]["text"])
+                self.assertEqual((len(replies), [request["name"] for request in self.place.requests]), (6, ["A", "B"]))
+                ask(7, "create_instance", **base, name="Z")
+                self.assertEqual(self.place.requests[-1]["name"], "Z")
 
     def test_only_the_reads_with_another_source_give_up_early(self):
         # The export of a large place can take longer than any of them, and Play needs it.

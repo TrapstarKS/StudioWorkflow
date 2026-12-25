@@ -349,6 +349,7 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 - A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children.
 - In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
 - A rename or a move changes what later paths mean, also those in `Parent`, `PrimaryPart` and the like. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first.
+- When the last edit of a list takes too long or the call is cancelled, that edit is still on its way. Until it ends, any other edit, `undo`, `disconnect` or Studio action of that place is refused with code `studio_busy`, and `studio action=wait` with the `job_id` gives the results.
 - `undo` with `steps` takes back that many edits of the observer, the last one first. Call it with `{"action":"history"}` first when other sessions share the observer, because the steps are the observer's, not only yours.
 
 ## Login and connection diagnostics
