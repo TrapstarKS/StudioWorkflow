@@ -112,8 +112,8 @@ def held_files(ws, place, limit=HELD_SHOWN):
 def _release(place, held):
     names = ", ".join(row["path"] for row in held[:3]) + (" and more, listed in held" if len(held) > 3 else "")
     return (f"Nothing was sent: a hold keeps {names}. hold action=release path=\"{held[0]['path']}\" place=\"{place}\" ends "
-            "one of your own and sends the edit that it kept here, if any. Then ask for the save again. The hold of another "
-            "agent can still be in use: held_seconds is its age, and the user decides.")
+            "one of your own, and an edit that it kept here is then sent. After that ask for the save again. The hold of "
+            "another agent can still be in use: held_seconds is its age, and the user decides.")
 
 
 def _listed(held):

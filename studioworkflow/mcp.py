@@ -1712,7 +1712,7 @@ def tool_disconnect(game, a):
     return result
 
 
-# The File menu waits 90 s for a newer version. No other save lasts longer than a call may.
+# The File menu waits 90 s for a newer version. The other routes give their request 45 s at most.
 SLOW_SAVE = sys.platform == "darwin"
 
 
