@@ -287,6 +287,19 @@ class Wait(LiveCase):
         answer = self.ask(self.path, others=True, flush=False)
         self.assertEqual((answer["done"], "others" in answer), (True, False), "nobody can read the other file")
 
+    def test_line_endings_of_another_file_count_only_when_verify_counts_them(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        bridge.atomic_write(self.ws.work_file("main", other), "return 5\r\n")
+        self.ws.archive_local_changes({})
+        for state, count in ((None, 0), ("package", 1)):
+            with self.subTest(state=state), self.ws.connect() as connection:
+                if state:
+                    connection.execute("INSERT OR REPLACE INTO autosync VALUES('main',?,'x',0,?,'',NULL)", (other, state))
+                    connection.commit()
+                self.assertEqual(self.ask(self.path, others=True, flush=False)["others"]["count"], count)
+                self.assertIs(self.ws.verify("main")["in_sync"], not count)
+
     def test_an_echo_between_reads_does_not_confirm_an_undo(self):
         self.open()
         self.local("return 2\n")

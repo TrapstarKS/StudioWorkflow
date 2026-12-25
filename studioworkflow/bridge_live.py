@@ -243,8 +243,12 @@ class LiveSync:
         inventory, changes = self.differing_files(place, OTHERS_OPENED)
         if inventory["state"] != "current" or changes is None or any(row["path"] in paths for row in changes):
             return None
-        rows = [{"path": row["path"], "state": row["state"]} for row in changes]
         with self.connect(durable=False) as connection:
+            stuck = {row["path"] for row in connection.execute(
+                "SELECT path FROM autosync WHERE place=? AND state IN ('blocked','package')", (place,))}
+            # verify's rule: line endings alone are the same code while a later edit of the file is still sent
+            rows = [{"path": row["path"], "state": row["state"]} for row in changes
+                    if not row.get("line_endings_only") or row["state"] == "unbased" or row["path"] in stuck]
             unbased = connection.execute("""SELECT s.path FROM scripts s LEFT JOIN file_bases b
                 ON b.place=s.place AND b.path=s.path WHERE s.place=? AND b.path IS NULL""", (place,)).fetchall()
         seen = self.local_files.places.get(place, {})
