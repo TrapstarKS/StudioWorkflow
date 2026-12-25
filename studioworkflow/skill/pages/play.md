@@ -2,7 +2,7 @@
 
 ## One run, every question
 
-`play_test` needs no Studio and does not touch one. List what the run must prove and put all of it in `steps`: set the scene once, then one `run` or `expect` per check and every camera angle that you may need. A step costs little, while a new run loads the place and sets the scene again. Run again only after the game changed or a check failed, never for a nicer picture, number or video.
+`play_test` needs no Studio and does not touch one. List what the run must prove and put all of it in `steps`: set the scene once, then one `run` per check and every camera angle that you may need. A step costs little, while a new run loads the place and sets the scene again. Run again only after the game changed or a check failed, never for a nicer picture, number or video.
 
 | Origin | Use |
 |---|---|
@@ -13,7 +13,7 @@
 
 - `local_scripts: [paths]` (1–256, with `place`) plays your changed files over that copy, in memory. Objects and properties stay as in the copy. `true` takes every file, also unfinished ones of others: use the list.
 - Without pictures use `mode: "check"` with `report: "verdict"`. `"short"` is the default and `"full"` has all the detail.
-- **Steps.** One action each: `click`, `prompt`, `fire` with `args`, `key`, `action`, `text` with `into`, `wait` (a number or a condition), `run`, `expect`, `capture`. Luau sees `player`, `gui` and `character`. A click that worked proves nothing by itself: `expect` its effect.
+- **Steps.** One action each: `click`, `prompt`, `fire` with `args`, `key`, `action`, `text` with `into`, `wait` (a number or a condition), `run`, `capture`, `layout`. Any of them takes `timeout`, `optional`, `as` and `expect`, a Luau condition that must become true. Luau sees `player`, `gui` and `character`. A click that worked proves nothing by itself, so give it an `expect`.
 - On a screen that you have not seen, mark guesses `"optional": true` with a short `timeout` and add a `run` that returns the real names: a required step that fails ends the run and loses every answer after it. `why` and `similar` say what was there.
 - `device` takes a list for checks. With pictures it is one per run. `players: 2` and `"as": 2` give a second player in the same world.
 - `seconds` limits game time and `real_seconds` the real time per device. Leave `real_seconds` out on the first Play of a heavy game. Plain `seconds` or `probe` alone run in real time. Steps, `device`, `watch`, `until`, `report` or `perf` select the scripted clock of 60 Hz.

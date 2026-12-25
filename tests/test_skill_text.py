@@ -72,6 +72,17 @@ class SkillTextTest(unittest.TestCase):
                 with self.subTest(page=name, word=word):
                     self.assertTrue(word in known or word in said)
 
+    def test_every_call_written_here_is_accepted(self):
+        for name, text in {**TEXTS, "workflow.md": (ROOT / "docs/workflow.md").read_text(encoding="utf-8")}.items():
+            for tool, arguments in re.findall(r"\b([a-z_]+)\(([a-z_]+=[^)]*)\)", text):
+                if tool not in mcp.TOOLS:
+                    continue
+                fields = mcp.TOOLS[tool][2]
+                with self.subTest(page=name, call=f"{tool}({arguments})"):
+                    self.assertLessEqual(set(re.findall(r"(?:^|, ?)([a-z_]+)=", arguments)), set(fields))
+                    for action in re.findall(r'action="([a-z_]+)"', arguments):
+                        self.assertIn(action, fields["action"]["enum"])
+
     def test_no_sentence_is_in_two_places(self):
         seen = {}
         for name, text in TEXTS.items():

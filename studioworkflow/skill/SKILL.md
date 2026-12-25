@@ -34,8 +34,9 @@ Follow the line of your task and stop at **Done**. Send calls that do not depend
 |---|---|
 | `waiting_for_editor` | Nobody has the place open. The file goes by itself later |
 | `pending` with `blocked_by: "play"` | Leave Play running. It goes when Edit is back |
+| `offline` | Not delivered. The file is kept: do what `next` says |
 | `local_only` | A new file: line 2 |
-| `blocked`, `unbased` | Read `detail` and `next`. Settle it with `hold`, never by force |
+| `blocked`, `unbased`, `place_ahead` | Read `detail` and `next`. Settle it with `hold`, never by force |
 | `continues` | Call it again with the same paths |
 | `uncertain` | It was sent and the answer is unknown. Compare the script in the place first |
 
