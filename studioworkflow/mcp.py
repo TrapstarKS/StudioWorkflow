@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
+from . import binaries, detached, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import studio_lifecycle
@@ -58,6 +58,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # fail fast; a busy one still completes the handshake.
 BRIDGE_CONNECT_SECONDS = 0.3
 BRIDGE_REPLY_SECONDS = 2
+LOCAL_POLL_SECONDS = 0.1  # a look at a local lock, process or state file, which costs 1 to 4 ms
 # Guards short swaps of state that calls share: a Game's Studio fields, the catalog's games and the console cursors.
 # Never held during a request, a subprocess or a wait.
 STATE_LOCK = threading.RLock()
@@ -157,7 +158,7 @@ class Game:
             with (self.state / "mcp-bridge.log").open("ab") as log:
                 spawn([sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"], log)
             deadline = time.monotonic() + 20
-            delays = backoff(0.5)
+            delays = backoff(LOCAL_POLL_SECONDS)
             while time.monotonic() < deadline:
                 if self.bridge_alive():
                     return True
@@ -600,6 +601,11 @@ def is_number(value):
         return False
 
 
+# They change something without asking for confirm.
+UNCONFIRMED_WRITES = ("set_properties", "create_instance", "undo", "hold", "pause_sync", "cloud_luau", "game_passes",
+                      "developer_products")
+
+
 def call_tool(target, name, arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
@@ -611,7 +617,10 @@ def call_tool(target, name, arguments):
             payload, _ = play_arguments(payload)
             return function(target.isolated_workspace(arguments), payload)
         play_arguments(arguments)
-    for field, schema in TOOLS[name][2].items():
+    known = TOOLS[name][2]
+    if ("confirm" in known or name in UNCONFIRMED_WRITES) and (unknown := sorted(arguments.keys() - known.keys())):
+        raise ToolError(f"{name} has no field {', '.join(unknown)}. It takes {', '.join(known)}. Nothing was run.")
+    for field, schema in known.items():
         if schema.get("type") == "boolean" and field in arguments:
             flag(arguments, field)
         elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
@@ -672,7 +681,10 @@ def call_local(game, name, function, arguments):
         if name in BRIDGE_TOOLS:
             started = mcp_bridge.ensure(game)
         elif mcp_bridge.due(game):
-            threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+            if CALLS.current() is None:  # the command line ends before a thread would
+                mcp_bridge.ensure(game, LOCAL_POLL_SECONDS)
+            else:
+                threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
     value = run_local(game, name, function, arguments)
     return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
 
@@ -725,24 +737,16 @@ def windows_breakaway_allowed():
 
 
 def spawn(command, log):
+    if command[1:2] != ["build"] or Path(command[0]).stem.lower() != "cargo":
+        return detached.start(command, log=log)
     options = {}
-    building = command[1:2] == ["build"] and Path(command[0]).stem.lower() == "cargo"
-    if building:
-        command = [*command, "-j", "1"]
-        options.update(cwd=REPOSITORY, env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"))
     if os.name == "nt":
         options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW
-        if not building and windows_breakaway_allowed():
-            try:
-                return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
-                                        creationflags=options["creationflags"] | 0x01000000)
-            except OSError as error:
-                # An outer job may still refuse CREATE_BREAKAWAY_FROM_JOB.
-                if getattr(error, "winerror", None) not in (5, 87, 1314):
-                    raise
     else:
         options["start_new_session"] = True
-    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, **options)
+    return subprocess.Popen([*command, "-j", "1"], cwd=REPOSITORY, close_fds=True, stdin=subprocess.DEVNULL,
+                            stdout=log, stderr=log,
+                            env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"), **options)
 
 
 if os.name == "nt":
@@ -1368,6 +1372,8 @@ def tool_status(game, a):
         issues = [i for i in info.get("sync_issues") or [] if i.get("direction") != "same_source"]
         try:
             observer = game.observer_status(place)
+            if record_death(game, place, observer):
+                observer = game.observer_status(place)
         except ToolError:
             observer = {"state": "unknown"}
         outdated = observer_outdated(observer)
@@ -1457,6 +1463,17 @@ def ensure_observer_start(game, place, current):
         raise ToolError("Observer status is missing while another session holds a lease. Verify the observer before reconnecting.")
 
 
+def record_death(game, place, status):
+    """Whether to read the status again. Records the end of an observer that died, with the proof the bridge asks
+    for, so that a join does not wait for a bridge that died with it."""
+    if not isinstance(game, Game) or status.get("state") != "exited" or status.get("exit_reason"):
+        return False
+    from .bridge import _record_unexpected_exit
+    with contextlib.suppress(OSError, ValueError, RecursionError, OverflowError), edit_owner.PROBE:
+        _record_unexpected_exit(game.state, place, game.place_id(place))
+    return True
+
+
 @contextlib.contextmanager
 def studio_operation(game, place, action):
     """studio_lifecycle.operation, entered while no other call of this server probes its lock."""
@@ -1520,6 +1537,9 @@ def connect_locked(game, a):
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
+    if record_death(game, place, current):
+        stamp = observer_stamp(status_path)
+        current = game.observer_status(place)
     owner = edit_owner.read(game, place, observer=current, for_connect=True)
     if owner.source == edit_owner.PLUGIN and not owner.vacant:
         if current["state"] in LIVE_STATES:
@@ -1607,7 +1627,7 @@ def connect_locked(game, a):
     started = time.monotonic()
     # Time spent building comes out of the wait (down to 20 s) so the whole call fits the client timeout.
     deadline = min(started + max(min(timeout, 20.0), timeout - (started - began)), began + call_seconds(math.inf))
-    delays = backoff(1.0)
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
     status = {}
     while time.monotonic() < deadline:
         status = game.observer_status(place)
@@ -1622,6 +1642,9 @@ def connect_locked(game, a):
                     "waited_seconds": round(time.monotonic() - started, 1), "users": hold_lease(game, place),
                     **rebuild}
         code = process.poll()
+        if code == detached.UNKNOWN:  # its own record can still name it
+            ended = game.observer_status(place)
+            code = ended.get("exit_code", code) if ended.get("pid") == process.pid else code
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
             hint = {4: "Roblox Studio may have this place or another place in its universe open. Next: "
@@ -1660,7 +1683,7 @@ def tool_disconnect(game, a):
     (game.state / f"tc-{place}.stop").write_text("stop", encoding="utf-8")
     started = time.monotonic()
     deadline = started + 30
-    delays = backoff(0.5)
+    delays = backoff(LOCAL_POLL_SECONDS)
     while time.monotonic() < deadline and process_matches(status):
         pause(delays, deadline)
     result = {"stopped": not process_matches(status), "waited_seconds": round(time.monotonic() - started, 1)}
@@ -2740,14 +2763,13 @@ PAGE_CHARS = 2000
 
 
 def page_arguments(a, action):
-    """The page of text and the attribute decoding a get asks for, as arguments of the CLI. Only get takes them,
-    and a value the reader would refuse stops here. An offset of 0 is sent: the reader then proves it paged."""
+    """The page of text and the attribute decoding a get asks for, as arguments of the CLI. Only get takes them (run
+    pages its output), and a value the reader would refuse stops here. An offset of 0 is sent: the reader then proves
+    it paged."""
     asked = [key for key in PAGE_LIMITS if a.get(key) is not None]
     decode = flag(a, "decode_attributes")
-    if action != "get":
-        if asked or decode:
-            raise ToolError("offset, max_chars and decode_attributes only go with action=get")
-        return []
+    if action != "get" and (decode or asked and action != "run"):
+        raise ToolError("offset, max_chars and decode_attributes only go with action=get (run takes offset and max_chars)")
     arguments = []
     for key in asked:
         low, high = PAGE_LIMITS[key]
@@ -2755,6 +2777,23 @@ def page_arguments(a, action):
             raise ToolError(f"{key} must be an integer from {low} to {high}")
         arguments += [f"--{key.replace('_', '-')}", a[key]]
     return arguments + (["--decode-attributes"] if decode else [])
+
+
+def run_arguments(a, action, absolute):
+    given = [key for key in ("code", "script", "args", "timeout") if a.get(key) is not None]
+    if action != "run":
+        if given:
+            raise ToolError(f"{', '.join(given)} only go with action=run")
+        return []
+    texts = a.get("args") or []
+    if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+        raise ToolError("args must be a list of texts")
+    if bool(a.get("code")) == bool(a.get("script")):
+        raise ToolError("run needs code (Luau text) or script (a .luau file), one of them")
+    arguments = [f"--code={a['code']}"] if a.get("code") else [f"--run={absolute(a['script'])}"]
+    if a.get("timeout") is not None:
+        arguments += ["--timeout", int(a["timeout"])]
+    return arguments + [f"--arg={text}" for text in texts]
 
 
 def tool_rbxl_query(game, a):
@@ -2779,7 +2818,7 @@ def tool_rbxl_query(game, a):
         raise ToolError('properties must be a list of property names, such as ["Source"]')
     for name in names:
         arguments.append(f"--property={name}")
-    arguments += page_arguments(a, action)
+    arguments += page_arguments(a, action) + run_arguments(a, action, absolute)
     if a.get("out"):
         out = Path(absolute(a["out"])).resolve()
         if not out.is_relative_to(Path(game.root).resolve()):
@@ -2822,6 +2861,12 @@ def read_instances(game, a, operation, **fields):
 
 
 def edit_instances(game, a, operation, **fields):
+    # Both editors take no path for the place itself.
+    needed = {"set": "path", "delete": "path", "create": "parent"}.get(operation)
+    target = fields.get(needed)
+    if needed and not (isinstance(target, str) and target.strip() or isinstance(target, list) and target
+                       and all(isinstance(name, str) for name in target)):
+        raise ToolError(f"{needed} must name one instance, such as Workspace.Map.Door. {mcp_route.NOT_SENT}")
     return mcp_route.write(sys.modules[__name__], game, game.place(a.get("place")), operation, fields)
 
 
@@ -3218,7 +3263,8 @@ def drop_older_saved(folder, key, version):
 
 
 def play_place(game, a, *, captures=None, hold=None):
-    """Returns (place file, profile key, origin or None, export to keep or drop afterwards, prepare step or None)."""
+    """Returns (place file, profile key, origin or None, PlaceCopy to close afterwards or None, prepare step or None)."""
+    from .play_copy import PlaceCopy
     source = a.get("source")
     if a.get("file"):
         if source:
@@ -3253,7 +3299,7 @@ def play_place(game, a, *, captures=None, hold=None):
 
     def prepare_live(job):
         job.saved_asset_place_id = place_id
-        job.one_use_place = True  # each export is a new file, so no later Play finds this one in a warm process
+        exported.settle(job)
 
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
@@ -3261,21 +3307,30 @@ def play_place(game, a, *, captures=None, hold=None):
         if not last.is_file():
             raise ToolError('No earlier export of this place is kept (a live play_test leaves one); use source="saved" '
                             "or file=")
-        return last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, None, None
+        copy = PlaceCopy(last)
+        origin = {"from": "last"}
+
+        def prepare_last(job):
+            copy.settle(job)
+            # A live run may have replaced the copy since this call.
+            origin["exported_seconds_ago"] = max(0, round(time.time() - last.stat().st_mtime))
+
+        return last, key, origin, copy, prepare_last
     folder.mkdir(parents=True, exist_ok=True)
-    exported = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
+    path = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
+    exported = PlaceCopy(last, path)
     try:
-        game.live(key, "export", path=str(exported))
+        game.live(key, "export", path=str(path))
     except NotLive as error:
-        exported.unlink(missing_ok=True)
+        exported.close(cancelled=True)
         kept = ', source="last" the copy a play_test last exported' if last.is_file() else ""
         raise ToolError(f"play_test plays the live place and no observer is live for it ({error.detail}). Without "
                         'connect (Roblox Studio may keep the place open): source="saved" plays the version last saved '
                         f"to Roblox{kept}, file= a local .rbxl.") from error
     except BaseException:
-        exported.unlink(missing_ok=True)
+        exported.close(cancelled=True)
         raise
-    return exported, key, None, exported, prepare_live
+    return path, key, None, exported, prepare_live
 
 
 def local_scripts(game, a, key):
@@ -3285,14 +3340,6 @@ def local_scripts(game, a, key):
     if not folder.is_dir():
         raise ToolError(f"No script files of {key} in this workspace ({folder})")
     return folder
-
-
-def keep_export(exported, key):
-    """Kept as <key>-last.rbxl for source="last"."""
-    try:
-        os.replace(exported, exported.with_name(f"{key}-last.rbxl"))
-    except OSError:
-        exported.unlink(missing_ok=True)
 
 
 def pending_plays():
@@ -3306,7 +3353,8 @@ def pending_plays():
                 del PLAYS[run_id]
             else:
                 # The clock can tick coarsely. Runs that ended together go in the order they started.
-                unread.setdefault(job.root, []).append((job.ended, started, run_id))
+                read = getattr(job, "answered", None) is not None
+                unread.setdefault(job.root, []).append((not read, job.ended, started, run_id))
         for finished in unread.values():
             for *_, run_id in sorted(finished)[:-MAX_PROJECT_REPORTS]:
                 del PLAYS[run_id]
@@ -3315,7 +3363,8 @@ def pending_plays():
 
 def project_plays(root):
     with PLAY_LOCK:
-        return {run_id: job for run_id, job in pending_plays().items() if job.root == root}
+        return {run_id: job for run_id, job in pending_plays().items()
+                if job.root == root and getattr(job, "answered", None) is None}
 
 
 @contextlib.contextmanager
@@ -3396,9 +3445,10 @@ def wait_for_play(job, seconds):
 
 
 def once_per_session(root, result, full):
+    """How many limits an earlier report of this session already told."""
     items = result.get("not_covered")
     if not isinstance(items, list):
-        return
+        return 0
     fresh, repeated = [], 0
     with PLAY_LOCK:
         for item in items:
@@ -3408,9 +3458,18 @@ def once_per_session(root, result, full):
             else:
                 repeated += 1
             PLAY_TOPICS.add((root, topic))
-    if repeated:
-        fresh.append(f'+{repeated} more, as in an earlier report of this session (report="full" repeats them)')
-    result["not_covered"] = fresh
+    if fresh or not repeated:
+        result["not_covered"] = fresh
+    else:
+        del result["not_covered"]
+    return repeated
+
+
+def told_before(root, topic):
+    """Under PLAY_LOCK. True from the second time on in this session."""
+    known = (root, topic) in PLAY_TOPICS
+    PLAY_TOPICS.add((root, topic))
+    return known
 
 
 def isolated_play_preview(report):
@@ -3755,6 +3814,17 @@ def play_preview(report):
     """What a caller needs before paging a large report. Small values are copied whole, never cut."""
     preview = {key: report[key] for key in PREVIEW_FIELDS
                if report.get(key) is not None and len(compact_json(report[key])) <= PREVIEW_VALUE}
+    problems = report.get("problems")
+    if isinstance(problems, dict):
+        preview["problems"] = {key: value for key, value in problems.items() if type(value) is int}
+    rows = report.get("errors", problems.get("groups") if isinstance(problems, dict) else None)
+    # ok can be true beside script errors, so the first ones are told here.
+    rows = [row for row in rows if not isinstance(row, dict) or row.get("level", "error") == "error"][:3] if isinstance(
+        rows, list) else []
+    if rows:
+        preview["errors"] = [{key: value[:300] if isinstance(value, str) else value for key, value in row.items()
+                              if key in ("message", "script", "line", "count")} if isinstance(row, dict)
+                             else str(row)[:300] for row in rows]
     assets = report.get("asset_report")
     if isinstance(assets, dict) and "asset_report" not in preview and isinstance(assets.get("failed"), list):
         preview["asset_report"] = play_assets.short_report(assets, limit=0)
@@ -3834,13 +3904,32 @@ def take_play_answer(run_id, job, full, offset):
         if isinstance(job.error, (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError)):
             raise ToolError(str(job.error)) from job.error
         raise job.error
+    full = full or offset is not None  # a page is of the whole report
+    if getattr(job, "answered", None) is not None and not full:
+        return job.answered  # the client can have lost it
     if job.report_json is None:
         report = job.result
+        short, omitted = report, []
         if not job.isolated:
-            once_per_session(job.root, report, full)
-            preload = getattr(job, "preload_steps", ())
-            play_hints(report, preload if isinstance(preload, tuple) else ())
+            if getattr(job, "answered", None) is None:
+                preload = getattr(job, "preload_steps", ())
+                play_hints(report, preload if isinstance(preload, tuple) else ())
+            if not full and getattr(job, "seed_only", None) is not True:
+                from .play_brief import brief
+                short = dict(report)
+                repeated = once_per_session(job.root, short, False)
+                short, omitted = brief(short, functools.partial(told_before, job.root))
+                omitted += ["not_covered"] * bool(repeated)
+            else:
+                once_per_session(job.root, report, full)
         text = compact_json(report)
+        short = {**short, "run_id": run_id, "omitted": omitted}
+        if omitted and len(compact_json(short)) < min(len(text), MAX_OUTPUT - 1000):
+            # The rest waits for report="full" as an unread report does, and leaves before any of those.
+            if not told_before(job.root, "omitted"):
+                short["note"] = 'play_test with this run_id and report="full" returns the omitted parts (kept 30 minutes).'
+            job.answered = short
+            return short
         if len(text) <= MAX_OUTPUT:
             PLAYS.pop(run_id, None)
             return report
@@ -3860,7 +3949,9 @@ def take_play_answer(run_id, job, full, offset):
                                    "groups_is_lower_bound applies only to groups.")
         else:
             # The verdict, the warnings and where the files are, so that paging is only for the details.
-            job.result.update({key: value for key, value in play_preview(report).items() if key not in job.result})
+            preview = play_preview(report)
+            job.result.update({key: value for key, value in preview.items() if key not in job.result})
+            job.result["omitted"] = [key for key in report if key != "ok" and preview.get(key) != report[key]]
     if offset is None:
         return job.result
     text = job.report_json
@@ -3973,10 +4064,13 @@ def tool_play_test(game, a):
             with PLAY_LOCK:
                 if PLAYS.get(run_id) is not job:
                     raise no_play(run_id)
-                if job.done.is_set() and job.result and "perf_id" in job.result:
+                if job.done.is_set() and isinstance(job.result, dict) and not job.cancelled:
                     del PLAYS[run_id]
-                    return {"run_id": run_id, "cancelled": False, "discarded": True, "perf_id": job.result["perf_id"],
-                            "note": "Play already finished. The report was discarded. Its performance reference is still saved."}
+                    reply = {"run_id": run_id, "cancelled": False, "discarded": True,
+                             "note": "Play already finished. The report was discarded."}
+                    if "perf_id" in job.result:
+                        reply["note"] += " Its performance reference is still saved."
+                    return {**reply, **{key: job.result[key] for key in ("ok", "perf_id") if key in job.result}}
             job.cancel()
             wait = min(10, wait)
         return play_answer(run_id, job, wait, a.get("report") == "full", offset)
@@ -4217,10 +4311,7 @@ def start_kiu_play(game, a, *, visual=None):
             finally:
                 release_saved(held)
                 if exported is not None:
-                    if job.cancelled:
-                        exported.unlink(missing_ok=True)
-                    else:
-                        keep_export(exported, key)
+                    exported.close(job.cancelled)
             if job.result is not None:
                 if seed_report is not None:
                     job.result["seeded_from_real"] = seed_report
@@ -4245,7 +4336,7 @@ def start_kiu_play(game, a, *, visual=None):
         if job is None:
             release_saved(held)
             if exported is not None:
-                exported.unlink(missing_ok=True)
+                exported.close(cancelled=True)
 
 
 # --- Studio MCP proxy ---
@@ -4911,6 +5002,10 @@ def tool_datastore(game, a):
     action = a.get("action", "list_stores")
     if action in ("set", "delete", "increment"):
         require_confirm(a, f"{action} changes live player data.")
+    if action == "set" and a.get("value") is None:
+        raise ToolError("set needs value. Nothing was changed.")
+    if action == "increment" and (not float(a.get("amount") or 0).is_integer() or not float(a.get("amount") or 0)):
+        raise ToolError("increment needs amount, a whole number other than 0. Nothing was changed.")
     return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
                                   a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
 
@@ -4918,6 +5013,8 @@ def tool_datastore(game, a):
 def tool_messaging(game, a):
     place = game.place(a.get("place"))
     require_confirm(a, "Publishing reaches every live server of the experience.")
+    if not a.get("topic") or a.get("message") is None:
+        raise ToolError("publish_message needs topic and message. Nothing was published.")
     return game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message"))
 
 
@@ -4966,7 +5063,10 @@ def tool_badges(game, a):
         return game.cloud().create_badge(game.universe(place), a.get("name"), a.get("description", ""), a.get("image"),
                                          int(a.get("expected_cost", 0)))
     if action == "update":
-        return game.cloud().update_badge(a.get("id"), {k: a.get(k) for k in ("name", "description", "enabled")})
+        fields = {k: a.get(k) for k in ("name", "description", "enabled")}
+        if a.get("image") or all(value is None for value in fields.values()):
+            raise ToolError("update changes name, description or enabled, not the image. Nothing was changed.")
+        return game.cloud().update_badge(a.get("id"), fields)
     raise ToolError("action must be create or update")
 
 
@@ -4975,6 +5075,8 @@ def tool_bans(game, a):
     action = a.get("action", "list")
     if action in ("ban", "unban"):
         require_confirm(a, f"{action} affects a real player.")
+    if action == "ban" and a.get("duration_seconds") is not None and float(a["duration_seconds"]) < 1:
+        raise ToolError("duration_seconds must be 1 or more. Without it the ban has no end. Nobody was banned.")
     return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
                                      a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
                                      a.get("page_token"))
@@ -5275,11 +5377,18 @@ TOOLS = {
                                                  "description": "only these files (default: every file)"},
                       "limit": {**N, "description": "max errors listed (default 50)"}}),
     "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, scan, get "
-                   "properties, export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from "
+                   "properties, export a subtree as .rbxm, run a Luau script. Use instead of Lune to read a file. "
+                   "RUN: code (or script, a .luau file) sees the file as place and game, with the Roblox API for reading "
+                   "(GetDescendants, IsA, CFrame math) and print; a Lune script that opens process.args[1] runs as it is. "
+                   "place:Query{class=, name=, tag=, under=} lists instances without a loop and one:Read(name) is "
+                   "nil, not an error, for a property the class does not have. output has what was printed "
+                   "and returned what the script returned, as JSON; truncated and next_offset page the output. It cannot "
+                   "change the file or read another one. "
+                   "Paths are dotted names from "
                    "the file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
                    "Enums come by name (Enum.Material.Neon); a property the file keeps under another name is found "
-                   "anyway (ClockTime is stored as TimeOfDay, Position inside CFrame: stored_as says which). The file "
-                   "stays decoded between calls, so only the first query of a big place is slow. "
+                   "anyway (ClockTime is stored as TimeOfDay, Position inside CFrame: stored_as says which). A place of "
+                   "hundreds of thousands of instances opens in under a second. "
                    "SCAN: one pass over every instance below under, for what would take a loop in Lune. pattern alone "
                    "finds an asset ID in every stored text, font and ID number, except the properties in not_read: scan "
                    "Source and Attributes by name before calling an asset unused. properties limits it, and Name, "
@@ -5301,7 +5410,12 @@ TOOLS = {
                    "attribute_next_offset page their strings. A reader too old to page or decode is refused with an "
                    "update notice, and an answer too large for one reply is refused whole, never cut.",
                    {"file": {**S, "description": "place/model file; relative paths resolve against the game folder"},
-                    "action": {**S, "enum": ["tree", "find", "scan", "get", "export"], "description": "default tree"},
+                    "action": {**S, "enum": ["tree", "find", "scan", "get", "export", "run"],
+                               "description": "default tree"},
+                    "code": {**S, "description": "run: Luau text, such as return #place:Query{class=\"MeshPart\"}"},
+                    "script": {**S, "description": "run: a .luau file in place of code"},
+                    "args": {"type": "array", "items": S, "description": "run: process.args from the second one on"},
+                    "timeout": {**N, "description": "run: seconds the script may take (default 20, up to 50)"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
                     "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
                     "class": {**S, "description": "find: exact ClassName; scan: IsA"},
@@ -5322,12 +5436,13 @@ TOOLS = {
                     # No default key: a client that fills defaults in would send these with another action.
                     "offset": {"type": "integer", "minimum": PAGE_LIMITS["offset"][0],
                                "maximum": PAGE_LIMITS["offset"][1],
-                               "description": "get only: Unicode characters of each text value to skip (default 0). "
+                               "description": "get, run: Unicode characters of each text value, or of the output, to "
+                                              "skip (default 0). "
                                               "Pass the answer's next_offset unchanged for the following page"},
                     "max_chars": {"type": "integer", "minimum": PAGE_LIMITS["max_chars"][0],
                                   "maximum": PAGE_LIMITS["max_chars"][1],
-                                  "description": "get only: Unicode characters of each text value in one page "
-                                                 f"(default {PAGE_CHARS})"},
+                                  "description": "get, run: Unicode characters of each text value in one page "
+                                                 f"(default {PAGE_CHARS}), or of the output (default 16000)"},
                     "decode_attributes": {**B, "description": "get only: true returns typed attributes ({type, value}) "
                                                               "and attribute_status (default false: attributes come "
                                                               "undecoded, and only when properties lists them)"},
@@ -5445,10 +5560,11 @@ TOOLS = {
                   'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
                   f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
                   "answered while one waits. Keep every run_id: it is the only handle to that run. "
-                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each step "
-                  "(why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
-                  "http_off count assets that did not load and web calls refused), not_covered (what still needs "
-                  'Studio; each topic once per session); report="full" adds output and details. A report too large '
+                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, the steps "
+                  "that failed (why and similar names) or answered a value, watch from/to, errors (the game's own; "
+                  "assets_failed and http_off count assets that did not load and web calls refused), not_covered (what "
+                  'still needs Studio; each topic once per session); report="full" adds output and details. omitted names what a '
+                  'reply left out: its run_id with report="full" returns that without another Play. A report too large '
                   "for one reply comes as truncated + run_id with the verdict, warnings and file paths, and "
                   "report_offset pages the whole JSON.",
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
@@ -5702,6 +5818,8 @@ def handle(game, message):
                 detail["action"] = details["action"]
             if name == "update" and detail["code"] == "confirmation_required" and isinstance(details, dict):
                 detail["binaries"] = details.get("binaries", {})
+            if isinstance(details, dict) and details.get("output") and "output_chars" in details:
+                text += f"\nPrinted before the error ({details['output_chars']} characters):\n{details['output']}"
             if busy:
                 # A last line of its own, so that a caller can read the pause without parsing the sentence.
                 text += "\n" + compact_json(busy)

@@ -1,5 +1,5 @@
 # Build inputs for the native release tools in the source archive only.
-include tools/Cargo.toml tools/Cargo.lock tools/src/bin/*.rs tools/src/attributes.rs tools/src/scan.rs
+include tools/Cargo.toml tools/Cargo.lock tools/src/*.rs tools/src/*.luau tools/src/bin/*.rs
 include core/Cargo.toml core/Cargo.lock core/README.md
 recursive-include core/src *.rs *.py *.sql
 include tc/Cargo.toml tc/Cargo.lock tc/src/*.rs tc/src/bin/play_test.rs
@@ -21,4 +21,4 @@ include CONTRIBUTING.md docs/setup.md docs/prebuilt.md docs/workflow.md docs/stu
 include docs/mcp.md docs/play-test.md docs/api-diagnostics.md docs/visual-comparison.md
 include docs/performance.md docs/measure-play.md docs/recording.md docs/release-1.3.0.md
 include docs/release-1.4.0.md docs/release-1.5.0.md
-include CHANGELOG.md docs/release-1.6.0.md docs/release-1.6.1.md docs/release-1.7.0.md docs/release-1.7.1.md docs/release-1.7.2.md docs/release-1.8.0.md docs/release-1.8.1.md docs/release-1.8.2.md docs/release-1.8.3.md
+include CHANGELOG.md docs/release-1.6.0.md docs/release-1.6.1.md docs/release-1.7.0.md docs/release-1.7.1.md docs/release-1.7.2.md docs/release-1.8.0.md docs/release-1.8.1.md docs/release-1.8.2.md docs/release-1.8.3.md docs/release-1.8.4.md

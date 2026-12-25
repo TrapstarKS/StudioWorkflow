@@ -2,6 +2,7 @@
 
 import contextlib
 from http.server import BaseHTTPRequestHandler
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -12,10 +13,12 @@ import unittest
 from unittest import mock
 
 import loopback
+from studioworkflow import __main__ as cli
 from studioworkflow import bridge, bridge_ports, edit_owner, installation, mcp, mcp_bridge, supervisor
 
 
 READY = edit_owner.View("ready", edit_owner.PLUGIN)
+ENSURE_BRIDGE = supervisor.ensure_bridge
 
 
 def item(path, state, **fields):
@@ -193,6 +196,7 @@ class RestartTests(BridgeCase):
     def setUp(self):
         super().setUp()
         self.enterContext(mock.patch.object(mcp_bridge, "AUTO_START", True))
+        self.waited = []
         self.locked = self.enterContext(mock.patch.object(bridge_ports, "bridge_locked", return_value=False))
         self.enterContext(mock.patch.object(bridge_ports, "bind_failure", return_value=None))
         self.launch = self.enterContext(mock.patch.object(installation, "_start_direct"))
@@ -203,7 +207,8 @@ class RestartTests(BridgeCase):
         self.game.state.mkdir(exist_ok=True)
         (self.game.state / "bridge.lock").write_bytes(b"")
 
-    def elected(self, workspace, timeout):
+    def elected(self, workspace, timeout, held=None):
+        self.waited.append(timeout)
         installation._start_direct(workspace)
         running = installation.bridge_health(workspace, 1) is not None
         return {"ok": running, "state": "online" if running else "offline", "reason": None}
@@ -244,6 +249,23 @@ class RestartTests(BridgeCase):
             mcp.call_local(self.game, name, lambda game, a: {}, {})
         self.launch.assert_called_once()
 
+    def test_a_call_from_the_command_line_brings_the_bridge_back(self):
+        with mock.patch.object(mcp_bridge, "AUTO_START", False), \
+                mock.patch.dict(mcp.TOOLS, {"status": (lambda game, a: {"ok": True}, *mcp.TOOLS["status"][1:]),
+                                            "explorer": (lambda game, a: {}, *mcp.TOOLS["explorer"][1:])}), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            # The process ends with its answer, so this one asks for the start itself and does not wait for it.
+            self.assertEqual(cli.main(["--root", str(self.root), "call", "explorer"]), 0)
+            self.launch.assert_called_once()
+            self.assertEqual((output.getvalue().strip(), self.waited), ("{}", [mcp.LOCAL_POLL_SECONDS]))
+            mcp_bridge.WATCHES.clear()
+            output.truncate(0)
+            output.seek(0)
+            self.assertEqual(cli.main(["--root", str(self.root), "call", "status"]), 0)
+            self.assertFalse(mcp_bridge.AUTO_START)
+        self.assertEqual(json.loads(output.getvalue())["bridge_start"]["state"], "restarted")
+        self.assertEqual(self.waited[1:], [mcp_bridge.START_SECONDS])
+
     def test_it_stays_stopped_over_an_uncertain_edit_or_a_deliberate_stop(self):
         state = self.game.state
         workspace = bridge.Workspace(self.root)
@@ -282,6 +304,19 @@ class RestartTests(BridgeCase):
                                                else contextlib.nullcontext()):
                 mcp_bridge.WATCHES.clear()
                 self.assertEqual(mcp_bridge.ensure(self.game)["state"], "restarted")
+
+    def test_a_stop_that_ends_during_the_wait_is_not_undone(self):
+        def stopped_meanwhile(workspace, timeout, **options):
+            (self.game.state / "supervisor.heartbeat").write_text(
+                json.dumps({"state": "stopped", "reason": "stop_requested"}), encoding="utf-8")
+            return None, "timeout"
+
+        self.locked.side_effect = lambda workspace, answers=iter((False, True)): next(answers, False)
+        with mock.patch.object(supervisor, "ensure_bridge", ENSURE_BRIDGE), \
+                mock.patch.object(installation, "probe_bridge", side_effect=stopped_meanwhile):
+            answer = mcp_bridge.ensure(self.game, 0.5)
+        self.launch.assert_not_called()
+        self.assertEqual((answer["state"], answer["reason"]), ("stopped", "it was stopped on purpose"))
 
     def test_a_bridge_that_does_not_come_back_is_not_tried_on_every_call(self):
         self.health.return_value = None

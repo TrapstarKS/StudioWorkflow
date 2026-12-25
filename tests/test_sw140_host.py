@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from studioworkflow import __main__ as cli
-from studioworkflow import binaries, installation, mcp, packages, play_assets, play_process, play_video, playtest
+from studioworkflow import binaries, detached, installation, mcp, packages, play_assets, play_process, play_video, playtest
 
 
 def reply(data, code=0):
@@ -329,7 +329,8 @@ class Host(unittest.TestCase):
     def test_windows_job_denial_falls_back_once(self):
         denied = PermissionError()
         denied.winerror = 5
-        with (mock.patch.object(mcp, "os", SimpleNamespace(name="nt")),
+        with (mock.patch.object(detached, "os", SimpleNamespace(name="nt")),
+              mock.patch.object(detached, "_below_shell", return_value=None, create=True),
               mock.patch.object(mcp, "windows_breakaway_allowed", return_value=True),
               mock.patch.object(subprocess, "DETACHED_PROCESS", 8, create=True),
               mock.patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),

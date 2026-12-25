@@ -56,8 +56,10 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
 | `tc/mac/build.py` | Builds, signs and checks the macOS executables, on a Mac or from another system |
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
+| `studioworkflow/detached.py` | The only start of a bridge or an observer. Never start one with `Popen`: a client ends a session by killing everything below it, found by parent ID, detached or not |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
+| `studioworkflow/play_copy.py`, `play_brief.py` | The one file of every live export and who may replace it, and what the default MCP report leaves out |
 | `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |
 | `tc/src/asset_auth.rs`, `asset_broker.rs`, `asset_cache.rs` | Per-run authorization, HTTP limits, the CDN transfers all games share and private byte cache |
 | `studioworkflow/playtest.py`, `performance.py` | Play subprocess, cancellation, capture checks, workspace performance references and comparisons |
@@ -67,7 +69,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |
 | `studioworkflow/__main__.py`, `config.py`, `diagnostics.py` | CLI, configuration validation and `doctor` |
 | `studioworkflow/skill/SKILL.md`, `skill/pages/`, `claude/setup.md` | What an agent reads in a game folder. The core stays under 8 KB and names the pages. A new page also goes in `pyproject.toml`. They ship inside the package |
-| `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io |
+| `tools/` | Rust crate with `luau_check` and `rbx_query`. Builds from crates.io. `src/tree.rs` is what every reader of a place file offers, `place.rs` reads a binary one and `dom.rs` lends a decoded `WeakDom` |
 | `tc/` | Rust crate with the Team Create observer and `play_test`. Needs the private engine |
 | `tests/` | `unittest` suites, plus two Luau fixtures for the plugin |
 
@@ -79,6 +81,7 @@ A few things that are easy to break:
 - The client waits for two Python starts before its first answer. `mcp.py` without `--worker` only relays, and leaves before the other imports. Import what a single tool uses inside that tool. `tests/test_mcp_start.py` lists the modules that must stay out.
 - A program started from the package gets an input of its own, `stdin=subprocess.DEVNULL` or a pipe. The MCP server always has a read pending on its input. On Windows a console program inherits it, even with no stream redirected, and hangs until the client writes. A `timeout` does not free the call when that program started another, as the `git.exe` on the usual PATH does. `tests/test_child_input.py` lists the ones that forget.
 - The relay ends a worker that received no `tools/call` within `REST_SECONDS`, and starts another when one arrives. A worker must hold nothing worth keeping before its first tool call.
+- `tools/src/place.rs` decodes one property of one class at a time, when a question needs it. Its values must be the ones that `rbx_binary` gives (but for the objects of a `Content` property, which `rbx_binary` 3.0.1 hands out in reverse), so a change there runs `cargo test --release --manifest-path tools/Cargo.toml -- --ignored` with `STUDIOWORKFLOW_PLACES` naming real files, separated by `;`. A value that cannot be decoded is None and leaves its reason in `fault()`: check it before answering.
 - A save waits for the maintenance thread. Its scan looks only at files that changed and at places with a live session, and the bridge never creates a thread for one request: with every core busy that alone can take a second.
 - That thread also runs once a second with nothing to do. Any query in it needs an index (each `operations` row holds two whole sources, and `events` is never pruned) and any comparison of the file lists must end at identity.
 - The first inventory of a session can show a text older than the last edit Studio took: it left without saving the place. `_edit_never_saved` tells that from a change made in Studio, and only then does the file keep its text.

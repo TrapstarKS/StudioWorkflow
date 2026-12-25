@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,57 @@ class RbxlQueryTest(unittest.TestCase):
                 mock.patch.object(rbxl.subprocess, "run", return_value=completed(old, 1)), \
                 self.assertRaisesRegex(RuntimeError, "too old to scan. Update the binary"):
             rbxl.rbxl_query({"file": "map.rbxl", "action": "scan", "pattern": "x"})
+
+    def test_run_checks_its_fields_and_keeps_what_was_printed_before_an_error(self):
+        for fields, said in (({}, "one of them"), ({"code": "a", "script": "b"}, "one of them"),
+                             ({"code": "a", "timeout": 51}, "timeout must be"), ({"code": "a", "args": [1]}, "args must be"),
+                             ({"code": "a", "max_chars": 16001}, "max_chars must be"),
+                             ({"action": "find", "code": "a"}, "require action=run"),
+                             ({"code": "a", "decode_attributes": True}, "require action=get")):
+            with self.subTest(fields=fields), mock.patch.object(rbxl.subprocess, "run") as run, \
+                    self.assertRaisesRegex(ValueError, said):
+                rbxl.rbxl_query({"file": "map.rbxl", "action": "run", **fields})
+            run.assert_not_called()
+
+        def answer(payload):
+            with mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                    mock.patch.object(rbxl.subprocess, "run", return_value=completed(payload, 1)):
+                return rbxl.rbxl_query({"file": "map.rbxl", "action": "run", "code": "x", "offset": 0, "max_chars": 5})
+
+        with self.assertRaisesRegex(ValueError, "script:2: no") as caught:
+            answer({"error": "script:2: no", "output": "one\n", "output_chars": 4, "seconds": 1})
+        self.assertEqual(caught.exception.details, {"output": "one\n", "output_chars": 4})
+        with self.assertRaisesRegex(RuntimeError, "too old to run a script. Update the binary"):
+            answer({"error": 'unknown action "run": use tree, find, scan, get or export'})
+
+    def test_run_travels_from_the_cli_and_the_tool_to_the_reader(self):
+        script = self.root / "count.luau"
+        script.write_text("return 1", encoding="utf-8")
+        base = ["--root", str(self.root), "rbxl", "--file", "m.rbxl"]
+        piped = "\ufeffreturn 'Port\u00e3o'".encode()
+        for arguments, sent in ((["--run", str(script), "--arg", "Hit", "--arg=-1", "--timeout", "5"],
+                                 {"script": str(script), "args": ["Hit", "-1"], "timeout": 5}),
+                                (["--code", "return 1", "--max-chars", "9"], {"code": "return 1", "max_chars": 9}),
+                                (["--action", "run", "--code=--x"], {"code": "--x"}),
+                                (["--run", "-"], {"code": "return 'Port\u00e3o'"})):
+            with self.subTest(arguments=arguments), mock.patch.object(rbxl, "rbxl_query", return_value={}) as query, \
+                    mock.patch.object(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(piped), "cp1252")):
+                cli.execute(cli.parser().parse_args(base + arguments))
+            request = {key: value for key, value in query.call_args.args[0].items() if value is not None}
+            self.assertEqual(request, {"file": str(Path("m.rbxl").resolve()), "action": "run", **sent})
+
+        game = SimpleNamespace(root=self.root, calls=[])
+        game.cli = lambda *arguments: game.calls.append(arguments) or {}
+        mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "run", "script": "count.luau", "args": ["-x"], "timeout": 9,
+                                   "offset": 4})
+        self.assertEqual(game.calls[-1][4:], ("run", "--offset", 4, f"--run={script}", "--timeout", 9, "--arg=-x"))
+        mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "run", "code": "--c"})
+        self.assertEqual(game.calls[-1][4:], ("run", "--code=--c"))
+        for fields in ({"action": "run"}, {"action": "run", "code": "a", "script": "b"}, {"code": "a"},
+                       {"action": "run", "code": "a", "args": "b"}):
+            with self.subTest(fields=fields), self.assertRaises(mcp.ToolError):
+                mcp.tool_rbxl_query(game, {"file": "p.rbxl", **fields})
+        self.assertEqual(len(game.calls), 2)
 
     def test_cli_maps_arguments_without_a_workspace(self):
         args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "map.rbxl", "--action", "get",
@@ -186,6 +238,35 @@ class RbxlQueryTest(unittest.TestCase):
             scan(pattern="(")
         with self.assertRaisesRegex(ValueError, "require action=scan"):
             rbxl.rbxl_query({"file": str(model), "action": "tree", "pattern": "x"})
+
+
+    def test_real_binary_runs_a_script(self):
+        native_query_binary()
+        (self.root / "map.rbxmx").write_text(MODEL, encoding="utf-8")
+        (self.root / "count.luau").write_text(
+            'local fs, process = require("@lune/fs"), require("@lune/process")\n'
+            'local top = require("@lune/roblox").deserializeModel(fs.readFile(process.args[1]))\n'
+            'print(#top[1]:GetDescendants(), process.args[2])\nreturn top[1].Door.Size\n', encoding="utf-8")
+        game = SimpleNamespace(root=self.root, cli=lambda *arguments: mcp.run_cli(self.root, *arguments))
+
+        def run(**arguments):
+            return mcp.tool_rbxl_query(game, {"file": "map.rbxmx", "action": "run", **arguments})
+
+        try:
+            answer = run(script="count.luau", args=["é"])
+        except RuntimeError as error:
+            if not os.environ.get(OVERRIDE) and "too old to run" in str(error):
+                self.skipTest("this rbx_query is from before run")
+            raise
+        self.assertEqual((answer["output"], answer["returned"], answer["truncated"]), ("3 é\n", [4, 7, 0.5], False))
+        with self.assertRaisesRegex(ValueError, "script:2: Bogus is not a valid member of Part") as caught:
+            run(code="print(1)\nreturn place.Map.Door.Bogus")
+        self.assertEqual(caught.exception.details["output"], "1\n")
+        reply = mcp.handle(game, {"method": "tools/call", "params": {"name": "rbxl_query", "arguments": {
+            "file": "map.rbxmx", "action": "run", "code": "print('seen')\nreturn place.Map.Door.Bogus"}}})
+        self.assertTrue(reply["isError"])
+        self.assertIn("script:2: Bogus", reply["content"][0]["text"])
+        self.assertIn("Printed before the error (5 characters):\nseen\n", reply["content"][0]["text"])
 
 
 class KeptOpenTest(unittest.TestCase):

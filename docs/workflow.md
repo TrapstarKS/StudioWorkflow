@@ -48,7 +48,7 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `verify [--place lobby] [--limit 20]` | Compare every local file with the last observed place source, and list ambiguous scripts. Read-only. |
 | `console [--place lobby] [--since SEQ] [--level error] [--source edit\|server\|client] [--contains TEXT]` | Studio Output lines the plugin forwarded, from Edit and Play. `--since` takes the previous answer's `next`. |
 | `syntax [--place lobby] [--path PATH ...]` | Compile every local script like `loadstring` and list syntax errors. Needs `luau_check` from `tools/`. |
-| `rbxl --file FILE [--action tree\|find\|get\|export]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
+| `rbxl --file FILE [--action tree\|find\|scan\|get\|export\|run]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. `--run SCRIPT` [runs your Luau over it](mcp.md#run-a-script-over-a-file). See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
 | `checkout --place lobby --path PATH` | Hold the base before reading and editing. |
 | `apply --place lobby --path PATH [--wait [SECONDS]]` | Queue one compare-and-swap update and wait for matching source observation. The default is 20 seconds, a bare flag gives 60 seconds and zero returns immediately. |
 | `call apply --json '{"place":"lobby","create":true,"paths":[PATH]}'` | [Create the scripts](#create-scripts-from-new-files) that exist only as files. |
@@ -314,7 +314,7 @@ The 1.6.0 Studio plugin and Team Create observer can identify a duplicate outsid
 
 The observer process and the sync inventory have separate health checks. An observer can still be `live` while the bridge reports `offline`. A prior `studio-open` record can also outlive the window. Neither state proves that a write reached Studio.
 
-Inspect optional `last_error` and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations without replaying uncertain writes.
+Inspect optional `last_error` and `exit_reason` in MCP observer status and the local `tc-ALIAS.json`. Check timestamps in the local observer log. A process can disappear before recording a reason: the next `status` or `connect` then records `exit_reason` `unrecorded`, once nobody holds the observer lock and that exact process is gone, also while the bridge is stopped. One explicit `connect` starts the bridge and joins again. An unexplained exit establishes neither its cause nor the outcome of an outstanding write. Preserve the logs privately and reconcile pending operations without replaying uncertain writes.
 
 Read `reason` alongside `heartbeat_age_seconds`. The bridge distinguishes no session, disconnection and an expired heartbeat. For expiry it can identify the Studio plugin or Team Create observer, last mode and age. If the observer is calling in but the index is busy, let the current write finish. Once contact resumes, `refreshing` still means the bridge needs a fresh inventory. Keep independent file-based recordings separate from recovery.
 

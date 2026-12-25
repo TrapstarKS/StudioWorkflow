@@ -41,7 +41,7 @@ SDIST_GUIDES = (
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
     "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
     "docs/release-1.6.0.md", "docs/release-1.6.1.md", "docs/release-1.7.0.md", "docs/release-1.7.1.md", "docs/release-1.7.2.md",
-    "docs/release-1.8.0.md", "docs/release-1.8.1.md", "docs/release-1.8.2.md", "docs/release-1.8.3.md",
+    "docs/release-1.8.0.md", "docs/release-1.8.1.md", "docs/release-1.8.2.md", "docs/release-1.8.3.md", "docs/release-1.8.4.md",
 )
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
@@ -50,6 +50,8 @@ SDIST_SOURCES = (
     "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
     "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",
     "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs", "tools/src/scan.rs",
+    "tools/src/dom.rs", "tools/src/place.rs", "tools/src/tree.rs", "tools/src/luau_place.rs",
+    "tools/src/place_api.luau",
     "tc/src/api.rs", "tc/src/main.rs", "tc/src/protocol.rs", "tc/src/bin/play_test.rs",
     "tc/src/save.rs", "tc/src/save_tests.rs", "tc/src/tests.rs", "tc/src/replication/bridge.luau",
     "tests/test_binaries_140.py", "tests/test_edit_owner.py", "tests/test_mcp.py",
@@ -156,7 +158,7 @@ class ReleaseContractTest(unittest.TestCase):
     def test_sdist_manifest_includes_guides_and_query_module(self):
         lines = (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
         included = {item for line in lines if line.startswith("include ") for item in line.split()[1:]}
-        self.assertIn("tools/src/attributes.rs", included)
+        self.assertIn("tools/src/*.rs", included)
         self.assertIn("tc/src/*.rs", included)
         for source in SDIST_GUIDES:
             self.assertIn(source, included)
@@ -183,7 +185,7 @@ class ReleaseContractTest(unittest.TestCase):
         with tarfile.open(path, "r:gz") as archive:
             members = archive.getmembers()
             sources = set(SDIST_SOURCES) | package_sources() | source_paths(
-                "tests/test*.py", "tc/src/*.rs", "tc/src/replication/*.rs", "tools/src/bin/*.rs",
+                "tests/test*.py", "tc/src/*.rs", "tc/src/replication/*.rs", "tools/src/*.rs", "tools/src/bin/*.rs",
                 "core/Cargo.*", "core/src/**/*",
                 "tests/fixtures/api_parity/*.luau", "tests/fixtures/replication/*.luau",
             )

@@ -1,6 +1,6 @@
 """Offline queries of .rbxl/.rbxm/.rbxlx/.rbxmx files through the rbx_query binary.
 
-Long-lived callers (the MCP server) set KEEP_OPEN so the binary stays up with the last file decoded."""
+Long-lived callers (the MCP server) set KEEP_OPEN so the binary stays up with the last file open."""
 
 from __future__ import annotations
 
@@ -17,14 +17,15 @@ from .binaries import build_hint, cargo_binary, on_path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-ACTIONS = ("tree", "find", "scan", "get", "export")
+ACTIONS = ("tree", "find", "scan", "get", "export", "run")
 DEFAULT_CHARS = 2000
 MAX_CHARS = 16_000
+MAX_RUN_SECONDS = 50
 MAX_OFFSET = 2_147_483_647
 INVALID_PAGE = "Missing or inconsistent rbx_query text pages. Update the binary."
 REQUEST_SECONDS = 120
 KEEP_OPEN = False
-# A decoded place holds several times its file size in memory, so an idle server is closed.
+# The last file and the columns read from it stay in memory, and an XML one whole, so an idle server is closed.
 IDLE_SECONDS = 300
 # A binary without --serve reads stdin to the end and never reports ready.
 READY_SECONDS = 3
@@ -90,14 +91,30 @@ def require_pages(result, offset, max_chars):
 def _get_options(request):
     if type(request.get("decode_attributes", False)) is not bool:
         raise ValueError("decode_attributes must be boolean")
+    running = request.get("action") == "run"
     for name, low, high in (("offset", 0, MAX_OFFSET), ("max_chars", 1, MAX_CHARS)):
         if name in request and (type(request[name]) is not int or not low <= request[name] <= high):
             raise ValueError(f"{name} must be an integer between {low} and {high}")
-    if (request.get("decode_attributes") or "offset" in request or "max_chars" in request) and request.get("action") != "get":
+    if (request.get("decode_attributes") or not running and ("offset" in request or "max_chars" in request)) \
+            and request.get("action") != "get":
         raise ValueError("offset, max_chars and decode_attributes require action=get")
     if request.get("properties") is not None and (not isinstance(request["properties"], list)
                                                  or not all(isinstance(name, str) for name in request["properties"])):
         raise ValueError("properties must be an array of names")
+
+
+def _run_options(request):
+    given = [name for name in ("code", "script", "args", "timeout") if request.get(name) is not None]
+    if request.get("action") != "run":
+        if given:
+            raise ValueError("code, script, args and timeout require action=run")
+        return
+    if ("code" in given) == ("script" in given):
+        raise ValueError("run needs code (Luau text) or script (a .luau file), one of them")
+    if not isinstance(request.get("args") or [], list) or not all(isinstance(a, str) for a in request.get("args") or []):
+        raise ValueError("args must be a list of texts")
+    if "timeout" in given and (type(request["timeout"]) is not int or not 1 <= request["timeout"] <= MAX_RUN_SECONDS):
+        raise ValueError(f"timeout must be an integer between 1 and {MAX_RUN_SECONDS}")
 
 
 def rbxl_query(request: dict) -> dict:
@@ -108,6 +125,7 @@ def rbxl_query(request: dict) -> dict:
     if action not in ACTIONS:
         raise ValueError(f"action must be one of {', '.join(ACTIONS)}")
     _get_options(request)
+    _run_options(request)
     request = {key: value for key, value in request.items() if value is not None}
     binary = query_binary()
     result = served(binary, request) if KEEP_OPEN else None
@@ -127,7 +145,12 @@ def rbxl_query(request: dict) -> dict:
     if "error" in result:
         if action == "scan" and str(result["error"]).startswith("unknown action"):
             raise RuntimeError("This rbx_query is too old to scan. Update the binary.")
-        raise ValueError(result["error"])
+        if action == "run" and str(result["error"]).startswith("unknown action"):
+            raise RuntimeError("This rbx_query is too old to run a script. Update the binary.")
+        error = ValueError(result["error"])
+        if result.get("output"):  # what the script printed before it stopped
+            error.details = {key: result[key] for key in ("output", "output_chars", "next_offset") if key in result}
+        raise error
     if action == "get":
         properties = result.get("properties")
         if isinstance(properties, dict):

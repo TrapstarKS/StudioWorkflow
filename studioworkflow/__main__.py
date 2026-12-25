@@ -22,9 +22,17 @@ def rbxl_command(args):
     from .rbxl import rbxl_query
     if args.action == "export" and not (args.path and args.out):
         raise ValueError("export needs --path and --out")
+    script, code = args.script, args.code
+    if script or code:
+        args.action = "run"
+    if script == "-":
+        # A pipe on Windows arrives in the ANSI code page unless its bytes are read.
+        script, code = None, sys.stdin.buffer.read().decode("utf-8-sig")
     request = {"file": str(args.file.resolve()), "action": args.action, "path": args.path, "name": args.name,
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
-               "properties": args.property, "out": str(args.out.resolve()) if args.out else None}
+               "properties": args.property, "out": str(args.out.resolve()) if args.out else None,
+               "script": str(Path(script).resolve()) if script else None, "code": code, "args": args.arg,
+               "timeout": args.timeout}
     for name in ("offset", "max_chars", "decode_attributes", "pattern", "group_by", "context"):
         if getattr(args, name, None) is not None:
             request[name] = getattr(args, name)
@@ -386,9 +394,14 @@ def parser():
     syntax.add_argument("--path", action="append", help="only this file (relative to studio/<place>/Files); repeatable")
     syntax.add_argument("--limit", type=int, default=50)
     rbxl = commands.add_parser("rbxl", help="inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: "
-                                            "tree, find, scan, get, export")
+                                            "tree, find, scan, get, export, run")
     rbxl.add_argument("--file", required=True, type=Path)
-    rbxl.add_argument("--action", choices=("tree", "find", "scan", "get", "export"), default="tree")
+    rbxl.add_argument("--action", choices=("tree", "find", "scan", "get", "export", "run"), default="tree")
+    rbxl.add_argument("--run", dest="script", metavar="SCRIPT",
+                      help="run a read-only Luau script (- reads it from stdin) over the file, given as place and game")
+    rbxl.add_argument("--code", help="run: the Luau text in place of a script file")
+    rbxl.add_argument("--arg", action="append", help="run: repeat for process.args[2] onwards")
+    rbxl.add_argument("--timeout", type=int, help="run: seconds the script may take (default 20, up to 50)")
     rbxl.add_argument("--path", help="dotted instance path from the file's top-level instances, e.g. Workspace.Map")
     rbxl.add_argument("--name", help="find, scan: case-insensitive substring of the instance name")
     rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName; scan: the class and its subclasses")
@@ -402,8 +415,9 @@ def parser():
     rbxl.add_argument("--group-by", choices=("value", "match", "class", "property", "parent"),
                       help="scan: counts in place of instances")
     rbxl.add_argument("--context", type=int, help="scan: characters around a match in a long text (default 60)")
-    rbxl.add_argument("--offset", type=int, help="get: Unicode character offset from 0 to 2147483647 (default 0)")
-    rbxl.add_argument("--max-chars", type=int, help="get: 1 to 16000 characters per text value (default 2000)")
+    rbxl.add_argument("--offset", type=int, help="get, run: Unicode character offset from 0 to 2147483647 (default 0)")
+    rbxl.add_argument("--max-chars", type=int, help="get: 1 to 16000 characters per text value (default 2000); "
+                                                         "run: 1 to 16000 characters of output (default 16000)")
     rbxl.add_argument("--decode-attributes", action="store_true", default=None, help="get: request typed attributes")
     rbxl.add_argument("--out", type=Path, help="export: .rbxm (or .rbxmx) file to write")
     history = commands.add_parser("history")
@@ -956,7 +970,12 @@ def _left_by_a_crash(workspace):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        result = execute(args)
+        if args.command == "call":  # the same tools as an MCP client has
+            from . import mcp_bridge
+            with mcp_bridge.auto_start():
+                result = execute(args)
+        else:
+            result = execute(args)
         if result is not None:
             text = json.dumps(result, ensure_ascii=False, indent=2)
             try:

@@ -41,7 +41,8 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Session | `setup`, `update`, `status`, `studio` (open the right place, save, resolve_save, saved, close, wait) |
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
-| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name. A place of hundreds of thousands of instances [opens in under a second](#large-files) |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get, export and [your own Luau](#run-a-script-over-a-file) inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
@@ -78,7 +79,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
-Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution.
+Use JSON booleans. A string or number cannot authorize an action. A tool that changes an instance, a script or live data refuses a field it does not have, before anything runs: correct the name instead of dropping the field. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution.
 
 ## CLI and MCP coverage
 
@@ -127,7 +128,7 @@ Check `ambiguous`, `missing`, `stored_as` and `truncated`. This reads saved prop
 
 ### Scan a whole file
 
-`scan` reads every instance once and answers what `tree` and `find` cannot: which instances use an asset, what a property is set to across a map, which scripts mention a word, how many instances each folder holds. `rbxl_query` keeps the file decoded, so each question after the first costs only the pass.
+`scan` reads every instance once and answers what `tree` and `find` cannot: which instances use an asset, what a property is set to across a map, which scripts mention a word, how many instances each folder holds. `rbxl_query` keeps the file open, so each question after the first costs only the pass.
 
 ```json
 {"file":"sample.rbxl","action":"scan","pattern":"rbxassetid://(\\d+)","group_by":"match"}
@@ -154,7 +155,44 @@ studioworkflow rbxl --file sample.rbxl --action scan --class Sound --property So
 - When nothing matches, `note` gives the reason: no such class, no such property or no such text.
 - A text over 200 characters comes as `chars`, `hits` and up to five `excerpts` with their line. Read the rest with `get`.
 
-A scan never writes. Geometry, comparisons between properties and changes to a copy still need a script of your own.
+A scan never writes. For geometry, comparisons between properties or anything else that needs a loop, [run a script](#run-a-script-over-a-file).
+
+### Run a script over a file
+
+`run` executes a Luau script on a place or model file and returns what it printed and what it returned. The file is the one that `rbxl_query` already holds open, so the second question does not open it again. The script only reads.
+
+```json
+{"file":"sample.rbxl","action":"run","code":"return #place:Query{class=\"MeshPart\", under=\"Workspace.Map\"}"}
+{"file":"sample.rbxl","action":"run","script":"tools/doors.luau","args":["Door"],"timeout":40}
+```
+
+```sh
+studioworkflow rbxl --file sample.rbxl --run doors.luau --arg Door
+studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren() do print(one.Name) end'
+```
+
+`--run -` reads the script from standard input.
+
+| In the script | Meaning |
+| --- | --- |
+| `place`, `game`, `workspace` | The open file. In a model file `place:GetChildren()` has its top instances, whose `Parent` is `nil` |
+| Instances | `GetChildren`, `GetDescendants`, `FindFirstChild` (also recursive) and the other `FindFirst…`, `IsA`, `IsDescendantOf`, `GetFullName`, `GetAttribute(s)`, `GetTags`, `HasTag`, `GetPivot`, `GetService`, `Name`, `ClassName`, `Parent` and every property the file stores, by its old or its new name (`MeshId`, `MeshContent`). `Position`, `Orientation` and `ClockTime` are worked out from what is stored. Two values for one instance are equal and work as a table key |
+| `place:Query{class=, name=, tag=, under=}` | A list without a loop in Luau. `class` includes subclasses, `name` is part of the name in any case, `under` is a path or an instance. Any instance has it |
+| `one:Read("Text")` | The property, or `nil` when the class has none by that name. Over a whole place it takes a sixth of the time of a `pcall` that fails |
+| `one:StoredProperties()` | The names that the file stores for it |
+| Data types | `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim2`, `NumberRange`, `Enum` and the rest, with their usual operations |
+| `require` | `@lune/roblox`, `fs`, `process`, `serde` (JSON), `stdio` and `task`, so a script that calls `deserializePlace(fs.readFile(process.args[1]))` runs unchanged: it receives the open file. `args` are `process.args` from the second one on |
+
+| In the answer | Meaning |
+| --- | --- |
+| `output`, `output_chars`, `truncated`, `next_offset` | What the script printed, up to `max_chars` (16,000), and its whole size. For more, repeat with `offset` set to `next_offset`. The script runs again |
+| `returned` | What it returned, as JSON. An instance becomes its path and an enum its name. Several values become a list. Over `max_chars` it comes as the start of that JSON, as text, with its whole size in `returned_chars`, and `offset` does not page it |
+| `exit_code` | Only when the script called `process.exit` with a number other than 0 |
+| `seconds`, `instances` | Time in the script, without opening the file, and the size of the file |
+
+- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. A returned value also stops there, when it would take more than 256 MB as JSON. An error names its line, `script:3: …`, and is followed by what was printed before it.
+- `Destroy`, `Parent =`, `SetAttribute`, `Instance.new`, `serializePlace` and `writeFile` are errors: use `lune run` to change a copy. So are other files, the network, other processes and modules of your own. Pass data in `args`.
+- `GetDescendants` goes depth first, as in Roblox. Lune goes level by level, so the same list can come in another order.
 
 ### Read long text and attributes
 
@@ -183,6 +221,14 @@ studioworkflow rbxl --file sample.rbxl --action get --path Workspace.Marker --pr
 - Inspect the returned property name, `attribute_status` and each decoded entry's `type`, `value` or `error`. `partial`, `limit_exceeded` and `invalid_or_unsupported` leave values unresolved. Distinguish `missing` from `not_selected`. Keep source and values private.
 
 An explicit page request (even `offset: 0`) requires valid paging metadata. Decoding requires an attribute status. If the reader ignores either request, check the [effective binary](#binaries) and update it. MCP refuses an entire page over 60,000 JSON characters. Retry the read at the same offset with a smaller `max_chars`, or read fewer properties in separate sequences.
+
+### Large files
+
+A `.rbxl` or `.rbxm` stays compressed in memory. Opening it reads the tree and the names, and a question decodes only the properties that it needs. The first answer about a place of 460,000 instances (22.8 MB) takes about 0.2 seconds and 60 MB of memory, and a `pattern` alone over all of its text half a second and 80 MB.
+
+- An `.rbxlx` or `.rbxmx` is decoded whole, and so is a binary file with instances outside its tree. Ask a large place in its binary form.
+- A file that is cut short, or that claims sizes it cannot hold, answers `cannot decode binary place or model` and the reason. When only the bytes of one property are damaged, the questions that do not read it are answered.
+- The limits are 1 GB for the file, 512 MB for one block of it, unpacked, and 512 MB for all the blocks of the tree and the names.
 
 ## Health and recovery
 
@@ -423,6 +469,7 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 - For a large capture the default short reply can sample frames. Inspect `visual.captures_omitted`, `visual.missing` and `visual.comparison_counts`. Read the full capture report at `log` or ask for `report: "full"` when starting Play. Pagination retrieves the requested reply, including any sampling already applied.
 - Ordinary PNG steps share a limit of 100 frames per run, even alongside video. Only `capture.video: true` steps enter the movie. A video run allows [up to 30 seconds of video and 1,800 frames total](recording.md#cost-and-limits), counting ordinary PNGs toward that total. Run `capture.compare` separately.
 - For a [60 fps movie](recording.md#record-at-60-fps), inspect `video.ok` and compare each recorded `simulation_tick` in the full log with decoded presentation times. During a mixed run `video.png_files` counts ordinary PNGs too and can exceed `video.requested_frames`. Compare it with `video.requested_png_files`. For the movie's own frames compare `video.video_png_files` with `video.requested_frames`. If `video.video_png_files` is absent, derive no percentage for the movie. A filename count shows progress, never completion. A short `wait` allows polling while rendering continues. It does not extend `real_seconds` (default 45 seconds for PNG alone, 600 with video) or change simulated duration.
+- A default reply with `omitted` and a `run_id` is [shortened](play-test.md#the-report). Read the rest with that ID and `report: "full"`. Polling the ID without it repeats the short reply, and `run_id: "last"` ignores a run already read.
 - Play reports over 60,000 characters return `truncated`, `run_id` and `next_offset: 0`. Request `report_offset: 0` with the ID, then follow each character offset in `next_offset` until null. Save each `report_json` chunk in order, concatenate and parse once. Normal retrieval or reading the last chunk consumes the report.
 - Retrieve results promptly. Unread results can expire after 30 minutes, on session exit or when a workspace exceeds ten retained reports, oldest first. Cancelling a finished job can discard its unread report. This cannot undo effects or erase a saved performance reference. Report consumption and [reuse of a clean check](play-test.md#guest-workers-and-fresh-runs) are separate. To require a fresh check, start a new request with `force: true`.
 - For isolated Play, a `truncated` reply can preview valid `replication` counters (including `undelivered` and `changes_undelivered`), `failed_step`, `steps_skipped`, `log_incomplete`, `not_stopped`, `errors_more` and `errors_unsampled`. Its `errors` entries contain only `world` and `count` for up to 12 sampled groups. Read all pages for retained messages, step details and the [error total](play-test.md#read-the-evidence). The preview repeats part of the report, so never add its counts to the total.
@@ -510,7 +557,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target`, `core/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.3 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.3 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.4 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.4 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 
@@ -539,6 +586,9 @@ Skip compilation when a compatible verified package is available. For an authori
 The MCP observer rebuild looks for `cargo.exe` on Windows or `cargo` on macOS in absolute PATH directories. It uses the locked release build with one job and one Rayon thread. MCP servers sharing a target directory coordinate through `.studioworkflow-build.lock` and the recorded process identity. A build can continue after the 15-second wait. If `rebuilding: true`, wait about a minute before repeating the authorized `connect`. Avoid concurrent manual builds. Inspect `.studio-workflow/tc-build.log` locally on failure and keep its contents private.
 
 ## Open Cloud
+
+- A change is sent once. After a server error or a lost reply the answer says that the change may have been made: read it back before you repeat the call. Only reads, and calls refused by the rate limit, are tried again.
+- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end.
 
 The Open Cloud tools use the key configured with `init --package-key-file` ([setup](setup.md#open-cloud-key)). Add the scopes each API needs:
 

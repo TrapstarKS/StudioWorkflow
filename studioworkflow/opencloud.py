@@ -20,6 +20,7 @@ from .packages import read_key, tls_context
 
 BASE = "https://apis.roblox.com"
 RETRIES = 4
+UNKNOWN_WRITE = " The change may have been made: read it back before you repeat the call."
 
 
 class CloudError(RuntimeError):
@@ -75,16 +76,19 @@ class OpenCloud:
                     time.sleep(delay)
                     delay *= 2
                     continue
-                if error.code >= 500 and attempt < 1:
+                if error.code >= 500 and method == "GET" and attempt < 1:
                     time.sleep(1)
                     continue
                 hint = _hint(url) if error.code in (401, 403) else ""
                 code = ("key_rejected" if error.code in (401, 403) else
                         "cloud_rate_limited" if error.code == 429 else "cloud_http_error")
+                if error.code >= 500 and method != "GET":
+                    hint = UNKNOWN_WRITE
                 raise CloudError(f"Open Cloud returned {error.code}.{hint}", code=code,
                                  retryable=method == "GET" and (error.code in (408, 429) or error.code >= 500)) from None
             except (URLError, OSError, HTTPException):
-                raise CloudError("Open Cloud is unreachable. Check connectivity.", code="cloud_unreachable",
+                raise CloudError("Open Cloud is unreachable. Check connectivity." + (UNKNOWN_WRITE if method != "GET" else ""),
+                                 code="cloud_unreachable",
                                  retryable=method == "GET") from None
         raise CloudError("Open Cloud rate limited", code="cloud_rate_limited")
 
@@ -100,6 +104,8 @@ class OpenCloud:
         form = {k: v for k, v in (fields or {}).items() if v is not None}
         files = {"imageFile": Path(image)} if image else {}
         if action == "create":
+            if item_id:
+                raise CloudError("create makes a new item and takes no id. Use update to change one. Nothing was created.")
             if not form.get("name"):
                 raise CloudError("name is required")
             return self.call("POST", root, form=form, files=files)
@@ -148,6 +154,8 @@ class OpenCloud:
             return self.call("GET", root, query={"maxPageSize": limit or 100, "pageToken": page_token, "filter": filter_})
         if not store:
             raise CloudError("store is required")
+        if any(part in (".", "..") for part in (store, key, scope)):  # a URL reads them as another folder
+            raise CloudError("store, scope and key cannot be . or ..")
         entries = f"{root}/{quote(store, safe='')}" + (f"/scopes/{quote(scope, safe='')}" if scope else "") + "/entries"
         if action == "list":
             return self.call("GET", entries, query={"maxPageSize": limit or 100, "pageToken": page_token,

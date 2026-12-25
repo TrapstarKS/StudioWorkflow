@@ -2,7 +2,7 @@
 
 Call the `play_test` MCP tool with a small trusted place file first. In a configured workspace this needs no Studio session, observer, Open Cloud key, persistent save or GPU. A relative `file` starts at the workspace root. For a startup check use `{"file":"sample.rbxl","seconds":3}`.
 
-Use a matching 1.8.3 host and native Play for these options. See [release scope](release-1.8.3.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
+Use a matching 1.8.4 host and native Play for these options. See [release scope](release-1.8.4.md) for qualification limits. See [binary selection](mcp.md#binaries) and [setup and repair](setup.md#native-tools). If a requested field is missing, stop and check the loaded host and executable versions. The 1.2.0 binary predates `asset_auth`.
 
 By default, players share a DataModel. For separate client worlds and simulated latency, use [isolated replication](#isolated-replication) with its own request format. The other examples in this guide use ordinary Play.
 
@@ -14,7 +14,7 @@ For scripted scenarios, send actions in order and assert the outcome. The exampl
 
 ## Check a local file
 
-Use a trusted disposable file and the matching 1.8.3 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
+Use a trusted disposable file and the matching 1.8.4 tools. This runs game code in scripted Play without a renderer. For syntax alone use `check_syntax`.
 
 ```json
 {"file":"sample.rbxl","mode":"check","seconds":3,"report":"verdict"}
@@ -43,8 +43,9 @@ A Play that fails its test keeps its worker. A failed step, a script error, a ki
 | `engine fault`, `graphics fault` | The simulator stopped by itself, did not confirm its stop or left a picture unfinished on the GPU. |
 | `incomplete log` | Output was lost, so the report is incomplete. See `log_incomplete`. |
 | `run error`, `account not confirmed`, `temporary files left` | The request failed, the Studio account did not match or the cleanup did not finish. |
-| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. |
-| `run limit`, `age limit`, `another process waits for this place`, `live export used once` | Normal limits. Every live run exports a new file, so no later run can reuse its worker. |
+| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. Only an older binary answers this: a current one sends its report before it frees the place, the host measures it five seconds later or when the next Play comes, and a process too large ends then without a word. |
+| `run limit`, `age limit`, `another process waits for this place` | Normal limits. |
+| `live export used once` | Another run was playing `<place>-last.rbxl`, so this one played an export of its own. |
 | `told by play_test` | An older `play_test` binary, which ends its worker after every failed test and gives no reason. [Update it](setup.md#update). |
 
 ## Asset access and player identity
@@ -314,7 +315,7 @@ On failure, check `stopped` and the optional top-level `not_stopped` array. It l
 | --- | --- |
 | `"live"` (default) | The live Team Create place. Needs `connect`. |
 | `"saved"` | The version last saved to Roblox, downloaded with the Open Cloud key. No `connect`, and it works while Roblox Studio has the place open. |
-| `"last"` | The copy the last live run exported. |
+| `"last"` | The copy the last live run exported, `.studio-workflow/play/<place>-last.rbxl`. |
 
 Use `file` for a local `.rbxl` or `.rbxlx` and omit `source`. Use `saved` only with permission to retrieve the place. Verify the version or export age in `place_source` where available. A prior export or cloud save can lag behind the workspace.
 
@@ -434,6 +435,7 @@ The short report has:
 
 - `ok`, the scenario's verdict, and a one-line `summary`.
 - Each step with `ok` and, when it failed, `why` and `similar`: the names that come close (the visible buttons, the remotes, the bound actions).
+- `visual.captures[].path`, the pictures.
 - What `watch` saw, and why the run `stopped`.
 - `time`: `played` game seconds, `real` seconds and `speed_achieved`, the game seconds per real second the run really reached, loading included.
 - The most frequent `errors` and `warnings` of the game, grouped, with script and line.
@@ -443,6 +445,14 @@ Assets that did not load and web calls refused because HTTP is off are counted i
 
 - **Display limits.** `output_dropped`, `problems.more`, `errors_more` and `warnings_more` alone do not fail Play. For a compact visual reply inspect the full report at `log`.
 - **Lost evidence.** Look for `log_incomplete` directly on a single run or inside each `runs[]` entry. Inspect `sequence_gap`, `signals_lost`, `kicks_incomplete` and `ungrouped`. Counts cover observed lines only. The marker survives a compact capture reply and disqualifies the run as a reference. Reduce noisy output or shorten the scenario before retrying.
+
+**What MCP leaves out.** A default report over 1,200 characters is shortened, and `omitted` names each shortened or removed field (a zero `asset_retry_count` or `steps_skipped` just goes):
+
+- `steps` keeps the steps that failed, answered a value or carry a warning. `summary` counts them all.
+- A capture keeps its path, size, frame, `run` and what it lacks, with three sample IDs for each reason. The camera, the timings and a list equal to the one of an earlier frame go.
+- Advice about assets, engine warnings and `engine_gaps` are told once per session. An error, a failed step, a kick, the hints about them and why `ok` is false are always told.
+
+`play_test` with that `run_id` and `report: "full"` returns the same report whole, without another Play. It expires as an unread report does. Performance runs, video recordings and `capture.compare` are never shortened.
 
 An invalid request can fail before Play. Read the diagnostic and correct the field or selector. If the response was truncated, [retrieve the existing report](mcp.md#reading-or-cancelling-play) before considering another run.
 

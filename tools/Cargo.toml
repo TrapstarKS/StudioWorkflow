@@ -1,6 +1,6 @@
 [package]
 name = "studioworkflow-tools"
-version = "1.8.3"
+version = "1.8.4"
 edition = "2024"
 description = "Offline tools of StudioWorkflow: a Luau syntax check and a reader for Roblox place and model files"
 license = "MIT"
@@ -15,6 +15,9 @@ rbx_dom_weak = "4"
 rbx_binary = "3"
 rbx_xml = "3"
 regex = "1"
+# The two compressions of a binary place file, at the versions rbx_binary uses.
+lz4_flex = "0.13"
+zstd = "0.13"
 rbx_reflection = "7"
 # Enum names and property aliases (the same database rbx_binary reads).
 rbx_reflection_database = "3"

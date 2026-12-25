@@ -1519,7 +1519,8 @@ def _play(request, job):
             timeout = default_real_seconds(request) + download_seconds(request) + LOADING_SECONDS
     if "asset_auth" in request:
         timeout += request.get("asset_timeout", play_assets.DEFAULT_TIMEOUT) + ASSET_OVERHEAD
-    with tempfile.TemporaryDirectory(prefix="sw-play-") as scratch, contextlib.ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="sw-play-", ignore_cleanup_errors=True) as scratch, \
+            contextlib.ExitStack() as stack:
         environment = _environment(scratch, request.get("asset_auth") == "studio")
         if "asset_auth" in request and "profile_dir" in request:
             started = time.monotonic()

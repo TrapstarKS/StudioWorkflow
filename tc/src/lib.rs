@@ -618,6 +618,9 @@ fn play(
         result[play::FAULT] = json!(play::ENGINE_FAULT);
     }
     play::asset_failures([&log], &mut result);
+    if !persist {
+        play::leave(engine, shared);
+    }
     drop(active);
     if let Some(live) = &live {
         close_assets(live, &mut result);
