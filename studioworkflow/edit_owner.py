@@ -113,6 +113,29 @@ def _studio_left(ws, place, row, terminal):
     return bridge.Workspace._studio_gone(row)
 
 
+def _observer_died(ws, place, row, record):
+    """The observer of this very session ended without a goodbye, as when its process tree is killed. Its exact
+    process must be gone, with no write or change of owner left open. Anything unproven still refuses."""
+    from .bridge_recovery import operation_pending
+    from .mcp import process_matches, valid_process_record
+
+    times = [record.get(key) for key in ("started", "updated", "exit_detected_at")]
+    if ((record["state"], record.get("exit_reason"), record.get("exit_code")) != ("exited", "unrecorded", None)
+            or any(type(at) not in (int, float) for at in times)
+            or not times[0] <= times[1] <= times[2] <= time.time()
+            or record.get("mode") not in ("edit", "read-only") or not record.get("exe")
+            or not valid_process_record(record)
+            or row["protocol_version"] != 3 or row["mode"] != "Edit" or not row["heartbeat"] <= times[2]
+            or not (ws.state / f"tc-{place}.observer.lock").is_file()
+            or (ws.state / f"tc-{place}.stop").exists() or (ws.state / "supervisor.stop").exists()
+            or process_matches(record)):
+        return False
+    path = ws.state / "index.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as index:
+        return not (operation_pending(index, place) or index.execute("""SELECT 1 FROM studio_recovery
+            WHERE place=? AND decision IS NULL AND expires>?""", (place, time.time())).fetchone())
+
+
 def read(ws, place, *, db=None, observer=None, for_connect=False):
     """One indexed row and the matching lifetime lock. Never cache across a handoff."""
     from .observer_save import _held, _TERMINAL
@@ -166,6 +189,8 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                 if (session, epoch) != (record["session"], record["epoch"]):
                     return View("recovering", source, token)
                 if not held and record["state"] == "stopped" and not heartbeat:
+                    return View("stopped", source, token)
+                if for_connect and not held and _observer_died(ws, place, row, record):
                     return View("stopped", source, token)
                 updated = record.get("updated")
                 if (not held or record["state"] != "live" or record.get("bridge_error") is not None

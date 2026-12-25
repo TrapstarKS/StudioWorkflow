@@ -224,13 +224,18 @@ def _leases(ws, place):
     return stamps
 
 
+def operation_pending(db, place):
+    """Work an observer may have taken without its result being seen in the place."""
+    return bool(db.execute("""SELECT 1 FROM operations WHERE place=? AND
+            (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)) LIMIT 1""",
+            (place,)).fetchone() or db.execute("""SELECT 1 FROM package_exports WHERE place=?
+            AND state IN ('requested','delivered') LIMIT 1""", (place,)).fetchone())
+
+
 def _blocked(ws, db, place):
     if ws.outbound_pause(db, place)["paused"]:
         return "paused"
-    if db.execute("""SELECT 1 FROM operations WHERE place=? AND
-            (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed=0)) LIMIT 1""",
-            (place,)).fetchone() or db.execute("""SELECT 1 FROM package_exports WHERE place=?
-            AND state IN ('requested','delivered') LIMIT 1""", (place,)).fetchone():
+    if operation_pending(db, place):
         return "operation_pending"
     if ws._sync_issues(db, place, limit=1):
         return "conflict"
