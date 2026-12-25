@@ -5709,6 +5709,8 @@ def handle(game, message):
                 detail["action"] = details["action"]
             if name == "update" and detail["code"] == "confirmation_required" and isinstance(details, dict):
                 detail["binaries"] = details.get("binaries", {})
+            if isinstance(details, dict) and details.get("output") and "output_chars" in details:
+                text += f"\nPrinted before the error ({details['output_chars']} characters):\n{details['output']}"
             if busy:
                 # A last line of its own, so that a caller can read the pause without parsing the sentence.
                 text += "\n" + compact_json(busy)

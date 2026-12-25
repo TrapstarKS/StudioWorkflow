@@ -157,7 +157,7 @@ A scan never writes. For geometry, comparisons between properties or anything el
 
 ### Run a script over a file
 
-`run` executes a Luau script on a place or model file and returns what it printed and what it returned. The file is the one that `rbxl_query` already holds open, so the second question does not open it again. An instance costs no memory to list. The script only reads.
+`run` executes a Luau script on a place or model file and returns what it printed and what it returned. The file is the one that `rbxl_query` already holds open, so the second question does not open it again. The script only reads.
 
 ```json
 {"file":"sample.rbxl","action":"run","code":"return #place:Query{class=\"MeshPart\", under=\"Workspace.Map\"}"}
@@ -184,10 +184,10 @@ studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren()
 | In the answer | Meaning |
 | --- | --- |
 | `output`, `output_chars`, `truncated`, `next_offset` | What the script printed, up to `max_chars` (16,000), and its whole size. For more, repeat with `offset` set to `next_offset`. The script runs again |
-| `returned` | What it returned, as JSON. An instance becomes its path and an enum its name. Several values become a list |
+| `returned` | What it returned, as JSON. An instance becomes its path and an enum its name. Several values become a list. Over `max_chars` it comes as the start of that JSON, as text, with its whole size in `returned_chars`, and `offset` does not page it |
 | `seconds`, `instances` | Time in the script, without opening the file, and the size of the file |
 
-- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. An error names its line, `script:3: …`, and keeps what was printed before it.
+- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. An error names its line, `script:3: …`, and is followed by what was printed before it.
 - `Destroy`, `Parent =`, `SetAttribute`, `Instance.new`, `serializePlace` and `writeFile` are errors: use `lune run` to change a copy. So are other files, the network, other processes and modules of your own. Pass data in `args`.
 - `GetDescendants` goes depth first, as in Roblox. Lune goes level by level, so the same list can come in another order.
 

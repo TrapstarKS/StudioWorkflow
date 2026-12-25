@@ -304,6 +304,11 @@ class RbxlQueryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script:2: Bogus is not a valid member of Part") as caught:
             run(code="print(1)\nreturn place.Map.Door.Bogus")
         self.assertEqual(caught.exception.details["output"], "1\n")
+        reply = mcp.handle(game, {"method": "tools/call", "params": {"name": "rbxl_query", "arguments": {
+            "file": "map.rbxmx", "action": "run", "code": "print('seen')\nreturn place.Map.Door.Bogus"}}})
+        self.assertTrue(reply["isError"])
+        self.assertIn("script:2: Bogus", reply["content"][0]["text"])
+        self.assertIn("Printed before the error (5 characters):\nseen\n", reply["content"][0]["text"])
 
 
 class KeptOpenTest(unittest.TestCase):
