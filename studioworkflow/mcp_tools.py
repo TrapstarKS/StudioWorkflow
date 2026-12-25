@@ -40,8 +40,8 @@ SHORT = {
                  "wait": ("wait_synced", {}), "verify": ("verify_sync", {}), "connect": ("connect", {}),
                  "disconnect": ("disconnect", {})}),
     "instances": ("With the place in the observer, in Studio or closed: read source and age_seconds. action: tree "
-                  "(default), get (path), find (name, class), set (path, properties), create (parent, class), delete, "
-                  "undo, redo, undo_history. Never repeat an edit whose result is unknown.", "tree", {
+                  "(default), get (path or paths), find (name, class), set (path, properties, or edits), create (parent, "
+                  "class, or edits), delete (paths), undo, redo, undo_history. Never repeat an unknown edit.", "tree", {
                       "tree": ("explorer", {}), "get": ("get_instance", {}), "find": ("find_instances", {}),
                       "set": ("set_properties", {}), "create": ("create_instance", {}),
                       "delete": ("delete_instance", {}), **same("undo", "undo", "redo"),

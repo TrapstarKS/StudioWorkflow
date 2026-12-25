@@ -1,0 +1,481 @@
+"""Several instances in one call, through a simulated observer, a simulated Studio and a saved copy."""
+
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest import mock
+import urllib.error
+
+from studioworkflow import edit_owner, mcp, mcp_batch, mcp_route
+import test_new_scripts
+from test_mcp_route import PART, RouteCase, refused
+
+
+FIXTURE = Path(__file__).with_name("studio_instances.luau")
+LUNE = shutil.which("lune")
+
+
+def sent(path, **more):
+    return {"ok": False, "path": path, "local_ok": True, "server_confirmed": False, "save_confirmed": False,
+            "warnings": ["Delivery and save are unconfirmed. Inspect server state before any retry."],
+            "delivery": {"status": "unconfirmed", "batches": [{"batch": 1}], "retry_safe": False}, **more}
+
+
+def lost():
+    error = mcp.ToolError("observer API unreachable")
+    error.__cause__ = ConnectionResetError()
+    return error
+
+
+def statuses(answer):
+    return [result["status"] for result in answer["results"]]
+
+
+class ObserverCase(RouteCase):
+    """game.live answers from `self.answers`, by the path or name asked, and keeps every request."""
+
+    def setUp(self):
+        super().setUp()
+        self.asked, self.answers = [], {}
+        self.game.live.side_effect = self.live
+
+    def live(self, place, operation, **fields):
+        self.asked.append((operation, fields))
+        key = fields.get("path") or fields.get("name")
+        answer = self.answers.get(key, None)
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is not None:
+            return answer
+        if operation == "get":
+            return {**PART, "path": key, "properties": {"Anchored": True}}
+        if operation == "delete":
+            return sent(None, deleted=key, descendants=2)
+        parent = fields.get("parent")
+        return sent(key if operation == "set" else
+                    ".".join([parent] if isinstance(parent, str) else parent) + f".{fields['name']}")
+
+    def paths(self):
+        return [fields.get("path") or fields.get("name") for _, fields in self.asked]
+
+
+class ObserverEditTests(ObserverCase):
+    EDITS = [{"path": f"Workspace.{name}", "properties": {"Anchored": True}} for name in "ABC"]
+
+    def test_edits_leave_once_each_in_order_with_a_short_result_for_each(self):
+        answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(self.paths(), ["Workspace.A", "Workspace.B", "Workspace.C"])
+        self.assertEqual(answer["results"], [{"status": "sent", "path": f"Workspace.{name}"} for name in "ABC"])
+        self.assertEqual((answer["source"], answer["delivery"], answer["counts"], answer["ok"]),
+                         ("observer", {"status": "sent", "retry_safe": False}, {"sent": 3}, False))
+        self.assertNotIn("code", answer)
+        self.assertIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
+        self.assertEqual(self.game.window.sent, [])
+
+    def test_a_refused_edit_changes_nothing_and_the_others_still_go(self):
+        self.answers["Workspace.B"] = refused('Workspace has no child named "B" Observer elapsed: 3 ms.')
+        answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(statuses(answer), ["sent", "refused", "sent"])
+        self.assertEqual(answer["results"][1]["error"], 'Workspace has no child named "B"')
+        self.assertEqual(answer["delivery"]["status"], "partial")
+
+    def test_nothing_leaves_after_an_edit_whose_result_is_unknown(self):
+        for error in (lost(), refused("Observer queue or operation timed out", 504), KeyError("surprise")):
+            with self.subTest(error=str(error)):
+                self.asked.clear()
+                self.answers["Workspace.B"] = error
+                response = mcp.handle(self.game, {"method": "tools/call", "params": {
+                    "name": "set_properties", "arguments": {"edits": self.EDITS}}})
+                answer = json.loads(response["content"][0]["text"])
+                self.assertIs(response["isError"], True)
+                self.assertEqual(self.paths(), ["Workspace.A", "Workspace.B"])
+                self.assertEqual(statuses(answer), ["sent", "unknown", "not_sent"])
+                self.assertEqual((answer["code"], answer["delivery"]["status"]), ("delivery_unknown", "unknown"))
+
+    def test_an_edit_that_never_left_ends_the_list_as_not_sent(self):
+        for error in (refused("Observer queue timed out.", 503), mcp.NotLive("state: stopped"),
+                      mcp.ToolError("owner changed. Nothing was sent.")):
+            with self.subTest(error=str(error)):
+                self.asked.clear()
+                self.answers["Workspace.B"] = error
+                answer = self.call("set_properties", edits=self.EDITS)
+                self.assertEqual(self.paths(), ["Workspace.A", "Workspace.B"])
+                self.assertEqual(statuses(answer), ["sent", "not_sent", "not_sent"])
+                self.assertIn(str(error)[:20], answer["stopped"])
+        self.assertEqual(self.game.window.sent, [])  # an observer that leaves in the middle gives nothing to Studio
+
+    def test_a_first_edit_that_never_left_is_an_error_like_in_a_call_with_one(self):
+        self.answers["Workspace.A"] = refused("Observer queue timed out.", 503)
+        with self.assertRaisesRegex(mcp.ToolError, "queue timed out"):
+            self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(self.paths(), ["Workspace.A"])
+
+    def test_a_session_that_ends_and_a_late_call_leave_the_rest_unsent(self):
+        ended = sent("Workspace.B")
+        ended["delivery"]["status"] = "session_ended"
+        self.answers["Workspace.B"] = ended
+        answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(statuses(answer), ["sent", "session_ended", "not_sent"])
+        self.asked.clear()
+        with mock.patch.object(mcp_route, "BATCH_SECONDS", 0):
+            answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual((statuses(answer), len(self.asked)), (["sent", "not_sent", "not_sent"], 1))
+
+    def test_a_cancelled_call_sends_nothing_more(self):
+        with mock.patch.object(self.game, "live", side_effect=[
+                sent("Workspace.A"), edit_owner.refusal(None, mcp.ToolError, code="cancelled", note=mcp_route.NOT_SENT)]):
+            answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(statuses(answer), ["sent", "not_sent", "not_sent"])
+        self.assertIn("cancelled", answer["stopped"])
+
+    def test_what_stands_beside_edits_is_the_default_of_each(self):
+        self.call("set_properties", properties={"AutoLocalize": False},
+                  edits=[{"path": "StarterGui.A"}, {"path": "StarterGui.B", "properties": {"AutoLocalize": True}}])
+        self.assertEqual([fields["properties"] for _, fields in self.asked], [{"AutoLocalize": False}, {"AutoLocalize": True}])
+
+    def test_a_wrong_list_sends_nothing(self):
+        cases = (([], "list of 1 to 100"), ([{}] * 101, "list of 1 to 100"), (["Workspace.A"], "list of 1 to 100"),
+                 ([self.EDITS[0], {"path": "Workspace.B"}], r"edits\[1\] needs properties"),
+                 ([{"path": "Workspace.B", "properties": {}, "Anchored": True}], "unknown fields: Anchored"),
+                 ([{"path": 3, "properties": {}}], r"edits\[0\].path is not valid"),
+                 ([{"path": "A", "properties": {"Name": "x" * mcp_batch.MAX_CHARS}}], "Split it"))
+        for edits, text in cases:
+            with self.subTest(text=text), self.assertRaisesRegex(mcp.ToolError, f"{text}.*Nothing was sent"):
+                self.call("set_properties", edits=edits)
+        with self.assertRaisesRegex(mcp.ToolError, "path goes inside each of edits.*Nothing was sent"):
+            self.call("set_properties", path="Workspace.A", edits=self.EDITS)
+        self.assertEqual(self.asked, [])
+
+    def test_a_rename_before_an_edit_whose_path_it_changes_is_refused(self):
+        def edit(path, **properties):
+            return {"path": path, "properties": properties}
+
+        wrong = ([edit("Workspace.Door~1", Name="A"), edit("Workspace.Door~2", Name="B")],
+                 [edit("Workspace.Door", Name="A"), edit("Workspace.Door", Anchored=True)],
+                 [edit("Workspace.Map", Parent="ServerStorage"), edit("Workspace.Map.Door", Anchored=True)],
+                 [edit("Workspace.Old", Name="New"), edit("game.Workspace.New.Door", Anchored=True)],
+                 [edit("Workspace.A", Name="B"), edit("Workspace.C", Parent="Workspace.A")],
+                 [edit("Workspace.Kit.A", Name="B"), edit("Workspace.Kit", PrimaryPart="Workspace.Kit.A")],
+                 [edit("Workspace.A", Parent="Lighting"), edit("Workspace.Weld", Part0=["Workspace", "A"])])
+        for edits in wrong:
+            with self.subTest(edits=edits), self.assertRaisesRegex(mcp.ToolError, "last.*Nothing was sent"):
+                self.call("set_properties", edits=edits)
+        self.assertEqual(self.asked, [])
+        self.call("set_properties", edits=[edit("Workspace.Door~2", Name="B"), edit("Workspace.Door~1", Name="A"),
+                                           edit("Workspace.Doors", Anchored=True)])
+        self.assertEqual(len(self.asked), 3)
+
+    def test_children_go_under_the_parent_made_in_the_same_call(self):
+        # The place already had a Kit, so the new one is Kit~2.
+        self.answers["Kit"] = sent("Workspace.Kit~2")
+        answer = self.call("create_instance", parent="Workspace.Kit", edits=[
+            {"parent": "Workspace", "class": "Folder", "name": "Kit"}, {"class": "Model", "name": "Tree"},
+            {"class": "Part", "name": "Leaf", "parent": "Workspace.Kit.Tree"}, {"class": "Part", "name": "Sky", "parent": "Lighting"}])
+        self.assertEqual([fields["parent"] for _, fields in self.asked],
+                         ["Workspace", ["Workspace", "Kit~2"], ["Workspace", "Kit~2", "Tree"], "Lighting"])
+        self.assertEqual(statuses(answer), ["sent"] * 4)
+
+    def test_a_name_among_the_properties_is_the_name_of_the_new_parent(self):
+        # Both editors apply it after the name. An older Folder or New must not get the child.
+        self.answers["Folder"] = sent("Workspace.New~2")
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Folder", "name": "Folder", "properties": {"Name": "New"}},
+            {"parent": "Workspace.New", "class": "Part", "name": "Leaf"}])
+        self.assertEqual(self.asked[1][1]["parent"], ["Workspace", "New~2"])
+        self.assertEqual(statuses(answer), ["sent"] * 2)
+
+    def test_children_of_a_parent_that_was_refused_are_not_sent_to_an_older_one(self):
+        self.answers["Kit"] = refused("Foldr is not a creatable class")
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Foldr", "name": "Kit"},
+            {"parent": "Workspace.Kit", "class": "Part", "name": "Leaf"},
+            {"parent": "Workspace.Kit.Leaf", "class": "Decal", "name": "Face"},
+            {"parent": "Workspace", "class": "Part", "name": "Other"}])
+        self.assertEqual((statuses(answer), self.paths()), (["refused"] * 3 + ["sent"], ["Kit", "Other"]))
+        self.assertIn("edits[0] was not made", answer["results"][1]["error"])
+
+    def test_a_deletion_keeps_the_meaning_of_every_path_and_asks_once(self):
+        paths = ["Workspace.Door~1", "Workspace.Door~2", "Workspace.Door~3.Knob", "Workspace.Door~1.Knob", "Workspace.Map"]
+        with self.assertRaisesRegex(mcp.ToolError, "confirm"):
+            self.call("delete_instance", paths=paths)
+        self.assertEqual(self.asked, [])
+        answer = self.call("delete_instance", paths=paths, confirm=True)
+        self.assertEqual(self.paths(), ["Workspace.Door~3.Knob", "Workspace.Door~2", "Workspace.Door~1.Knob",
+                                        "Workspace.Door~1", "Workspace.Map"])
+        self.assertEqual([result["path"] for result in answer["results"]], paths)
+        for twice in (["Workspace.Door", "Workspace.Door~1"], ["Workspace.Map", "game.Workspace.Map"]):
+            with self.subTest(twice=twice), self.assertRaisesRegex(mcp.ToolError, "same instance.*Nothing was sent"):
+                self.call("delete_instance", paths=twice, confirm=True)
+
+
+class OwnerTests(test_new_scripts.NewScriptCase):
+    """Through every check of an edit, with the index of the bridge and an observer that answers on a port."""
+
+    def create(self):
+        return mcp.call_tool(self.game, "create_instance", {"parent": ["ReplicatedStorage"], "class": "Folder", "edits": [
+            {"name": "A"}, {"name": "B", "parent": ["ReplicatedStorage", "A"]}, {"name": "C"}]})
+
+    def test_each_edit_reaches_the_observer_of_this_session(self):
+        answer = self.create()
+        self.assertEqual((statuses(answer), answer["counts"]), (["sent"] * 3, {"sent": 3}))
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A", "ReplicatedStorage.A.B", "ReplicatedStorage.C"])
+
+    def test_a_session_that_changes_during_an_edit_ends_the_list(self):
+        self.place.fault = lambda request: request["name"] == "B" and self.join("tc2a1234-s2") or None
+        answer = self.create()
+        self.assertEqual((statuses(answer), answer["code"]), (["sent", "unknown", "not_sent"], "delivery_unknown"))
+        self.assertEqual(self.place.made(), ["ReplicatedStorage.A", "ReplicatedStorage.A.B"])
+
+    def test_a_configuration_that_changes_between_two_edits_ends_the_list(self):
+        def fault(request):
+            path = self.root / "studio-workflow.json"
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "auto_sync": False}), encoding="utf-8")
+        self.place.fault = fault
+        answer = self.create()
+        self.assertEqual(statuses(answer), ["sent", "not_sent", "not_sent"])
+        self.assertIn("workspace_changed", answer["stopped"])
+        self.assertEqual(len(self.place.creates), 1)
+
+
+    def test_only_the_reads_with_another_source_give_up_early(self):
+        # The export of a large place can take longer than any of them, and Play needs it.
+        waits = {}
+
+        def opened(request, timeout):
+            waits[json.loads(request.data)["op"]] = timeout
+            return io.BytesIO(b"{}")
+        with mock.patch.object(mcp, "loopback_opener") as transport:
+            transport.return_value.open.side_effect = opened
+            for operation in ("tree", "get", "find", "export", "set", "run"):
+                self.game.live("main", operation)
+        self.assertEqual(waits, {"tree": 15, "get": 15, "find": 15, "export": 45, "set": 45, "run": 45})
+
+
+class ReadSeveralTests(ObserverCase):
+    PATHS = ["Workspace.A", "Workspace.B", "Workspace.C"]
+
+    def test_the_observer_reads_each_path_and_a_missing_one_does_not_hide_the_others(self):
+        self.answers["Workspace.B"] = refused('Workspace has no child named "B" Observer elapsed: 3 ms.')
+        answer = self.call("get_instance", paths=self.PATHS, properties=["Anchored"])
+        self.assertEqual((answer["source"], answer["age_seconds"]), ("observer", 0))
+        self.assertEqual([result["path"] for result in answer["results"]], self.PATHS)
+        self.assertEqual(answer["results"][1], {"path": "Workspace.B", "error": 'Workspace has no child named "B"'})
+        self.assertEqual({tuple(fields["properties"]) for _, fields in self.asked}, {("Anchored",)})
+        self.assertNotIn("not_read", answer)
+
+    def test_a_long_answer_says_what_is_left_instead_of_being_cut(self):
+        for path in self.PATHS:
+            self.answers[path] = {"path": path, "properties": {"Text": "x" * 30_000}}
+        answer = self.call("get_instance", paths=self.PATHS)
+        self.assertEqual((len(answer["results"]), answer["not_read"]), (1, self.PATHS[1:]))
+        self.assertLess(len(mcp.compact_json(answer)), mcp.MAX_OUTPUT)
+
+    def test_an_observer_that_leaves_in_the_middle_gives_the_whole_read_to_the_next_source(self):
+        self.answers["Workspace.B"] = lost()
+        self.game.window.answer = lambda request: {"ok": True, "result": {"results": [
+            {"ok": True, "result": {**PART, "path": item["path"], "properties": [], "missing": ["Nope"]}}
+            if item["path"] != "Workspace.C" else {"ok": False, "error": "gone"} for item in request["batch"]]}}
+        answer = self.call("get_instance", paths=self.PATHS, properties=["Nope"])
+        self.assertEqual(answer["source"], "studio")
+        self.assertEqual(answer["results"][0], {**PART, "path": "Workspace.A", "properties": {"Nope": None}})
+        self.assertEqual(answer["results"][2], {"path": "Workspace.C", "error": "gone"})
+        self.assertEqual(len(self.game.window.sent), 1)
+
+    def test_a_closed_place_answers_from_the_saved_copy(self):
+        self.game.live.side_effect = mcp.NotLive("state: stopped")
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+
+        def query(request):
+            if request["path"] == "Workspace.B":
+                raise ValueError("no instance at Workspace.B")
+            return {**PART, "path": request["path"], "properties": {"Anchored": True}}
+        self.query.side_effect = query
+        answer = self.call("get_instance", paths=self.PATHS, properties=["Anchored"])
+        self.assertEqual((answer["source"], len(answer["results"])), ("last_export", 3))
+        self.assertIn("no instance", answer["results"][1]["error"])
+
+    def test_path_and_paths_together_are_refused(self):
+        for arguments in ({"path": "Workspace", "paths": self.PATHS}, {"paths": []}, {"paths": [""]}):
+            with self.subTest(arguments=arguments), self.assertRaises(mcp.ToolError):
+                self.call("get_instance", **arguments)
+        self.assertEqual(self.asked, [])
+
+
+@unittest.skipUnless(LUNE, "Lune is not installed")
+class StudioBatchTests(RouteCase):
+    """The real script of the Studio route, in a place that Lune keeps in memory."""
+    TREE = {"Workspace": [{"name": "Door", "class": "Part"}, {"name": "Door", "class": "WedgePart"},
+                          {"name": "Door", "class": "MeshPart"}, {"name": "Kit", "class": "Folder"}]}
+
+    def setUp(self):
+        super().setUp()
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.game.window.answer = self.run_script
+
+    def run_script(self, request):
+        file = self.folder / "input.json"
+        file.write_text(json.dumps({"code": self.game.window.sent[-1]["code"], "tree": self.TREE}), encoding="utf-8")
+        done = subprocess.run([LUNE, "run", str(FIXTURE), str(file)], capture_output=True, text=True, encoding="utf-8",
+                              stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.after = json.loads(done.stdout)
+        return self.after["reply"]
+
+    def children(self):
+        return [(child["name"], child["class"]) for child in self.after["tree"]["Workspace"]]
+
+    def test_all_edits_are_one_script_and_one_undo_step(self):
+        answer = self.call("set_properties", edits=[
+            {"path": "Workspace.Door~2", "properties": {"Anchored": True}},
+            {"path": "Workspace.Nope", "properties": {"Anchored": True}},
+            {"path": "Workspace.Door", "properties": {"Anchored": 3}},
+            {"path": "Workspace.Door", "properties": {"Anchored": True, "Name": "Gate"}}])
+        self.assertEqual(statuses(answer), ["applied_in_studio", "refused", "refused", "applied_in_studio"])
+        self.assertEqual((answer["source"], answer["ok"], answer["delivery"]["status"]), ("studio", False, "partial"))
+        self.assertIn("One Ctrl+Z", answer["note"])
+        self.assertEqual(answer["results"][3]["path"], "Workspace.Gate")
+        self.assertEqual([child.get("anchored") for child in self.after["tree"]["Workspace"]], [True, True, False, None])
+        self.assertEqual(self.after["recordings"], [{"name": "StudioWorkflow set", "finish": "Commit"}])
+        self.assertEqual(len(self.game.window.sent), 1)
+        self.assertIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
+
+    def test_a_list_that_changed_nothing_leaves_no_undo_step(self):
+        answer = self.call("set_properties", edits=[{"path": "Workspace.Nope", "properties": {"Anchored": True}}] * 2)
+        self.assertEqual((statuses(answer), answer["delivery"]["status"]), (["refused"] * 2, "failed"))
+        self.assertEqual(self.after["recordings"][0]["finish"], "Cancel")
+        self.assertNotIn("Ctrl+Z", answer["note"])
+        self.assertNotIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
+
+    def test_a_new_parent_gets_its_children_even_when_the_place_has_an_older_one(self):
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Folder", "name": "Kit"},
+            {"parent": "Workspace.Kit", "class": "Part", "name": "Leaf", "properties": {"Anchored": True}},
+            {"parent": "Workspace", "class": "Nope", "name": "Bad"},
+            {"parent": "Workspace.Bad", "class": "Part", "name": "Lost"}])
+        self.assertEqual(statuses(answer), ["applied_in_studio", "applied_in_studio", "refused", "refused"])
+        self.assertEqual(answer["results"][1]["path"], "Workspace.Kit~2.Leaf")
+        old, new = self.after["tree"]["Workspace"][3:]
+        self.assertFalse(old["children"])
+        self.assertEqual([child["name"] for child in new["children"]], ["Leaf"])
+        self.assertIn("edits[2] was not made", answer["results"][3]["error"])
+
+    def test_paths_of_a_deletion_are_the_ones_from_before_it(self):
+        answer = self.call("delete_instance", paths=["Workspace.Door~1", "Workspace.Door~2"], confirm=True)
+        self.assertEqual((statuses(answer), answer["ok"]), (["applied_in_studio"] * 2, True))
+        self.assertEqual(self.children(), [("Door", "MeshPart"), ("Kit", "Folder")])
+
+    def test_several_reads_come_in_order_and_within_the_reply(self):
+        paths = ["Workspace.Door~2", "Workspace.Nope", "Workspace.Kit"]
+        answer = self.call("get_instance", paths=paths, properties=["Anchored"])
+        self.assertEqual([result.get("class") for result in answer["results"]], ["WedgePart", None, "Folder"])
+        self.assertEqual(answer["results"][2]["properties"], {"Anchored": None})
+        self.assertIn('no child named "Nope"', answer["results"][1]["error"])
+        self.assertFalse(self.after["recordings"])
+        with mock.patch.object(mcp_route, "REPLY_CHARS", 10):
+            self.assertEqual(self.call("get_instance", paths=paths, properties=["Anchored"])["not_read"], paths[1:])
+
+
+class FindPropertiesTests(ObserverCase):
+    MATCHES = [{**PART, "path": f"Workspace.{name}"} for name in "ABC"]
+
+    def live(self, place, operation, **fields):
+        if operation == "find":
+            return {"results": [dict(match) for match in self.MATCHES], "truncated": False}
+        return super().live(place, operation, **fields)
+
+    def test_each_match_comes_with_the_properties_asked(self):
+        self.answers["Workspace.B"] = refused("Workspace has no child named \"B\"")
+        self.answers["Workspace.C"] = {**PART, "class": "Model", "path": "Workspace.C", "properties": {}}
+        answer = self.call("find_instances", **{"class": "Part"}, properties=["Anchored"])
+        self.assertEqual(answer["results"][0], {**self.MATCHES[0], "properties": {"Anchored": True}})
+        self.assertIn("no child", answer["results"][1]["error"])
+        self.assertIn("changed meanwhile", answer["results"][2]["error"])
+        self.assertEqual(self.asked[0], ("get", {"path": "Workspace.A", "properties": ["Anchored"]}))
+        with self.assertRaisesRegex(mcp.ToolError, "list of property names"):
+            self.call("find_instances", name="Part", properties="Anchored")
+
+    def test_a_long_answer_keeps_every_match_and_counts_those_without_properties(self):
+        with mock.patch.object(mcp_route, "REPLY_CHARS", 10):
+            answer = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertEqual((len(answer["results"]), answer["without_properties"]), (3, 2))
+        self.assertNotIn("properties", answer["results"][1])
+
+    def test_a_source_that_leaves_between_both_reads_does_not_mix(self):
+        self.answers["Workspace.A"] = lost()
+        self.game.window.answer = lambda request: {"ok": True, "result": {"results": [
+            {"ok": True, "result": dict(PART)} for _ in request["batch"]]}}
+        answer = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertEqual((answer["source"], answer["results"]), ("observer", self.MATCHES))
+        self.assertIn("Another source", answer["properties_error"])
+
+    def test_same_named_siblings_of_a_saved_file_get_no_values(self):
+        self.game.live.side_effect = mcp.NotLive("state: stopped")
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+        self.query.side_effect = lambda query: ({"matches": [dict(PART), dict(PART)], "truncated": False}
+                                                if query["action"] == "find" else
+                                                {**PART, "ambiguous": True, "properties": {"Anchored": True}})
+        answer = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertEqual([match["error"] for match in answer["results"]],
+                         ["a saved file cannot tell same-named siblings apart"] * 2)
+
+
+class UndoStepsTests(RouteCase):
+    def test_steps_end_at_the_first_one_that_does_not_leave(self):
+        def undone(label):
+            return {"undone": label, "next_undo": None, "local_ok": True, "delivery": {"status": "unconfirmed"}}
+
+        self.game.live.side_effect = [undone("set C"), undone("set B"), refused("nothing to undo")]
+        answer = self.call("undo", steps=5)
+        self.assertEqual((answer["undone"], answer["steps"], answer["stopped"]), (["set C", "set B"], 2, "nothing to undo."))
+        self.game.live.side_effect = [undone("set C"), lost()]
+        answer = self.call("undo", steps=5)
+        self.assertEqual((answer["steps"], answer["code"]), (1, "delivery_unknown"))
+        self.game.live.side_effect = [undone("set C"), lost()]
+        reply = mcp.handle(self.game, {"method": "tools/call", "params": {"name": "undo", "arguments": {"steps": 5}}})
+        self.assertTrue(reply["isError"])
+        self.game.live.side_effect = [undone("set C")]
+        self.assertEqual(self.call("undo")["undone"], "set C")
+        self.game.live.side_effect = None
+        for steps in (0, 1.5, 101):
+            with self.subTest(steps=steps), self.assertRaisesRegex(mcp.ToolError, "Nothing was sent"):
+                self.call("undo", steps=steps)
+
+
+class StudioReplyTests(RouteCase):
+    EDITS = ObserverEditTests.EDITS
+
+    def test_an_edit_that_could_not_be_put_back_ends_the_list_as_unknown(self):
+        self.game.window.answer = lambda request: {"ok": True, "result": {"undo_step": True, "results": [
+            {"ok": True, "result": {"path": "Workspace.A"}}, {"ok": False, "error": "locked", "restored": False}]}}
+        answer = self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(statuses(answer), ["applied_in_studio", "unknown", "not_sent"])
+        self.assertEqual((answer["code"], answer["ok"]), ("delivery_unknown", False))
+
+    def test_an_answer_that_is_lost_or_short_is_unknown_and_never_repeated(self):
+        short = {"ok": True, "result": {"results": [{"ok": True, "result": {"path": "Workspace.A"}}]}}
+        for reply in (OSError("pipe closed"), short, {"ok": True, "result": {}}, {"ok": True, "result": {"results": []}}):
+            with self.subTest(reply=reply):
+                self.setUp()
+                self.game.window.answer = lambda request: reply
+                with self.assertRaises(mcp.ToolError) as raised:
+                    self.call("set_properties", edits=self.EDITS)
+                self.assertEqual(raised.exception.details["code"], "delivery_unknown")
+                self.assertEqual(len(self.game.window.sent), 1)
+                self.assertIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
+
+    def test_nothing_leaves_while_studio_is_in_play(self):
+        self.game.window.playing = True
+        with self.assertRaisesRegex(mcp.ToolError, "Studio is in Play.*Nothing was sent"):
+            self.call("set_properties", edits=self.EDITS)
+        self.assertEqual(self.game.window.sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -202,7 +202,7 @@ def outcome(error, host):
     """What an error proves about an edit: "not_started", "refused", "unsent" or, without any proof, "unknown"."""
     text, cause = str(error), error.__cause__
     if isinstance(cause, urllib.error.HTTPError):
-        if cause.code == 503 or mcp_route.NOT_STARTED in text.lower():
+        if cause.code == 503 or mcp_route.NOT_STARTED in text.lower() or mcp_route.never_started(error):
             return "not_started"
         return "refused" if cause.code in (400, 401) else "unknown"
     if (getattr(error, "details", None) or {}).get("code") == mcp_route.UNKNOWN_DETAILS["code"]:

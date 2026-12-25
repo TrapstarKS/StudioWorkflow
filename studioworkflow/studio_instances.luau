@@ -12,6 +12,7 @@ local HIDDEN_PROPERTIES = { Source = true, Attributes = true, AttributesSerializ
 local request = HttpService:JSONDecode(REQUEST)
 local segments = {}
 local unchanged = {} -- one check for each thing that this request tried to change
+local made = {} -- what each `create` of a batch made, by its number there
 
 local function fail(message)
     error(message, 0)
@@ -65,7 +66,7 @@ local function pathOf(instance)
     return if #parts == 0 then "game" else table.concat(parts, ".")
 end
 
-local function resolve(path)
+local function resolve(path, start)
     local names = {}
     if type(path) == "string" then
         local text = path:match("^%s*(.-)%s*$")
@@ -81,7 +82,7 @@ local function resolve(path)
         fail("path must be a dotted string or a list of names")
     end
 
-    local current = game
+    local current = start or game
     for index, segment in names do
         segment = tostring(segment)
         local name, ordinal = segment:match("^(.*)~(%d+)$")
@@ -97,7 +98,7 @@ local function resolve(path)
             end
         end
         if not found then
-            local parent = if index == 1 then "game" else table.concat(names, ".", 1, index - 1)
+            local parent = if index > 1 then table.concat(names, ".", 1, index - 1) else pathOf(current)
             fail(`{parent} has no child named "{name or segment}"`)
         end
         current = found
@@ -645,7 +646,15 @@ function operations.set()
 end
 
 function operations.create()
-    local parent = resolve(request.parent)
+    local parent
+    if request.under then
+        if not made[request.under] then
+            fail(`edits[{request.under}] was not made, and this one goes under it`)
+        end
+        parent = resolve(request.rest, made[request.under])
+    else
+        parent = resolve(request.parent)
+    end
     if parent == game then
         fail("create under a service, not directly under game")
     end
@@ -675,6 +684,9 @@ function operations.create()
         }
         fail(result)
     end
+    if request.number then
+        made[request.number] = instance
+    end
     return result
 end
 
@@ -691,33 +703,6 @@ function operations.delete()
     -- Destroy would lock Parent, and Studio's undo could not bring the instance back.
     instance.Parent = nil
     return { deleted = path, descendants = descendants }
-end
-
-local function answer()
-    if game.PlaceId ~= tonumber(request.place_id) then
-        fail(`this Studio window has place {string.format("%d", game.PlaceId)} open, not {request.place_id}`)
-    end
-    local operation = operations[request.op]
-    if not request.writes then
-        return operation()
-    end
-
-    -- No recording means that another one is open. The edit is still made, without a step of its own.
-    local started, recording = pcall(function()
-        return ChangeHistoryService:TryBeginRecording(`StudioWorkflow {request.op}`)
-    end)
-    local ok, result = pcall(operation)
-    if started and recording then
-        local kind = if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
-        pcall(function()
-            ChangeHistoryService:FinishRecording(recording, kind)
-        end)
-    end
-    if not ok then
-        fail(result)
-    end
-    result.undo_step = started and recording ~= nil
-    return result
 end
 
 -- Read after a cancelled recording took its own changes back.
@@ -749,6 +734,74 @@ local function clean(value)
         return copy
     end
     return value
+end
+
+-- Several requests of one kind, in order. A refused one changed nothing and the next ones still run. One that could
+-- not be put back ends the list. Returns the entries and whether anything changed.
+local function runBatch(operation)
+    local writes, limit = request.writes, request.reply_chars
+    local entries, size, changed = {}, 0, false
+    for _, item in request.batch do
+        request, unchanged = item, {}
+        if writes then
+            segments = {}
+        end
+        local ok, result = pcall(operation)
+        local entry: any = if ok then { ok = true, result = result } else { ok = false, error = tostring(result) }
+        if not writes then
+            size += #HttpService:JSONEncode(clean(entry))
+            if #entries > 0 and size > limit then
+                break
+            end
+        elseif not ok then
+            entry.restored = isRestored()
+        end
+        table.insert(entries, entry)
+        if writes and (ok or not entry.restored) then
+            changed = true
+            if not ok then
+                break
+            end
+        end
+    end
+    -- From here on nobody can say that nothing changed.
+    unchanged = if changed then { function()
+        return false
+    end } else {}
+    return { results = entries }, changed
+end
+
+local function answer()
+    if game.PlaceId ~= tonumber(request.place_id) then
+        fail(`this Studio window has place {string.format("%d", game.PlaceId)} open, not {request.place_id}`)
+    end
+    local op, operation = request.op, operations[request.op]
+    if request.batch then
+        local single = operation
+        operation = function()
+            return runBatch(single)
+        end
+    end
+    if not request.writes then
+        return (operation())
+    end
+
+    -- No recording means that another one is open. The edit is still made, without a step of its own.
+    local started, recording = pcall(function()
+        return ChangeHistoryService:TryBeginRecording(`StudioWorkflow {op}`)
+    end)
+    local ok, result, changed = pcall(operation)
+    if started and recording then
+        local kind = if ok and changed ~= false then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel
+        pcall(function()
+            ChangeHistoryService:FinishRecording(recording, kind)
+        end)
+    end
+    if not ok then
+        fail(result)
+    end
+    result.undo_step = started and recording ~= nil and changed ~= false
+    return result
 end
 
 local ok, result = pcall(answer)
