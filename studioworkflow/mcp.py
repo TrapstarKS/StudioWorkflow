@@ -6240,19 +6240,20 @@ def answer_requests(game, inbox, send):
         message = inbox.get()
         if message is None:
             break
-        message = mcp_tools.canonical(message)
+        # The older names only say what order it keeps. The call runs as it was asked: handle refuses its unused fields.
+        asked, message = message, mcp_tools.canonical(message)
         if message.get("method") != "tools/call" or mcp_tools.is_help(message):
-            respond(game, message, send)
+            respond(game, asked, send)
             continue
         if isinstance(game, Unconfigured) and game.resolved is None:
             load_tool_modules()
-            respond(game, message, send)
+            respond(game, asked, send)
             continue
         ticket = lanes.admit(call_plan(game, message))
         try:
-            threading.Thread(target=run, args=(message, ticket), name="tool call", daemon=True).start()
+            threading.Thread(target=run, args=(asked, ticket), name="tool call", daemon=True).start()
         except RuntimeError:  # no thread to spare
-            run(message, ticket)
+            run(asked, ticket)
         if ticket.free and waits_for_play(message):
             # A launch or a poll keeps its place in line until it answers or starts to wait for its report.
             ticket.done.wait()
