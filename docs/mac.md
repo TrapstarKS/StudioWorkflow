@@ -1,6 +1,6 @@
 # Install on a Mac
 
-**Experimental.** The macOS code is tested with simulated system answers, and [an automated job](#what-was-tested-and-how) checks it on Macs without Studio. The [native tools](#native-tools) of 1.8.4 were checked without running them, and nobody has confirmed macOS yet with Roblox Studio open. Start with a disposable place, and see [what still needs a person with a Mac](#what-still-needs-a-person-with-a-mac).
+**Experimental.** The macOS code is tested with simulated system answers, and [an automated job](#what-was-tested-and-how) checks it on Macs without Studio. The [native tools](#native-tools) of 1.8.5 were checked without running them, and nobody has confirmed macOS yet with Roblox Studio open. Start with a disposable place, and see [what still needs a person with a Mac](#what-still-needs-a-person-with-a-mac).
 
 You need:
 
@@ -56,7 +56,7 @@ Setup downloads the tools when the version you install has a package for your pr
 - **No package for this Mac.** Setup finishes without them. The first four rows of the table above need none.
 - **This Mac refuses to start them.** Setup finishes without them and prints the reason. Please [report it](https://github.com/TrapstarKS/StudioWorkflow/issues). A later setup tries again.
 
-Version 1.8.4 has a package for Apple Silicon and none for Intel. It was built and signed on another system and, when this page was written, checked without running it. The first build of 1.8.1 did not start on a Mac: `studioworkflow-tc` asked for the Foundation framework in a folder that macOS does not have, and `play_test` had the same mistake. The corrected one started and ran a Play with a picture on a hosted Mac without Studio, and 1.8.4 is built the same way.
+Version 1.8.5 has a package for Apple Silicon and none for Intel. It was built and signed on another system and, when this page was written, checked without running it. The first build of 1.8.1 did not start on a Mac: `studioworkflow-tc` asked for the Foundation framework in a folder that macOS does not have, and `play_test` had the same mistake. The corrected one started and ran a Play with a picture on a hosted Mac without Studio, and 1.8.5 is built the same way.
 
 `tools/` and `core/` build from public crates. `tc/`, with the headless Play, also needs read access to a private repository. One command builds, signs and checks them on a Mac with Rust and the Xcode command line tools:
 

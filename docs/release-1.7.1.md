@@ -1,6 +1,6 @@
 # StudioWorkflow 1.7.1 for Windows x64
 
-This release corrects the result of a Play. Everything in [1.7.0](release-1.7.0.md) still applies, including its known limits. Use [1.8.4](release-1.8.4.md). [1.7.2](release-1.7.2.md) corrects the first Play of a heavy game.
+This release corrects the result of a Play. Everything in [1.7.0](release-1.7.0.md) still applies, including its known limits. Use [1.8.5](release-1.8.5.md). [1.7.2](release-1.7.2.md) corrects the first Play of a heavy game.
 
 ## What was wrong in 1.7.0
 
