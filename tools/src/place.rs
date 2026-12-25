@@ -18,6 +18,8 @@ const ZSTD: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 // what one block may claim to hold; the largest one seen in a real place is 11 MB
 const MAX_BLOCK: usize = 512 << 20;
 pub const MAX_FILE: usize = 1 << 30;
+/// Of the blocks that opening a file keeps unpacked together: its classes, its tree and its names.
+const MAX_TREE: usize = 1 << 30;
 // enough for the class, the name and the type of a property
 const PREFIX: usize = 192;
 const WORKERS: usize = 4;
@@ -225,7 +227,7 @@ enum Part {
     Property(u32, String, Option<u8>, usize, Option<Vec<u8>>),
 }
 
-fn part(file: &[u8], block: &Block) -> Option<Part> {
+fn part(file: &[u8], block: &Block, names: &AtomicUsize) -> Option<Part> {
     match &block.name {
         b"INST" | b"PRNT" => unpack(file, block).map(Part::Whole),
         b"PROP" => {
@@ -238,7 +240,14 @@ fn part(file: &[u8], block: &Block) -> Option<Part> {
             let name = cursor.text()?.to_string();
             let kind = cursor.u8();
             let at = cursor.at;
-            let whole = if name == "Name" { Some(unpack(file, block)?) } else { None };
+            let whole = if name == "Name" {
+                if names.fetch_add(block.size, Ordering::Relaxed) + block.size > MAX_TREE {
+                    return None;
+                }
+                Some(unpack(file, block)?)
+            } else {
+                None
+            };
             Some(Part::Property(class, name, kind, at, whole))
         }
         _ => Some(Part::Skipped),
@@ -779,7 +788,11 @@ impl Place {
         if declared > blocks.iter().filter(|block| &block.name == b"INST").map(|block| block.size / 4).sum() {
             return Err(Refusal::Broken("the header claims more instances than the file holds"));
         }
-        let parts = each(blocks.len(), file.len(), |index| part(&file, &blocks[index]));
+        if blocks.iter().filter(|block| matches!(&block.name, b"INST" | b"PRNT")).map(|block| block.size).sum::<usize>() > MAX_TREE {
+            return Err(Refusal::Broken("the tree of the file is larger than any place"));
+        }
+        let names = AtomicUsize::new(0);
+        let parts = each(blocks.len(), file.len(), |index| part(&file, &blocks[index], &names));
         let broken = || Refusal::Broken("a block does not hold what it says");
 
         let mut classes: Vec<Class> = Vec::new();
@@ -1152,6 +1165,21 @@ mod tests {
             assert!(place.fault().is_none(), "{what}: {}", instance.class);
         }
         values
+    }
+
+    #[test]
+    fn many_blocks_that_unpack_to_a_lot_are_refused_before_any_is_unpacked() {
+        let mut file = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\0\0".to_vec();
+        file.extend([0; 16]);
+        for _ in 0..3 {
+            file.extend(b"PRNT");
+            file.extend(4u32.to_le_bytes());
+            file.extend((400u32 << 20).to_le_bytes());
+            file.extend([0; 4]);
+            file.extend([0x28, 0xb5, 0x2f, 0xfd]); // the start of a zstd frame, whose size has no other limit
+        }
+        file.extend(b"END\0\0\0\0\0\x09\0\0\0\0\0\0\0</roblox>");
+        assert!(matches!(Place::open(file), Err(Refusal::Broken(why)) if why.contains("tree")));
     }
 
     #[test]
