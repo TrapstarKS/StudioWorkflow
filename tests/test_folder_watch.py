@@ -3,6 +3,7 @@
 `Simulated` plays the notices of macOS on any system. `Disk` compares the watch of this system with the disk itself:
 SW_TEST_SECONDS makes it last longer, and SW_TEST_SEED repeats a run."""
 
+from contextlib import suppress
 from functools import partial
 import math
 import os
@@ -272,11 +273,10 @@ class Simulated(WatchCase):
     @staticmethod
     def renamed(old, new):
         """Windows refuses while the watch has a folder inside open."""
-        try:
-            old.rename(new)
-        except PermissionError:
-            return False
-        return True
+        if old.exists():
+            with suppress(PermissionError):
+                old.rename(new)
+        return not old.exists()
 
     def test_a_folder_that_is_replaced_gets_a_new_stream(self):
         studio = self.root / "studio"
