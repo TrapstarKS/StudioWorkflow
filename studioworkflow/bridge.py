@@ -2658,7 +2658,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             diagnostic = source_diagnostic(row["base"], local, row["studio"], identity_changed=changed_identity)
             if not issue["detail"] or "identity changed" in issue["detail"] or "Studio and local versions changed" in issue["detail"]:
                 issue["detail"] = diagnostic["detail"]
-            if changed_identity or row["base"] != row["studio"]:
+            if row["studio"] is not None and (changed_identity or row["base"] != row["studio"]):  # rebase makes no script
                 issue["hint"] = f"rebase --place {place} --path {path}"
                 if diagnostic["direction"] == "diverged":
                     issue["hint"] += " (if it conflicts, compare both versions, then rebase --keep local or --keep studio)"
@@ -2972,8 +2972,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 self._withdraw(connection, place, path, "Rebased before this edit was sent")
                 for table in ("autosync", "deferred_edits"):
                     connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
+                discarded = remote["source"] if keep == "local" else local
                 result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)), "held": keep == "local",
-                          "discarded_sha256": digest(remote["source"] if keep == "local" else local)}
+                          "discarded_sha256": None if discarded is None else digest(discarded)}
                 if keep == "local":
                     result["next"] = f"apply --place {place} --path {path}"
                 return result

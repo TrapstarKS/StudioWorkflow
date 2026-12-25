@@ -268,7 +268,7 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
 
-Use full MCP `status` for binary paths and detailed sync issues. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
+Use full MCP `status` for binary paths, detailed sync issues and `held`, the files that a hold keeps here with its age. A hold on any file refuses a Team Create save, also when the file equals the place. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
 
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
 
@@ -573,11 +573,11 @@ After the last edit of a script task call `finish` once with every changed file 
 | `syntax_error` | `errors` has the file, line and message. The bridge sends what is saved, so the place can already hold that text. |
 | `pending` | An edit is on its way, the place is in Play, the index was busy or a file changed during the check. Call it again, after Play in that case. |
 | `offline` | No editor observes the place. |
-| `not_in_place` | A file needs a decision, such as a conflict, a hold or a script that does not exist in the place yet. |
+| `not_in_place` | A file needs a decision, such as a conflict, a hold, a paused sync or a script that does not exist in the place yet. Its `next` is the call that settles it, when one does. |
 
 Without `paths` it covers the whole place: every file is compiled and compared, as `verify_sync` does. That costs more, and with `save` only the files that still differed when the call began are compared with the saved version. With none, `saved_content` is `not_compared`. Name the files to prove them.
 
-`save: true` needs a request from the user and `confirm: true`. Only after `in_place` it asks for one save, as `studio` action `save` does, and then compares every file with that version by SHA-256. Nothing is published. Whatever the save answers, it is never asked again.
+`save: true` needs a request from the user and `confirm: true`. Only after `in_place` it asks for one save, as `studio` action `save` does, and then compares every file with that version by SHA-256. Nothing is published. Whatever the save answers, it is never asked again. `save` says what became of the request: `saved` or `nothing_new` only with a receipt, `unconfirmed` without one, `not_asked` when none left.
 
 | `verdict` with `save` | Meaning |
 | --- | --- |

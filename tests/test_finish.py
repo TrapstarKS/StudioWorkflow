@@ -86,6 +86,13 @@ class InPlaceTests(FinishCase):
                          (True, "not_checked", "luau_check is not built"))
         self.assertIn("nothing compiled them", result["next"])
 
+    def test_without_the_compiler_nothing_is_saved(self):
+        for paths in (["A.luau"], None):
+            game = self.desk(syntax=RuntimeError("luau_check is not built"))
+            result = self.finish(game, paths=paths, save=True, confirm=True)
+            self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "in_place", "not_asked"))
+            self.assertNotIn("studio-save", game.commands)
+
     def test_an_edit_on_its_way_is_pending_and_names_only_the_files_left(self):
         game = self.desk({"changes": [edited("A.luau", "modified")]})
         result = self.finish(game, timeout=0)
@@ -215,7 +222,7 @@ class SaveTests(FinishCase):
         self.assertEqual((result["ok"], result["verdict"], result["version"], result["receipt_confirmed"], result["saved_content"]),
                          (True, "saved", 12, True, "sha256"))
         self.assertEqual(result["saved_files"], 2)
-        self.assertIn("--notes", game.asked)
+        self.assertIn("--notes=Checkpoint", game.asked)
         self.assertEqual([name for name in game.commands if name.startswith("studio")], ["studio-save", "studio-saved"])
 
     def test_an_unknown_save_is_never_repeated(self):
@@ -235,6 +242,15 @@ class SaveTests(FinishCase):
         self.assertEqual((result["verdict"], result["receipt_confirmed"]), ("content_saved", False))
         self.assertEqual(self.save(self.desk(receipt={**SAVED, "state": "nothing_new", "version": None}))["verdict"], "saved")
 
+    def test_save_says_saved_only_with_a_receipt(self):
+        later = {**SAVED, "receipt_confirmed": False, "proof": "cloud_version_after_script_edit"}
+        for receipt in (later, {**SAVED, "via": "file_menu"}, {**SAVED, "place": "other"}, {**SAVED, "state": "nothing_new", "error": "lost"}):
+            for paths in (["A.luau"], None):
+                with self.subTest(receipt=receipt, paths=paths):
+                    result = self.save(self.desk(receipt=receipt), paths=paths)
+                    self.assertEqual((result["save"], result["receipt_confirmed"], result["version"]), ("unconfirmed", False, 12))
+        self.assertEqual(self.save(self.desk())["save"], "saved")
+
     def test_a_save_held_back_by_an_older_one_without_an_answer_is_unknown(self):
         game = self.desk(receipt=observer_save.previous_unconfirmed("lobby"))
         result = self.save(game)
@@ -244,15 +260,18 @@ class SaveTests(FinishCase):
 
     def test_a_save_that_was_not_made_is_said(self):
         for receipt in ({"place": "lobby", "via": "autosave", "state": "waiting_for_autosave"},
+                        {"place": "lobby", "state": "needs_user_action", "message": "Check that Play has stopped."},
                         {"place": "lobby", "via": "studio-mcp", "state": "needs_user_action", "error": "Two Studios"}):
             game = self.desk(receipt=receipt)
             result = self.save(game)
             self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "not_saved", receipt["state"]))
             self.assertTrue(result["next"])
+            self.assertIn(receipt.get("message", ""), result["next"])
             self.assertNotIn("studio-saved", game.commands)
 
     def test_a_save_that_the_observer_refused_says_what_ends_the_refusal(self):
-        for code, needed in (("save_state_busy", "resolve_save"), ("unsupported_notes", "without notes")):
+        for code, needed in (("save_state_busy", "resolve_save"), ("prior_save_uncertain", "resolve_save"),
+                             ("sync_paused", "pause_sync paused=false"), ("unsupported_notes", "without notes")):
             result = self.save(self.desk(receipt=observer_save._answer("lobby", "blocked", code)))
             self.assertEqual((result["verdict"], result["save"], result["code"]), ("not_saved", "blocked", code))
             self.assertIn(needed, result["next"])
@@ -275,6 +294,7 @@ class SaveTests(FinishCase):
             game = self.desk()
             result = self.save(game)
             self.assertEqual((result["verdict"], result["save"]), (verdict, "not_asked"))
+            self.assertEqual("Ask for the save again after it ends" in result["next"], not unconfirmed)
             self.assertNotIn("studio-save", game.commands)
 
     def test_many_files_are_compared_in_the_same_version(self):
@@ -309,6 +329,21 @@ class SaveTests(FinishCase):
             result = self.save(game)
         self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
         self.assertNotIn("studio-save", game.commands)
+
+    def test_a_file_saved_again_while_the_sync_settles_is_neither_waited_for_nor_saved(self):
+        for arguments in ({}, {"paths": None}):
+            with self.subTest(arguments=arguments):
+                game, asked = self.desk(), []
+
+                def health():  # the bridge starts to send a text that nobody compiled
+                    asked.append(self.write("B.luau", f"return return {len(asked)}\n"))
+                    return {"status": {"lobby": {"sync_pending": 1}}}
+
+                game.bridge_health = health
+                result = self.save(game, **arguments)
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+                self.assertEqual((result["next"], len(asked)), (finish.CHANGED, 1))
+                self.assertNotIn("studio-save", game.commands)
 
     def test_a_lost_team_create_answer_always_names_what_settles_it(self):
         lost = observer_save.answer("lobby", {"via": observer_save.VIA})
@@ -431,6 +466,68 @@ class RealBridgeTests(live.LiveCase):
         for arguments in ({"paths": [self.path]}, {"paths": [f"studio/main/Files/{self.path}"]}, {}):
             result = self.finish(**arguments)
             self.assertEqual((result["ok"], result["verdict"], result["checked"]), (True, "in_place", 1), result)
+
+    def test_a_hold_on_a_file_that_equals_the_place_is_shown(self):
+        """It refuses every Team Create save, and no list of differences has the file."""
+        self.local("return 1\n")
+        for action, held in (("checkout", True), ("release", False)):
+            mcp.call_tool(self.game, "hold", {"action": action, "path": self.path, "place": "main"})
+            listed = mcp.call_tool(self.game, "status", {"place": "main"})["places"]["main"].get("held", [])
+            self.assertEqual([row["path"] for row in listed], [self.path] if held else [])
+            waited = mcp.call_tool(self.game, "wait_synced", {"paths": [self.path], "place": "main"})
+            self.assertEqual((waited["files"][0]["state"], waited["files"][0].get("held", False)), ("in_sync", held))
+
+    def test_a_blocked_file_comes_with_the_call_that_settles_it(self):
+        """Each `next` is carried out as it is written, and then the same file is in place."""
+        file = self.root / "studio/main/Files" / self.path
+
+        def blocked(call):
+            result = self.finish(paths=[self.path], timeout=0)
+            self.assertEqual((result["verdict"], result["files"][0]["state"]), ("not_in_place", "blocked"))
+            for said in (result["next"], result["files"][0]["next"]):
+                self.assertIn(call.format(path=self.path), said)
+
+        def settled():
+            self.ws.auto_sync()
+            self.assertEqual(self.finish(paths=[self.path])["verdict"], "in_place")
+
+        def hold(**fields):
+            mcp.call_tool(self.game, "hold", {"action": "rebase", "path": self.path, "place": "main", **fields})
+
+        self.local("return 1\n")
+        self.local("return 5\n")
+        self.post("/changes", scripts=[self.record("return 9\n")])
+        blocked('hold action=rebase path="{path}" place="main"')
+        hold(keep="studio")
+        settled()
+        file.unlink()
+        blocked('hold action=rebase path="{path}" place="main" keep=studio')
+        hold(keep="studio")
+        settled()
+        for scope in ({"place": "main"}, {}):
+            mcp.call_tool(self.game, "pause_sync", {"paused": True, **scope})
+            self.local("return 5\n")
+            blocked("pause_sync paused=false")
+            mcp.call_tool(self.game, "pause_sync", {"paused": False, **scope})
+            self.local("return 9\n")
+            settled()
+
+    def test_a_script_that_the_place_lost_is_made_again_not_rebased(self):
+        self.local("return 1\n")
+        self.ws.checkout("main", self.path)
+        self.local("return 5\n")
+        self.open(self.record(path="ReplicatedStorage/Other.luau"))
+        self.ws.auto_sync()
+        self.assertIn(f'apply create=true paths=["{self.path}"]', self.finish(paths=[self.path], timeout=0)["next"])
+        self.assertNotIn("hint", self.ws.status("main")["main"]["sync_issues"][0])
+
+    def test_with_automatic_sync_off_a_file_is_sent_by_name(self):
+        settings = self.root / "studio-workflow.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_text(encoding="utf-8")), "auto_sync": False}), encoding="utf-8")
+        self.ws.config["auto_sync"] = False
+        self.local("return 5\n")
+        result = mcp.call_tool(mcp.Game(self.root), "finish", {"place": "main", "paths": [self.path], "timeout": 0})
+        self.assertEqual(result["next"], f'apply path="{self.path}" place="main"')
 
     def test_a_stopped_bridge_is_started_first(self):
         self.local("return 1\n")

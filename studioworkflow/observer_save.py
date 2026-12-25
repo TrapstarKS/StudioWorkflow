@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import sqlite3
@@ -24,12 +25,18 @@ _UPDATE = "Update StudioWorkflow and its studioworkflow-tc binary together. Coor
 _INSPECT = "Inspect status, sync and history. No automatic retry, disconnect or switch to Studio."
 _UNKNOWN = ("A save may have occurred. Do not resend or close. studio action=resolve_save reads the saved versions "
             "and settles it.")
+_TELL = ("The observer still holds an earlier save, so nothing was sent. studio action=resolve_save tells it how that one "
+         "ended and saves nothing.")
+RESUME = ("With the user's permission pause_sync paused=false resumes it: with place a pause of this place, without place "
+          "one of every place.")
 _ACTIONS = {
     "observer_update_required": _UPDATE,
     "unsupported_notes": "Team Create save does not accept notes. Nothing was sent. Ask once more without notes.",
-    "save_state_busy": "The observer still holds an earlier save, so nothing was sent. studio action=resolve_save tells it how "
-                       "that one ended and saves nothing.",
-    "sync_pending": "Inspect changes and wait_synced. Resolve held, pending or unconfirmed writes before saving.",
+    "save_state_busy": _TELL,
+    "prior_save_uncertain": _TELL,
+    "file_held": "Nothing was sent: a hold keeps a file of this place. status without mode lists it in held.",
+    "sync_paused": "Nothing was sent: the sync of this place is paused, and status says why. " + RESUME,
+    "sync_pending": "Inspect status, changes and verify_sync. Resolve pending, blocked or unconfirmed writes before saving.",
     "previous_save_unconfirmed": _UNKNOWN,
 }
 _RETRYABLE = ("too_soon", "sync_pending", "observer_busy")
@@ -45,6 +52,7 @@ _UNRESOLVED = {
     "saved_scripts_differ": "There are versions after the request, but none holds the scripts of the request or of the "
                             "place now, so nothing proves what became of it. " + _LATER,
 }
+HELD_SHOWN = 20
 _MAX_REPLY = 8192
 _QUEUE_SECONDS = 1.5
 _FRESH_SECONDS = 5  # The observer and its heartbeat report every second.
@@ -69,7 +77,7 @@ def headers(key):
     return {"X-Studio-Workflow-Key": key, "Content-Type": "application/json"}
 
 
-def _answer(place, state, code=None, version=None):
+def _answer(place, state, code=None, version=None, held=()):
     saved = state == "saved"
     result = dict(place=place, via=VIA, state=state, ok=saved, receipt_confirmed=saved,
                   retryable=False, safe_to_close=False, instance_edits_verified=False)
@@ -77,7 +85,43 @@ def _answer(place, state, code=None, version=None):
         result.update(version=version, next="Use studio action=saved with this version and paths or targets to check content.")
     else:
         result.update(code=code, action=_UNKNOWN if state == "unconfirmed" else _ACTIONS.get(code, _INSPECT))
+        if held:
+            result.update(action=_release(place, held), held=held)
     return result
+
+
+def holds(db, place, limit=HELD_SHOWN):
+    """The files that a hold keeps here, the oldest first. Nothing records who took one."""
+    now = time.time()
+    return [{"path": path, "held_seconds": max(0, round(now - created))} for path, created in db.execute(
+        "SELECT path,created FROM leases WHERE place=? ORDER BY created,path LIMIT ?", (place, limit))]
+
+
+def held_files(ws, place, limit=HELD_SHOWN):
+    """The same for an answer that can do without it: [] when the index cannot be read now. -1 is no limit."""
+    state = getattr(ws, "state", None)
+    if not isinstance(state, Path) or bridge.is_link(state) or bridge.is_link(state / "index.sqlite3"):
+        return []
+    try:
+        with closing(sqlite3.connect((state / "index.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            return holds(db, place, limit)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+
+def _release(place, held):
+    names = ", ".join(row["path"] for row in held[:3]) + (" and more, listed in held" if len(held) > 3 else "")
+    return (f"Nothing was sent: a hold keeps {names}. hold action=release path=\"{held[0]['path']}\" place=\"{place}\" ends "
+            "one of your own, and an edit that it kept here is then sent. After that ask for the save again. The hold of "
+            "another agent can still be in use: held_seconds is its age, and the user decides.")
+
+
+def _listed(held):
+    """The held files of an answer that came as JSON, or none."""
+    good = isinstance(held, list) and len(held) <= HELD_SHOWN and all(
+        isinstance(row, dict) and row.keys() == {"path", "held_seconds"} and isinstance(row["path"], str)
+        and type(row["held_seconds"]) is int for row in held)
+    return held if good else ()
 
 
 def previous_unconfirmed(place):
@@ -101,7 +145,7 @@ def answer(place, result):
             and result.get("retryable") is False and result.get("safe_to_close") is False
             and "version" not in result and isinstance(result.get("code"), str)
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", result["code"])):
-        return _answer(place, result["state"], result["code"])
+        return _answer(place, result["state"], result["code"], held=_listed(result.get("held")))
     return _answer(place, "unconfirmed", "invalid_save_receipt")
 
 
@@ -140,7 +184,9 @@ def _receipt(place, response, expected):
 
 
 class _Blocked(ValueError):
-    pass
+    def __init__(self, code, held=()):
+        super().__init__(code)
+        self.held = held
 
 
 def _held(path):
@@ -231,11 +277,14 @@ def _inspect(ws, place, record, process_started):
                 or not 0 < current["last_snapshot"] <= current["heartbeat"]
                 or not 0 <= time.time() - current["heartbeat"] < _FRESH_SECONDS):
             raise _Blocked("session_changed")
-        if ws.outbound_pause(db, place)["paused"] or ws._sync_issues(db, place, limit=1) or db.execute("""
+        if ws.outbound_pause(db, place)["paused"]:
+            raise _Blocked("sync_paused")
+        if held := holds(db, place):
+            raise _Blocked("file_held", held)
+        if ws._sync_issues(db, place, limit=1) or db.execute("""
             SELECT 1 FROM operations WHERE place=?1 AND
                 (state IN ('queued','delivered','uncertain') OR (state='applied' AND observed IS NOT 1))
             UNION ALL SELECT 1 FROM autosync WHERE place=?1 AND state<>'synced'
-            UNION ALL SELECT 1 FROM leases WHERE place=?1
             UNION ALL SELECT 1 FROM staging WHERE place=?1
             UNION ALL SELECT 1 FROM scripts s WHERE s.place=?1 AND (
                 NOT EXISTS (SELECT 1 FROM file_bases b WHERE b.place=s.place AND b.path=s.path)
@@ -415,7 +464,7 @@ def try_save(ws, place, notes, progress, process_started, calls):
                 time.sleep(0.25)
     except _Blocked as error:
         if not attempted:
-            return _answer(place, "blocked", str(error))
+            return _answer(place, "blocked", str(error), held=error.held)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError, http.client.HTTPException,
             sqlite3.Error):
         if not attempted:

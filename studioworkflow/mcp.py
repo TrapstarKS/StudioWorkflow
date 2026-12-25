@@ -1326,7 +1326,7 @@ def sync_advice(info, issues):
         return ("Studio runs a plugin older than this bridge accepts, so nothing is sent. The updated plugin loads "
                 "the next time the place opens in Studio: ask before closing or reopening it.")
     if info.get("outbound_paused"):
-        return "Outbound sync is paused, so saved files stay local: pause_sync paused=false resumes it."
+        return f"Outbound sync is paused, so saved files stay local. {observer_save.RESUME}"
     blocked = len(issues) or info.get("sync_issue_count")  # the count comes alone in a status reused from /health
     if type(blocked) is int and blocked > 0:
         return (f"{blocked} file(s) are blocked and are not sent until someone settles them: verify_sync lists them "
@@ -1428,6 +1428,8 @@ def tool_status(game, a):
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
             "observer": summary,
         }
+        if held := observer_save.held_files(game, place):
+            result["places"][place]["held"] = held
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 result["places"][place][field] = info[field]
@@ -1718,6 +1720,16 @@ def tool_disconnect(game, a):
     return result
 
 
+# The File menu waits 90 s for a newer version. The other routes give their request 45 s at most.
+SLOW_SAVE = sys.platform == "darwin"
+
+
+def hands_over(game, place, action):
+    """Whether a call past its limit leaves this action to a job. finish and change have a save inside their own work."""
+    return action in ("open", "resolve_save", "close") or (
+        action == "save" and SLOW_SAVE and mcp_jobs.callback() is None and not studio_lifecycle.owned(game, place))
+
+
 def tool_studio(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "open")
@@ -1755,7 +1767,7 @@ def tool_studio(game, a):
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
     call = CALLS.current()
-    if action in ("open", "resolve_save", "close") and call is not None and isinstance(game, Game):
+    if call is not None and isinstance(game, Game) and hands_over(game, place, action):
         if CALLS.gave_up():
             raise ToolError("Studio request cancelled")
         game.close()
@@ -1795,7 +1807,8 @@ def studio_locked(game, a):
         # One request. Whatever it answers, nothing here asks again.
         if CALLS.gave_up():
             raise ToolError("Save cancelled.")
-        saved = game.cli("studio-save", "--place", place, *(["--notes", a["notes"]] if a.get("notes") else []))
+        # Joined, or a note that starts with a dash is read as an option.
+        saved = game.cli("studio-save", "--place", place, *([f"--notes={a['notes']}"] if a.get("notes") else []))
         return save_answer(game, place, saved)
     if action == "resolve_save":
         return unsaved_instance_edits(game, place, game.cli("studio-resolve-save", "--place", place))
@@ -1944,8 +1957,9 @@ def save_answer(game, place, result):
     state = result.get("state")
     if result.get("via") == observer_save.VIA:
         return observer_save.answer(place, result)
-    if result.get("proof") == change.CLOUD_VERSION_PROOF or (
-            state == "saved" and result.get("receipt_confirmed", True) is not True):
+    # The File menu of macOS gives no receipt: any newer version, also one of an autosave, ends its wait as saved.
+    if result.get("proof") == change.CLOUD_VERSION_PROOF or state == "saved" and (
+            result.get("via") == "file_menu" or result.get("receipt_confirmed", True) is not True):
         result.update(receipt_confirmed=False, instance_edits_verified=False, safe_to_close=False, retryable=False)
         result["next"] = ("The save receipt is unconfirmed. Do not ask again. A later cloud version alone "
                           "cannot identify the writer or confirm notes, instance edits or script contents. "
@@ -2245,6 +2259,10 @@ def tool_wait_synced(game, a, *, owns_files=False):
             syntax = {"ok": None, "error": str(error)}
     began = time.monotonic()
     results, waited, inventory = wait_synced(game, a, place, paths)
+    held = {row["path"] for row in observer_save.held_files(game, place, limit=-1)}
+    for item in results:
+        if item["state"] == "in_sync" and item["path"] in held:
+            item.update(held=True, note=HELD_EQUAL_NOTE)
     # The older way counts in tenths of a second, so its wait can end a little early.
     cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"] - 1
     if many is None:
@@ -2329,6 +2347,8 @@ BUSY_NOTE = ("The local index was busy (database is locked) while another proces
 EDITOR_NOTE = ("The file is saved here and no editor has the place open, so it is not in the place yet. {next} Do not "
                "report it as synced and do not repeat the save.")
 HELD_NOTE = "A checkout holds this file, so it is not sent. hold action=release or apply sends it when it is ready."
+HELD_EQUAL_NOTE = ("A checkout holds this file, which equals the place. Its next edit stays here, and Team Create saves "
+                   "are refused, until hold action=release or apply ends the hold.")
 UNCERTAIN_NOTE = ("This edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script "
                   "in the place with the file before anything else.")
 # The bridge looks at a saved file again after its debounce (1.5 s by default). Before that an older block can
@@ -2434,6 +2454,36 @@ def blocked_file(path, issue, operation):
     return result
 
 
+def settling_call(place, path, issue, info):
+    """What ends the block of this file, from the status of the place, or None when only the detail tells."""
+    target = f' path="{path}" place="{place}"'
+    if "local_sha256" in issue and issue["studio_sha256"] is None:
+        return (f'apply create=true paths=["{path}"] place="{place}" makes the script again. If it was deleted on purpose, '
+                "delete the file instead.")
+    if "local_sha256" in issue and issue["local_sha256"] is None:
+        return (f"hold action=rebase{target} keep=studio brings the file back. Deleting the script too is delete_instance, "
+                "when the user wants that.")
+    if call := mcp_call(issue.get("hint")):
+        return call
+    if info.get("outbound_paused") or info.get("restart_required"):
+        return sync_advice(info, [])
+    return f"apply{target}" if info.get("auto_sync") is False and not issue else None
+
+
+def name_settling_calls(game, place, rows):
+    """/wait only says why a file is blocked. status also knows the call that settles it."""
+    blocked = [row for row in rows if row["state"] == "blocked"]
+    if not blocked:
+        return
+    info = {}
+    with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError, sqlite3.Error):
+        info = game.cli("status", "--place", place).get(place) or {}
+    issues = {issue.get("path"): issue for issue in info.get("sync_issues") or []}
+    for row in blocked:
+        if info and (call := settling_call(place, row["path"], issues.get(row["path"]) or {}, info)):
+            row["next"] = call
+
+
 def edit_left(game, operation, *, answering):
     """Whether this edit left and its result is unknown. One on its way counts when no editor in Edit can answer."""
     state = None
@@ -2465,7 +2515,7 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
         return {"path": path, "state": state, "detail": detail, "operation": operation,
                 "note": EDITOR_NOTE.format(next=kept)}
     if state in ("blocked", "package"):
-        return {**blocked_file(path, {"detail": detail}, operation), "next": "verify_sync"}
+        return blocked_file(path, {"detail": detail}, operation)
     result = {"path": path, "state": "pending", "operation": operation, "detail": detail}
     if state == "held":
         return {**result, "sync": "held", "note": HELD_NOTE}
@@ -2497,8 +2547,9 @@ def wait_synced(game, a, place, paths):
             ready = answer.get("state") == "ready"
             if trusted and "rest" in a and all(item.get("confirmed") is True for item in files):
                 a["rest"].update(mcp_bridge.rest_of_place(answer.get("others")))
-            return ([waited_file(game, place, item, playing, timeout, ready=ready) for item in files],
-                    waited or None, None)
+            rows = [waited_file(game, place, item, playing, timeout, ready=ready) for item in files]
+            name_settling_calls(game, place, rows)
+            return rows, waited or None, None
         a = {**a, "timeout": max(0.0, timeout - waited)}
     return poll_synced(game, a, place, paths, grace)
 
