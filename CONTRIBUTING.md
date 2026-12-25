@@ -58,6 +58,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/installation.py` | Workspace configuration, the plugin and agent files this tool owns, opt-in login startup, the Claude Code plugin |
 | `studioworkflow/supervisor.py`, `projects.py` | Process lifecycle and logs for one game, and the catalog that runs several |
 | `studioworkflow/studio.py`, `publication.py`, `packages.py`, `opencloud.py` | Studio control, publishing, packages and the Open Cloud tools |
+| `studioworkflow/play_copy.py`, `play_brief.py` | The one file of every live export and who may replace it, and what the default MCP report leaves out |
 | `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |
 | `tc/src/asset_auth.rs`, `asset_broker.rs`, `asset_cache.rs` | Per-run authorization, HTTP limits, the CDN transfers all games share and private byte cache |
 | `studioworkflow/playtest.py`, `performance.py` | Play subprocess, cancellation, capture checks, workspace performance references and comparisons |

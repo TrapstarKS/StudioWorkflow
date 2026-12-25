@@ -354,8 +354,8 @@ class LiveLuauAndPlayToolTest(unittest.TestCase):
         place, operation, fields = self.game.calls[-1]
         self.assertEqual((place, operation), ("lobby", "export"))
         request = run.call_args.args[0]
-        self.assertEqual(request["file"], fields["path"])
-        self.assertFalse(Path(fields["path"]).exists(), "the exported snapshot is removed")
+        self.assertEqual(request["file"], str(Path(fields["path"]).with_name("lobby-last.rbxl")))
+        self.assertFalse(Path(fields["path"]).exists(), "the export took the name that a warm process knows")
         self.assertEqual(request["profile_dir"], str(self.root / ".studio-workflow" / "play-profiles" / "lobby" / "alice"))
         self.assertEqual((request["reset_profile"], request["allow_http"], request["user"]), (False, False, "-2"))
 
@@ -460,8 +460,7 @@ class BackgroundPlayToolTest(unittest.TestCase):
             started = mcp.tool_play_test(self.game, {"seconds": 3, "wait": 0})
             self.assertEqual((started["running"], list(mcp.PLAYS)), (True, [started["run_id"]]))
             self.assertIn(f'run_id="{started["run_id"]}"', started["note"])
-            exported = Path(self.game.calls[-1][2]["path"])
-            self.assertTrue(exported.is_file(), "the place is there while the run plays it")
+            self.assertEqual(len(list(self.folder.iterdir())), 1, "the place is there while the run plays it")
             self.assertTrue(mcp.tool_play_test(self.game, {"run_id": started["run_id"], "wait": 0.05})["running"])
             held.release.set()
             self.assertEqual(mcp.tool_play_test(self.game, {"run_id": "last", "wait": 20}), {"ok": True})
@@ -705,9 +704,8 @@ class BackgroundPlayToolTest(unittest.TestCase):
             second = mcp.tool_play_test(self.game, {"file": "p.rbxl"})
             full = mcp.tool_play_test(self.game, {"file": "p.rbxl", "report": "full"})
         self.assertEqual(first["not_covered"], notes)
-        self.assertEqual(second["not_covered"], [
-            "assets: 3 could not be loaded",
-            '+2 more, as in an earlier report of this session (report="full" repeats them)'])
+        self.assertEqual((second["not_covered"], second["omitted"]), (["assets: 3 could not be loaded"], ["not_covered"]))
+        self.assertEqual(mcp.tool_play_test(self.game, {"run_id": second["run_id"], "report": "full"})["not_covered"], notes)
         self.assertEqual(full["not_covered"], notes)
 
 
