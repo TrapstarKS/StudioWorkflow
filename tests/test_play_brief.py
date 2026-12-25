@@ -83,6 +83,7 @@ class Brief(unittest.TestCase):
 
     def test_small_reports_measurements_and_comparisons_are_whole(self):
         for report in ({"ok": True, "asset_retry_count": 0}, dict(REPORT, perf={"frames": 1}),
+                       dict(REPORT, video={"ok": True, "fps": 60}),
                        dict(REPORT, visual={**REPORT["visual"], "comparisons_requested": 1})):
             self.assertEqual(brief(report, self.told), (report, []))
 

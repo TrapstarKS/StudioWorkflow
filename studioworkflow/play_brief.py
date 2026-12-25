@@ -82,7 +82,7 @@ def _files(files):
 def brief(report, told):
     """(answer, names of the shortened fields). told(topic) is True from the second time on in a session."""
     visual = report.get("visual")
-    if (any(key in report for key in ("perf", "perf_id", "perf_comparison"))  # a measurement is all evidence
+    if (any(key in report for key in ("perf", "perf_id", "perf_comparison", "video"))  # a measurement is all evidence
             or isinstance(visual, dict) and "comparisons_requested" in visual
             or len(json.dumps(report, ensure_ascii=False, separators=(",", ":"))) <= SMALL):
         return report, []

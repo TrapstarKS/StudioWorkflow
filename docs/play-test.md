@@ -450,7 +450,7 @@ Assets that did not load and web calls refused because HTTP is off are counted i
 - A capture keeps its path, size, frame, `run` and what it lacks, with three sample IDs for each reason. The camera, the timings and a list equal to the one of an earlier frame go.
 - Advice about assets, engine warnings and `engine_gaps` are told once per session. An error, a failed step, a kick, the hints about them and why `ok` is false are always told.
 
-`play_test` with that `run_id` and `report: "full"` returns the same report whole, without another Play. It expires as an unread report does. Performance runs and `capture.compare` are never shortened.
+`play_test` with that `run_id` and `report: "full"` returns the same report whole, without another Play. It expires as an unread report does. Performance runs, video recordings and `capture.compare` are never shortened.
 
 An invalid request can fail before Play. Read the diagnostic and correct the field or selector. If the response was truncated, [retrieve the existing report](mcp.md#reading-or-cancelling-play) before considering another run.
 
