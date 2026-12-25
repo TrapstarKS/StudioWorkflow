@@ -260,6 +260,32 @@ class ReadRouteTests(RouteCase):
         self.assertIn("another call is using it", answer["live"])
 
 
+class BusyObserverTests(RouteCase):
+    BUSY = "Observer queue timed out. Check the sync bridge and observer status before retrying."
+
+    def test_a_read_that_never_started_is_asked_again(self):
+        self.game.live.side_effect = [refused(self.BUSY, 503), {"results": []}]
+        self.assertEqual(self.call("find_instances", name="Part")["source"], "observer")
+        self.assertEqual(self.game.live.call_count, 2)
+
+    def test_an_observer_that_stays_busy_gives_way(self):
+        self.game.live.side_effect = lambda *a, **k: (_ for _ in ()).throw(refused(self.BUSY, 503))
+        with mock.patch.object(mcp_route, "BUSY_SECONDS", 0.3):
+            self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")
+
+    def test_a_read_that_the_observer_did_not_finish_gives_way(self):
+        self.game.live.side_effect = refused("Observer queue or operation timed out.", 504)
+        self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")
+        self.assertEqual(self.game.live.call_count, 1)
+
+    def test_an_edit_that_the_observer_did_not_finish_is_unknown(self):
+        self.game.live.side_effect = refused("Observer queue or operation timed out. Delivery unknown.", 504)
+        with self.assertRaises(mcp.ToolError) as raised:
+            self.call("set_properties", path="Workspace.Part", properties={"Anchored": True})
+        self.assertEqual(raised.exception.details["code"], "delivery_unknown")
+        self.assertIn((str(self.game.root), "main"), mcp.LIVE_EDITS)
+
+
 class SavedFileShapeTests(unittest.TestCase):
     def query(self, answer, operation, **fields):
         with mock.patch.object(rbxl, "rbxl_query", side_effect=answer) as asked:

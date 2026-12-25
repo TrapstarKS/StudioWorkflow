@@ -231,11 +231,14 @@ class Game:
                 raise edit_owner.refusal(latest, ToolError, code="edit_owner_changed", note=mcp_route.NOT_SENT)
         started = time.monotonic()
         try:
-            with loopback_opener().open(request, timeout=45) as response:
+            # The observer answers an edit within 41 s. A read has other sources, so it does not wait that long.
+            with loopback_opener().open(request, timeout=45 if writing or operation == "run" else 15) as response:
                 result = json.loads(response.read())
                 if writing and edit_owner.read(self, place, observer=status) != owner:
                     LIVE_EDITS[(str(self.root), place)] = time.time()
-                    raise ToolError("Observer changed during the edit. Delivery unknown. Do not repeat the write.")
+                    error = ToolError("Observer changed during the edit. Delivery unknown. Do not repeat the write.")
+                    error.details = mcp_route.UNKNOWN_DETAILS
+                    raise error
                 return result
         except urllib.error.HTTPError as error:
             try:
@@ -2864,8 +2867,10 @@ def live_write(game, place, operation, **fields):
         result = game.live(place, operation, **fields)
     except ToolError as error:
         cause = error.__cause__
+        # A 504 is the observer that took the request and did not finish in time.
+        answered = isinstance(cause, urllib.error.HTTPError) and cause.code != 504
         if (isinstance(cause, (OSError, ValueError, http.client.HTTPException))
-                and not isinstance(cause, urllib.error.HTTPError) and not never_sent(cause)):
+                and not answered and not never_sent(cause)):
             LIVE_EDITS[key] = time.time()  # no reply, so the edit may have been made
             error.details = mcp_route.UNKNOWN_DETAILS
         raise

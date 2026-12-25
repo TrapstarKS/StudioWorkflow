@@ -147,6 +147,8 @@ def settle_seconds(view):
 # --- reads ---
 
 READ_SECONDS = 10  # a busy Studio gives way to the saved copy after this
+BUSY_SECONDS = 6  # a busy observer gives way after this
+BUSY_PAUSE = 0.2
 OTHER_PLACE = "this Studio window has place"  # how studio_instances.luau begins that refusal
 
 
@@ -160,13 +162,32 @@ def answer_within(game, seconds):
         vars(proxy).pop("deadline", None)
 
 
+def refused_by_observer(error):
+    """Its answer about what was asked, not about the observer. A 503 or a 504 is about its queue."""
+    cause = error.__cause__
+    return (isinstance(cause, urllib.error.HTTPError) and cause.code not in (503, 504)
+            and NOT_STARTED not in str(error).casefold())
+
+
+def ask_observer(host, game, place, operation, fields):
+    """One read. A busy observer that started nothing is asked again for a while."""
+    until = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            return game.live(place, operation, **fields)
+        except host.ToolError as error:
+            busy = getattr(error.__cause__, "code", None) == 503 or "expired request" in str(error).casefold()
+            if not busy or time.monotonic() >= until or host.CALLS.gave_up():
+                raise
+        time.sleep(BUSY_PAUSE)
+
+
 def read(host, game, place, operation, fields):
     """Every source only reads, so one that ends in the middle gives way to the next."""
     try:
-        return stamped(game.live(place, operation, **fields), OBSERVER, 0)
+        return stamped(ask_observer(host, game, place, operation, fields), OBSERVER, 0)
     except host.ToolError as error:
-        refused = isinstance(error.__cause__, urllib.error.HTTPError) and NOT_STARTED not in str(error)
-        if refused or not isinstance(game, host.Game) or host.CALLS.gave_up():
+        if refused_by_observer(error) or not isinstance(game, host.Game) or host.CALLS.gave_up():
             raise
         absent = error
     tried = [f"Observer: {getattr(absent, 'detail', None) or short(absent)}"]
