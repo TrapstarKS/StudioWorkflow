@@ -594,10 +594,13 @@ class OwnerTests(unittest.TestCase):
         self.died()
         _, spawn = self.joining()
         self.enterContext(patch.object(mcp, "process_identity", PROCESS_IDENTITY))
-        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        child = subprocess.Popen([sys.executable, "-c", "print(flush=True); input()"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
         self.addCleanup(child.stdin.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        child.stdout.readline()  # Python of a macOS framework starts as one program and goes on as another.
         exe, created = PROCESS_IDENTITY(child.pid)
         session = f"tc{child.pid:x}1234-s1"
         self.update(session=session, heartbeat=created, last_snapshot=created)
