@@ -43,6 +43,15 @@ class SessionTests(test_new_scripts.NewScriptCase):
         self.assertEqual(self.log, [("tc2a1234-s1", "A")])
         self.assertEqual(test_mcp_batch.statuses(answer), ["sent", "not_sent", "not_sent"])
         self.assertIn("session changed", answer["stopped"])
+        # The new session has no step of A, and an undo there would take back somebody else's edit.
+        self.assertIn("undo does not reach them", answer["note"])
+        self.assertNotIn("undo", answer)
+        self.place.requests.clear()
+        self.place.fault = None
+        self.place.history = lambda asked: {"undo": "set Workspace.OtherAgent", "redo": None}
+        with self.assertRaisesRegex(mcp.ToolError, "which this connection did not make.*Nothing was sent"):
+            mcp.call_tool(self.game, "undo", {})
+        self.assertEqual([asked["op"] for asked in self.place.requests], ["history"])
 
     def test_one_edit_is_not_asked_again_in_a_new_session(self):
         def fault(asked):

@@ -81,6 +81,12 @@ class NotLive(ToolError):
 
 # --- workspace access ---
 
+def no_bridge(status):
+    reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
+    return ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
+                     "Call connect without take_over to restore the bridge, then check status.")
+
+
 def offline_read(operation, fields):
     """Keep this allowlist in step with tc/src/api.rs::offline_read."""
     return operation in ("tree", "get", "find", "history") or (operation == "run" and fields.get("read_only") is True)
@@ -198,6 +204,7 @@ class Game:
 
     pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
     shared = None  # and the Game it was copied from, whose Studio connection it uses
+    call = None  # and the id of that call in the undo history of the observer
 
     def live(self, place, operation, **fields):
         if operation == "save_version":
@@ -214,9 +221,7 @@ class Game:
             raise ToolError("Cannot override the observer operation.")
         if status.get("bridge_error") is not None and not (
                 status.get("offline_reads") is True and offline_read(operation, fields)):
-            reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
-            raise ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
-                            "Call connect without take_over to restore the bridge, then check status.")
+            raise no_bridge(status)
         writing = operation in ("set", "delete", "create", "undo", "redo", "run") and not offline_read(operation, fields)
         if writing and self.pinned is not None:
             seen = status.get("session"), status.get("epoch")
@@ -2951,8 +2956,12 @@ def edit_instances(game, a, operation, **fields):
     if not (operation == "run" and fields.get("read_only") is True):
         refuse_during_edits(game, place)
     game = mcp_route.one_session(sys.modules[__name__], game)
+
+    def studio(host, game, *call):
+        # A Studio that does not answer holds an edit for up to two minutes. The observer ends within the call.
+        return going_on(game, place, EDIT_TOOLS[operation], lambda own: mcp_route.write_studio(host, own, *call))
     with explained_paths(game, place) if operation != "run" else contextlib.nullcontext():
-        return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields))
+        return mcp_route.write(sys.modules[__name__], game, place, operation, path_fields(fields), studio)
 
 
 def tool_explorer(game, a):
@@ -3006,7 +3015,10 @@ def never_sent(error):
 def live_write(game, place, operation, **fields):
     """An edit through the observer. Its reply says what ran in the observer's copy, never that the server kept
     it: the verdict goes first, where a long reply is cut last, and studio action=saved is told of the edit."""
+    from . import undo_steps
     key = (str(getattr(game, "root", "")), place)
+    if call := undo_steps.name_of(game, operation, fields):
+        fields["call"] = call
     try:
         result = game.live(place, operation, **fields)
     except ToolError as error:
@@ -3020,6 +3032,8 @@ def live_write(game, place, operation, **fields):
         raise
     if not isinstance(result, dict):
         return result
+    if undo_id := undo_steps.record(game, place, operation, fields, result):
+        result = {**result, "undo_id": undo_id}
     delivery = result.get("delivery")
     status = delivery.get("status") if isinstance(delivery, dict) else None
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
@@ -3040,18 +3054,34 @@ def live_write(game, place, operation, **fields):
     return {**verdict, **{key: value for key, value in result.items() if key not in verdict}}
 
 
-EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo"}
+EDIT_TOOLS = {"set": "set_properties", "create": "create_instance", "delete": "delete_instance", "run": "live_luau"}
+EDIT_JOBS = {"set_instances", "create_instances", "delete_instances", "undo", "redo", *EDIT_TOOLS.values()}
+
+
+def edit_job(game, places):
+    """The edit of one of these places that goes on after its call was answered, or None."""
+    jobs = [mcp_jobs.running(game.root, place) for place in places] if isinstance(game, Game) else []
+    return next((job for job in jobs if job and job.action in EDIT_JOBS), None)
+
+
+def edit_step(game):
+    """The call that waits for an edit of this game that goes on, or None."""
+    job = edit_job(game, game.config["places"]) if isinstance(game, Game) else None
+    return job and f"studio action=wait place={job.place} job_id={job.id}"
 
 
 def refuse_during_edits(game, place):
-    """A call with several edits answers while its last one is still on its way when it takes too long or is cancelled.
-    Until that one ends nothing else may go after it, as in a call with one edit."""
-    job = mcp_jobs.running(game.root, place) if isinstance(game, Game) else None
-    if job and job.action in EDIT_JOBS:
-        step = f"studio action=wait job_id={job.id}"
-        error = ToolError(f"An earlier call still edits this place ({job.action}). {mcp_route.NOT_SENT} Next: {step}")
-        error.details = {"code": "studio_busy", "action": step}
-        raise error
+    """An edit that takes too long or is cancelled is still on its way when its call is answered. Until it ends nothing
+    else may go after it."""
+    if job := edit_job(game, [place]):
+        raise busy_place(job, f"An earlier call still edits this place ({job.action}).")
+
+
+def busy_place(job, text):
+    step = f"studio action=wait job_id={job.id}"
+    error = ToolError(f"{text} {mcp_route.NOT_SENT} Next: {step}")
+    error.details = {"code": "studio_busy", "action": step}
+    return error
 
 
 def edit_several(game, a, operation):
@@ -3063,10 +3093,12 @@ def edit_several(game, a, operation):
 
 
 def going_on(game, place, action, task):
-    """Several edits can outlast a call. Past its limit they go on, and the job tells what became of each one."""
+    """An edit can outlast its call. Past the limit it goes on, and the job tells what became of it."""
     call = CALLS.current()
     if call is None or not isinstance(game, Game):
         return task(mcp_route.one_session(sys.modules[__name__], game))
+    if job := mcp_jobs.running(game.root, place):
+        raise busy_place(job, f"Studio is busy with this place ({job.action}: {job.phase}).")
     own = mcp_route.one_session(sys.modules[__name__], game)
 
     def work():
@@ -3093,13 +3125,13 @@ def tool_undo(game, a):
     if action not in ("undo", "redo", "history"):
         raise ToolError("action must be undo, redo or history")
     place = game.place(a.get("place"))
-    if a.get("steps") not in (None, 1) and action != "history":
-        from . import mcp_batch
-        return going_on(game, place, action, lambda own: mcp_batch.take_back(
-            sys.modules[__name__], own, place, action, a["steps"]))
     if action != "history":
+        from . import undo_steps
+        asked = undo_steps.asked(sys.modules[__name__], a)
         refuse_during_edits(game, place)
-    result = game.live(place, action) if action == "history" else live_write(game, place, action)
+        return going_on(game, place, action, lambda own: undo_steps.take_back(
+            sys.modules[__name__], own, place, action, **asked))
+    result = game.live(place, action)
     return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 
 
@@ -4510,8 +4542,17 @@ def studio_absent():
     return linux.NO_STUDIO
 
 
+@contextlib.contextmanager
+def studio_turn(game):
+    turn = mcp_route.take_turn(sys.modules[__name__], game)
+    try:
+        yield
+    finally:
+        turn.release()
+
+
 def tool_studio_tools(game, a):
-    with mcp_route.studio_turn(game):
+    with studio_turn(game):
         tools = game.studio_tools(refresh=True)
     if "tool" in a:
         if a.get("names_only"):
@@ -4900,18 +4941,19 @@ def studio_preflight(game, proxy, tools, name, args, row, local, selected, plugi
 
 def tool_studio_call(game, a):
     try:
-        with contextlib.ExitStack() as stack:
-            tool = a.get("tool")
-            if tool in ("open_place", "close_place", "save_place", "start_stop_play"):
-                require_confirm(a, f"Studio {tool} requires explicit authorization.")
+        tool = a.get("tool")
+        transition = tool in ("open_place", "close_place", "save_place", "start_stop_play")
+        if transition:
+            require_confirm(a, f"Studio {tool} requires explicit authorization.")
+        with studio_turn(game), contextlib.ExitStack() as stack:
+            if transition:
                 aliases = [game.place(a["place"])] if a.get("place") else sorted(game.config["places"])
                 if tool in ("save_place", "close_place") and ("local_file" in a or len(aliases) != 1):
                     # Lock only the verified target once the Studio ID has been resolved.
                     aliases = []
                 for place in aliases:
                     stack.enter_context(studio_operation(game, place, tool))
-            with mcp_route.studio_turn(game):
-                return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
+            return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
     except NoStudio as error:
         error.args = (f"{error}{NoStudio.ADVICE}",)
         raise
@@ -5820,9 +5862,12 @@ TOOLS = {
                               "description": "seconds to wait before answering run_id"},
                      "run_id": {**S},
                      "cancel": B}),
-    "undo": (tool_undo, "Undo or redo this session's instance and live_luau edits (steps of them, default 1; each edit of "
-                        "a list is one step; skips what a collaborator changed since). history shows the next labels.",
-             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "steps": N}),
+    "undo": (tool_undo, "Undo or redo instance and live_luau edits in the observer, whose one history every agent and session "
+                        "of the place shares. id (undo_id or undo.id in the answer of an edit) takes all steps of that call, "
+                        "or its newest steps, and stops at another one's: name it when several agents use this connection. "
+                        "Without id: the last edit of this connection, refused when another step is on top. label takes the "
+                        "step on top that history shows, whoever made it. Skips what a collaborator changed since.",
+             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "id": S, "steps": N, "label": S}),
     "studio_tools": (tool_studio_tools, "List live Studio MCP tools: names_only=true for the names, tool for the "
                                         "fields of one (full=true: its schema as Studio sends it).",
                      {**PLACE, "names_only": B, "tool": S, "full": B}),
@@ -6297,19 +6342,20 @@ def answer_requests(game, inbox, send):
         message = inbox.get()
         if message is None:
             break
-        message = mcp_tools.canonical(message)
+        # The older names only say what order it keeps. The call runs as it was asked: handle refuses its unused fields.
+        asked, message = message, mcp_tools.canonical(message)
         if message.get("method") != "tools/call" or mcp_tools.is_help(message):
-            respond(game, message, send)
+            respond(game, asked, send)
             continue
         if isinstance(game, Unconfigured) and game.resolved is None:
             load_tool_modules()
-            respond(game, message, send)
+            respond(game, asked, send)
             continue
         ticket = lanes.admit(call_plan(game, message))
         try:
-            threading.Thread(target=run, args=(message, ticket), name="tool call", daemon=True).start()
+            threading.Thread(target=run, args=(asked, ticket), name="tool call", daemon=True).start()
         except RuntimeError:  # no thread to spare
-            run(message, ticket)
+            run(asked, ticket)
         if ticket.free and waits_for_play(message):
             # A launch or a poll keeps its place in line until it answers or starts to wait for its report.
             ticket.done.wait()

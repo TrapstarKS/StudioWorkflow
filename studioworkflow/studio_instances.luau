@@ -71,10 +71,8 @@ local function resolve(path, start)
     local names = {}
     if type(path) == "string" then
         local text = path:match("^%s*(.-)%s*$")
-        if text:sub(1, 5) == "game." then
-            text = text:sub(6)
-        end
-        if text ~= "" and text ~= "game" then
+        text = if text == "game" then "" elseif text:sub(1, 5) == "game." then text:sub(6) else text
+        if text ~= "" then
             names = text:split(".")
         end
     elseif type(path) == "table" then
@@ -670,6 +668,9 @@ end
 
 function operations.set()
     local instance = resolve(request.path)
+    if instance == game then
+        fail("path must name one instance, such as Workspace.Map.Door")
+    end
     local changed, unverified = applyPlan(planProperties(instance, false))
     touched = instance
     return { path = pathOf(instance), changed = changed, unverified_properties = unverified }

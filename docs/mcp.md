@@ -339,18 +339,32 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 | --- | --- | --- |
 | `sent`, `applied_in_studio` | It was made. The same as in a call with one edit | Read it back. Never send it again |
 | `partial` | A part of it did not leave: see `warnings`, `not_replicated` | Read it back before correcting it |
-| `refused` | It changed nothing, and `error` says why. The later ones still go | Correct it and send only that one |
+| `refused` | It changed nothing, and `error` says why. The later ones still go | Correct it and send only that one, with the `parent` of its result if there is one |
 | `unknown`, `session_ended` | It left and its result is not known. Nothing leaves after it. With `unknown` the call is an error with code `delivery_unknown` | Read it back before any other edit |
-| `not_sent` | It never left. `stopped` says why | Send only those |
+| `not_sent` | It never left. `stopped` says why | Send only those, each with the `parent` of its result if there is one |
 
 - The observer takes the edits one by one, with every check of a single edit before each. It starts no edit after 20 seconds, so a long list can end with `not_sent`. Studio takes the whole list in one script, as one undo step. When its answer is lost, the whole list is unknown.
 - A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children. Put each child right after its parent, without a `~` number: a numbered parent beside a new one with its name could mean either, and the list is refused before anything is sent.
+- That holds only inside the list. In the next call the old path can mean an older instance, so a `refused` or `not_sent` child comes with `parent`, the names to send it under. It comes with `parent_edit` when the parent itself was not made or its result is not known: send both in one list, or find the parent first.
 - In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
-- A rename or a move changes what later paths mean, also those in `Parent`, `PrimaryPart` and the like. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first. They also change the paths of earlier results: Studio gives each `path` as it is after the whole list, and the observer marks those with `path_changed`. Find a marked instance again before the next call.
-- An edit names one instance. The path of a script file, a `Parent` that is empty, `null` or `game`, a `source` for a class that is no script, and an object for a `CFrame` without `position` or `rotation` are refused before anything is sent, here and in a call with one edit.
+- A rename or a move changes what later paths mean, also those in `Parent`, `PrimaryPart` and the like. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first. They also change the paths of earlier results: Studio gives each `path` as it is after the whole list, and the observer marks those with `path_changed`. A `refused` edit or deletion is marked too when a later one changed what its paths mean. Find a marked instance again before the next call.
+- An edit names one instance. The place itself (`game`), the path of a script file, a `Parent` that is empty, `null` or `game`, a `source` for a class that is no script, and an object for a `CFrame` without `position` or `rotation` are refused before anything is sent, here and in a call with one edit. A space at the end of a path is part of the last name: `Workspace.Map ` is not `Workspace.Map`.
 - In `create_instance` a reference such as `PrimaryPart` or `Value` cannot name what the same list creates: create first, then set it with the path from the result.
-- When the last edit of a list takes too long or the call is cancelled, that edit is still on its way. Until it ends, any other edit, `undo`, `disconnect` or Studio action of that place is refused with code `studio_busy`, and `studio action=wait` with the `job_id` gives the results.
-- `undo` with `steps` takes back that many edits of the observer, the last one first. Call it with `{"action":"history"}` first when other sessions share the observer, because the steps are the observer's, not only yours.
+- When the last edit of a list takes too long or the call is cancelled, that edit is still on its way. The same goes for a call with one edit through Studio. Until it ends, any other edit, `undo`, `disconnect`, `studio_call` or Studio action of that place is refused with code `studio_busy`, and `studio action=wait` with the `job_id` gives the results.
+
+### Undo in the observer
+
+The observer has one undo history for a place, and every agent and session that shares it writes there. Each edit and each edit of a list is one step. `undo` and `redo` read the step on top first and refuse one that was not meant:
+
+| Call | What it takes back |
+| --- | --- |
+| `{}` | The last edit of this connection. Refused when another step is on top |
+| `{"id":"3f2a91c0"}` | Every step of that call, the last one first, or its newest `steps`. The id is `undo_id` in the answer of an edit and `undo.id` in the answer of a list. It ends at a step of another call, and `stopped` says how many of this one lie under it |
+| `{"label":"set Workspace.Door"}` | The step on top, if it has this label, whoever made it. `{"action":"history"}` shows the next labels |
+
+Agents that share one connection, such as subagents, name the `id`: for the server they are one. Every `studioworkflow call` is a connection of its own, so name the `id` or the `label` there. A step that a collaborator changed since is left as it is and named in `skipped`. After the Team Create session changed, no step of the old one is left, and its `id` is refused.
+
+An observer that started before an update keeps only the labels, so its answers have no `id`, and an `id` is refused. Undo goes one step at a time there. Two sessions that edited the same instance have the same label, and an undo of a step that a collaborator changed goes on to the one below it, which `stopped` then names. Disconnect and connect it when nobody else uses it.
 
 ## Login and connection diagnostics
 
@@ -367,7 +381,7 @@ With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use th
 | `explorer` | `tree` | Instance hierarchy |
 | `get_instance` | `get` | Instance properties |
 | `find_instances` | `find` | Matching instances. With `properties`, one more `get` for each, so keep `limit` near 50 |
-| `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
+| `undo` with `{"action":"history"}` | `history` | The next undo and redo label of the observer, whoever made the edit |
 | `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
 
 Require a boolean `true` for the scratch run and verify `read_only: true` in the reply. Stop if the copy is unconfirmed. Never omit `action` on `undo`, which defaults to a mutation. Writes, undo, redo and exports remain blocked even with confirmation. Recheck status after an expired request or session change.

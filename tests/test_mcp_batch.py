@@ -181,6 +181,36 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual([result.get("path_changed") for result in answer["results"]], [None, True, None])
         self.assertIn("find those instances again", answer["note"])
 
+    def test_a_refused_edit_whose_path_means_another_instance_now_is_marked(self):
+        self.answers.update({f"Workspace.{name}": refused("not now") for name in ("Door~3", "Weld", "Lamp")})
+        answer = self.call("set_properties", edits=[
+            {"path": "Workspace.Door~3", "properties": {"Anchored": 3}},
+            {"path": "Workspace.Weld", "properties": {"Part0": "Workspace.Door~2"}},
+            {"path": "Workspace.Lamp", "properties": {"Anchored": 3}},
+            {"path": "Workspace.Door~1", "properties": {"Name": "Gate"}}])
+        self.assertEqual(statuses(answer), ["refused"] * 3 + ["sent"])
+        self.assertEqual([result.get("path_changed") for result in answer["results"]], [True, True, None, None])
+        self.assertIn("find those instances again", answer["note"])
+        # Door~2 goes first, so that Door~1 means what it meant, and is refused. Then Door~2 is the third one.
+        self.answers = {f"Workspace.{name}": refused("not now") for name in ("Door~2", "Map.Lamp", "Sky")}
+        answer = self.call("delete_instance", confirm=True, paths=[
+            "Workspace.Door~1", "Workspace.Door~2", "Workspace.Map.Lamp", "Workspace.Map", "Workspace.Sky"])
+        self.assertEqual([(result["status"], result.get("path_changed")) for result in answer["results"]], [
+            ("sent", None), ("refused", True), ("refused", True), ("sent", None), ("refused", None)])
+
+    def test_an_edit_of_the_place_itself_sends_nothing(self):
+        wave = {"Attributes": {"Wave": 5}}
+        for path in ("game", " game. ", "game.", [""]):
+            for tool, one, several in (
+                    ("set_properties", {"path": path, "properties": wave}, {"edits": [{"path": path}], "properties": wave}),
+                    ("create_instance", {"parent": path, "class": "Folder"}, {"edits": [{"parent": path, "class": "Folder"}]}),
+                    ("delete_instance", {"path": path, "confirm": True}, {"paths": [path], "confirm": True})):
+                for arguments in (one, several):
+                    with self.subTest(tool=tool, arguments=arguments), self.assertRaisesRegex(
+                            mcp.ToolError, "must name one instance.*Nothing was sent"):
+                        self.call(tool, **arguments)
+        self.assertEqual(self.asked, [])
+
     def test_an_edit_that_names_no_instance_sends_nothing(self):
         file = "ReplicatedStorage/Config.luau"  # a folder beside the script answers to its name too
         moves = [{"path": "Workspace.Kit", "properties": {"Parent": parent}} for parent in ("", "game", " game. ", None, file)]
@@ -195,6 +225,17 @@ class ObserverEditTests(ObserverCase):
             with self.subTest(arguments=arguments), self.assertRaisesRegex(mcp.ToolError, "script file.*Nothing was sent"):
                 self.call("delete_instance", confirm=True, **arguments)
         self.assertEqual(self.asked, [])
+
+    def test_a_reference_that_ends_with_a_space_needs_its_names(self):
+        for arguments in ({"path": "Workspace.Kit", "properties": {"PrimaryPart": "Workspace.Kit.Door "}},
+                          {"edits": [{"path": "Workspace.Kit", "properties": {"PrimaryPart": "Workspace.Kit.Door "}}]}):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(
+                    mcp.ToolError, r'PrimaryPart ends with a space.*"Door "\].*Nothing was sent'):
+                self.call("set_properties", **arguments)
+        self.assertEqual(self.asked, [])
+        for properties in ({"PrimaryPart": ["Workspace", "Kit", "Door "]}, {"Text": "Workspace.Kit "}, {"Value": "Hello. "}):
+            self.call("set_properties", path="Workspace.Kit", properties=properties)
+        self.assertEqual([fields["properties"] for _, fields in self.asked][0]["PrimaryPart"][-1], "Door ")
 
     def test_an_object_that_no_editor_reads_as_a_value_sends_nothing(self):
         # Both editors took these for a CFrame without position and rotation, changed nothing and called it done.
@@ -230,6 +271,31 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual([fields["parent"] for _, fields in self.asked],
                          ["Workspace", ["Workspace", "Kit~2"], ["Workspace", "Kit~2", "Tree"], "Lighting"])
         self.assertEqual(statuses(answer), ["sent"] * 4)
+
+    def test_an_edit_still_to_be_sent_names_the_parent_that_was_made(self):
+        # The place already had a Kit, so its path does not mean the new one in the next call.
+        self.answers.update({"Kit": sent("Workspace.Kit~2"), "Leaf": refused("Anchored: expected a boolean"),
+                             "Roof": refused("Observer queue timed out.", 503)})
+        kit = {"parent": "Workspace", "class": "Model", "name": "Kit"}
+        part = {"parent": "Workspace.Kit", "class": "Part"}
+        answer = self.call("create_instance", edits=[
+            kit, {**part, "name": "Leaf"}, {**part, "name": "Vein", "parent": "Workspace.Kit.Leaf"}, {**part, "name": "Roof"},
+            {**part, "name": "Side"}, {**part, "name": "Lamp", "parent": "Workspace.Map"}])
+        self.assertEqual(statuses(answer), ["sent", "refused", "refused"] + ["not_sent"] * 3)
+        parent = ["Workspace", "Kit~2"]
+        self.assertEqual([result.get("parent") for result in answer["results"]], [None, parent, None, parent, parent, None])
+        self.assertEqual([result["path"] for result in answer["results"]], [
+            "Workspace.Kit~2", "Workspace.Kit~2.Leaf", "Workspace.Kit.Leaf.Vein", "Workspace.Kit~2.Roof",
+            "Workspace.Kit~2.Side", "Workspace.Map.Lamp"])
+        self.assertEqual(answer["results"][2]["parent_edit"], 1)
+        self.assertIn("send that edit with this parent and not with the one of this call", answer["note"])
+        self.assertIn("send both in one list", answer["note"])
+        self.answers["Kit"] = sent("Workspace.Kit")  # it is the only one, so its path still means it
+        answer = self.call("create_instance", edits=[kit, {**part, "name": "Leaf"}])
+        self.assertNotIn("parent", answer["results"][1])
+        self.answers["Kit"] = lost()
+        answer = self.call("create_instance", edits=[kit, {**part, "name": "Side"}])
+        self.assertEqual((statuses(answer), answer["results"][1]["parent_edit"]), (["unknown", "not_sent"], 0))
 
     def test_a_name_among_the_properties_is_the_name_of_the_new_parent(self):
         # Both editors apply it after the name. An older Folder or New must not get the child.
@@ -490,6 +556,26 @@ class StudioBatchTests(RouteCase):
         self.assertEqual([child["name"] for child in new["children"]], ["Leaf"])
         self.assertIn("edits[2] was not made", answer["results"][3]["error"])
 
+    def test_what_the_answer_says_to_send_again_reaches_the_new_parent(self):
+        leaf = {"parent": "Workspace.Kit", "class": "Part", "name": "Leaf"}
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Folder", "name": "Kit"}, {**leaf, "properties": {"Anchored": "yes"}}])
+        self.assertEqual(statuses(answer), ["applied_in_studio", "refused"])
+        self.TREE = self.after["tree"]
+        again = self.call("create_instance", edits=[{**leaf, "parent": answer["results"][1]["parent"]}])
+        self.assertEqual(again["results"][0]["path"], answer["results"][1]["path"])
+        self.assertEqual([[child["name"] for child in kit["children"] or ()] for kit in self.after["tree"]["Workspace"][3:]],
+                         [[], ["Leaf"]])
+
+    def test_a_refused_edit_before_a_rename_is_marked_in_studio_too(self):
+        answer = self.call("set_properties", edits=[{"path": "Workspace.Door~3", "properties": {"Anchored": "yes"}},
+                                                    {"path": "Workspace.Door~2", "properties": {"Anchored": True}},
+                                                    {"path": "Workspace.Door~1", "properties": {"Name": "Gate"}}])
+        self.assertEqual([(result["status"], result["path"], result.get("path_changed")) for result in answer["results"]], [
+            ("refused", "Workspace.Door~3", True), ("applied_in_studio", "Workspace.Door~1", None),
+            ("applied_in_studio", "Workspace.Gate", None)])
+        self.assertIn("find those instances again", answer["note"])
+
     def test_paths_of_a_deletion_are_the_ones_from_before_it(self):
         answer = self.call("delete_instance", paths=["Workspace.Door~1", "Workspace.Door~2"], confirm=True)
         self.assertEqual((statuses(answer), answer["ok"]), (["applied_in_studio"] * 2, True))
@@ -514,6 +600,34 @@ class StudioBatchTests(RouteCase):
             answer = self.call("set_properties", edits=[{"path": "Workspace.Door", "properties": {"CFrame": value}}
                                                         for value in ({"x": 1, "y": 2, "z": 3}, {}, {"position": [1, 2, 3]})])
         self.assertEqual(statuses(answer), ["refused", "refused", "applied_in_studio"])
+
+    def test_the_script_does_not_change_the_place_itself(self):
+        wave = {"Attributes": {"Wave": 5}, "Tags": ["Boss"]}
+        with mock.patch.object(mcp_batch, "check_target"):
+            answer = self.call("set_properties", properties=wave, edits=[
+                {"path": path} for path in ("game", "game.", "game.game", "Workspace.Door")])
+            with self.assertRaisesRegex(mcp.ToolError, "path must name one instance.*Nothing was changed"):
+                self.call("set_properties", path="game", properties=wave)
+        self.assertEqual(statuses(answer), ["refused"] * 3 + ["applied_in_studio"])
+        # As in the observer, only the first game is the place.
+        self.assertIn('no child named "game"', answer["results"][2]["error"])
+
+    def test_a_path_that_ends_with_a_space_is_not_its_sibling_without_it(self):
+        self.TREE = {"Workspace": [{"name": "Map", "class": "Folder"}, {"name": "Map ", "class": "Part"}]}
+        path = self.call("find_instances", name="Map")["results"][1]["path"]
+        self.assertEqual(path, "Workspace.Map ")
+        self.assertEqual(self.call("get_instance", path=path)["class"], "Part")
+        for arguments in ({"path": path, "properties": {"Anchored": True}},
+                          {"edits": [{"path": path, "properties": {"Anchored": True}}]}):
+            with self.subTest(arguments=arguments):
+                self.assertIs(self.call("set_properties", **arguments)["ok"], True)
+                self.assertEqual([child.get("anchored") for child in self.after["tree"]["Workspace"]], [None, True])
+        for arguments in ({"path": path}, {"paths": [path]}):
+            with self.subTest(arguments=arguments):
+                self.call("delete_instance", confirm=True, **arguments)
+                self.assertEqual(self.children(), [("Map", "Folder")])
+        with self.assertRaisesRegex(mcp.ToolError, 'no child named "Map  ".*Close names there: Map'):
+            self.call("delete_instance", path=path + " ", confirm=True)
 
     def test_a_reference_never_means_the_place_itself(self):
         answer = self.call("create_instance", edits=[
@@ -602,29 +716,6 @@ class FindPropertiesTests(ObserverCase):
                          ["a saved file cannot tell same-named siblings apart"] * 2)
 
 
-class UndoStepsTests(RouteCase):
-    def test_steps_end_at_the_first_one_that_does_not_leave(self):
-        def undone(label):
-            return {"undone": label, "next_undo": None, "local_ok": True, "delivery": {"status": "unconfirmed"}}
-
-        self.game.live.side_effect = [undone("set C"), undone("set B"), refused("nothing to undo")]
-        answer = self.call("undo", steps=5)
-        self.assertEqual((answer["undone"], answer["steps"], answer["stopped"]), (["set C", "set B"], 2, "nothing to undo."))
-        self.game.live.side_effect = [undone("set C"), lost()]
-        answer = self.call("undo", steps=5)
-        self.assertEqual((answer["steps"], answer["code"]), (1, "delivery_unknown"))
-        self.assertEqual((answer["delivery"]["status"], "was sent" in answer["note"]), ("unknown", False))
-        self.game.live.side_effect = [undone("set C"), lost()]
-        reply = mcp.handle(self.game, {"method": "tools/call", "params": {"name": "undo", "arguments": {"steps": 5}}})
-        self.assertTrue(reply["isError"])
-        self.game.live.side_effect = [undone("set C")]
-        self.assertEqual(self.call("undo")["undone"], "set C")
-        self.game.live.side_effect = None
-        for steps in (0, 1.5, 101):
-            with self.subTest(steps=steps), self.assertRaisesRegex(mcp.ToolError, "Nothing was sent"):
-                self.call("undo", steps=steps)
-
-
 class StudioReplyTests(RouteCase):
     EDITS = ObserverEditTests.EDITS
 
@@ -659,6 +750,42 @@ class StudioReplyTests(RouteCase):
             self.call("set_properties", edits=self.EDITS)
             self.assertIs(self.game._studio, window)
         self.assertEqual((started.call_count, len(window.sent)), (1, 2))
+
+    def test_one_edit_that_studio_holds_is_handed_over_like_a_list(self):
+        replies = []
+
+        def ask(name, /, **arguments):
+            replies.clear()
+            mcp.respond(self.game, {"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+                        replies.append)
+            return replies[0]["result"]
+
+        for name, arguments in (("set_properties", {"path": "Workspace.A", "properties": {"Anchored": True}}),
+                                ("create_instance", {"parent": "Workspace", "class": "Folder"}),
+                                ("delete_instance", {"path": "Workspace.A", "confirm": True}),
+                                ("live_luau", {"code": "workspace.Name = 'x'", "confirm": True})):
+            with self.subTest(tool=name), mock.patch.object(mcp_jobs, "_JOBS", {}):
+                arrived, gate = threading.Event(), threading.Event()
+                self.addCleanup(gate.set)
+                self.game.window.sent.clear()
+                self.game.window.answer = lambda request: arrived.set() or gate.wait(30) and {
+                    "ok": True, "result": {"path": "Workspace.A"}}
+                with (mock.patch.object(mcp, "CALL_SECONDS", 0), mock.patch.object(mcp_route, "STUDIO_TURN_SECONDS", 0.05)):
+                    job = json.loads(ask(name, **arguments)["content"][0]["text"])
+                    self.assertEqual((job["state"], job["action"]), ("running", name))
+                    self.assertTrue(arrived.wait(30))
+                    for other, more in (("set_properties", {"path": "Workspace.B", "properties": {}}), ("undo", {}),
+                                        ("studio_call", {"tool": "execute_luau", "place": "main", "arguments": {}}),
+                                        ("studio_tools", {}), ("studio", {"action": "save"})):
+                        with self.subTest(other=other):
+                            reply = ask(other, **more)
+                            self.assertEqual(reply["_meta"]["code"], "studio_busy", reply)
+                            self.assertIn("Nothing was sent", reply["content"][0]["text"])
+                            self.assertIn(f"job_id={job['job_id']}", reply["_meta"]["action"])
+                gate.set()
+                done = json.loads(ask("studio", action="wait", job_id=job["job_id"], wait=30)["content"][0]["text"])
+                self.assertEqual((done["state"], done["result"]["source"]), ("finished", "studio"))
+                self.assertEqual(len(self.game.window.sent), 1)
 
     def test_nothing_leaves_while_studio_is_in_play(self):
         self.game.window.playing = True

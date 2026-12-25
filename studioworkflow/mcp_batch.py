@@ -9,7 +9,7 @@ import json
 import re
 import time
 
-from . import instance_paths, mcp_route
+from . import instance_paths, mcp_route, undo_steps
 from .new_scripts import outcome
 
 
@@ -30,12 +30,18 @@ SENT_NOTE = ("Every edit was made in this observer's copy and sent. ok stays fal
              "call.")
 MIXED_NOTE = ("Each result has its own status. refused changed nothing: correct it and send only that one. not_sent never "
               "left: send only those. Never send the others again.")
+PARENT_NOTE = (" Where a result has parent, send that edit with this parent and not with the one of this call, which can mean "
+               "an older instance.")
+PARENT_EDIT_NOTE = (" Where a result has parent_edit, that edit goes under what edits[parent_edit] creates. If that one is "
+                    "refused or not_sent too, send both in one list, the parent first. Otherwise find the parent in the "
+                    "place first.")
 UNKNOWN_NOTE = ("One edit left and no valid answer came back, so it may have been made or not. Nothing was sent after it. "
                 "Read it back with get_instance before any other edit and do not repeat it. ")
+SAME_NOTE = "Every instance already had these values, so nothing was sent and undo has no step for it."
+SOME_SAME = " not_needed already had these values: nothing was sent for it, and undo has no step for it."
 ENDED_NOTE = ("The Team Create session ended during the last edit that left, so what the place kept of it is unknown. Call "
               "status and read it back once the observer is live again. ")
-UNDO = {mcp_route.OBSERVER: " undo with steps takes them back, the last one first.",
-        mcp_route.STUDIO: " One Ctrl+Z in Studio undoes them all."}
+STUDIO_UNDO = " One Ctrl+Z in Studio undoes them all."
 
 
 # --- paths ---
@@ -43,7 +49,7 @@ UNDO = {mcp_route.OBSERVER: " undo with steps takes them back, the last one firs
 def names_of(path):
     if not isinstance(path, str):
         return list(path)
-    text = re.sub(r"^game(\.|$)", "", path.strip())
+    text = re.sub(r"^game(\.|$)", "", instance_paths.trimmed(path))
     return text.split(".") if text else []
 
 
@@ -72,6 +78,9 @@ def check_target(host, edit, called=""):
         if instance := isinstance(path, str) and instance_paths.script_file(path):
             refuse(f"{path} is a script file. An edit names the instance: {instance}. A folder beside the script can have "
                    "the same name, so check its class with get_instance first.")
+    for field in ("path", "parent"):
+        if valid_path(edit.get(field)) and not any(names_of(edit[field])):
+            refuse(f"{field} must name one instance, such as Workspace.Map.Door.")
     # An editor reads null, "" and "game" as the place itself and would move the instance out of every service.
     if moves and not (valid_path(properties["Parent"]) and any(names_of(properties["Parent"]))):
         refuse("properties.Parent must name one instance, such as Workspace.Map. delete_instance removes one.")
@@ -82,8 +91,18 @@ def check_target(host, edit, called=""):
                 value.keys() <= {"x", "y", "z"} and "CFrame" not in name and name not in CFRAMES):
             refuse(f"properties.{name} takes a list such as [x, y, z], or an object with position and/or rotation for a "
                    "CFrame.")
+        # Both editors trim a path and would point at the sibling without the space.
+        if (isinstance(value, str) and name != "Parent" and name not in texts_of(edit)
+                and isinstance(names := instance_paths.normal(value), list) and names[0] in instance_paths.SERVICES
+                and names[-1] != names[-1].rstrip()):
+            refuse(f"properties.{name} ends with a space. If it is a path, give it as a list of names: {json.dumps(names)}.")
     if edit.get("source") and edit.get("class") not in SCRIPTS:
         refuse(f"source is only for {', '.join(SCRIPTS)}, and class is {edit.get('class')}.")
+
+
+def texts_of(edit):
+    """The properties that hold text and never a path. The class is not known when a property is set."""
+    return {"Tags", *TEXTS, *(("Value",) if edit.get("class") == "StringValue" else ())}
 
 
 def shown(path):
@@ -121,15 +140,20 @@ def shifted(edits):
     return None
 
 
-def mark_changed_paths(edits, results):
-    """The observer told each path right after its edit, and a later rename or move can have changed it."""
+def mark_changed_paths(operation, edits, order, results, source):
+    """A later rename, move or deletion can change what a path means. An edit that is still to be sent has the paths of
+    before the call. The observer told the others right after each edit, and Studio after the last one."""
     late = []
-    for edit, result in zip(reversed(edits), reversed(results)):
-        if result["status"] in ("refused", "not_sent"):
-            continue
-        if any(through(steps(result["path"]), spot) for spot in late):
+    for index in reversed(order):
+        edit, result = edits[index], results[index]
+        waits = result["status"] in ("refused", "not_sent")
+        paths = [result["path"]] if source == mcp_route.OBSERVER and operation == "set" else []
+        if waits:
+            paths = paths_in(edit) if operation == "set" else [edit["path"]]
+        if any(through(steps(path), spot) for path in paths for spot in late):
             result["path_changed"] = True
-        late += moved_spots(edit)
+        if not waits:
+            late += moved_spots(edit) if operation == "set" else [steps(edit["path"])]
 
 
 def deletion_order(paths):
@@ -159,6 +183,28 @@ def parents_made_here(edits):
     return found
 
 
+def made_as(parent, edit, path):
+    """The names of a created instance, with the ~number that the editor gave it."""
+    number = re.search(r"~[0-9]+$", str(path))
+    return parent + [created_name(edit) + (number[0] if number else "")]
+
+
+def name_parents(edits, under, results):
+    """An edit that is still to be sent goes under what this call made, which its own parent does not name."""
+    made = {}
+    for index, (edit, result) in enumerate(zip(edits, results)):
+        earlier, rest = under.get(index, (None, names_of(edit["parent"])))
+        parent = rest if earlier is None else made[earlier] + rest if earlier in made else None
+        if result["status"] in MADE:
+            if parent is not None:
+                made[index] = made_as(parent, edit, result["path"])
+        elif earlier is not None and result["status"] in ("refused", "not_sent"):
+            if parent is None:
+                result["parent_edit"] = earlier
+            elif parent != names_of(edit["parent"]):
+                result.update(parent=parent, path=".".join([*parent, created_name(edit)]))
+
+
 def named_here(written, read, spot):
     """How a path, its names_of and its steps, names what is created at `spot`: "plain", "unclear" when a ~number there
     may count from the place or from this list, or None."""
@@ -174,7 +220,7 @@ def unclear_here(edits):
     another one: a parent with a ~number there, and every property."""
     made = []
     for index, edit in enumerate(edits):
-        texts = {"Tags", *TEXTS, *(("Value",) if edit["class"] == "StringValue" else ())}
+        texts = texts_of(edit)
         paths = [("parent", edit["parent"], ("unclear",)),
                  *((f"properties.{name}", value, ("plain", "unclear")) for name, value in edit.get("properties", {}).items()
                    if valid_path(value) and name not in texts)]
@@ -297,16 +343,22 @@ def write(host, game, place, operation, edits):
     order = deletion_order([edit["path"] for edit in edits]) if operation == "delete" else list(range(len(edits)))
     under = parents_made_here(edits) if operation == "create" else {}
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]
+    source = mcp_route.OBSERVER
     try:
         stopped = to_observer(host, game, place, operation, edits, order, under, results)
-        if operation == "set":
-            mark_changed_paths(edits, results)
-        return verdict(results, mcp_route.OBSERVER, stopped, True)
     except host.NotLive as error:  # raised before anything is sent
         if not isinstance(game, host.Game):
             raise
-        stopped, undo = to_studio(host, game, place, operation, edits, order, under, results, error)
-        return verdict(results, mcp_route.STUDIO, stopped, undo)
+        source = mcp_route.STUDIO
+        stopped, one_step = to_studio(host, game, place, operation, edits, order, under, results, error)
+        undo = None, STUDIO_UNDO if one_step else ""
+    else:
+        undo = undo_steps.offer(host, game, place, results)
+    if operation == "create":
+        name_parents(edits, under, results)
+    else:
+        mark_changed_paths(operation, edits, order, results, source)
+    return verdict(results, source, stopped, undo)
 
 
 def where(operation, edit):
@@ -353,8 +405,7 @@ def to_observer(host, game, place, operation, edits, order, under, results):
         if results[index]["status"] == "session_ended":
             return "The Team Create session ended."
         if operation == "create":
-            number = re.search(r"~[0-9]+$", str(results[index]["path"]))
-            made[index] = names_of(fields["parent"]) + [created_name(fields) + (number[0] if number else "")]
+            made[index] = made_as(names_of(fields["parent"]), fields, results[index]["path"])
     return None
 
 
@@ -401,7 +452,8 @@ def to_studio(host, game, place, operation, edits, order, under, results, absent
     return stopped, answer.get("undo_step") is True
 
 
-def verdict(results, source, stopped, undo):
+def verdict(results, source, stopped, undo=(None, "")):
+    """`undo` is the id and the steps of this call in the observer, or None, and what the note says of taking it back."""
     counts = collections.Counter(result["status"] for result in results)
     unverified = any("unverified_properties" in result for result in results)
     whole = "applied_in_studio" if source == mcp_route.STUDIO else "sent"
@@ -409,55 +461,31 @@ def verdict(results, source, stopped, undo):
         status, note = "unknown", UNKNOWN_NOTE + MIXED_NOTE
     elif counts["session_ended"]:
         status, note = "session_ended", ENDED_NOTE + MIXED_NOTE
-    elif set(counts) == {whole}:
+    elif set(counts) == {"not_needed"}:
+        status, note = "not_needed", SAME_NOTE
+    elif set(counts) <= {whole, "not_needed"}:
         status, note = whole, mcp_route.STUDIO_NOTE if source == mcp_route.STUDIO else SENT_NOTE
     elif any(counts[name] for name in MADE):
         status, note = "partial", MIXED_NOTE
     else:
         status, note = "failed", MIXED_NOTE
-    if undo and any(counts[name] for name in MADE):
-        note += UNDO[source]
+    if counts["not_needed"] and status != "not_needed":
+        note += SOME_SAME
+    if any("parent" in result for result in results):
+        note += PARENT_NOTE
+    if any("parent_edit" in result for result in results):
+        note += PARENT_EDIT_NOTE
+    if any(counts[name] for name in MADE):
+        note += undo[1]
     if any("path_changed" in result for result in results):
-        note += (" A later rename or move changed what the paths with path_changed mean: find those instances again "
-                 "before the next call.")
+        note += (" A later rename, move or deletion changed what the paths with path_changed mean: find those instances "
+                 "again before the next call.")
     if unverified:
         note += " Some properties read back differently: see unverified_properties."
-    answer = {"ok": status == "applied_in_studio" and not unverified, "source": source,
+    answer = {"ok": status in ("applied_in_studio", "not_needed") and not unverified, "source": source,
               "delivery": {"status": status, "retry_safe": False}, "server_confirmed": False,
-              "counts": dict(counts), **({"stopped": stopped} if stopped else {}), "note": note.strip()}
+              "counts": dict(counts), **({"stopped": stopped} if stopped else {}),
+              **({"undo": undo[0]} if undo[0] else {}), "note": note.strip()}
     if status == "unknown":
         answer.update(mcp_route.UNKNOWN_DETAILS)
     return {**answer, "results": results}
-
-
-# --- undo ---
-
-def take_back(host, game, place, action, steps):
-    """`steps` undos or redos, one request each. It ends at the first one that did not leave whole."""
-    if isinstance(steps, float) and steps.is_integer():
-        steps = int(steps)
-    if type(steps) is not int or not 1 <= steps <= MAX_EDITS:
-        raise host.ToolError(f"steps must be an integer from 1 to {MAX_EDITS}. {mcp_route.NOT_SENT}")
-    said, done, stopped = {"undo": "undone", "redo": "redone"}[action], [], None
-    until, last = time.monotonic() + mcp_route.BATCH_SECONDS, {}
-    for _ in range(steps):
-        if done and time.monotonic() >= until:
-            stopped = f"This call had {mcp_route.BATCH_SECONDS} s."
-            break
-        try:
-            last = host.live_write(game, place, action)
-        except host.ToolError as error:
-            if not done:
-                raise
-            stopped = mcp_route.short(error) + "."
-            if outcome(error, host) == "unknown":  # what the one before it said is not said of this one
-                last = {"ok": False, "delivery": {"status": "unknown", "retry_safe": False}, "server_confirmed": False,
-                        "note": f"The {action} after the ones in {said} left and its result is unknown. Call it with "
-                                "action=history and read the instances back before any other edit.", **mcp_route.UNKNOWN_DETAILS}
-            break
-        done.append(last.get(said))
-        if (last.get("delivery") or {}).get("status") in ("partial", "failed", "session_ended"):
-            stopped = "The last one did not leave whole: see warnings and delivery."
-            break
-    return {**last, said: done, "steps": len(done), **({"stopped": stopped} if stopped else {}),
-            "source": mcp_route.OBSERVER}

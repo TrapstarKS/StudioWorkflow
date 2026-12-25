@@ -22,7 +22,9 @@ class PathForms(unittest.TestCase):
                 ("workspace.Map.Door", "Workspace.Map.Door"),
                 ("workspace", "Workspace"),
                 ('game:GetService("ReplicatedStorage").Shared', "ReplicatedStorage.Shared"),
-                (" Workspace.Map ", "Workspace.Map")):
+                (" Workspace.Map", "Workspace.Map"), (" Workspace ", "Workspace"),
+                ("Workspace.Map ", ["Workspace", "Map "]), ("Workspace/Map ", ["Workspace", "Map "]),
+                ("ReplicatedStorage/Shared/Config.luau ", ["ReplicatedStorage", "Shared", "Config"])):
             with self.subTest(given=given):
                 self.assertEqual(instance_paths.normal(given), expected)
         self.assertEqual(instance_paths.dotted("Workspace/v1.2/Door"), "Workspace.v1.2.Door")

@@ -116,6 +116,18 @@ class ShortListTests(unittest.TestCase):
                 self.assertEqual(once, (tool, expected))
                 self.assertEqual(mcp_tools.resolve(*once), once)
 
+    def served(self, *messages):
+        """The replies of the server's own loop, in the order of the messages."""
+        inbox, replies = queue.Queue(), []
+        for number, message in enumerate(messages):
+            inbox.put({**message, "id": number})
+        inbox.put(None)
+        loop = threading.Thread(target=mcp.answer_requests, args=(self.game, inbox, replies.append), daemon=True)
+        loop.start()
+        loop.join(20)
+        self.assertFalse(loop.is_alive())
+        return [reply["result"] for reply in sorted(replies, key=lambda reply: reply["id"])]
+
     def test_a_short_call_without_a_valid_action_runs_nothing(self):
         with mock.patch.object(mcp, "call_tool", side_effect=AssertionError):
             for name, arguments, said in (("cloud", {}, "needs action"), ("luau", {"code": "x"}, "live, cloud"),
@@ -133,22 +145,26 @@ class ShortListTests(unittest.TestCase):
                  ("instances", {"action": "find", "class": "Part", "path": "Workspace.Map"}, "path goes with action=tree, get"),
                  ("read", {"action": "changes", "path": "A.luau"}, "path goes with action=read"),
                  ("cloud", {"action": "game_passes.list", "store": "s"}, "store goes with action=datastore.list"))
+        wrong = [request(name, **arguments) for name, arguments, _ in cases]
         with mock.patch.object(mcp, "call_tool", side_effect=AssertionError):
-            for name, arguments, said in cases:
-                with self.subTest(name=name):
-                    reply = mcp.handle(self.game, request(name, **arguments))
-                    self.assertTrue(reply["isError"])
-                    self.assertIn("Nothing was run", text(reply))
-                    self.assertIn(said, text(reply))
-        sent = []
-        with mock.patch.object(mcp, "call_tool", side_effect=lambda game, *call: sent.append(call) or {}):
-            for name, arguments in (("sync", {"paths": ["A.luau"], "save": False, "confirm": True}),
-                                    ("sync", {"action": "finish", "paths": ["A.luau"], "save": True}),
-                                    ("instances", {"action": "find", "under": "Workspace.Map", "class": "Part"}),
-                                    ("wait_synced", {"paths": ["A.luau"], "save": True}),
-                                    ("read", {"paths": ["A.luau"], "query": "x"})):
-                self.assertNotIn("isError", mcp.handle(self.game, request(name, **arguments)))
-        self.assertEqual([name for name, _ in sent], ["wait_synced", "finish", "find_instances", "wait_synced", "read"])
+            # The server's loop reads each call twice: for its place in line and to run it.
+            for replies in ([mcp.handle(self.game, message) for message in wrong], self.served(*wrong)):
+                for (name, _, said), reply in zip(cases, replies, strict=True):
+                    with self.subTest(name=name):
+                        self.assertTrue(reply["isError"])
+                        self.assertIn("Nothing was run", text(reply))
+                        self.assertIn(said, text(reply))
+        right = [request(name, **arguments) for name, arguments in (
+            ("sync", {"paths": ["A.luau"], "save": False, "confirm": True}),
+            ("sync", {"action": "finish", "paths": ["A.luau"], "save": True}),
+            ("instances", {"action": "find", "under": "Workspace.Map", "class": "Part"}),
+            ("wait_synced", {"paths": ["A.luau"], "save": True}), ("read", {"paths": ["A.luau"], "query": "x"}))]
+        for answer in (lambda *calls: [mcp.handle(self.game, message) for message in calls], self.served):
+            sent = []
+            with mock.patch.object(mcp, "call_tool", side_effect=lambda game, *call: sent.append(call) or {}):
+                self.assertFalse(any("isError" in reply for reply in answer(*right)))
+            self.assertEqual(sorted(name for name, _ in sent),
+                             ["find_instances", "finish", "read", "wait_synced", "wait_synced"])
 
     def test_help_takes_the_name_the_client_shows(self):
         for topic in ("play_test", "edit.apply"):
