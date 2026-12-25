@@ -19,6 +19,7 @@ def size(value):
 def shot(number):
     return {"path": f"frame-{number:03}.png", "width": 1280, "height": 720, "origin": [0, 0], "frame": number,
             "run": "run-12345678", "ms": {"scene": 900}, "ui_pending": 0, "assets_pending": 4, "sky_missing": False,
+            "complete": False,
             "view": {"position": [1.0, 2.0, 3.0]}, "missing": {
                 "meshes": 90, "textures": 0, "assets": {"mesh": {"HTTP 403": list(range(10**14, 10**14 + 90))}},
                 "visible": [{"kind": "mesh", "id": n, "where": f"Workspace.Map.Part{n}"} for n in range(12)]}}
@@ -58,7 +59,7 @@ class Brief(unittest.TestCase):
         self.assertEqual((first["path"], first["run"], second["path"]), ("frame-001.png", "run-12345678", "frame-002.png"))
         self.assertEqual(first["missing"]["assets"]["mesh"]["HTTP 403"], {"count": 90, "samples": [10**14 + n for n in range(3)]})
         self.assertEqual((len(first["missing"]["visible"]), first["missing"]["visible_omitted"]), (5, 7))
-        self.assertEqual(second["missing"], "as in frame 1")
+        self.assertEqual((second["missing"], second["complete"]), ("as in frame 1", False))
         self.assertEqual(short["local_scripts"]["changed"][5:], ["+7 more"])
         self.assertLess(size(short), size(REPORT) / 2)
         self.assertEqual(set(omitted), {"steps", "visual", "local_scripts"})
