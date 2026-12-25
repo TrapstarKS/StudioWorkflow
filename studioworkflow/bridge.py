@@ -2480,10 +2480,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             END AS staged FROM sessions AS s WHERE place=?
         """, (place,)).fetchone()
         age = time.time() - session["heartbeat"] if session else None
-        if age is None or age >= self.config["heartbeat_timeout_seconds"]:
+        timeout = self.config["heartbeat_timeout_seconds"]
+        ahead = age is not None and age <= -timeout  # the clock went back, and an observer that lives writes a new one
+        if age is None or ahead or age >= timeout:
             state = "offline"
-            reason = "No observer session" if age is None else self._offline_reason(place, session, age)
-            if session and not session["heartbeat"]:
+            reason = ("No observer session" if age is None else "The clock of this computer went back since the last "
+                      "observer heartbeat, so nothing dates it" if ahead else self._offline_reason(place, session, age))
+            if ahead or session and not session["heartbeat"]:
                 age = None  # an ended session has no last heartbeat to date
         elif not session["complete"]:
             state = "refreshing"
@@ -3847,8 +3850,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
     def verify_inherited(self, count=INHERITED_BATCH):
         """Has the next scan read some of the files taken from the record of an earlier process."""
         for _ in range(min(count, len(self.inherited))):
-            place, path = self.inherited.popleft()
-            self.local_files.touch(place, [path])
+            place, path = self.inherited[0]
+            self.local_files.touch(place, [path])  # first, so that the file is in one of the two at any moment
+            self.inherited.popleft()
 
     def _record_file(self, connection, place, name, file, source, checked):
         known = bridge_files.record(connection, place, name, file, source, digest(source), checked)
@@ -3971,8 +3975,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 "line_endings_only": sum("line_endings_only" in change for change in changes)}
 
     @batch_paths
-    def differing_files(self, place, most=math.inf):
-        """(inventory, changes). The changes are None when the index leaves more than `most` files to open."""
+    def differing_files(self, place, most=math.inf, *, prove=False):
+        """(inventory, changes). The changes are None when the index leaves more than `most` files to open. With prove,
+        a file is also opened when its size and time are all that says it is the recorded one: Windows tells no change
+        that keeps both, unless the folder watch heard every write since this bridge read the file."""
         changes, opened = [], 0
 
         def add(change, local, remote):
@@ -3987,7 +3993,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             based = set()
             seen = self.local_files.look([place])[place]
             known = self.known_files(connection, place)
-            doubtful = self.local_files.read_again()
+            if prove and os.name == "nt" and not self.local_files.watching:
+                known = {}
+            unheard = set(self.inherited) if prove else set()
+            doubtful = unheard.union(self.local_files.read_again())
             for row in connection.execute("""SELECT b.path,s.hash,b.source=s.source AS same FROM file_bases b
                     LEFT JOIN scripts s ON b.place=s.place AND b.path=s.path WHERE b.place=?""", (place,)).fetchall():
                 path = row["path"]
@@ -4034,6 +4043,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return inventory, changes
 
     @staticmethod
+    def writes_going(connection, place):
+        """{path: state} of the writes that left a file and were not yet observed in the place, which can hold their
+        text now or soon, whatever the file and the last inventory say."""
+        # Two searches, since with OR SQLite walks every write the index keeps.
+        return {row["path"]: row["state"] for row in connection.execute("""
+            SELECT path,state FROM operations WHERE state='applied' AND observed=0 AND +place=?1 UNION ALL
+            SELECT path,state FROM operations WHERE place=?1 AND state IN ('queued','delivered','uncertain')""", (place,))}
+
+    @staticmethod
     def _recorded(file, seen, source_hash):
         """Whether the record of a file proves that it holds this text without opening it."""
         return file is not None and file.hash == source_hash and file.settled and file.seen == seen
@@ -4062,6 +4080,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             sync = {row["path"]: (row["state"], row["detail"]) for row in connection.execute(
                 "SELECT path,state,detail FROM autosync WHERE place=?", (place,))}
             based = {row["path"] for row in connection.execute("SELECT path FROM file_bases WHERE place=?", (place,))}
+            going = self.writes_going(connection, place)
             known, doubtful = self.known_files(connection, place), self.local_files.read_again()
             told = os.name != "nt" or self.local_files.watching
             unread = [row["path"] for row in rows if not told or (place, row["path"]) in doubtful
@@ -4104,6 +4123,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     unsent = unsent or row["path"] not in based or state in ("blocked", "package")
                 listed.append({"path": row["path"], "sync": state, **({"detail": detail} if detail else {})})
         observed = {row["path"] for row in rows}
+        pending = [{"path": path, "state": going[path]} for path in sorted(observed & going.keys())]
         local_only = sorted(path for path in seen if path not in observed)
         categories = {category: {"groups": 0, "scripts": 0} for category in ("active_code", "storage", "other")}
         ambiguous = []
@@ -4120,8 +4140,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return {
             "place": place, "state": status.get("state"), "inventory": inventory,
             "in_sync": (status.get("state") == "ready" and not differing and not local_only and not missing_local
-                        and not unsent),
+                        and not unsent and not pending),
             "scripts": len(rows), "matching": matching,
+            **({"pending_writes": pending[:limit], "pending_writes_count": len(pending)} if pending else {}),
             "differing": differing[:limit], "differing_count": len(differing),
             "line_endings_only": line_endings[:limit], "line_endings_only_count": len(line_endings),
             "local_only": local_only[:limit], "local_only_count": len(local_only),
@@ -4135,6 +4156,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             "note": "Compared with the last observed place source; differing files that are waiting or pending are "
                     "still being sent (wait_synced), blocked ones need rebase or resume. Unbased files are never "
                     "sent until a rebase binds them, and local_only files are not in the place at all. "
+                    "pending_writes already left their files and can still reach the place, or did and were not "
+                    "observed there yet, whatever the files hold now. "
                     "line_endings_only files hold the code of the place with CRLF for LF, or the other way round.",
         }
 

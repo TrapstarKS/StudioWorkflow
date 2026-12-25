@@ -185,6 +185,11 @@ class InPlaceTests(FinishCase):
         result = self.finish(self.desk(whole=ahead), paths=None)
         self.assertEqual((result["ok"], result["verdict"], result["local_only"]), (False, "not_in_place", ["New.luau"]))
         self.assertNotIn("differing_count", result)
+        for state, verdict in (("delivered", "pending"), ("uncertain", "not_in_place")):
+            going = {**WHOLE, "in_sync": False, "pending_writes_count": 1, "pending_writes": [{"path": "A.luau", "state": state}]}
+            result = self.finish(self.desk(whole=going), paths=None)
+            self.assertEqual((result["ok"], result["verdict"], result["pending_writes"]),
+                             (False, verdict, going["pending_writes"]))
         for state, verdict in (("offline", "offline"), ("refreshing", "pending"), ("play", "pending")):
             for in_sync in (False, True):  # equal to what was last seen proves nothing of the place as it is now
                 report = {**WHOLE, "state": state, "in_sync": in_sync, "inventory": STALE}
