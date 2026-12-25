@@ -1,0 +1,148 @@
+"""A client drops a request after a minute. What takes longer goes on, and the answer says so."""
+
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from studioworkflow import config, edit_owner, mcp, mcp_jobs, observer_save, studio_lifecycle
+
+
+class CallLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / config.CONFIG_NAME).write_text(json.dumps(
+            {"version": 1, "port": 32123, "installation_id": "0123456789abcdef", "auto_sync": True,
+             "minimum_observer_protocol": 2, "places": {"main": {"place_id": 1}}}), encoding="utf-8")
+        self.game = mcp.Game(self.root)
+        self.game.state.mkdir()
+        self.addCleanup(self.game.close)
+        self.enterContext(mock.patch.object(mcp, "CALLS", mcp.Calls()))
+        self.enterContext(mock.patch.object(mcp_jobs, "_JOBS", {}))
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+
+    def ask(self, name, request_id=1, **arguments):
+        """The reply as a client reads it, through the request loop."""
+        replies = []
+        mcp.respond(self.game, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}}, replies.append)
+        return replies[0]["result"] if replies else None
+
+    def value(self, reply):
+        return json.loads(reply["content"][0]["text"])
+
+    def test_an_open_that_ends_in_time_answers_as_it_always_did(self):
+        opened = {"observer": {"stopped": False}, "studio": {"state": "ready"}, "note": "Check status"}
+        with mock.patch.object(mcp, "studio_locked", return_value=opened) as locked:
+            self.assertEqual(self.value(self.ask("studio", action="open")), opened)
+            self.assertEqual(mcp.tool_studio(self.game, {"action": "open"}), opened)
+        self.assertEqual(locked.call_count, 2)
+        self.assertEqual(mcp_jobs._JOBS, {})
+
+    def test_a_refusal_keeps_its_text_and_code(self):
+        refused = edit_owner.refusal(edit_owner.View("recovering", why="session_mismatch"), mcp.ToolError)
+        with mock.patch.object(mcp, "studio_locked", side_effect=refused):
+            reply = self.ask("studio", action="close")
+            with self.assertRaises(mcp.ToolError):
+                mcp.tool_studio(self.game, {"action": "close"})
+        self.assertTrue(reply["isError"])
+        self.assertEqual(reply["content"][0]["text"], f"ToolError: {refused}")
+        self.assertEqual((reply["_meta"]["code"], reply["_meta"]["action"]),
+                         ("session_mismatch", edit_owner.REASONS["session_mismatch"][1]))
+        self.assertEqual(mcp_jobs._JOBS, {})
+
+    def test_an_open_or_close_that_takes_longer_hands_over_a_job(self):
+        def slow(game, a):
+            self.assertIsNot(game, self.game)
+            self.assertTrue(studio_lifecycle.status(self.game, "main")["active"])
+            mcp_jobs.callback()({"phase": "loading"})
+            self.gate.wait(30)
+            return {"state": "ready"}
+        with (mock.patch.object(mcp, "CALL_SECONDS", 0.2), mock.patch.object(mcp, "studio_locked", side_effect=slow) as locked):
+            first = self.value(self.ask("studio", action="open"))
+            self.assertEqual((first["state"], first["phase"]), ("running", "loading"))
+            self.assertIn("goes on by itself", first["note"])
+            again = self.ask("studio", 2, action="open")
+            self.assertTrue(again["isError"])
+            self.assertEqual(again["_meta"]["code"], "studio_busy")
+            self.assertIn(first["job_id"], again["_meta"]["action"])
+            self.gate.set()
+            done = self.value(self.ask("studio", 3, action="wait", job_id=first["job_id"], wait=30))
+        self.assertEqual((done["state"], done["result"]), ("finished", {"state": "ready"}))
+        locked.assert_called_once()
+
+    def test_a_job_that_was_handed_over_keeps_the_code_of_its_refusal(self):
+        def slow(game, a):
+            self.gate.wait(30)
+            raise edit_owner.refusal(None, mcp.ToolError, code="workspace_changed")
+        with mock.patch.object(mcp, "CALL_SECONDS", 0), mock.patch.object(mcp, "studio_locked", side_effect=slow):
+            job = self.value(self.ask("studio", action="close"))["job_id"]
+            self.gate.set()
+            result = self.value(self.ask("studio", 2, action="wait", job_id=job, wait=30))["result"]
+        self.assertEqual((result["ok"], result["code"], result["state"]), (False, "workspace_changed", "unconfirmed"))
+        self.assertEqual(result["action"], edit_owner.REASONS["workspace_changed"][1])
+
+    def test_a_cancelled_open_never_launches_studio(self):
+        started, seen = threading.Event(), []
+
+        def before_launch(game, a):
+            started.set()
+            self.gate.wait(30)
+            seen.append(mcp.CALLS.gave_up())
+            return {}
+        with mock.patch.object(mcp, "studio_locked", side_effect=before_launch):
+            answered = threading.Thread(target=lambda: seen.append(self.ask("studio", 7, action="open")))
+            answered.start()
+            self.assertTrue(started.wait(30))
+            mcp.CALLS.cancel(7)
+            answered.join(30)
+            self.gate.set()
+            mcp_jobs.drain(30)
+        self.assertEqual(seen, [None, True])
+
+    def test_the_server_waits_for_a_job_before_it_ends(self):
+        with mock.patch.object(mcp, "studio_locked", side_effect=lambda game, a: self.gate.wait(30) and {"state": "closed"}):
+            handle = mcp.tool_studio(self.game, {"action": "close", "background": True})
+            threading.Timer(0.05, self.gate.set).start()
+            mcp_jobs.drain(30)
+        self.assertEqual(mcp_jobs._JOBS[handle["job_id"]].result, {"state": "closed"})
+
+    def test_a_wait_for_saved_files_ends_before_the_client_gives_up(self):
+        waits = []
+
+        def pending(game, a, place, paths):
+            waits.append(a["timeout"])
+            return [{"path": path, "state": "pending", "note": "Not confirmed"} for path in paths], 0.0, None
+        with mock.patch.object(mcp, "wait_synced", side_effect=pending):
+            for asked in ({}, {"timeout": 300}, {"timeout": 20}):
+                self.ask("wait_synced", paths=["A.luau"], **asked)
+            self.assertEqual(waits, [50, 50, 20])
+            mcp.tool_wait_synced(self.game, {"paths": ["A.luau"], "timeout": 300})  # the command line has no such client
+            mcp.wait_for_change(self.game, {"paths": ["A.luau"], "timeout": 120})
+            self.assertEqual(waits[3:], [300, 120])
+            with mock.patch.object(mcp, "CALL_SECONDS", 0):
+                cut = self.value(self.ask("wait_synced", paths=["A.luau"], timeout=300))
+        self.assertIn("goes on by itself", cut["continues"])
+        self.assertFalse(cut["all_synced"])
+
+    def test_a_connect_never_waits_past_the_limit_and_says_that_the_join_goes_on(self):
+        process = mock.Mock(**{"poll.return_value": None})
+        (self.game.state / "tc-main.observer.lock").touch()
+        with (mock.patch.object(mcp, "CALL_SECONDS", 0.3), mock.patch.object(mcp, "spawn", return_value=process) as spawn,
+              mock.patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
+              mock.patch.object(mcp, "hold_lease", return_value=1),
+              mock.patch.object(observer_save, "_held", return_value=False),
+              mock.patch("studioworkflow.studio.studio_pids", return_value=[]),
+              mock.patch.object(self.game, "ensure_bridge", return_value=False)):
+            result = self.value(self.ask("connect", rebuild=False, timeout=3600))
+        spawn.assert_called_once()
+        self.assertFalse(result["connected"])
+        self.assertLess(result["waited_seconds"], 30)
+        self.assertIn("goes on by itself", result["note"])
+
+
+if __name__ == "__main__":
+    unittest.main()

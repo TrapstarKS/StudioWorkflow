@@ -21,6 +21,7 @@ if __name__ == "__main__":
 import atexit
 import collections
 import contextlib
+import copy
 import functools
 import http.client
 import importlib
@@ -71,7 +72,7 @@ class NotLive(ToolError):
     def __init__(self, detail):
         self.detail = detail
         super().__init__(f"The Team Create observer is not live for this place ({detail}). Use connect when authorized "
-                         "and the place is closed. While Studio has it open, leave Play running "
+                         "and the place is closed. While Studio has it open, leave that session alone "
                          "(take_over would disconnect the user's Studio). For separate work without connect use rbxl_query file=, "
                          'play_test file= or source="saved".')
 
@@ -1436,8 +1437,15 @@ def observer_outdated(status):
     return None
 
 
-# Kept under the one-minute client timeout. The observer keeps joining after we stop waiting.
+# Clients drop a request after a minute and its answer is lost. What a call waits for goes on after it.
+CALL_SECONDS = 50
 CONNECT_SECONDS = 45
+STUDIO_DRAIN_SECONDS = 360  # a close can wait 300 s for the autosave
+
+
+def call_seconds(seconds):
+    """A call made outside the request loop, as the command line does, has no such client."""
+    return seconds if CALLS.current() is None else min(seconds, CALL_SECONDS)
 
 
 def observer_stamp(path):
@@ -1508,6 +1516,7 @@ def connect_locked(game, a):
     timeout = a.get("timeout", CONNECT_SECONDS)
     if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
         raise ToolError("Choose a finite, nonnegative join timeout.")
+    timeout = call_seconds(timeout)
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
@@ -1597,7 +1606,7 @@ def connect_locked(game, a):
         process = spawn(command, log)
     started = time.monotonic()
     # Time spent building comes out of the wait (down to 20 s) so the whole call fits the client timeout.
-    deadline = started + max(min(timeout, 20.0), timeout - (started - began))
+    deadline = min(started + max(min(timeout, 20.0), timeout - (started - began)), began + call_seconds(math.inf))
     delays = backoff(1.0)
     status = {}
     while time.monotonic() < deadline:
@@ -1696,6 +1705,17 @@ def tool_studio(game, a):
                     raise ToolError("Workspace changed before Studio operation. Check status.")
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
+    call = CALLS.current()
+    if action in ("open", "close") and call is not None and isinstance(game, Game):
+        if CALLS.gave_up():
+            raise ToolError("Studio request cancelled")
+        game.close()
+        own = copy.copy(game)  # after a hand-over other calls go on with `game`
+
+        def answered():
+            with CALLS.lent(call), contextlib.closing(own), studio_operation(own, place, action):
+                return studio_locked(own, a)
+        return mcp_jobs.answer(game.root, place, action, answered, CALL_SECONDS, CALLS)
     if action in ("open", "save", "close"):
         with studio_operation(game, place, action):
             return studio_locked(game, a)
@@ -2124,6 +2144,8 @@ def offline_wait_seconds(a):
 
 def tool_wait_synced(game, a, *, owns_files=False):
     offline_wait_seconds(a)
+    asked = 60.0 if a.get("timeout") is None else float(a["timeout"])
+    a = {**a, "timeout": asked if owns_files else call_seconds(asked)}
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
@@ -2148,7 +2170,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
             syntax = game.cli(*arguments)
         except (ToolError, RuntimeError, ValueError, OSError) as error:  # optional, must not block the sync wait
             syntax = {"ok": None, "error": str(error)}
+    began = time.monotonic()
     results, waited, inventory = wait_synced(game, a, place, paths)
+    cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"]
     if many is None:
         result = results[0]
         if inventory is not None:
@@ -2181,6 +2205,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
                         del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
+    if cut and any(item["state"] == "pending" for item in results):
+        result["continues"] = (f"One call waits at most {CALL_SECONDS} s. The sync goes on by itself: call wait_synced "
+                               "again with the same paths.")
     if syntax is not None:
         result["syntax"] = {key: syntax[key] for key in ("ok", "errors", "error") if key in syntax}
         if syntax.get("ok") is False:
@@ -4949,7 +4976,8 @@ TOOLS = {
                 "background: rebuilding=true in the answer means call connect again in about a minute.",
                 {**PLACE, "read_only": B,
                  "take_over": {**B, "description": "Compatibility field. Only false is accepted."},
-                 "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45)"},
+                 "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
+                             f"{CALL_SECONDS})"},
                  "rebuild": {**B, "description": "false joins with the stale binary instead of rebuilding it"}}),
     "disconnect": (tool_disconnect, "Release this session's use of the Team Create observer. The observer is shared: it "
                    "only stops when no other session that connected still uses it (force=true stops it for everyone; "
@@ -4985,8 +5013,9 @@ TOOLS = {
                "of a file: instance_edits_from_this_server names an instance edit that no saved version is shown "
                "to hold, and paths prove script files. close saves the same way first when it has to. Without a "
                "save tool it does not close a place with no script edit on record, and on Windows it can wait up "
-               "to 300 s for the autosave of a pending one. For open or close use background=true for progress. "
-               "Poll action=wait with the returned job_id and the same place. wait is 0 to 50 seconds.",
+               "to 300 s for the autosave of a pending one. An open or close that takes more than "
+               f"{CALL_SECONDS} s goes on and answers state=running with a job_id; background=true answers so at once. "
+               "Poll action=wait with that job_id and the same place. wait is 0 to 50 seconds.",
                {**PLACE, "action": {**S, "enum": ["open", "save", "saved", "close", "wait"]}, "notes": S,
                 "background": {**B, "description": "open/close in background, then action=wait with job_id"},
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
@@ -5069,7 +5098,8 @@ TOOLS = {
                     "(state, age_seconds) comes with every dated answer.",
                     {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                 "description": "several saved files, waited together"},
-                     "timeout": {**N, "description": "seconds to wait for the confirmation (default 60)"},
+                     "timeout": {**N, "description": "seconds to wait for the confirmation (default and most per call: "
+                                 f"{CALL_SECONDS})"},
                      "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0,
                                       "description": "seconds an offline sync may last before the call answers offline, "
                                                      "within timeout (default 0: at once). Not used when the sync "
@@ -5596,6 +5626,19 @@ class Calls:
     def _call(self):
         return getattr(self.local, "call", None)
 
+    def current(self):
+        """The request this thread answers, or None outside the request loop."""
+        return self._call()
+
+    @contextlib.contextmanager
+    def lent(self, call):
+        """Another thread works for this call: a cancellation reaches it for as long as the call is open."""
+        self.local.call = call
+        try:
+            yield
+        finally:
+            self.local.call = None
+
     def plan(self):
         """The mcp_lanes.Plan that this thread's call was admitted with, or None."""
         return getattr(getattr(self._call(), "turn", None), "plan", None)
@@ -5842,6 +5885,7 @@ def serve(root: Path | None):
     threading.Thread(target=warm_up, name="tool modules", daemon=True).start()
     try:
         answer_requests(game, inbox, send)
+        mcp_jobs.drain(STUDIO_DRAIN_SECONDS)
     finally:
         cancel_plays()
         rbxl.close_server()
