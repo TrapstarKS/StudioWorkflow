@@ -15,12 +15,13 @@ def reason(text):
     if not isinstance(text, str):
         return ""
     lines = [" ".join(line.split()) for line in _ORIGIN.sub("", text).splitlines()]
+    lines = ["".join(filter(str.isprintable, line)) for line in lines]
     said = "\n".join("[redacted]" if _PRIVATE_FIELD.search(line) else line for line in lines if line)
-    said = "".join(char for char in said if char == "\n" or char.isprintable())
     return said if len(said) <= LIMIT else said[:LIMIT].rstrip() + "..."
 
 
-_NO_ANSWER = re.compile(r"timed? ?out|(connection|studio|session)[^.]{0,40}(closed|lost|disconnected)|before a response", re.I)
+_NO_ANSWER = re.compile(r"timed? ?out|(connection|studio|session)[^.]{0,40}(closed|lost|disconnected)|before a response|"
+                        r"(did not|didn't|not) respon|no response", re.I)
 READS = ("list_roblox_studios", "get_studio_state", "get_console_output", "search_game_tree", "inspect_instance", "script_read",
          "script_search", "script_grep", "screen_capture")
 
@@ -34,14 +35,22 @@ def protocol_error(name, message):
 def refusal(name, text):
     """(message, details) of a tool that answered with an error. Saving and closing keep to the dialogs: their
     result comes from the saved version."""
-    said = "" if name in ("save_place", "close_place") else reason(text)
+    said = reason(text)
+    unanswered = isinstance(text, str) and _NO_ANSWER.search(" ".join(text.split()))  # said can be cut or redacted
+    if name in ("save_place", "close_place"):
+        if unanswered:
+            return f"Studio did not answer {name}, which may have been done. {_DIALOGS}", None
+        said = ""
     if not said:
         return f"Studio rejected the request. {_DIALOGS}", None
     if name == "execute_luau" and _ORIGIN.search(text):  # a call that Studio turned away before it ran has no frame
         return (f"The code failed in Studio: {said}\nWhat it did before the error stays done.",
                 {"code": "studio_script_error",
                  "action": "Read back what the code may have changed, correct it and send the corrected code once."})
-    if _NO_ANSWER.search(said) and name not in READS:
+    if unanswered and name in READS:
+        return (f"Studio did not answer {name}: {said}\nIt only reads, so nothing was changed.",
+                {"code": "studio_no_answer", "action": "Check that the Studio window responds, then ask again."})
+    if unanswered:
         return (f"Studio did not answer {name} in time: {said}\nIt may have been done.",
                 {"code": "delivery_unknown", "action": "Read back what it changes in Studio. Do not repeat it before that."})
     first = "Read back what it may have changed before sending it again. " if name in EDITS else ""

@@ -242,8 +242,8 @@ def session_fields(source):
 
 _IDENTITY = {"id", "studioid", "studioinstanceid", "name", "placeid", "pid", "universeid", "experienceid",
              "file", "filepath", "persistedtocloud"}
-_PRIVATE_FIELD = re.compile(r"roblosecurity|bearer\s|(?:authorization|cookie|api[-_ ]?key|password|secret|token)\s*[:=]",
-                            re.I)
+_PRIVATE_FIELD = re.compile(r"roblosecurity|_\|WARNING:|bearer\s|"
+                            r"(?:authorization|cookie|api[-_ ]?key|password|secret|token)[\"']?\s*[:=]", re.I)
 _DISPLAY_LINE = re.compile(
     r"(?:[-*]\s*)?(?:"
     r"(?:Current )?(?:Studio )?Mode\s*:\s*(?:Play|Edit|Run|Running|Paused|Stopped)(?: \((?:Client|Server|paused)\))?"
