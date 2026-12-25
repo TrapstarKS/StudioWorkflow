@@ -24,6 +24,7 @@ NEXT = {
     "offline": "status says what is connected and what to call. Do not report the files as delivered.",
     "not_in_place": "Settle each file by its state, then call finish again. Do not report them as delivered.",
 }
+ON_ITS_WAY = "A write that was already sent has no answer yet and can still change the place. Call finish again."
 CHANGED = "A file changed while it was being checked. Call finish again."
 NEVER_AGAIN = "Do not save again. "
 SETTLE = NEVER_AGAIN + "studio action=resolve_save settles it: it reads the saved versions and saves nothing."
@@ -116,16 +117,29 @@ def in_place(core, game, place, paths, deadline, offline_wait):
             return {**base, **unchecked, **undelivered(left, len(rows), answer)}
     if whole:
         phase("comparing_place")
+        status = quiet(core, game, place)  # before the comparison: a write that lands after it would go unseen
         compared = game.cli("verify", "--place", place, "--limit", LISTED)
     if before != stamps(core, files, watched):
         return {**base, "verdict": "pending", "next": CHANGED}
     if whole:
         if compared.get("in_sync") is not True or (compared.get("inventory") or {}).get("state") != "current":
-            return {**base, **unchecked, **different(compared)}
+            return {**base, **unchecked, **different(compared, core.mcp_bridge.in_play(status))}
+        if status.get("sync_pending"):  # every text is equal now, and a write that already left can still change the place
+            return {**base, **unchecked, "verdict": "pending", "next": ON_ITS_WAY}
     return {"ok": True, "verdict": "in_place", "place": place, "checked": compared["matching"] if whole else len(paths),
             **unchecked, "delivered": paths, "checked_files": ((files,), before, watched),
             "next": ("The place holds these files, but nothing compiled them: syntax_note says why." if unchecked else
                      "Nothing else to check: the place holds these files. No saved version was compared.")}
+
+
+def quiet(core, game, place):
+    """The status of the place once no write is on its way, or as it is after the time the bridge takes to close its rows."""
+    until = time.monotonic() + SYNC_SETTLES
+    while True:
+        status = game.cli("status", "--place", place).get(place) or {}
+        if not status.get("sync_pending") or status.get("state") != "ready" or time.monotonic() >= until or core.CALLS.gave_up():
+            return status
+        time.sleep(0.1)
 
 
 def compiled(core, game, place, paths):
@@ -152,13 +166,15 @@ def undelivered(rows, total, answer):
             "next": next((row["next"] for row in kept if "next" in row), NEXT[kind])}
 
 
-def different(compared):
+def different(compared, playing):
     counts = {key: compared[key] for key in ("differing_count", "local_only_count", "missing_local_count") if compared.get(key)}
     lists = {key: compared[key] for key in ("differing", "local_only", "missing_local") if compared.get(key)}
     observed = compared.get("state") == "ready" and (compared.get("inventory") or {}).get("state") == "current"
-    kind = {"play": "play", "refreshing": "pending"}.get(compared.get("state"), "not_in_place" if observed else "offline")
-    return {"verdict": "pending" if kind == "play" else kind, "in_place": compared.get("matching"), **counts, **lists,
-            "next": NEXT[kind]}
+    kind = "play" if playing or compared.get("state") == "play" else (
+        "pending" if compared.get("state") == "refreshing" else "not_in_place" if observed else "offline")
+    # What matched the last text seen says nothing of a place that nobody observes now.
+    return {"verdict": "pending" if kind == "play" else kind, **({"in_place": compared.get("matching")} if observed else {}),
+            **counts, **lists, "next": NEXT[kind]}
 
 
 def receipt_confirmed(receipt, place):

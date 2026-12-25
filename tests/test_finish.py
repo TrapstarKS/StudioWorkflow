@@ -316,6 +316,37 @@ class RealBridgeTests(live.LiveCase):
         left = self.finish(paths=[self.path], timeout=0)
         self.assertEqual((left["ok"], left["verdict"], left["files"][0]["path"]), (False, "pending", self.path))
 
+    def sent(self, text):
+        self.local(text)
+        deadline = time.monotonic() + 20
+        while not (jobs := self.post("/heartbeat")["operations"]) and time.monotonic() < deadline:
+            self.ws.auto_sync()
+            time.sleep(0.05)
+        return jobs[0]
+
+    def test_an_edit_taken_back_while_it_travels_is_not_in_place(self):
+        self.local("return 1\n")
+        job = self.sent("return 2\n")
+        self.local("return 1\n")  # equal to the place, which is about to receive the other text
+        with mock.patch.object(finish, "SYNC_SETTLES", 0.2):
+            for arguments in ({"paths": [self.path], "timeout": 0}, {}, {"save": True, "confirm": True}):
+                result = self.finish(**arguments)
+                self.assertEqual((result["ok"], result["verdict"]), (False, "pending"), arguments)
+            self.assertEqual(result["save"], "not_asked")
+        self.confirm(job)
+        self.assertEqual(self.ws.verify("main")["differing_count"], 1)
+
+    def test_without_paths_a_place_nobody_observes_says_so_and_counts_no_file(self):
+        self.local("return 1\n")
+        self.post("/heartbeat", mode="Play", epoch=3)
+        result = self.finish()
+        self.assertEqual((result["ok"], result["verdict"], result["next"]), (False, "pending", finish.NEXT["play"]))
+        self.assertNotIn("in_place", result)
+        self.post("/disconnect", mode="Play", epoch=3)
+        result = self.finish()
+        self.assertEqual((result["ok"], result["verdict"], result["next"]), (False, "offline", finish.NEXT["offline"]))
+        self.assertNotIn("in_place", result)
+
 
 class OrderTests(unittest.TestCase):
     def plan(self, name, **arguments):
