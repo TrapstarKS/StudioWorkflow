@@ -53,10 +53,17 @@ def stage(label):
         print(f"{label} elapsed {monotonic() - start:.2f}s", flush=True)
 
 
+# sccache puts every CARGO_* variable in the key of each Rust object. These change none, so a shell that sets one more
+# would compile the whole engine again. The network ones may be needed to fetch it, and go in the command.
+NETWORK = {"CARGO_NET_GIT_FETCH_WITH_CLI": "net.git-fetch-with-cli", "CARGO_NET_OFFLINE": "net.offline"}
+
+
 def cargo_build(cargo, options, env, folder, log=None):
     """Cargo's messages. One command builds everything a profile needs: an antivirus may delete a build script that
     just ran, and the next command would then compile again all that depends on it."""
-    command = [cargo, "build", *map(str, options), "--message-format=json-render-diagnostics"]
+    settings = [part for name, key in NETWORK.items() if env.get(name) for part in ("--config", f"{key}={env[name]}")]
+    env = {name: value for name, value in env.items() if name not in NETWORK and not name.startswith("CARGO_TERM_")}
+    command = [cargo, "build", *settings, *map(str, options), "--message-format=json-render-diagnostics"]
     if log:
         log.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
         log.flush()
