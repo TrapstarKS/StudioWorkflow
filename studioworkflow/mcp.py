@@ -1626,6 +1626,9 @@ def connect_locked(game, a):
                     "waited_seconds": round(time.monotonic() - started, 1), "users": hold_lease(game, place),
                     **rebuild}
         code = process.poll()
+        if code == detached.UNKNOWN:  # its own record can still name it
+            ended = game.observer_status(place)
+            code = ended.get("exit_code", code) if ended.get("pid") == process.pid else code
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
             hint = {4: "Roblox Studio may have this place or another place in its universe open. Next: "

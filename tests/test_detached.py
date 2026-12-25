@@ -54,7 +54,9 @@ def below(root):
 
 class DetachedTest(unittest.TestCase):
     def setUp(self):
-        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # Windows can take a moment to let go of the log of a process that ended.
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.folder = Path(self.enterContext(folder)).resolve()
         self.shell = self.process([REAL, "-c", SLEEP])
 
     def process(self, command, **options):
@@ -126,6 +128,27 @@ class DetachedTest(unittest.TestCase):
         self.assertEqual(service.returncode, 4 if os.name == "nt" else detached.UNKNOWN)
         self.assertEqual(path.read_text(encoding="utf-8").split("\n")[:2],
                          [f"{self.folder} a=b \u00e9 True", "problem"])
+
+    def test_a_service_handed_over_has_no_parent_left(self):
+        path = self.folder / "service.log"
+        code = "import time; print('up', flush=True); time.sleep(60)"
+        with path.open("ab") as log:
+            service = detached._below_init([REAL, "-c", code], log, self.folder, None)
+        self.addCleanup(self.end, service.pid)
+        parent = parents()[service.pid]
+        self.assertNotIn(service.pid, below(os.getpid()))
+        if os.name == "nt":  # elsewhere it is init or the session manager
+            self.assertTrue(self.gone(parent))
+        deadline = time.monotonic() + 10
+        while not path.read_bytes().endswith(b"\n") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(path.read_text().strip(), "up")
+        self.assertIsNone(service.poll())
+        self.end(service.pid)
+        self.assertTrue(self.gone(service.pid))
+        self.assertEqual((service.poll(), service.returncode), (detached.UNKNOWN,) * 2)
+        with self.assertRaises(FileNotFoundError):
+            detached._below_init([str(self.folder / "missing")], subprocess.DEVNULL, None, None)
 
     def test_a_program_that_is_missing_raises(self):
         with patch.object(detached, "_shell_pid", return_value=self.shell.pid, create=True), \

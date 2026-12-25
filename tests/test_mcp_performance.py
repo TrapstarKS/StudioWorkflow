@@ -544,6 +544,12 @@ class PollingTests(unittest.TestCase):
             process.poll.return_value = 5
             with self.assertRaisesRegex(mcp.ToolError, r'code 5\. An open Studio could not be identified.*source="saved"'):
                 mcp.tool_connect(self.game, {"place": "lobby"})
+            for pid, code in ((1234, 5), (99, "unknown")):
+                process.pid, process.poll.return_value = 1234, "unknown"
+                looks = iter([{"state": "not-started"}])
+                self.game.observer_status = lambda place: next(looks, {"state": "exited", "pid": pid, "exit_code": 5})
+                with self.subTest(pid=pid), self.assertRaisesRegex(mcp.ToolError, f"exited with code {code}"):
+                    mcp.tool_connect(self.game, {"place": "lobby"})
 
 
 if __name__ == "__main__":
