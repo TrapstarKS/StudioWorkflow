@@ -122,10 +122,15 @@ class ResolveTests(base.ObserverCase):
                 result = self.resolve()
                 self.assertEqual(result.get("code", result["state"]), expected)
 
-    def test_after_a_restart_of_the_computer_the_request_keeps_its_time(self):
-        with patch.object(studio_lifecycle, "clock", return_value=self.asked + 300), \
-                patch.object(studio_lifecycle, "uptime", return_value=0.0):
-            self.assertEqual(self.resolve()["state"], "saved")
+    def test_after_a_restart_only_a_version_well_apart_from_the_request_is_proof(self):
+        for at, expected in ((3, "version_time_uncertain"), (-3, "version_time_uncertain"), (70, "saved"), (-70, "not_saved")):
+            with self.subTest(at=at), patch.object(studio_lifecycle._Operation, "settle"), \
+                    patch.object(studio_lifecycle, "clock", return_value=self.asked + 300), \
+                    patch.object(observer_save.time, "time", return_value=self.asked + 400), \
+                    patch.object(studio_lifecycle, "uptime", return_value=0.0):
+                self.versions[18] = (self.asked + at, self.old)
+                result = self.resolve()
+                self.assertEqual(result.get("code", result["state"]), expected)
 
     def test_a_recent_request_may_still_land_but_a_version_of_it_is_proof_at_once(self):
         with patch.object(observer_save, "_LANDED_SECONDS", 180):
