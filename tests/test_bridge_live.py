@@ -275,7 +275,8 @@ class Wait(LiveCase):
                     VALUES('one','main',?,?,'x','return 5\n','half',?,?,?)""", (session, other, state, time.time(), not count))
                 connection.commit()
                 said = self.ws._other_files("main", {self.path})
-                self.assertEqual(said, {"count": count, "files": [{"path": other, "state": "pending"}] * count})
+                left = "uncertain" if state == "uncertain" else "pending"  # that one is never sent again by itself
+                self.assertEqual(said, {"count": count, "files": [{"path": other, "state": left}] * count})
                 self.assertEqual(self.ws._other_files("main", {other}) is None, bool(count))
                 checked = self.ws.verify("main")
                 self.assertEqual((checked["in_sync"], checked["differing_count"], checked.get("pending_writes", [])),
@@ -299,6 +300,75 @@ class Wait(LiveCase):
 
         with patch.object(self.ws, "differing_files", side_effect=arrives):
             self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1)
+
+    def test_equal_text_that_still_needs_a_decision_is_left(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        self.ws.checkout("main", other)
+        replaced = self.record("return 5\n", other)
+        replaced["metadata"] = {"instance_id": "another"}
+        self.post("/changes", scripts=[replaced])
+        for state in ("waiting", "blocked"):  # before and after a scan noted it
+            with self.subTest(state=state):
+                self.assertEqual(self.ws._other_files("main", {self.path}),
+                                 {"count": 1, "files": [{"path": other, "state": state}]})
+                self.assertIs(self.ask(other, flush=False)["files"][0]["confirmed"], False)
+                self.ws.auto_sync()
+        self.assertEqual(self.ws.status("main", compact=True)["main"]["sync_issue_count"], 1)
+        with patch.object(bridge_live, "OTHERS_OPENED", 0):
+            self.assertIsNone(self.ws._other_files("main", {self.path}))
+        self.ws.rebase("main", other, keep="studio")
+        self.ws.auto_sync()
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+        with self.ws.connect() as connection:  # an edit stored while closed that met another one
+            connection.execute("INSERT INTO deferred_edits VALUES('main',?,'a','b',0,'conflict','Rebase it',NULL)", (other,))
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 1, "files": [{"path": other, "state": "blocked"}]})
+
+    def test_a_write_of_a_script_that_is_gone_leaves_nothing(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        bridge.atomic_write(self.ws.work_file("main", other), "return 6\n")
+        self.ws.queue_apply("main", other)
+        self.post("/heartbeat")
+        self.post("/disconnect")
+        self.session = "plugin-b"
+        self.open()  # a teammate removed the script, and the answer about the write never came
+        self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1, "the file is still here")
+        self.ws.work_file("main", other).unlink()
+        self.assertEqual(self.ws.rebase("main", other)["action"], "forgotten")
+        self.assertEqual(self.ws.writes_going(self.enterContext(self.ws.connect()), "main"), {other: "uncertain"})
+        self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+        self.assertIs(self.ws.verify("main")["in_sync"], True)
+
+    def test_a_conflict_settled_in_the_file_leaves_nothing_behind(self):
+        other = "ReplicatedStorage/Other.luau"
+        self.open(self.record(), self.record("return 5\n", other))
+        self.ws.archive_local_changes({})
+        self.ws.config["sync_debounce_seconds"] = 0
+        for held in (False, True):
+            with self.subTest(held=held):
+                if held:
+                    self.ws.checkout("main", other)
+                theirs = f"return 'theirs {held}'\n"
+                bridge.atomic_write(self.ws.work_file("main", other), "return 'mine'\n")
+                self.post("/changes", scripts=[self.record(theirs, other)])
+                self.ws.auto_sync()
+                self.assertEqual(self.ws._other_files("main", {self.path})["count"], 1)
+                bridge.atomic_write(self.ws.work_file("main", other), theirs)
+                self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []}, "before any scan")
+                self.ws.auto_sync()
+                self.assertEqual(self.ws._other_files("main", {self.path}), {"count": 0, "files": []})
+                self.assertEqual((self.ws.changes("main")["changes"], self.info()["sync_issues"]), ([], []))
+                bridge.atomic_write(self.ws.work_file("main", other), "return 'theirs and mine'\n")
+                self.ws.auto_sync()
+                self.ws.auto_sync()
+                jobs = self.post("/heartbeat")["operations"]
+                self.assertEqual([job["source"] for job in jobs], [] if held else ["return 'theirs and mine'\n"])
+                for job in jobs:
+                    self.post("/changes", scripts=[self.record(job["source"], other)])
+                    self.post("/operation/result", id=job["id"], outcome="applied")
 
     def test_a_wait_that_ends_well_says_what_else_is_left(self):
         other, new, gone = (f"ReplicatedStorage/{name}.luau" for name in ("Other", "New", "Gone"))

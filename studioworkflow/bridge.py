@@ -155,6 +155,7 @@ MISSING_SCRIPT = ("Script missing or unbased. For a file that has no script in t
                   "and paths (CLI: call apply). For an unbased file use rebase")
 UNSAVED_EDIT = ("Studio took this edit and was closed without saving the place, which now has an older text. The file keeps "
                 "the edit: apply sends it again, and rebase with keep=studio takes the text of the place")
+HELD_FIRST = "Checkout took this file before it was sent"
 
 
 def _span(seconds):
@@ -1000,10 +1001,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         metadata = json.loads(record["metadata"]) if record else {}
         if (not record or row["session"] != current["session"] or metadata.get("ambiguous")
                 or metadata.get("instance_id") != row["instance_id"] or record["source"] != row["baseline"]
-                or (record["held"] and record["held"] > row["created"])
                 # A duplicate-name identity is verified again after every epoch.
                 or ("~g" in row["path"] and row["epoch"] != current["epoch"])):
             return "The script changed before this edit was sent"
+        if record["held"] and record["held"] > row["created"]:
+            return HELD_FIRST
         blocked = self.package_delivery_block(row["place"], metadata)
         if blocked:
             return blocked
@@ -2919,10 +2921,30 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             record = connection.execute("SELECT hash FROM scripts WHERE place=? AND path=?", (place, path)).fetchone()
             if not record:
                 raise ValueError("Script not found")
-            if connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time())).rowcount:
-                self._withdraw(connection, place, path, "Checkout took this file before it was sent")
+            stored = connection.execute("SELECT 1 FROM deferred_edits WHERE place=? AND path=?", (place, path)).fetchone()
+            # What waits in the queue of a file held already was sent on purpose. It leaves, unless it is stored and can wait.
+            if self._hold(connection, place, path) or stored:
+                self._withdraw(connection, place, path, HELD_FIRST)
         return {"file": str(self.work_file(place, path)), "studio_hash": record["hash"],
                 "held": True, "note": "Automatic refresh preserves this file until apply or release"}
+
+    @staticmethod
+    def _held_since(connection, place, path):
+        """When the hold of this file was last taken, or 0."""
+        row = connection.execute("SELECT created FROM leases WHERE place=? AND path=?", (place, path)).fetchone()
+        return row["created"] if row else 0
+
+    def _hold(self, connection, place, path):
+        """True when nothing held the file yet. An edit ends the hold that it was applied under. Every hold is newer
+        than all edits so far, also within one tick of the clock or after it went back, so none of them ends this one."""
+        newest = connection.execute("""SELECT max(created) FROM (
+            SELECT created FROM operations WHERE place=?1 AND path=?2
+                AND state IN ('queued','delivered','uncertain','applied','expired')
+            UNION ALL SELECT created FROM deferred_edits WHERE place=?1 AND path=?2)""", (place, path)).fetchone()[0] or 0
+        first = not self._held_since(connection, place, path)
+        connection.execute("INSERT OR REPLACE INTO leases VALUES(?,?,?)",
+                           (place, path, max(time.time(), math.nextafter(newest, math.inf))))
+        return first
 
     def release(self, place, path):
         path = safe_relative(path)
@@ -2964,7 +2986,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 # Both versions stay in history; export-version recovers the discarded one.
                 content = local if keep == "local" else remote["source"]
                 if keep == "local":
-                    connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place, path, time.time()))
+                    self._hold(connection, place, path)
                 if content != local:
                     atomic_write(self.work_file(place, path), content, 0o644)
                 self.set_file_base(connection, place, path, remote["source"], session["session"],
@@ -2973,7 +2995,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 for table in ("autosync", "deferred_edits"):
                     connection.execute(f"DELETE FROM {table} WHERE place=? AND path=?", (place, path))
                 discarded = remote["source"] if keep == "local" else local
-                result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)), "held": keep == "local",
+                result = {"action": f"kept_{keep}", "file": str(self.work_file(place, path)),
+                          "held": self._held_since(connection, place, path) > 0,
                           "discarded_sha256": None if discarded is None else digest(discarded)}
                 if keep == "local":
                     result["next"] = f"apply --place {place} --path {path}"
@@ -2989,7 +3012,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             content = resolution["content"]
             if content is None:
                 return {"action": "local_delete_requires_explicit_studio_action", "modified": False}
-            connection.execute("INSERT OR IGNORE INTO leases VALUES(?,?,?)", (place,path,time.time()))
+            self._hold(connection, place, path)
             atomic_write(self.work_file(place, path), content, 0o644)
             self.set_file_base(connection, place, path, remote["source"], session["session"], json.loads(remote["metadata"]).get("instance_id"))
             self._withdraw(connection, place, path, "Rebased before this edit was sent")
@@ -3141,9 +3164,11 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             # The same edit stays stored until the place shows it. Anything else stored for the file is obsolete.
             connection.execute("""DELETE FROM deferred_edits WHERE place=? AND path=?
                 AND (state='conflict' OR source_hash<>?)""", (place, path, content_hash))
-            # Whoever queued it: without this link a refused write would look like one never sent.
-            connection.execute("UPDATE deferred_edits SET operation_id=? WHERE place=? AND path=?",
-                               (operation, place, path))
+            # Whoever queued it: without this link a refused write would look like one never sent. Applied by hand, it
+            # belongs after the hold it was applied under.
+            by_hand = None if automatic or deferred is not None else max(time.time(), self._held_since(connection, place, path))
+            connection.execute("UPDATE deferred_edits SET operation_id=?,created=COALESCE(?,created) WHERE place=? AND path=?",
+                               (operation, by_hand, place, path))
         if session["session"].startswith("tc"):
             self._call_observer(place)
         return {"id": operation, "state": "queued"}
@@ -3181,8 +3206,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             for content in (base["source"], local):
                 self.archive(connection, content)
             base_hash, source_hash = digest(base["source"]), digest(local)
+            created = max(time.time(), self._held_since(connection, place, path))  # this one was applied under the hold
             connection.execute("""INSERT OR REPLACE INTO deferred_edits(place,path,base_hash,source_hash,created,state)
-                VALUES(?,?,?,?,?,'waiting')""", (place, path, base_hash, source_hash, time.time()))
+                VALUES(?,?,?,?,?,'waiting')""", (place, path, base_hash, source_hash, created))
             self.event(connection, place, path, "deferred", {"hash": source_hash, "baseline_hash": base_hash})
         return {"state": "waiting_for_editor", "deferred": True, "place": place, "path": path,
                 "base_sha256": base_hash, "requested_sha256": source_hash, "reason": reason,
@@ -3247,12 +3273,15 @@ class Workspace(LiveSync, bridge_files.FileSearch):
         return sent
 
     def _still_deferred(self, connection, edit, base):
-        """Whether a stored edit may be queued now, asked inside the transaction that queues it. A drop, a
-        rebase or another apply can land between reading the row and this point."""
+        """Whether a stored edit may be queued now, asked inside the transaction that queues it. A drop, a hold, a
+        rebase or another apply can land between reading the row and this point. An edit stored before the hold of its
+        file waits for the release."""
         from . import edit_owner
         row = connection.execute("SELECT * FROM deferred_edits WHERE place=? AND path=?",
                                  (edit["place"], edit["path"])).fetchone()
         if row is None or tuple(row) != tuple(edit) or row["state"] != "waiting":
+            return False
+        if self._held_since(connection, edit["place"], edit["path"]) > row["created"]:
             return False
         if base is None or digest(base["source"]) != row["base_hash"]:
             return False
@@ -3267,6 +3296,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
             operation = connection.execute("SELECT state,result,observed FROM operations WHERE id=?",
                                            (edit["operation_id"],)).fetchone() if edit["operation_id"] else None
+            held = self._held_since(connection, place, path) > edit["created"]
         if script and script["hash"] == edit["source_hash"]:
             return True, None, None
         if edit["operation_id"] and not operation:
@@ -3282,9 +3312,12 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             if not retry:
                 return None, result.get("error") or "Studio rejected this edit; rebase and apply it again", None
         local = read_text(self.work_file(place, path))
-        if local is None or digest(local) != edit["source_hash"]:
-            if self.config.get("auto_sync", False):
-                return True, None, None  # auto-sync tracks the newer file
+        changed = local is None or digest(local) != edit["source_hash"]
+        if changed and self.config.get("auto_sync", False):
+            return True, None, None  # auto-sync tracks the newer file
+        if held:
+            return None, None, None
+        if changed:
             return None, "The local file changed after this edit was stored; apply it again", None
         if not base or digest(base["source"]) != edit["base_hash"]:
             return None, "The recorded base changed after this edit was stored; rebase and apply it again", None
@@ -3619,6 +3652,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         if session and session["complete"] and now - (operation["completed_at"] or operation["created"]) > OPERATION_TIMEOUT_SECONDS:
                             self.invalidate_inventory(connection, place, "Applied result needs a fresh source inventory")
                     elif local is not None and local == row["remote"]:
+                        if base != local:
+                            # A conflict was settled in the file. Over the old base its next edit would be one again.
+                            connection.execute("INSERT OR REPLACE INTO file_bases VALUES(?,?,?)", (place, path, local))
                         if previous is None:
                             continue
                         state, detail = "synced", ""
@@ -4012,8 +4048,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 if (opened := opened + 1) > most:
                     return inventory, None
                 local = read_text(self.work_file(place, path))
-                if local == row["source"] == row["remote"]:
-                    continue
+                if local is not None and local == row["remote"]:
+                    continue  # whatever base is recorded
                 if local != row["source"]:
                     state = "modified"
                 else:

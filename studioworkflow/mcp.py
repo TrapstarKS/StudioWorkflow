@@ -654,7 +654,9 @@ def call_tool(target, name, arguments):
     if name == "play_test" and "run_id" in arguments:
         # Keep the original route until we know which job "last" denotes.
         return function(target, arguments)
-    if name in ("studio_call", "studio_tools") and "place" in arguments:
+    if "place" in arguments and (name in ("studio_call", "studio_tools")
+                                 # Without a place it takes every one, and a blank alias would reach it as none.
+                                 or name == "pause_sync" and arguments["place"] is not None):
         place = arguments["place"]
         if not isinstance(place, str) or not place.strip() or place.endswith("/"):
             raise ToolError(f"Choose a project or project/alias for {name}.")
