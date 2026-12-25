@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import mcp
+from studioworkflow import mcp, tool_texts
 
 
 def status(edits):
@@ -153,7 +153,11 @@ class SaveRequestTests(StudioCase):
         self.assertEqual(fields["background"]["type"], "boolean")
         self.assertEqual(fields["job_id"]["type"], "string")
         self.assertEqual((fields["wait"]["minimum"], fields["wait"]["maximum"]), (0, 50))
-        said = mcp.TOOLS["studio"][1]
+        for phrase in ("An unconfirmed answer may have saved: do not ask again", "never publishes", "job_id",
+                       "safe_to_close proves no saved place when it is unsettled or none"):
+            self.assertIn(phrase, mcp.TOOLS["studio"][1])
+        said = tool_texts.TEXTS["studio"]
+        self.assertIn(f"takes more than {mcp.CALL_SECONDS} s", said)
         for phrase in ("save asks Studio's own save tool (save_place) once in a verified Edit session and never "
                        "waits for the autosave", "An unconfirmed answer may have saved: do not ask again",
                        "(via=autosave, read_only=true), which writes nothing, never waits and takes over no session",

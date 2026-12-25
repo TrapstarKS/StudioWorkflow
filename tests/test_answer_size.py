@@ -1,11 +1,11 @@
-"""What a model reads: the short form of the answers."""
+"""What a model reads: the list of tools, the long texts behind help, and the short form of the answers."""
 
 import copy
 import json
 import unittest
 from unittest import mock
 
-from studioworkflow import mcp, mcp_brief
+from studioworkflow import mcp, mcp_brief, replication, tool_texts
 
 
 def size(value):
@@ -18,6 +18,62 @@ def ask(name, **arguments):
     if reply.get("isError"):
         raise AssertionError(text)
     return json.loads(text)
+
+
+class ToolListTests(unittest.TestCase):
+    def setUp(self):
+        self.listed = {tool["name"]: tool for tool in mcp.handle(None, {"method": "tools/list"})["tools"]}
+
+    def test_the_list_stays_small(self):
+        self.assertLess(size(self.listed["play_test"]), 7_000)
+        self.assertLess(size(list(self.listed.values())), 40_500)
+
+    def test_help_is_listed_and_has_what_the_list_left_out(self):
+        self.assertIn("help", self.listed)
+        for name, long in tool_texts.TEXTS.items():
+            with self.subTest(tool=name):
+                answer = ask("help", topic=name)
+                self.assertEqual(answer["text"], long)
+                self.assertGreater(len(long), len(self.listed[name]["description"]))
+                self.assertEqual(set(answer["fields"]), set(mcp.TOOLS[name][2]))
+        self.assertIn("one step per call", ask("help", topic="undo")["text"])
+        for name in ("play_test", "studio"):
+            self.assertIn(f"help topic={name}", self.listed[name]["description"])
+
+    def test_each_long_field_belongs_to_its_tool(self):
+        for name, fields in tool_texts.FIELDS.items():
+            with self.subTest(tool=name):
+                self.assertLessEqual(set(fields), set(mcp.TOOLS[name][2]))
+                answered = ask("help", topic=name)["fields"]
+                for field, text in fields.items():
+                    self.assertEqual(answered[field]["description"], text)
+                    short = mcp.TOOLS[name][2][field]
+                    self.assertEqual({**answered[field], "description": None}, {**short, "description": None})
+        said = tool_texts.FIELDS["play_test"]["replication"]
+        self.assertIn(f"1 to {replication.MAX_STEPS} steps", said)
+
+    def test_the_rules_that_keep_a_place_safe_are_in_the_list_itself(self):
+        rules = {
+            "connect": ("Never use take_over", "Leave active Play running"),
+            "studio": ("Keep Play running", "separate user approval", "both save and close", "never force a quit",
+                       "Never save or close during Play", "do not ask again", "never publishes"),
+            "studio_call": ("Never replay an unconfirmed action", "separate user approval and confirm=true",
+                            "Never save or close during Play"),
+            "set_properties": ("do not repeat the call",), "live_luau": ("must not be repeated", "confirm"),
+            "delete_instance": ("confirm is needed every time",), "apply": ("never repeat", "do not apply again"),
+            "change": ("requires separate approval and confirm=true", "Never publishes"),
+            "update": ("after explicit approval", "Leave active Play running"),
+            "wait_synced": ("Only in_sync and applied mean the place has the file", "never reconnects or takes over"),
+            "play_test": ("never saves or publishes", "disposable"), "seed_assets": ("no access",),
+            "status": ("does not identify the Edit owner",), "changes": ("An empty list proves no file either",),
+        }
+        for name, phrases in rules.items():
+            for phrase in phrases:
+                with self.subTest(tool=name, phrase=phrase):
+                    self.assertIn(phrase, self.listed[name]["description"])
+        for name, tool in self.listed.items():
+            if "confirm" in tool["inputSchema"]["properties"] and name != "update":
+                self.assertIn("only when the user asked", tool["inputSchema"]["properties"]["confirm"]["description"])
 
 
 BINARY = {"path": "C:/game/bin/play_test.exe", "source": "prebuilt", "stale": False, "available": True, "mtime": 1.0,

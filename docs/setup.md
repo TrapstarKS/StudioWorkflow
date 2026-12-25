@@ -119,7 +119,7 @@ Clear executable overrides and set aside any workspace Play copy you own before 
 
 With the owner's approval, add a top-level `video` entry to the existing `studio-workflow.json`, for example `"video":{"ffmpeg":"C:/Tools/ffmpeg/bin/ffmpeg.exe"}`. Keep other settings intact. The path must be absolute and local, outside the workspace before and after resolution, with no `..` components. Verify the executable independently. An entry in a project file cannot establish trust.
 
-Setup reports encoder status on stderr. In MCP, inspect `status.encoder` from the launcher that will record. Discovery checks these sources in order.
+Setup reports encoder status on stderr. In MCP, inspect `status.encoder` with `mode: "full"` from the launcher that will record. Discovery checks these sources in order.
 
 1. `STUDIOWORKFLOW_FFMPEG` in the process environment. An unusable override, even an empty one, returns `invalid_override` and ends the search. Unset it to allow the next sources.
 2. Workspace `video.ffmpeg`. The resolved executable must be named `ffmpeg.exe` on Windows or `ffmpeg` elsewhere. An unusable path sets `video_ffmpeg: "ignored"` and permits PATH discovery. Malformed configuration can also fail workspace validation.
@@ -325,7 +325,7 @@ The copy that set a game up is the `module_directory` of `.studio-workflow/insta
 
 ### Login and bridge recovery
 
-The setup scripts use the installed Python package in isolated mode after pip finishes. For Windows login, the installer resolves the user's Startup known folder independently of process `APPDATA`. New launchers select the package directory without appending the caller's `PYTHONPATH`. Check `status.startup` after switching environments. Its version comes from the recognized module's file without running it. Missing or unrecognized launchers can have null fields. Verify the running bridge separately.
+The setup scripts use the installed Python package in isolated mode after pip finishes. For Windows login, the installer resolves the user's Startup known folder independently of process `APPDATA`. New launchers select the package directory without appending the caller's `PYTHONPATH`. Check `status.startup` with `mode: "full"` after switching environments. Its version comes from the recognized module's file without running it. Missing or unrecognized launchers can have null fields. Verify the running bridge separately.
 
 When the recorded path is in a legacy Startup folder, migration requires a matching workspace and installation, the old file hash and recognizable generated launchers. A modified, redirected or unrecognized file can block migration. Preserve both copies and check ownership before retrying. Never delete an unknown file to clear a warning.
 

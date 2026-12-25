@@ -107,7 +107,7 @@ For a short PNG sequence call `play_test` with an explicitly authorized capture.
 {"file":"sample.rbxl","mode":"play","asset_auth":"studio","steps":[{"capture":{"region":[0,0,320,180]},"times":4,"every":0.25}]}
 ```
 
-Check `status.encoder.source` under the recording launcher. [Discovery](setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG` first, then `video.ffmpeg` in the workspace configuration, then PATH. A bad environment override stops discovery. An unusable configured path can fall through to PATH with `video_ffmpeg: "ignored"`. Verify the chosen executable before recording.
+Check `status.encoder.source` (`mode: "full"`) under the recording launcher. [Discovery](setup.md#optional-recording-tools) checks `STUDIOWORKFLOW_FFMPEG` first, then `video.ffmpeg` in the workspace configuration, then PATH. A bad environment override stops discovery. An unusable configured path can fall through to PATH with `video_ffmpeg: "ignored"`. Verify the chosen executable before recording.
 
 For a movie, use a matching Python host and native Play binary, a supported GPU and a [trusted FFmpeg with libx264](setup.md#optional-recording-tools). Ordinary Play and PNG capture work without an encoder. Each recording below uses one device, a guest and a disposable local file. For restricted content add `"asset_auth":"studio"` at the top level or `--asset-auth studio` on the CLI only when authorized. Keep the simulated player separate.
 
@@ -115,7 +115,7 @@ For a movie, use a matching Python host and native Play binary, a supported GPU 
 
 For scene reuse, compare `scene_reused_frames`, `items_reused` and timings on matched stationary and moving scenes when reported. A zero count alone cannot explain invalidation. Treat missing counters as unknown. Verify animated meshes and UI independently.
 
-For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"video":true,"preview":true,"duration":1,"wait_assets":5}}]}`. Preview defaults to 15 fps and scale 0.5. Explicit cadence and scale take precedence. For a production clip set the desired options directly. Check MCP `status.encoder` or the [setup diagnostic](setup.md#optional-recording-tools) first. Discovery alone cannot establish codec support.
+For a one-second preview, use `{"file":"sample.rbxl","mode":"play","steps":[{"capture":{"video":true,"preview":true,"duration":1,"wait_assets":5}}]}`. Preview defaults to 15 fps and scale 0.5. Explicit cadence and scale take precedence. For a production clip set the desired options directly. Check MCP `status.encoder` with `mode: "full"` or the [setup diagnostic](setup.md#optional-recording-tools) first. Discovery alone cannot establish codec support.
 
 `capture.wait_assets` accepts a positive number of seconds up to 30 or `true` for 30 seconds. Omit it or use `false` for the default: one capture waits at most 1.8 seconds in all for its images, counted once the GPU is open and the player's avatar is dressed, and each following frame of a video at most 250 ms. `missing.assets` groups the IDs that were not there by kind and reason, and `missing_visible` still names those of the visible HUD. An explicit wait applies to the first round of each capture step. Only that round reports `waited_ms` (time spent waiting) and `wait_timed_out` (work still pending). A refused image can remain missing even when the wait ends early with `wait_timed_out: false`.
 

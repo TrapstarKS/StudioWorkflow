@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from . import tool_texts
+
 
 LIST = "STUDIOWORKFLOW_TOOLS"  # environment, so that the worker process gets it too
 DESCRIPTION_LIMIT = 300
@@ -196,12 +198,17 @@ def help_text(tools, arguments):
     for name, (_, _, actions) in SHORT.items():
         for action, (tool, _) in actions.items():
             older.setdefault(tool, []).append(spelled(name, action))
+    if not topic and not short_list():
+        return {"tools": list(tools), "guides": list(guides)}
     if not topic:
         return {"tools": {name: list(actions) for name, (_, _, actions) in SHORT.items() if actions},
                 "older_names": {tool: calls for tool, calls in older.items() if tool not in SHORT},
                 "guides": list(guides)}
     if topic.removesuffix(".md") in guides:
         return {"guide": topic, "text": guides[topic.removesuffix(".md")].read_text(encoding="utf-8")}
+    if topic in tools and not short_list():
+        text, accepted = tool_texts.whole(topic, *tools[topic][1:])
+        return {"tool": topic, "text": text, "fields": accepted}
     name, _, action = topic.partition(".")
     if name in SHORT and name != "help" and (not action or action in SHORT[name][2]):
         _, default, actions = SHORT[name]
@@ -209,10 +216,12 @@ def help_text(tools, arguments):
         if len({tool for tool, _ in chosen.values()}) <= 1:
             tool = next(iter(chosen.values()))[0] if chosen else name
             needs = {"needs_confirm": True} if confirms(name, action) else {}
-            return {"tool": name, "actions": list(chosen), **needs, "text": tools[tool][1], "fields": tools[tool][2]}
+            text, accepted = tool_texts.whole(tool, *tools[tool][1:])
+            return {"tool": name, "actions": list(chosen), **needs, "text": text, "fields": accepted}
         return {"tool": name, "default": default, "next": f"help topic={name}.<action> has the full text",
                 "actions": {one: {"older_name": tool, "fields": [f for f in tools[tool][2] if f not in fixed]}
                             for one, (tool, fixed) in chosen.items()}}
     if topic in tools:
-        return {"tool": topic, "call": older.get(topic, [topic]), "text": tools[topic][1], "fields": tools[topic][2]}
+        text, accepted = tool_texts.whole(topic, *tools[topic][1:])
+        return {"tool": topic, "call": older.get(topic, [topic]), "text": text, "fields": accepted}
     raise ValueError(f"No help for {topic!r}. Call help without topic for the index")

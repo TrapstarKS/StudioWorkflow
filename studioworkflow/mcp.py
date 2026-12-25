@@ -4975,43 +4975,38 @@ def tool_packages(game, a):
     raise ToolError("action must be list or publish")
 
 
+def tool_help(game, a):
+    return mcp_tools.help_text(TOOLS, a)
+
+
 # --- tool catalog ---
 
 S, N, B, O, A = ({"type": "string"}, {"type": "number"}, {"type": "boolean"}, {"type": "object"}, {"type": "array"})
-PLACE = {"place": {**S, "description": "place alias, or project/alias in a catalog"}}
-CONFIRM = {"confirm": {**B, "description": "only when the user asked for this action"}}
-PATH = {"path": {**S, "description": "dotted instance path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
-FILE = {"path": {**S, "description": "script file path relative to studio/<place>/Files"}}
+PLACE = {"place": S}  # status says what it is, and a wrong one is answered with the configured names
+CONFIRM = {"confirm": {**B, "description": "only when the user asked for it"}}
+PATH = {"path": {**S, "description": "dotted path, e.g. Workspace.Map.Door (~2 picks a duplicate name)"}}
+FILE = {"path": {**S, "description": "script file, relative to studio/<place>/Files"}}
 ASSET_OPTIONS = {
     "asset_paths": {**A, "minItems": 1, "maxItems": 128, "uniqueItems": True,
                     "items": {**S, "minLength": 1, "maxLength": 512},
-                    "description": "Prioritize saved instance subtrees including script literals. Dot or slash paths, "
-                                   "up to 512 UTF-8 bytes each. All asset options require explicit Studio access."},
+                    "description": "saved subtrees to load first"},
     "asset_rest": {**S, "enum": ["lazy", "skip", "all"], "default": "lazy",
-                   "description": "Handle other assets on demand, skip (requires asset_paths), or include all."},
+                   "description": "skip needs asset_paths"},
     "asset_bytes": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_BYTES,
-                    "default": play_assets.DEFAULT_BYTES, "description": "Download budget in bytes."},
+                    "default": play_assets.DEFAULT_BYTES},
     "asset_timeout": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_TIMEOUT,
-                      "default": play_assets.DEFAULT_TIMEOUT, "description": "Seconds allowed for asset preparation."},
+                      "default": play_assets.DEFAULT_TIMEOUT},
     "asset_cache": {**S, "enum": ["use", "refresh", "off"], "default": "use"},
-    "asset_scope": {**S, "enum": ["saved_static", "place"], "default": "saved_static",
-                    "description": "place also considers saved script literals. Inclusion never grants permission."},
-    "follow_requires": {"type": "integer", "enum": [0, 1], "default": 0,
-                        "description": "Follow one level of saved module references."},
-    "preload_ui": {**B, "default": False, "description": "Prioritize UI assets before capture."},
-    "asset_limit": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ASSETS,
-                    "description": "Maximum assets for asset_auth=studio. Defaults to 16384."},
-    "reset_failed_assets": {**B, "description": "Clear identifiable cached public HTTP 401/403 failures only. Studio reauthorizes and reports zero removals."},
+    "asset_scope": {**S, "enum": ["saved_static", "place"], "default": "saved_static"},
+    "follow_requires": {"type": "integer", "enum": [0, 1], "default": 0},
+    "preload_ui": {**B, "default": False},
+    "asset_limit": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ASSETS},
+    "reset_failed_assets": B,
 }
 REPLICATION = {
     **O, "required": ["mode", "clients"], "additionalProperties": False,
-    "description": "Start with file, replication and steps. Only a catalog accepts place for workspace routing. "
-                   "Use a trusted disposable local .rbxl or .rbxlx without links or .. components. No source, profile, perf, players, "
-                   "HTTP or top-level wait. latency_frames applies each way at 60 Hz. "
-                   f"Use 1 to {replication.MAX_STEPS} steps. Each takes either wait (0 to {replication.MAX_SECONDS} seconds) "
-                   "or run (Luau text) with optional on (server by default or client), as (client only, 1 through "
-                   f"clients, default 1) and timeout (0.1 to {replication.MAX_SECONDS} simulated seconds). "
-                   "Poll with run_id in the same workspace, repeating the catalog route. Check delivered and pending separately.",
+    "description": "Only with file (a trusted disposable place) and steps (run or numeric wait), plus place in a "
+                   "catalog. latency_frames: each way at 60 Hz.",
     "properties": {
         "mode": {**S, "enum": ["isolated"]},
         "clients": {"type": "integer", "minimum": 1, "maximum": replication.MAX_CLIENTS},
@@ -5036,13 +5031,11 @@ ISOLATED_STEPS = {
 }
 ISOLATED_ROUTE = {
     **S, "pattern": "^[a-z][a-z0-9_-]{0,63}/[a-z][a-z0-9_-]{0,31}$",
-    "description": "Use project/alias to select the workspace in a catalog. Required with multiple projects. "
-                   "Relative files use that project's root. Only the local file supplies the world.",
+    "description": "project/alias, required with multiple projects",
 }
 PERF = {
     "default": False,
-    "description": "Set true or {} on a new run to measure scripted Play with the probe at the end. "
-                   "Independent of save profiles. Set baseline to an earlier perf_id from the same scenario to get perf_comparison.",
+    "description": "measures a scripted Play. baseline: an earlier perf_id.",
     "oneOf": [B, {**O, "additionalProperties": False, "properties": {
         "top": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
         "samples": {"type": "integer", "minimum": 4, "maximum": 32, "default": 8},
@@ -5058,201 +5051,161 @@ READ_PATHS = {**A, "minItems": 1, "maxItems": 16, "items": {"oneOf": [
         "properties": {**FILE, "start": {"type": "integer", "minimum": 1},
                        "lines": {"type": "integer", "minimum": 1, "maximum": 200}}}]}}
 TOOLS = {
-    "setup": (tool_setup, "Set up a game folder for StudioWorkflow (default: the folder the agent was opened in): writes "
-              "studio-workflow.json, installs the Roblox Studio plugin and starts using it. Also adds places to a configured "
-              "game. In a projects catalog it registers the game as a project.",
-              {"place_id": {**N, "description": "Place ID (roblox.com/games/<id>, or print(game.PlaceId) in Studio; not the Universe ID)"},
-               "alias": {**S, "description": "short lowercase name for the place (default: folder name)"},
-               "places": {**S, "description": "several places: alias=PLACE_ID,alias2=PLACE_ID"},
-               "folder": {**S, "description": "game folder (default: the current workspace)"},
-               "project": {**S, "description": "project name in a catalog (default: folder name)"},
-               "key_file": {**S, "description": "file holding an Open Cloud API key (optional; Open Cloud tools need it)"},
-               "startup": {**B, "description": "also start the sync bridge at login"}}),
-    "update": (tool_update, "After a version warning, an authorized update reinstalls this game's Studio plugin and "
-               "skill copy and restarts the sync bridge. A changed plugin loads on the next place open. "
-               "Leave active Play running. Omit binaries and confirm for a regular update. For a read-only native "
-               "diagnosis, binaries=true without confirmation returns a confirmation_required error. Omit restart. "
-               "After explicit approval use binaries=true and confirm=true. This can download or build executables "
-               "and leaves the plugin, skills and bridge alone.",
+    "setup": (tool_setup, "Set up a game folder (default: the folder the agent was opened in): writes "
+                          "studio-workflow.json, installs the Studio plugin and starts the sync. Also adds places to "
+                          "a game, and in a projects catalog registers it.",
+              {"place_id": {**N, "description": "Place ID (roblox.com/games/<id>), not the Universe ID"},
+               "alias": {**S, "description": "short lowercase name (default: folder name)"},
+               "places": {**S, "description": "several: alias=PLACE_ID,alias2=PLACE_ID"},
+               "folder": {**S, "description": "default: the current workspace"},
+               "project": {**S, "description": "name in a catalog (default: folder name)"},
+               "key_file": {**S, "description": "file with an Open Cloud API key (optional)"},
+               "startup": {**B, "description": "start the sync bridge at login"}}),
+    "update": (tool_update, "After a version warning and with the user's approval: reinstall this game's Studio "
+                            "plugin and skill copy and restart the sync bridge. Leave active Play running. A changed "
+                            "plugin loads on the next place open. binaries=true alone is a diagnosis that ends in "
+                            "confirmation_required; with confirm=true, after explicit approval, it downloads or "
+                            "builds the executables and touches nothing else. Omit restart with binaries.",
                {**PLACE, "restart": B, "binaries": {**B, "const": True}, "confirm": B}),
-    "status": (tool_status, "Start here. Per place: connection (Team Create observer / Studio plugin / none), sync state, "
-               "collaborators with the script and line each is editing, last write, sync issues. connection requires "
-               "a matching Edit inventory. observer reports the process, which can be live while the sync "
-               "is offline: next then says which of the two it is and what to call, and sync.heartbeat_age_seconds how "
-               "long ago anything called in. next also says why a connected sync sends nothing (Play, inventory still "
-               "arriving, paused, blocked files); sync_issues end with the call that settles each file; version is "
-                "this server's. Check startup for the login launcher, binaries for stale executables and encoder for "
-                 "local FFmpeg discovery. With bridge_error, observer.offline_reads=true permits local reads only. "
-                 "Check connection and edit_state before editing. A process or missing heartbeat alone does not "
-                 "identify the Edit owner. mode=health provides one compact, read-only diagnostic.",
+    "status": (tool_status, "Start here. place is an alias of studio-workflow.json, or project/alias in a catalog; "
+                            "every tool takes it, and it is optional with one place. Per place: connection (Team "
+                            "Create observer, Studio plugin or none), edit_state, sync, last write, sync_issues with "
+                            "the call that settles each, and next: what to call, or why nothing is sent (Play, "
+                            "inventory still arriving, paused, blocked files). Check connection and edit_state "
+                            "before editing: a live process or a missing heartbeat alone does not identify the Edit "
+                            "owner. The observer can be live while the sync is offline (sync.heartbeat_age_seconds). "
+                            "With bridge_error, observer.offline_reads=true permits local reads only. warnings name "
+                            "what is outdated. mode=full adds versions, supervisor, binaries, encoder and startup. "
+                            "mode=health is a small diagnostic.",
                 {**PLACE, "mode": {**S, "enum": ["health", "full"]}}),
-    "connect": (tool_connect, "Reuse the place's Edit owner. Studio plugin syncs scripts without an observer instance "
-                "API. Team Create observer works without Studio. Restores a stopped bridge without replacing a live "
-                "observer (bridge_started). Uses the account signed in to Studio. Never use take_over. "
-                "Leave active Play running. For separate work without connect use "
-                'play_test source="saved" or rbxl_query on a file. Waits up to timeout s for the join, which goes on by '
-                "itself afterwards (status tells). An observer binary older than its source is rebuilt first, in the "
-                "background: rebuilding=true in the answer means call connect again in about a minute.",
+    "connect": (tool_connect, "Join the place with the Team Create observer, without Studio, or reuse the editor "
+                              "that already has it (the Studio plugin syncs scripts, without an instance API). "
+                              "Restores a stopped bridge without replacing a live observer. Uses the account signed "
+                              "in to Studio. Never use take_over. Leave active Play running. Separate work needs no "
+                              'connect: play_test source="saved", or rbxl_query on a file. The join goes on by '
+                              "itself after timeout s (status tells). rebuilding=true: call again in about a minute.",
                 {**PLACE, "read_only": B,
-                 "take_over": {**B, "description": "Compatibility field. Only false is accepted."},
+                 "take_over": {**B, "description": "Only false is accepted."},
                  "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
-                             f"{CALL_SECONDS})"},
-                 "rebuild": {**B, "description": "false joins with the stale binary instead of rebuilding it"}}),
-    "disconnect": (tool_disconnect, "Release this session's use of the Team Create observer. The observer is shared: it "
-                   "only stops when no other session that connected still uses it (force=true stops it for everyone; "
-                   "only when the user asked).",
-                   {**PLACE, "force": {**B, "description": "stop it even while other sessions use it"}}),
-    "studio": (tool_studio, "Keep Play running during edits and checks. Use studio_call with an explicit target. "
-               "Get separate user approval for each action. Open reuses a verified plugin and never stops an observer. "
-               "The save action never publishes. Use saved to check the latest saved version. The close action can save "
-               "before quitting, so get approval for both save and close. Never force a quit. Never save or close during Play. "
-               "Set reconnect=true only if the user also asked to reconnect the Team Create observer. saved with paths "
-               "proves by SHA-256 that a saved version holds those script files (per file local_sha, saved_sha, "
-               "contained and the version read). Optional targets check properties and attributes in the same "
-               "version. ok requires all selections to match. This read cannot trigger a save or identify the writer. "
-               "Without paths or targets it "
-               "compares save and edit times of script edits sent from here: script_edits is saved, pending, "
-               "unsettled (one is still queued or unconfirmed) or none (nothing on record, so nothing was "
-               "compared), and safe_to_close proves no saved place when it is unsettled or none. "
-               "With a live Team Create Edit observer, save requests one version on that connection without "
-               "Studio or notes. via=team-create, state=saved and receipt_confirmed=true identify the version. "
-               "Inspect content separately using saved with version. Never retry a lost reply or switch routes. "
-               "When Studio owns Edit, save asks Studio's "
-               "own save tool (save_place) once in a verified Edit session and never waits for the autosave: "
-               "via=studio-mcp, state saved or nothing_new. With receipt_confirmed=false and "
-               "proof=cloud_version_after_script_edit, saved means only that a newer cloud version followed "
-               "a script edit. The Studio receipt, writer, notes, instance edits and script contents are unverified. "
-               "Use saved with paths and version for SHA-256 proof of scripts only. "
-               "An unconfirmed answer may have saved: do not ask again, "
-               "check with saved. Without that tool macOS uses File > Save (via=file_menu) and Windows only reads "
-               "the saved version once (via=autosave, read_only=true), which writes nothing, never waits and takes "
-               "over no session: saved then means a version already follows the last script edit sent from here, "
-               "unverified that no such edit is on record (not a success), waiting_for_autosave that one is newer "
-               "or unsettled. A version that follows a script edit shows neither an instance edit nor the content "
-               "of a file: instance_edits_from_this_server names an instance edit that no saved version is shown "
-               "to hold, and paths prove script files. close saves the same way first when it has to. Without a "
-               "save tool it does not close a place with no script edit on record, and on Windows it can wait up "
-               "to 300 s for the autosave of a pending one. An open or close that takes more than "
-               f"{CALL_SECONDS} s goes on and answers state=running with a job_id; background=true answers so at once. "
-               "Poll action=wait with that job_id and the same place. wait is 0 to 50 seconds.",
+                                                               f"{CALL_SECONDS})"},
+                 "rebuild": {**B, "description": "false joins with the stale binary"}}),
+    "disconnect": (tool_disconnect, "Release this session's use of the shared Team Create observer. It stops only "
+                                    "when no other session uses it (force=true stops it for everyone, only when the "
+                                    "user asked).",
+                   {**PLACE, "force": {**B, "description": "stop it for every session"}}),
+    "studio": (tool_studio, "Open, save, check or close the place in Roblox Studio. Keep Play running during edits "
+                            "and checks, with studio_call on an explicit target. Get separate user approval for each "
+                            "action. close can save before quitting: get approval for both save and close. Never "
+                            "save or close during Play, never force a quit. open reuses a verified plugin and never "
+                            "stops an observer. save asks once for one version, through the live observer "
+                            "(via=team-create) or Studio's save tool (via=studio-mcp), and never publishes. "
+                            "receipt_confirmed=true with state=saved names the version. An unconfirmed answer may "
+                            "have saved: do not ask again, check with saved. saved only reads. With paths or targets "
+                            "it proves by SHA-256 that a saved version holds those files or values (contained). "
+                            "Without them it compares times: script_edits is saved, pending, unsettled or none, and "
+                            "safe_to_close proves no saved place when it is unsettled or none, nor an instance edit "
+                            f"(instance_edits_from_this_server). An open or close over {CALL_SECONDS} s answers "
+                            "state=running with a job_id (background=true at once): poll action=wait with it and the "
+                            "same place. help topic=studio explains every answer.",
                {**PLACE, "action": {**S, "enum": ["open", "save", "saved", "close", "wait"]}, "notes": S,
-                "background": {**B, "description": "open/close in background, then action=wait with job_id"},
+                "background": {**B, "description": "open/close: answer at once"},
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
                 "paths": {"type": "array", "items": S, "maxItems": MAX_SAVED_PATHS,
-                          "description": "saved: script files under studio/<place>/Files to compare with the saved version"},
+                          "description": "saved: script files under studio/<place>/Files"},
                 "targets": {**A, "minItems": 1, "maxItems": 32,
-                            "description": "saved only. Exact name segments from the root, class and one stored Bool "
-                                           "property or typed attribute per target. Float64 expects a safe integer. "
-                                           "Rows use zero-based index. contained is true, false or null (unverified).",
+                            "description": "saved: name segments from the root, class and one stored property or "
+                                           "typed attribute each",
                             "items": {**O, "additionalProperties": False, "required": ["path", "class", "type", "expected"],
                                       "oneOf": [{"required": ["property"]}, {"required": ["attribute"]}],
                                       "properties": {"path": {**A, "items": S, "minItems": 1, "maxItems": 32},
                                                      "class": S, "property": S, "attribute": S,
                                                      "type": {**S, "enum": ["Bool", "String", "Int32", "Float64"]},
                                                      "expected": {"oneOf": [B, S, {"type": "integer"}]}}}},
-                "version": {**N, "description": "saved with paths or targets: version to read (default: latest)"},
-                "sha256": {**S, "description": "saved with one path: expect this SHA-256 in place of the local file's"},
-                "reconnect": {**B, "description": "Only when separately requested with action=close. Rejoin Team Create "
-                              "after closed or verified not_open. Check the close result and reconnected separately."}}),
+                "version": {**N, "description": "saved: version to read (default: latest)"},
+                "sha256": {**S, "description": "saved with one path: expected SHA-256"},
+                "reconnect": {**B, "description": "only when separately requested with action=close: rejoin Team "
+                                                  "Create after closed or verified not_open. Check reconnected."}}),
     "search": (tool_search, "Search current script files (including unsent edits); observed=true searches the last "
                "place snapshot.", {"query": S, **PLACE, "limit": N, "observed": B}),
     "read_script": (tool_read_script, "Read a script range, or paths for a batch.",
-                    {**PLACE, **FILE, "start": N, "lines": N, "paths": READ_PATHS}),
+                    {**PLACE, **FILE, "start": N, "lines": N,
+                     "paths": {**A, "items": {}, "maxItems": 16, "description": "as in read"}}),
     "read": (mcp_reads.batch, "Read up to 16 script ranges. Each path accepts start and lines.",
              {**PLACE, "paths": READ_PATHS}),
     "place_diff": (mcp_reads.place_diff, "Observed script events. Omit since to get a cursor, then pass it as since.",
                    {**PLACE, "since": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
-    "change": (tool_change, "Replace unique text in clean Edit-mode scripts after staged syntax checks. "
-               "sync must match auto_sync. save requires separate approval and confirm=true. Never publishes. "
-               "saved_content confirms only the script hashes at version. receipt_confirmed separately reports "
-               "a Studio or Team Create receipt. Team Create requires that exact version for proof. "
-               "An explicit refusal fails the request even if a saved copy already exists. "
-               "After any failure inspect delivery, rollback and saved content before retrying.",
+    "change": (tool_change, "Replace unique text in clean Edit-mode scripts after staged syntax checks. sync must "
+                            "match auto_sync. save requires separate approval and confirm=true. Never publishes. "
+                            "saved_content confirms only the script hashes at version, receipt_confirmed the "
+                            "receipt. After any failure inspect delivery, rollback and saved content before retrying.",
                {**PLACE, "edits": {**A, "minItems": 1, "maxItems": change.MAX_FILES, "items": {
                    **O, "required": ["path", "old", "new"], "additionalProperties": False,
                    "properties": {**FILE, "old": S, "new": S, "sha256": S}}},
                 "check": {**S, "enum": ["syntax"]}, "sync": B, "save": B, "publish": {"const": False},
                 "timeout": {**N, "minimum": 0, "maximum": 120}, **CONFIRM}),
-    "changes": (tool_changes, "Files not known to equal the place, each with its state: modified, place_ahead, "
-                "deleted_in_studio, unbased (differs and never sent), local_only (a new file: not in the place) or "
-                "unknown. inventory says whether the place is observed now (state current) and how old the last "
-                "observation is; when it is not current, studio_changed is unknown and nothing is proven in sync. An "
-                "empty list proves no file either: wait_synced with paths compares each one. More than 50 files come "
-                "with total and by_state, 200 at a time: pass next_offset as offset for the rest.",
+    "changes": (tool_changes, "Files not known to equal the place, with their state: modified, place_ahead, "
+                              "deleted_in_studio, unbased (differs and never sent), local_only (a new file: not in "
+                              "the place) or unknown. inventory says whether the place is observed now. An empty "
+                              "list proves no file either: wait_synced with paths compares each one. Long lists come "
+                              "200 at a time: pass next_offset as offset.",
                 {**PLACE, "offset": {**N, "minimum": 0}}),
-    "apply": (tool_apply, "Send one held or pending script file now and wait for confirmation (auto-sync normally does "
-              "this). force overwrites a place-side change and needs confirm. confirmed=false means the place was not "
-              "seen holding the source yet; state=busy with retry_after means the index was locked after queueing: "
-              "read the operation named in next and do not apply again. create=true makes the scripts that are only "
-              "files yet, up to 100 in paths, when the user wants them in the place: class from the ending of the file, "
-              "missing folders and parents first, each sent once. files answers each one: created (confirmed=true when "
-              "the place was seen holding the text), already_exists, refused (nothing was sent for it) or unknown "
-              "(read it back, never repeat). wait is then the time of the whole call (default 45).",
+    "apply": (tool_apply, "Send one held or pending script file now and wait (auto-sync normally does this). force "
+                          "overwrites a place-side change and needs confirm. confirmed=false: the place was not seen "
+                          "holding the source yet. state=busy: read the operation named in next, do not apply again. "
+                          "create=true makes scripts that are only files yet, up to 100 in paths, when the user "
+                          "wants them in the place: class from the ending of the file, parents first, each sent "
+                          "once. files answers each: created, already_exists, refused (nothing sent) or unknown "
+                          "(read it back, never repeat).",
               {**PLACE, **FILE, "paths": {**A, "items": S, "minItems": 1, "maxItems": 100,
                                           "description": "with create=true: the new script files"},
                "create": {**B, "description": "create scripts that exist only as files"},
                "wait": N, "force": B, **CONFIRM}),
-    "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase merges "
-             "place changes into the local file (keep=local|studio settles a conflict with one whole version; the other "
-             "stays in history; after keep=local call apply); resume retries a blocked file. checkout and resume "
-             "need the place connected and ready: while the sync is offline they are refused and nothing is held "
-             "(pause_sync works offline).",
+    "hold": (tool_hold, "checkout holds a script (no auto-send) for long edits; release drops the hold; rebase "
+                        "merges place changes into the local file (keep=local|studio settles a conflict with one "
+                        "whole version, the other stays in history; after keep=local call apply); resume retries a "
+                        "blocked file. checkout and resume need the place connected (pause_sync works offline).",
              {**PLACE, **FILE, "action": {**S, "enum": ["checkout", "release", "rebase", "resume"]},
               "keep": {**S, "enum": ["local", "studio"]}}),
-    "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are applied to the live place or "
-                    "rejected for a conflict. Saved several files? Pass them all in paths (one call waits for every file "
-                    "at once; do not call it once per file or in parallel); with neither path nor paths it takes every "
-                    "file that changes lists, and when that lists none it answers nothing_pending=true with "
-                    "all_synced=false, since no file was compared. "
-                    "During Play it returns at once with blocked_by=play (edits are sent after Play). "
-                    "check_syntax=true also compiles the files "
-                    "like loadstring and reports syntax errors (use it after larger edits). While the sync is offline "
-                    "it answers state=offline at once, whatever the timeout: the file is not in the place. offline_wait "
-                    "keeps the call waiting that many seconds for a sync that only dropped for a moment (status shows "
-                    "the observer live); it never reconnects or takes over anything. Only in_sync and applied mean "
-                    "the place has the file: in_sync when the bridge's copy of the observed place holds the same text "
-                    "(with its sha256 and the age of the inventory), applied when the place was seen holding the "
-                    "source that was sent. Neither says a saved version of the place holds it: studio action=saved does. "
-                    "What a save never sends is answered without waiting: local_only (a new file, never created by a "
-                    "save), unbased, deleted_in_studio, place_ahead and unknown (no inventory yet). Under an inventory "
-                    "that is not current these are what the bridge last saw, and the note says so. not_found, "
-                    "unverified (the place is not observed now, or the path was not seen in it), blocked (with the call "
-                    "that settles it in next; also an equal text whose script was replaced in the place), busy (the "
-                    "local index was locked and nothing was read: call again after retry_after), pending and offline "
-                    "do not mean the place has the file either, and all_synced is false with any of them. inventory "
-                    "(state, age_seconds) comes with every dated answer.",
+    "wait_synced": (tool_wait_synced, "After saving script files: wait until the edits are in the live place or "
+                                      "rejected for a conflict. Pass every saved file in paths, in one call. Without "
+                                      "paths it takes what changes lists (nothing_pending=true: no file was "
+                                      "compared). Only in_sync and applied mean the place has the file. A saved "
+                                      "version is another question: studio action=saved. The rest is not in the "
+                                      "place, and all_synced is false: pending, offline, busy (call again after "
+                                      "retry_after), blocked (next settles it), unverified, not_found, unknown, and "
+                                      "what a save never sends: local_only (a new file: apply create=true), unbased, "
+                                      "deleted_in_studio, place_ahead. During Play it returns at once with "
+                                      "blocked_by=play: edits go after Play. check_syntax=true also compiles the "
+                                      "files. offline_wait waits for a sync that dropped for a moment. It never "
+                                      "reconnects or takes over anything.",
                     {**PLACE, **FILE, "paths": {"type": "array", "items": S,
-                                                "description": "several saved files, waited together"},
-                     "timeout": {**N, "description": "seconds to wait for the confirmation (default and most per call: "
-                                 f"{CALL_SECONDS})"},
-                     "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0,
-                                      "description": "seconds an offline sync may last before the call answers offline, "
-                                                     "within timeout (default 0: at once). Not used when the sync "
-                                                     "bridge is not running"},
+                                                "description": "every saved file"},
+                     "timeout": {**N, "description": f"seconds to wait (default and most: {CALL_SECONDS})"},
+                     "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0},
                      "check_syntax": B}),
-    "verify_sync": (tool_verify_sync, "Check that the local files match the place: compares every file in "
-                    "studio/<place>/Files with the last observed place source and lists differing files (with their sync "
-                    "state), local-only files, scripts without a local file, and ambiguous scripts (siblings with the same "
-                    "name, which never sync; ambiguous_groups names, ambiguous_scripts scripts in them) with a rename "
-                    "suggestion. Read-only; use it instead of comparing by hand.",
-                    {**PLACE, "limit": {**N, "description": "max paths per list (default 20)"}, "full": B}),
-    "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the Play client, "
-                "forwarded by the StudioWorkflow plugin. Each call returns only lines new since your previous call "
-                "(since=0 reads everything kept); repeated lines come once with a count. Use it after execute_luau or "
-                "during a Play test instead of screenshots.",
+    "verify_sync": (tool_verify_sync, "Read-only check that the local files match the last observed place source. "
+                                      "in_sync, then the differing files with their sync state, local-only files, "
+                                      "scripts without a local file and ambiguous scripts (siblings with the same "
+                                      "name, which never sync). Use it instead of comparing by hand. full=true lists "
+                                      "every ambiguous group and explains each list.",
+                    {**PLACE, "limit": {**N, "description": "paths per list (default 20)"}, "full": B}),
+    "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the "
+                              "Play client. Each call returns only lines new since your previous call (since=0: "
+                              "everything kept), repeated lines once with a count. Use it after execute_luau or "
+                              "during a Play instead of screenshots.",
                 {**PLACE, "level": {"type": "array", "items": {**S, "enum": ["output", "info", "warning", "error"]},
-                                    "description": "only these levels (e.g. [\"error\", \"warning\"])"},
+                                    "description": 'e.g. ["error", "warning"]'},
                  "source": {**S, "enum": ["edit", "server", "client"]},
-                 "contains": {**S, "description": "case-insensitive text filter"},
-                 "since": {**N, "description": "seq cursor; default: where your last console call stopped"},
-                 "limit": {**N, "description": "max distinct lines (default 100, newest kept)"}}),
-    "check_syntax": (tool_check_syntax, "Syntax check: compiles every script file in studio/<place>/Files like "
-                     "loadstring(source) (nothing runs) and lists the files that do not compile, with line and message. "
-                     "Offline, no Studio needed. For one edited file prefer wait_synced with check_syntax=true.",
+                 "contains": {**S, "description": "text filter"},
+                 "since": {**N, "description": "seq cursor (default: your last call)"},
+                 "limit": {**N, "description": "distinct lines (default 100, newest kept)"}}),
+    "check_syntax": (tool_check_syntax, "Compiles the script files like loadstring, nothing runs, and lists the ones "
+                                        "that fail with line and message. Offline. For edited files prefer "
+                                        "wait_synced with check_syntax=true.",
                      {**PLACE, **FILE, "paths": {"type": "array", "items": S,
-                                                 "description": "only these files (default: every file)"},
-                      "limit": {**N, "description": "max errors listed (default 50)"}}),
+                                                 "description": "default: every file"},
+                      "limit": {**N, "description": "errors listed (default 50)"}}),
     "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, scan, get "
                    "properties, export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from "
                    "the file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
@@ -5316,243 +5269,163 @@ TOOLS = {
     "history": (tool_history,"Sync events for a script file, or one operation by id.", {**PLACE, **FILE, "operation": S}),
     "pause_sync": (tool_pause_sync, "Pause (paused=true) or resume outbound sync.", {**PLACE, "paused": B, "reason": S}),
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
-    "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Same call with "
-                 "the place in the observer, open in Studio or closed: source says who answered (observer, studio, "
-                 "saved_version, last_export) and age_seconds how old that is.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N, "full": B}),
+    "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Works "
+                                "with the place in the observer, open in Studio or closed: source says who answered "
+                                "(observer, studio, saved_version, last_export) and age_seconds how old that is. An "
+                                "item without path is its parent's path plus .name, one without children has none "
+                                "(full=true writes both).", {**PLACE, **PATH, "depth": N, "class": S, "limit": N, "full": B}),
     "get_instance": (tool_get_instance, "One instance: set properties (or the listed ones with defaults), attributes, "
                      "tags, script file. Sources and age as in explorer.", {**PLACE, **PATH, "properties": {**A, "items": S}}),
     "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
                        "and age as in explorer.",
                        {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N}),
-    "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators. It goes to the "
-                       "editor that has the place, the observer or an open Studio (source), once: an answer that does "
-                       "not come back is reported as unknown and never repeated. Values: numbers, "
-                       "strings, booleans, [x,y,z], [r,g,b] or \"#rrggbb\", UDim2 [xs,xo,ys,yo], enum item names, "
-                       "instance paths for refs; Name, Parent (path), Attributes {k: v|null}, Tags [..]. Edit script source through its file. "
-                       "The observer's answer tells its copy (local_ok) from the server: after a change ok is false "
-                       "and server_confirmed false, because Team Create acknowledges no instance change. "
-                       "delivery.status is the result: sent (all of it left), partial, failed or session_ended. Read the "
-                       "instance back and do not repeat the call (delivery.retry_safe false); warnings and "
-                       "not_replicated name what was not sent.",
+    "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators, once, in "
+                                            "the editor that has the place (source). Values: numbers, strings, "
+                                            'booleans, [x,y,z], [r,g,b] or "#rrggbb", UDim2 [xs,xo,ys,yo], enum item '
+                                            "names, instance paths for refs; Name, Parent (path), Attributes {k: "
+                                            "v|null}, Tags [..]. Edit script source through its file. "
+                                            "delivery.status is the result: sent, partial, failed or session_ended "
+                                            "(ok stays false, since Team Create acknowledges no instance change). "
+                                            "Read the instance back and do not repeat the call, even when the answer "
+                                            "is unknown. warnings and not_replicated name what was not sent.",
                        {**PLACE, **PATH, "properties": O}),
     "create_instance": (tool_create_instance, "Create a live instance under parent (scripts take source and appear as "
                         "files; for script files already saved use apply create=true). Same editors and answer as "
                         "set_properties.",
                         {**PLACE, "parent": S, "class": S, "name": S, "properties": O, "source": S}),
-    "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has the place "
-                        "(undo can restore it while the observer is connected, Ctrl+Z in Studio). confirm is needed every time, also for an instance this session created.",
+    "delete_instance": (tool_delete_instance, "Delete a live instance and its descendants, in the editor that has "
+                                              "the place (undo restores it while the observer is connected, Ctrl+Z "
+                                              "in Studio). confirm is needed every time, also for an instance this "
+                                              "session created.",
                         {**PLACE, **PATH, **CONFIRM}),
-    "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in the "
-                  "observer or, when Studio has the place, there (source studio, no undo here): returns output, error "
-                  "with line, and the return value. Changes replicate to collaborators (confirm; undo reverts); "
-                  "read_only=true runs on the observer's scratch copy. timeout s (default 10, max 15). "
-                  "A run that changed the place answers like set_properties (ok false, delivery, warnings): it is not "
-                  "split into batches and must not be repeated before reading the place back. scratch_confirmed=false "
-                  "means the observer did not confirm the scratch copy.",
+    "live_luau": (tool_live_luau, "Run Luau like Studio's command bar (Edit) on the live Team Create DataModel, in "
+                                  "the observer or, when Studio has the place, there (no undo here): output, error "
+                                  "with line and the return value. Changes replicate to collaborators, so they need "
+                                  "confirm, answer like set_properties and must not be repeated before reading the "
+                                  "place back. read_only=true runs on the observer's scratch copy "
+                                  "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
                   {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
-    "play_test": (tool_play_test, "Headless Play without Studio. Players share one DataModel by default. "
-                  'For separate server and client worlds use file (a disposable local fixture), replication '
-                  '({"mode":"isolated","clients":2}) and steps (run or numeric wait only). Only in a projects catalog, '
-                  'add place="project/alias" to route the launch and polls to the same workspace. Requires a compatible '
-                  "binary. No fallback to shared Play. Check replication counters, steps, errors and not_covered. "
-                  'Shared Play uses the live place (needs connect), source="saved" (no connect: works while Roblox '
-                  'Studio has the place open), source="last" or a local place file. '
-                  'local_scripts=true with source="saved" tests script edits Roblox has not saved yet (only scripts: '
-                  "instances and properties stay as that version has them; local_scripts in the report lists what "
-                  "changed). A list of paths instead of true leaves out other unsent edits. "
-                  "PLAIN RUN: plays seconds of game time at real speed, not counting the time the place takes to start "
-                  "(stopped says when a slow place used up the real time). probe (Luau returning a value) starts "
-                  "with the run and its return ENDS the run: to look at the game later, wait inside it (task.wait). "
-                  "Returns grouped problems, output, engine gaps (APIs not emulated) and the probe result. Isolated per "
-                  "run: local DataStores only, HTTP off unless allow_http (public internet only), never saves or "
-                  "publishes. profile keeps one player's local saves between runs (reset_profile wipes it; another user "
-                  "needs another profile). "
-                  'asset_auth="studio" checks saved assets with the local Studio account; without it private ones are '
-                  "refused, and asset_note, asset_access and hints say what was missing and what to do. Use asset_paths "
-                  "to prioritize a screen. Inspect asset_report, missing_visible and engine_gaps for rendering "
-                  "limitations. seed_from_real (with profile + user) first "
-                  "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
-                  "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
-                  "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
-                  'VISUAL: use file, source="saved" or source="live" with {"capture":true} steps for viewport PNGs in visual.captures. '
-                  '{"capture":{"focus":"Workspace.Map.Sign"}} alone skips Play unless perf is enabled. Set mode="play" for runtime targets. '
-                  'Use click_3d with the player camera and expect before the next capture. No window. Without captures the GPU stays off. '
-                  "Captures take one player (user to simulate one) without allow_http, profile or seeds. "
-                  'VIDEO: {"capture":{"video":true,"fps":60,"duration":21.6}} records 21.6 s of game time at 60 frames '
-                  "per second of game time (1296 PNGs) and joins them into an MP4. fps (0.1 to 60, the simulation "
-                  "clock) schedules when Play takes each frame. It is not the render speed: a slow render takes longer "
-                  "in real time and the MP4 still plays at fps. duration is seconds of game time; or give the frame "
-                  "count as the step's times, never both. One run records up to 1800 video frames and 30 s, while "
-                  "PNG-only captures stay at 100 a run, with video or not, and count in the 1800. The frames of a run "
-                  "add up to at most 1.5 billion pixels (27 s of 1280x720 "
-                  "at 60 fps), counted on the scaled viewport before a region is cropped. "
-                  "Without fps the step's every sets the cadence (fps = 1/every, 30 "
-                  "by default or 15 in preview). An fps and an every that disagree are refused with the numbers: no frame is repeated, "
-                  "dropped or interpolated. Video steps are adjacent, share one fps and take one device, mode play and "
-                  "no compare (a comparison is its own run, against frame 1 to 100 of its reference). With a video "
-                  "step real_seconds defaults to its 600 s maximum; a PNG-only run keeps the 45 s default unless "
-                  "wait_assets adds a first-frame wait. steps_ok tells "
-                  "a failed step from an incomplete picture (render_incomplete). Check visual.first_frame_complete and visual.video_cost_ms. wait (45 s "
-                  "by default) is how long this call waits, not a limit of the run. A render can outlast wait: poll "
-                  "the run_id, whose "
-                  "video.png_files counts the frames written so far. In a run that also takes ordinary PNGs that "
-                  "count includes them (it goes with video.requested_png_files) and video.video_png_files counts "
-                  "the video's own out of video.requested_frames. In the report, video.path names the MP4, with "
-                  "frames, fps and duration_seconds measured from the file, requested_fps, requested_frames, "
-                  "captured_frames, simulation_fps and render_fps; video.error says why there is none (the PNGs "
-                  "stay), and hints say when samples or assets were missing. A capture run answers "
-                  "short however many frames it has (first and last capture, captures_omitted, the folder and file "
-                  "pattern); log is the path of its whole report.json. "
-                  "SCRIPTED RUN (also used with perf enabled): acts as the player, stepped at 60 Hz faster than real time "
-                  "(the game's clocks follow). steps = actions in order, one per object, stopping at the first that "
-                  'fails: {"click": button text/name/path} {"prompt": ActionText/name} {"fire": remote, "args": [..]} '
-                  '{"key": "E", "hold": s} {"action": bound action} {"text": "..", "into": TextBox} '
-                  '{"wait": s | Luau condition} {"run": Luau}; options: times, every (s), expect (Luau condition), '
-                  "timeout (s), on, optional. A step waits for its target or condition up to timeout (default 5 s of "
-                  "game time) before it fails, optional or not: give a short timeout to a target that may not exist. "
-                  "seconds = game-time cap. "
-                  "real_seconds = real-time cap (default 45 s, or 600 s when a step records video; max 600). "
-                  "watch = {name: Luau} "
-                  "says what changed. Luau sees player, gui, character; here probe runs after the steps. "
-                  'until = Luau stop condition; speed = "max" or game seconds per real second (time.speed_achieved '
-                  "says what a heavy place really reached). "
-                  "device = phone|tablet|pc|laptop|console|WxH [portrait] or a list (one run each), with a GUI audit outside visual runs: "
-                  'cut off screen, text that does not fit, overlaps ({"layout": true} audits at a step). '
-                  'players = how many or which users; "as": 2 in a step acts as the second, Luau sees p1..pN. '
-                  "LONG RUNS: after wait s the call answers running + run_id while the run goes on; call "
-                  'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
-                  f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
-                  "answered while one waits. Keep every run_id: it is the only handle to that run. "
-                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each step "
-                  "(why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
-                  "http_off count assets that did not load and web calls refused), not_covered (what still needs "
-                  'Studio; each topic once per session); report="full" adds output and details. A report too large '
-                  "for one reply comes as truncated + run_id with the verdict, warnings and file paths, and "
-                  "report_offset pages the whole JSON.",
+    "play_test": (tool_play_test, "Headless Play without Studio. Put every check and camera angle in the steps of "
+                                  'one run. WORLD: file (local .rbxl or .rbxlx), source="saved" (last saved to '
+                                  'Roblox, works while Studio has the place open), "last" (last live export) or live '
+                                  "(default, needs connect). Isolated: local DataStores, never saves or publishes. "
+                                  "WITHOUT STEPS it plays seconds at real speed; probe (Luau) starts with it and its "
+                                  "return ENDS the run. WITH STEPS (or mode, watch, until, device, players, perf) it "
+                                  "acts as the player, faster than real time, up to the first step that fails, then "
+                                  'runs probe. One action per step: {"click": button text/name/path} {"click_3d": '
+                                  'Workspace path} {"prompt": ActionText/name} {"fire": remote, "args": [..]} '
+                                  '{"key": "E", "hold": s} {"action": bound action} {"text": "..", "into": TextBox} '
+                                  '{"wait": s | Luau condition} {"run": Luau} {"layout": true} {"capture": ..}. '
+                                  "Options: times, every (s), expect (Luau condition), timeout (default 5 s, waited "
+                                  "in full for a missing target), on, optional, as. Luau sees player, gui, "
+                                  'character, and p1..pN with players. PICTURES: {"capture":true} or '
+                                  '{"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to 100 a run, with one '
+                                  "player and no allow_http, profile or seeds. "
+                                  '{"capture":{"video":true,"fps":60,"duration":21.6}} gives an MP4, up to 1800 '
+                                  "frames and 30 s a run. Private assets need asset_auth. replication: server and "
+                                  "client worlds of a disposable local fixture, with file and steps. After wait s it "
+                                  "answers running + run_id: call again with it, or with cancel=true. ANSWER: ok "
+                                  "(false when a step failed or the game kicked a player: kicked), steps (why, "
+                                  "similar names), watch, errors, assets_failed, http_off, engine_gaps, not_covered "
+                                  "(what still needs Studio). steps_ok tells a failed step from render_incomplete. "
+                                  "help topic=play_test has the rest: video, assets, replication, report.",
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
-                   "strict_apis": {**B, "default": False,
-                                   "description": "Require api_diagnostics in plain or scripted runs."},
+                   "strict_apis": {**B, "default": False},
                    "source": {**S, "enum": ["live", "saved", "last"],
-                              "description": "live (default, needs connect), saved (downloads the version last saved to "
-                                             "Roblox; needs the Open Cloud key), last (the last live export kept)"},
-                   "local_scripts": {"description": "true plays the local script files over the place's own scripts. A "
-                                                    "list plays only those files, as paths under "
-                                                    "studio/<place>/Files (file = needs place too)"},
-                   "seconds": {**N, "description": "Game seconds. Defaults to 10, or 300 with steps or until. "
-                                                   "Maximum 300 for plain runs and 3600 for scripted runs."},
+                              "description": "saved needs the Open Cloud key"},
+                   "local_scripts": {"description": "true plays unsent script edits, a list only those paths"},
+                   "seconds": {**N, "description": "game time: default 10 (max 300), scripted 300 (max 3600)"},
                    "probe": S, "probe_target": {**S, "enum": ["server", "client"]},
                    "allow_http": B, "profile": S, "reset_profile": B, "limit": N, "seed_from_real": B,
-                   "user": {**S, "description": "Roblox username or UserId to simulate (a negative ID is a local test "
-                                                "player). Nobody is signed in."},
+                   "user": {**S, "description": "name or UserId to simulate, never signed in"},
                    **ASSET_OPTIONS,
-                   "asset_auth": {**S, "enum": ["studio"],
-                                  "description": "New run only. Checks eligible saved IDs with local Studio access. "
-                                                 "The player stays signed out. Not with allow_http, "
-                                                 "seed or seed_from_real."},
+                   "asset_auth": {**S, "enum": ["studio"]},
                    "asset_account": {**S, "enum": ["studio"],
-                                     "description": "Another name for asset_auth. Give one of them. Two values that "
-                                                    "differ are refused."},
+                                     "description": "same as asset_auth"},
                    "seed": {"type": "array", "items": O,
-                            "description": 'entries to copy, e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]'},
-                   "mode": {**S, "enum": ["edit", "play", "check"],
-                            "description": "check runs without rendering. Focus-only captures default to Edit."},
-                   "force": {**B, "description": "Bypass reuse of an unchanged Play result."},
-                   "steps": {"type": "array", "items": O, "description": 'With replication, use only run or numeric wait as described there. '
-                             'Shared Play actions include click (text, path or [x,y]), click_3d (Workspace path), '
-                             'capture: true or {focus, yaw, pitch, padding, from, at, hud, region:[x,y,w,h], element, scale, compare, '
-                             'video, fps, duration, preview, wait_assets}. Use file or source=saved or live. PNG-only steps take up to 100 frames a run. '
-                             'wait_assets is boolean (true allows 30 seconds) or seconds in (0,30]. For video, preview=true '
-                             'defaults to 15 fps and scale 0.5 while preserving explicit cadence and scale. '
-                             'capture.video=true with fps (0.1–60 per second of game time) and duration (game seconds, up to 30) '
-                             'or step times (frames, up to 1800) also writes an MP4; every must equal 1/fps or be left out. '
-                             'A run holds up to 1800 frames and 30 s of video in all, its PNG-only frames '
-                             '(still up to 100) included. Video steps are adjacent and take no compare. '
-                             'capture.compare requires run (visual.captures[].run '
-                             'matching run-[a-z0-9_]{8} in this workspace, distinct from polling run_id) '
-                             'and integer frame 1–100, in a run that records no video. Optional tolerance '
-                             '(integer 0–255) and max_changed_ratio (0–1) default to zero. Positive integer times advances '
-                             'the reference frame each time. No optional steps for comparisons. Match frame and time in Play. '
-                             'Assert outcomes with expect before capture.'},
-                   "watch": {"description": 'values to follow: {"trait": "player:GetAttribute(\'Trait\')"}'},
-                   "until": {**S, "description": "Luau condition that ends the run, e.g. workspace:GetAttribute('Wave') >= 5"},
-                   "speed": {"description": '"max" (default) or game seconds per real second (1 = real time)'},
-                   "real_seconds": {**N, "description": "scripted run: the most real time each run takes (default 45, also "
-                                                        "for PNG-only captures, or 600 when a step records video; max 600). "
-                                                        "Explicit wait_assets extends the PNG default up to that cap. "
-                                                        "Without it a run may add up to 90 s while its downloads advance. "
-                                                        "Poll by run_id if it outlasts wait."},
+                            "description": 'e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]'},
+                   "mode": {**S, "enum": ["edit", "play", "check"]},
+                   "force": B,
+                   "steps": {"type": "array", "items": O, "description": "capture: true or {focus, yaw, pitch, "
+                                                                         "padding, from, at, hud, region:[x,y,w,h], "
+                                                                         "element, scale, compare, video, fps, "
+                                                                         "duration, preview, wait_assets}, with "
+                                                                         "times for more frames. capture.compare: "
+                                                                         "{run, frame, tolerance, "
+                                                                         "max_changed_ratio}, run being an earlier "
+                                                                         "visual.captures[].run, not its run_id"},
+                   "watch": {"description": "{\"trait\": \"player:GetAttribute('Trait')\"}"},
+                   "until": {**S, "description": "Luau condition"},
+                   "speed": {"description": '"max" (default) or game seconds per real second'},
+                   "real_seconds": {**N, "description": "real-time cap: default 45, 600 when a step records video "
+                                                        "(max 600)"},
                    "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
-                            "description": "seconds this call waits for the report before answering run_id (default 45, "
-                                                "for PNG and video runs alike; it does not limit the run, real_seconds "
-                                                "does; MCP clients drop a call after about 60)"},
-                   "run_id": {**S, "description": 'Use the exact ID to read or cancel a specific run. "last" selects the only '
-                                                  'pending or unread run in this workspace and session, shared or isolated, '
-                                                  'and is refused while several are pending. '
-                                                  'Isolated runs require project/alias in a multi-project catalog either way.'},
-                   "report_offset": {"type": "integer", "minimum": 0,
-                                     "description": "with run_id, fetch a large report from next_offset in characters"},
-                   "cancel": {**B, "description": "with run_id: stop that run"},
-                   "device": {"description": '"phone", "tablet", "pc", "laptop", "console", "800x600", "phone portrait", or a list'},
-                   "players": {"description": "how many players (2) or their usernames/UserIds, the first included"},
+                            "description": "seconds before answering run_id; not a limit of the run"},
+                   "run_id": {**S, "description": '"last": the only pending or unread run, refused while several are '
+                                                  "pending"},
+                   "report_offset": {"type": "integer", "minimum": 0},
+                   "cancel": B,
+                   "device": {"description": 'phone, tablet, pc, laptop, console, "800x600", or a list'},
+                   "players": {"description": "how many, or names/UserIds"},
                    "report": {**S, "enum": ["short", "full", "verdict"]},
-                   "on": {**S, "enum": ["server", "client"], "description": "where Luau conditions run (default server)"}}),
-    "seed_assets": (tool_seed_assets, "Prepare a place's assets for an authorized capture, without Play: no "
-                    "script runs, no player joins, no GPU, nothing is saved or published. It reads the assets the place "
-                    "file names with the access of the Studio account signed in on this computer and keeps them in this "
-                    'workspace\'s cache. Needs an explicit asset_auth="studio" and one source: file, a place file inside '
-                    'this workspace, or source="saved", the version last saved to Roblox (needs the Open Cloud key). '
-                    "Use asset_paths to prioritize a screen. asset_report shows budgets and failures. Use ids or "
-                    "from_run to select a subset. Each selected asset still requires scope membership and "
-                    "current permission. Takes no player, steps or scripts. Reply: ok (false when some assets stayed out), "
-                    "asset_access (total, authorized, failed, and per reason such as http_403 a count with up to 8 "
-                    "sample IDs; truncated when there are more), asset_scope (time_limit and byte_limit counts), "
-                    "asset_note and hints saying what to do. Then run "
-                    'play_test on the same file or source with asset_auth="studio": the preparation gives a guest run '
-                    "no access. Waits up to wait s, then answers running + run_id: call again with that run_id (and the "
-                    "same place) for the report, or with cancel=true.",
-                    {**PLACE, "file": {**S, "description": "place file inside this workspace, relative to it or absolute"},
-                     "source": {**S, "enum": ["saved"], "description": "the version last saved to Roblox"},
-                     "asset_auth": {**S, "enum": ["studio"], "description": "Required: this or asset_account."},
-                     "asset_account": {**S, "enum": ["studio"], "description": "Another name for asset_auth. Give one of them."},
+                   "on": {**S, "enum": ["server", "client"], "description": "where Luau conditions run"}}),
+    "seed_assets": (tool_seed_assets, "Prepare a place's assets for an authorized capture, without Play, scripts, "
+                                      "GPU or save: reads what the place names with the access of the Studio account "
+                                      "signed in here, into this workspace's cache. Needs an explicit "
+                                      'asset_auth="studio" and one source: file, or source="saved" (needs the Open '
+                                      "Cloud key). asset_paths puts a screen first, ids or from_run select a subset. "
+                                      "Answer: ok (false when some stayed out), asset_access (authorized, failed by "
+                                      "reason), asset_scope, asset_note, hints. Then run play_test on the same "
+                                      'source with asset_auth="studio": the preparation gives a guest run no access. '
+                                      "After wait s it answers running + run_id: call again with it, or with "
+                                      "cancel=true.",
+                    {**PLACE, "file": {**S, "description": "inside this workspace"},
+                     "source": {**S, "enum": ["saved"]},
+                     "asset_auth": {**S, "enum": ["studio"]},
+                     "asset_account": {**S, "enum": ["studio"], "description": "another name for asset_auth"},
                      **ASSET_OPTIONS,
                      "asset_cache": {**ASSET_OPTIONS["asset_cache"], "enum": ["use", "refresh"]},
                      "ids": {**A, "minItems": 1, "maxItems": play_assets.MAX_ASSETS,
                              "items": {"type": "integer", "minimum": 1, "maximum": play_assets.MAX_ID},
-                             "description": "Positive asset IDs in the authorized scope. Omit from_run."},
+                             "description": "asset IDs in the authorized scope, without from_run"},
                      "from_run": {**S, "pattern": "^run-[a-f0-9]{24}$",
-                                  "description": "Exact local asset_failure_run. Retry recoverable failures only. "
-                                                 "Omit ids. Rechecks the source, selection and Studio access."},
+                                  "description": "asset_failure_run whose recoverable failures to retry, without ids"},
                      "wait": {**N, "minimum": 0, "maximum": MAX_PLAY_WAIT_SECONDS, "default": PLAY_WAIT_SECONDS,
-                              "description": "seconds this call waits for the report before answering run_id (default 45)"},
-                     "run_id": {**S, "description": "the ID a seed_assets call answered: read its report or cancel it"},
-                     "cancel": {**B, "description": "with run_id: stop that preparation"}}),
-    "undo": (tool_undo, "Undo or redo this session's set_properties/create_instance/delete_instance/live_luau calls (one step per call; "
-             "skips what a collaborator changed since); history shows the next labels.",
+                              "description": "seconds to wait before answering run_id"},
+                     "run_id": {**S},
+                     "cancel": B}),
+    "undo": (tool_undo, "Undo or redo this session's instance and live_luau edits, one step per call (skips what a "
+                        "collaborator changed since). history shows the next labels.",
              {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}}),
-    "studio_tools": (tool_studio_tools, "List live Studio MCP tools. Use names_only=true or tool for its full schema.",
+    "studio_tools": (tool_studio_tools, "List live Studio MCP tools: names_only=true for the names, tool for the "
+                                        "fields of one (full=true: its schema as Studio sends it).",
                      {**PLACE, "names_only": B, "tool": S, "full": B}),
-    "studio_call": (tool_studio_call, "Call one advertised Studio tool. Check list_roblox_studios and get_studio_state. "
-                    "Pin arguments.studio_id during Play, for ambiguous sessions, local files and the start page (list_place/open_place). "
-                    "Keep Play running while editing or verifying. Explicitly choose "
-                    "arguments.datamodel_type on tools that support it. multi_edit uses Edit and survives Stop without "
-                    "guaranteed hot reload. execute_luau accepts available Edit (default outside Play), Server or Client "
-                    "(temporary). Verify effects with a separate read on the same studio_id and target. Use search_game_tree "
-                    "with that target only when advertised. freshRequire(moduleScript) bypasses that module's cache. Never save or close during Play. "
-                    "Opening, closing, saving, starting/stopping Play, plugin actions and permission changes each need "
-                    "separate user approval and confirm=true. "
-                    "Re-list sessions after transitions. Never replay an unconfirmed action.",
+    "studio_call": (tool_studio_call, "Call one advertised Studio tool. Check list_roblox_studios and "
+                                      "get_studio_state. Pin arguments.studio_id during Play, for ambiguous "
+                                      "sessions, local files and the start page (list_place/open_place), and "
+                                      "explicitly choose arguments.datamodel_type where supported: Edit (default "
+                                      "outside Play), Server or Client (temporary). Keep Play running while editing "
+                                      "or verifying. Verify effects with a separate read on the same studio_id and "
+                                      "target. multi_edit uses Edit, without guaranteed hot reload; "
+                                      "freshRequire(moduleScript) in execute_luau bypasses that module's cache. "
+                                      "Never save or close during Play. Opening, closing, saving, starting/stopping "
+                                      "Play, plugin actions and permission changes each need separate user approval "
+                                      "and confirm=true. Never replay an unconfirmed action.",
                     {**PLACE, "tool": S, "arguments": O, **CONFIRM,
-                     "template": {**B, "description": "open_place with a template ID from the last list_place template page"},
-                     "local_file": {**S, "description": "absolute workspace file path for an already open local Studio"}}),
+                     "template": {**B, "description": "open_place with an ID from the last template page"},
+                     "local_file": {**S, "description": "absolute path of a local file already open in Studio"}}),
     "cloud_luau": (tool_cloud_luau, "Run Luau on a Roblox cloud server against the saved place (no Studio; DataModel "
                    "changes are not saved; DataStores work). Returns return values and logs. task polls a running task.",
                    {**PLACE, "script": S, "file": S, "version": N, "timeout": N, "wait": N, "task": S}),
     "game_passes": (monetization("game-passes"), "Game passes via Open Cloud: list, get, create, update (name, "
-                    "description, price, isForSale, image file).",
+                                                 "description, price, isForSale, image file). list answers ID, name, "
+                                                 "price and sale state; get or full=true everything.",
                     {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                      "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "isTrialEnabled": B,
                      "image": S, "for_sale": B, "page_token": S, "full": B}),
-    "developer_products": (monetization("developer-products"), "Developer products via Open Cloud: list, get, create, update.",
+    "developer_products": (monetization("developer-products"), "Developer products via Open Cloud: list, get, "
+                                                               "create, update. list answers ID, name, price and "
+                                                               "sale state; get or full=true everything.",
                            {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                             "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "image": S,
                             "for_sale": B, "page_token": S, "full": B}),
@@ -5576,6 +5449,8 @@ TOOLS = {
     "packages": (tool_packages, "Packages with scripts: list, or publish a version (preview without confirm; offline "
                  "builds it without Studio).", {**PLACE, "action": {**S, "enum": ["list", "publish"]}, "package": S,
                                                     "offline": B, **CONFIRM}),
+    "help": (tool_help, "The whole text and fields of a tool (topic=play_test) or a guide (topic=pages/save). The "
+                        "descriptions here are the short form. Without topic: the index.", {"topic": S}),
 }
 
 
@@ -5649,7 +5524,7 @@ def handle(game, message):
             raise LookupError(f"Unknown tool {name}")
         try:
             name, arguments = mcp_tools.resolve(name, arguments)
-            value = (mcp_tools.help_text(TOOLS, arguments) if name == "help" else
+            value = (tool_help(game, arguments) if name == "help" else
                      mcp_brief.shorten(name, arguments, call_tool(game, name, arguments)))
             if isinstance(value, studio_session.Capture):
                 if value.image:

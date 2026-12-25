@@ -430,7 +430,7 @@ class ToolAnswerTests(unittest.TestCase):
         self.assertIn("rebuild", connect["inputSchema"]["properties"])
         for field in ("source", "wait", "run_id", "cancel"):
             self.assertIn(field, play["inputSchema"]["properties"])
-        for said in ("run_id", "real_seconds", "kicked", "assets_failed"):
+        for said in ("run_id", "kicked", "assets_failed", "help topic=play_test"):
             self.assertIn(said, play["description"])
         self.assertIn("names_only", described["studio_tools"]["inputSchema"]["properties"])
         self.assertIn('source="saved"', mcp.INSTRUCTIONS)

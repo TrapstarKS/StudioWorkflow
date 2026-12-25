@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest import mock
 
-from studioworkflow import mcp, mcp_lanes, mcp_tools, mcp_transport
+from studioworkflow import mcp, mcp_lanes, mcp_tools, mcp_transport, tool_texts
 
 
 def request(name, /, **arguments):
@@ -171,18 +171,26 @@ class ShortListTests(unittest.TestCase):
         self.assertEqual(len(replies), 2)
 
     def test_help_has_the_index_the_full_text_and_the_guides(self):
-        def ask(topic=None):
-            reply = mcp.handle(self.game, request("help", **({"topic": topic} if topic else {})))
+        def ask(topic=None, mode="short"):
+            with mock.patch.dict(os.environ, {mcp_tools.LIST: mode}):
+                reply = mcp.handle(self.game, request("help", **({"topic": topic} if topic else {})))
             self.assertFalse(reply.get("isError"), text(reply))
             return json.loads(text(reply))
         index = ask()
         self.assertEqual(index["older_names"]["wait_synced"], ["sync action=wait"])
         self.assertIn("pages/save", index["guides"])
-        self.assertEqual(ask("play.run")["text"], mcp.TOOLS["play_test"][1])
+        self.assertEqual(ask("play.run")["text"], tool_texts.TEXTS["play_test"])
+        self.assertEqual(ask("play_test")["fields"]["steps"]["description"], tool_texts.FIELDS["play_test"]["steps"])
+        self.assertEqual(ask("checkpoint")["text"], mcp.TOOLS["checkpoint"][1])
         self.assertIn("steps", ask("play.run")["fields"])
         self.assertEqual(ask("edit")["actions"]["apply"]["older_name"], "apply")
         self.assertEqual(ask("get_instance")["call"], ["instances action=get"])
         self.assertIn("# Save the place", ask("pages/save")["text"])
+        # The other list has no actions, and its tools can share a name with one of these.
+        self.assertEqual(ask(mode="")["tools"], list(mcp.TOOLS))
+        self.assertEqual(ask("studio", mode=""), {"tool": "studio", "text": tool_texts.TEXTS["studio"],
+                                                  "fields": ask("studio.save")["fields"]})
+        self.assertNotIn("call", ask("get_instance", mode=""))
         self.assertTrue(mcp.handle(self.game, request("help", topic="../AGENTS"))["isError"])
 
 

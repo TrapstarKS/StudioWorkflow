@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import bridge, mcp
+from studioworkflow import bridge, mcp, tool_texts
 
 from test_mcp_130 import call
 from test_mcp_integrity import CURRENT, OFFLINE, PAUSE, READY, REBASE, STALE, Place, SyncCase, edited, sha
@@ -459,7 +459,10 @@ class UnansweringStudioTests(unittest.TestCase):
 
 class CatalogTests(unittest.TestCase):
     def test_the_descriptions_name_every_answer_that_is_not_a_sync(self):
-        waited = mcp.TOOLS["wait_synced"][1]
+        for state in ("pending", "offline", "busy", "blocked", "unverified", "not_found", "unknown", "local_only",
+                      "unbased", "deleted_in_studio", "place_ahead", "nothing_pending=true"):
+            self.assertIn(state, mcp.TOOLS["wait_synced"][1])
+        waited = tool_texts.TEXTS["wait_synced"]
         for phrase in ("nothing_pending=true with all_synced=false, since no file was compared",
                        "place_ahead and unknown (no inventory yet)",
                        "these are what the bridge last saw, and the note says so",

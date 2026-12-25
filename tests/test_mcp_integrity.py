@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from studioworkflow import __version__, bridge, mcp
+from studioworkflow import __version__, bridge, mcp, tool_texts
 
 from test_mcp_130 import StatusGame, call
 
@@ -379,7 +379,8 @@ class SyncProofTests(SyncCase):
         self.assertIn("Only in_sync and applied mean the place has the file", mcp.TOOLS["wait_synced"][1])
 
     def test_the_description_tells_sync_from_save(self):
-        said = mcp.TOOLS["wait_synced"][1]
+        self.assertIn("A saved version is another question: studio action=saved", mcp.TOOLS["wait_synced"][1])
+        said = tool_texts.TEXTS["wait_synced"]
         for phrase in ("the bridge's copy of the observed place holds the same text",
                        "applied when the place was seen holding the source that was sent",
                        "Neither says a saved version of the place holds it: studio action=saved does",
