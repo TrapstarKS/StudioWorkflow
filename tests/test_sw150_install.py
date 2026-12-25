@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
-from studioworkflow import __version__, installation, supervisor
+from studioworkflow import __version__, detached, installation, supervisor
 
 
 class StartupTest(unittest.TestCase):
@@ -40,6 +40,7 @@ class StartupTest(unittest.TestCase):
         self.known = self.enterContext(patch.object(installation, "_windows_startup_folder", return_value=self.folder))
         self.launch = self.enterContext(patch.object(subprocess, "run"))
         self.direct = self.enterContext(patch.object(subprocess, "Popen"))
+        self.enterContext(patch.object(detached, "OUTSIDE", True))  # off Windows a start would go through run
         self.request_stop = supervisor.request_stop
         self.stop = self.enterContext(patch.object(supervisor, "request_stop"))
         self.health = self.enterContext(patch.object(installation, "bridge_health", return_value={"code": {}}))
