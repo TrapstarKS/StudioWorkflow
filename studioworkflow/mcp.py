@@ -2436,6 +2436,36 @@ def blocked_file(path, issue, operation):
     return result
 
 
+def settling_call(place, path, issue, info):
+    """What ends the block of this file, from the status of the place, or None when only the detail tells."""
+    target = f' path="{path}" place="{place}"'
+    if "local_sha256" in issue and issue["studio_sha256"] is None:
+        return (f'apply create=true paths=["{path}"] place="{place}" makes the script again. If it was deleted on purpose, '
+                "delete the file instead.")
+    if "local_sha256" in issue and issue["local_sha256"] is None:
+        return (f"hold action=rebase{target} keep=studio brings the file back. Deleting the script too is delete_instance, "
+                "when the user wants that.")
+    if call := mcp_call(issue.get("hint")):
+        return call
+    if info.get("outbound_paused") or info.get("restart_required"):
+        return sync_advice(info, [])
+    return f"apply{target}" if info.get("auto_sync") is False and not issue else None
+
+
+def name_settling_calls(game, place, rows):
+    """/wait only says why a file is blocked. status also knows the call that settles it."""
+    blocked = [row for row in rows if row["state"] == "blocked"]
+    if not blocked:
+        return
+    info = {}
+    with contextlib.suppress(ToolError, RuntimeError, ValueError, OSError, sqlite3.Error):
+        info = game.cli("status", "--place", place).get(place) or {}
+    issues = {issue.get("path"): issue for issue in info.get("sync_issues") or []}
+    for row in blocked:
+        if info and (call := settling_call(place, row["path"], issues.get(row["path"]) or {}, info)):
+            row["next"] = call
+
+
 def edit_left(game, operation, *, answering):
     """Whether this edit left and its result is unknown. One on its way counts when no editor in Edit can answer."""
     state = None
@@ -2467,7 +2497,7 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
         return {"path": path, "state": state, "detail": detail, "operation": operation,
                 "note": EDITOR_NOTE.format(next=kept)}
     if state in ("blocked", "package"):
-        return {**blocked_file(path, {"detail": detail}, operation), "next": "verify_sync"}
+        return blocked_file(path, {"detail": detail}, operation)
     result = {"path": path, "state": "pending", "operation": operation, "detail": detail}
     if state == "held":
         return {**result, "sync": "held", "note": HELD_NOTE}
@@ -2499,8 +2529,9 @@ def wait_synced(game, a, place, paths):
             ready = answer.get("state") == "ready"
             if trusted and "rest" in a and all(item.get("confirmed") is True for item in files):
                 a["rest"].update(mcp_bridge.rest_of_place(answer.get("others")))
-            return ([waited_file(game, place, item, playing, timeout, ready=ready) for item in files],
-                    waited or None, None)
+            rows = [waited_file(game, place, item, playing, timeout, ready=ready) for item in files]
+            name_settling_calls(game, place, rows)
+            return rows, waited or None, None
         a = {**a, "timeout": max(0.0, timeout - waited)}
     return poll_synced(game, a, place, paths, grace)
 

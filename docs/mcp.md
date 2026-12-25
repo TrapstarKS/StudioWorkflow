@@ -559,7 +559,7 @@ After the last edit of a script task call `finish` once with every changed file 
 | `syntax_error` | `errors` has the file, line and message. The bridge sends what is saved, so the place can already hold that text. |
 | `pending` | An edit is on its way, the place is in Play, the index was busy or a file changed during the check. Call it again, after Play in that case. |
 | `offline` | No editor observes the place. |
-| `not_in_place` | A file needs a decision, such as a conflict, a hold or a script that does not exist in the place yet. |
+| `not_in_place` | A file needs a decision, such as a conflict, a hold, a paused sync or a script that does not exist in the place yet. Its `next` is the call that settles it, when one does. |
 
 Without `paths` it covers the whole place: every file is compiled and compared, as `verify_sync` does. That costs more, and with `save` only the files that still differed when the call began are compared with the saved version. With none, `saved_content` is `not_compared`. Name the files to prove them.
 

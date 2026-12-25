@@ -474,6 +474,58 @@ class RealBridgeTests(live.LiveCase):
             waited = mcp.call_tool(self.game, "wait_synced", {"paths": [self.path], "place": "main"})
             self.assertEqual((waited["files"][0]["state"], waited["files"][0].get("held", False)), ("in_sync", held))
 
+    def test_a_blocked_file_comes_with_the_call_that_settles_it(self):
+        """Each `next` is carried out as it is written, and then the same file is in place."""
+        file = self.root / "studio/main/Files" / self.path
+
+        def blocked(call):
+            result = self.finish(paths=[self.path], timeout=0)
+            self.assertEqual((result["verdict"], result["files"][0]["state"]), ("not_in_place", "blocked"))
+            for said in (result["next"], result["files"][0]["next"]):
+                self.assertIn(call.format(path=self.path), said)
+
+        def settled():
+            self.ws.auto_sync()
+            self.assertEqual(self.finish(paths=[self.path])["verdict"], "in_place")
+
+        def hold(**fields):
+            mcp.call_tool(self.game, "hold", {"action": "rebase", "path": self.path, "place": "main", **fields})
+
+        self.local("return 1\n")
+        self.local("return 5\n")
+        self.post("/changes", scripts=[self.record("return 9\n")])
+        blocked('hold action=rebase path="{path}" place="main"')
+        hold(keep="studio")
+        settled()
+        file.unlink()
+        blocked('hold action=rebase path="{path}" place="main" keep=studio')
+        hold(keep="studio")
+        settled()
+        for scope in ({"place": "main"}, {}):
+            mcp.call_tool(self.game, "pause_sync", {"paused": True, **scope})
+            self.local("return 5\n")
+            blocked("pause_sync paused=false")
+            mcp.call_tool(self.game, "pause_sync", {"paused": False, **scope})
+            self.local("return 9\n")
+            settled()
+
+    def test_a_script_that_the_place_lost_is_made_again_not_rebased(self):
+        self.local("return 1\n")
+        self.ws.checkout("main", self.path)
+        self.local("return 5\n")
+        self.open(self.record(path="ReplicatedStorage/Other.luau"))
+        self.ws.auto_sync()
+        self.assertIn(f'apply create=true paths=["{self.path}"]', self.finish(paths=[self.path], timeout=0)["next"])
+        self.assertNotIn("hint", self.ws.status("main")["main"]["sync_issues"][0])
+
+    def test_with_automatic_sync_off_a_file_is_sent_by_name(self):
+        settings = self.root / "studio-workflow.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_text(encoding="utf-8")), "auto_sync": False}), encoding="utf-8")
+        self.ws.config["auto_sync"] = False
+        self.local("return 5\n")
+        result = mcp.call_tool(mcp.Game(self.root), "finish", {"place": "main", "paths": [self.path], "timeout": 0})
+        self.assertEqual(result["next"], f'apply path="{self.path}" place="main"')
+
     def test_a_stopped_bridge_is_started_first(self):
         self.local("return 1\n")
         with (mock.patch.object(mcp_bridge, "AUTO_START", True), mock.patch.object(mcp_bridge, "due", return_value=False),

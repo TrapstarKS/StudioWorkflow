@@ -24,7 +24,7 @@ NEXT = {
     "play": "The place is in Play: report the edit as pending, keep Play running and call finish after it.",
     "busy": "The local index was busy and nothing was read. Call finish again.",
     "offline": "status says what is connected and what to call. Do not report the files as delivered.",
-    "not_in_place": "Settle each file by its state, then call finish again. Do not report them as delivered.",
+    "not_in_place": "Settle each file by its state and detail, then call finish again. Do not report them as delivered.",
 }
 ON_ITS_WAY = "The bridge has not closed an earlier edit, which can still reach the place. Call finish again."
 CHANGED = "A file changed while it was being checked. Call finish again."
