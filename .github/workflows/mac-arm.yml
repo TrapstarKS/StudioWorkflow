@@ -1,0 +1,87 @@
+# Every night when main changed, and by hand before a release. Not on each merge: GitHub cancels a job that found no
+# free Apple Silicon machine in 15 minutes, and that failed main without running a single test.
+name: Mac ARM
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      mac:
+        description: 'Only these stages, such as "build check" (empty: everything)'
+      machines:
+        description: 'Other machines, such as ["macos-15", "macos-26"] when no macos-latest is free'
+
+permissions:
+  contents: read
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.look.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: look
+        run: |
+          recent=$(git log -1 --since='25 hours ago' --format=%h)
+          echo "run=${{ github.event_name == 'workflow_dispatch' && 'yes' || '$recent' }}" >> "$GITHUB_OUTPUT"
+
+  # tests/mac_job.py runs each stage with its own limit, writes the summary as it goes and fails at the end.
+  # tc needs a private repository, so a Play runs here only from the published package.
+  mac:
+    name: mac (${{ matrix.os }})
+    needs: changed
+    if: needs.changed.outputs.run
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.machines || '["macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: |
+            3.11
+            3.14
+      - name: Read the compiler and the dependencies for the cache key
+        id: rust
+        run: |
+          deps=$(cat tools/Cargo.lock core/Cargo.lock | sed '/^name = "studioworkflow/{n;d;}' | git hash-object --stdin)
+          echo "key=$(rustc --version | cut -d ' ' -f 2)-$deps" >> "$GITHUB_OUTPUT"
+      # Saved after a failure too, so the run that checks the fix does not compile the dependencies again.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: cargo-mac-${{ runner.arch }}-${{ steps.rust.outputs.key }}
+      - run: python3.14 -u tests/mac_job.py --python python3.14 --python python3.11 ${STAGES:+--only $STAGES}
+        env:
+          STAGES: ${{ inputs.mac }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            tools/target
+            core/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # Every log, and the picture of the Play for somebody to look at.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-job-${{ matrix.os }}
+          path: build/mac-job
+          if-no-files-found: ignore
+          retention-days: 14

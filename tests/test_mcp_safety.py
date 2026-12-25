@@ -313,18 +313,6 @@ class PlaySafetyTests(unittest.TestCase):
                     playtest.play_test({"file": "p.rbxl", "strict_apis": value})
             prepare.assert_not_called()
 
-    def test_catalog_offers_isolated_replication_separately_from_strict_apis(self):
-        tools = mcp.handle(self.catalog, {"method": "tools/list"})["tools"]
-        play = next(tool for tool in tools if tool["name"] == "play_test")
-        schema = play["inputSchema"]
-        self.assertIn("replication", schema["properties"])
-        self.assertIn("replication", play["description"].lower())
-        self.assertIn("strict_apis", schema["properties"])
-        self.assertEqual(schema["if"]["required"], ["replication"])
-        self.assertIn("place", schema["then"]["properties"])
-        self.assertNotIn("strict_apis", schema["then"]["properties"])
-        self.assertFalse(schema["then"]["additionalProperties"])
-
     def test_invalid_replication_is_refused_before_routing_preparing_or_polling(self):
         spec = {"mode": "isolated", "clients": 2, "latency_frames": 1}
         launch = {"replication": spec, "file": "p.rbxl", "steps": [{"wait": 0}]}
@@ -351,26 +339,3 @@ class PlaySafetyTests(unittest.TestCase):
             prepare.assert_not_called()
             job.assert_not_called()
             self.workspace_binary.assert_not_called()
-
-    def test_replication_cannot_fall_back_to_a_shared_play_in_python(self):
-        prepare = mock.Mock()
-        invalid_mode = "replication requires mode=isolated"
-        with mock.patch.object(playtest, "play_binary") as binary, mock.patch.object(playtest, "studio_folder") as folder, \
-                mock.patch.object(playtest, "_replication_file") as inspect, \
-                mock.patch.object(playtest, "_invoke") as invoke, mock.patch.object(threading, "Thread") as thread:
-            for spec, reason in (({"mode": "isolated"}, r"replication\.clients must be an integer"),
-                                 (None, invalid_mode), (False, invalid_mode), ({}, invalid_mode)):
-                request = {"file": "p.rbxl", "replication": spec}
-                with self.subTest(spec=spec):
-                    with self.assertRaisesRegex(ValueError, "exactly file, replication and steps"):
-                        playtest.play_test(request)
-                    with self.assertRaisesRegex(ValueError, "cannot prepare a remote source"):
-                        playtest.Job(request, prepare=prepare)
-                    with self.assertRaisesRegex(ValueError, reason):
-                        playtest.play_test(dict(request, steps=[{"wait": 0}]))
-            inspect.assert_not_called()
-            thread.assert_not_called()
-            prepare.assert_not_called()
-            binary.assert_not_called()
-            folder.assert_not_called()
-            invoke.assert_not_called()

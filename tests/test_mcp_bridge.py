@@ -18,6 +18,7 @@ from studioworkflow import bridge, bridge_ports, edit_owner, installation, mcp, 
 
 
 READY = edit_owner.View("ready", edit_owner.PLUGIN)
+ENSURE_BRIDGE = supervisor.ensure_bridge
 
 
 def item(path, state, **fields):
@@ -141,13 +142,13 @@ class WaitTests(BridgeCase):
     def test_an_editor_that_left_right_after_the_answer_confirms_nothing(self):
         self.editor.return_value = edit_owner.View("recovering")
         self.answers = [reply(item("A.luau", "synced"))]
-        result = self.wait(timeout=0.2)
+        result = self.wait(timeout=0.05)
         self.assertEqual(result["state"], "pending")
 
     def test_a_new_ready_editor_cannot_confirm_the_previous_inventory(self):
         self.editor.return_value = edit_owner.View("ready", edit_owner.PLUGIN, ("new", 2, "snap", 1, "b" * 32))
         self.answers = [{**reply(item("A.luau", "synced")), "inventory_id": "a" * 32}]
-        self.assertEqual(self.wait(timeout=0.2)["state"], "pending")
+        self.assertEqual(self.wait(timeout=0.05)["state"], "pending")
         self.answers[0]["inventory_id"] = "b" * 32
         self.assertEqual(self.wait(timeout=0.2)["state"], "in_sync")
 
@@ -183,7 +184,7 @@ class WaitTests(BridgeCase):
             with self.subTest(file=file, place=place, operation=operation), \
                     mock.patch.object(self.game, "cli", return_value={"id": "op", "state": operation}):
                 self.answers = [reply(item("A.luau", file, operation_id="op"), state=place)]
-                result = self.wait(timeout=0.2, offline_wait=0)
+                result = self.wait(timeout=0.05, offline_wait=0)
                 self.assertEqual((result["state"], result["operation"]), (expected, "op"))
                 self.assertEqual("never sent again" in result["note"], expected == "uncertain")
 
@@ -230,7 +231,7 @@ class RestartTests(BridgeCase):
         self.game.state.mkdir(exist_ok=True)
         (self.game.state / "bridge.lock").write_bytes(b"")
 
-    def elected(self, workspace, timeout):
+    def elected(self, workspace, timeout, held=None):
         self.waited.append(timeout)
         installation._start_direct(workspace)
         running = installation.bridge_health(workspace, 1) is not None
@@ -327,6 +328,19 @@ class RestartTests(BridgeCase):
                                                else contextlib.nullcontext()):
                 mcp_bridge.WATCHES.clear()
                 self.assertEqual(mcp_bridge.ensure(self.game)["state"], "restarted")
+
+    def test_a_stop_that_ends_during_the_wait_is_not_undone(self):
+        def stopped_meanwhile(workspace, timeout, **options):
+            (self.game.state / "supervisor.heartbeat").write_text(
+                json.dumps({"state": "stopped", "reason": "stop_requested"}), encoding="utf-8")
+            return None, "timeout"
+
+        self.locked.side_effect = lambda workspace, answers=iter((False, True)): next(answers, False)
+        with mock.patch.object(supervisor, "ensure_bridge", ENSURE_BRIDGE), \
+                mock.patch.object(installation, "probe_bridge", side_effect=stopped_meanwhile):
+            answer = mcp_bridge.ensure(self.game, 0.5)
+        self.launch.assert_not_called()
+        self.assertEqual((answer["state"], answer["reason"]), ("stopped", "it was stopped on purpose"))
 
     def test_a_bridge_that_does_not_come_back_is_not_tried_on_every_call(self):
         self.health.return_value = None

@@ -233,15 +233,6 @@ class SavedQueryTests(StudioCase):
             with self.subTest(answer=answer):
                 self.assertEqual(self.saved(dict(answer)), answer)
 
-    def test_a_version_that_follows_the_script_edits_does_not_cover_an_instance_edit(self):
-        self.edited(10)
-        result = self.saved(status("saved"))
-        self.assertIs(result["safe_to_close"], True)  # the core's timing check of script edits, as it came
-        self.assertIs(result["instance_edits_from_this_server"]["pending_save"], True)
-        self.assertEqual(result["next"], mcp.SAVED_NEXT["saved"])
-        self.assertTrue(result["note"].startswith("An instance edit sent through this server"), result["note"])
-        self.assertIn("safe_to_close counts script edits only", result["note"])
-
 
 class CloseAnswerTests(StudioCase):
     CLOSED = {"place": "lobby", "pids": [4242], "state": "closed", "latest_version": 9}

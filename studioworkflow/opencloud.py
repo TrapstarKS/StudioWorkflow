@@ -145,6 +145,8 @@ class OpenCloud:
         form = {k: v for k, v in (fields or {}).items() if v is not None}
         files = {"imageFile": Path(image)} if image else {}
         if action == "create":
+            if item_id:
+                raise CloudError("create makes a new item and takes no id. Use update to change one. Nothing was created.")
             if not form.get("name"):
                 raise CloudError("name is required")
             return self.call("POST", root, form=form, files=files)

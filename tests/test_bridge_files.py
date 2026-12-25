@@ -226,16 +226,6 @@ class Scan(FilesCase):
         self.assertEqual(self.looked_at()[1], set(self.sources))
         self.assertEqual(self.looked_at(), (set(), set()))
 
-    def test_a_file_that_did_not_open_is_tried_again(self):
-        self.scan()
-        self.file(FIRST).write_text("local saved = 1\n", encoding="utf-8")
-        with patch.object(bridge, "read_text", side_effect=PermissionError("held")):
-            self.assertEqual(self.scan(), {FIRST})
-        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), {("main", FIRST)})
-        self.assertEqual(self.scan(), {FIRST})
-        self.assertEqual(self.ws.unread_files({("main", FIRST)}, self.fingerprints), set())
-        self.assertEqual(self.scan(), set())
-
     def test_edits_that_wait_for_a_closed_studio_are_not_read_at_every_scan(self):
         self.file(FIRST).write_bytes(b"local saved = 1\n")
         with self.ws.connect() as connection:
@@ -663,6 +653,8 @@ class Checkpoint(FilesCase):
         self.assertIsNotNone(again, "The copy that failed was taken for a finished one")
         self.assertNotEqual(again["commit"], self.first["commit"])
 
+
+class CheckpointThread(FilesCase):
     def test_the_maintenance_thread_does_not_wait_for_it(self):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)

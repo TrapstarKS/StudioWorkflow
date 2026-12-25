@@ -3449,8 +3449,14 @@ def play_place(game, a, *, captures=None, hold=None):
             raise ToolError('No earlier export of this place is kept (a live play_test leaves one); use source="saved" '
                             "or file=")
         copy = PlaceCopy(last)
-        return (last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, copy,
-                copy.settle)
+        origin = {"from": "last"}
+
+        def prepare_last(job):
+            copy.settle(job)
+            # A live run may have replaced the copy since this call.
+            origin["exported_seconds_ago"] = max(0, round(time.time() - last.stat().st_mtime))
+
+        return last, key, origin, copy, prepare_last
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
     exported = PlaceCopy(last, path)
@@ -3949,6 +3955,17 @@ def play_preview(report):
     """What a caller needs before paging a large report. Small values are copied whole, never cut."""
     preview = {key: report[key] for key in PREVIEW_FIELDS
                if report.get(key) is not None and len(compact_json(report[key])) <= PREVIEW_VALUE}
+    problems = report.get("problems")
+    if isinstance(problems, dict):
+        preview["problems"] = {key: value for key, value in problems.items() if type(value) is int}
+    rows = report.get("errors", problems.get("groups") if isinstance(problems, dict) else None)
+    # ok can be true beside script errors, so the first ones are told here.
+    rows = [row for row in rows if not isinstance(row, dict) or row.get("level", "error") == "error"][:3] if isinstance(
+        rows, list) else []
+    if rows:
+        preview["errors"] = [{key: value[:300] if isinstance(value, str) else value for key, value in row.items()
+                              if key in ("message", "script", "line", "count")} if isinstance(row, dict)
+                             else str(row)[:300] for row in rows]
     assets = report.get("asset_report")
     if isinstance(assets, dict) and "asset_report" not in preview and isinstance(assets.get("failed"), list):
         preview["asset_report"] = play_assets.short_report(assets, limit=0)
@@ -4073,7 +4090,9 @@ def take_play_answer(run_id, job, full, offset):
                                    "groups_is_lower_bound applies only to groups.")
         else:
             # The verdict, the warnings and where the files are, so that paging is only for the details.
-            job.result.update({key: value for key, value in play_preview(report).items() if key not in job.result})
+            preview = play_preview(report)
+            job.result.update({key: value for key, value in preview.items() if key not in job.result})
+            job.result["omitted"] = [key for key in report if key != "ok" and preview.get(key) != report[key]]
     if offset is None:
         return job.result
     text = job.report_json
@@ -4186,10 +4205,13 @@ def tool_play_test(game, a):
             with PLAY_LOCK:
                 if PLAYS.get(run_id) is not job:
                     raise no_play(run_id)
-                if job.done.is_set() and job.result and "perf_id" in job.result:
+                if job.done.is_set() and isinstance(job.result, dict) and not job.cancelled:
                     del PLAYS[run_id]
-                    return {"run_id": run_id, "cancelled": False, "discarded": True, "perf_id": job.result["perf_id"],
-                            "note": "Play already finished. The report was discarded. Its performance reference is still saved."}
+                    reply = {"run_id": run_id, "cancelled": False, "discarded": True,
+                             "note": "Play already finished. The report was discarded."}
+                    if "perf_id" in job.result:
+                        reply["note"] += " Its performance reference is still saved."
+                    return {**reply, **{key: job.result[key] for key in ("ok", "perf_id") if key in job.result}}
             job.cancel()
             wait = min(10, wait)
         return play_answer(run_id, job, wait, a.get("report") == "full", offset)
@@ -5196,6 +5218,8 @@ def tool_datastore(game, a):
         require_confirm(a, f"{action} changes live player data.")
     if action == "set" and a.get("value") is None:
         raise ToolError("set needs value. Nothing was changed.")
+    if action == "increment" and (not float(a.get("amount") or 0).is_integer() or not float(a.get("amount") or 0)):
+        raise ToolError("increment needs amount, a whole number other than 0. Nothing was changed.")
     return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
                                   a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
 
@@ -5203,6 +5227,8 @@ def tool_datastore(game, a):
 def tool_messaging(game, a):
     place = game.place(a.get("place"))
     require_confirm(a, "Publishing reaches every live server of the experience.")
+    if not a.get("topic") or a.get("message") is None:
+        raise ToolError("publish_message needs topic and message. Nothing was published.")
     return game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message"))
 
 
@@ -5251,7 +5277,10 @@ def tool_badges(game, a):
         return game.cloud().create_badge(game.universe(place), a.get("name"), a.get("description", ""), a.get("image"),
                                          int(a.get("expected_cost", 0)))
     if action == "update":
-        return game.cloud().update_badge(a.get("id"), {k: a.get(k) for k in ("name", "description", "enabled")})
+        fields = {k: a.get(k) for k in ("name", "description", "enabled")}
+        if a.get("image") or all(value is None for value in fields.values()):
+            raise ToolError("update changes name, description or enabled, not the image. Nothing was changed.")
+        return game.cloud().update_badge(a.get("id"), fields)
     raise ToolError("action must be create or update")
 
 
@@ -5260,6 +5289,8 @@ def tool_bans(game, a):
     action = a.get("action", "list")
     if action in ("ban", "unban"):
         require_confirm(a, f"{action} affects a real player.")
+    if action == "ban" and a.get("duration_seconds") is not None and float(a["duration_seconds"]) < 1:
+        raise ToolError("duration_seconds must be 1 or more. Without it the ban has no end. Nobody was banned.")
     return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
                                      a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
                                      a.get("page_token"))

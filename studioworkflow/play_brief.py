@@ -55,6 +55,7 @@ def _shots(shots):
     kept, before = [], (None, None)
     for shot in shots:
         if isinstance(shot, dict):
+            whole = shot.get("missing")
             shot = {key: value for key, value in shot.items() if key not in SHOT_DETAIL
                     and (value or key in ("frame", "game_time") or not key.endswith(("pending", "missing")))}
             for key in ("missing_visible", "missing_ui"):
@@ -62,11 +63,11 @@ def _shots(shots):
                     _cut(shot, key, shot[key])
             if isinstance(shot.get("missing"), dict):
                 missing = _missing(shot.pop("missing"))
-                if missing and missing == before[1]:
+                if missing and whole == before[1]:
                     shot["missing"] = f"as in frame {before[0]}"
                 elif missing:
                     shot["missing"] = missing
-                    before = shot.get("frame"), missing
+                    before = shot.get("frame"), whole
         kept.append(shot)
     return kept
 
@@ -120,7 +121,9 @@ def brief(report, told):
                 fresh = [gap for gap in gaps[key] if not told(("gap", re.sub(" x[0-9]+$", "", gap) if isinstance(gap, str)
                                                               else repr((gap.get("class"), gap.get("member")))
                                                               if isinstance(gap, dict) else repr(gap)))]
-                out["engine_gaps"] = {**gaps, key: fresh} if fresh else {}
+                # What a picture lacks stands beside the list and is a fact of this run.
+                out["engine_gaps"] = {**gaps, key: fresh} if fresh else {
+                    name: value for name, value in gaps.items() if name in ("not_rendered", "capture")}
         if gaps.keys() <= {"total", "more"}:
             out["engine_gaps"] = {}
     problems = out.get("problems")

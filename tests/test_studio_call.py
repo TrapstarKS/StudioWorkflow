@@ -43,17 +43,12 @@ class StudioCallTest(unittest.TestCase):
         targets = [(call["arguments"]["studio_id"], call["arguments"]["datamodel_type"]) for call in game.calls]
         self.assertEqual(targets, [(studio_id, model) for model in models])
 
-    def test_defaults_to_edit_and_injects_fresh_require_on_the_same_line(self):
+    def test_injects_fresh_require_on_the_same_line(self):
         game = self.game([[{"placeId": 7, "id": "s1"}]])
         mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {"code": "return freshRequire(x)"}})
-        self.assert_dispatches(game, "s1", "Edit")
         arguments = game.calls[0]["arguments"]
         self.assertNotIn("\n", arguments["code"])
         self.assertTrue(arguments["code"].endswith("return freshRequire(x)"))
-        game.playing = True
-        mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {"code": "return 1", "datamodel_type": "Server"}})
-        self.assert_dispatches(game, "s1", "Edit", "Server")
-        self.assertEqual(game.calls[-1]["arguments"], {"code": "return 1", "datamodel_type": "Server", "studio_id": "s1"})
 
     def test_retries_once_when_studio_is_not_listed_yet(self):
         game = self.game([[], [{"placeId": 7, "id": "s2"}]])

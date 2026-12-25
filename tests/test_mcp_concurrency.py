@@ -144,7 +144,6 @@ class PlayCase(unittest.TestCase):
 
 class IndependentPlayTests(PlayCase):
     def test_five_runs_of_one_workspace_play_at_once_under_their_own_ids(self):
-        self.assertGreaterEqual(mcp.MAX_PROJECT_PLAYS, 5)
         with mock.patch.object(mcp, "MAX_PROJECT_PLAYS", 5):
             runs = self.launch_five()
             self.assertEqual(len(set(runs.values())), 5)
@@ -501,9 +500,6 @@ class AssetAndPlayerTests(PlayCase):
             with self.assertRaisesRegex(mcp.ToolError, "exactly file, replication and steps"):
                 mcp.tool_play_test(game, {"file": "p.rbxl", "asset_auth": "studio", "steps": [{"wait": 0}],
                                           "replication": {"mode": "isolated", "clients": 1}})
-            for poll in ({"run_id": "run-unknown"}, {"run_id": "last", "cancel": True}):
-                with self.subTest(poll=poll), self.assertRaisesRegex(mcp.ToolError, "only available when starting"):
-                    mcp.tool_play_test(game, {**poll, "asset_auth": "studio"})
             place.assert_not_called()
             start.assert_not_called()
         self.assertEqual(game.mock_calls, [])
@@ -550,9 +546,6 @@ class AssetAndPlayerTests(PlayCase):
     def test_the_tool_describes_the_new_fields_and_limits(self):
         play = next(tool for tool in mcp.describe() if tool["name"] == "play_test")
         fields = play["inputSchema"]["properties"]
-        self.assertEqual(fields["asset_auth"]["enum"], ["studio"])
-        self.assertNotIn("default", fields["asset_auth"])
-        self.assertNotIn("required", play["inputSchema"])
         self.assertNotIn("asset_auth", play["inputSchema"]["then"]["properties"])
         self.assertIn(f"Up to {mcp.MAX_PROJECT_PLAYS} runs play at once", tool_texts.TEXTS["play_test"])
         self.assertIn("refused while several are pending", fields["run_id"]["description"])

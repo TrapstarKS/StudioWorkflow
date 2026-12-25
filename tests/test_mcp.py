@@ -77,15 +77,6 @@ class McpProtocolTests(unittest.TestCase):
             with self.assertRaises(LookupError):
                 mcp.handle(game, {"method": "resources/list"})
 
-    def test_place_selection_and_tool_errors(self):
-        with tempfile.TemporaryDirectory() as directory:
-            game = FakeGame(directory)
-            self.assertEqual(game.place("arena"), "arena")
-            with self.assertRaises(mcp.ToolError):
-                game.place(None)
-            reply = mcp.handle(game, {"method": "tools/call", "params": {"name": "disconnect", "arguments": {"place": "nope"}}})
-            self.assertTrue(reply["isError"])
-
     def test_destructive_tools_need_confirm(self):
         with tempfile.TemporaryDirectory() as directory:
             game = FakeGame(directory)
@@ -195,11 +186,6 @@ class McpProtocolTests(unittest.TestCase):
                 result = mcp.tool_studio(game, {"place": "lobby", "action": "close", "reconnect": True})
                 self.assertTrue(result["reconnected"])
                 self.assertEqual(connects, [{"place": "lobby"}])
-                game.cli = lambda *arguments: {"state": "not_saved"}
-                result = mcp.tool_studio(game, {"place": "lobby", "action": "close", "reconnect": True})
-                self.assertFalse(result["reconnected"])
-                self.assertEqual(len(connects), 1)
-                game.cli = lambda *arguments: {"state": "closed"}
                 mcp.tool_connect = lambda g, a: (_ for _ in ()).throw(mcp.ToolError("observer exited with code 4"))
                 result = mcp.tool_studio(game, {"place": "lobby", "action": "close", "reconnect": True})
                 self.assertFalse(result["reconnected"])

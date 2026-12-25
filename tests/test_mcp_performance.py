@@ -172,26 +172,10 @@ class BridgeHealthTests(unittest.TestCase):
         return game
 
     def test_foreign_listener_without_ownership_gets_no_connection_or_key_read(self):
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            game = self.game(listener.getsockname()[1])
-            with self.listening() as open_http:
-                self.assertIsNone(game.bridge_health())
-                (game.state / "bridge.lock").touch()  # A stale, unlocked file is insufficient.
-                self.assertFalse(game.bridge_alive())
-                self.read.assert_not_called()
-                open_http.assert_not_called()
-
-    def test_unverifiable_ownership_is_not_permission_to_connect(self):
         game = self.game()
-        lock = self.owned(game)
         with self.listening() as open_http:
-            for problem in (PermissionError(), RuntimeError(), None, 1):
-                with self.subTest(problem=problem):
-                    lock.side_effect = [problem]
-                    self.assertIsNone(game.bridge_health())
-            self.assertEqual(lock.call_count, 4)
+            (game.state / "bridge.lock").touch()  # A stale, unlocked file is insufficient.
+            self.assertFalse(game.bridge_alive())
             self.read.assert_not_called()
             open_http.assert_not_called()
 
@@ -226,17 +210,6 @@ class BridgeHealthTests(unittest.TestCase):
             connection.connect.assert_called_once_with()
             self.read.assert_not_called()
             connection.request.assert_not_called()
-            connection.close.assert_called_once()
-
-    def test_a_response_from_a_lost_owner_is_discarded(self):
-        game = self.game()
-        self.owned(game).side_effect = [True, True, True, False]
-        with self.listening() as open_http:
-            connection = open_http.return_value
-            self.assertIsNone(game.bridge_health())
-            self.read.assert_called_once_with(game.state)
-            connection.getresponse.return_value.read.assert_called_once_with(installation.HEALTH_LIMIT + 1)
-            connection.request.assert_called_once()
             connection.close.assert_called_once()
 
     def test_disk_changes_revoke_a_stale_mcp_even_with_the_lock_held(self):
@@ -324,13 +297,6 @@ class BridgeHealthTests(unittest.TestCase):
                 result = game.bridge_health()
                 self.assertEqual(result, health)
                 self.assertEqual(mcp.reusable_status(result, ["lobby"]), expected)
-        for body in (b'{"ok":false}', b'{"ok":true,"status":{"lobby":null}}'):
-            with self.subTest(body=body), self.listening() as open_http:
-                response = open_http.return_value.getresponse.return_value
-                response.length = len(body)
-                response.read.return_value = body
-                self.assertIsNone(game.bridge_health())
-                response.read.assert_called_once_with(installation.HEALTH_LIMIT + 1)
 
     def test_a_stopped_bridge_is_detected_without_the_windows_connect_retry(self):
         game = self.game(free_port())

@@ -274,6 +274,10 @@ class PoolContracts(unittest.TestCase):
         with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
                 mock.patch.object(play_pool._Worker, "exchange") as exchange:
             def answer(seq):
+                # The clock of Windows moves every 16 ms before Python 3.13. Two real Plays never end that close.
+                now = time.monotonic()
+                while time.monotonic() == now:
+                    time.sleep(0.001)
                 exchange.side_effect = [{"seq": seq, "retire": False, "settling": True, "result": {"ok": True}}]
                 self.assertEqual(self.dispatch(), (0, {"ok": True}, ""))
                 seconds, expire, arguments = play_pool.threading.Timer.call_args.args

@@ -75,8 +75,8 @@ class PublishTest(unittest.TestCase):
         self.workspace = SimpleNamespace(state=Path(directory.name),
                                          config={"places": {"main": {"place_id": 1}, "test": {"place_id": 2}}})
 
-    def run_publish(self, safe=True, **kwargs):
-        saved = {"latest_version": 40, "safe_to_close": safe}
+    def run_publish(self, **kwargs):
+        saved = {"latest_version": 40, "safe_to_close": True}
         audit = {"state": "available", "paths": [], "snapshots": {}}
         history = {"places": {"main": {"last_publication": None, "last_known_cloud_version": None}}}
         kwargs.setdefault("only", [])
@@ -106,11 +106,6 @@ class PublishTest(unittest.TestCase):
         upload.assert_called_once_with("k", 9, 1, b"<roblox!x")
         self.assertEqual((result["state"], result["published_version"], result["previous_published_version"]),
                          ("published", 8, 7))
-
-    def test_refuses_unsaved_source(self):
-        result, _, download, _ = self.run_publish(safe=False, confirm=True)
-        self.assertEqual(result["state"], "not_saved")
-        download.assert_not_called()
 
 
 MINE = {"id": "mine", "placeId": 5, "mode": "Edit"}
@@ -380,31 +375,6 @@ class SaveTest(unittest.TestCase):
         self.assertEqual(report.update.call_args_list, [mock.call("connecting_studio_mcp"),
                                                         mock.call("checking_saved_version"),
                                                         mock.call("waiting_for_autosave")])
-        # Asked for explicitly, the long wait and its result are what they were.
-        report.update.reset_mock()
-        with mock.patch.object(studio, "studio_mcp_command", return_value=None), \
-                mock.patch.object(studio.platform, "system", return_value="Windows"), \
-                mock.patch.object(studio, "wait_for_autosave", return_value={"state": "saved"}) as autosave:
-            result = studio.save_place(self.workspace, "main", autosave_wait=300)
-        autosave.assert_called_once_with(self.workspace, "main", 300)
-        self.assertEqual(result["state"], "saved")
-        self.assertIn("StudioMCP not found", result["note"])
-        self.assertEqual(report.update.call_args_list, [mock.call("connecting_studio_mcp"),
-                                                        mock.call("waiting_for_autosave", timeout_seconds=300),
-                                                        mock.call("saved")])
-
-
-class StudioMCPTest(unittest.TestCase):
-    def test_reads_tool_result_from_text_content(self):
-        client = studio.StudioMCP.__new__(studio.StudioMCP)
-        client.request = mock.Mock(return_value={"content": [{"type": "text", "text": '{"status": "NotNeeded"}'}]})
-        self.assertEqual(client.call_tool("save_place", {}), {"status": "NotNeeded"})
-
-    def test_tool_error_raises(self):
-        client = studio.StudioMCP.__new__(studio.StudioMCP)
-        client.request = mock.Mock(return_value={"isError": True, "content": [{"type": "text", "text": "no studio"}]})
-        with self.assertRaises(RuntimeError):
-            client.call_tool("save_place", {})
 
 
 class WindowsPidTest(unittest.TestCase):

@@ -114,6 +114,34 @@ class SlowEnd(unittest.TestCase):
         process.wait.assert_called_once()
 
 
+class HeldFiles(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "only Windows keeps a file that is open")
+    def test_a_file_that_windows_holds_never_takes_the_report_back(self):
+        from studioworkflow import playtest
+        report = {"ok": False, "errors": ["the real failure"]}
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        files = root / "studio" / "demo" / "Files"
+        files.mkdir(parents=True)
+        (files / "A.luau").write_text("return 1")
+        place = root / "place.rbxl"
+        place.write_text("place")
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(tempfile, "tempdir", temp))
+
+        def run(job, command, text, timeout, environment):
+            for folder in (environment["TMPDIR"], *filter(None, [job.script_snapshot])):
+                self.enterContext(open(Path(folder) / "held", "w"))
+            return 0, {**report, "local_scripts": {"same": 1}}, ""
+
+        with mock.patch.object(playtest.Job, "run", run), \
+                mock.patch.object(playtest, "play_binary", return_value=Path(sys.executable)):
+            for scripts in ({}, {"local_scripts": str(files)}):
+                job = playtest.Job({"file": str(place), "seconds": 1, **scripts}, workspace=root)
+                self.assertTrue(job.wait(20))
+                self.assertIsNone(job.error)
+                self.assertEqual(job.result["errors"], report["errors"])
+
+
 class Leftovers(unittest.TestCase):
     def test_only_old_folders_of_this_tool_are_removed(self):
         with tempfile.TemporaryDirectory() as folder:

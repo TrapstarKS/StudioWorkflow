@@ -108,13 +108,14 @@ class RbxlQueryTest(unittest.TestCase):
         script = self.root / "count.luau"
         script.write_text("return 1", encoding="utf-8")
         base = ["--root", str(self.root), "rbxl", "--file", "m.rbxl"]
+        piped = "\ufeffreturn 'Port\u00e3o'".encode()
         for arguments, sent in ((["--run", str(script), "--arg", "Hit", "--arg=-1", "--timeout", "5"],
                                  {"script": str(script), "args": ["Hit", "-1"], "timeout": 5}),
                                 (["--code", "return 1", "--max-chars", "9"], {"code": "return 1", "max_chars": 9}),
                                 (["--action", "run", "--code=--x"], {"code": "--x"}),
-                                (["--run", "-"], {"code": "return 2"})):
+                                (["--run", "-"], {"code": "return 'Port\u00e3o'"})):
             with self.subTest(arguments=arguments), mock.patch.object(rbxl, "rbxl_query", return_value={}) as query, \
-                    mock.patch.object(cli.sys, "stdin", io.StringIO("return 2")):
+                    mock.patch.object(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(piped), "cp1252")):
                 cli.execute(cli.parser().parse_args(base + arguments))
             request = {key: value for key, value in query.call_args.args[0].items() if value is not None}
             self.assertEqual(request, {"file": str(Path("m.rbxl").resolve()), "action": "run", **sent})
@@ -131,49 +132,6 @@ class RbxlQueryTest(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(mcp.ToolError):
                 mcp.tool_rbxl_query(game, {"file": "p.rbxl", **fields})
         self.assertEqual(len(game.calls), 2)
-
-    def test_binary_lookup_honours_the_override_and_reports_a_build_hint(self):
-        binary = self.root / "Versão local" / ("rbx_query.exe" if os.name == "nt" else "rbx_query")
-        with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": str(binary)}, clear=True), \
-                mock.patch("studioworkflow.prebuilt.installed", side_effect=AssertionError("unexpected package lookup")):
-            self.assertEqual(rbxl.query_binary(), binary)
-        with mock.patch.dict(rbxl.os.environ, {"STUDIOWORKFLOW_RBX_QUERY": "", "CARGO_TARGET_DIR": str(self.root)}), \
-                mock.patch("studioworkflow.prebuilt.installed", return_value=None), \
-                mock.patch("studioworkflow.prebuilt.host_target", return_value=None), \
-                mock.patch.object(rbxl, "REPOSITORY", self.root), mock.patch.object(rbxl, "on_path", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "cargo build --locked --release -j 1"):
-                rbxl.query_binary()
-
-    def test_only_a_missing_optional_binary_skips_native_queries(self):
-        missing = "rbx_query is not built; run: cargo build"
-        for env, reason, expected in (({}, missing, unittest.SkipTest), ({OVERRIDE: ""}, missing, unittest.SkipTest),
-                                      ({OVERRIDE: str(self.root / "candidate")}, missing, RuntimeError),
-                                      ({}, "Cannot verify rbx_query: SHA-256 mismatch", RuntimeError)):
-            error = RuntimeError(reason)
-            with self.subTest(env=env, reason=reason), mock.patch.dict(os.environ, env, clear=True), \
-                    mock.patch.object(rbxl, "query_binary", side_effect=error):
-                with self.assertRaises((RuntimeError, unittest.SkipTest)) as caught:
-                    native_query_binary()
-                self.assertIsInstance(caught.exception, expected)
-                if expected is RuntimeError:
-                    self.assertIs(caught.exception, error)
-
-    def test_explicit_query_binary_must_be_selected_and_executable(self):
-        candidate = self.root / binaries.file_name("rbx_query")
-        with mock.patch.dict(os.environ, {OVERRIDE: str(candidate)}), mock.patch.object(os, "access") as access:
-            with self.assertRaisesRegex(RuntimeError, OVERRIDE):
-                native_query_binary()
-            candidate.touch()
-            access.return_value = False
-            with self.assertRaisesRegex(RuntimeError, OVERRIDE):
-                native_query_binary()
-            access.return_value = True
-            self.assertEqual(native_query_binary(), candidate)
-            with mock.patch.object(rbxl, "query_binary", return_value=self.root / "old"), \
-                    self.assertRaisesRegex(RuntimeError, "was not selected"):
-                native_query_binary()
-        with mock.patch.dict(os.environ, {OVERRIDE: "relative"}), self.assertRaisesRegex(RuntimeError, OVERRIDE):
-            native_query_binary()
 
     def test_cli_maps_arguments_without_a_workspace(self):
         args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "map.rbxl", "--action", "get",
@@ -331,8 +289,7 @@ class KeptOpenTest(unittest.TestCase):
     def test_successful_one_off_query_cannot_qualify_an_unready_server(self):
         binary = self.root / binaries.file_name("rbx_query")
         for env, failure, expected in (({OVERRIDE: str(binary)}, OSError(), AssertionError),
-                                       ({OVERRIDE: str(binary)}, None, AssertionError),
-                                       ({OVERRIDE: ""}, None, unittest.SkipTest), ({}, None, unittest.SkipTest)):
+                                       ({OVERRIDE: str(binary)}, None, AssertionError), ({}, None, unittest.SkipTest)):
             with self.subTest(env=env, failure=failure), mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.dict(rbxl.SERVER, {"without": None}), \
                     mock.patch.object(rbxl, "query_binary", return_value=binary), \

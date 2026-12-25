@@ -81,6 +81,20 @@ class Brief(unittest.TestCase):
         self.assertNotIn("asset_note", short)
         self.assertLessEqual({"asset_note", "hints", "warnings", "engine_gaps"}, set(omitted))
 
+    def test_what_a_picture_lacks_is_told_beside_gaps_the_session_heard(self):
+        brief(REPORT, self.told)
+        gaps = {**REPORT["engine_gaps"], "not_rendered": [{"class": "ViewportFrame", "visible": 2}],
+                "capture": ["The most affected capture omitted 3D content for 2 visible ViewportFrames."]}
+        short, omitted = brief(dict(REPORT, engine_gaps=gaps), self.told)
+        self.assertEqual(short["engine_gaps"], {key: gaps[key] for key in ("not_rendered", "capture")})
+        self.assertIn("engine_gaps", omitted)
+
+    def test_a_frame_that_lacks_something_else_is_not_said_to_equal_the_one_before(self):
+        first, second = shot(1), shot(2)
+        second["missing"]["visible"][11]["where"] = "Workspace.Map.Door"
+        short, _ = brief(dict(REPORT, visual={"frames": 2, "captures": [first, second]}), self.told)
+        self.assertEqual(short["visual"]["captures"][1]["missing"]["visible_omitted"], 7)
+
     def test_small_reports_measurements_and_comparisons_are_whole(self):
         for report in ({"ok": True, "asset_retry_count": 0}, dict(REPORT, perf={"frames": 1}),
                        dict(REPORT, video={"ok": True, "fps": 60}),
@@ -131,6 +145,27 @@ class Answer(unittest.TestCase):
                 page = self.play(run_id=run_id, report_offset=page["next_offset"])
             self.assertEqual(json.loads(text)["visual"], long["visual"])
             self.assertFalse(mcp.PLAYS)
+
+    def test_a_paged_report_tells_the_errors_of_the_game_and_names_what_it_leaves_out(self):
+        rows = [{"level": "error", "count": 1, "message": f"Shop:{n}: boom " + "x" * 900} for n in range(4)]
+        for told, errors in (({"problems": {"errors": 4, "warnings": 1, "groups": [
+                {"level": "warning", "count": 1, "message": "slow"}, *rows]}}, 4), ({"errors": rows}, None)):
+            report = {"ok": True, "summary": "steps done", "output": ["x" * 100] * 900,
+                      "kicked": [{"player": "a", "message": "y" * 2000}], **told}
+            playtest.play_test.side_effect = lambda *_, **__: copy.deepcopy(report)
+            for ask in ({}, {"report": "full"}):
+                page = self.play(file="p.rbxl", **ask)
+                self.assertTrue(page["truncated"])
+                self.assertEqual([row["message"][:12] for row in page["errors"]], [f"Shop:{n}: boom" for n in range(3)])
+                self.assertEqual(page.get("problems", {}).get("errors"), errors)
+                self.assertLessEqual({"kicked", "output"}, set(page["omitted"]))
+                self.assertNotIn("summary", page["omitted"])
+
+    def test_cancelling_a_finished_play_does_not_say_it_was_stopped(self):
+        run_id = self.play(file="p.rbxl")["run_id"]
+        reply = self.play(run_id=run_id, cancel=True)
+        self.assertEqual((reply["cancelled"], reply["discarded"], reply["ok"]), (False, True, False))
+        self.assertFalse(mcp.PLAYS)
 
     def test_an_answer_that_would_not_be_shorter_is_whole(self):
         report = {"ok": True, "summary": "x" * 1300, "steps": [{"i": 1, "wait": 1, "ok": True}]}

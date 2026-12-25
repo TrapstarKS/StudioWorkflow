@@ -142,7 +142,7 @@ def snapshot(job):
             if reserved:
                 _slots[key] = None
     if not reserved:
-        with tempfile.TemporaryDirectory(prefix="sw-scripts-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="sw-scripts-", ignore_cleanup_errors=True) as scratch:
             yield inputs.snapshot_scripts(source, scratch, job, request.get("local_script_paths"))
         return
     keep = False
@@ -151,7 +151,7 @@ def snapshot(job):
             directory.cleanup()
             directory = None
         if directory is None:
-            directory = tempfile.TemporaryDirectory(prefix="sw-scripts-")
+            directory = tempfile.TemporaryDirectory(prefix="sw-scripts-", ignore_cleanup_errors=True)
             inputs.snapshot_scripts(source, directory.name, job)
         yield str(Path(directory.name) / "Files")
         keep = not job.cancelled and isinstance(job.result, dict) and job.result.get("ok") is True

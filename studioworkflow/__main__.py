@@ -30,7 +30,8 @@ def rbxl_command(args):
     if script or code:
         args.action = "run"
     if script == "-":
-        script, code = None, sys.stdin.read()
+        # A pipe on Windows arrives in the ANSI code page unless its bytes are read.
+        script, code = None, sys.stdin.buffer.read().decode("utf-8-sig")
     request = {"file": str(args.file.resolve()), "action": args.action, "path": args.path, "name": args.name,
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
                "properties": args.property, "out": str(args.out.resolve()) if args.out else None,

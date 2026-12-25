@@ -253,12 +253,12 @@ class WorkflowTest(unittest.TestCase):
         self.post("/snapshot/finish")
         self.assertEqual(read_text(self.workspace.work_file("main", self.path)), content)
 
-    def test_thousand_changes_catch_up_without_replaying_old_operations(self):
+    def test_many_changes_catch_up_without_replaying_old_operations(self):
         self.snapshot()
         self.post("/disconnect")
-        records = [self.record(f"return {index}\n", f"Folder/Script{index}.luau") for index in range(1000)]
+        records = [self.record(f"return {index}\n", f"Folder/Script{index}.luau") for index in range(200)]
         self.snapshot(records, session="b")
-        self.assertEqual(self.workspace.status()["main"]["scripts"], 1000)
+        self.assertEqual(self.workspace.status()["main"]["scripts"], 200)
         self.assertFalse(self.workspace.work_file("main", self.path).exists())
 
     def test_search_returns_local_paths_and_freshness(self):

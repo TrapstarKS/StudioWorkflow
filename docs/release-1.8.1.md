@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.1 for Windows, Linux and Mac
 
-The headless Play, syntax checks and place file queries now have a package for Linux x64 and one for Apple Silicon, beside the one for Windows x64. Everything in [1.8.0](release-1.8.0.md) still applies. Use [1.8.3](release-1.8.3.md), which can join a place whose Studio was closed by hand.
+The headless Play, syntax checks and place file queries now have a package for Linux x64 and one for Apple Silicon, beside the one for Windows x64. Everything in [1.8.0](release-1.8.0.md) still applies. Use [1.8.4](release-1.8.4.md), which can join a place whose Studio was closed by hand.
 
 ## Linux
 

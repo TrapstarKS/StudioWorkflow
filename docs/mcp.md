@@ -98,7 +98,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
-Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
+Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
 
 ## CLI and MCP coverage
 
@@ -252,7 +252,7 @@ A `.rbxl` or `.rbxm` stays compressed in memory. Opening it reads the tree and t
 
 - An `.rbxlx` or `.rbxmx` is decoded whole, and so is a binary file with instances outside its tree. Ask a large place in its binary form.
 - A file that is cut short, or that claims sizes it cannot hold, answers `cannot decode binary place or model` and the reason. When only the bytes of one property are damaged, the questions that do not read it are answered.
-- The limits are 1 GB for the file and 512 MB for one block of it, unpacked.
+- The limits are 1 GB for the file, 512 MB for one block of it, unpacked, and 512 MB for all the blocks of the tree and the names.
 
 ## Health and recovery
 
@@ -659,7 +659,7 @@ Lookup runs separately for each executable on the host running the CLI or MCP se
 4. With no selected installation, use the newest release build under `tc/target`, `tools/target`, `core/target` or `CARGO_TARGET_DIR`. Relative target directories resolve against the repository used for discovery. Prefer an absolute target directory when sharing builds.
 5. Finally search absolute PATH directories in order for the exact executable name (`.exe` on Windows), skipping entries without execute access.
 
-For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.3 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.3 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
+For [screen selection and asset reports](play-test.md#select-assets-for-one-screen) require a matching 1.8.4 host and native Play. Check for `asset_paths` in both `play_test` and `seed_assets`. Version 1.8.4 has native packages for Windows x64 and Linux x64, and an experimental one for Apple Silicon. An Intel Mac needs its own build. If the loaded tool lacks `asset_auth`, check the active MCP interpreter and coordinate an approved refresh after [draining outstanding jobs](setup.md#activate-and-roll-back). If the field is available but the result lacks the requested evidence, check which executable ran. Never infer success from an older host silently ignoring a field.
 
 Verify the origin, digest, architecture and execute permissions of overrides, staged copies and local builds independently. A selected but unusable file can fail at launch. Restart MCP after changing binaries or environment settings.
 
@@ -688,6 +688,9 @@ Skip compilation when a compatible verified package is available. For an authori
 The MCP observer rebuild looks for `cargo.exe` on Windows or `cargo` on macOS in absolute PATH directories. It uses the locked release build with one job and one Rayon thread. MCP servers sharing a target directory coordinate through `.studioworkflow-build.lock` and the recorded process identity. A build can continue after the 15-second wait. If `rebuilding: true`, wait about a minute before repeating the authorized `connect`. Avoid concurrent manual builds. Inspect `.studio-workflow/tc-build.log` locally on failure and keep its contents private.
 
 ## Open Cloud
+
+- A change is sent once. After a server error or a lost reply the answer says that the change may have been made: read it back before you repeat the call. Only reads, and calls refused by the rate limit, are tried again.
+- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end.
 
 The Open Cloud tools use the key configured with `init --package-key-file` ([setup](setup.md#open-cloud-key)). Add the scopes each API needs:
 

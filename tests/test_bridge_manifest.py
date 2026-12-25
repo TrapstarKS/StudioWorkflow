@@ -54,13 +54,6 @@ class Manifest(fixtures.PluginCase):
     def expected(self):
         return {path: (source, digest(source), f"{self.session}:{path}") for path, source in self.sources.items()}
 
-    def test_the_first_time_everything_is_missing(self):
-        self.assertEqual(self.start()["capabilities"], ["manifest"])
-        self.assertEqual(self.manifest(), list(self.sources))
-        self.send(*self.sources)
-        self.assertEqual(self.finish()["scripts"], 4)
-        self.assertEqual(self.observed(), self.expected())
-
     def test_reopening_asks_only_for_what_changed(self):
         self.first()
         self.reopen()

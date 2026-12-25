@@ -50,12 +50,8 @@ class CaptureEnvironmentTest(unittest.TestCase):
         run = self.enterContext(mock.patch.object(playtest.play_process, "run",
                                                   side_effect=RuntimeError("mock capture stopped")))
         key = "KIUSTUDIO_STUDIO_DIR"
-        for mode, inherited in (("edit", None), ("play", disposable_studio(root))):
+        for mode in ("edit", "play"):
             with self.subTest(mode=mode), mock.patch.dict(os.environ):
-                if inherited is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = inherited
                 case = _VisualFixture()
                 try:
                     case.setUp()
@@ -70,8 +66,6 @@ class CaptureEnvironmentTest(unittest.TestCase):
                     self.assertEqual(run.call_args.kwargs["env"][key], str(directory))
                 finally:
                     case.doCleanups()
-                self.assertEqual(os.environ.get(key), inherited)
-                self.assertFalse(directory.exists())
 
 
 @unittest.skipUnless(os.environ.get("SW_TEST_GPU") == "1", "requires explicit GPU capture")

@@ -31,6 +31,11 @@ end
 
 local short = native.short
 
+-- Roblox keeps these fields as 32-bit floats: Color3.fromRGB(1, 2, 3) equals the one from the file
+local function single(value)
+    return if rawType(value) == "number" then vector.create(value, 0, 0).x else value
+end
+
 local function numbers(...)
     local texts = { ... }
     for index, value in texts do
@@ -145,7 +150,7 @@ vector2Meta = datatype("Vector2", {
 end)
 
 function Vector2.new(x, y)
-    return setmetatable({ X = x or 0, Y = y or 0 }, vector2Meta)
+    return setmetatable({ X = single(x or 0), Y = single(y or 0) }, vector2Meta)
 end
 
 local function each2(operation)
@@ -408,7 +413,7 @@ local function plain(name, fields, extra)
     return function(...)
         local self = {}
         for index, field in fields do
-            self[field] = (select(index, ...)) or 0
+            self[field] = single((select(index, ...)) or 0)
         end
         return setmetatable(self, meta)
     end, meta
@@ -513,7 +518,7 @@ local NumberSequence, NumberSequenceKeypoint, ColorSequence, ColorSequenceKeypoi
 NumberSequenceKeypoint.new = plain("NumberSequenceKeypoint", { "Time", "Value", "Envelope" })
 ColorSequenceKeypoint.new = plain("ColorSequenceKeypoint", { "Time", "Value" })
 local function sequence(name, keypoint)
-    local new = plain(name, { "Keypoints" }, {
+    local new, meta = plain(name, { "Keypoints" }, {
         text = function(self)
             local texts = {}
             for index, point in self.Keypoints do
@@ -523,6 +528,14 @@ local function sequence(name, keypoint)
         end,
         json = function(self) return self.Keypoints end,
     })
+    meta.__eq = function(a, b)
+        for index = 1, math.max(#a.Keypoints, #b.Keypoints) do
+            if a.Keypoints[index] ~= b.Keypoints[index] then
+                return false
+            end
+        end
+        return true
+    end
     return function(first, last)
         if typeOf(first) == "table" then
             return new(first)
@@ -534,10 +547,16 @@ NumberSequence.new = sequence("NumberSequence", NumberSequenceKeypoint.new)
 ColorSequence.new = sequence("ColorSequence", ColorSequenceKeypoint.new)
 
 local PhysicalProperties, Font, Content, BrickColor = {}, {}, {}, {}
-PhysicalProperties.new = plain("PhysicalProperties",
+local newPhysical = plain("PhysicalProperties",
     { "Density", "Friction", "Elasticity", "FrictionWeight", "ElasticityWeight" })
-Font.new = plain("Font", { "Family", "Weight", "Style" })
-BrickColor.new = plain("BrickColor", { "Name", "Number", "Color" }, {
+function PhysicalProperties.new(density, friction, elasticity, frictionWeight, elasticityWeight)
+    if rawType(density) ~= "number" then
+        error("PhysicalProperties.new takes numbers in run, not a material", 2)
+    end
+    return newPhysical(density, friction, elasticity, frictionWeight or 1, elasticityWeight or 1)
+end
+local newFont = plain("Font", { "Family", "Weight", "Style" })
+local newBrickColor = plain("BrickColor", { "Name", "Number", "Color" }, {
     text = function(self) return self.Name end,
     json = function(self) return self.Name end,
 })
@@ -624,14 +643,24 @@ make.Rect = Rect.new
 make.NumberRange = NumberRange.new
 make.PhysicalProperties = PhysicalProperties.new
 make.BrickColor = function(name, number, r, g, b)
-    return BrickColor.new(name, number, Color3.fromRGB(r, g, b))
+    return newBrickColor(name, number, Color3.fromRGB(r, g, b))
+end
+function BrickColor.new(value)
+    local name, number, r, g, b = native.brickColor(value)
+    if not name then
+        error(`run knows no BrickColor {tostring(value)}: give its name or its number`, 2)
+    end
+    return make.BrickColor(name, number, r, g, b)
 end
 make.Enum = function(name, item, value)
     local enum = enumType(name)
     return if enum then enumItem(enum, item, value) else value
 end
 make.Font = function(family, weight, style)
-    return Font.new(family, enumType("FontWeight"):FromValue(weight), enumType("FontStyle"):FromValue(style))
+    return newFont(family, enumType("FontWeight"):FromValue(weight), enumType("FontStyle"):FromValue(style))
+end
+function Font.new(family, weight, style)
+    return newFont(family, weight or Enum.FontWeight.Regular, style or Enum.FontStyle.Normal)
 end
 make.Content = function(uri, object)
     local source = if uri then "Uri" elseif object then "Object" else "None"
@@ -681,6 +710,17 @@ limited(string, "rep", function(value, count, between)
 end)
 limited(table, "create", function(count) return (tonumber(count) or 0) * 16 end)
 limited(buffer, "create", tonumber)
+limited(table, "concat", function(list, between, first, last)
+    local size, gap = 0, #tostring(between or "")
+    for index = first or 1, last or #list do
+        local value = list[index]
+        size += (if rawType(value) == "string" then #value else 0) + gap
+        if value == nil or size > HUGE then
+            break
+        end
+    end
+    return size
+end)
 
 local function build(kind, a, b, c, d, e, f, g, h, i, j, k, l)
     if kind == nil then
@@ -846,7 +886,10 @@ end
 
 local function runNow(callback, ...)
     if rawType(callback) == "thread" then
-        coroutine.resume(callback, ...)
+        local ok, problem = coroutine.resume(callback, ...)
+        if not ok then
+            error(problem, 0)
+        end
         return callback
     end
     local thread = coroutine.create(callback)

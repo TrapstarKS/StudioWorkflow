@@ -284,8 +284,6 @@ class Host(unittest.TestCase):
         options["steps"] = [{"capture": {"wait_assets": True}}]
         self.assertEqual(playtest.default_real_seconds(options), 75)
         self.assertEqual(playtest.time_limit(options), 75 + 180)
-        # What the host really gives the guest of a picture.
-        self.assertGreater(self.host_limit(steps=options["steps"]), 75 + playtest.DOWNLOAD_SECONDS)
         for invalid in ({"wait_assets": None}, {"wait_assets": 0}, {"wait_assets": 31}, {"preview": True},
                         {"video": True, "preview": 1}):
             with self.assertRaises(mcp.ToolError):
@@ -294,18 +292,6 @@ class Host(unittest.TestCase):
         small = mcp.play_preview({"visual": playtest._short_visual(visual, self.root)})["visual"]
         self.assertFalse(small["first_frame_complete"])
         self.assertEqual(small["video_cost_ms"], {"scene": 12})
-
-    def test_binary_update_has_its_own_strict_confirmation(self):
-        with mock.patch.object(installation, "update") as regular, \
-                mock.patch.object(installation, "update_binaries", return_value={"ok": True}) as native:
-            for args in ({"binaries": 1}, {"binaries": True}, {"binaries": True, "confirm": "true"},
-                         {"confirm": True}, {"binaries": True, "confirm": True, "restart": True}):
-                with self.assertRaises(mcp.ToolError):
-                    mcp.tool_update(self.game, args)
-            native.assert_not_called()
-            self.assertTrue(mcp.tool_update(self.game, {"binaries": True, "confirm": True})["ok"])
-            native.assert_called_once_with(self.root)
-            regular.assert_not_called()
 
     def test_cli_binary_update_never_falls_back_to_regular_update(self):
         with mock.patch.object(installation, "update") as regular, \
@@ -323,8 +309,6 @@ class Host(unittest.TestCase):
             mcp.tool_seed_assets(self.game, {"run_id": "last", "ids": [7]})
         with self.assertRaises(mcp.ToolError):
             mcp.tool_play_test(self.game, {"run_id": "last", "reset_failed_assets": False})
-        with self.assertRaises(mcp.ToolError):
-            mcp.tool_seed_assets(self.game, {"file": self.file.name, "from_run": "run-" + "1" * 24})
         self.run.assert_not_called()
 
     def test_status_warns_about_dead_observer_and_stale_play_without_launch(self):

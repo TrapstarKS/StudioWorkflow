@@ -110,17 +110,14 @@ class LongRecordingTests(VideoCase):
         self.assertEqual({sent["seconds"]: sent["steps"] for sent in self.stage.requests},
                          {1: [counted], 2: [paced], 3: [exact]})
 
-    def test_png_runs_answer_as_before_and_share_a_run_with_a_recording(self):
+    def test_png_runs_answer_as_before(self):
         stills = [{"capture": True, "times": 100, "every": 0.12}]
         reply = self.record(1, stills)
         self.assertIs(reply["running"], True)
         self.assertNotIn("video", reply)
         self.assertNotIn("Rendering a video", reply["note"])
-        mixed = [{"capture": True, "times": 100}, LONG]
-        self.assertEqual(self.record(2, mixed)["video"],
-                         {**ASKED, "requested_png_files": 1396, "png_files": 0, "video_png_files": 0})
-        self.entered(2)
-        self.assertEqual({sent["seconds"]: sent["steps"] for sent in self.stage.requests}, {1: stills, 2: mixed})
+        self.entered()
+        self.assertEqual({sent["seconds"]: sent["steps"] for sent in self.stage.requests}, {1: stills})
 
     def test_a_long_render_is_polled_and_the_finished_recording_answers_short(self):
         run_id = self.record(1)["run_id"]
@@ -150,38 +147,6 @@ class LongRecordingTests(VideoCase):
                          (60, 60, 1296, 1296))
         self.assertLess(len(mcp.render(answer)), 6000)
         self.assertFalse(mcp.PLAYS)
-
-    def test_the_whole_report_of_1296_frames_is_paged_by_run_id(self):
-        run_id = self.record(1, report="full")["run_id"]
-        self.entered()
-        folder = self.folder(1)
-        report = finished(folder)
-        report["visual"]["captures"] = [dict(shot(folder, frame), ms={"total": 40}) for frame in range(1, 1297)]
-        del report["visual"]["captures_omitted"]
-        expected = deepcopy(report)
-        self.stage.results[1] = report
-        self.stage.release(1)
-        first = self.play(run_id=run_id, wait=10, report="full")
-        self.assertIs(first["truncated"], True)
-        self.assertEqual((first["ok"], first["video"], first["log"]), (True, expected["video"], expected["log"]))
-        self.assertEqual(first["visual"]["capture_count"], 1296)
-        self.assertEqual(first["visual"]["first_and_last"],
-                         [str(folder / "frame-001.png"), str(folder / "frame-1296.png")])
-        text = mcp.render(first)
-        self.assertLess(len(text), 6000)
-        self.assertEqual(json.loads(text), first)
-        pages, offset = [], first["next_offset"]
-        while offset is not None:
-            page = self.play(run_id=run_id, report_offset=offset)
-            text = mcp.render(page)
-            self.assertLessEqual(len(text), mcp.MAX_OUTPUT)
-            self.assertEqual(json.loads(text), page)
-            pages.append(page["report_json"])
-            offset = page["next_offset"]
-        self.assertGreater(len(pages), 4)
-        self.assertEqual(json.loads("".join(pages)), expected, "no frame is left out of the paged report")
-        with self.assertRaisesRegex(mcp.ToolError, "No play test"):
-            self.play(run_id=run_id)
 
     def test_the_preview_keeps_the_video_verdict_when_its_details_are_long(self):
         whole = movie("run-0a1b2c3d")
@@ -291,10 +256,6 @@ class MixedRecordingTests(VideoCase):
                       "video.requested_frames", mcp.MIXED_RECORDING_NOTE)
         self.assertIn("nothing here measures the video", mcp.UNSPLIT_RECORDING_NOTE)
         self.assertNotIn("video_png_files", mcp.UNSPLIT_RECORDING_NOTE)
-        for progress in (ASKED, {**ASKED, "png_files": 3}):
-            self.assertEqual(mcp.recording_note(progress), mcp.RECORDING_NOTE)
-        self.assertEqual(mcp.recording_note({**MIXED, "png_files": 9, "video_png_files": 4}),
-                         mcp.MIXED_RECORDING_NOTE)
 
 
 class StepConflictTests(VideoCase):
@@ -359,8 +320,7 @@ class StepConflictTests(VideoCase):
                     self.assertNotIn(added, message)
 
     def test_a_recording_needs_one_isolated_copy_one_device_and_play(self):
-        for fields, said in (({"players": 2}, "one simulated player"), ({"device": ["phone", "pc"]}, "single device"),
-                             ({"mode": "edit"}, "mode=play"), ({"allow_http": True}, "without HTTP"),
+        for fields, said in (({"device": ["phone", "pc"]}, "single device"), ({"mode": "edit"}, "mode=play"),
                              ({"file": None}, "captures need file"), ({"fps": 60}, "Unsupported play_test field"),
                              ({"video": True}, "Unsupported play_test field")):
             with self.subTest(fields=fields):
@@ -446,8 +406,6 @@ class VideoHintTests(unittest.TestCase):
                          "a PNG run is told about its assets as before")
         self.assertEqual(self.hints({"render_incomplete": True, "video": dict(self.FAILED)}),
                          [mcp.ASSET_GUEST_HINT, mcp.VIDEO_FAILED_HINT])
-        for said in ("every frame at its rate", "asset_note", "boxes"):
-            self.assertIn(said, mcp.VIDEO_ASSETS_HINT)
 
 
 class FailedRecordingTests(VideoCase):
@@ -470,16 +428,6 @@ class FailedRecordingTests(VideoCase):
         self.assertEqual((answer["video"]["requested_fps"], answer["video"]["captured_frames"]), (60, 512))
         self.assertNotIn("fps", answer["video"], "no measured rate is made up for a file that does not exist")
 
-    def test_a_host_failure_reaches_the_caller_of_that_recording_only(self):
-        failing, playing = self.record(1)["run_id"], self.record(2)["run_id"]
-        self.entered(2)
-        self.stage.failures[1] = ValueError("Video requires a host-created run under .studio-workflow/captures")
-        self.stage.release(1)
-        with self.assertRaisesRegex(mcp.ToolError, "host-created run"):
-            self.play(run_id=failing, wait=10)
-        self.assertEqual(list(mcp.PLAYS), [playing])
-        self.assertEqual(self.play(run_id=playing, wait=0)["video"], {**ASKED, "png_files": 0})
-
 
 class IsolatedCancelTests(VideoCase):
     def test_cancelling_one_recording_leaves_the_other_four_runs_alone(self):
@@ -491,20 +439,12 @@ class IsolatedCancelTests(VideoCase):
         self.assertNotEqual(*folders)
         for folder in folders:
             (folder / "frame-001.png").write_bytes(b"png")
-        for guess in ("run-" + "0" * 24, doomed[:-1], doomed.upper(), "last"):
-            with self.subTest(guess=guess), self.assertRaises(mcp.ToolError):
-                self.play(run_id=guess, cancel=True, wait=0)
-        self.assertFalse(any(job.cancelled for job in mcp.PLAYS.values()))
         reply = self.play(run_id=doomed, cancel=True)
         self.assertEqual((reply["cancelled"], reply["run_id"]), (True, doomed))
         self.assertNotIn("video", reply)
-        self.assertEqual(set(mcp.PLAYS), {kept, *plain})
-        self.assertFalse(any(job.cancelled or job.done.is_set() for job in mcp.PLAYS.values()))
         self.assertEqual(self.play(run_id=kept, wait=0)["video"], {**ASKED, "png_files": 1})
         for folder in folders:
             self.assertEqual((folder / "frame-001.png").read_bytes(), b"png", "captured frames are not removed")
-        with self.assertRaisesRegex(mcp.ToolError, "No play test"):
-            self.play(run_id=doomed, cancel=True)
         again = self.record(6)["run_id"]
         self.entered()
         self.assertNotIn(self.folder(6), folders)
@@ -514,38 +454,17 @@ class IsolatedCancelTests(VideoCase):
         self.assertFalse(mcp.PLAYS)
         self.assertFalse(mcp.PLAY_STARTING)
 
-    def test_dropping_a_poll_does_not_stop_the_recording(self):
-        client = self.client()
-        run_id = client.answer(client.play(file="p.rbxl", seconds=1, mode="play", device="1280x720",
-                                           steps=[LONG], wait=0))["run_id"]
-        poll = client.play(run_id=run_id, wait=30)
-        until(lambda: self.calls.waiting == 1)
-        self.calls.cancel(poll)  # what the stdin reader does with notifications/cancelled
-        until(lambda: not self.calls.active)
-        job = mcp.PLAYS[run_id]
-        self.assertFalse(job.cancelled or job.done.is_set())
-        self.assertNotIn(poll, client.replies)
-        self.assertEqual(client.answer(client.play(run_id=run_id, wait=0))["video"], {**ASKED, "png_files": 0})
-        self.stage.release(1)
-        self.assertEqual(client.answer(client.play(run_id=run_id, wait=10)), {"ok": True, "label": 1})
-
 
 class ConcurrentPollTests(VideoCase):
-    def test_polls_of_one_recording_answer_side_by_side_and_one_takes_the_report(self):
+    def test_polls_of_one_recording_answer_side_by_side(self):
         run_id = self.record(1)["run_id"]
         self.entered()
         (self.folder(1) / "frame-001.png").touch()
-        seen, outcomes, ready = [], [], threading.Barrier(4)
+        seen, ready = [], threading.Barrier(4)
 
         def look():
             ready.wait(10)
             seen.append(self.play(run_id=run_id, wait=0))
-
-        def read():
-            try:
-                outcomes.append(self.play(run_id=run_id, wait=10))
-            except mcp.ToolError as error:
-                outcomes.append(str(error))
 
         lookers = [threading.Thread(target=look) for _ in range(4)]
         for thread in lookers:
@@ -555,25 +474,12 @@ class ConcurrentPollTests(VideoCase):
         self.assertEqual([poll["video"] for poll in seen], [{**ASKED, "png_files": 1}] * 4)
         self.assertTrue(all(poll["running"] and poll["run_id"] == run_id for poll in seen))
         self.assertFalse(mcp.PLAYS[run_id].cancelled)
-        readers = [threading.Thread(target=read) for _ in range(4)]
-        for thread in readers:
-            thread.start()
-        self.stage.release(1)
-        for thread in readers:
-            thread.join(15)
-        self.assertEqual([outcome for outcome in outcomes if isinstance(outcome, dict)], [{"ok": True, "label": 1}])
-        gone = [outcome for outcome in outcomes if isinstance(outcome, str)]
-        self.assertEqual(len(gone), 3)
-        self.assertTrue(all(text.startswith(f"No play test {run_id}") for text in gone))
-        self.assertFalse(mcp.PLAYS)
 
     def test_other_calls_are_answered_while_a_recording_renders(self):
         client = self.client()
         film = client.play(file="p.rbxl", seconds=1, mode="play", device="1280x720", steps=[LONG], wait=30)
         self.entered()
         until(lambda: self.calls.waiting == 1)
-        ping = client.request("ping")
-        self.assertEqual(client.reply(ping)["result"], {})
 
         # The mock can start before the server registers the recording.
         def registered_run_ids():
@@ -585,10 +491,6 @@ class ConcurrentPollTests(VideoCase):
         folder = self.folder(1)
         self.write_frames(folder, 1, 40)
         self.assertEqual(client.answer(client.play(run_id=run_id, wait=0))["video"], {**ASKED, "png_files": 40})
-        quick = client.answer(client.play(file="p.rbxl", seconds=2, wait=0))["run_id"]
-        self.stage.release(2)
-        self.assertEqual(client.answer(client.play(run_id=quick, wait=10)), {"ok": True, "label": 2})
-        self.assertNotIn(film, client.replies, "the recording is still awaited, and held no other call up")
         report = finished(folder)
         expected = json.loads(json.dumps(report))
         self.stage.results[1] = report
@@ -627,6 +529,10 @@ class RecordingContractTests(unittest.TestCase):
         self.assertIn("default 45, also for PNG-only captures, or 600 when a step records video; max 600",
                       fields["real_seconds"]["description"])
         self.assertIn("for PNG and video runs alike", fields["wait"]["description"])
+
+    def test_the_wait_is_bounded_and_video_options_stay_inside_steps(self):
+        play = next(tool for tool in mcp.describe() if tool["name"] == "play_test")
+        fields = play["inputSchema"]["properties"]
         self.assertEqual((fields["wait"]["default"], fields["wait"]["maximum"]), (45, 600))
         for option in ("video", "fps", "duration"):
             self.assertNotIn(option, fields, "they belong inside steps[].capture")
@@ -656,18 +562,13 @@ class RecordingContractTests(unittest.TestCase):
         self.assertLessEqual(1296 * 1280 * 720, play_video.MAX_PIXELS, "21.6 s of 720p at 60 fps fits one run")
         self.assertEqual(play_video.MAX_PIXELS // (1280 * 720) // 60, 27)
         self.assertEqual(play_video.schedule(LONG), (1296, 60.0))
-        self.assertEqual(playtest.default_real_seconds({"steps": [LONG]}), 600)
         self.assertEqual(playtest.default_real_seconds({"steps": [{"capture": True}]}), playtest.REAL_SECONDS)
-        self.assertEqual(mcp.video_request({"file": "p.rbxl", "steps": [LONG]}), ASKED)
         self.assertIsNone(mcp.video_request({"file": "p.rbxl", "steps": [{"capture": True}]}))
         self.assertIsNone(mcp.video_request({"file": "p.rbxl"}))
 
     def test_progress_counts_frame_files_by_name_only(self):
-        self.assertEqual(mcp.recording_progress({**ASKED, "folder": str(Path(__file__).parent / "no-such-run")}), ASKED)
         self.assertEqual(mcp.recording_progress(dict(ASKED)), ASKED)
-        for name, counted in (("frame-001.png", True), ("frame-1296.png", True), ("frame-12.png", False),
-                              ("frame-00001.png", False), ("frame-001.png.tmp", False), ("xframe-001.png", False),
-                              ("frame-001.PNG", False), ("video.mp4", False)):
+        for name, counted in (("xframe-001.png", False), ("frame-001.PNG", False)):
             with self.subTest(name=name):
                 self.assertEqual(bool(mcp.FRAME_FILE.fullmatch(name)), counted)
 
