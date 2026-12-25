@@ -165,6 +165,13 @@ class ResolveTests(base.ObserverCase):
             self.assertEqual(self.resolve()["observer"], "settled")
         self.assertEqual((len(self.told), slept.call_count), (3, 2))
 
+    def test_the_inventory_of_an_observer_that_was_killed_is_not_the_place_now(self):
+        self.versions[18] = (self.asked + 3, {self.path: "0" * 64})
+        self.assert_still_blocked("saved_scripts_differ")
+        with self.ws.connect() as db:
+            db.execute("UPDATE sessions SET heartbeat=heartbeat-3600")
+        self.assert_still_blocked("sync_pending")
+
     def test_an_older_record_without_the_scripts_needs_the_place(self):
         self.rewrite("save_scripts")
         with self.ws.connect() as db:

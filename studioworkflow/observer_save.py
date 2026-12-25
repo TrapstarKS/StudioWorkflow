@@ -483,8 +483,10 @@ def _inventory(ws, place):
     """The scripts of the place now, or None when no complete and settled inventory tells."""
     with ws.connect() as db:
         db.execute("BEGIN")
-        session = db.execute("SELECT complete FROM sessions WHERE place=?", (place,)).fetchone()
-        if not session or session["complete"] != 1 or db.execute(
+        session = db.execute("SELECT complete,heartbeat FROM sessions WHERE place=?", (place,)).fetchone()
+        # An observer that was killed leaves a complete inventory of the past.
+        if (not session or session["complete"] != 1
+                or time.time() - session["heartbeat"] >= ws.config["heartbeat_timeout_seconds"]) or db.execute(
                 "SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain') LIMIT 1",
                 (place,)).fetchone():
             return None
