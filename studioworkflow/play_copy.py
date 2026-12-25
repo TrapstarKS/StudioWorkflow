@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import time
 
 from . import bridge
 
@@ -28,8 +29,13 @@ class PlaceCopy:
             stream.close()
 
     def _publish(self):
-        """False while someone reads the older copy on a system that then refuses to replace it."""
+        """False when a run that exported later published first, or while someone reads the older copy on a system that
+        then refuses to replace it."""
         try:
+            with contextlib.suppress(FileNotFoundError):
+                # A time ahead of the clock says nothing, and would keep every later export out.
+                if self.exported.stat().st_mtime_ns < self.last.stat().st_mtime_ns <= time.time_ns():
+                    return False
             os.replace(self.exported, self.last)
         except OSError:
             return False
