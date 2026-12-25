@@ -2,10 +2,12 @@ import contextlib
 import io
 import json
 import socket
+import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError, URLError
@@ -201,6 +203,22 @@ class Redirects(unittest.TestCase):
                         self.assertRaisesRegex(opencloud.CloudError, "302.*read it back before sending it again"):
                     self.cloud.call(method, path, body={})
                 self.assertEqual(self.seen, [(method, path, "key")])
+
+
+class KeyFile(unittest.TestCase):
+    def read(self, data):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            path.write_bytes(data)
+            path.chmod(0o600)
+            return packages.read_key(SimpleNamespace(config={"package_api_key_file": str(path)}))
+
+    def test_a_key_that_no_header_takes_is_refused_without_showing_it(self):
+        for data in (b"abc123\ndef456", b"abc123 def456", "abc123\u200b".encode(), "abc123".encode("utf-16")):
+            with self.subTest(data=data), self.assertRaisesRegex(packages.APIKeyError, "one key and nothing else") as refused:
+                self.read(data)
+            self.assertNotIn("abc123", str(refused.exception))
+        self.assertEqual(self.read(b"\xef\xbb\xbfabc123==\r\n"), "abc123==")
 
 
 if __name__ == "__main__":

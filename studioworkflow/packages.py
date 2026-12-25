@@ -77,9 +77,11 @@ def read_key(workspace):
         raise APIKeyError(f"API key file not found: {path}")
     if os.name != "nt" and path.stat().st_mode & 0o077:
         raise APIKeyError(f"API key file must be private; run chmod 600 {path}")
-    key = path.read_text(encoding="utf-8").strip()
+    key = path.read_text(encoding="utf-8-sig", errors="replace").strip()
     if not key:
         raise APIKeyError(f"API key file is empty: {path}")
+    if not key.isascii() or not key.isprintable() or " " in key:  # http.client would refuse it and quote it whole
+        raise APIKeyError(f"API key file must hold one key and nothing else, as UTF-8 text: {path}")
     return key
 
 
