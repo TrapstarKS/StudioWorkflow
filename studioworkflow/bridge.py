@@ -3620,7 +3620,10 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                         state, detail = "synced", ""
                         operation = None
                     elif operation and operation["state"] in ("rejected", "expired"):
-                        state, detail = "blocked", "Previous delivery was rejected or expired; inspect and rebase/resume explicitly"
+                        result = json.loads(operation["result"])
+                        reason = str(result.get("message") or result.get("error") or "no reason recorded")[:300]
+                        state, detail = "blocked", (f"Previous delivery was {operation['state']} ({reason}); "
+                                                    "inspect and rebase/resume explicitly")
                     elif connection.execute("SELECT 1 FROM leases WHERE place=? AND path=?", (place,path)).fetchone():
                         state, detail = "held", "Checkout is holding this file; apply or release when ready"
                     elif row["remote"] != base:

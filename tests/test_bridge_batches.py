@@ -256,6 +256,19 @@ class ObserverQueue(BatchCase):
         self.assertEqual(self.states(queued[FIRST]), ["queued"])
         self.assertEqual([job["id"] for job in self.take()], [queued[FIRST]])
 
+    def test_a_refused_write_says_why_and_leaves_the_rest_of_the_queue(self):
+        self.queue(FIRST, THIRD)
+        job, = self.take()
+        self.post("/operation/result", id=job["id"], outcome="rejected",
+                  details={"message": "The Team Create server did not confirm the write in time", "write_attempted": True})
+        self.settle(*self.take())
+        self.ws.auto_sync()
+        with self.ws.connect() as connection:
+            rows = {row["path"]: (row["state"], row["detail"]) for row in connection.execute("SELECT * FROM autosync")}
+        self.assertEqual(rows[THIRD], ("synced", ""))
+        self.assertEqual(rows[FIRST][0], "blocked")
+        self.assertIn("rejected (The Team Create server did not confirm the write in time)", rows[FIRST][1])
+
     def test_an_edit_sent_by_hand_leaves_as_it_was_sent(self):
         self.ws.checkout("main", FIRST)
         held = self.edit(FIRST, "return 'sent'\n")
