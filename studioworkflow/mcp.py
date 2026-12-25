@@ -3306,8 +3306,14 @@ def play_place(game, a, *, captures=None, hold=None):
             raise ToolError('No earlier export of this place is kept (a live play_test leaves one); use source="saved" '
                             "or file=")
         copy = PlaceCopy(last)
-        return (last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, copy,
-                copy.settle)
+        origin = {"from": "last"}
+
+        def prepare_last(job):
+            copy.settle(job)
+            # A live run may have replaced the copy since this call.
+            origin["exported_seconds_ago"] = max(0, round(time.time() - last.stat().st_mtime))
+
+        return last, key, origin, copy, prepare_last
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
     exported = PlaceCopy(last, path)

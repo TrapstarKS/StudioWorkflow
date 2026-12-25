@@ -238,6 +238,54 @@ class LivePictures(SourceCase):
         self.play(source="live")
         self.assertEqual((self.requests[1][0]["file"], self.one_use, kept.read_text()), (str(kept), False, "live"))
 
+    def exported(self, name, text, age):
+        file = self.folder / name
+        file.write_text(text)
+        os.utime(file, (time.time() - age,) * 2)
+        return PlaceCopy(self.folder / "demo-last.rbxl", file)
+
+    def test_an_older_export_never_replaces_a_newer_one(self):
+        kept = self.folder / "demo-last.rbxl"
+        for overlap in (True, False):
+            with self.subTest(overlap=overlap):
+                older = self.exported("demo-1-1.rbxl", "older", 60)
+                newer = self.exported("demo-1-2.rbxl", "newer", 30)
+                jobs = [SimpleNamespace(request={"file": str(copy.exported)}, one_use_place=False)
+                        for copy in (newer, older)]
+                newer.settle(jobs[0])
+                if not overlap:
+                    newer.close()
+                older.settle(jobs[1])
+                newer.close()
+                self.assertEqual(Path(jobs[1].request["file"]).read_text(), "older", "each run plays its own export")
+                self.assertTrue(jobs[1].one_use_place)
+                older.close()
+                self.assertEqual([(file.name, file.read_text()) for file in self.folder.iterdir()],
+                                 [(kept.name, "newer")])
+                kept.unlink()
+
+    def test_a_copy_from_the_future_does_not_stay_forever(self):
+        self.exported("demo-last.rbxl", "wrong clock", -3600)
+        copy = self.exported("demo-1-1.rbxl", "live", 0)
+        copy.settle(SimpleNamespace(request={}))
+        copy.close()
+        self.assertEqual(copy.last.read_text(), "live")
+
+    def test_the_age_of_the_last_export_is_of_the_file_that_was_played(self):
+        self.exported("demo-last.rbxl", "older", 3600)
+        found = mcp.play_place
+
+        def replaced(*args, **options):
+            place = found(*args, **options)
+            copy = self.exported("demo-1-1.rbxl", "newer", 60)  # a live run that was already on its way
+            copy.settle(SimpleNamespace(request={}))
+            copy.close()
+            return place
+        with mock.patch.object(mcp, "play_place", replaced):
+            result = self.play(source="last")
+        self.assertEqual((result["place"], result["place_source"]["from"]), ("newer", "last"))
+        self.assertAlmostEqual(result["place_source"]["exported_seconds_ago"], 60, delta=5)
+
     def test_a_cancelled_run_gives_the_file_back(self):
         kept = self.folder / "demo-last.rbxl"
         kept.write_text("older")
