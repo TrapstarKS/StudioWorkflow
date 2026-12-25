@@ -13,7 +13,7 @@ from unittest import mock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from studioworkflow import cloud_http, opencloud, packages
+from studioworkflow import cloud_http, mcp, opencloud, packages
 
 URL = "https://example.invalid/read"
 
@@ -219,6 +219,15 @@ class KeyFile(unittest.TestCase):
                 self.read(data)
             self.assertNotIn("abc123", str(refused.exception))
         self.assertEqual(self.read(b"\xef\xbb\xbfabc123==\r\n"), "abc123==")
+
+    def test_a_server_that_goes_on_running_takes_the_new_key(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            game = SimpleNamespace(config={"package_api_key_file": str(path)}, root=Path(folder))
+            for key in ("old", "new"):
+                path.write_text(key)
+                path.chmod(0o600)
+                self.assertEqual(mcp.Game.cloud(game).key, key)
 
 
 class CloudAnswers(unittest.TestCase):
