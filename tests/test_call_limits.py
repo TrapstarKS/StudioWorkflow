@@ -1,9 +1,13 @@
 """A client drops a request after a minute. What takes longer goes on, and the answer says so."""
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -22,6 +26,7 @@ class CallLimitTests(unittest.TestCase):
         self.enterContext(mock.patch.object(mcp, "CALLS", mcp.Calls()))
         self.enterContext(mock.patch.object(mcp_jobs, "_JOBS", {}))
         self.gate = threading.Event()
+        self.addCleanup(mcp_jobs.drain, 30)  # a job still holds files of the folder above
         self.addCleanup(self.gate.set)
 
     def ask(self, name, request_id=1, **arguments):
@@ -91,11 +96,6 @@ class CallLimitTests(unittest.TestCase):
         self.assertEqual((result["ok"], result["code"], result["state"]), (False, "workspace_changed", "unconfirmed"))
         self.assertEqual(result["action"], edit_owner.REASONS["workspace_changed"][1])
 
-    def test_a_cancelled_open_never_launches_studio(self):
-        started, seen = threading.Event(), []
-
-        def before_launch(game, a):
-            started.set()
     def test_an_edit_of_a_place_whose_close_was_handed_over_is_refused(self):
         with (mock.patch.object(mcp, "CALL_SECONDS", 0.2), mock.patch("studioworkflow.mcp_route.studio_running", return_value=True),
               mock.patch.object(mcp, "studio_locked", side_effect=lambda game, a: self.gate.wait(30) and {})):
@@ -104,6 +104,11 @@ class CallLimitTests(unittest.TestCase):
         self.assertEqual((edit["_meta"]["code"], edit["_meta"]["action"]), ("studio_busy", f"studio action=wait job_id={job}"))
         self.assertIn("Nothing was sent", edit["content"][0]["text"])
 
+    def test_a_cancelled_open_never_launches_studio(self):
+        started, seen = threading.Event(), []
+
+        def before_launch(game, a):
+            started.set()
             self.gate.wait(30)
             seen.append(mcp.CALLS.gave_up())
             return {}
@@ -142,17 +147,47 @@ class CallLimitTests(unittest.TestCase):
         self.assertIn("goes on by itself", cut["continues"])
         self.assertFalse(cut["all_synced"])
 
+    def test_a_file_that_nothing_will_send_is_not_said_to_go_on(self):
+        for sync, goes_on in (("held", False), ("blocked", False), ("package", False), ("waiting", True)):
+            rows = [{"path": "A.luau", "state": "pending", "sync": sync, "note": "Not confirmed"}]
+            with (self.subTest(sync=sync), mock.patch.object(mcp, "CALL_SECONDS", 0),
+                  mock.patch.object(mcp, "wait_synced", return_value=(rows, 0.0, None))):
+                self.assertEqual("continues" in self.value(self.ask("wait_synced", paths=["A.luau"])), goes_on)
+
+    def test_a_job_that_ends_as_the_limit_passes_answers_with_its_outcome(self):
+        snapshot = mcp_jobs.Job.snapshot
+
+        def late(job):
+            self.gate.set()
+            job.done.wait(30)
+            return snapshot(job)
+        with (mock.patch.object(mcp, "CALL_SECONDS", 0), mock.patch.object(mcp_jobs.Job, "snapshot", late),
+              mock.patch.object(mcp, "studio_locked", side_effect=lambda game, a: self.gate.wait(30) and {"state": "closed"})):
+            self.assertEqual(self.value(self.ask("studio", action="close")), {"state": "closed"})
+        self.assertEqual(mcp_jobs._JOBS, {})
+
+    def test_a_server_that_ends_stops_its_plays_before_it_waits_for_studio(self):
+        code = ("import sys\nfrom studioworkflow import mcp, mcp_jobs\norder = []\n"
+                "mcp.cancel_plays = lambda: order.append('plays')\nmcp_jobs.drain = lambda seconds: order.append('studio')\n"
+                "mcp.serve(None)\nsys.stderr.write(' '.join(order))")
+        environment = {**os.environ, "PYTHONPATH": str(Path(mcp.__file__).parents[1]), "STUDIOWORKFLOW_ROOT": str(self.root)}
+        done = subprocess.run([sys.executable, "-c", code], env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60)
+        self.assertIn("plays studio", done.stderr)
+
     def test_a_connect_never_waits_past_the_limit_and_says_that_the_join_goes_on(self):
         process = mock.Mock(**{"poll.return_value": None})
         (self.game.state / "tc-main.observer.lock").touch()
-        with (mock.patch.object(mcp, "CALL_SECONDS", 0.3), mock.patch.object(mcp, "spawn", return_value=process) as spawn,
+        with (mock.patch.object(mcp, "CALL_SECONDS", 0.6), mock.patch.object(mcp, "spawn", return_value=process) as spawn,
               mock.patch.object(mcp, "observer_binary", return_value=Path("synthetic")),
               mock.patch.object(mcp, "hold_lease", return_value=1),
               mock.patch.object(observer_save, "_held", return_value=False),
               mock.patch("studioworkflow.studio.studio_pids", return_value=[]),
-              mock.patch.object(self.game, "ensure_bridge", return_value=False)):
+              mock.patch.object(self.game, "ensure_bridge", return_value=False) as ensure):
             result = self.value(self.ask("connect", rebuild=False, timeout=3600))
-        spawn.assert_called_once()
+            spawn.assert_called_once()
+            ensure.side_effect = lambda: time.sleep(0.7)  # what came before the join counts too
+            self.assertLess(self.value(self.ask("connect", 2, rebuild=False))["waited_seconds"], 0.4)
         self.assertFalse(result["connected"])
         self.assertLess(result["waited_seconds"], 30)
         self.assertIn("goes on by itself", result["note"])

@@ -100,9 +100,9 @@ def answer(root, place, action, task, seconds, calls):
     while (remaining := deadline - time.monotonic()) > 0 and not calls.gave_up():
         if job.done.wait(min(0.25, remaining)):
             break
-    if not job.done.is_set():
-        return {**job.snapshot(), "note": f"{action} is still working after {seconds:g} s and goes on by itself. "
-                                          f"Do not repeat it."}
+    seen = job.snapshot()
+    if seen["state"] == "running":
+        return {**seen, "note": f"{action} is still working after {seconds:g} s and goes on by itself. Do not repeat it."}
     with _LOCK:
         _JOBS.pop(job.id, None)
     if job.error is not None:

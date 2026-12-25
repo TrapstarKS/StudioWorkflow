@@ -2169,7 +2169,8 @@ def tool_wait_synced(game, a, *, owns_files=False):
             syntax = {"ok": None, "error": str(error)}
     began = time.monotonic()
     results, waited, inventory = wait_synced(game, a, place, paths)
-    cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"]
+    # The older way counts in tenths of a second, so its wait can end a little early.
+    cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"] - 1
     if many is None:
         result = results[0]
         if inventory is not None:
@@ -2202,7 +2203,7 @@ def tool_wait_synced(game, a, *, owns_files=False):
                         del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
-    if cut and any(item["state"] == "pending" for item in results):
+    if cut and any(item["state"] == "pending" and item.get("sync") not in ("held", "blocked", "package") for item in results):
         result["continues"] = (f"One call waits at most {CALL_SECONDS} s. The sync goes on by itself: call wait_synced "
                                "again with the same paths.")
     if syntax is not None:
@@ -4361,7 +4362,6 @@ def require_no_observer(game, place_id):
         raise ToolError("Check the Team Create observer and its users. Disconnect it explicitly before continuing.")
 
 
-def remember_studio_places(game, a, args, result):
 def refuse_while_closing(game, place):
     """A close goes on after its call answered. An edit that reaches the window between its save and its end is lost."""
     with edit_owner.PROBE:
@@ -4375,6 +4375,7 @@ def refuse_while_closing(game, place):
         raise error
 
 
+def remember_studio_places(game, a, args, result):
     # Keep only the IDs from the last explicit page on this connection.
     templates = str(args.get("source", "")).lower() in ("template", "templates")
     entries = result
@@ -4569,9 +4570,9 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
             game._studio_listing = None
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
-            studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
             if name in studio_session.EDITS and not local and not reads:
                 refuse_while_closing(game, studio_alias(game, studio_place_id(row["placeId"])))
+            studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
                              edit_only=edit_only)
             checked = True
     if edit_only and not checked:
@@ -5926,6 +5927,7 @@ def serve(root: Path | None):
     threading.Thread(target=warm_up, name="tool modules", daemon=True).start()
     try:
         answer_requests(game, inbox, send)
+        cancel_plays()  # nobody is left to read their reports
         mcp_jobs.drain(STUDIO_DRAIN_SECONDS)
     finally:
         cancel_plays()
