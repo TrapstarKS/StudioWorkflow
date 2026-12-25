@@ -1,7 +1,7 @@
 """Explicit project collections; inactive entries do not run a bridge."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import itertools
 import json
 import os
@@ -186,7 +186,7 @@ def known_games(start, remembered=()):
             catalog(folder)
 
     def catalog(folder):
-        if folder in catalogs:
+        if folder in catalogs or str(folder).startswith("\\\\"):  # a share that is gone answers after many seconds
             return
         catalogs.add(folder)
         try:
@@ -195,13 +195,13 @@ def known_games(start, remembered=()):
         except (OSError, ValueError):
             pass
 
+    skipped = OSError, ValueError, TypeError, RuntimeError
     for source in (lambda: _nearby(start), lambda: remembered, _login_roots):
-        try:
+        with suppress(*skipped):
             for folder in source():
-                catalog(Path(folder))
-                add(folder)
-        except (OSError, ValueError, TypeError, RuntimeError):
-            continue
+                with suppress(*skipped):
+                    catalog(Path(folder))
+                    add(folder)
     return list(found.values())
 
 

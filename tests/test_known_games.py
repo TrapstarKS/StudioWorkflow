@@ -70,6 +70,17 @@ class KnownGamesTests(unittest.TestCase):
         with mock.patch.object(installation, "_startup_path", side_effect=OSError("denied")):
             self.assertEqual(self.found(), {})
 
+    def test_a_network_share_is_never_asked_and_a_bad_link_hides_no_other(self):
+        game, asked = self.add(self.base / "Alpha"), []
+        real = projects.Projects.read
+
+        def read(catalog):
+            asked.append(str(catalog.root))
+            return real(catalog)
+        with mock.patch.object(projects.Projects, "read", read):
+            self.assertEqual(self.found([r"\\gone.invalid\share\game", None, 7, str(game.root)]), {"alpha": (game.root, ["main"])})
+        self.assertFalse([path for path in asked if "gone.invalid" in path])
+
     @unittest.skipUnless(sys.platform == "win32", "Windows known folders")
     def test_a_redirected_profile_does_not_hide_the_login_launchers(self):
         game = self.add(self.base / "Alpha")
