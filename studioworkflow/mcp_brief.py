@@ -7,12 +7,17 @@ from __future__ import annotations
 SHOWN_ENUM = 40
 SHOWN_TEXT = 160
 PRODUCT_FIELDS = ("productId", "gamePassId", "name", "isForSale", "priceInformation", "isManagedPricingEnabled",
-                  "iconImageAssetId", "iconAssetId")
+                  "isImmutable", "iconImageAssetId", "iconAssetId")
+BINARY_FIELDS = ("path", "source", "stale", "available", "reason", "action")
 STATUS_EXTRAS = ("versions", "supervisor", "binaries", "encoder", "startup")
 
 
 def status(value, arguments):
-    if arguments.get("mode") or not isinstance(value.get("places"), dict):
+    if arguments.get("mode"):
+        return value
+    if isinstance(value.get("projects"), dict):  # a catalog
+        return {**value, "projects": {name: status(item, arguments) for name, item in value["projects"].items()}}
+    if not isinstance(value.get("places"), dict):
         return value
     kept = {key: item for key, item in value.items() if key not in STATUS_EXTRAS}
     versions = value.get("versions") or {}
@@ -21,7 +26,7 @@ def status(value, arguments):
         kept["versions"] = versions
     if (value.get("supervisor") or {}).get("state", "recent") != "recent":
         kept["supervisor"] = value["supervisor"]
-    binaries = {name: {key: row.get(key) for key in ("source", "stale", "available", "reason")}
+    binaries = {name: {key: row[key] for key in BINARY_FIELDS if key in row}
                 for name, row in (value.get("binaries") or {}).items()
                 if row.get("available") is not True or row.get("stale") is not False}
     if binaries:
@@ -52,9 +57,9 @@ def verify_sync(value, arguments):
                                  for group in groups]
             kept["ambiguous_by_category"] = {name: totals for name, totals in
                                              (value.get("ambiguous_by_category") or {}).items() if totals.get("groups")}
-            kept["ambiguous_note"] = ("Siblings with one name never sync. ambiguous lists the groups in active code: "
-                                      "rename them in Studio after checking their references. Code in storage can be "
-                                      "live too: full=true lists all, with their scripts.")
+            kept["ambiguous_note"] = ("These siblings share a name and cannot receive edits. ambiguous lists the groups in "
+                                      "active code: rename them in Studio after checking their references. Code in "
+                                      "storage can be live too: full=true lists all, with their scripts.")
     return kept
 
 
@@ -108,8 +113,9 @@ def products(value, arguments):
 
 def product(row):
     kept = {key: row[key] for key in PRODUCT_FIELDS if key in row and row[key] is not None}
-    if kept.get("isManagedPricingEnabled") is False:
-        del kept["isManagedPricingEnabled"]
+    for name in ("isManagedPricingEnabled", "isImmutable"):
+        if kept.get(name) is False:
+            del kept[name]
     price = kept.get("priceInformation")
     if isinstance(price, dict) and price.get("enabledFeatures") == []:
         kept["priceInformation"] = {key: item for key, item in price.items() if key != "enabledFeatures"}

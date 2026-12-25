@@ -5128,7 +5128,8 @@ TOOLS = {
                "place snapshot.", {"query": S, **PLACE, "limit": N, "observed": B}),
     "read_script": (tool_read_script, "Read a script range, or paths for a batch.",
                     {**PLACE, **FILE, "start": N, "lines": N,
-                     "paths": {**A, "items": {}, "maxItems": 16, "description": "as in read"}}),
+                     "paths": {**A, "items": {}, "maxItems": 16,
+                               "description": "files, or {path, start, lines} each"}}),
     "read": (mcp_reads.batch, "Read up to 16 script ranges. Each path accepts start and lines.",
              {**PLACE, "paths": READ_PATHS}),
     "place_diff": (mcp_reads.place_diff, "Observed script events. Omit since to get a cursor, then pass it as since.",
@@ -5303,30 +5304,29 @@ TOOLS = {
                                   "place back. read_only=true runs on the observer's scratch copy "
                                   "(scratch_confirmed=false: not confirmed). timeout s (default 10, max 15).",
                   {**PLACE, "code": S, "read_only": B, "timeout": N, **CONFIRM}),
-    "play_test": (tool_play_test, "Headless Play without Studio. Put every check and camera angle in the steps of "
-                                  'one run. WORLD: file (local place), source="saved" (last saved to Roblox, works '
-                                  'while Studio has the place open), "last" (last live export) or live (default, '
-                                  "needs connect). Isolated: local DataStores, HTTP off unless allow_http, never "
-                                  "saves or publishes. WITHOUT STEPS it plays seconds at real speed; probe (Luau) "
-                                  "starts with it and its return ENDS the run. WITH STEPS (or mode, watch, until, "
-                                  "device, players, perf) it acts as the player, faster than real time, up to the "
-                                  'first step that fails, then runs probe. One action per step: {"click": button '
-                                  'text/name/path} {"click_3d": Workspace path} {"prompt": ActionText/name} {"fire": '
-                                  'remote, "args": [..]} {"key": "E", "hold": s} {"action": bound action} {"text": '
-                                  '"..", "into": TextBox} {"wait": s | Luau condition} {"run": Luau} {"layout": '
-                                  'true} {"capture": ..}. Options: times, every (s), expect (Luau condition), '
-                                  "timeout (default 5 s, waited in full for a missing target), on, optional, as. "
-                                  "Luau sees player, gui, character, and p1..pN with players. PICTURES: "
+    "play_test": (tool_play_test, 'Headless Play without Studio. WORLD: file (local place), source="saved" (last '
+                                  'saved to Roblox, works while Studio has the place open), "last" (last live export) '
+                                  "or live (default, needs connect). Isolated: local DataStores, HTTP off unless "
+                                  "allow_http, never saves or publishes. WITHOUT STEPS it plays seconds at real "
+                                  "speed; probe (Luau) starts with it and its return ENDS the run. WITH STEPS (or "
+                                  "mode, watch, until, device, players, perf) it acts as the player, faster than real "
+                                  "time, up to the first step that fails, then runs probe. One action per step: "
+                                  '{"click": button text/name/path} {"click_3d": Workspace path} {"prompt": '
+                                  'ActionText/name} {"fire": remote, "args": [..]} {"key": "E", "hold": s} {"action": '
+                                  'bound action} {"text": "..", "into": TextBox} {"wait": s | Luau condition} {"run": '
+                                  'Luau} {"layout": true} {"capture": ..}. Options: times, every (s), expect (Luau '
+                                  "condition), timeout (default 5 s, waited in full for a missing target), on, "
+                                  "optional, as. Luau sees player, gui, character, and p1..pN with players. PICTURES: "
                                   '{"capture":true} or {"capture":{"focus":"Workspace.Map.Sign"}} give PNGs, up to '
                                   "100 a run, with one player and no allow_http, profile or seeds. "
                                   '{"capture":{"video":true,"fps":60,"duration":21.6}} gives an MP4, up to 1800 '
                                   "frames and 30 s a run. Private assets need asset_auth. replication: server and "
                                   "client worlds of a disposable local fixture, with file and steps. After wait s it "
                                   "answers running + run_id: call again with it, or with cancel=true. ANSWER: ok "
-                                  "(false when a step failed or the game kicked a player: kicked), steps (why, "
-                                  "similar names), watch, errors, assets_failed, http_off, engine_gaps, not_covered "
-                                  "(what still needs Studio). steps_ok tells a failed step from render_incomplete. "
-                                  "help topic=play_test has the rest: video, assets, replication, report.",
+                                  "(false when a step failed or the game kicked a player: kicked), steps (why), "
+                                  "watch, errors, assets_failed, http_off, engine_gaps, not_covered (what still needs "
+                                  "Studio). steps_ok tells a failed step from render_incomplete. help topic=play_test "
+                                  "has the rest: video, assets, replication, report.",
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
                    "strict_apis": {**B, "default": False},
                    "source": {**S, "enum": ["live", "saved", "last"],
@@ -5342,7 +5342,8 @@ TOOLS = {
                                      "description": "same as asset_auth"},
                    "seed": {"type": "array", "items": O,
                             "description": 'e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]'},
-                   "mode": {**S, "enum": ["edit", "play", "check"]},
+                   "mode": {**S, "enum": ["edit", "play", "check"],
+                            "description": "focus-only captures default to edit"},
                    "force": B,
                    "steps": {"type": "array", "items": O, "description": "capture: true or {focus, yaw, pitch, "
                                                                          "padding, from, at, hud, region:[x,y,w,h], "
@@ -5363,10 +5364,11 @@ TOOLS = {
                                                   "pending"},
                    "report_offset": {"type": "integer", "minimum": 0},
                    "cancel": B,
-                   "device": {"description": 'phone, tablet, pc, laptop, console, "800x600", or a list'},
+                   "device": {"description": 'phone [portrait], tablet, pc, laptop, console, "800x600", or a list'},
                    "players": {"description": "how many, or names/UserIds"},
                    "report": {**S, "enum": ["short", "full", "verdict"]},
-                   "on": {**S, "enum": ["server", "client"], "description": "where Luau conditions run"}}),
+                   "on": {**S, "enum": ["server", "client"],
+                          "description": "where Luau conditions run (default server)"}}),
     "seed_assets": (tool_seed_assets, "Prepare a place's assets for an authorized capture, without Play, scripts, "
                                       "GPU or save: reads what the place names with the access of the Studio account "
                                       "signed in here, into this workspace's cache. Needs an explicit "
@@ -5408,7 +5410,8 @@ TOOLS = {
                                       "freshRequire(moduleScript) in execute_luau bypasses that module's cache. "
                                       "Never save or close during Play. Opening, closing, saving, starting/stopping "
                                       "Play, plugin actions and permission changes each need separate user approval "
-                                      "and confirm=true. Never replay an unconfirmed action.",
+                                      "and confirm=true. Re-list sessions after transitions. Never replay an "
+                                      "unconfirmed action.",
                     {**PLACE, "tool": S, "arguments": O, **CONFIRM,
                      "template": {**B, "description": "open_place with an ID from the last template page"},
                      "local_file": {**S, "description": "absolute path of a local file already open in Studio"}}),

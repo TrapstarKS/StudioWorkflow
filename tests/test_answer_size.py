@@ -3,6 +3,8 @@
 import copy
 import json
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from studioworkflow import mcp, mcp_brief, replication, tool_texts
@@ -12,8 +14,8 @@ def size(value):
     return len(mcp.compact_json(value))
 
 
-def ask(name, **arguments):
-    reply = mcp.handle(None, {"method": "tools/call", "params": {"name": name, "arguments": arguments}})
+def ask(name, game=None, /, **arguments):
+    reply = mcp.handle(game, {"method": "tools/call", "params": {"name": name, "arguments": arguments}})
     text = reply["content"][0]["text"]
     if reply.get("isError"):
         raise AssertionError(text)
@@ -52,13 +54,20 @@ class ToolListTests(unittest.TestCase):
         said = tool_texts.FIELDS["play_test"]["replication"]
         self.assertIn(f"1 to {replication.MAX_STEPS} steps", said)
 
+    def test_a_default_that_changes_the_result_is_in_the_list_itself(self):
+        said = {("play_test", "mode"): "focus-only captures default to edit", ("play_test", "on"): "default server",
+                ("play_test", "device"): "[portrait]", ("read_script", "paths"): "{path, start, lines}"}
+        for (name, field), text in said.items():
+            with self.subTest(tool=name, field=field):
+                self.assertIn(text, self.listed[name]["inputSchema"]["properties"][field]["description"])
+
     def test_the_rules_that_keep_a_place_safe_are_in_the_list_itself(self):
         rules = {
             "connect": ("Never use take_over", "Leave active Play running"),
             "studio": ("Keep Play running", "separate user approval", "both save and close", "never force a quit",
                        "Never save or close during Play", "do not ask again", "never publishes"),
             "studio_call": ("Never replay an unconfirmed action", "separate user approval and confirm=true",
-                            "Never save or close during Play"),
+                            "Never save or close during Play", "Re-list sessions after transitions"),
             "set_properties": ("do not repeat the call",), "live_luau": ("must not be repeated", "confirm"),
             "delete_instance": ("confirm is needed every time",), "apply": ("never repeat", "do not apply again"),
             "change": ("requires separate approval and confirm=true", "Never publishes"),
@@ -108,14 +117,15 @@ class StatusTests(unittest.TestCase):
         wrong["warnings"] = ["play_test is stale."]
         wrong["versions"]["bridge"] = "0.9.0"
         wrong["supervisor"] = {"state": "stale", "age_seconds": 90}
-        wrong["binaries"]["play_test"] = {**BINARY, "stale": True, "reason": "changed_source"}
+        said = {"path": BINARY["path"], "source": "workspace", "stale": True, "available": True,
+                "reason": "changed_source", "action": "Use update with binaries=true."}
+        wrong["binaries"]["play_test"] = {**BINARY, **said}
         wrong["encoder"] = {"found": False, "status": "missing"}
         wrong["startup"] = {"path": None, "warning": "old launcher"}
         short = self.answer(wrong)
         for key in ("warnings", "versions", "supervisor", "encoder", "startup"):
             self.assertEqual(short[key], wrong[key])
-        self.assertEqual(short["binaries"], {"play_test": {"source": "prebuilt", "stale": True, "available": True,
-                                                           "reason": "changed_source"}})
+        self.assertEqual(short["binaries"], {"play_test": said})
         self.assertNotIn("more", short)
 
     def test_unknown_staleness_and_a_required_restart_are_shown(self):
@@ -125,6 +135,13 @@ class StatusTests(unittest.TestCase):
         short = self.answer(odd)
         self.assertIn("play_test", short["binaries"])
         self.assertIn("versions", short)
+
+    def test_each_project_of_a_catalog_is_short_too(self):
+        catalog = {"catalog": "C:/games", "projects": {"one": STATUS, "two": {"error": "ToolError: gone"}}}
+        short = self.answer(catalog)
+        self.assertEqual((short["catalog"], short["projects"]["two"]), ("C:/games", {"error": "ToolError: gone"}))
+        self.assertEqual(short["projects"]["one"], self.answer(STATUS))
+        self.assertEqual(self.answer(catalog, mode="full"), catalog)
 
 
 class VerifyTests(unittest.TestCase):
@@ -170,6 +187,15 @@ class VerifyTests(unittest.TestCase):
         self.assertLess(size(short) * 4, size(value))
         self.assertEqual(self.answer(value, full=True), value)
 
+    def test_full_goes_through_the_real_call(self):
+        value = self.verify()
+        game = SimpleNamespace(place=lambda name: "lobby", cli=lambda *arguments: copy.deepcopy(value),
+                               root=Path("game"), config={"places": {"lobby": {"place_id": 1}}})
+        self.assertEqual(ask("verify_sync", game, full=True), value)
+        self.assertNotIn("category_note", ask("verify_sync", game))
+        with self.assertRaisesRegex(AssertionError, "full must be a boolean"):
+            ask("verify_sync", game, full="true")
+
 
 class ListedAnswerTests(unittest.TestCase):
     def answer(self, name, value, **arguments):
@@ -210,6 +236,8 @@ class ListedAnswerTests(unittest.TestCase):
         self.assertEqual((len(short["developerProducts"]), short["nextPageToken"]), (40, "next"))
         self.assertLess(size(short) * 2, size(value))
         self.assertEqual(self.answer("developer_products", value, full=True), value)
+        fixed = self.answer("developer_products", {"developerProducts": [{**row, "isImmutable": True}]})
+        self.assertIs(fixed["developerProducts"][0]["isImmutable"], True)
         self.assertEqual(self.answer("developer_products", row, action="get", id="5"), row)
         changed = {"updated": True, "current": row}
         self.assertEqual(self.answer("developer_products", changed, action="update", id="5", price=39), changed)

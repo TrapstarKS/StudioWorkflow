@@ -296,8 +296,18 @@ FIELDS = {
                   "Isolated runs require project/alias in a multi-project catalog either way.",
         "report_offset": "with run_id, fetch a large report from next_offset in characters",
         "players": "how many players (2) or their usernames/UserIds, the first included",
+        "device": '"phone", "tablet", "pc", "laptop", "console", "800x600", "phone portrait", or a list',
+        "cancel": "with run_id: stop that run",
+        "seed": 'entries to copy, e.g. [{"store": "PlayerData", "key": "Player_{user_id}"}]',
+        "watch": "values to follow: {\"trait\": \"player:GetAttribute('Trait')\"}",
     },
     "studio": {
+        "background": "open/close in background, then action=wait with job_id",
+        "paths": "saved: script files under studio/<place>/Files to compare with the saved version",
+        "sha256": "saved with one path: expect this SHA-256 in place of the local file's",
+        "version": "saved with paths or targets: version to read (default: latest)",
+        "reconnect": "Only when separately requested with action=close. Rejoin Team Create after closed or verified "
+                     "not_open. Check the close result and reconnected separately.",
         "targets": "saved only. Exact name segments from the root, class and one stored Bool property or typed "
                    "attribute per target. Float64 expects a safe integer. Rows use zero-based index. contained is "
                    "true, false or null (unverified).",
@@ -306,6 +316,10 @@ FIELDS = {
         "from_run": "Exact local asset_failure_run. Retry recoverable failures only. Omit ids. Rechecks the source, "
                     "selection and Studio access.",
         "run_id": "the ID a seed_assets call answered: read its report or cancel it",
+        "cancel": "with run_id: stop that preparation",
+        "file": "place file inside this workspace, relative to it or absolute",
+        "source": "the version last saved to Roblox",
+        "asset_auth": "Required: this or asset_account.",
     },
     "wait_synced": {
         "offline_wait": "seconds an offline sync may last before the call answers offline, within timeout (default "
