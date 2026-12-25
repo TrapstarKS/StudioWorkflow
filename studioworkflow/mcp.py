@@ -1939,8 +1939,9 @@ def save_answer(game, place, result):
     state = result.get("state")
     if result.get("via") == observer_save.VIA:
         return observer_save.answer(place, result)
-    if result.get("proof") == change.CLOUD_VERSION_PROOF or (
-            state == "saved" and result.get("receipt_confirmed", True) is not True):
+    # The File menu of macOS gives no receipt: any newer version, also one of an autosave, ends its wait as saved.
+    if result.get("proof") == change.CLOUD_VERSION_PROOF or state == "saved" and (
+            result.get("via") == "file_menu" or result.get("receipt_confirmed", True) is not True):
         result.update(receipt_confirmed=False, instance_edits_verified=False, safe_to_close=False, retryable=False)
         result["next"] = ("The save receipt is unconfirmed. Do not ask again. A later cloud version alone "
                           "cannot identify the writer or confirm notes, instance edits or script contents. "

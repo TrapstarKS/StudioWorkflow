@@ -157,7 +157,7 @@ After a lost reply, a pending recorded script edit can trigger up to 18 seconds 
 
 Keep the session open in either case. With read permission, inspect the version and [compare the selected script hashes](workflow.md#verify-a-saved-script). Check instance edits separately. Matching hashes establish the script contents at that version. They cannot confirm the receipt or lift the [close block](#close-after-verification).
 
-An ambiguous window, unreadable state or failed save cannot trigger a fallback. If a verified session lacks `save_place`, Windows can check Team Create autosave. On macOS, `via: "file_menu"` uses **File > Save to Roblox** and watches for a newer cloud version for up to 90 seconds. A missing StudioMCP launcher allows only a read-only check on Windows and requires user action on macOS.
+An ambiguous window, unreadable state or failed save cannot trigger a fallback. If a verified session lacks `save_place`, Windows can check Team Create autosave. On macOS, `via: "file_menu"` uses **File > Save to Roblox** and watches for a newer cloud version for up to 90 seconds. That version can be an autosave, so MCP adds `receipt_confirmed: false` and `next`: compare its content before you report a save. A missing StudioMCP launcher allows only a read-only check on Windows and requires user action on macOS.
 
 ### Interpret the Windows autosave fallback
 
