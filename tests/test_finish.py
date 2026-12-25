@@ -6,7 +6,8 @@ import time
 import unittest
 from unittest import mock
 
-from studioworkflow import bridge, finish, mcp, mcp_jobs, mcp_lanes, mcp_transport, observer_save, studio_lifecycle, syntax
+from studioworkflow import bridge, finish, mcp, mcp_bridge, mcp_jobs, mcp_lanes, mcp_transport, observer_save
+from studioworkflow import studio_lifecycle, syntax
 
 import test_bridge_live as live
 from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
@@ -88,6 +89,12 @@ class InPlaceTests(FinishCase):
         self.assertEqual([(row["path"], row["state"]) for row in result["files"]], [("A.luau", "pending")])
         self.assertIn("finish again", result["next"])
 
+    def test_a_confirmed_write_of_an_older_text_is_pending(self):
+        rows = [{"path": "A.luau", "state": "applied", "local_matches_place": False}, {"path": "B.luau", "state": "in_sync"}]
+        with mock.patch.object(mcp, "tool_wait_synced", return_value={"files": rows}):
+            result = self.finish(self.desk(), save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["not_in_place"], result["save"]), (False, "pending", 1, "not_asked"))
+
     def test_what_no_save_sends_is_not_in_place(self):
         game = self.desk({"changes": [edited("A.luau", "local_only")]})
         result = self.finish(game)
@@ -143,8 +150,9 @@ class InPlaceTests(FinishCase):
         self.assertEqual((result["ok"], result["verdict"], result["local_only"]), (False, "not_in_place", ["New.luau"]))
         self.assertNotIn("differing_count", result)
         for state, verdict in (("offline", "offline"), ("refreshing", "pending"), ("play", "pending")):
-            report = {**WHOLE, "state": state, "in_sync": False, "inventory": STALE}
-            self.assertEqual(self.finish(self.desk(whole=report), paths=None)["verdict"], verdict)
+            for in_sync in (False, True):  # equal to what was last seen proves nothing of the place as it is now
+                report = {**WHOLE, "state": state, "in_sync": in_sync, "inventory": STALE}
+                self.assertEqual(self.finish(self.desk(whole=report), paths=None)["verdict"], verdict)
 
 
 class SaveTests(FinishCase):
@@ -230,6 +238,7 @@ class SaveTests(FinishCase):
         with mock.patch.object(mcp, "CALL_SECONDS", 5.05), mock.patch.object(mcp.Calls, "current", return_value=call):
             result = self.save(game, timeout=600)
         self.assertEqual((result.get("verdict"), result.get("save")), ("pending", "not_asked"))
+        self.assertLess(result["seconds"], 4)
         self.assertNotIn("studio-save", game.commands)
 
     def test_a_cancelled_call_saves_nothing(self):
@@ -283,6 +292,13 @@ class RealBridgeTests(live.LiveCase):
         for arguments in ({"paths": [self.path]}, {"paths": [f"studio/main/Files/{self.path}"]}, {}):
             result = self.finish(**arguments)
             self.assertEqual((result["ok"], result["verdict"], result["checked"]), (True, "in_place", 1), result)
+
+    def test_a_stopped_bridge_is_started_first(self):
+        self.local("return 1\n")
+        with (mock.patch.object(mcp_bridge, "AUTO_START", True), mock.patch.object(mcp_bridge, "due", return_value=False),
+              mock.patch.object(mcp_bridge, "ensure", return_value=None) as ensure):
+            self.assertEqual(self.finish(paths=[self.path])["verdict"], "in_place")
+        ensure.assert_called_once_with(self.game)
 
     def test_an_edit_is_finished_when_the_editor_confirms_it(self):
         self.local("return 2\n")
