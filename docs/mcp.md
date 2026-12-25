@@ -203,6 +203,8 @@ Use full MCP `status` for binary paths and detailed sync issues. After a connect
 
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
 
+An Open Cloud read without an answer is asked again inside the same time limit, with 6 seconds for each connection. A write is sent once. After a lost connection or an answer of 500 or more the refusal says that the change may have been made: read it back before sending it again. Only a rate limit (429), which turns a request away before it does anything, is waited out.
+
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 
 ### Calls that run together
