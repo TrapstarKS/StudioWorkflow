@@ -3166,6 +3166,16 @@ def play_place(game, a, *, captures=None, hold=None):
             job.saved_asset_place_id = place_id
 
         return path, key, origin, None, prepare_saved
+    place_id = None
+    if source == "live" and a.get("asset_auth") == "studio":
+        place_id = game.config["places"][key]["place_id"]
+        if not play_assets.positive_id(place_id):
+            raise ToolError("Invalid live place identity")
+
+    def prepare_live(job):
+        job.saved_asset_place_id = place_id
+        job.one_use_place = True  # each export is a new file, so no later Play finds this one in a warm process
+
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
     if source == "last":
@@ -3186,7 +3196,7 @@ def play_place(game, a, *, captures=None, hold=None):
     except BaseException:
         exported.unlink(missing_ok=True)
         raise
-    return exported, key, None, exported, None
+    return exported, key, None, exported, prepare_live
 
 
 def local_scripts(game, a, key):
@@ -4030,10 +4040,10 @@ def start_kiu_play(game, a, *, visual=None):
         a, visual = play_arguments(a)
     captures = None
     if visual:
-        if not a.get("file") and a.get("source") != "saved":
-            raise ToolError('captures need file or source="saved": a live place is not an isolated copy. '
-                            'source="saved" plays the version last saved to Roblox without connect, and local_scripts '
-                            "adds the script edits it does not have yet.")
+        if not a.get("file") and a.get("source") not in ("saved", "live"):
+            raise ToolError('captures need file, source="saved" or source="live". live plays a copy that the connected '
+                            'observer exports. source="saved" plays the version last saved to Roblox without connect, '
+                            "and local_scripts adds the script edits it does not have yet.")
         # user only names the simulated player. Nobody is signed in and no save is read.
         if (any(a.get(k) for k in ("allow_http", "seed_from_real", "profile", "reset_profile", "seed"))
                 or a.get("players") is not None):
@@ -5253,7 +5263,7 @@ TOOLS = {
                   "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
                   "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
                   "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
-                  'VISUAL: use file or source="saved" with {"capture":true} steps for viewport PNGs in visual.captures. '
+                  'VISUAL: use file, source="saved" or source="live" with {"capture":true} steps for viewport PNGs in visual.captures. '
                   '{"capture":{"focus":"Workspace.Map.Sign"}} alone skips Play unless perf is enabled. Set mode="play" for runtime targets. '
                   'Use click_3d with the player camera and expect before the next capture. No window. Without captures the GPU stays off. '
                   "Captures take one player (user to simulate one) without allow_http, profile or seeds. "
@@ -5339,7 +5349,7 @@ TOOLS = {
                    "steps": {"type": "array", "items": O, "description": 'With replication, use only run or numeric wait as described there. '
                              'Shared Play actions include click (text, path or [x,y]), click_3d (Workspace path), '
                              'capture: true or {focus, yaw, pitch, padding, from, at, hud, region:[x,y,w,h], element, scale, compare, '
-                             'video, fps, duration, preview, wait_assets}. Use file or source=saved. PNG-only steps take up to 100 frames a run. '
+                             'video, fps, duration, preview, wait_assets}. Use file or source=saved or live. PNG-only steps take up to 100 frames a run. '
                              'wait_assets is boolean (true allows 30 seconds) or seconds in (0,30]. For video, preview=true '
                              'defaults to 15 fps and scale 0.5 while preserving explicit cadence and scale. '
                              'capture.video=true with fps (0.1–60 per second of game time) and duration (game seconds, up to 30) '

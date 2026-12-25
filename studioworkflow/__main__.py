@@ -50,7 +50,8 @@ def play_command(args):
     from types import SimpleNamespace
     from . import mcp, play_assets, playtest
 
-    if not args.file and args.source != "saved":
+    live = args.source == "live" and args.command == "play-test"
+    if not args.file and args.source != "saved" and not live:
         raise ValueError(f"{args.command} requires a local --file or --source saved")
     options = {key: value for key in ("file", "source", "place", "asset_auth", "asset_account", "user", "seconds",
                                       "asset_limit", "reset_failed_assets", "from_run", "asset_rest", "asset_scope",
@@ -227,13 +228,19 @@ def parser():
                         help="game workspace or projects catalog directory (default: current directory); "
                              "also accepted after the command")
     commands = result.add_subparsers(dest="command", required=True)
-    play = commands.add_parser("play-test", help="run a headless Play on a local or saved copy", allow_abbrev=False)
+    play = commands.add_parser("play-test", help="run a headless Play on a local, saved or exported live copy",
+                               allow_abbrev=False)
     seed = commands.add_parser("seed-assets", aliases=["seed_assets"], allow_abbrev=False,
                                help="prepare authorized assets without running scripts")
     for target in (play, seed):
         source = target.add_mutually_exclusive_group(required=True)
         source.add_argument("--file", help="local place file, relative to --root or absolute")
-        source.add_argument("--source", choices=("saved",), help="use the saved version from Open Cloud")
+        if target is play:
+            source.add_argument("--source", choices=("saved", "live"),
+                                help="saved plays the version from Open Cloud, live a copy that the connected Team "
+                                     "Create observer exports")
+        else:
+            source.add_argument("--source", choices=("saved",), help="use the saved version from Open Cloud")
         target.add_argument("--place", help="configured place alias")
         target.add_argument("--asset-auth", choices=("studio",), help="use Studio permission for assets only")
         target.add_argument("--asset-account", choices=("studio",), help="alias of --asset-auth")

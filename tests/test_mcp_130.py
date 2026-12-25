@@ -879,11 +879,11 @@ class SavedLookupTests(PlayCase):
         self.assertFalse(mcp.PLAYS)
         self.assertFalse(mcp.PLAY_STARTING)
 
-    def test_a_capture_of_the_live_place_says_which_copy_to_use(self):
-        for source in ({}, {"source": "live"}, {"source": "last"}):
+    def test_a_capture_without_a_named_copy_says_which_one_to_use(self):
+        for source in ({}, {"source": "last"}):
             with self.subTest(source=source), self.assertRaises(mcp.ToolError) as refused:
                 self.play(steps=[{"capture": True}], **source)
-            self.assertIn('captures need file or source="saved"', str(refused.exception))
+            self.assertIn('captures need file, source="saved" or source="live"', str(refused.exception))
             self.assertIn("local_scripts", str(refused.exception))
         self.assertFalse(self.stage.requests)
 

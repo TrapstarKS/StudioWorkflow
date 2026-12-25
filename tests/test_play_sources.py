@@ -1,4 +1,4 @@
-"""Which copy of the place a Play uses when Roblox does not answer."""
+"""Which copy of the place a Play uses when Roblox does not answer, and pictures of the live place."""
 
 import contextlib
 import http.client
@@ -40,6 +40,7 @@ class SourceCase(unittest.TestCase):
 
     def report(self, request, job=None):
         self.requests.append((request, job.saved_asset_place_id))
+        self.one_use = job.one_use_place
         return {"ok": True, "place": Path(request["file"]).read_bytes().decode()}
 
     def play(self, **options):
@@ -71,6 +72,7 @@ class SilentRoblox(SourceCase):
         self.game.cli.assert_called_with("studio-saved", "--place", "demo", "--timeout", 5)
         self.download.assert_not_called()
         self.assertEqual(self.requests[0][1], 5, "the copy keeps the identity of its place")
+        self.assertFalse(self.one_use)
         self.assertFalse(mcp.SAVED_HELD)
 
     def test_the_warning_stays_with_local_scripts_and_in_a_verdict(self):
@@ -154,6 +156,52 @@ class KnownVersion(SourceCase):
                     self.play(source="saved")
                 self.assertEqual(self.download.call_count, tries)
         self.assertFalse(self.requests)
+
+
+class LivePictures(SourceCase):
+    PICTURE = [{"capture": True}]
+
+    def export(self, place, operation, path=None):
+        self.assertEqual((place, operation), ("demo", "export"))
+        Path(path).write_text("live")
+        return {}
+
+    def test_the_observer_exports_the_copy_that_is_pictured(self):
+        self.game.live.side_effect = self.export
+        result = self.play(source="live", steps=self.PICTURE, asset_auth="studio")
+        self.assertEqual(result["place"], "live")
+        (request, place_id), = self.requests
+        self.assertEqual(Path(request["file"]).parent, self.folder)
+        self.assertEqual(Path(request["capture_dir"]).parent, self.state / "captures")
+        self.assertEqual(place_id, 5)
+        self.assertTrue(self.one_use, "no process waits for a file that no later Play has")
+        self.assertEqual([file.name for file in self.folder.iterdir()], ["demo-last.rbxl"])
+        self.game.live.assert_called_once()
+
+    def test_a_place_that_studio_has_is_refused_before_any_picture(self):
+        with self.assertRaisesRegex(mcp.ToolError, 'no observer is live.*source="saved"'):
+            self.play(source="live", steps=self.PICTURE)
+        for source in ({}, {"source": "last"}):
+            with self.subTest(source=source), self.assertRaisesRegex(mcp.ToolError, 'source="live"'):
+                self.play(steps=self.PICTURE, **source)
+        self.assertFalse(self.requests)
+        self.assertFalse((self.state / "captures").exists())
+
+    def test_live_pictures_keep_the_limits_of_a_picture(self):
+        for options in ({"allow_http": True}, {"profile": "save"}, {"players": 2}):
+            with self.subTest(options=options), self.assertRaises(mcp.ToolError):
+                self.play(source="live", steps=self.PICTURE, **options)
+        self.game.live.assert_not_called()
+
+    def test_the_command_line_plays_the_live_place_and_seeds_only_a_saved_one(self):
+        self.game.live.side_effect = self.export
+        with mock.patch.object(mcp, "Game", return_value=self.game), \
+                mock.patch.object(cli.sys, "stdout", io.StringIO()) as output:
+            self.assertEqual(cli.main(["--root", str(self.root), "play-test", "--source", "live", "--place", "demo",
+                                       "--steps", json.dumps(self.PICTURE)]), 0)
+        self.assertEqual(json.loads(output.getvalue())["place"], "live")
+        with mock.patch.object(cli.sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+            cli.main(["seed-assets", "--source", "live", "--asset-auth", "studio"])
 
 
 if __name__ == "__main__":

@@ -397,9 +397,10 @@ def capture_plan(request, *, native=False):
     video = play_video.plan(steps, plan)
     if video and request.get("mode") not in (None, "play"):
         raise ValueError("Video requires mode=play to advance the simulation")
-    if plan and not request.get("file") and request.get("source") != "saved":
-        raise ValueError('captures need file or source="saved". A live Studio session cannot provide isolated '
-                         'frames. Choose the saved version explicitly and use local_scripts for pending script edits.')
+    if plan and not request.get("file") and request.get("source") not in ("saved", "live"):
+        raise ValueError('captures need file, source="saved" or source="live". live plays a copy that the connected '
+                         "Team Create observer exports. While Studio has the place, choose the saved version and use "
+                         "local_scripts for pending script edits.")
     if plan and (request.get("players") is not None or any(request.get(k) for k in
                  ("allow_http", "profile", "profile_dir", "reset_profile", "seed", "seed_from_real"))):
         raise ValueError("captures require one simulated player without HTTP, profiles or seeds")
@@ -753,6 +754,7 @@ class Job:
         request = asset_options(request)
         self.workspace = workspace
         self.saved_asset_place_id = None
+        self.one_use_place = False
         self.seed_only = seed_only
         if seed_only:
             _validate_seed(request)

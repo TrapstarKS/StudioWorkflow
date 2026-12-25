@@ -148,13 +148,13 @@ class RecoveryTest(unittest.TestCase):
 
     def test_capture_requires_one_player_and_an_explicit_copy(self):
         request = {"steps": [{"capture": True}]}
-        for source in ({}, {"source": "live"}, {"source": "last"}):
-            with self.subTest(source=source), self.assertRaisesRegex(mcp.ToolError, "file.*saved"):
+        for source in ({}, {"source": "last"}):
+            with self.subTest(source=source), self.assertRaisesRegex(mcp.ToolError, "file.*saved.*live"):
                 mcp.play_arguments({**request, **source})
         for players in (1, 2):
             with self.subTest(players=players), self.assertRaisesRegex(mcp.ToolError, "player"):
                 mcp.play_arguments(dict(request, file="sample.rbxl", players=players))
-        for source in ({"file": "sample.rbxl"}, {"source": "saved", "place": "demo"}):
+        for source in ({"file": "sample.rbxl"}, {"source": "saved", "place": "demo"}, {"source": "live", "place": "demo"}):
             with self.subTest(source=source):
                 args, visual = mcp.play_arguments({**request, **source, "user": "-2"})
                 self.assertTrue(visual)
