@@ -461,7 +461,7 @@ def write(host, game, place, operation, fields):
         raise host.ToolError(f"{IN_PLAY}. {NOT_SENT} For a temporary change in the running test use studio_call "
                              "execute_luau with arguments.datamodel_type.") from absent
     if view.state in ("recovering", "unverified", "refreshing") or view.source == edit_owner.OBSERVER and view.ready:
-        raise host.ToolError(f"{edit_owner.WAIT} {NOT_SENT}") from absent
+        raise edit_owner.refusal(view, host.ToolError, code="edit_owner_changed", note=NOT_SENT) from absent
     if not studio_running():
         raise host.ToolError(f"No editor has this place open. {NOT_SENT} An instance edit is not kept for later, "
                              "unlike a script file. connect joins without Studio, and studio action=open opens it. "

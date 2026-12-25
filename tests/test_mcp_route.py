@@ -371,9 +371,9 @@ class WriteRouteTests(RouteCase):
     def test_nothing_leaves_without_an_editor_or_while_one_is_changing(self):
         cases = ((CLOSED, False, "No editor has this place open"),
                  (edit_owner.View("play", edit_owner.PLUGIN), True, "Studio is in Play"),
-                 (edit_owner.View("recovering"), True, "Wait for a complete Edit snapshot"),
-                 (edit_owner.View("unverified"), True, "Wait for a complete Edit snapshot"),
-                 (edit_owner.View("ready", edit_owner.OBSERVER), True, "Wait for a complete Edit snapshot"))
+                 (edit_owner.View("recovering", why="observer_lock_held"), True, "still holds the lock"),
+                 (edit_owner.View("unverified"), True, "state cannot be read"),
+                 (edit_owner.View("ready", edit_owner.OBSERVER), True, "owner of this place changed"))
         for view, running, text in cases:
             with self.subTest(view=view):
                 self.owner.return_value, self.running.return_value = view, running

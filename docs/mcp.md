@@ -161,6 +161,7 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 | `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
 | `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
+| `places[alias].edit_refusal` | Present while no editor can be used for this place. `code` and `reason` name the proof that is missing, such as `observer_process_running`, `pending_operation` or `play`. `next` is the one step that follows. `connect`, `change`, `studio` and the instance writes refuse with the same code and wording. With `observer_exited` the exit is proven and `connect` can join. |
 | `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. An absent flag alone cannot authorize closure. |
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
@@ -204,7 +205,7 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 
 - The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
-- With the place in Play, in a handoff or closed, nothing is sent and the error says so. An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
+- With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
 

@@ -305,20 +305,24 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
                            "After any pending operation, inspect Studio and use studio action=saved with paths "
                            "to verify script hashes only. Check instance edits separately.")
             receipt_advice = receipt_advice or row["next"]
-        row.update(edit_owner.read(game, place, observer=observer).public(
+        owner = edit_owner.read(game, place, observer=observer)
+        row.update(owner.public(
             bridge_ready=info.get("state") == "ready", port=observer_save.observer_port(observer, game.config.get("port"))))
+        refused = edit_owner.standing(game, place, owner, observer)
+        if refused:
+            row["edit_refusal"] = refused
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 row[field] = info[field]
         result["places"][place] = row
         if not record_problem and (lifecycle.get("active") or lifecycle.get("pending")):
             result.setdefault("next", "Wait for the Studio operation. Do not repeat it.")
+        elif refused and not record_problem and not lifecycle.get("unconfirmed_receipt"):
+            result.setdefault("next", f"{place}: {refused['reason']}. {refused['next']}")
         elif info.get("state") != "ready" or info.get("outbound_paused") or observer.get("bridge_error"):
-            result.setdefault("next", f"Check status place={place} before editing. Keep Play running.")
+            result.setdefault("next", f"Check status place={place} before editing.")
         elif info.get("sync_issues") or info.get("sync_pending"):
             result.setdefault("next", f"Inspect changes place={place} before editing.")
-        elif row["edit_state"] not in ("ready", "idle") and not record_problem and not lifecycle.get("unconfirmed_receipt"):
-            result.setdefault("next", edit_owner.WAIT)
     if warnings:
         result["warnings"] = warnings
     result.setdefault("next", lifecycle_advice or receipt_advice or "Read the target scripts before editing.")
