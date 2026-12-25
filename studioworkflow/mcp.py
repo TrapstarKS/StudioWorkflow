@@ -2932,6 +2932,9 @@ def tool_undo(game, a):
     if action not in ("undo", "redo", "history"):
         raise ToolError("action must be undo, redo or history")
     place = game.place(a.get("place"))
+    if a.get("steps") not in (None, 1) and action != "history":
+        from . import mcp_batch
+        return mcp_batch.take_back(sys.modules[__name__], game, place, action, a["steps"])
     result = game.live(place, action) if action == "history" else live_write(game, place, action)
     return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 
@@ -5566,9 +5569,9 @@ TOOLS = {
                               "description": "seconds this call waits for the report before answering run_id (default 45)"},
                      "run_id": {**S, "description": "the ID a seed_assets call answered: read its report or cancel it"},
                      "cancel": {**B, "description": "with run_id: stop that preparation"}}),
-    "undo": (tool_undo, "Undo or redo this session's set_properties/create_instance/delete_instance/live_luau calls (one step per call; "
-             "skips what a collaborator changed since); history shows the next labels.",
-             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}}),
+    "undo": (tool_undo, "Undo or redo this session's set_properties/create_instance/delete_instance/live_luau calls (steps of them, "
+             "default 1; each edit of a list is one step; skips what a collaborator changed since); history shows the "
+             "next labels.", {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "steps": N}),
     "studio_tools": (tool_studio_tools, "List live Studio MCP tools. Use names_only=true or tool for its full schema.",
                      {**PLACE, "names_only": B, "tool": S}),
     "studio_call": (tool_studio_call, "Call one advertised Studio tool. Check list_roblox_studios and get_studio_state. "

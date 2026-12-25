@@ -272,6 +272,7 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 - A child whose `parent` is created earlier in the same list goes under that new instance, even when the place already had one with the same path. When that parent was refused, so are its children.
 - In `delete_instance` every path means what it meant before the call: `Door~1` and `Door~2` are the first and the second one, whatever goes first.
 - A rename or a move changes what later paths mean. A `set_properties` list where that would happen is refused before anything is sent. Put renames and moves last, the highest `~` number first.
+- `undo` with `steps` takes back that many edits of the observer, the last one first. Call it with `{"action":"history"}` first when other sessions share the observer, because the steps are the observer's, not only yours.
 
 ## Login and connection diagnostics
 

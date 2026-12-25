@@ -31,7 +31,7 @@ UNKNOWN_NOTE = ("One edit left and no valid answer came back, so it may have bee
                 "Read it back with get_instance before any other edit and do not repeat it. ")
 ENDED_NOTE = ("The Team Create session ended during the last edit that left, so what the place kept of it is unknown. Call "
               "status and read it back once the observer is live again. ")
-UNDO = {mcp_route.OBSERVER: " undo takes back one edit in each call, the last one first.",
+UNDO = {mcp_route.OBSERVER: " undo with steps takes them back, the last one first.",
         mcp_route.STUDIO: " One Ctrl+Z in Studio undoes them all."}
 
 
@@ -342,3 +342,34 @@ def verdict(results, source, stopped, undo):
     if status == "unknown":
         answer.update(mcp_route.UNKNOWN_DETAILS)
     return {**answer, "results": results}
+
+
+# --- undo ---
+
+def take_back(host, game, place, action, steps):
+    """`steps` undos or redos, one request each. It ends at the first one that did not leave whole."""
+    if isinstance(steps, float) and steps.is_integer():
+        steps = int(steps)
+    if type(steps) is not int or not 1 <= steps <= MAX_EDITS:
+        raise host.ToolError(f"steps must be an integer from 1 to {MAX_EDITS}. {mcp_route.NOT_SENT}")
+    said, done, stopped = {"undo": "undone", "redo": "redone"}[action], [], None
+    until, last = time.monotonic() + mcp_route.BATCH_SECONDS, {}
+    for _ in range(steps):
+        if done and time.monotonic() >= until:
+            stopped = f"This call had {mcp_route.BATCH_SECONDS} s."
+            break
+        try:
+            last = host.live_write(game, place, action)
+        except host.ToolError as error:
+            if not done:
+                raise
+            stopped = mcp_route.short(error) + "."
+            if outcome(error) == "unknown":
+                last = {**last, "ok": False, **mcp_route.UNKNOWN_DETAILS}
+            break
+        done.append(last.get(said))
+        if (last.get("delivery") or {}).get("status") in ("partial", "failed", "session_ended"):
+            stopped = "The last one did not leave whole: see warnings and delivery."
+            break
+    return {**last, said: done, "steps": len(done), **({"stopped": stopped} if stopped else {}),
+            "source": mcp_route.OBSERVER}
