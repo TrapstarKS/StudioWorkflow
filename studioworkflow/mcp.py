@@ -2976,14 +2976,21 @@ def saved_place(game, key, *, captures=None, hold=None):
         if type(ago) in (int, float):
             mcp_route.record_saved(folder, key, version, ago + time.monotonic() - asked)
 
+    def captured(file):
+        """Older copies of captures go too. A copy in play/ is dropped only by the runs that download there."""
+        with PLAY_LOCK:
+            if not captures.cached(file):
+                return False
+            hold_saved(file, hold)
+            drop_older_saved(folder, key, version)
+            return True
+
     caches = (folder, game.state / "play") if captures else (folder,)
     for cache in caches:
         for suffix in (".rbxl", ".rbxlx"):
             kept = cache / f"{stem}{suffix}"
             if captures:
-                if captures.cached(kept):
-                    if cache != folder:
-                        hold_saved(kept, hold)
+                if captured(kept):
                     return kept, origin, None
                 continue
             with PLAY_LOCK:
@@ -3010,7 +3017,7 @@ def saved_place(game, key, *, captures=None, hold=None):
             data, final = fetch(job)
             with contextlib.suppress(FileExistsError):
                 captures.publish(final, data, job)
-            if not captures.cached(final):
+            if not captured(final):
                 raise RuntimeError("Saved capture file is unavailable")
             job.request["file"] = str(final)
             return
