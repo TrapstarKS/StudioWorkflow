@@ -28,7 +28,8 @@ for name in names:
 suites = [suite for name in names for suite in edit_cycle.SUITES[name]]
 with tempfile.TemporaryDirectory() as folder:
     report = Path(folder) / "report.json"
-    run = subprocess.run([sys.executable, str(ROOT / "tests/run.py"), "-j", "4", "--report", str(report), *suites], cwd=ROOT)
+    run = subprocess.run([sys.executable, str(ROOT / "tests/run.py"), "-j", "4", "--slowest", "10", "--report",
+                          str(report), *suites], cwd=ROOT)
     outcomes = {test: outcome for test, (outcome, _) in json.loads(report.read_bytes())["tests"].items()}
 missing = [suite for suite in suites if not any(test.startswith(suite + ".") for test in outcomes)]
 bad = [f"{outcome}: {test}" for test, outcome in outcomes.items() if outcome != "passed"]
