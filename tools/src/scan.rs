@@ -16,6 +16,8 @@ const MAX_PATTERN_BYTES: usize = 1000;
 // longer texts, and every Source, are answered by excerpts
 const SHORT_TEXT: usize = 200;
 const MAX_EXCERPTS: usize = 5;
+// a pattern without properties leaves these out, and the answer says so
+const NOT_READ: [&str; 5] = ["Attributes", "Name", "Source", "SourceAssetId", "Tags"];
 // the MCP server cuts a reply at 60,000 characters
 const MAX_ROWS_BYTES: usize = 40_000;
 
@@ -239,10 +241,15 @@ impl<'a> Reader<'a> {
     }
 }
 
-// without properties a pattern is tried on every stored text but Source
+// without properties: every text but NOT_READ, and what else names an asset, as FontFace and HumanoidDescription.Shirt do
 fn every_text<'a>(instance: &'a Instance, hits: &mut Vec<Hit<'a>>) {
-    hits.extend(instance.properties.iter().filter(|(name, _)| name.as_str() != "Source").filter_map(|(name, value)| {
-        text_of(value).map(|text| Hit { property: name.as_str(), text: Cow::Borrowed(text), json: false })
+    hits.extend(instance.properties.iter().filter_map(|(name, value)| {
+        let (text, json) = match value {
+            Variant::Int64(number) if *number > 0 => (Cow::Owned(number.to_string()), true),
+            Variant::Font(font) => (Cow::Borrowed(font.family.as_str()), false),
+            _ => (Cow::Borrowed(text_of(value)?), false),
+        };
+        (!NOT_READ.contains(&name.as_str())).then_some(Hit { property: name.as_str(), text, json })
     }));
     hits.sort_unstable_by_key(|hit| hit.property);
 }
@@ -317,6 +324,10 @@ fn row(dom: &WeakDom, instance: &Instance, hits: &[Hit], options: &Options) -> V
     result
 }
 
+fn left_out() -> String {
+    format!("{} are read only when properties names them.", NOT_READ.join(", "))
+}
+
 fn nothing(class: Option<&str>, name: Option<&str>, selected: usize, read: usize, every: bool, options: &Options) -> String {
     if selected == 0 {
         return match (class, name) {
@@ -327,6 +338,9 @@ fn nothing(class: Option<&str>, name: Option<&str>, selected: usize, read: usize
             _ => "No instance below under has that class and name.".into(),
         };
     }
+    if read == 0 && every {
+        return format!("The {selected} instances selected store no text. {}", left_out());
+    }
     if read == 0 {
         return format!("The {selected} instances selected have no value to read there. Check the property names with get.");
     }
@@ -335,7 +349,8 @@ fn nothing(class: Option<&str>, name: Option<&str>, selected: usize, read: usize
         note.push_str(" Case counts: (?i) in front of the pattern ignores it.");
     }
     if every {
-        note.push_str(" Source and Attributes are read only when properties names them.");
+        note.push(' ');
+        note.push_str(&left_out());
     }
     note
 }
@@ -418,6 +433,9 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
     let mut result = json!({"scanned": scanned, "total": total});
     if reads {
         result["read"] = json!(read);
+        if count == 0 {
+            result["not_read"] = json!(NOT_READ);
+        }
     }
     let (key, rows, all) = match options.group {
         None => {
@@ -470,7 +488,7 @@ pub(super) fn scan<'a>(dom: &'a WeakDom, request: &'a Value, options: &Options) 
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
-    use rbx_dom_weak::types::{Attributes, BinaryString, CFrame, ContentId, Enum, Matrix3, Tags, Vector3};
+    use rbx_dom_weak::types::{Attributes, BinaryString, CFrame, ContentId, Enum, Font, Matrix3, Tags, Vector3};
 
     fn new(class: &str, name: &str) -> InstanceBuilder {
         InstanceBuilder::new(class).with_name(name)
@@ -493,15 +511,17 @@ mod tests {
             ),
         ]);
         let units = new("Folder", "Units").with_children([
-            new("Model", "Rem").with_property("Attributes", Attributes::new().with("Rig", BinaryString::from(b"R15".to_vec())).with("Level", 3.0f64))
+            new("Model", "Fern").with_property("Attributes", Attributes::new().with("Rig", BinaryString::from(b"R15".to_vec())).with("Level", 3.0f64))
                 .with_property("Tags", Tags::from(vec!["Unit".to_string(), "Rare".to_string()])),
-            new("Model", "REM Evo"),
+            new("Model", "FERN Tall"),
         ]);
         let storage = new("ReplicatedStorage", "ReplicatedStorage").with_children([
             units,
             new("ModuleScript", "Logic").with_property("Source", source),
             new("LocalScript", "Hud").with_property("Source", "print(1111111)"),
             new("Sound", "Hit").with_property("SoundId", id(3333333)),
+            new("HumanoidDescription", "Look").with_property("Shirt", 6666666i64).with_property("Pants", 0i64),
+            new("TextLabel", "Title").with_property("FontFace", Font::regular("rbxassetid://7777777")),
         ]);
         let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([new("Workspace", "Workspace").with_child(map), storage]));
         let mut file = Vec::new();
@@ -552,11 +572,25 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_alone_reads_every_text_but_source() {
+    fn a_pattern_alone_finds_an_asset_wherever_it_is_kept() {
         let dom = place();
         let result = ask(&dom, json!({"pattern": "1111111|3333333"}));
         assert_eq!(paths(&result), ["Workspace.Map.Door", "Workspace.Map.Ball.Mesh", "ReplicatedStorage.Hit"]);
         assert_eq!(result["matches"][0]["values"], json!({"MeshContent": "rbxassetid://1111111"}));
+        let other = ask(&dom, json!({"pattern": "6666666|7777777"}));
+        assert_eq!(paths(&other), ["ReplicatedStorage.Look", "ReplicatedStorage.Title"]);
+        assert_eq!(other["matches"][0]["values"], json!({"Shirt": 6666666}));
+        assert_eq!(other["matches"][1]["values"], json!({"FontFace": "rbxassetid://7777777"}));
+        assert_eq!(ask(&dom, json!({"class": "HumanoidDescription", "pattern": "^0$"}))["total"], 0);
+        for (kept, pattern) in [("Name", "^Door$"), ("Tags", "^Rare$"), ("Attributes", "R15"), ("Source", "filler")] {
+            let alone = ask(&dom, json!({"pattern": pattern}));
+            assert_eq!(alone["total"], 0, "{kept}");
+            assert!(alone["not_read"].as_array().unwrap().contains(&json!(kept)), "{alone}");
+            assert!(alone["note"].as_str().unwrap().contains(kept), "{alone}");
+            let named = ask(&dom, json!({"pattern": pattern, "properties": [kept]}));
+            assert_eq!((&named["total"], named.get("not_read")), (&json!(1), None), "{kept}");
+        }
+        assert!(ask(&dom, json!({"class": "Folder", "pattern": "x"}))["note"].as_str().unwrap().contains("no text"));
         let none = ask(&dom, json!({"pattern": "print"}));
         assert_eq!((&none["total"], &none["matches"]), (&json!(0), &json!([])));
         let note = none["note"].as_str().unwrap();
@@ -568,36 +602,36 @@ mod tests {
         let dom = place();
         let ids = json!({"pattern": r"rbxassetid://(\d+)", "group_by": "match"});
         let result = ask(&dom, ids.clone());
-        let expected = [("1111111", 2), ("2222222", 2), ("3333333", 1)].map(|(key, count)| (key.to_string(), count));
+        let expected = [("1111111", 2), ("2222222", 2), ("3333333", 1), ("7777777", 1)].map(|(key, count)| (key.to_string(), count));
         assert_eq!(counts(&result, "match"), expected);
         assert_eq!(result["groups"][0]["example"], "Workspace.Map.Door");
         assert_eq!(result["groups"][2]["properties"], json!(["AudioContent"]));
-        assert_eq!((&result["total_groups"], &result["total"], &result["truncated"]), (&json!(3), &json!(4), &json!(false)));
+        assert_eq!((&result["total_groups"], &result["total"], &result["truncated"]), (&json!(4), &json!(5), &json!(false)));
         let mut one = ids;
         one["limit"] = json!(1);
         let result = ask(&dom, one);
-        assert_eq!((counts(&result, "match").len(), &result["total_groups"], &result["truncated"]), (1, &json!(3), &json!(true)));
+        assert_eq!((counts(&result, "match").len(), &result["total_groups"], &result["truncated"]), (1, &json!(4), &json!(true)));
 
         let material = ask(&dom, json!({"class": "BasePart", "under": "Workspace.Map", "properties": ["Material"], "group_by": "value"}));
         assert_eq!(counts(&material, "value"), [("Enum.Material.Neon".to_string(), 2)]);
         assert!(material["groups"][0].get("properties").is_none());
         let property = ask(&dom, json!({"pattern": "rbxassetid", "group_by": "property"}));
-        assert_eq!(counts(&property, "property"), [("MeshContent", 2), ("TextureContent", 2), ("AudioContent", 1)].map(|(k, n)| (k.to_string(), n)));
+        assert_eq!(counts(&property, "property"), [("MeshContent", 2), ("TextureContent", 2), ("AudioContent", 1), ("FontFace", 1)].map(|(k, n)| (k.to_string(), n)));
         let class = ask(&dom, json!({"under": "ReplicatedStorage", "group_by": "class", "limit": 2}));
         assert_eq!(counts(&class, "class"), [("Model".to_string(), 2), ("Folder".to_string(), 1)]);
-        assert_eq!((&class["scanned"], &class["total"], &class["total_groups"]), (&json!(6), &json!(6), &json!(5)));
+        assert_eq!((&class["scanned"], &class["total"], &class["total_groups"]), (&json!(8), &json!(8), &json!(7)));
         assert!(class.get("read").is_none());
         let parent = ask(&dom, json!({"group_by": "parent"}));
-        assert_eq!(counts(&parent, "parent"), [("ReplicatedStorage".to_string(), 7), ("Workspace".to_string(), 6)]);
+        assert_eq!(counts(&parent, "parent"), [("ReplicatedStorage".to_string(), 9), ("Workspace".to_string(), 6)]);
     }
 
     #[test]
     fn a_class_takes_its_subclasses_and_a_name_any_case() {
         let dom = place();
         assert_eq!(ask(&dom, json!({"class": "BasePart"}))["total"], 2);
-        let rem = ask(&dom, json!({"class": "Model", "name": "rem"}));
-        assert_eq!(paths(&rem), ["ReplicatedStorage.Units.Rem", "ReplicatedStorage.Units.REM Evo"]);
-        assert!(rem["matches"][0].get("values").is_none());
+        let fern = ask(&dom, json!({"class": "Model", "name": "fern"}));
+        assert_eq!(paths(&fern), ["ReplicatedStorage.Units.Fern", "ReplicatedStorage.Units.FERN Tall"]);
+        assert!(fern["matches"][0].get("values").is_none());
         let exact = ask(&dom, json!({"class": "LuaSourceContainer", "properties": ["ClassName"], "pattern": "^LocalScript$"}));
         assert_eq!(paths(&exact), ["ReplicatedStorage.Hud"]);
         assert!(ask(&dom, json!({"class": "MeshPrat"}))["note"].as_str().unwrap().contains("not a class this build knows"));
@@ -628,9 +662,9 @@ mod tests {
     #[test]
     fn attributes_tags_and_other_types_are_read_as_text() {
         let dom = place();
-        let rem = ask(&dom, json!({"properties": ["Attributes", "Tags"], "pattern": "^(Rig=R15|Level=3|Rare)"}));
-        assert_eq!(paths(&rem), ["ReplicatedStorage.Units.Rem"]);
-        assert_eq!(rem["matches"][0]["values"], json!({"Attributes": ["Level=3.0", "Rig=R15"], "Tags": ["Rare"]}));
+        let fern = ask(&dom, json!({"properties": ["Attributes", "Tags"], "pattern": "^(Rig=R15|Level=3|Rare)"}));
+        assert_eq!(paths(&fern), ["ReplicatedStorage.Units.Fern"]);
+        assert_eq!(fern["matches"][0]["values"], json!({"Attributes": ["Level=3.0", "Rig=R15"], "Tags": ["Rare"]}));
         let one = ask(&dom, json!({"properties": ["Attributes.Rig", "Attributes.Absent"], "group_by": "value"}));
         assert_eq!(counts(&one, "value"), [("R15".to_string(), 1)]);
         assert_eq!(one["missing"], json!(["Attributes.Absent"]));

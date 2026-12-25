@@ -5253,17 +5253,18 @@ TOOLS = {
                                                  "description": "only these files (default: every file)"},
                       "limit": {**N, "description": "max errors listed (default 50)"}}),
     "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, scan, get "
-                   "properties, export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from the "
-                   "file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
+                   "properties, export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from "
+                   "the file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
                    "Enums come by name (Enum.Material.Neon); a property the file keeps under another name is found "
                    "anyway (ClockTime is stored as TimeOfDay, Position inside CFrame: stored_as says which). The file "
                    "stays decoded between calls, so only the first query of a big place is slow. "
                    "SCAN: one pass over every instance below under, for what would take a loop in Lune. pattern alone "
-                   "tries every stored text but Source and Attributes, so an asset ID finds all its uses. properties "
-                   "limits it, and Name, ClassName, Source, Tags, Attributes (as Name=value) and Attributes.<name> "
-                   "count as properties. Other types are matched as get shows them. group_by=match with a capture "
-                   "group counts IDs or words; with no properties and no pattern group_by class or parent counts "
-                   "instances. total and total_groups cover the whole pass even when truncated, missing names "
+                   "finds an asset ID in every stored text, font and ID number, except the properties in not_read: scan "
+                   "Source and Attributes by name before calling an asset unused. properties limits it, and Name, "
+                   "ClassName, Source, Tags, Attributes (as Name=value) and Attributes.<name> count as properties. Other "
+                   "types are matched as get shows them. group_by=match with a capture group counts IDs or words; with "
+                   "no properties and no pattern group_by class or parent counts instances. "
+                   "total and total_groups cover the whole pass even when truncated, missing names "
                    "properties nothing stores, and note says why nothing matched. "
                    "GET: a script's Source comes only when properties lists it; source_length gives its size either "
                    "way. Text comes in pages of max_chars Unicode characters from offset, both counted in characters, "
@@ -5293,7 +5294,7 @@ TOOLS = {
                                                     "look-around or back-references"},
                     "group_by": {**S, "enum": ["value", "match", "class", "property", "parent"],
                                  "description": "scan: counts in place of instances. match counts the first capture "
-                                                "group, or the whole match; parent is the child of under it is in"},
+                                                "group, or the whole match; parent is the child of under it is in, by name"},
                     "context": {**N, "description": "scan: characters around each match in Source or a long text "
                                                     "(default 60, up to 500)"},
                     # No default key: a client that fills defaults in would send these with another action.
