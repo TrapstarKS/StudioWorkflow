@@ -704,9 +704,8 @@ class BackgroundPlayToolTest(unittest.TestCase):
             second = mcp.tool_play_test(self.game, {"file": "p.rbxl"})
             full = mcp.tool_play_test(self.game, {"file": "p.rbxl", "report": "full"})
         self.assertEqual(first["not_covered"], notes)
-        self.assertEqual(second["not_covered"], [
-            "assets: 3 could not be loaded",
-            '+2 more, as in an earlier report of this session (report="full" repeats them)'])
+        self.assertEqual((second["not_covered"], second["omitted"]), (["assets: 3 could not be loaded"], ["not_covered"]))
+        self.assertEqual(mcp.tool_play_test(self.game, {"run_id": second["run_id"], "report": "full"})["not_covered"], notes)
         self.assertEqual(full["not_covered"], notes)
 
 

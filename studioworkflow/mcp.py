@@ -3289,7 +3289,8 @@ def pending_plays():
                 del PLAYS[run_id]
             else:
                 # The clock can tick coarsely. Runs that ended together go in the order they started.
-                unread.setdefault(job.root, []).append((job.ended, started, run_id))
+                read = getattr(job, "answered", None) is not None
+                unread.setdefault(job.root, []).append((not read, job.ended, started, run_id))
         for finished in unread.values():
             for *_, run_id in sorted(finished)[:-MAX_PROJECT_REPORTS]:
                 del PLAYS[run_id]
@@ -3298,7 +3299,8 @@ def pending_plays():
 
 def project_plays(root):
     with PLAY_LOCK:
-        return {run_id: job for run_id, job in pending_plays().items() if job.root == root}
+        return {run_id: job for run_id, job in pending_plays().items()
+                if job.root == root and getattr(job, "answered", None) is None}
 
 
 @contextlib.contextmanager
@@ -3379,9 +3381,10 @@ def wait_for_play(job, seconds):
 
 
 def once_per_session(root, result, full):
+    """How many limits an earlier report of this session already told."""
     items = result.get("not_covered")
     if not isinstance(items, list):
-        return
+        return 0
     fresh, repeated = [], 0
     with PLAY_LOCK:
         for item in items:
@@ -3391,9 +3394,18 @@ def once_per_session(root, result, full):
             else:
                 repeated += 1
             PLAY_TOPICS.add((root, topic))
-    if repeated:
-        fresh.append(f'+{repeated} more, as in an earlier report of this session (report="full" repeats them)')
-    result["not_covered"] = fresh
+    if fresh or not repeated:
+        result["not_covered"] = fresh
+    else:
+        del result["not_covered"]
+    return repeated
+
+
+def told_before(root, topic):
+    """Under PLAY_LOCK. True from the second time on in this session."""
+    known = (root, topic) in PLAY_TOPICS
+    PLAY_TOPICS.add((root, topic))
+    return known
 
 
 def isolated_play_preview(report):
@@ -3817,12 +3829,29 @@ def take_play_answer(run_id, job, full, offset):
         if isinstance(job.error, (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError)):
             raise ToolError(str(job.error)) from job.error
         raise job.error
+    if getattr(job, "answered", None) is not None and not full:
+        return job.answered  # the client can have lost it
     if job.report_json is None:
         report = job.result
+        short, omitted = report, []
         if not job.isolated:
-            once_per_session(job.root, report, full)
-            preload = getattr(job, "preload_steps", ())
-            play_hints(report, preload if isinstance(preload, tuple) else ())
+            if getattr(job, "answered", None) is None:
+                preload = getattr(job, "preload_steps", ())
+                play_hints(report, preload if isinstance(preload, tuple) else ())
+            if not full:
+                from .play_brief import brief
+                short = dict(report)
+                repeated = once_per_session(job.root, short, False)
+                short, omitted = brief(short, functools.partial(told_before, job.root))
+                omitted += ["not_covered"] * bool(repeated)
+            else:
+                once_per_session(job.root, report, True)
+        if omitted and len(compact_json(short)) <= MAX_OUTPUT - 1000:
+            # The rest waits for report="full" as an unread report does, and leaves before any of those.
+            job.answered = {**short, "run_id": run_id, "omitted": omitted}
+            if not told_before(job.root, "omitted"):
+                job.answered["note"] = 'play_test with this run_id and report="full" returns the omitted parts (kept 30 minutes).'
+            return job.answered
         text = compact_json(report)
         if len(text) <= MAX_OUTPUT:
             PLAYS.pop(run_id, None)
