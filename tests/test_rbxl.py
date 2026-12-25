@@ -108,13 +108,14 @@ class RbxlQueryTest(unittest.TestCase):
         script = self.root / "count.luau"
         script.write_text("return 1", encoding="utf-8")
         base = ["--root", str(self.root), "rbxl", "--file", "m.rbxl"]
+        piped = "\ufeffreturn 'Port\u00e3o'".encode()
         for arguments, sent in ((["--run", str(script), "--arg", "Hit", "--arg=-1", "--timeout", "5"],
                                  {"script": str(script), "args": ["Hit", "-1"], "timeout": 5}),
                                 (["--code", "return 1", "--max-chars", "9"], {"code": "return 1", "max_chars": 9}),
                                 (["--action", "run", "--code=--x"], {"code": "--x"}),
-                                (["--run", "-"], {"code": "return 2"})):
+                                (["--run", "-"], {"code": "return 'Port\u00e3o'"})):
             with self.subTest(arguments=arguments), mock.patch.object(rbxl, "rbxl_query", return_value={}) as query, \
-                    mock.patch.object(cli.sys, "stdin", io.StringIO("return 2")):
+                    mock.patch.object(cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(piped), "cp1252")):
                 cli.execute(cli.parser().parse_args(base + arguments))
             request = {key: value for key, value in query.call_args.args[0].items() if value is not None}
             self.assertEqual(request, {"file": str(Path("m.rbxl").resolve()), "action": "run", **sent})
