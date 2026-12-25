@@ -127,6 +127,8 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(short[key], wrong[key])
         self.assertEqual(short["binaries"], {"play_test": said})
         self.assertNotIn("more", short)
+        wrong["encoder"] = {"found": True, "source": "PATH", "status": "found", "video_ffmpeg": "ignored"}
+        self.assertEqual(self.answer(wrong)["encoder"], wrong["encoder"])
 
     def test_unknown_staleness_and_a_required_restart_are_shown(self):
         odd = copy.deepcopy(STATUS)
@@ -187,6 +189,17 @@ class VerifyTests(unittest.TestCase):
         self.assertLess(size(short) * 4, size(value))
         self.assertEqual(self.answer(value, full=True), value)
 
+    def test_same_named_siblings_beyond_the_limit_are_told(self):
+        group = {"name": "Main", "parent": "ServerScriptService", "category": "active_code", "script_count": 2,
+                 "scripts": []}
+        whole = self.answer(self.verify([group] * 20))
+        self.assertIn("full=true lists all", whole["ambiguous_note"])
+        self.assertNotIn("cut", whole["ambiguous_note"])
+        cut = self.verify([group] * 64)
+        cut["ambiguous"] = cut["ambiguous"][:20]
+        self.assertIn("cut by limit", self.answer(cut)["ambiguous_note"])
+        self.assertIn("full=true limit=64 lists all", self.answer(cut)["ambiguous_note"])
+
     def test_full_goes_through_the_real_call(self):
         value = self.verify()
         game = SimpleNamespace(place=lambda name: "lobby", cli=lambda *arguments: copy.deepcopy(value),
@@ -238,6 +251,11 @@ class ListedAnswerTests(unittest.TestCase):
         self.assertEqual(self.answer("developer_products", value, full=True), value)
         fixed = self.answer("developer_products", {"developerProducts": [{**row, "isImmutable": True}]})
         self.assertIs(fixed["developerProducts"][0]["isImmutable"], True)
+        # The note says that only the description and the dates are left out.
+        on_trial = {"gamePassId": 6, "name": "Pass", "isTrialEnabled": True, "newField": "x"}
+        self.assertEqual(self.answer("game_passes", {"gamePasses": [on_trial]})["gamePasses"], [on_trial])
+        plain = self.answer("game_passes", {"gamePasses": [{**on_trial, "isTrialEnabled": False}]})["gamePasses"][0]
+        self.assertNotIn("isTrialEnabled", plain)
         self.assertEqual(self.answer("developer_products", row, action="get", id="5"), row)
         changed = {"updated": True, "current": row}
         self.assertEqual(self.answer("developer_products", changed, action="update", id="5", price=39), changed)

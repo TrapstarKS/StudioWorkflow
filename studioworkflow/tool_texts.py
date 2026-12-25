@@ -120,8 +120,8 @@ TEXTS = {
         "a local file, and ambiguous scripts (siblings with the same name, which never sync; ambiguous_groups names, "
         "ambiguous_scripts scripts in them) with a rename suggestion. Read-only; use it instead of comparing by "
         "hand. A list that is empty comes as its count alone. ambiguous names the groups in active code, and "
-        "ambiguous_by_category counts the rest: full=true lists every group with its scripts and says how to read "
-        "each list. An ordinal path (~2) cannot receive edits."),
+        "ambiguous_by_category counts the rest: full=true lists the groups with their scripts, as many as limit, and "
+        "says how to read each list. An ordinal path (~2) cannot receive edits."),
     "set_properties": (
         "Change live instance properties, replicated to collaborators. It goes to the editor that has the place, the "
         "observer or an open Studio (source), once: an answer that does not come back is reported as unknown and "

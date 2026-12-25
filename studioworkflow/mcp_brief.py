@@ -6,8 +6,7 @@ from __future__ import annotations
 
 SHOWN_ENUM = 40
 SHOWN_TEXT = 160
-PRODUCT_FIELDS = ("productId", "gamePassId", "name", "isForSale", "priceInformation", "isManagedPricingEnabled",
-                  "isImmutable", "iconImageAssetId", "iconAssetId")
+PRODUCT_OMITTED = ("description", "createdTimestamp", "updatedTimestamp", "universeId")
 BINARY_FIELDS = ("path", "source", "stale", "available", "reason", "action")
 STATUS_EXTRAS = ("versions", "supervisor", "binaries", "encoder", "startup")
 
@@ -31,7 +30,8 @@ def status(value, arguments):
                 if row.get("available") is not True or row.get("stale") is not False}
     if binaries:
         kept["binaries"] = binaries
-    for name, fine in (("encoder", (value.get("encoder") or {}).get("found") is True),
+    encoder = value.get("encoder") or {}  # found on PATH in place of a configured one that this machine cannot use
+    for name, fine in (("encoder", encoder.get("found") is True and encoder.get("video_ffmpeg") != "ignored"),
                        ("startup", not (value.get("startup") or {}).get("warning"))):
         if name in value and not fine:
             kept[name] = value[name]
@@ -57,9 +57,13 @@ def verify_sync(value, arguments):
                                  for group in groups]
             kept["ambiguous_by_category"] = {name: totals for name, totals in
                                              (value.get("ambiguous_by_category") or {}).items() if totals.get("groups")}
+            total = value.get("ambiguous_groups")
+            every = f"full=true limit={total}" if total and total > len(value["ambiguous"]) else "full=true"
+            cut = (kept["ambiguous_by_category"].get("active_code") or {}).get("groups", 0) > len(groups)
             kept["ambiguous_note"] = ("These siblings share a name and cannot receive edits. ambiguous lists the groups in "
-                                      "active code: rename them in Studio after checking their references. Code in "
-                                      "storage can be live too: full=true lists all, with their scripts.")
+                                      f"active code{', cut by limit' if cut else ''}: rename them in Studio after checking "
+                                      f"their references. Code in storage can be live too: {every} lists all, with their "
+                                      "scripts.")
     return kept
 
 
@@ -112,8 +116,8 @@ def products(value, arguments):
 
 
 def product(row):
-    kept = {key: row[key] for key in PRODUCT_FIELDS if key in row and row[key] is not None}
-    for name in ("isManagedPricingEnabled", "isImmutable"):
+    kept = {key: item for key, item in row.items() if key not in PRODUCT_OMITTED and item is not None}
+    for name in ("isManagedPricingEnabled", "isImmutable", "isTrialEnabled"):
         if kept.get(name) is False:
             del kept[name]
     price = kept.get("priceInformation")
