@@ -7,8 +7,8 @@ Always give `action`: without it `studio` opens Studio. Save after all deliverie
 | Who has the place in Edit | What the save does | It is saved when |
 |---|---|---|
 | Team Create observer | Asks for a version on the same connection. Leave `notes` out | `via: "team-create"`, `state: "saved"`, `receipt_confirmed: true` and a positive `version` |
-| Studio | Asks Studio's `save_place` once | `saved`, or `nothing_new` when nothing changed |
-| Studio without that tool | Reads once whether the autosave came (Windows) or uses the File menu (macOS) | Only the time is proven. Check the content |
+| Studio | Asks Studio's `save_place` once | `saved` without `receipt_confirmed: false`, or `nothing_new` when nothing changed |
+| Studio without that tool | Reads once whether the autosave came (Windows) or uses the File menu (macOS) | Never by this answer: `read_only: true` saved nothing, and the rest proves only the time. Check the content |
 
 - `blocked` was refused before it left, and `failed` is a definite failure. The reason says what to do.
 - `unconfirmed`, a lost reply, a timeout or success without a version: it may have saved. Never send it again, by any way, and do not close, reconnect or clear records. Compare the content of the newest version, and report what is missing.

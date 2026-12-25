@@ -34,9 +34,9 @@ An agent gets these sequences from the skill, and the same order works from a te
 | Edit scripts | Edit all the files, then one `wait_synced` with `paths` and `check_syntax: true` | Each file is `in_sync` or `applied`, and `syntax.ok` is true |
 | New scripts | `check_syntax`, one `apply` with `create: true`, then edit the scripts that require them and one `wait_synced` | Each new file is `created` with `confirmed: true` |
 | Interface or behavior | One `play_test` with `local_scripts` and every check in `steps`. Fix all that it shows and run once more, then deliver | The last run passes and its pictures show the change |
-| Instances | One read for the exact paths, then `set_properties`, or one `live_luau` that returns what it reads back | The values are right in the place |
+| Instances | One read for the exact paths, then `set_properties`, or one `live_luau` that returns what it reads back | The values are right and `delivery.status` is not `partial` |
 | Read a file | One `rbxl_query` with `action: "scan"` per question | `truncated` is false |
-| Save | `studio` with `action: "save"`, after the last delivery | `state: "saved"` with `receipt_confirmed: true` |
+| Save | `studio` with `action: "save"`, after the last delivery | `state` is `saved` or `nothing_new`, without `receipt_confirmed: false` or `read_only: true` |
 
 `status` is needed once, to see which game this is. After a delivered `wait_synced`, `verify_sync` finds nothing new about those files: it is for a place whose state nobody knows.
 

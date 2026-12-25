@@ -45,9 +45,19 @@ class SkillTextTest(unittest.TestCase):
             self.assertRegex(flat(text), r"status(\(mode=\"health\", place=ALIAS\)`)? once")
             self.assertRegex(flat(text), r"no verify_sync after it|`verify_sync` after a good `wait_synced`")
         self.assertIn("do not ask again", CORE)
-        self.assertIn("Publishing, takeover, live player data and Robux are approved each time", CORE)
+        self.assertIn("Publishing, takeover, closing Studio, stopping a Play, live player data and Robux are approved each time", CORE)
         for text in (mcp.INSTRUCTIONS, mcp_tools.INSTRUCTIONS):
-            self.assertIn("already given for this work counts, except to publish", text)
+            self.assertIn("already given for this work counts, except to publish, take over, close Studio, stop a Play, "
+                          "change live data or spend Robux", text)
+
+    def test_done_is_never_said_of_an_answer_that_proves_less(self):
+        done = dict(re.findall(r"(?m)^\d\. \*\*(.+?)\.\*\* .*?\*\*Done:\*\* (.+)$", CORE))
+        # An older bridge can say applied before the place was seen with this text.
+        self.assertIn("none has `local_matches_place: false`", done["Edit scripts"])
+        self.assertIn("`delivery.status` is not `partial`", done["Instances"])
+        # A save by Studio has no receipt_confirmed, and the read that stands in for a save says read_only.
+        self.assertIn("without `receipt_confirmed: false` or `read_only: true`", done["Save"])
+        self.assertNotIn("receipt_confirmed: true", done["Save"])
 
     def test_the_safety_rules_reach_an_agent_that_opens_nothing_else(self):
         for name, text in (("skill", CORE), ("long list", mcp.INSTRUCTIONS), ("short list", mcp_tools.INSTRUCTIONS)):
@@ -57,7 +67,7 @@ class SkillTextTest(unittest.TestCase):
                 self.assertRegex(text, r"[Cc]onfirm(=|: )true`? only for")
                 self.assertRegex(text, r"(Never|not) stop (a )?Play")
                 self.assertRegex(text, r"(user approval for|user's approval of|need the user's permission)")
-                self.assertRegex(text, r"(never saves|does not save)")
+                self.assertRegex(text, r"does not save")
         self.assertIn("never take_over a Studio the user works in", mcp.INSTRUCTIONS)
         self.assertIn("A save is not a publication", CORE)
         self.assertIn("Never send it again, by any way", PAGES["save.md"])
@@ -65,7 +75,7 @@ class SkillTextTest(unittest.TestCase):
     def test_every_tool_and_field_named_here_exists(self):
         known = {name for spec in mcp.TOOLS.values() for name in spec[2]} | set(mcp.TOOLS)
         sources = [*(ROOT / "studioworkflow").glob("*.py"), *(ROOT / "tc/src").glob("*.rs"),
-                   *(ROOT / "tools/src").rglob("*.rs"), *(ROOT / "docs").glob("*.md")]
+                   *(ROOT / "tools/src").rglob("*.rs")]
         said = set(re.findall(r"\w+", "\n".join(path.read_text(encoding="utf-8") for path in sources)))
         for name, text in TEXTS.items():
             for word in {word for code in re.findall(r"`([^`\n]+)`", text) for word in re.findall(r"[a-z]+(?:_[a-z]+)+", code)}:

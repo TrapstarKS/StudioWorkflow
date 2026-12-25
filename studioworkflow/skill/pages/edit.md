@@ -23,7 +23,8 @@ After a failed `change`, rollback is local only. On `preserved_conflict` or unkn
 ## Proof
 
 - `wait_synced` without `paths` takes the files that differ, and with none it says `nothing_pending` and `all_synced: false`: nothing was proven.
-- `confirmed: false` after `apply`, or `applied` with `local_matches_place: false`: read `history(operation=ID)`. It is proven by `observed` with `current_identity_matches` and `source_matches_requested`. Do not send it again.
+- `applied` with `local_matches_place: false`: the place was not seen with this text yet. Call `wait_synced` again, it sends nothing.
+- `confirmed: false` after `apply`: read `history(operation=ID)`. It is proven by `observed` with `current_identity_matches` and `source_matches_requested`. Do not send it again.
 - When the exact bytes matter, compare `sha256` and read the inventory age.
 - `verify_sync` answers for the whole place. It is valid only with `inventory.state: "current"`, and its lists can be cut by `limit`. Files that others are saving show as `waiting`.
 - `offline`: skip the wait. `offline_wait` only covers a short drop with progress. Read `next`, keep the files and go on with work that needs no place.
