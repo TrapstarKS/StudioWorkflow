@@ -273,6 +273,18 @@ class BusyObserverTests(RouteCase):
         with mock.patch.object(mcp_route, "BUSY_SECONDS", 0.3):
             self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")
 
+    def test_a_saved_copy_older_than_an_edit_says_so(self):
+        # A busy observer gives way right after an edit. The old value must not look like a lost edit.
+        self.game.live.side_effect = refused("Observer queue or operation timed out.", 504)
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+        self.query.side_effect = lambda request: {**PART, "properties": {"Anchored": False}}
+        key = str(self.game.root), "main"
+        for edited, told in ((time.time(), True), (time.time() - 600, False)):
+            with self.subTest(told=told), mock.patch.dict(mcp.LIVE_EDITS, {key: edited}):
+                answer = self.call("get_instance", path="Workspace.Part")
+                self.assertEqual((answer["source"], "An edit from here is newer" in answer["note"]), ("last_export", told))
+
     def test_a_read_that_the_observer_did_not_finish_gives_way(self):
         self.game.live.side_effect = refused("Observer queue or operation timed out.", 504)
         self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")

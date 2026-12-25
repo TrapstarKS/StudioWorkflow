@@ -230,7 +230,7 @@ A read sent beside a write may answer first. To read the result of a write, wait
 
 The next source is asked only when the one before it is not there or stopped in the middle. An observer that is busy and says that it started nothing is asked again for up to 6 seconds first, and one that took a read gets 15 seconds. An answer such as "has no child named" is final. `live` says why no editor answered and `not_latest` why Roblox could not be asked for a newer version. A null `age_seconds` means that nothing on this computer says when that copy was saved.
 
-A saved copy misses every later edit. In it a class matches its exact name, except for common bases such as `BasePart`, `GuiObject` and `LuaSourceContainer`, and `Door~2` cannot be told from its same-named siblings, so that path is refused. Use [`rbxl_query`](#inspect-an-asset-reference) for a file you choose.
+A saved copy misses every later edit, and `note` says so when this server sent one after it: an old value there does not mean that the edit was lost. In it a class matches its exact name, except for common bases such as `BasePart`, `GuiObject` and `LuaSourceContainer`, and `Door~2` cannot be told from its same-named siblings, so that path is refused. Use [`rbxl_query`](#inspect-an-asset-reference) for a file you choose.
 
 `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place: the observer, or the Studio window when there is no observer. `source` names it.
 

@@ -510,6 +510,9 @@ def read_saved(host, game, place, operation, fields, tried):
     note = " ".join(filter(None, (SAVED_NOTE, result.pop("note", None))))
     if age is None:
         note += " Its age is unknown."
+    edited = host.LIVE_EDITS.get((str(game.root), place))
+    if edited and (saved_at is None or edited > saved_at):
+        note += " An edit from here is newer than this copy, so its old values do not mean that the edit was lost."
     return stamped(result, source, age, **details, live=". ".join(tried), note=note)
 
 
