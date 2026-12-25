@@ -1,13 +1,14 @@
 """finish: one call from the last saved file to a verdict, and at most one save. Disposable folders and mocks only."""
 
 import json
+from pathlib import Path
 import threading
 import time
 import unittest
 from unittest import mock
 
 from studioworkflow import bridge, finish, mcp, mcp_bridge, mcp_jobs, mcp_lanes, mcp_transport, observer_save
-from studioworkflow import studio_lifecycle, syntax
+from studioworkflow import saved_content, studio_lifecycle, syntax
 
 import test_bridge_live as live
 from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
@@ -245,6 +246,12 @@ class SaveTests(FinishCase):
             self.assertTrue(result["next"])
             self.assertNotIn("studio-saved", game.commands)
 
+    def test_a_save_that_the_observer_refused_says_what_ends_the_refusal(self):
+        for code, needed in (("save_state_busy", "resolve_save"), ("unsupported_notes", "without notes")):
+            result = self.save(self.desk(receipt=observer_save._answer("lobby", "blocked", code)))
+            self.assertEqual((result["verdict"], result["save"], result["code"]), ("not_saved", "blocked", code))
+            self.assertIn(needed, result["next"])
+
     def test_a_version_that_lacks_a_file_is_not_a_finished_task(self):
         result = self.save(self.desk(holds=False))
         self.assertEqual((result["ok"], result["verdict"], result["version"]), (False, "saved_differs", 12))
@@ -289,6 +296,91 @@ class SaveTests(FinishCase):
             result = self.save(game)
         self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
         self.assertNotIn("studio-save", game.commands)
+
+    def test_a_call_cancelled_while_the_sync_settles_asked_no_save(self):
+        game, cancelled = self.desk(), []
+        game.bridge_health = lambda: cancelled.append(True) or {"status": {"lobby": {"sync_pending": 1}}}
+        with mock.patch.object(mcp.Calls, "gave_up", side_effect=lambda: bool(cancelled)):
+            result = self.save(game)
+        self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
+        self.assertNotIn("studio-save", game.commands)
+
+    def test_a_lost_team_create_answer_always_names_what_settles_it(self):
+        lost = observer_save.answer("lobby", {"via": observer_save.VIA})
+        for paths, holds, verdict in ((None, True, "save_unknown"), (["A.luau"], True, "content_saved"),
+                                      (["A.luau"], False, "save_unknown")):
+            result = self.save(self.desk(receipt=lost, holds=holds), paths=paths)
+            self.assertEqual(result["verdict"], verdict)
+            self.assertTrue(result["next"].startswith(finish.SETTLE), result["next"])
+        game = self.desk(receipt=lost)
+        original = game.cli
+        game.cli = lambda command, *rest: (command == "studio-save" and self.write("A.luau", "return 22\n"),
+                                           original(command, *rest))[1]
+        result = self.save(game)
+        self.assertEqual((result["ok"], result["verdict"]), (False, "saved_newer_text"))
+        self.assertTrue(result["next"].startswith(finish.SETTLE), result["next"])
+
+    def test_the_read_that_stands_in_for_a_save_is_no_save(self):
+        read = {"place": "lobby", "via": "autosave", "state": "saved", "version": 12}
+        for paths, holds, ok, verdict in ((["A.luau"], True, True, "content_saved"), (["A.luau"], False, False, "not_saved"),
+                                          (None, True, False, "not_saved")):
+            with self.subTest(paths=paths, holds=holds):
+                result = self.save(self.desk(receipt=read, holds=holds), paths=paths)
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (ok, verdict, "not_asked"))
+                self.assertIn("saved nothing", result["next"])
+
+    def test_a_file_that_could_not_be_compared_is_not_said_to_differ(self):
+        result = self.save(self.desk(holds=None))
+        self.assertEqual((result["ok"], result["verdict"], result["version"], result["saved_content"]),
+                         (False, "saved_not_compared", 12, "not_compared"))
+        self.assertEqual(result["files"][0], {"path": "A.luau", "contained": None})
+
+    def test_deep_folders_fit_the_limit_of_one_read(self):
+        paths = [f"ServerStorage/{'/'.join('abcdefghi')}/M{index}.luau" for index in range(32)]
+        game, asked = self.desk(), []
+        for path in paths:
+            self.write(path, TEXT)
+        original = game.cli
+        game.cli = lambda command, *rest: (command == "studio-saved" and asked.append(
+            [value.partition("=")[2] for value in rest if str(value).startswith("--path=")]), original(command, *rest))[1]
+        self.assertEqual(self.save(game, paths=paths)["saved_files"], 32)
+        self.assertEqual(sum(asked, []), paths)
+        config = {"version": 1, "port": 1024, "installation_id": "0" * 16, "places": {"lobby": {"place_id": 7}}}
+        (self.root / "studio-workflow.json").write_text(json.dumps(config), encoding="utf-8")
+        for read in asked:  # the reader takes the paths and stops only where it needs the key
+            with self.assertRaisesRegex(RuntimeError, "Cannot read this saved version"):
+                saved_content.verify(self.root, "lobby", read, version=12)
+
+    def test_a_name_that_no_read_compares_leaves_the_other_files_compared(self):
+        odd = ["ServerStorage/Shop%2Espec.luau", "ServerStorage/Shop~2.luau"]
+        for path in ("ServerStorage/Shop.luau", *odd):
+            self.write(path, TEXT)
+        for path in odd:
+            with self.assertRaisesRegex(ValueError, "canonical"):
+                saved_content._target(Path(path))
+        for paths, reads in ((["ServerStorage/Shop.luau", *odd], 1), (odd, 0)):
+            game = self.desk()
+            result = self.save(game, paths=paths)
+            self.assertEqual((result["ok"], result["verdict"], result["version"]), (False, "saved_not_compared", 12))
+            self.assertEqual([(row["path"], row["contained"]) for row in result["files"]], [(path, None) for path in odd])
+            self.assertEqual(game.commands.count("studio-saved"), reads)
+
+    def test_a_long_list_of_files_says_how_many_are_left(self):
+        paths = [f"M{index}.luau" for index in range(40)]
+        for path in paths:
+            self.write(path, TEXT)
+        result = self.save(self.desk(holds=False), paths=paths)
+        self.assertEqual((len(result["files"]), result["not_proven"]), (finish.LISTED, 40))
+
+    def test_a_save_that_goes_on_alone_shares_no_studio_connection(self):
+        game, seen = self.desk(), []
+        game._studio = object()
+        original = game.cli
+        with mock.patch.object(mcp, "tool_studio", side_effect=lambda own, a: seen.append(own._studio) or dict(SAVED)), \
+                mock.patch.object(mcp.Calls, "current", return_value=mock.Mock(abandoned=False)):
+            self.assertEqual(self.save(game)["verdict"], "saved")
+        self.assertEqual(seen, [None])
+        self.assertIsNotNone(game._studio)
 
     def test_a_save_longer_than_a_call_answers_its_handle_and_goes_on(self):
         self.enterContext(mock.patch.object(finish, "SAVE_MARGIN", 0))
@@ -341,6 +433,33 @@ class RealBridgeTests(live.LiveCase):
               mock.patch.object(mcp_bridge, "ensure", return_value=None) as ensure):
             self.assertEqual(self.finish(paths=[self.path])["verdict"], "in_place")
         ensure.assert_called_once_with(self.game)
+
+    def test_a_save_held_back_by_another_one_names_what_tells_its_outcome(self):
+        self.local("return 1\n")
+        record = self.ws.state / "studio-main.state.json"
+        for via, settles in (("team-create", True), ("studio-mcp", False)):
+            asked, ended = threading.Event(), threading.Event()
+
+            def other():
+                with studio_lifecycle.operation(self.ws, "main", "save") as operation:
+                    operation.update("saving", via=via)
+                    asked.set()
+                    ended.wait(30)
+
+            waiting = self.background(other)
+            self.assertTrue(asked.wait(10))
+            cut = record.read_bytes()
+            during = self.finish(paths=[self.path], save=True, confirm=True)
+            ended.set()
+            waiting()
+            record.write_bytes(cut)  # as a process that died during its save leaves it
+            after = self.finish(paths=[self.path], save=True, confirm=True)
+            record.unlink()
+            for result in (during, after):
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "save_unknown", "not_asked"), result)
+                self.assertTrue(result["next"].startswith("Do not save again."))
+            self.assertNotIn("resolve_save", during["next"])
+            self.assertEqual("resolve_save" in after["next"], settles, via)
 
     def test_an_edit_is_finished_when_the_editor_confirms_it(self):
         self.local("return 2\n")

@@ -571,9 +571,9 @@ Without `paths` it covers the whole place: every file is compiled and compared, 
 | --- | --- |
 | `saved` | The save has a receipt and `version` holds the files. `saved_files` counts the ones compared. |
 | `content_saved` | `version` holds the files, but nothing proves that this call saved it or that it has the latest instance edits. |
-| `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or Open Cloud could not be read. |
-| `not_saved` | Nothing was saved. `next` says why. |
-| `save_unknown` | The answer was lost, now or in an earlier save that holds this one back. Do not save again: `studio` action `saved` with the same `paths` compares them. |
+| `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or could not be compared with it. `files` or `note` says which and why, and `not_proven` counts them. |
+| `not_saved` | This call saved nothing. `next` says why. |
+| `save_unknown` | The answer was lost, now or in an earlier save that holds this one back, or another call is saving. Do not save again: `studio` action `saved` with the same `paths` compares them, and `next` names `resolve_save` when only that ends the block. |
 
 A call answers within 50 seconds. A save that needs longer goes on and leaves a `job_id` for `studio` action `wait`. From a terminal, `finish --path FILE --path FILE [--save --confirm]` does the same, waits for the end and exits with 1 unless `ok` is true.
 
