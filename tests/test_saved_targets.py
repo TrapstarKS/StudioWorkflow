@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
 from studioworkflow import __main__ as cli
 from studioworkflow import config, mcp, packages, rbxl, saved_content, studio
@@ -50,6 +51,25 @@ class SavedTargets(unittest.TestCase):
                      "Switch": {"type": "Bool", "value": False},
                      "Count": {"type": "Int32", "value": 2},
                      "Points": {"type": "Float64", "value": 4.0}}
+
+    def test_a_version_that_was_not_read_says_which_cause_it_was(self):
+        def answered(status):
+            return HTTPError("https://example.invalid/private", status, "private", {}, None)
+
+        missing = packages.APIKeyError("Set package_api_key_file with init --package-key-file PATH")
+        for source, failure, said in (
+                (self.key, missing, "Set package_api_key_file with init --package-key-file PATH. "),
+                (self.fetch, answered(403), "Roblox refused the Open Cloud key (403). Run key-check. "),
+                (self.fetch, answered(404), "Roblox has no version 17 of this place. "),
+                (self.latest, answered(404), "Roblox has no saved version of this place. "),
+                (self.fetch, answered(503), "Roblox answered 503. Try again later. "),
+                (self.fetch, URLError("private"), "Roblox did not answer. Check the network and try again. "),
+                (self.fetch, ValueError("private"), "Check the version number and Open Cloud access. ")):
+            source.side_effect = failure
+            with self.subTest(failure=failure), self.assertRaises(RuntimeError) as refused:
+                saved_content.verify(self.root, "demo", targets=[FLAG])
+            source.side_effect = None
+            self.assertEqual(str(refused.exception), f"Cannot read this saved version. {said}Nothing was compared.")
 
     def ask(self, query, *, timeout):
         self.assertEqual(query["action"], "get")
