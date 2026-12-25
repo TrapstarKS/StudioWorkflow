@@ -24,6 +24,12 @@ def python(*arguments, **options):
 
 
 class Loading(unittest.TestCase):
+    def test_a_status_does_not_load_the_arithmetic_of_a_recording(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = python("-c", "import sys; from studioworkflow import play_video; play_video.encoder_status(sys.argv[1]); "
+                               "print(sorted({'fractions', 'decimal'} & set(sys.modules)))", folder)
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, "[]"), run.stderr)
+
     def test_the_process_that_relays_does_not_load_the_server(self):
         with tempfile.TemporaryDirectory() as folder:
             run = python("-X", "importtime", "-m", "studioworkflow.mcp", "--root", folder, input="")
