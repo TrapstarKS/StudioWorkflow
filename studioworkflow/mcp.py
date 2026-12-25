@@ -2891,7 +2891,8 @@ def tool_history(game, a):
 
 def tool_pause_sync(game, a):
     command = "pause-outbound" if a.get("paused", True) else "unpause-outbound"
-    arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") else [])
+    # Only a call without place means every place. A blank one is a place that got lost on the way.
+    arguments = [command] + (["--place", game.place(a["place"])] if a.get("place") is not None else [])
     return game.cli(*arguments, *(["--reason", a["reason"]] if a.get("reason") else []))
 
 

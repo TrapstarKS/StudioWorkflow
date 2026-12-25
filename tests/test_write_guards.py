@@ -139,6 +139,15 @@ class LiveDataTests(unittest.TestCase):
                 self.assertIn("Do not run it again", answer["note"])
                 self.assertEqual([one.args[0] for one in call.call_args_list], ["POST", "GET"])
 
+    def test_a_blank_place_does_not_pause_every_place(self):
+        game = mock.Mock(spec=mcp.Game, config={"places": {"lobby": {}, "arena": {}}})
+        game.place.side_effect = lambda name: mcp.Game.place(game, name)
+        with self.assertRaisesRegex(mcp.ToolError, "Choose a place"):
+            mcp.call_tool(game, "pause_sync", {"place": ""})
+        game.cli.assert_not_called()
+        mcp.call_tool(game, "pause_sync", {})
+        game.cli.assert_called_once_with("pause-outbound")
+
     def test_confirm_true_is_no_reason_to_refuse(self):
         game = mock.Mock(spec=mcp.Game)
         mcp.call_tool(game, "cloud_luau", {"script": "return 1", "confirm": True})
