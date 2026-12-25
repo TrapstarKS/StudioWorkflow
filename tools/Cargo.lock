@@ -684,6 +684,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 name = "studioworkflow-tools"
 version = "1.8.3"
 dependencies = [
+ "lz4_flex",
  "mlua",
  "rbx_binary",
  "rbx_dom_weak",
@@ -692,6 +693,7 @@ dependencies = [
  "rbx_xml",
  "regex",
  "serde_json",
+ "zstd",
 ]
 
 [[package]]

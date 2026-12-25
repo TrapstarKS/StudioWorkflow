@@ -1,6 +1,6 @@
 //! rbx_binary and rbx_xml already decode AttributesSerialize. Never reparse a fallback blob.
 use super::{GetOptions, render};
-use rbx_dom_weak::{WeakDom, types::Variant};
+use rbx_dom_weak::types::Variant;
 use serde_json::{Map, Value, json};
 
 const MAX_ITEMS: usize = 64;
@@ -18,7 +18,7 @@ fn has_null(value: &Value) -> bool {
     }
 }
 
-fn item(dom: &WeakDom, value: &Variant, options: GetOptions) -> Result<(Value, Option<Value>), &'static str> {
+fn item(value: &Variant, options: GetOptions) -> Result<(Value, Option<Value>), &'static str> {
     let text = match value {
         Variant::BinaryString(bytes) if options.decode_attributes => {
             let bytes: &[u8] = bytes.as_ref();
@@ -53,7 +53,7 @@ fn item(dom: &WeakDom, value: &Variant, options: GetOptions) -> Result<(Value, O
         _ => return Err("unsupported_type"),
     }
     if !options.decode_attributes {
-        return Ok((render(dom, value, None), None));
+        return Ok((render(value, None, &|_| Value::Null), None));
     }
     let kind = format!("{:?}", value.ty());
     let data = match value {
@@ -70,7 +70,7 @@ fn item(dom: &WeakDom, value: &Variant, options: GetOptions) -> Result<(Value, O
     Ok((json!({"type":kind,"value":data}), None))
 }
 
-pub(super) fn read(dom: &WeakDom, value: &Variant, options: GetOptions, info: &mut Map<String, Value>) -> Value {
+pub(super) fn read(value: &Variant, options: GetOptions, info: &mut Map<String, Value>) -> Value {
     if options.decode_attributes {
         info.insert("attribute_limits".into(), json!({
             "count": MAX_ITEMS, "name_bytes": MAX_NAME_BYTES, "text_bytes": MAX_TEXT_BYTES,
@@ -79,7 +79,7 @@ pub(super) fn read(dom: &WeakDom, value: &Variant, options: GetOptions, info: &m
     }
     let Variant::Attributes(attrs) = value else {
         if !options.decode_attributes && matches!(value, Variant::BinaryString(_)) {
-            return render(dom, value, None);
+            return render(value, None, &|_| Value::Null);
         }
         info.insert("attribute_status".into(), json!("invalid_or_unsupported"));
         return Value::Null;
@@ -95,7 +95,7 @@ pub(super) fn read(dom: &WeakDom, value: &Variant, options: GetOptions, info: &m
     let mut more = false;
     let mut bytes = 2;
     for (key, value) in attrs.iter() {
-        let data = match item(dom, value, options) {
+        let data = match item(value, options) {
             Ok((data, page)) => {
                 if let Some(page) = page {
                     more |= page["truncated"] == true;
