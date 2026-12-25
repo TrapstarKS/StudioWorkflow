@@ -94,7 +94,7 @@ def in_place(core, game, place, paths, deadline, offline_wait):
         left = [row if row["state"] not in IN_PLACE else {**row, "state": "pending"} for row in rows
                 if row["state"] not in IN_PLACE or row.get("local_matches_place") is False]
         if left:
-            return {**base, **unchecked, **undelivered(left, len(rows), answer.get("note"))}
+            return {**base, **unchecked, **undelivered(left, len(rows), answer)}
         if before != {path: core.file_stamp(core.place_file(files, path)) for path in paths}:
             return {**base, "verdict": "pending", "next": CHANGED}
     if whole:
@@ -114,14 +114,16 @@ def compiled(core, game, place, paths):
         return {"ok": None, "error": str(error)[:300]}
 
 
-def undelivered(rows, total, note):
+def undelivered(rows, total, answer):
+    unseen = (answer.get("inventory") or {}).get("state", "current") != "current"
     states = {row["state"] for row in rows}
     playing = any(row.get("blocked_by") == "play" for row in rows)
     waiting = states <= {"pending"} and not any(row.get("sync") in ("held", "blocked", "package") for row in rows)
     kind = ("play" if playing else "pending" if waiting else "busy" if "busy" in states else
-            "offline" if states & {"offline", "waiting_for_editor"} else "not_in_place")
+            "offline" if unseen or states & {"offline", "waiting_for_editor", "unknown"} else "not_in_place")
     kept = [{key: row[key] for key in ("path", "state", "sync", "detail", "operation", "result", "next") if row.get(key)}
             for row in rows[:LISTED]]
+    note = answer.get("note")
     if note is None:
         note = " | ".join(sorted({row["note"] for row in rows if row.get("note")})) or None
     return {"verdict": "pending" if kind in ("play", "busy") else kind, "in_place": total - len(rows), "not_in_place": len(rows),

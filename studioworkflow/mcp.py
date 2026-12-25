@@ -5241,9 +5241,10 @@ TOOLS = {
                "saved one by one: compiles the saved files, waits for them and proves that the place holds the same text. "
                "Give every changed file in paths (none: the whole place). verdict is in_place, syntax_error, pending, "
                "offline or not_in_place, ok is true only when the place is proven to hold the files (syntax=not_checked "
-               "says that the compiler is missing), and next is what to do. save=true needs the user's request and confirm=true: only after in_place it saves the place once, never repeats it, and "
-               "compares the saved version by hash (saved, content_saved, saved_differs, saved_not_compared, not_saved "
-               "or save_unknown). Past 50 s it answers a job_id for studio action=wait. Never publishes.",
+               "says that the compiler is missing), and next is what to do. save=true needs the user's request and "
+               "confirm=true: only after in_place it saves the place once, never repeats it, and compares the saved "
+               "version by hash (saved, content_saved, saved_differs, saved_not_compared, not_saved or save_unknown). "
+               "Past 50 s it answers a job_id for studio action=wait. Never publishes.",
                {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
                 "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
                 "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},

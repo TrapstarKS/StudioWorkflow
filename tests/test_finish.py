@@ -98,6 +98,12 @@ class InPlaceTests(FinishCase):
                              save=True, confirm=True)
         self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "offline", "not_asked"))
 
+    def test_what_the_bridge_last_saw_is_not_a_decision_about_a_file(self):
+        for inventory, state in ((STALE, "place_ahead"), ({"state": "absent", "age_seconds": None}, "unknown"), (STALE, None)):
+            changes = [edited("A.luau", state)] if state else []
+            result = self.finish(self.desk({"changes": changes, "sync": OFFLINE, "inventory": inventory}))
+            self.assertEqual((result["ok"], result["verdict"]), (False, "offline"), (inventory, state))
+
     def test_a_file_saved_again_during_the_check_is_not_reported(self):
         game = self.desk()
         original = game.cli
