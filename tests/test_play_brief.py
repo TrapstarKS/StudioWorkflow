@@ -81,6 +81,20 @@ class Brief(unittest.TestCase):
         self.assertNotIn("asset_note", short)
         self.assertLessEqual({"asset_note", "hints", "warnings", "engine_gaps"}, set(omitted))
 
+    def test_what_a_picture_lacks_is_told_beside_gaps_the_session_heard(self):
+        brief(REPORT, self.told)
+        gaps = {**REPORT["engine_gaps"], "not_rendered": [{"class": "ViewportFrame", "visible": 2}],
+                "capture": ["The most affected capture omitted 3D content for 2 visible ViewportFrames."]}
+        short, omitted = brief(dict(REPORT, engine_gaps=gaps), self.told)
+        self.assertEqual(short["engine_gaps"], {key: gaps[key] for key in ("not_rendered", "capture")})
+        self.assertIn("engine_gaps", omitted)
+
+    def test_a_frame_that_lacks_something_else_is_not_said_to_equal_the_one_before(self):
+        first, second = shot(1), shot(2)
+        second["missing"]["visible"][11]["where"] = "Workspace.Map.Door"
+        short, _ = brief(dict(REPORT, visual={"frames": 2, "captures": [first, second]}), self.told)
+        self.assertEqual(short["visual"]["captures"][1]["missing"]["visible_omitted"], 7)
+
     def test_small_reports_measurements_and_comparisons_are_whole(self):
         for report in ({"ok": True, "asset_retry_count": 0}, dict(REPORT, perf={"frames": 1}),
                        dict(REPORT, video={"ok": True, "fps": 60}),
