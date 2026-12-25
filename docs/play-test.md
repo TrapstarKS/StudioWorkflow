@@ -43,8 +43,9 @@ A Play that fails its test keeps its worker. A failed step, a script error, a ki
 | `engine fault`, `graphics fault` | The simulator stopped by itself, did not confirm its stop or left a picture unfinished on the GPU. |
 | `incomplete log` | Output was lost, so the report is incomplete. See `log_incomplete`. |
 | `run error`, `account not confirmed`, `temporary files left` | The request failed, the Studio account did not match or the cleanup did not finish. |
-| `memory N MB` | It held more than 1.5 GB after it gave back what it could. A place this large opens again on the next Play. |
+| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. |
 | `run limit`, `age limit`, `another process waits for this place`, `live export used once` | Normal limits. Every live run exports a new file, so no later run can reuse its worker. |
+| `told by play_test` | An older `play_test` binary, which ends its worker after every failed test and gives no reason. [Update it](setup.md#update). |
 
 ## Asset access and player identity
 
