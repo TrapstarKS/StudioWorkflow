@@ -442,9 +442,11 @@ class Transport(unittest.TestCase):
     def test_connectivity_is_distinct_from_http_denial(self):
         cloud = object.__new__(opencloud.OpenCloud)
         cloud.key = ""
+        denied = HTTPError("", 403, "detail", {}, io.BytesIO(b"detail"))
+        self.addCleanup(denied.close)
         for error, code, retry in ((URLError("detail"), "cloud_unreachable", True),
                                     (TimeoutError("detail"), "cloud_unreachable", True),
-                                    (HTTPError("", 403, "detail", {}, io.BytesIO(b"detail")), "key_rejected", False)):
+                                    (denied, "key_rejected", False)):
             with self.subTest(code=code), patch.object(opencloud, "tls_context"), \
                     patch.object(opencloud, "urlopen", side_effect=error), self.assertRaises(opencloud.CloudError) as caught:
                 cloud.call("GET", "/detail")
