@@ -292,7 +292,7 @@ For `get_studio_state` the proxy accepts structured content, JSON and a labelled
 
 A `studio_call` waits up to 6 seconds for a window with `responsive: false`, since heavy code or a load often holds it for a moment. Only the list is read meanwhile and nothing is sent. `open_place`, `close_place`, `save_place` and `start_stop_play` do not wait.
 
-A window that cannot be identified, often one that is still opening or closing, stays in the list as `{"id", "unidentified": "why"}` and takes no edit. The other windows are listed beside it and keep working when the call names one in `arguments.studio_id`. Without that ID the call is refused, since the unidentified window could be a second one of the same place. `open_place`, `close_place`, `save_place` and `start_stop_play` still need every window identified.
+A window that cannot be identified, often one that is still opening or closing, stays in the list as `{"id", "unidentified": "why"}` and takes no edit. The other windows are listed beside it. While it has no place ID and no name, they keep working when the call names one in `arguments.studio_id`. Without that ID the call is refused, since that window could be a second one of the same place. A list with a repeated or malformed row refuses every edit. `open_place`, `close_place`, `save_place` and `start_stop_play` still need every window identified.
 
 ### Choose and verify one DataModel
 

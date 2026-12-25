@@ -413,13 +413,19 @@ class StudioProxyTests(WorkspaceTest):
 
     def test_invalid_or_duplicate_rows_cannot_hide_ambiguity(self):
         row = {"placeId": 7, "id": "one"}
-        invalid = [None, {}, {"placeId": 7}, {"id": "two"}, row, dict(row, placeId=8)]
+        invalid = [None, {}, {"placeId": 7}, row, dict(row, placeId=8)]
         invalid.extend({"id": "two", "placeId": value} for value in (False, 7.0, None, "", " 7", "+7", 0, -1))
         invalid.extend(dict(row, id=value) for value in (False, 7, "", " ", None))
         for listing in [None, {}, {"studios": {}}, *({"studios": [row, bad]} for bad in invalid)]:
             with self.subTest(listing=listing), self.assertRaises(mcp.ToolError):
                 self.proxy.call_tool.return_value = listing
                 self.call(studio_id="one")
+        # A window with no place yet is ambiguous only for a call that names no window.
+        self.proxy.call_tool.return_value = {"studios": [row, {"id": "two"}]}
+        with self.assertRaisesRegex(mcp.ToolError, "without a placeId"):
+            self.call()
+        with self.assertRaisesRegex(mcp.ToolError, "without a placeId"):
+            self.call(studio_id="two")
         self.assert_no_action(self.proxy)
 
     def test_invalid_configured_id_is_not_coerced_to_another_place(self):

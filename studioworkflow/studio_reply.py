@@ -51,5 +51,5 @@ def unidentified(row, error):
     return {**shown, "unidentified": str(error)}
 
 
-UNIDENTIFIED_NOTE = ("A window with unidentified has no verified place and takes no edit. It is often still opening or "
-                     "closing. The other windows work with their own arguments.studio_id.")
+UNIDENTIFIED_NOTE = ("A window with unidentified has no verified place and takes no edit. One without a place ID and a "
+                     "name is often still opening: the others work meanwhile with their own arguments.studio_id.")

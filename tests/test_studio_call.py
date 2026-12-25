@@ -149,10 +149,11 @@ class StudioCallTest(unittest.TestCase):
     @mock.patch.object(mcp, "STUDIO_PATIENCE", 0)
     def test_a_window_that_cannot_be_identified_does_not_hide_the_others(self):
         mine = {"placeId": 7, "id": "s1", "name": "Main"}
-        for odd, why in (({"id": "s2"}, "without a placeId"), ({"id": "s2", "responsive": False}, "not responding"),
-                         ({"id": "s2", "placeId": 9, "name": " "}, "Contradictory"),
-                         ({"id": "s2", "placeId": 9, "persistedToCloud": False}, "Cannot verify the saved Roblox place"),
-                         ({"placeId": 9}, "Missing or invalid studio_id"), (dict(mine), "Duplicate studio_id")):
+        for odd, why, passed in (
+                ({"id": "s2"}, "without a placeId", True), ({"id": "s2", "responsive": False}, "not responding", True),
+                ({"id": "s2", "placeId": 9, "name": " "}, "Contradictory", False),
+                ({"id": "s2", "placeId": 9, "persistedToCloud": False}, "Cannot verify the saved Roblox place", False),
+                ({"placeId": 9}, "Missing or invalid studio_id", False), (dict(mine), "Duplicate studio_id", False)):
             with self.subTest(odd=odd):
                 game = self.game([[mine, odd]])
                 listed = mcp.tool_studio_call(game, {"tool": "list_roblox_studios"})
@@ -165,11 +166,11 @@ class StudioCallTest(unittest.TestCase):
                     mcp.tool_studio_call(game, run)
                 self.assertEqual(game.calls, [])
                 run["arguments"]["studio_id"] = "s1"
-                if odd.get("id") == "s1":
+                if passed:
+                    self.assertEqual(mcp.tool_studio_call(game, run), {"ok": True})
+                else:  # a list that contradicts itself proves nothing about any window
                     with self.assertRaisesRegex(mcp.ToolError, why):
                         mcp.tool_studio_call(game, run)
-                else:
-                    self.assertEqual(mcp.tool_studio_call(game, run), {"ok": True})
         self.assertNotIn("note", mcp.tool_studio_call(self.game([[mine]]), {"tool": "list_roblox_studios"}))
 
     def waiting(self, listing, tool="execute_luau", **options):

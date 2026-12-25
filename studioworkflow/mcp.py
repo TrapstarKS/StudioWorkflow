@@ -4384,6 +4384,10 @@ class StudioBusy(ToolError):
     """A window that may hold this place does not respond right now. Nothing was sent."""
 
 
+class NoPlaceYet(ToolError):
+    """A window that names neither its place nor itself, as one that is opening does."""
+
+
 def studio_window(row, sessions, diagnostic):
     key = studio_session_id(row.get("id"))
     if key in sessions:
@@ -4398,13 +4402,13 @@ def studio_window(row, sessions, diagnostic):
                 or "name" in row and (not isinstance(row["name"], str) or not row["name"].strip())):
             raise ToolError("Contradictory Studio place identity.")
     elif not studio_session.start_page(row) and not (isinstance(row.get("name"), str) and row["name"].strip()):
-        raise StudioBusy(STUDIO_BUSY) if row.get("responsive") is False else ToolError(UNIDENTIFIED_WINDOW)
+        raise StudioBusy(STUDIO_BUSY) if row.get("responsive") is False else NoPlaceYet(UNIDENTIFIED_WINDOW)
     return key, row
 
 
 def studio_sessions(game, proxy, *, diagnostic=False, pinned=None, unidentified=None):
-    """{studio_id: row}. A window that cannot be identified refuses the call, except when the call names another one
-    (pinned) or only lists them (unidentified collects those)."""
+    """{studio_id: row}. A row that cannot be verified refuses the call. A call that names its window (pinned) passes
+    over another one that has no place yet, and a call that only lists them collects every such row in unidentified."""
     require_studio(proxy, game)
     listing = proxy.call_tool("list_roblox_studios", {})
     require_studio(proxy, game)
@@ -4418,10 +4422,10 @@ def studio_sessions(game, proxy, *, diagnostic=False, pinned=None, unidentified=
         try:
             key, listed = studio_window(row, sessions, diagnostic)
         except (ToolError, ValueError) as error:
-            if unidentified is None and (pinned is None or row.get("id") == pinned):
-                raise
             if unidentified is not None:
                 unidentified.append(studio_reply.unidentified(row, error))
+            elif pinned is None or row.get("id") == pinned or not isinstance(error, (NoPlaceYet, StudioBusy)):
+                raise
             continue
         sessions[key] = listed
     if isinstance(game, Game):
