@@ -68,7 +68,8 @@ REASONS = {
     "studio_unverified": ("Cannot tell which place the open Roblox Studio has",
                           "Leave that Studio alone and call connect again after it shows its place or closes."),
     "receipt_unconfirmed": ("The last save of this place has no confirmed receipt",
-                            "Check it with studio action=saved and paths. Do not save or close again."),
+                            "Do not save or close again. studio action=resolve_save settles a save asked through "
+                            "Team Create, and action=saved with paths checks one asked through Studio."),
     # The index.
     "inventory_incomplete": ("The place inventory is still being received", AGAIN),
     "plugin_transport_error": ("The Studio plugin reported a transport error after its last inventory", AGAIN),

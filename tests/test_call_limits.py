@@ -85,6 +85,15 @@ class CallLimitTests(unittest.TestCase):
         self.assertEqual((done["state"], done["result"]), ("finished", {"state": "ready"}))
         locked.assert_called_once()
 
+    def test_settling_a_save_hands_over_a_job_while_the_version_downloads(self):
+        with (mock.patch.object(mcp, "CALL_SECONDS", 0.2),
+              mock.patch.object(mcp, "studio_locked", side_effect=lambda *_: self.gate.wait(30) and {"state": "saved"})):
+            first = self.value(self.ask("studio", action="resolve_save"))
+            self.assertEqual((first["state"], first["action"]), ("running", "resolve_save"))
+            self.gate.set()
+            done = self.value(self.ask("studio", 3, action="wait", job_id=first["job_id"], wait=30))
+        self.assertEqual((done["state"], done["result"]), ("finished", {"state": "saved"}))
+
     def test_a_job_that_was_handed_over_keeps_the_code_of_its_refusal(self):
         def slow(game, a):
             self.gate.wait(30)

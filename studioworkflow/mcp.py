@@ -1701,7 +1701,7 @@ def tool_studio(game, a):
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
     call = CALLS.current()
-    if action in ("open", "close") and call is not None and isinstance(game, Game):
+    if action in ("open", "resolve_save", "close") and call is not None and isinstance(game, Game):
         if CALLS.gave_up():
             raise ToolError("Studio request cancelled")
         game.close()
@@ -1711,7 +1711,7 @@ def tool_studio(game, a):
             with CALLS.lent(call), contextlib.closing(own), studio_operation(own, place, action):
                 return studio_locked(own, a)
         return mcp_jobs.answer(game.root, place, action, answered, CALL_SECONDS, CALLS)
-    if action in ("open", "save", "close"):
+    if action in ("open", "save", "resolve_save", "close"):
         with studio_operation(game, place, action):
             return studio_locked(game, a)
     return studio_locked(game, a)
@@ -1743,6 +1743,8 @@ def studio_locked(game, a):
             raise ToolError("Save cancelled.")
         saved = game.cli("studio-save", "--place", place, *(["--notes", a["notes"]] if a.get("notes") else []))
         return save_answer(game, place, saved)
+    if action == "resolve_save":
+        return game.cli("studio-resolve-save", "--place", place)
     if action == "saved":
         if "targets" in a or any(a.get(field) is not None for field in ("paths", "version", "sha256")):
             return saved_proof(game, place, a)
@@ -1766,7 +1768,7 @@ def studio_locked(game, a):
             return {"studio": closed, "reconnected": connected, **result}
         except ToolError as error:
             return {"studio": closed, "reconnected": False, "error": str(error)}
-    raise ToolError("action must be open, save, saved, close or wait")
+    raise ToolError("action must be open, save, resolve_save, saved, close or wait")
 
 
 MAX_SAVED_PATHS = 32
@@ -5116,7 +5118,8 @@ TOOLS = {
                "compared), and safe_to_close proves no saved place when it is unsettled or none. "
                "With a live Team Create Edit observer, save requests one version on that connection without "
                "Studio or notes. via=team-create, state=saved and receipt_confirmed=true identify the version. "
-               "Inspect content separately using saved with version. Never retry a lost reply or switch routes. "
+               "Inspect content separately using saved with version. Never retry a lost reply or switch routes: "
+               "resolve_save settles it by reading the newest saved version (saves nothing, no Open Cloud key). "
                "When Studio owns Edit, save asks Studio's "
                "own save tool (save_place) once in a verified Edit session and never waits for the autosave: "
                "via=studio-mcp, state saved or nothing_new. With receipt_confirmed=false and "
@@ -5132,10 +5135,10 @@ TOOLS = {
                "of a file: instance_edits_from_this_server names an instance edit that no saved version is shown "
                "to hold, and paths prove script files. close saves the same way first when it has to. Without a "
                "save tool it does not close a place with no script edit on record, and on Windows it can wait up "
-               "to 300 s for the autosave of a pending one. An open or close that takes more than "
+               "to 300 s for the autosave of a pending one. An open, resolve_save or close that takes more than "
                f"{CALL_SECONDS} s goes on and answers state=running with a job_id; background=true answers so at once. "
                "Poll action=wait with that job_id and the same place. wait is 0 to 50 seconds.",
-               {**PLACE, "action": {**S, "enum": ["open", "save", "saved", "close", "wait"]}, "notes": S,
+               {**PLACE, "action": {**S, "enum": ["open", "save", "resolve_save", "saved", "close", "wait"]}, "notes": S,
                 "background": {**B, "description": "open/close in background, then action=wait with job_id"},
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
                 "paths": {"type": "array", "items": S, "maxItems": MAX_SAVED_PATHS,

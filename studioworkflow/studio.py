@@ -1282,6 +1282,17 @@ def _baseline(workspace, place, access, selection):
         return None
 
 
+def resolve_save(workspace, place, *, progress=None):
+    with Progress("studio-resolve-save", place, progress) as report:
+        try:
+            result = observer_save.resolve(workspace, place, report, _observer_started)
+        except studio_lifecycle.Busy as error:
+            result = {"place": place, "state": "busy", "ok": False, "code": "studio_busy", "message": str(error),
+                      "lifecycle": error.status}
+        report.update(result["state"])
+        return result
+
+
 def _lost_save_route(workspace, place):
     if not hasattr(workspace, "database"):
         return None

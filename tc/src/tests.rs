@@ -934,7 +934,7 @@ mod observer {
         let _ = live.edits.as_ref().unwrap().try_iter().count();
         let stop = live.root.join("stop");
         for gate in ["session", "epoch", "place", "client_place", "read_only", "offline", "inventory",
-                     "heartbeat", "pause", "play", "mode", "switched", "unsent"] {
+                     "pause", "play", "switched", "unsent"] {
             let mut observer = observer(0);
             observer.initialized = true;
             observer.api_writable = true;
@@ -955,10 +955,8 @@ mod observer {
                 "read_only" => observer.read_only = true,
                 "offline" => status.set("bridge_error", json!("bridge_unreachable")),
                 "inventory" => observer.initialized = false,
-                "heartbeat" => observer.last_heartbeat = Instant::now() - Duration::from_secs(5),
                 "pause" => observer.pause_until = Some(Instant::now() + Duration::from_secs(1)),
                 "play" => status.set("mode", json!("play")),
-                "mode" => observer.api_writable = false,
                 _ => {}
             }
             let ticket = Ticket::parse(&body).unwrap().unwrap();
@@ -981,6 +979,76 @@ mod observer {
             assert_eq!(http, 200);
             assert_eq!(response["state"], "blocked", "{gate}");
             assert!(live.edits.as_ref().unwrap().try_recv().is_err());
+        }
+    }
+
+    // The next heartbeat goes out only after a second, and its answer can take longer on a busy computer.
+    #[test]
+    fn a_late_heartbeat_delays_a_save_and_never_ends_it() {
+        use crate::save::{Saves, Ticket};
+        use kiu_net::client::{SaveKind, SaveState};
+
+        for sent in [false, true] {
+            let mut live = live(&format!("late-heartbeat-{sent}"), vec![]);
+            let _ = live.edits.as_ref().unwrap().try_iter().count();
+            live.session.client.place = 20;
+            let mut observer = observer(0);
+            observer.initialized = true;
+            observer.save_ready = true;
+            observer.scanned_version = Some(live.session.doc.version);
+            let mut status = crate::Status::new(&live.root, "test", 20, false);
+            status.set("state", json!("live"));
+            status.set("epoch", json!(0));
+            status.set("session", json!(observer.bridge.session()));
+            let stop = live.root.join("stop");
+            let (mut saves, rx) = if sent {
+                live.session.client.save = SaveState::Done { kind: SaveKind::Save, version: Some(43) };
+                Saves::with_receipt(&observer, live.session.doc.version)
+            } else {
+                let body = json!({"op":"save_version", "place_id":20, "session":observer.bridge.session(),
+                    "epoch":0, "request_id":"123456789abcdef0123456789abcdef0"});
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut saves = Saves::default();
+                saves.enqueue(Ticket::parse(&body).unwrap().unwrap(), Instant::now(), tx);
+                (saves, rx)
+            };
+            observer.api_writable = false;
+            observer.last_heartbeat = Instant::now() - Duration::from_secs(5);
+            for _ in 0..3 {
+                saves.advance(&mut live.session, &observer, &status, &stop);
+                assert!(rx.try_recv().is_err(), "sent={sent}");
+            }
+            // The late answer arrives and the save goes on to its next check, which has no bridge here.
+            std::thread::sleep(Duration::from_millis(2));
+            observer.api_writable = true;
+            observer.last_heartbeat = Instant::now();
+            saves.advance(&mut live.session, &observer, &status, &stop);
+            assert_eq!(rx.try_recv().unwrap().1["code"], if sent { "owner_unverified" } else { "bridge_not_ready" });
+            assert!(live.edits.as_ref().unwrap().try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_observer_of_the_session_is_told_that_a_save_was_settled() {
+        use crate::save::{Saves, Ticket};
+
+        let mut live = live("settled", vec![]);
+        live.session.client.place = 20;
+        let mut observer = observer(0);
+        observer.initialized = true;
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        status.set("state", json!("live"));
+        status.set("epoch", json!(0));
+        status.set("session", json!(observer.bridge.session()));
+        for (session, state) in [("tc99-s9", "blocked"), (observer.bridge.session(), "settled")] {
+            let body = json!({"op":"save_settled", "place_id":20, "session":session, "epoch":0,
+                              "request_id":"123456789abcdef0123456789abcdef0"});
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut saves = Saves::default();
+            saves.enqueue(Ticket::parse(&body).unwrap().unwrap(), Instant::now(), tx);
+            saves.advance(&mut live.session, &observer, &status, &live.root.join("stop"));
+            let response = rx.try_recv().unwrap().1;
+            assert_eq!((&response["state"], &response["receipt_confirmed"]), (&json!(state), &json!(false)));
         }
     }
 

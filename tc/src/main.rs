@@ -11,6 +11,7 @@ mod paths;
 mod play;
 mod protocol;
 mod save;
+mod saved;
 
 use kiu_core::{Doc, InstanceBuilder, Ref, Variant, WeakDom};
 use kiu_net::client::{Client, Level, State};
@@ -41,6 +42,8 @@ struct Options {
     alias: String,
     read_only: bool,
     take_over: bool,
+    read_saved: bool,
+    version: Option<u64>,
     universe: Option<u64>,
 }
 
@@ -49,6 +52,8 @@ fn options() -> Result<Options, String> {
     let mut alias = None;
     let mut read_only = false;
     let mut take_over = false;
+    let mut read_saved = false;
+    let mut version = None;
     let mut universe = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -58,6 +63,8 @@ fn options() -> Result<Options, String> {
             "--universe" => universe = args.next().and_then(|v| v.parse().ok()),
             "--read-only" => read_only = true,
             "--take-over" => take_over = true,
+            "--read-saved" => read_saved = true,
+            "--version" => version = Some(args.next().and_then(|v| v.parse().ok()).ok_or(USAGE)?),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -67,11 +74,13 @@ fn options() -> Result<Options, String> {
         alias: alias.ok_or(USAGE)?,
         read_only,
         take_over,
+        read_saved,
+        version,
         universe,
     })
 }
 
-const USAGE: &str = "usage: studioworkflow-tc --root GAME_FOLDER --place ALIAS [--read-only] [--take-over] [--universe ID]";
+const USAGE: &str = "usage: studioworkflow-tc --root GAME_FOLDER --place ALIAS [--read-saved [--version N] | --read-only] [--take-over] [--universe ID]";
 
 struct Workspace {
     port: u16,
@@ -1092,6 +1101,10 @@ fn main() {
             std::process::exit(EXIT_CONFIG);
         }
     };
+    if options.read_saved {
+        // A running observer keeps the lock below, and this only reads.
+        std::process::exit(saved::report(workspace.place_id, options.version));
+    }
     let path = workspace.state.join(format!("tc-{}.observer.lock", options.alias));
     let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path) else {
         eprintln!("{} observer lock unavailable", timestamp());
