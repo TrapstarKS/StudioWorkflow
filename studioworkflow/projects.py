@@ -161,7 +161,7 @@ def _nearby(folder):
                 yield Path(entry.path)
 
 
-def known_games(start, remembered=(), skip=()):
+def known_games(start, remembered=(), registered={}):
     """Games this computer already knows, for a folder that is none: {name, root, places}. From the folders beside it,
     the catalogs next to them, the folders that setup linked and the login launchers. Reads only."""
     found, catalogs = {}, set()
@@ -171,16 +171,18 @@ def known_games(start, remembered=(), skip=()):
         if len(found) >= KNOWN_GAMES or not root.is_absolute() or str(root).startswith("\\\\"):
             return
         root = root.resolve()
-        if root in found or root in skip:
+        if root in found or root in registered:
             return
         try:
             places = sorted(read_config(root)["places"])
         except (OSError, ValueError, KeyError, TypeError):
             return
         base = name = name or re.sub("^[^a-z]+", "", re.sub("[^a-z0-9_-]+", "-", root.name.lower()))[:40].strip("-_") or "game"
-        taken = {game["name"] for game in found.values()}
-        while name in taken:
-            name = f"{base}-{sum(other.startswith(base) for other in taken) + 1}"
+        taken = {game["name"] for game in found.values()} | set(registered.values())
+        for number in itertools.count(2):
+            if name not in taken:
+                break
+            name = f"{base}-{number}"
         found[root] = {"name": name, "root": root, "places": places}
         for folder in root.parents:
             catalog(folder)
@@ -212,7 +214,8 @@ def listed(catalog, limit, offset):
         return result
     from .diagnostics import command
     from .workspace_memory import workspace_memory
-    registered = {Path(entry["root"]).resolve() for entry in catalog.read().values()}
+    registered = {Path(entry["root"]).resolve(): name for name, entry in catalog.read().items()
+                  if not entry["root"].startswith("\\\\")}  # a share is never listed and can take long to answer
     others = known_games(catalog.root, workspace_memory().values(), registered)
     if others:
         result["unregistered"] = [{**game, "root": str(game["root"]),

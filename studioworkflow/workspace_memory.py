@@ -15,12 +15,19 @@ def workspace_memory_file() -> Path:
     return user_home() / ".studioworkflow" / "workspaces.json"
 
 
-def workspace_memory():
+def read_memory():
+    """None for a file that is there and cannot be read: one new entry must not take the place of all it holds."""
     try:
         known = json.loads(workspace_memory_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return known if isinstance(known, dict) else {}
+    except (OSError, ValueError):
+        return None
+    return known if isinstance(known, dict) else None
+
+
+def workspace_memory():
+    return read_memory() or {}
 
 
 def remembered_workspace(start: Path):
@@ -36,7 +43,10 @@ def remember_workspace(start: Path, folder: Path, *, blocking=True):
         memory.parent.mkdir(parents=True, exist_ok=True)
         with memory.with_name(f".{memory.name}.lock").open("a+b") as stream:
             lock_file(stream, blocking=blocking)
-            known = workspace_memory()
+            known = read_memory()
+            if known is None and not blocking:  # only setup, which someone asked for, replaces a broken file
+                return
+            known = known or {}
             if known.get(str(start)) != str(folder):
                 atomic_write(memory, json.dumps({**known, str(start): str(folder)}, indent=1, sort_keys=True))
     except (OSError, ValueError):

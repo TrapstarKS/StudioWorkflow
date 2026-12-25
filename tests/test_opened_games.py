@@ -22,8 +22,8 @@ class OpenedGameTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"STUDIOWORKFLOW_WORKSPACE_MEMORY": str(self.memory)}))
         self.enterContext(mock.patch.object(projects, "_login_roots", return_value=[]))
 
-    def configure(self, root):
-        return installation.configure(root, {"lobby": {"place_id": 5}}, port=unused_port(), plugins_dir=self.base / "plugins")[0]
+    def configure(self, root, place_id=5):
+        return installation.configure(root, {"lobby": {"place_id": place_id}}, port=unused_port(), plugins_dir=self.base / "plugins")[0]
 
     def listed(self, catalog):
         out = io.StringIO()
@@ -56,6 +56,24 @@ class OpenedGameTests(unittest.TestCase):
         with mock.patch.object(workspace_memory, "remember_workspace") as remember:
             workspace_memory.remember_game(workspace.root)
         remember.assert_not_called()
+
+    def test_a_bridge_never_replaces_a_memory_it_cannot_read(self):
+        self.memory.parent.mkdir()
+        for text in ("", '{"C:/hub": "C:/ga', "[]"):
+            self.memory.write_text(text, encoding="utf-8")
+            workspace_memory.remember_game(self.base / "game")
+            self.assertEqual(self.memory.read_text(encoding="utf-8"), text)
+        workspace_memory.remember_workspace(self.base / "hub", self.base / "game")  # setup repairs it
+        self.assertEqual(workspace_memory.workspace_memory(), {str(self.base / "hub"): str(self.base / "game")})
+
+    def test_a_game_that_is_listed_gets_a_name_the_catalog_takes(self):
+        catalog = projects.Projects(self.base / "hub")
+        for place_id, name in enumerate(("game", "game-3"), 6):
+            catalog.add(name, self.configure(self.base / name / "one", place_id).root)
+        workspace_memory.remember_game(self.configure(self.base / "far" / "game").root)
+        [game] = self.listed(catalog.root)["unregistered"]
+        self.assertEqual(game["name"], "game-2")
+        catalog.add(game["name"], game["root"])
 
     def test_a_bridge_starts_when_the_memory_cannot_be_written(self):
         for failure in (OSError("denied"), RuntimeError("no home folder")):
