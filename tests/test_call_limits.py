@@ -96,6 +96,14 @@ class CallLimitTests(unittest.TestCase):
 
         def before_launch(game, a):
             started.set()
+    def test_an_edit_of_a_place_whose_close_was_handed_over_is_refused(self):
+        with (mock.patch.object(mcp, "CALL_SECONDS", 0.2), mock.patch("studioworkflow.mcp_route.studio_running", return_value=True),
+              mock.patch.object(mcp, "studio_locked", side_effect=lambda game, a: self.gate.wait(30) and {})):
+            job = self.value(self.ask("studio", action="close"))["job_id"]
+            edit = self.ask("set_properties", 2, path="Workspace.Part", properties={"Name": "Other"})
+        self.assertEqual((edit["_meta"]["code"], edit["_meta"]["action"]), ("studio_busy", f"studio action=wait job_id={job}"))
+        self.assertIn("Nothing was sent", edit["content"][0]["text"])
+
             self.gate.wait(30)
             seen.append(mcp.CALLS.gave_up())
             return {}

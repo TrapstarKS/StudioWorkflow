@@ -136,7 +136,7 @@ def ask_studio(host, game, place, code, *, settle, edit_only=False):
     """What execute_luau returned from the Edit DataModel of this place's window. Every check of studio_call applies.
     With edit_only nothing leaves while Studio is in Play. An error that carries `sent` came after the code left."""
     call = {"tool": "execute_luau", "place": place, "arguments": {"code": code, "datamodel_type": "Edit"}}
-    return host.dispatch_studio(game, call, settle=settle, edit_only=edit_only)
+    return host.dispatch_studio(game, call, settle=settle, edit_only=edit_only, reads=not edit_only)
 
 
 def settle_seconds(view):
@@ -466,6 +466,7 @@ def write(host, game, place, operation, fields):
         raise host.ToolError(f"No editor has this place open. {NOT_SENT} An instance edit is not kept for later, "
                              "unlike a script file. connect joins without Studio, and studio action=open opens it. "
                              "Ask before either.") from absent
+    host.refuse_while_closing(game, place)
     other = None
     try:
         if operation == "run":

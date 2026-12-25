@@ -56,6 +56,12 @@ class Job:
             return {**out, "state": "running", "next": f"studio action=wait job_id={self.id}"}
 
 
+def running(root, place):
+    """The job that still works on this place, or None."""
+    with _LOCK:
+        return next((job for job in _JOBS.values() if (job.root, job.place) == (root, place) and not job.done.is_set()), None)
+
+
 def _launch(root, place, action, task):
     with _LOCK:
         for key, job in list(_JOBS.items()):

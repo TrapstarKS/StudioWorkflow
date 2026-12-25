@@ -307,7 +307,7 @@ For [place and permission workflows](studio.md#start-page-and-place-changes), ch
 
 ### Monitor an approved Studio operation
 
-Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. Without `background` the call answers with the outcome when Studio takes less than 50 seconds. After that the work goes on and the answer is `state: "running"` with a `job_id`. Do not repeat the open or close: a second one is refused with `studio_busy` and the same `job_id`. The command line has no such limit and waits to the end. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
+Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. Without `background` the call answers with the outcome when Studio takes less than 50 seconds. After that the work goes on and the answer is `state: "running"` with a `job_id`. Do not repeat the open or close: a second one is refused with `studio_busy` and the same `job_id`. So is an instance edit, or a `studio_call` edit, of a place that is closing: it could be lost with the window. The command line has no such limit and waits to the end. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
 
 ```json
 {"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}

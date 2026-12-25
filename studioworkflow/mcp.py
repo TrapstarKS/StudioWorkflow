@@ -4362,6 +4362,19 @@ def require_no_observer(game, place_id):
 
 
 def remember_studio_places(game, a, args, result):
+def refuse_while_closing(game, place):
+    """A close goes on after its call answered. An edit that reaches the window between its save and its end is lost."""
+    with edit_owner.PROBE:
+        operation = studio_lifecycle.status(game, place)
+    if operation["active"] and operation.get("operation") in ("close", "close_place"):
+        job = mcp_jobs.running(game.root, place)
+        step = f"studio action=wait job_id={job.id}" if job else "status mode=health until that close ends"
+        error = ToolError(f"Studio is closing this place, so an edit now could be lost with its window. {mcp_route.NOT_SENT} "
+                          f"Next: {step}")
+        error.details = {"code": "studio_busy", "action": step}
+        raise error
+
+
     # Keep only the IDs from the last explicit page on this connection.
     templates = str(args.get("source", "")).lower() in ("template", "templates")
     entries = result
@@ -4484,7 +4497,7 @@ def tool_studio_call(game, a):
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -4557,6 +4570,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
             studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
+            if name in studio_session.EDITS and not local and not reads:
+                refuse_while_closing(game, studio_alias(game, studio_place_id(row["placeId"])))
                              edit_only=edit_only)
             checked = True
     if edit_only and not checked:
