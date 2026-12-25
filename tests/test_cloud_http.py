@@ -163,6 +163,21 @@ class SafeRepeats(unittest.TestCase):
         said, sent = self.open_cloud("GET", URLError("a"), URLError("b"))
         self.assertEqual((said, sent), ("Open Cloud is unreachable. Check connectivity.", 2))
 
+    def test_a_look_that_hangs_still_hands_over_the_task_of_code_that_runs(self):
+        def opened(request, *, timeout, **_):
+            sent.append(request.get_method())
+            if request.get_method() == "POST":
+                return answer({"path": "tasks/9", "state": "PROCESSING"})
+            self.now += timeout
+            raise URLError("timed out")
+
+        cloud, sent, began = object.__new__(opencloud.OpenCloud), [], self.now
+        cloud.key = "key"
+        with mock.patch.object(opencloud, "urlopen", side_effect=opened):
+            result = cloud.run_luau(1, 2, "code")
+        self.assertEqual((result["task"], result["state"], sent.count("POST")), ("tasks/9", "UNKNOWN", 1))
+        self.assertLess(self.now - began, 50)
+
     def test_an_open_cloud_read_stays_inside_one_time_limit(self):
         def slow(seconds, *failures):
             failures = iter(failures)

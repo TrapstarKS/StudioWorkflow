@@ -23,6 +23,8 @@ from .packages import read_key, tls_context
 BASE = "https://apis.roblox.com"
 RETRIES = 4
 SECONDS = 60  # for one answer. A read that is asked again without one stays inside it
+LUAU_WAIT = 45  # a client drops a call after a minute, and with it the task of code that already runs
+POLL_SECONDS = 3
 
 
 UNKNOWN = " The change may have been made: read it back before sending it again."
@@ -69,7 +71,7 @@ class OpenCloud:
     def __init__(self, workspace):
         self.key = read_key(workspace)
 
-    def call(self, method, path, *, query=None, body=None, form=None, files=None, content_type=None):
+    def call(self, method, path, *, query=None, body=None, form=None, files=None, content_type=None, seconds=SECONDS):
         url = BASE + path
         if query:
             url += "?" + urlencode({k: (str(v).lower() if isinstance(v, bool) else v) for k, v in query.items() if v is not None})
@@ -81,7 +83,7 @@ class OpenCloud:
             data = json.dumps(body).encode()
             headers["Content-Type"] = content_type or "application/json"
         delay = 1.0
-        left = SECONDS
+        left = seconds
         unknown = "" if method == "GET" else UNKNOWN
         for attempt in range(RETRIES + 1):
             request = Request(url, data=data, method=method, headers=headers)
@@ -162,21 +164,24 @@ class OpenCloud:
             return result
         raise CloudError(f"unknown action {action}")
 
-    def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=90):
-        wait_seconds = 90 if wait_seconds is None else float(wait_seconds)  # before the POST: after it the script runs
+    def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=LUAU_WAIT):
+        # Everything that can refuse comes before the POST: after it the script runs.
+        deadline = time.monotonic() + (LUAU_WAIT if wait_seconds is None else float(wait_seconds))
         base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{_whole('version', version)}" if version else "")
         task = self.call("POST", f"{base}/luau-execution-session-tasks",
                          body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
         path = task.get("path")
         if not path:
             raise CloudError(f"Unexpected task response: {task}. The code may have run.{UNKNOWN}")
-        deadline = time.monotonic() + wait_seconds
         while task.get("state") in (None, "QUEUED", "PROCESSING", "STATE_UNSPECIFIED"):
-            if time.monotonic() > deadline:
-                return {"state": task.get("state"), "task": path, "note": "Still running; call again with the task path to poll"}
-            time.sleep(2)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {"state": task.get("state"), "task": path,
+                        "note": "The script was sent and still runs. Do not run it again: call again with the task path to poll"}
+            time.sleep(min(2, left))
             try:
-                task = self.call("GET", f"/cloud/v2/{path}")
+                # A look that hangs may not take the task with it: the caller still has to get it.
+                task = self.call("GET", f"/cloud/v2/{path}", seconds=min(SECONDS, max(POLL_SECONDS, left)))
             except CloudError as error:  # without the path, the only way on would be to run the code again
                 return {"state": "UNKNOWN", "task": path, "error": str(error),
                         "note": "The script was sent and may have run, but its state could not be read. Do not run it again: "

@@ -8,13 +8,14 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from studioworkflow import config, edit_owner, mcp, mcp_jobs, observer_save, studio_lifecycle
+from studioworkflow import config, edit_owner, mcp, mcp_jobs, observer_save, opencloud, studio_lifecycle
 
 
-class CallLimitTests(unittest.TestCase):
+class Case(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (self.root / config.CONFIG_NAME).write_text(json.dumps(
@@ -29,16 +30,18 @@ class CallLimitTests(unittest.TestCase):
         self.addCleanup(mcp_jobs.drain, 30)  # a job still holds files of the folder above
         self.addCleanup(self.gate.set)
 
-    def ask(self, name, request_id=1, **arguments):
+    def ask(self, tool, request_id=1, /, **arguments):
         """The reply as a client reads it, through the request loop."""
         replies = []
         mcp.respond(self.game, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
-                                "params": {"name": name, "arguments": arguments}}, replies.append)
+                                "params": {"name": tool, "arguments": arguments}}, replies.append)
         return replies[0]["result"] if replies else None
 
     def value(self, reply):
         return json.loads(reply["content"][0]["text"])
 
+
+class CallLimitTests(Case):
     def test_an_open_that_ends_in_time_answers_as_it_always_did(self):
         opened = {"observer": {"stopped": False}, "studio": {"state": "ready"}, "note": "Check status"}
         with mock.patch.object(mcp, "studio_locked", return_value=opened) as locked:
@@ -200,6 +203,94 @@ class CallLimitTests(unittest.TestCase):
         self.assertFalse(result["connected"])
         self.assertLess(result["waited_seconds"], 30)
         self.assertIn("goes on by itself", result["note"])
+
+
+CLOUD_WRITES = (
+    ("experience", {"action": "publish"}), ("experience", {"action": "restart_servers"}),
+    ("experience", {"action": "update_place", "displayName": "New"}), ("packages", {"action": "publish", "package": "5"}),
+    ("cloud_luau", {"script": "return 1"}), ("game_passes", {"action": "update", "id": "5", "price": 3}),
+    ("developer_products", {"action": "create", "name": "Gems"}), ("badges", {"action": "create", "name": "B"}),
+    ("badges", {"action": "update", "id": "5", "enabled": False}), ("bans", {"action": "ban", "user_id": "9"}),
+    ("datastore", {"action": "increment", "store": "S", "key": "k", "amount": 5}),
+    ("publish_message", {"topic": "t", "message": "m"}))
+
+
+class CloudLimitTests(Case):
+    """The writes to Open Cloud, through the request loop."""
+
+    def setUp(self):
+        super().setUp()
+        self.cloud = object.__new__(opencloud.OpenCloud)
+        self.cloud.key, self.cloud.calls = "key", mcp.CALLS
+        self.enterContext(mock.patch.object(mcp.Game, "cloud", return_value=self.cloud))
+        self.enterContext(mock.patch.object(mcp.Game, "universe", return_value=9))
+
+    def slow(self, *_, **__):
+        if threading.current_thread().name.startswith("studio-"):  # only a job may outlast the call
+            self.gate.wait(30)
+        return {"path": "tasks/7", "state": "COMPLETE", "value": 5}
+
+    def test_a_write_that_outlasts_the_call_hands_over_a_job_and_is_not_sent_twice(self):
+        for name, arguments in CLOUD_WRITES:
+            self.gate.clear()
+            with (self.subTest(name=name, arguments=arguments), mock.patch.object(mcp, "CALL_SECONDS", 0.2),
+                  mock.patch.object(self.cloud, "call", side_effect=self.slow) as sent,
+                  mock.patch.object(mcp, "run_cli", side_effect=self.slow) as ran):
+                first = self.value(self.ask(name, confirm=True, **arguments))
+                self.assertEqual(first["state"], "running")
+                self.assertIn("Do not repeat it", first["note"])
+                again = self.ask(name, 2, confirm=True, **arguments)
+                self.assertEqual((again["_meta"]["code"], again["_meta"]["action"]),
+                                 ("studio_busy", f"studio action=wait job_id={first['job_id']}"))
+                self.assertEqual(sent.call_count + ran.call_count, 1)
+                self.gate.set()
+                done = self.value(self.ask("studio", 3, action="wait", job_id=first["job_id"], wait=30))
+                self.assertEqual(done["state"], "finished")
+                self.assertNotIn("error", done["result"])
+
+    def test_a_write_in_time_answers_as_it_always_did_beside_a_studio_that_opens(self):
+        with (mock.patch.object(self.cloud, "call", return_value={"value": 5}),
+              mock.patch.object(mcp, "studio_locked", side_effect=lambda game, a: self.gate.wait(30) and {})):
+            with mock.patch.object(mcp, "CALL_SECONDS", 0.2):
+                opening = self.value(self.ask("studio", action="open"))
+            entry = {"action": "increment", "store": "S", "key": "k", "amount": 5, "confirm": True}
+            self.assertEqual(self.value(self.ask("datastore", 2, **entry)), {"value": 5})
+            self.assertEqual(mcp_jobs.running(self.game.root, "main").id, opening["job_id"])
+
+    def test_cloud_code_hands_over_its_task_before_the_client_gives_up(self):
+        now, sent = [0.0], []
+
+        def call(method, path, **_):
+            sent.append(method)
+            now[0] += 0.3
+            return {"path": "tasks/7", "state": "PROCESSING"}
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        with mock.patch.object(opencloud, "time", clock), mock.patch.object(self.cloud, "call", side_effect=call):
+            for wait, limit in (({}, 46), ({"wait": 300}, 46), ({"wait": 5}, 6)):
+                now[0], sent[:] = 0.0, []
+                result = self.value(self.ask("cloud_luau", script="return 1", confirm=True, **wait))
+                with self.subTest(wait=wait):
+                    self.assertEqual((result["task"], result["state"]), ("tasks/7", "PROCESSING"))
+                    self.assertIn("Do not run it again", result["note"])
+                    self.assertLessEqual(now[0], limit)
+                    self.assertEqual(sent.count("POST"), 1)
+            now[0] = 0.0
+            mcp.call_tool(self.game, "cloud_luau", {"script": "return 1", "confirm": True, "wait": 90})
+            self.assertGreater(now[0], 89)  # the command line has no such client
+
+    def test_the_time_in_line_counts(self):
+        real, waits = mcp.Calls.begin, []
+
+        def begin(calls, *arguments):
+            answer = real(calls, *arguments)
+            calls.current().began -= 40
+            return answer
+        with (mock.patch.object(mcp.Calls, "begin", begin),
+              mock.patch.object(mcp_jobs, "answer", side_effect=lambda *arguments: waits.append(arguments[4]) or arguments[3]()),
+              mock.patch.object(self.cloud, "run_luau", return_value={}) as run):
+            self.ask("cloud_luau", script="return 1", confirm=True)
+        self.assertLessEqual(waits[0], 10)
+        self.assertLessEqual(run.call_args.kwargs["wait_seconds"], 5)
 
 
 if __name__ == "__main__":
