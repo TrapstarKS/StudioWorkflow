@@ -8,9 +8,9 @@ import collections
 import json
 import re
 import time
-import urllib.error
 
 from . import mcp_route
+from .new_scripts import outcome
 
 
 MAX_EDITS = 100
@@ -197,19 +197,18 @@ def with_properties(host, game, place, found, names):
 # --- the edits ---
 
 def write(host, game, place, operation, edits):
-    """`edits` leave in this order, except that deletions keep the meaning of every path. Results keep it always."""
+    """The results keep the order of `edits`. So do the edits, except deletions, whose order keeps every path true."""
     order = deletion_order([edit["path"] for edit in edits]) if operation == "delete" else list(range(len(edits)))
     under = parents_made_here(edits) if operation == "create" else {}
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]
     try:
         stopped = to_observer(host, game, place, operation, edits, order, under, results)
-        source = mcp_route.OBSERVER
+        return verdict(results, mcp_route.OBSERVER, stopped, True)
     except host.NotLive as error:  # raised before anything is sent
         if not isinstance(game, host.Game):
             raise
         stopped, undo = to_studio(host, game, place, operation, edits, order, under, results, error)
         return verdict(results, mcp_route.STUDIO, stopped, undo)
-    return verdict(results, source, stopped, True)
 
 
 def where(operation, edit):
@@ -234,10 +233,10 @@ def to_observer(host, game, place, operation, edits, order, under, results):
                 continue
             fields["parent"] = made[earlier] + rest
         try:
-            answer = host.live_write(game, place, operation, **fields)
+            answer = mcp_route.to_observer(host, game, place, operation, fields)
         except host.ToolError as error:
-            status = outcome(error)
-            if status == "not_sent":
+            status = outcome(error, host)
+            if status not in ("refused", "unknown"):
                 if not left:
                     raise
                 return mcp_route.short(error) + "."
@@ -260,19 +259,6 @@ def to_observer(host, game, place, operation, edits, order, under, results):
             number = re.search(r"~[0-9]+$", str(results[index]["path"]))
             made[index] = names_of(fields["parent"]) + [name + (number[0] if number else "")]
     return None
-
-
-def outcome(error):
-    """What an error of the observer's API proves about the edit."""
-    if getattr(error, "details", None) == mcp_route.UNKNOWN_DETAILS:
-        return "unknown"
-    cause = error.__cause__
-    if not isinstance(cause, urllib.error.HTTPError):
-        return "not_sent"  # refused here, before the request
-    said = str(error).casefold()
-    if cause.code == 400 and mcp_route.NOT_STARTED not in said and "observer is read-only" not in said:
-        return "refused"
-    return "not_sent" if cause.code in (400, 401, 503) else "unknown"
 
 
 def kept(answer, path):
@@ -364,7 +350,7 @@ def take_back(host, game, place, action, steps):
             if not done:
                 raise
             stopped = mcp_route.short(error) + "."
-            if outcome(error) == "unknown":
+            if outcome(error, host) == "unknown":
                 last = {**last, "ok": False, **mcp_route.UNKNOWN_DETAILS}
             break
         done.append(last.get(said))

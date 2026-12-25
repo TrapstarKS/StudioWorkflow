@@ -96,10 +96,9 @@ class ObserverEditTests(ObserverCase):
                 self.assertEqual(statuses(answer), ["sent", "unknown", "not_sent"])
                 self.assertEqual((answer["code"], answer["delivery"]["status"]), ("delivery_unknown", "unknown"))
 
-    def test_an_edit_that_never_started_ends_the_list_as_not_sent(self):
-        for error in (refused("Observer queue timed out.", 503), refused("Sync bridge refreshing. No operation started."),
-                      refused("This Team Create observer is read-only or the bridge has not confirmed a session"),
-                      mcp.NotLive("state: stopped"), mcp.ToolError("owner changed. Nothing was sent.")):
+    def test_an_edit_that_never_left_ends_the_list_as_not_sent(self):
+        for error in (refused("Observer queue timed out.", 503), mcp.NotLive("state: stopped"),
+                      mcp.ToolError("owner changed. Nothing was sent.")):
             with self.subTest(error=str(error)):
                 self.asked.clear()
                 self.answers["Workspace.B"] = error

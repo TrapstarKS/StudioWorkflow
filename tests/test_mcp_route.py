@@ -278,6 +278,23 @@ class BusyObserverTests(RouteCase):
         self.assertEqual(self.call("find_instances", name="Part")["source"], "studio")
         self.assertEqual(self.game.live.call_count, 1)
 
+    def test_only_an_edit_that_the_observer_refused_to_start_goes_again(self):
+        part = {"path": "Workspace.Part", "properties": {"Anchored": True}}
+        for text in ("Sync bridge refreshing. No operation started.",
+                     "This Team Create observer is read-only or the bridge has not confirmed a writable session"):
+            with self.subTest(text=text):
+                self.game.live = mock.Mock(side_effect=[refused(text), refused(text), {"path": "Workspace.Part"}])
+                self.assertEqual(self.call("set_properties", **part)["source"], "observer")
+                self.game.live = mock.Mock(side_effect=refused(text))
+                with mock.patch.object(mcp_route, "BUSY_SECONDS", 0.3), self.assertRaisesRegex(mcp.ToolError, text):
+                    self.call("set_properties", **part)
+        for error in (refused(self.BUSY, 503), refused("Anchored: expected a boolean")):
+            with self.subTest(error=str(error)), self.assertRaises(mcp.ToolError):
+                self.game.live = mock.Mock(side_effect=error)
+                self.call("set_properties", **part)
+            self.game.live.assert_called_once()
+        self.assertEqual(self.game.window.sent, [])
+
     def test_an_edit_that_the_observer_did_not_finish_is_unknown(self):
         self.game.live.side_effect = refused("Observer queue or operation timed out. Delivery unknown.", 504)
         with self.assertRaises(mcp.ToolError) as raised:

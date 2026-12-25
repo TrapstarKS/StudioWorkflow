@@ -23,6 +23,7 @@ MARK = "StudioWorkflow:"
 OBSERVER, STUDIO, SAVED, EXPORT = "observer", "studio", "saved_version", "last_export"
 # The observer answers a request it could not start with an error too. Any other error is its answer.
 NOT_STARTED = "no operation started"
+NOT_WRITABLE = "has not confirmed a writable session"  # between two heartbeats, for an instant
 STUDIO_TURN_SECONDS = 10  # a read waits this long for another call that uses the same Studio connection
 
 
@@ -156,7 +157,7 @@ def settle_seconds(view):
 # --- reads ---
 
 READ_SECONDS = 10  # a busy Studio gives way to the saved copy after this
-BUSY_SECONDS = 6  # a busy observer gives way after this
+BUSY_SECONDS = 6  # a busy observer gives way after this, or refuses an edit
 BUSY_PAUSE = 0.2
 BATCH_SECONDS = 20  # nothing more of a call with several instances starts after this: clients give up after a minute
 REPLY_CHARS = 50_000  # of those instances in one answer, which is cut a little above it
@@ -525,10 +526,28 @@ UNKNOWN = ("The edit left for Studio and no valid answer came back, so all, part
            "other editor. Delivery unknown.")
 
 
+def never_started(error):
+    """The observer took the request and answered that it did nothing. A 503 is not that answer."""
+    said = str(error).casefold()
+    return (getattr(error.__cause__, "code", None) == 400 and (NOT_STARTED in said or NOT_WRITABLE in said))
+
+
+def to_observer(host, game, place, operation, fields):
+    """One edit. Only one that the observer refused to start, between two heartbeats or beside a save, goes again."""
+    until = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            return host.live_write(game, place, operation, **fields)
+        except host.ToolError as error:
+            if not never_started(error) or time.monotonic() >= until or host.CALLS.gave_up():
+                raise
+        time.sleep(BUSY_PAUSE)
+
+
 def write(host, game, place, operation, fields):
     """The editor is chosen before the edit leaves. From then on it is neither repeated nor sent elsewhere."""
     try:
-        result = host.live_write(game, place, operation, **fields)
+        result = to_observer(host, game, place, operation, fields)
         return {**result, "source": OBSERVER} if isinstance(result, dict) else result
     except host.NotLive as error:  # raised before anything is sent
         if not isinstance(game, host.Game) or operation not in ("set", "create", "delete", "run"):

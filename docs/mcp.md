@@ -234,7 +234,7 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 
 `set_properties`, `create_instance`, `delete_instance` and `live_luau` go once to the editor that has the place: the observer, or the Studio window when there is no observer. `source` names it.
 
-- The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
+- The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one. Only an edit that the observer answers it did not start, between two heartbeats or beside a save, is asked again for up to 6 seconds.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
 - `delivery.status` is the result of an edit through the observer. `sent`: the whole edit left. `partial`: a part did not, and `warnings`, `not_replicated` or `unverified_properties` name it. `failed`: nothing changed. `session_ended`: the session ended during the edit, so what the place kept is unknown. `ok` stays false and `server_confirmed` false after any change, also with `sent`, because Team Create acknowledges no instance change. Read the instance back before relying on it.
 - New script files need no `create_instance`: [`apply` with `create: true`](workflow.md#create-scripts-from-new-files) reads them itself.
