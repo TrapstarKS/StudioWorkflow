@@ -112,6 +112,26 @@ class LiveDataTests(unittest.TestCase):
             mcp.tool_datastore(game, {"action": "set", "store": "Coins", "key": "P1", "confirm": True})
         game.cloud.assert_not_called()
 
+    def test_a_field_that_would_be_ignored_stops_what_asks_for_no_confirmation(self):
+        for name, arguments in (
+                ("luau", {"action": "cloud", "script": "return 1", "read_only": True}),
+                ("cloud_luau", {"script": "return 1", "read_only": True}),
+                ("game_passes", {"action": "update", "id": "5", "displayName": "VIP"}),
+                ("developer_products", {"action": "create", "name": "Gems", "price": 5, "confirm": False}),
+                ("pause_sync", {"place": "main", "pause": False}), ("pause_sync", {"places": "main"}),
+                ("hold", {"path": "A.luau", "action": "rebase", "side": "studio"}), ("checkpoint", {"alias": "main"}),
+                ("connect", {"readonly": True}), ("disconnect", {"alias": "main"}), ("setup", {"place_id": 1, "root": "x"})):
+            game = mock.Mock(spec=mcp.Game)
+            with self.subTest(name=name, arguments=arguments):
+                with self.assertRaisesRegex(mcp.ToolError, "has no field .* Nothing was run"):
+                    mcp.call_tool(game, *mcp.mcp_tools.resolve(name, arguments))
+                self.assertEqual(game.mock_calls, [])
+
+    def test_confirm_true_is_no_reason_to_refuse(self):
+        game = mock.Mock(spec=mcp.Game)
+        mcp.call_tool(game, "cloud_luau", {"script": "return 1", "confirm": True})
+        game.cloud.return_value.run_luau.assert_called_once()
+
 
 class ReplyTests(unittest.TestCase):
     def test_a_call_that_timed_out_was_not_refused(self):
