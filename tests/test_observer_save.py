@@ -27,10 +27,6 @@ TARGET = dict(session=SESSION, epoch=0, place_id=1)
 RECEIPT = dict(state="saved", via="team-create", receipt_confirmed=True, retryable=False, version=17)
 
 
-def fail_with(error):
-    raise error
-
-
 def response(data, *, status=200, **extra):
     raw = data if isinstance(data, bytes) else json.dumps(data).encode()
     headers = {"Content-Length": str(len(raw)), "Content-Type": "application/json", **extra}
@@ -307,10 +303,18 @@ class SaveTests(ObserverCase):
         self.assertEqual(self.save()["state"], "saved")
 
     def test_finish_tells_an_error_before_the_request_from_one_after_it(self):
-        real = mcp.run_cli
-        busy = lambda root, *asked: real(root, *asked) if asked[0] != "studio-save" else fail_with(
-            mcp.index_busy_error("studio-save"))
+        real, reached = mcp.run_cli, ["locating_studio"]  # Studio was asked, and its File menu leaves no receipt to miss
+
+        def busy(root, *asked):
+            if asked[0] != "studio-save":
+                return real(root, *asked)
+            for phase in reached:
+                studio_lifecycle.phase(self.ws, "main", phase)
+            raise mcp.index_busy_error("studio-save")
+
         with patch.object(mcp, "run_cli", side_effect=busy):
+            self.assertEqual(self.finish()["verdict"], "save_unknown")
+            reached.clear()
             result = self.finish()
         self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
         self.assertIn("ask for the same save again", result["next"])
