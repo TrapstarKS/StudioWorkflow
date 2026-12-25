@@ -2350,12 +2350,24 @@ mod observer {
         assert!(matches!(observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves), Ok(None)));
         assert!(rx.try_recv().is_err() && observer.save_ready && observer.api_writable);
         assert!(observer.whole_heartbeat == whole && observer.last_heartbeat > whole);
+        // The version that Team Create confirmed waits for a whole answer: the short one says nothing of the edits.
+        live.session.client.place = 20;
+        live.session.client.save = kiu_net::client::SaveState::Done { kind: kiu_net::client::SaveKind::Save, version: Some(43) };
+        observer.scanned_version = Some(live.session.doc.version);
+        for (key, value) in [("state", json!("live")), ("epoch", json!(0)), ("session", json!(observer.bridge.session()))] {
+            status.set(key, value);
+        }
+        status.set("alias", Value::Null); // The next check of the save refuses this, so passing the wait shows.
+        saves.advance(&mut live.session, &observer, &status, &stop);
+        assert!(rx.try_recv().is_err(), "a short answer is no heartbeat after the receipt");
         // Nor does it end one that waits to be sent after a heartbeat with edits.
         observer.save_ready = false;
         bridge.answers.lock().unwrap().push(("/heartbeat".into(), 0, short.to_string()));
         assert!(matches!(observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves), Ok(None)));
         assert!(rx.try_recv().is_err() && !observer.save_ready);
         observer.save_ready = true;
+        saves.advance(&mut live.session, &observer, &status, &stop);
+        assert!(rx.try_recv().is_err());
         // A pause is told even by a short answer, and still ends the save.
         let mut paused = short;
         paused["outbound_paused"] = json!(true);

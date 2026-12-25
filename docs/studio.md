@@ -138,7 +138,7 @@ The time comes first. If the newest version is from before the request, nothing 
 | --- | --- |
 | `too_soon` | No version yet, and the save can still land for three minutes. |
 | `saved_scripts_differ` | There are versions after the request, but the ones read hold neither the scripts of the request nor those of the place now. |
-| `version_time_uncertain` | The version is so close to the request that the two clocks do not tell which came first. |
+| `version_time_uncertain` | The version is so close to the request that the two clocks do not tell which came first. After a restart of the computer, that is within a minute. |
 | `request_time_unknown` | An older StudioWorkflow recorded the save without its time, and no version is surely newer. |
 | `sync_pending` | The place is not connected, and the scripts recorded with the request are in none of the versions, or were not recorded by an older StudioWorkflow. Connect, wait for a complete inventory and ask again. |
 | `observer_busy` | The observer still waits for Team Create, or is reconnecting. |

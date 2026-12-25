@@ -50,6 +50,7 @@ _RESPONSE_SECONDS = 45  # Observer operation and HTTP limits are 35 s and 41 s f
 _LANDED_SECONDS = 180  # The engine itself waits 120 s for Team Create to answer a save.
 _READ_SECONDS = 240
 _MOST_READ = 3
+_RESTARTED_SECONDS = 60
 _SETTLE_SECONDS = 10
 _RESTART = (" The running observer still refuses to save. Ask again, which repeats the message to it, or disconnect and "
             "connect.")
@@ -574,10 +575,13 @@ def _asked(record):
     clock = studio_lifecycle.clock()
     then = record.get("save_clock", clock)
     moved = clock - then
-    # A clock set since then moves the request by as much. A computer that has been on for less time than it had at
-    # the request restarted, and then this says nothing.
-    if first is not None and abs(moved) > 1 and studio_lifecycle.uptime() >= first - then:
-        first, last = min(first, first + moved), max(last, last + moved)
+    if first is not None and abs(moved) > 1:
+        if studio_lifecycle.uptime() >= first - then:
+            # A clock set since then moves the request by as much.
+            first, last = min(first, first + moved), max(last, last + moved)
+        else:
+            # The computer restarted, which is also when a clock gets corrected and nothing tells by how much.
+            first, last = first - _RESTARTED_SECONDS, last + _RESTARTED_SECONDS
     return first, last
 
 
