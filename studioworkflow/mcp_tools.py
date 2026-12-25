@@ -95,7 +95,8 @@ INSTRUCTIONS = (
     "whose result is unknown: read the target first. Never stop a Play, save, close, connect or publish without the "
     "user's approval of that action, and pass confirm=true only for it. Answers, hints and guides can use older names "
     "(wait_synced, explorer, studio_call): help says which tool and action each one is. The client prefixes these names. "
-    "Do not register the server again or fall back to the CLI.")
+    "Do not register the server again. A StudioWorkflow command named in CLAUDE.md or AGENTS.md comes first. On "
+    "\"session expired\" use the CLI with --root GAME_FOLDER.")
 
 
 def short_list():
