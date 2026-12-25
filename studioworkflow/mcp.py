@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
+from . import binaries, detached, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import studio_lifecycle
@@ -725,24 +725,16 @@ def windows_breakaway_allowed():
 
 
 def spawn(command, log):
+    if command[1:2] != ["build"] or Path(command[0]).stem.lower() != "cargo":
+        return detached.start(command, log=log)
     options = {}
-    building = command[1:2] == ["build"] and Path(command[0]).stem.lower() == "cargo"
-    if building:
-        command = [*command, "-j", "1"]
-        options.update(cwd=REPOSITORY, env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"))
     if os.name == "nt":
         options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW
-        if not building and windows_breakaway_allowed():
-            try:
-                return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
-                                        creationflags=options["creationflags"] | 0x01000000)
-            except OSError as error:
-                # An outer job may still refuse CREATE_BREAKAWAY_FROM_JOB.
-                if getattr(error, "winerror", None) not in (5, 87, 1314):
-                    raise
     else:
         options["start_new_session"] = True
-    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, **options)
+    return subprocess.Popen([*command, "-j", "1"], cwd=REPOSITORY, close_fds=True, stdin=subprocess.DEVNULL,
+                            stdout=log, stderr=log,
+                            env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"), **options)
 
 
 if os.name == "nt":

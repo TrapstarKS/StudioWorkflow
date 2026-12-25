@@ -1,0 +1,165 @@
+"""Only processes of this test: a stand-in for the desktop shell, a caller and a service that sleeps."""
+
+import ctypes
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from studioworkflow import detached, installation, mcp, supervisor
+
+PACKAGE = str(Path(__file__).resolve().parents[1])
+SLEEP = "import time; time.sleep(60)"
+REAL = getattr(sys, "_base_executable", sys.executable)  # python.exe of a venv is one more process
+CALLER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from studioworkflow import detached
+detached._shell_pid = lambda: int(sys.argv[3])
+start = detached._direct if sys.argv[2] == "child" else lambda command, *rest: detached.start(command)
+print(start([sys.argv[4], "-c", sys.argv[5]], -3, None, None).pid, flush=True)
+time.sleep(60)
+"""
+
+
+def parents():
+    """PID -> parent PID of every process, as a client reads them."""
+    if os.name != "nt":
+        lines = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, check=True,
+                               stdin=subprocess.DEVNULL).stdout.splitlines()
+        return dict(map(int, line.split()) for line in lines)
+    snapshot = mcp._kernel32.CreateToolhelp32Snapshot(0x2, 0)
+    entry, found = mcp._ProcessEntry(dwSize=ctypes.sizeof(mcp._ProcessEntry)), {}
+    try:
+        more = mcp._kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            found[entry.th32ProcessID] = entry.th32ParentProcessID
+            more = mcp._kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        mcp._kernel32.CloseHandle(snapshot)
+    return found
+
+
+def below(root):
+    tree, found = parents(), {root}
+    while more := {pid for pid, parent in tree.items() if parent in found and pid not in found}:
+        found |= more
+    return found - {root}
+
+
+class DetachedTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.shell = self.process([REAL, "-c", SLEEP])
+
+    def process(self, command, **options):
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, **options)
+        self.addCleanup(lambda: (child.kill(), child.wait(), child.stdout and child.stdout.close()))
+        return child
+
+    def end(self, pid):
+        if mcp.process_identity(pid) is not None:
+            os.kill(pid, signal.SIGTERM)
+
+    def gone(self, pid):
+        deadline = time.monotonic() + 10
+        while mcp.process_identity(pid) is not None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return mcp.process_identity(pid) is None
+
+    def caller(self, kind, **options):
+        caller = self.process([REAL, "-c", CALLER, PACKAGE, kind, str(self.shell.pid), REAL, SLEEP],
+                              stdout=subprocess.PIPE, **options)
+        pid = int(caller.stdout.readline())
+        self.addCleanup(self.end, pid)
+        return caller, pid
+
+    def test_the_tree_of_the_caller_never_reaches_a_service(self):
+        caller, child = self.caller("child")
+        self.assertIn(child, below(caller.pid))
+        caller, service = self.caller("service")
+        self.assertNotIn(service, below(caller.pid))
+        self.assertEqual(parents()[service], self.shell.pid if os.name == "nt" else parents()[service])
+
+    @unittest.skipUnless(os.name == "nt", "taskkill")
+    def test_a_client_that_kills_its_whole_tree_leaves_the_service(self):
+        for kind, survives in (("child", False), ("service", True)):
+            with self.subTest(kind=kind):
+                caller, pid = self.caller(kind)
+                subprocess.run(["taskkill", "/PID", str(caller.pid), "/T", "/F"], check=True, timeout=30,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                caller.wait(10)
+                self.assertEqual(mcp.process_identity(pid) is not None if survives else not self.gone(pid), survives)
+
+    @unittest.skipUnless(os.name == "nt", "Job objects")
+    def test_a_job_that_closes_with_the_client_leaves_the_service(self):
+        from studioworkflow import play_process
+        for kind, survives in (("child", False), ("service", True)):
+            with self.subTest(kind=kind):
+                gate = self.folder / kind
+                wait = f"import os,time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.01)\n"
+                caller = self.process([REAL, "-c", wait + CALLER, PACKAGE, kind, str(self.shell.pid), REAL, SLEEP],
+                                      stdout=subprocess.PIPE)
+                end_job = play_process._windows_job(caller)
+                gate.touch()
+                pid = int(caller.stdout.readline())
+                self.addCleanup(self.end, pid)
+                end_job()
+                caller.wait(10)
+                self.assertEqual(mcp.process_identity(pid) is not None if survives else not self.gone(pid), survives)
+
+    def test_a_service_gets_its_output_folder_environment_and_exit_code(self):
+        code = ("import os,sys\nprint(os.getcwd(), os.environ['PLACE'], sys.stdin.read() == '', flush=True)\n"
+                "print('problem', file=sys.stderr, flush=True)\nsys.exit(4)")
+        path = self.folder / "service.log"
+        with patch.object(detached, "_shell_pid", return_value=self.shell.pid, create=True), path.open("ab") as log:
+            service = detached.start([REAL, "-c", code], log=log, cwd=self.folder,
+                                     env=dict(os.environ, PLACE="a=b \u00e9", PYTHONIOENCODING="utf-8"))
+        deadline = time.monotonic() + 10
+        while service.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(service.returncode, 4 if os.name == "nt" else detached.UNKNOWN)
+        self.assertEqual(path.read_text(encoding="utf-8").split("\n")[:2],
+                         [f"{self.folder} a=b \u00e9 True", "problem"])
+
+    def test_a_program_that_is_missing_raises(self):
+        with patch.object(detached, "_shell_pid", return_value=self.shell.pid, create=True), \
+                self.assertRaises(FileNotFoundError):
+            detached.start([str(self.folder / "missing")])
+
+    @unittest.skipUnless(os.name == "nt", "Windows tokens")
+    def test_without_a_shell_of_the_same_rights_the_service_starts_as_before(self):
+        mine = detached._rights(detached._kernel32.GetCurrentProcess())
+        self.assertEqual([len(part) for part in mine], [8, 4])
+        for name, changes in (("no shell", dict(_shell_pid=lambda: 0)),
+                              ("other rights", dict(_shell_pid=lambda: self.shell.pid,
+                                                    _rights=iter([mine, (mine[0], b"\0\x30\0\0")]).__next__)),
+                              ("restricted", dict(_shell_pid=lambda: self.shell.pid, _rights=lambda process: None))):
+            if "_rights" in changes and name == "other rights":
+                step = changes["_rights"]
+                changes["_rights"] = lambda process: step()
+            with self.subTest(name), patch.multiple(detached, **changes), \
+                    patch.object(detached, "_direct", return_value="child") as direct, \
+                    patch.object(detached._kernel32, "CreateProcessW", side_effect=AssertionError):
+                self.assertEqual(detached.start(["service"]), "child")
+                direct.assert_called_once_with(["service"], subprocess.DEVNULL, None, None)
+
+    def test_every_service_starts_here(self):
+        with patch.object(detached, "start", return_value="service") as start, \
+                patch.object(subprocess, "Popen", side_effect=AssertionError):
+            self.assertEqual(mcp.spawn(["observer", "--root", "x"], None), "service")
+            workspace = type("Workspace", (), {"root": self.folder})
+            self.assertEqual(installation._start_direct(workspace), "service")
+            with patch("studioworkflow.binaries.core_binary", return_value=(REAL, "prebuilt")):
+                self.assertEqual(supervisor._spawn_daemon(self.folder), "service")
+        self.assertEqual(start.call_args_list[1].kwargs["cwd"], self.folder)
+        self.assertEqual(start.call_count, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
