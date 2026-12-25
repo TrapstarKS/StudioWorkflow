@@ -24,7 +24,7 @@ import json as _json
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
-from . import (bridge_ports, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
+from . import (bridge_ports, detached, edit_owner, mac_process, mac_windows, observer_save, packages, publication,
                studio_lifecycle, studio_session)
 from .bridge import Workspace, atomic_write, closed_marker as _closed_marker, is_link, lock_file
 from .packages import APIKeyError, CloudError
@@ -583,10 +583,11 @@ def launch_minimized(url):
         import winreg
         command = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, r"roblox-studio\shell\open\command")
         executable = command.split('"')[1] if command.startswith('"') else command.split()[0]
-        info = subprocess.STARTUPINFO()
-        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        info.wShowWindow = 7
-        subprocess.Popen([executable, url], startupinfo=info)
+        if not detached.open_window([executable, url], 7):
+            info = subprocess.STARTUPINFO()
+            info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            info.wShowWindow = 7
+            subprocess.Popen([executable, url], startupinfo=info)
     except (OSError, IndexError):
         os.startfile(url)
 

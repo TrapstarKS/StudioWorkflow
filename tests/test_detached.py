@@ -8,10 +8,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from studioworkflow import detached, installation, mcp, supervisor
+from studioworkflow import detached, installation, mcp, studio, supervisor
 
 PACKAGE = str(Path(__file__).resolve().parents[1])
 SLEEP = "import time; time.sleep(60)"
@@ -149,6 +150,39 @@ class DetachedTest(unittest.TestCase):
         self.assertEqual((service.poll(), service.returncode), (detached.UNKNOWN,) * 2)
         with self.assertRaises(FileNotFoundError):
             detached._below_init([str(self.folder / "missing")], subprocess.DEVNULL, None, None)
+
+    @unittest.skipUnless(os.name == "nt", "Windows windows")
+    def test_a_window_the_user_works_in_outlives_the_session_that_opened_it(self):
+        quiet = Path(REAL).with_name("pythonw.exe")  # no console on the screen of whoever runs this
+        if not quiet.is_file():
+            self.skipTest("pythonw.exe is not installed")
+        path = self.folder / "window.txt"
+        code = ("import os,sys,subprocess,ctypes,time\n"
+                f"sys.path.insert(0, {PACKAGE!r})\n"
+                "from studioworkflow.detached import _StartupInfo\n"
+                "info = _StartupInfo(); ctypes.windll.kernel32.GetStartupInfoW(ctypes.byref(info))\n"
+                f"with open({str(path)!r}, 'w') as file:\n"
+                "    print(os.getpid(), os.getppid(), info.flags & 1, info.show, file=file)\n"
+                "time.sleep(60)")
+        with patch.object(detached, "_shell_pid", return_value=self.shell.pid):
+            self.assertTrue(detached.open_window([str(quiet), "-c", code], 7))
+        deadline = time.monotonic() + 20
+        while not (path.exists() and path.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        pid, *found = map(int, path.read_text().split())
+        self.addCleanup(self.end, pid)
+        self.assertEqual(found, [self.shell.pid, 1, 7])
+
+    def test_studio_opens_as_a_window_of_the_user_or_as_before(self):
+        registry = SimpleNamespace(HKEY_CLASSES_ROOT=0, QueryValue=lambda root, key: '"C:\\Studio.exe" %1')
+        for opened in (True, False):
+            with self.subTest(opened=opened), patch.dict(sys.modules, winreg=registry), \
+                    patch.object(detached, "open_window", return_value=opened) as window, \
+                    patch.object(studio, "subprocess", Mock(STARTF_USESHOWWINDOW=1)) as processes:
+                processes.STARTUPINFO.return_value.dwFlags = 0
+                studio.launch_minimized("roblox-studio:1")
+                window.assert_called_once_with(["C:\\Studio.exe", "roblox-studio:1"], 7)
+                self.assertEqual(processes.Popen.call_count, not opened)
 
     def test_a_program_that_is_missing_raises(self):
         with patch.object(detached, "_shell_pid", return_value=self.shell.pid, create=True), \

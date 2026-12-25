@@ -27,6 +27,12 @@ def start(command, *, log=subprocess.DEVNULL, cwd=None, env=None):
     return _direct(command, log, cwd, env) if OUTSIDE else _below_init(command, log, cwd, env)
 
 
+def open_window(command, show):
+    """Windows. Whether it started a program of the user, such as Studio, that must outlive the session that opened
+    it. `show` is the first ShowWindow command."""
+    return _below_shell(command, None, None, None, show) is not None
+
+
 def _direct(command, log, cwd, env):
     options = dict(stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, cwd=cwd, env=env)
     if os.name != "nt":
@@ -154,8 +160,9 @@ if os.name == "nt":
         finally:
             _kernel32.CloseHandle(token)
 
-    def _below_shell(command, log, cwd, env):
-        """None, with nothing started, when there is no shell here or the service would run with other rights."""
+    def _below_shell(command, log, cwd, env, show=None):
+        """None, with nothing started, when there is no shell here or the service would run with other rights.
+        With `show` it is a window, not a service: it gets no log and its own console, if it uses one."""
         pid = _shell_pid()
         shell = pid and _kernel32.OpenProcess(0x10C0, False, pid)  # QUERY_LIMITED | CREATE_PROCESS | DUP_HANDLE
         if not shell:
@@ -175,30 +182,33 @@ if os.name == "nt":
                 lent.append(copy.value)
                 return copy.value
 
-            with open(os.devnull, "r+b", buffering=0) as null:
-                entry = lend(null)
-                output = lend(null if log in (None, subprocess.DEVNULL) else log)
+            startup, given = _StartupInfo(cb=ctypes.sizeof(_StartupInfo), flags=1, show=show or 0), []
+            flags = 0x80000 | 0x400  # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+            if show is None:
+                with open(os.devnull, "r+b", buffering=0) as null:
+                    startup.stdin = lend(null)
+                    startup.stdout = startup.stderr = lend(null if log in (None, subprocess.DEVNULL) else log)
+                startup.flags = 0x100  # STARTF_USESTDHANDLES
+                flags |= subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                given.append((0x20002, (wintypes.HANDLE * 2)(*lent)))  # HANDLE_LIST
             size = ctypes.c_size_t()
             _kernel32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
             buffer = ctypes.create_string_buffer(size.value)
             if not _kernel32.InitializeProcThreadAttributeList(buffer, 2, 0, ctypes.byref(size)):
                 return None
             attributes = buffer
-            parent, handles = wintypes.HANDLE(shell), (wintypes.HANDLE * 2)(*lent)
-            for key, value in ((0x20000, parent), (0x20002, handles)):  # PARENT_PROCESS, HANDLE_LIST
+            given.append((0x20000, wintypes.HANDLE(shell)))  # PARENT_PROCESS
+            for key, value in given:
                 if not _kernel32.UpdateProcThreadAttribute(attributes, 0, key, ctypes.byref(value),
                                                            ctypes.sizeof(value), None, None):
                     return None
-            startup = _StartupInfo(cb=ctypes.sizeof(_StartupInfo), flags=0x100, stdin=entry, stdout=output,
-                                   stderr=output, attributes=ctypes.cast(attributes, ctypes.c_void_p))
+            startup.attributes = ctypes.cast(attributes, ctypes.c_void_p)
             block = ctypes.create_unicode_buffer("".join(
                 f"{name}={value}\0" for name, value in sorted((os.environ if env is None else env).items(),
                                                               key=lambda item: item[0].upper())) + "\0")
-            # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x80000 | 0x400
             made = _ProcessInformation()
             if not _kernel32.CreateProcessW(None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)),
-                                            None, None, True, flags, block, str(cwd or os.getcwd()),
+                                            None, None, show is None, flags, block, str(cwd or os.getcwd()),
                                             ctypes.byref(startup), ctypes.byref(made)):
                 return None
             _kernel32.CloseHandle(made.thread)
