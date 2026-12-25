@@ -39,6 +39,7 @@ SHOWN = ("The place was seen holding this text, but the bridge could not confirm
 PART = ("The editor made it, but says that a part of it did not reach Team Create, so nothing else left. Read its "
         "warnings, look for it with get_instance and do not create it again.")
 CHANGED = "The file changed again after this text left. wait_synced says what it needs."
+ENDINGS = "The place keeps this text with other line endings, and the file now holds the same."
 NEWER = "The text changed again after this one left. The file and the place hold the same newer text."
 NOTE = ("confirmed means that the editor was seen holding the text of the file. Team Create acknowledges no new "
         "instance, so whether a saved version holds it is another question (studio action=saved). Call wait_synced "
@@ -208,7 +209,7 @@ def outcome(error, host):
         return "unknown"
     if text.endswith("Nothing was changed."):
         return "refused"
-    said = edit_owner.WAIT, mcp_route.NOT_SENT, "No edit sent", "Request not queued"
+    said = mcp_route.NOT_SENT, "No edit sent", "Request not queued"
     if isinstance(error, host.NotLive) or any(words in text for words in said):
         return "unsent"
     return "unsent" if cause is not None and host.never_sent(cause) else "unknown"
@@ -248,7 +249,7 @@ class Batch:
                 raise Stop("The call was cancelled.")
             if view.state not in ("refreshing", "recovering", "unverified") or time.monotonic() >= until:
                 raise Stop(f"{mcp_route.IN_PLAY}." if view.state == "play" else
-                           CLOSED if view.vacant or view.state == "offline" else edit_owner.WAIT)
+                           CLOSED if view.vacant or view.state == "offline" else str(edit_owner.refusal(view)))
             self.host.pause(delays, until)
 
     def ask(self, request):
@@ -463,7 +464,8 @@ class Batch:
                         self.bind(script)
                     if again or item["confirmed"]:
                         rows[path] = {"path": path, "state": "created", "confirmed": True, "sha256": seen[path],
-                                      **({"note": CHANGED if same else NEWER} if again else {})}
+                                      **({"note": CHANGED if same else ENDINGS if self.same_code(path) else NEWER}
+                                         if again else {})}
             waiting = [path for path in waiting if path not in rows]
             until = settled if waiting and all(seen.get(path) not in (None, self.sent[path].sha256)
                                                for path in waiting) else self.deadline
@@ -486,11 +488,15 @@ class Batch:
                 rows[path] = {"path": path, "state": "created", "confirmed": False, "reason": reason}
         return {path: {**row, **self.details.get(path, {})} for path, row in rows.items()}
 
-    def differs(self, path):
+    def same_code(self, path):
+        """Whether the place holds the text that was sent, with other line endings."""
         record = None
         with contextlib.suppress(sqlite3.OperationalError), self.ws.connect() as db:
             record = db.execute("SELECT source FROM scripts WHERE place=? AND path=?", (self.place, path)).fetchone()
-        if record and self.sent[path].source.replace("\r\n", "\n") == record["source"].replace("\r\n", "\n"):
+        return bool(record) and bridge.same_but_line_endings(self.sent[path].source, record["source"])
+
+    def differs(self, path):
+        if self.same_code(path):
             return ("The place holds this text with other line endings. "
                     f'hold action=rebase path="{path}" with keep=studio or keep=local settles the file.')
         return "The place holds another text than the one sent. wait_synced with this path says what the file needs."

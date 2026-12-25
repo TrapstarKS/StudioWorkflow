@@ -244,14 +244,25 @@ class Creation(NewScriptCase):
         checked = self.ws.verify("main")
         self.assertEqual((checked["in_sync"], checked["differing"]), (True, []))
 
-    def test_a_place_that_changes_the_line_endings_is_not_called_equal(self):
+    def test_a_place_that_changes_the_line_endings_is_told_and_later_saves_are_sent(self):
         self.place.stored = lambda source: source.replace("\r\n", "\n")
         self.place.fault = self.after_create()
-        with mock.patch.object(new_scripts, "SETTLE_SECONDS", 0):
-            answer = self.apply(self.save(MAIN, "print(1)\r\n"))
-        self.assertIs(answer["ok"], False)
-        self.assertEqual((answer["files"][0]["state"], answer["files"][0]["confirmed"]), ("created", False))
-        self.assertIn("other line endings", self.reason(answer, MAIN))
+        answer = self.apply(self.save(MAIN, "print(1)\r\n"))
+        self.assertEqual(answer["files"][0], {"path": MAIN, "state": "created", "confirmed": True,
+                                              "sha256": digest("print(1)\n"), "note": new_scripts.ENDINGS})
+        self.assertEqual(self.base(MAIN), "print(1)\n")
+        self.save(MAIN, "print(2)\n")
+        self.assertEqual(self.ws.queue_apply("main", MAIN)["state"], "queued")
+
+    def test_a_place_no_editor_can_write_says_the_reason_and_creates_nothing(self):
+        path = self.save(MAIN)
+        view = edit_owner.View("unverified")
+        with mock.patch.object(new_scripts, "READY_SECONDS", 0), \
+                mock.patch.object(new_scripts.edit_owner, "read", return_value=view), \
+                self.assertRaises((mcp.ToolError, ValueError)) as refused:
+            self.apply(path)
+        self.assertIn(str(edit_owner.refusal(view)), str(refused.exception))
+        self.assertIn("No script was created.", str(refused.exception))
 
     def test_a_save_during_the_call_becomes_an_edit_of_the_new_script(self):
         self.save(MAIN, "print(1)\n")
