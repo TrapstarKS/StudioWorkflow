@@ -2,6 +2,8 @@
 one save whose version is compared by hash. It reads and saves through the tools that already do each part."""
 
 import copy
+import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import time
@@ -13,6 +15,7 @@ LISTED = 20
 SAVE_MARGIN = 5  # seconds that keep the verdict of a sync that did not end inside the call that asked for a save
 SAVED_PATHS = 32  # files that one read of a saved version compares
 IN_PLACE = ("in_sync", "applied")
+EARLIER = "previous_save_unconfirmed"  # the code of a save that an older one without an answer holds back
 AGAIN = "The sync goes on by itself. Call finish again with the same paths."
 NEXT = {
     "pending": AGAIN,
@@ -67,6 +70,14 @@ def phase(name):
         progress({"phase": name})
 
 
+def stamps(core, files, paths):
+    """What tells an edit made during the check. None for paths is every script file of the place."""
+    if paths is None:
+        found = (Path(folder, name) for folder, _, names in os.walk(files) for name in names if name.endswith(".luau"))
+        return {file: core.file_stamp(file) for file in found}
+    return {path: core.file_stamp(core.place_file(files, path)) for path in paths}
+
+
 def in_place(core, game, place, paths, deadline, offline_wait):
     """Whether these files compile and the place holds their text. Without paths, the whole place."""
     phase("checking_files")
@@ -76,10 +87,10 @@ def in_place(core, game, place, paths, deadline, offline_wait):
         if listed is None:
             raise core.ToolError(core.UNDATED_NOTE)
         paths = sorted(listed)
-    files = core.place_files(game, place)
-    before = {path: core.file_stamp(core.place_file(files, path)) for path in paths}
-    present = [path for path in paths if before[path]]
-    syntax = compiled(core, game, place, [] if whole else present) if whole or present else {}
+    files, watched = core.place_files(game, place), None if whole else paths
+    before = stamps(core, files, watched)
+    present = [] if whole else [path for path in paths if before[path]]
+    syntax = compiled(core, game, place, present) if whole or present else {}
     if syntax.get("ok") is False:
         return {**base, "verdict": "syntax_error", "errors": syntax.get("errors"),
                 "next": "Fix these lines and call finish again. A saved file is sent as it is, so the place can already "
@@ -95,16 +106,18 @@ def in_place(core, game, place, paths, deadline, offline_wait):
                 if row["state"] not in IN_PLACE or row.get("local_matches_place") is False]
         if left:
             return {**base, **unchecked, **undelivered(left, len(rows), answer)}
-        if before != {path: core.file_stamp(core.place_file(files, path)) for path in paths}:
-            return {**base, "verdict": "pending", "next": CHANGED}
     if whole:
         phase("comparing_place")
         compared = game.cli("verify", "--place", place, "--limit", LISTED)
+    if before != stamps(core, files, watched):
+        return {**base, "verdict": "pending", "next": CHANGED}
+    if whole:
         if compared.get("in_sync") is not True or (compared.get("inventory") or {}).get("state") != "current":
             return {**base, **unchecked, **different(compared)}
     return {"ok": True, "verdict": "in_place", "place": place, "checked": compared["matching"] if whole else len(paths),
             **unchecked, "delivered": paths,
-            "next": "Nothing else to check: the place holds these files. No saved version was compared."}
+            "next": ("The place holds these files, but nothing compiled them: syntax_note says why." if unchecked else
+                     "Nothing else to check: the place holds these files. No saved version was compared.")}
 
 
 def compiled(core, game, place, paths):
@@ -145,6 +158,7 @@ def receipt_confirmed(receipt, place):
         return observer_save.confirmed(receipt, place)
     return (receipt.get("via") == "studio-mcp" and receipt.get("state") in ("saved", "nothing_new")
             and receipt.get("proof") != CLOUD_VERSION_PROOF and receipt.get("receipt_confirmed", True) is True
+            and (receipt["state"] == "nothing_new" or type(receipt.get("version")) is int)
             and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
 
 
@@ -170,6 +184,8 @@ def save(core, game, a, place, paths, report):
     version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
     report = {**report, "save": state, "receipt_confirmed": confirmed, "instance_edits_verified": False,
               **{key: receipt[key] for key in ("code", "error", "instance_edits_from_this_server") if receipt.get(key)}}
+    if receipt.get("code") == EARLIER:
+        return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": COMPARE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
         return {**report, "ok": False, "verdict": "not_saved",
                 "next": receipt.get("next") or receipt.get("action") or receipt.get("note") or "status says what to do."}
@@ -199,8 +215,9 @@ def saved_content(core, game, place, paths, version, confirmed):
         return {"ok": False, "verdict": "saved_differs" if confirmed else "save_unknown", "version": version,
                 "saved_content": "differs", "files": missing[:LISTED],
                 "next": NEVER_AGAIN + "This version is not shown to hold these files: check changes, then studio action=saved."}
+    proof = {"ok": True, "version": version, "saved_content": "sha256", "saved_files": len(rows)}
     if not confirmed:
-        return {"ok": True, "verdict": "content_saved", "version": version, "saved_content": "sha256",
+        return {**proof, "verdict": "content_saved",
                 "next": NEVER_AGAIN + "This version holds the files. Who saved it and any instance edit are not proven."}
-    return {"ok": True, "verdict": "saved", "version": version, "saved_content": "sha256",
-            "next": "Nothing else to call: this saved version holds the files. It was not published."}
+    return {**proof, "verdict": "saved",
+            "next": "Nothing else to call: this saved version holds the files that were compared. It was not published."}

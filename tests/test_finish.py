@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-from studioworkflow import bridge, finish, mcp, mcp_jobs, mcp_lanes, mcp_transport, studio_lifecycle, syntax
+from studioworkflow import bridge, finish, mcp, mcp_jobs, mcp_lanes, mcp_transport, observer_save, studio_lifecycle, syntax
 
 import test_bridge_live as live
 from test_mcp_integrity import CURRENT, OFFLINE, STALE, Place, SyncCase, edited
@@ -79,6 +79,7 @@ class InPlaceTests(FinishCase):
         result = self.finish(self.desk(syntax=RuntimeError("luau_check is not built")))
         self.assertEqual((result["ok"], result["syntax"], result["syntax_note"]),
                          (True, "not_checked", "luau_check is not built"))
+        self.assertIn("nothing compiled them", result["next"])
 
     def test_an_edit_on_its_way_is_pending_and_names_only_the_files_left(self):
         game = self.desk({"changes": [edited("A.luau", "modified")]})
@@ -119,6 +120,19 @@ class InPlaceTests(FinishCase):
         self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
         self.assertIn("changed while", result["next"])
 
+    def test_without_paths_an_edit_of_any_file_during_the_check_is_not_reported(self):
+        game = self.desk()
+        original = game.cli
+
+        def later(command, *arguments):
+            if command == "verify":  # sent and confirmed meanwhile, but this text was never compiled
+                self.write("B.luau", "return return\n")
+            return original(command, *arguments)
+
+        with mock.patch.object(game, "cli", side_effect=later):
+            result = self.finish(game, paths=None, save=True, confirm=True)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "pending", "not_asked"))
+
     def test_without_paths_the_whole_place_is_compiled_and_compared(self):
         game = self.desk()
         result = self.finish(game, paths=None)
@@ -151,6 +165,7 @@ class SaveTests(FinishCase):
         result = self.save(game, notes="Checkpoint")
         self.assertEqual((result["ok"], result["verdict"], result["version"], result["receipt_confirmed"], result["saved_content"]),
                          (True, "saved", 12, True, "sha256"))
+        self.assertEqual(result["saved_files"], 2)
         self.assertIn("--notes", game.asked)
         self.assertEqual([name for name in game.commands if name.startswith("studio")], ["studio-save", "studio-saved"])
 
@@ -165,6 +180,18 @@ class SaveTests(FinishCase):
                 self.assertTrue(result["next"].startswith("Do not save again."))
                 self.assertIsNot(result.get("receipt_confirmed"), True)
                 self.assertEqual(game.commands.count("studio-save"), 1)
+
+    def test_a_receipt_that_names_no_version_confirms_no_save(self):
+        result = self.save(self.desk(receipt={key: value for key, value in SAVED.items() if key != "version"}))
+        self.assertEqual((result["verdict"], result["receipt_confirmed"]), ("content_saved", False))
+        self.assertEqual(self.save(self.desk(receipt={**SAVED, "state": "nothing_new", "version": None}))["verdict"], "saved")
+
+    def test_a_save_held_back_by_an_older_one_without_an_answer_is_unknown(self):
+        game = self.desk(receipt=observer_save.previous_unconfirmed("lobby"))
+        result = self.save(game)
+        self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "save_unknown", "not_asked"))
+        self.assertTrue(result["next"].startswith("Do not save again."))
+        self.assertNotIn("studio-saved", game.commands)
 
     def test_a_save_that_was_not_made_is_said(self):
         for receipt in ({"place": "lobby", "via": "autosave", "state": "waiting_for_autosave"},
