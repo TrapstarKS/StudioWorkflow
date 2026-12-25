@@ -115,8 +115,9 @@ def newer_server(game):
     version, _ = other_copy(game) or (None, None)
     if version is None or version == __version__ or _newer(version):
         return None
-    return (f"The bridge now runs {__version__} and this game was set up with {version}. When authorized and outside Play "
-            f"call {_update(game)}: it brings the Studio plugin along.")
+    # Not which one the bridge runs: a login supervisor of the older copy restarts its own.
+    return (f"This game was set up with {version} and this server is {__version__}. When authorized and outside Play call "
+            f"{_update(game)}: it brings the bridge and the Studio plugin to this version.")
 
 
 def release_warnings(game, health):
@@ -133,9 +134,11 @@ def release_warnings(game, health):
                 f"would take the game back to {__version__}. {_use(python)}"]
     warnings = []
     if health is not None and code.get("fingerprint") != code_fingerprint():
-        warnings.append(f"The sync bridge runs {code.get('version') or 'other code'} "
-                        f"({code.get('module_directory', 'an older copy')}) and this MCP server is {__version__}. When "
-                        f"authorized call {_update(game)}: it restarts the bridge on {__version__}")
+        there = code.get("version")
+        same = "Same number, other code: ask the user which copy should stay. " if there == __version__ else ""
+        warnings.append(f"The sync bridge runs {there or 'other code'} ({code.get('module_directory', 'an older copy')}) and "
+                        f"this MCP server is {__version__}. {same}When authorized call {_update(game)}: it restarts the "
+                        "bridge on this copy")
     try:
         plugin = installation.plugin_state(game.root)
     except (OSError, ValueError, KeyError):

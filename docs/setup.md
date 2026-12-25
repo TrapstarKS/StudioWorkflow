@@ -318,7 +318,7 @@ A computer can hold several copies of StudioWorkflow: the one that set a game up
 | What differs | What happens |
 | --- | --- |
 | The bridge or the Studio plugin is older than the MCP server | The warning gives `update` and its command line, with this server's Python. Run it when authorized and outside Play. |
-| The game was set up by an older copy and its bridge is stopped | The server starts the bridge with its own version. The answer carries `versions` with the same `update` step. |
+| The game was set up by an older copy and its bridge is stopped | The server starts the bridge, with its own version unless a login supervisor of that copy still runs. The answer carries `versions` with the same `update` step. |
 | The game was set up by a newer copy, or its bridge is newer | An older server never starts that bridge: the call fails with `server_older`. Do not call `update` from there, it would take the game back. Run `claude-plugin --install` with the newer copy's Python, or make that Python the connector's command, and restart the session. |
 
 The copy that set a game up is the `module_directory` of `.studio-workflow/installation.json`. A copy that is no longer on the disk is not compared.

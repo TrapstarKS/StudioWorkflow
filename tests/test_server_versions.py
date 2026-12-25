@@ -111,6 +111,11 @@ class ServerVersionTests(unittest.TestCase):
         self.assertIn("outside Play", warning)
         self.assertNotIn("warnings", self.health(HERE))
 
+    def test_the_same_number_with_other_code_leaves_the_choice_to_the_user(self):
+        warning, = self.health({**HERE, "fingerprint": "other", "module_directory": "D:/patched"})["warnings"]
+        self.assertIn("Same number, other code: ask the user which copy should stay", warning)
+        self.assertIn("D:/patched", warning)
+
     def test_an_older_server_is_told_not_to_call_update(self):
         self.set_up_by(NEWER)
         for code in (HERE, {"version": NEWER, "fingerprint": "new", "module_directory": "D:/new", "python": "D:/new/python"}):
