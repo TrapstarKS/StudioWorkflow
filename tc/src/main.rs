@@ -43,6 +43,7 @@ struct Options {
     take_over: bool,
     read_saved: bool,
     version: Option<u64>,
+    back_to: Option<String>,
     universe: Option<u64>,
 }
 
@@ -53,6 +54,7 @@ fn options() -> Result<Options, String> {
     let mut take_over = false;
     let mut read_saved = false;
     let mut version = None;
+    let mut back_to = None;
     let mut universe = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -64,6 +66,7 @@ fn options() -> Result<Options, String> {
             "--take-over" => take_over = true,
             "--read-saved" => read_saved = true,
             "--version" => version = Some(args.next().and_then(|v| v.parse().ok()).ok_or(USAGE)?),
+            "--back-to" => back_to = Some(args.next().ok_or(USAGE)?),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -75,11 +78,12 @@ fn options() -> Result<Options, String> {
         take_over,
         read_saved,
         version,
+        back_to,
         universe,
     })
 }
 
-const USAGE: &str = "usage: studioworkflow-tc --root GAME_FOLDER --place ALIAS [--read-saved [--version N] | --read-only] [--take-over] [--universe ID]";
+const USAGE: &str = "usage: studioworkflow-tc --root GAME_FOLDER --place ALIAS [--read-saved [--version N | --back-to TIME] | --read-only] [--take-over] [--universe ID]";
 
 struct Workspace {
     port: u16,
@@ -813,7 +817,7 @@ impl Observer {
         self.api_writable = self.initialized && api_write_ready(&response)
             && response["epoch"].as_u64() == Some(bridge.epoch()) && response["operations"].is_array();
         self.save_ready = self.api_writable && if whole { save::clean_heartbeat(&response, bridge.epoch()) } else { self.save_ready };
-        if !self.save_ready {
+        if !self.api_writable || whole && !self.save_ready {
             // The bridge already delivered this batch. End the save before handling it normally.
             saves.interrupt("sync_pending");
         }
@@ -1109,7 +1113,7 @@ fn main() {
     };
     if options.read_saved {
         // A running observer keeps the lock below, and this only reads.
-        std::process::exit(saved::report(workspace.place_id, options.version));
+        std::process::exit(saved::report(workspace.place_id, options.version, options.back_to.as_deref()));
     }
     let path = workspace.state.join(format!("tc-{}.observer.lock", options.alias));
     let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path) else {

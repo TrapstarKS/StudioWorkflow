@@ -527,9 +527,12 @@ class OwnerTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.refused(spawn)
             (self.ws.state / name).unlink()
-        with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True}):
-            self.refused(spawn)
-        self.connect(rebuild=False, timeout=0)
+        for record in ({}, {"receipt_via": "studio-mcp"}):
+            with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True, **record}):
+                self.refused(spawn)
+        # Joining saves nothing, and settling a Team Create save can need the inventory of a joined place.
+        with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True, "receipt_via": "team-create"}):
+            self.connect(rebuild=False, timeout=0)
         spawn.assert_called_once()
 
     def test_an_observer_that_died_must_be_the_indexed_session(self):
