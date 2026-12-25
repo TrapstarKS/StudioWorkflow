@@ -829,10 +829,10 @@ impl Observer {
             return Ok(None);
         }
         for operation in response.get("operations").and_then(Value::as_array).cloned().unwrap_or_default() {
-            self.call.more = true;
             if let Some(end) = self.apply(session, operation, status, stop, reads)? {
                 return Ok(Some(end));
             }
+            self.call.more = true;
         }
         Ok(None)
     }
