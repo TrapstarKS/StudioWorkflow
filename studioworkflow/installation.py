@@ -1157,20 +1157,9 @@ def _stop_supervisor(workspace, timeout=50):
 
 
 def _start_direct(workspace):
-    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
-    command = [sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"]
-    options = dict(cwd=workspace.root, env=module_environment(), stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
-                   close_fds=True)
-    if os.name == "nt":
-        from .mcp import windows_breakaway_allowed
-        if windows_breakaway_allowed():
-            try:
-                return subprocess.Popen(command, creationflags=flags | 0x01000000, **options)
-            except OSError as error:
-                if getattr(error, "winerror", None) not in (5, 87, 1314):
-                    raise
-    return subprocess.Popen(command, creationflags=flags, **options)
+    from . import detached
+    return detached.start([sys.executable, "-m", "studioworkflow", "--root", str(workspace.root), "run"],
+                          cwd=workspace.root, env=module_environment())
 
 
 def _restart_error(phase, error):

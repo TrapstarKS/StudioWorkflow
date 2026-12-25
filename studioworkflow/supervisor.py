@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-from . import __version__
+from . import __version__, detached
 from .bridge import FAILURE_PHASES, atomic_write, index_busy, is_link, lock_file
 from .bridge_ports import bind_failure
 from .installation import module_environment
@@ -318,6 +318,19 @@ def _heartbeat(workspace, state, reason):
         pass
 
 
+def _log_lost(workspace, log):
+    """The caller owns the supervisor lock, so whoever still says that it runs has ended without a goodbye."""
+    try:
+        with (workspace.state / "supervisor.heartbeat").open("rb") as stream:
+            record = json.loads(stream.read(4097))
+        if record["state"] == "running" and type(record["pid"]) is int and record["pid"] != os.getpid():
+            seen, found = (datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                           for at in (record["at"], datetime.now(timezone.utc).timestamp()))
+            log.write(f"{found} Supervisor pid={record['pid']} ended without a goodbye. Last seen {seen}.\n")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        pass
+
+
 def _run_python(workspace, *, stopped=None):
     workspace.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     stop_path = workspace.state / "supervisor.stop"
@@ -343,6 +356,7 @@ def _run_python(workspace, *, stopped=None):
                 return False
             installation_id = workspace.config["installation_id"]
             owned = True
+            _log_lost(workspace, supervisor_log)
             marker = _matching_stop(stop_path, installation_id)
             if marker is not None:
                 if _runtime_path(workspace).exists():
@@ -462,6 +476,7 @@ def end_with_supervisor():
     parent = os.environ.pop(SUPERVISOR_PID, "")
     if os.name == "nt" or not parent.isdigit():
         return
+    detached.OUTSIDE = True
 
     def watch():
         while os.getppid() == int(parent):
@@ -620,19 +635,7 @@ def _spawn_daemon(folder):
     package = _package_root()
     command = [str(executable), "daemon", "--root", str(folder), "--python", sys.executable,
                "--package", str(package)]
-    options = dict(cwd=package, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, close_fds=True, start_new_session=os.name != "nt")
-    if os.name == "nt":
-        from .mcp import windows_breakaway_allowed
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000
-        if windows_breakaway_allowed():
-            try:
-                return subprocess.Popen(command, creationflags=flags | 0x01000000, **options)
-            except OSError as error:
-                if getattr(error, "winerror", None) not in (5, 87, 1314):
-                    raise
-        options["creationflags"] = flags
-    return subprocess.Popen(command, **options)
+    return detached.start(command, cwd=package)
 
 
 def _daemon_starting(folder):

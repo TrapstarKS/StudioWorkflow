@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
+from . import binaries, detached, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
 from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import studio_lifecycle
@@ -58,6 +58,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # fail fast; a busy one still completes the handshake.
 BRIDGE_CONNECT_SECONDS = 0.3
 BRIDGE_REPLY_SECONDS = 2
+LOCAL_POLL_SECONDS = 0.1  # a look at a local lock, process or state file, which costs 1 to 4 ms
 # Guards short swaps of state that calls share: a Game's Studio fields, the catalog's games and the console cursors.
 # Never held during a request, a subprocess or a wait.
 STATE_LOCK = threading.RLock()
@@ -157,7 +158,7 @@ class Game:
             with (self.state / "mcp-bridge.log").open("ab") as log:
                 spawn([sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"], log)
             deadline = time.monotonic() + 20
-            delays = backoff(0.5)
+            delays = backoff(LOCAL_POLL_SECONDS)
             while time.monotonic() < deadline:
                 if self.bridge_alive():
                     return True
@@ -672,7 +673,10 @@ def call_local(game, name, function, arguments):
         if name in BRIDGE_TOOLS:
             started = mcp_bridge.ensure(game)
         elif mcp_bridge.due(game):
-            threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
+            if CALLS.current() is None:  # the command line ends before a thread would
+                mcp_bridge.ensure(game, LOCAL_POLL_SECONDS)
+            else:
+                threading.Thread(target=mcp_bridge.ensure, args=(game,), name="bridge start", daemon=True).start()
     value = run_local(game, name, function, arguments)
     return {**value, "bridge_start": started} if started and isinstance(value, dict) else value
 
@@ -725,24 +729,16 @@ def windows_breakaway_allowed():
 
 
 def spawn(command, log):
+    if command[1:2] != ["build"] or Path(command[0]).stem.lower() != "cargo":
+        return detached.start(command, log=log)
     options = {}
-    building = command[1:2] == ["build"] and Path(command[0]).stem.lower() == "cargo"
-    if building:
-        command = [*command, "-j", "1"]
-        options.update(cwd=REPOSITORY, env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"))
     if os.name == "nt":
         options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW
-        if not building and windows_breakaway_allowed():
-            try:
-                return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True,
-                                        creationflags=options["creationflags"] | 0x01000000)
-            except OSError as error:
-                # An outer job may still refuse CREATE_BREAKAWAY_FROM_JOB.
-                if getattr(error, "winerror", None) not in (5, 87, 1314):
-                    raise
     else:
         options["start_new_session"] = True
-    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, **options)
+    return subprocess.Popen([*command, "-j", "1"], cwd=REPOSITORY, close_fds=True, stdin=subprocess.DEVNULL,
+                            stdout=log, stderr=log,
+                            env=dict(os.environ, CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1"), **options)
 
 
 if os.name == "nt":
@@ -1368,6 +1364,8 @@ def tool_status(game, a):
         issues = [i for i in info.get("sync_issues") or [] if i.get("direction") != "same_source"]
         try:
             observer = game.observer_status(place)
+            if record_death(game, place, observer):
+                observer = game.observer_status(place)
         except ToolError:
             observer = {"state": "unknown"}
         outdated = observer_outdated(observer)
@@ -1457,6 +1455,17 @@ def ensure_observer_start(game, place, current):
         raise ToolError("Observer status is missing while another session holds a lease. Verify the observer before reconnecting.")
 
 
+def record_death(game, place, status):
+    """Whether to read the status again. Records the end of an observer that died, with the proof the bridge asks
+    for, so that a join does not wait for a bridge that died with it."""
+    if not isinstance(game, Game) or status.get("state") != "exited" or status.get("exit_reason"):
+        return False
+    from .bridge import _record_unexpected_exit
+    with contextlib.suppress(OSError, ValueError, RecursionError, OverflowError), edit_owner.PROBE:
+        _record_unexpected_exit(game.state, place, game.place_id(place))
+    return True
+
+
 @contextlib.contextmanager
 def studio_operation(game, place, action):
     """studio_lifecycle.operation, entered while no other call of this server probes its lock."""
@@ -1520,6 +1529,9 @@ def connect_locked(game, a):
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
+    if record_death(game, place, current):
+        stamp = observer_stamp(status_path)
+        current = game.observer_status(place)
     owner = edit_owner.read(game, place, observer=current, for_connect=True)
     if owner.source == edit_owner.PLUGIN and not owner.vacant:
         if current["state"] in LIVE_STATES:
@@ -1607,7 +1619,7 @@ def connect_locked(game, a):
     started = time.monotonic()
     # Time spent building comes out of the wait (down to 20 s) so the whole call fits the client timeout.
     deadline = min(started + max(min(timeout, 20.0), timeout - (started - began)), began + call_seconds(math.inf))
-    delays = backoff(1.0)
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
     status = {}
     while time.monotonic() < deadline:
         status = game.observer_status(place)
@@ -1622,6 +1634,9 @@ def connect_locked(game, a):
                     "waited_seconds": round(time.monotonic() - started, 1), "users": hold_lease(game, place),
                     **rebuild}
         code = process.poll()
+        if code == detached.UNKNOWN:  # its own record can still name it
+            ended = game.observer_status(place)
+            code = ended.get("exit_code", code) if ended.get("pid") == process.pid else code
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
             hint = {4: "Roblox Studio may have this place or another place in its universe open. Next: "
@@ -1660,7 +1675,7 @@ def tool_disconnect(game, a):
     (game.state / f"tc-{place}.stop").write_text("stop", encoding="utf-8")
     started = time.monotonic()
     deadline = started + 30
-    delays = backoff(0.5)
+    delays = backoff(LOCAL_POLL_SECONDS)
     while time.monotonic() < deadline and process_matches(status):
         pause(delays, deadline)
     result = {"stopped": not process_matches(status), "waited_seconds": round(time.monotonic() - started, 1)}

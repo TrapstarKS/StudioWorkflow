@@ -3,7 +3,7 @@ of a bridge that stopped."""
 
 from __future__ import annotations
 
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 import http.client
 import json
 import sqlite3
@@ -121,12 +121,22 @@ def wait(workspace, place, paths, *, timeout, grace, pauses, calls):
 
 # --- a bridge that stopped ---
 
-AUTO_START = False  # the MCP server turns it on, so that a test or a script never starts a bridge by reading
+AUTO_START = False  # the MCP server and `call` turn it on, so that a test or a script never starts a bridge by reading
 START_SECONDS = 5.0
 RUNNING_SECONDS = 2.0  # how long a bridge seen running is not looked at again
 FAILED_SECONDS = 30.0
 FAILURES = ("supervisor_error", "bridge_bind_failed", "repeated_start_failure")
 JUST_STARTED_SECONDS = 10.0  # Studio or the observer calls in again within a few seconds
+
+
+@contextmanager
+def auto_start():
+    global AUTO_START
+    before, AUTO_START = AUTO_START, True
+    try:
+        yield
+    finally:
+        AUTO_START = before
 
 
 class Watch:
@@ -179,24 +189,24 @@ def held_back(workspace):
     return None
 
 
-def _start(workspace):
+def _start(workspace, seconds):
     """("running", "starting" or "stopped", reason). One launcher across processes when the supervisor offers it."""
     from . import installation, supervisor
     elect = getattr(supervisor, "ensure_bridge", None)
     if elect is not None:
-        answer = elect(workspace, timeout=START_SECONDS)
+        answer = elect(workspace, timeout=seconds)
         state = "running" if answer.get("ok") is True else "starting" if answer.get("state") == "starting" else "stopped"
         return state, str(answer.get("reason") or answer.get("state") or "no answer")
     # A supervisor that runs restarts its own bridge.
     if not installation._supervisor_running(workspace):
         installation._start_direct(workspace)
-    deadline = time.monotonic() + START_SECONDS
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if installation.bridge_health(workspace, 1) is not None:
             return "running", None
         time.sleep(0.1)
     alive = bridge_ports.bridge_locked(workspace) or installation._supervisor_running(workspace)
-    return "starting" if alive else "stopped", f"no answer within {START_SECONDS:g} s"
+    return "starting" if alive else "stopped", f"no answer within {seconds:g} s"
 
 
 def due(workspace):
@@ -204,7 +214,7 @@ def due(workspace):
     return AUTO_START and time.monotonic() >= _watch(workspace).until
 
 
-def ensure(workspace):
+def ensure(workspace, seconds=START_SECONDS):
     """Starts a bridge that ran here and stopped, once however many calls notice it. None when there is nothing to
     say: it runs, or it never ran in this workspace."""
     if not AUTO_START:
@@ -227,7 +237,7 @@ def ensure(workspace):
             reason = older[0] if older else held_back(workspace)
             state = "stopped"
             if reason is None:
-                state, reason = _start(workspace)
+                state, reason = _start(workspace, seconds)
         except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             state, reason = "stopped", type(error).__name__
         now = time.monotonic()
