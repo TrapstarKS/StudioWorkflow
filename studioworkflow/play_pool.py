@@ -22,6 +22,7 @@ MAX_WORKSPACE = 2
 MAX_TOTAL = 4
 MAX_JOBS = 12
 IDLE_SECONDS = 60
+SETTLE_SECONDS = 5  # a place that finished its Play can take this long to leave memory
 MAX_SECONDS = 300
 MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
@@ -335,10 +336,21 @@ class _Worker:
         return False
 
 
-def _expire(worker, stamp):
+def _rest(worker, seconds, *stage):
+    """Under _lock. Ends the process if no Play takes it for this long, or measures it when stage says so."""
+    worker.timer = threading.Timer(seconds, _expire, (worker, worker.used, *stage))
+    worker.timer.daemon = True
+    worker.timer.start()
+
+
+def _expire(worker, stamp, weigh=False):
+    large = weigh and _large(worker.process)
     with _lock:
         if worker not in _workers or worker.busy or worker.used != stamp:
             return
+        left = min(stamp + IDLE_SECONDS, worker.born + MAX_SECONDS) - time.monotonic()
+        if weigh and not large and left > 0:
+            return _rest(worker, left)
         _workers.remove(worker)
     _finish(worker.close)
 
@@ -426,7 +438,7 @@ def _sweep():
     threading.Thread(target=sweep, daemon=True, name="play_test leftovers").start()
 
 
-def _release(worker, keep, reported=False):
+def _release(worker, keep, reported=False, settling=False):
     """Returns why a process that could wait for the next Play ended all the same."""
     ended = None
     with _lock:
@@ -441,10 +453,11 @@ def _release(worker, keep, reported=False):
                 ended = "another process waits for this place"
             else:
                 worker.busy = False
-                worker.timer = threading.Timer(min(IDLE_SECONDS, MAX_SECONDS - (now - worker.born)),
-                                               _expire, (worker, now))
-                worker.timer.daemon = True
-                worker.timer.start()
+                left = min(IDLE_SECONDS, MAX_SECONDS - (now - worker.born))
+                if settling:
+                    _rest(worker, min(SETTLE_SECONDS, left), True)
+                else:
+                    _rest(worker, left)
                 return None
         _workers.remove(worker)
     failure = _finish(worker.close)
@@ -465,7 +478,8 @@ def _spent(job, worker, frame, report, studio):
         return "account not confirmed"
     if getattr(job, "one_use_place", False):
         return "live export used once"
-    return _large(worker.process)
+    # Its memory leaves after the report. _expire measures it then.
+    return None if frame.get("settling") is True else _large(worker.process)
 
 
 def close_idle(workspace=None):
@@ -528,7 +542,7 @@ def run(job, command, request, text, deadline, environment):
     worker = _take(key)
     if worker is None:
         return None
-    keep = reported = False
+    keep = reported = settling = False
     spent = None
     try:
         job.raise_if_cancelled()
@@ -578,10 +592,11 @@ def run(job, command, request, text, deadline, environment):
         job.raise_if_cancelled()
         spent = _spent(job, worker, frame, report, studio)
         keep = spent is None
+        settling = frame.get("settling") is True
         return (1 if report.get("error") else 0), report, ""
     finally:
         if worker is not None:
-            spent = _release(worker, keep, reported) or spent
+            spent = _release(worker, keep, reported, settling) or spent
             if spent:
                 report["worker_retired"] = spent
         with job.lock:
