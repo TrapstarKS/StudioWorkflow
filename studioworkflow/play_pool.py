@@ -23,6 +23,7 @@ MAX_TOTAL = 4
 MAX_JOBS = 12
 IDLE_SECONDS = 60
 SETTLE_SECONDS = 5  # a place that finished its Play can take this long to leave memory
+SETTLED_SECONDS = 2  # and has usually left by now, so a Play that comes before the check above measures first
 MAX_SECONDS = 300
 MAX_LINE = 8 << 20
 MAX_PLACE = 256 << 20
@@ -217,7 +218,7 @@ class _Worker:
         self.used = self.born
         self.count = 0
         self.timer = self.process = self.close_tree = self.scratch = self.io = self.slot = None
-        self.killed = False
+        self.killed = self.settling = False
         self.stop = threading.Event()
         self.leases = contextlib.ExitStack()
 
@@ -350,6 +351,7 @@ def _expire(worker, stamp, weigh=False):
             return
         left = min(stamp + IDLE_SECONDS, worker.born + MAX_SECONDS) - time.monotonic()
         if weigh and not large and left > 0:
+            worker.settling = False
             return _rest(worker, left)
         _workers.remove(worker)
     _finish(worker.close)
@@ -369,7 +371,8 @@ def _take(key):
             elif not any(w.key == key and not w.busy and not w.stale(now) for w in _workers):
                 return None
         for worker in list(_workers):
-            if not worker.busy and worker.stale(now):
+            if not worker.busy and (worker.stale(now) or worker.settling and worker.key == key
+                                    and now - worker.used >= SETTLED_SECONDS and _large(worker.process)):
                 _workers.remove(worker)
                 discard.append(worker)
         candidates = [w for w in _workers if w.key.workspace == key.workspace]
@@ -443,7 +446,7 @@ def _release(worker, keep, reported=False, settling=False):
     ended = None
     with _lock:
         now = time.monotonic()
-        worker.used = now
+        worker.used, worker.settling = now, settling
         if keep:
             if _closed:
                 ended = "server closing"

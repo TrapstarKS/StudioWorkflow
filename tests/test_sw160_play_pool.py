@@ -294,6 +294,20 @@ class PoolContracts(unittest.TestCase):
             expire(*arguments)
             self.assertFalse(play_pool._workers)
 
+    def test_a_play_soon_after_another_does_not_start_in_a_process_over_the_limit(self):
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            def answer(seq):
+                exchange.side_effect = [{"seq": seq, "retire": False, "settling": True, "result": {"ok": True}}]
+                self.assertEqual(self.dispatch(), (0, {"ok": True}, ""))
+                return next(iter(play_pool._workers))
+
+            first = answer(1)
+            play_pool._large.return_value = "memory 1600 MB"
+            self.assertIs(answer(2), first, "its place can still be leaving")
+            first.used -= play_pool.SETTLED_SECONDS
+            self.assertIsNot(answer(1), first)
+
     def test_a_failed_test_keeps_its_process_and_a_process_in_doubt_says_why_it_ended(self):
         short = {"ok": False, "steps_ok": True, "render_incomplete": True, "assets_failed": 3}
         failed = {"ok": False, "failed_step": 2, "error_count": 1, "errors": [{"message": "boom"}]}
