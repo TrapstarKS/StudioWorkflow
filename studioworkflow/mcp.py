@@ -3829,6 +3829,7 @@ def take_play_answer(run_id, job, full, offset):
         if isinstance(job.error, (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError)):
             raise ToolError(str(job.error)) from job.error
         raise job.error
+    full = full or offset is not None  # a page is of the whole report
     if getattr(job, "answered", None) is not None and not full:
         return job.answered  # the client can have lost it
     if job.report_json is None:
@@ -3838,21 +3839,22 @@ def take_play_answer(run_id, job, full, offset):
             if getattr(job, "answered", None) is None:
                 preload = getattr(job, "preload_steps", ())
                 play_hints(report, preload if isinstance(preload, tuple) else ())
-            if not full:
+            if not full and getattr(job, "seed_only", None) is not True:
                 from .play_brief import brief
                 short = dict(report)
                 repeated = once_per_session(job.root, short, False)
                 short, omitted = brief(short, functools.partial(told_before, job.root))
                 omitted += ["not_covered"] * bool(repeated)
             else:
-                once_per_session(job.root, report, True)
-        if omitted and len(compact_json(short)) <= MAX_OUTPUT - 1000:
-            # The rest waits for report="full" as an unread report does, and leaves before any of those.
-            job.answered = {**short, "run_id": run_id, "omitted": omitted}
-            if not told_before(job.root, "omitted"):
-                job.answered["note"] = 'play_test with this run_id and report="full" returns the omitted parts (kept 30 minutes).'
-            return job.answered
+                once_per_session(job.root, report, full)
         text = compact_json(report)
+        short = {**short, "run_id": run_id, "omitted": omitted}
+        if omitted and len(compact_json(short)) < min(len(text), MAX_OUTPUT - 1000):
+            # The rest waits for report="full" as an unread report does, and leaves before any of those.
+            if not told_before(job.root, "omitted"):
+                short["note"] = 'play_test with this run_id and report="full" returns the omitted parts (kept 30 minutes).'
+            job.answered = short
+            return short
         if len(text) <= MAX_OUTPUT:
             PLAYS.pop(run_id, None)
             return report
@@ -5445,10 +5447,11 @@ TOOLS = {
                   'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
                   f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
                   "answered while one waits. Keep every run_id: it is the only handle to that run. "
-                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each step "
-                  "(why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
-                  "http_off count assets that did not load and web calls refused), not_covered (what still needs "
-                  'Studio; each topic once per session); report="full" adds output and details. A report too large '
+                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, the steps "
+                  "that failed (why and similar names) or answered a value, watch from/to, errors (the game's own; "
+                  "assets_failed and http_off count assets that did not load and web calls refused), not_covered (what "
+                  'still needs Studio; each topic once per session); report="full" adds output and details. omitted names what a '
+                  'reply left out: its run_id with report="full" returns that without another Play. A report too large '
                   "for one reply comes as truncated + run_id with the verdict, warnings and file paths, and "
                   "report_offset pages the whole JSON.",
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,

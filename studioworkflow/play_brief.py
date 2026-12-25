@@ -11,10 +11,9 @@ FIRST = ("ok", "error", "summary", "failed_step", "steps_ok")
 # What a passed step repeats from the request or measures. Any other field is an answer.
 SILENT = {"i", "ok", "t", "ms", "frames", "wait", "run", "on", "as", "player", "target", "click", "key", "fire", "action",
           "prompt", "click_3d", "times", "every", "simulation_tick"}
-SHOT_DETAIL = ("ms", "view", "origin", "complete")
-# Advice that does not depend on the step that failed.
-STANDING = ("Assets were requested without an account", "steps_ok is true: no step failed", "The first frame is incomplete",
-            "The failure log is partial")
+SHOT_DETAIL = "ms", "view", "origin"
+# Advice that explains neither a failed step nor why ok is false.
+STANDING = "Assets were requested without an account", "The first frame is incomplete", "The failure log is partial"
 
 
 def _skeleton(text):

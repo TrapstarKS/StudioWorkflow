@@ -106,6 +106,37 @@ class Answer(unittest.TestCase):
         self.assertFalse(mcp.PLAYS)
         self.assertNotIn("note", self.play(file="p.rbxl"))
 
+    def test_the_pages_of_the_whole_report_follow_a_short_answer(self):
+        long = dict(REPORT, visual={**REPORT["visual"], "captures": [dict(shot(1), missing={"assets": {
+            "mesh": {"HTTP 403": list(range(10**14, 10**14 + 9000))}}})]})
+        playtest.play_test.side_effect = lambda *_, **__: copy.deepcopy(long)
+        for ask in ({"report": "full"}, {"report_offset": 0}):
+            run_id = self.play(file="p.rbxl")["run_id"]
+            page, text = self.play(run_id=run_id, **ask), ""
+            if "report" in ask:
+                self.assertEqual((page["truncated"], page["next_offset"]), (True, 0))
+                page = self.play(run_id=run_id, report_offset=0)  # as its note says, without report
+            while True:
+                text += page["report_json"]
+                if page["next_offset"] is None:
+                    break
+                page = self.play(run_id=run_id, report_offset=page["next_offset"])
+            self.assertEqual(json.loads(text)["visual"], long["visual"])
+            self.assertFalse(mcp.PLAYS)
+
+    def test_an_answer_that_would_not_be_shorter_is_whole(self):
+        report = {"ok": True, "summary": "x" * 1300, "asset_retry_count": 0}
+        playtest.play_test.side_effect = lambda *_, **__: dict(report)
+        self.assertEqual(self.play(file="p.rbxl"), report)
+        self.assertFalse(mcp.PLAYS)
+
+    def test_why_ok_is_false_without_a_failed_step_is_told_every_time(self):
+        report = {**{key: value for key, value in REPORT.items() if key not in ("failed_step", "hints")},
+                  "steps_ok": True, "render_incomplete": True, "steps": [{"i": 1, "wait": 1, "ok": True}] * 9}
+        playtest.play_test.side_effect = lambda *_, **__: copy.deepcopy(report)
+        for _ in range(2):
+            self.assertIn(mcp.PICTURE_ONLY_HINT, self.play(file="p.rbxl")["hints"])
+
     def test_a_read_report_leaves_before_an_unread_one(self):
         unread = SimpleNamespace(root=self.game.root, done=mock.Mock(), abandoned=False, ended=mcp.time.monotonic() - 9)
         read = SimpleNamespace(**{**vars(unread), "ended": unread.ended + 5, "answered": {}})

@@ -43,7 +43,7 @@ A Play that fails its test keeps its worker. A failed step, a script error, a ki
 | `engine fault`, `graphics fault` | The simulator stopped by itself, did not confirm its stop or left a picture unfinished on the GPU. |
 | `incomplete log` | Output was lost, so the report is incomplete. See `log_incomplete`. |
 | `run error`, `account not confirmed`, `temporary files left` | The request failed, the Studio account did not match or the cleanup did not finish. |
-| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. Only an older binary answers this: a current one sends its report before it frees the place, the host measures it five seconds later, and a process too large ends then without a word. |
+| `memory N MB`, `memory unknown` | It held more than 1.5 GB after it gave back what it could, or the system did not say how much. A place this large opens again on the next Play. Only an older binary answers this: a current one sends its report before it frees the place, the host measures it five seconds later or when the next Play comes, and a process too large ends then without a word. |
 | `run limit`, `age limit`, `another process waits for this place` | Normal limits. |
 | `live export used once` | Another run was playing `<place>-last.rbxl`, so this one played an export of its own. |
 | `told by play_test` | An older `play_test` binary, which ends its worker after every failed test and gives no reason. [Update it](setup.md#update). |
@@ -448,7 +448,7 @@ Assets that did not load and web calls refused because HTTP is off are counted i
 
 - `steps` keeps the steps that failed, answered a value or carry a warning. `summary` counts them all.
 - A capture keeps its path, size, frame, `run` and what it lacks, with three sample IDs for each reason. The camera, the timings and a list equal to the one of an earlier frame go.
-- Advice about assets, engine warnings and `engine_gaps` are told once per session. An error, a failed step, a kick and the hints about them are always told.
+- Advice about assets, engine warnings and `engine_gaps` are told once per session. An error, a failed step, a kick, the hints about them and why `ok` is false are always told.
 
 `play_test` with that `run_id` and `report: "full"` returns the same report whole, without another Play. It expires as an unread report does. Performance runs and `capture.compare` are never shortened.
 
