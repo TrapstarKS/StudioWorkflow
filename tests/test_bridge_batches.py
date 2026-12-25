@@ -306,6 +306,160 @@ class ObserverQueue(BatchCase):
         self.assertIsNone(self.called())
 
 
+class Holds(BatchCase):
+    """Whatever was applied before a hold never ends it: the saves after it are unfinished work."""
+
+    def setUp(self):
+        super().setUp()
+        self.reopen()
+
+    def reopen(self):
+        self.session = f"plugin-{next(self.requests)}"
+        self.open()
+
+    def held(self):
+        with self.ws.connect() as connection:
+            return connection.execute("SELECT 1 FROM leases WHERE path=?", (FIRST,)).fetchone() is not None
+
+    def scan(self, times=2):
+        for _ in range(times):
+            self.ws.deliver_deferred()
+            self.ws.auto_sync()
+
+    def finish(self, job):
+        self.echo(job)
+        self.post("/operation/result", id=job["id"], outcome="applied")
+
+    def written(self):
+        jobs = self.fetch()
+        for job in jobs:
+            self.finish(job)
+        return [job["source"] for job in jobs]
+
+    def still_held(self):
+        text = f"return 'unfinished {next(self.requests)}'\n"
+        self.save(FIRST, text)
+        self.scan(3)
+        self.assertEqual((self.written(), self.held()), ([], True))
+        return text
+
+    def store(self, source="return 'applied while closed'\n"):
+        self.post("/disconnect", unloaded=True)
+        self.save(FIRST, source)
+        self.ws.defer_apply("main", FIRST)
+        self.reopen()
+
+    def test_a_hold_keeps_an_edit_that_was_stored_before_it(self):
+        for paused, again in ((False, False), (True, False), (False, True)):
+            with self.subTest(paused=paused, again=again):
+                before = self.sources[FIRST]
+                if again:  # stored under a hold that it would end, until the file is held once more
+                    self.ws.checkout("main", FIRST)
+                self.store(f"return 'stored, {paused} {again}'\n")
+                self.ws.set_outbound_paused(paused, place="main")
+                self.scan()  # queued unless paused, and no heartbeat has come yet
+                self.assertIs(self.ws.checkout("main", FIRST)["held"], True)
+                self.ws.set_outbound_paused(False, place="main")
+                self.scan()
+                self.assertEqual((self.written(), self.held()), ([], True))
+                self.assertEqual(self.ws.wait_probe({"place": "main", "paths": [FIRST]})["files"][0]["state"], "held")
+                last = self.still_held()
+                self.assertEqual(self.sources[FIRST], before)
+                self.ws.release("main", FIRST)
+                self.scan()
+                self.assertEqual(self.written(), [last])
+
+    def test_without_auto_sync_a_stored_edit_waits_for_the_release_too(self):
+        self.ws.config["auto_sync"] = False
+        for edited in (False, True):
+            with self.subTest(edited=edited):
+                stored = f"return 'stored, edited {edited}'\n"
+                self.store(stored)
+                self.scan()
+                self.ws.checkout("main", FIRST)
+                if edited:
+                    self.save(FIRST, "return 'more'\n")
+                self.scan()
+                self.assertEqual((self.fetch(), [row["state"] for row in self.ws.deferred("main")]), ([], ["waiting"]))
+                self.ws.release("main", FIRST)
+                self.scan()
+                self.assertEqual(self.written(), [] if edited else [stored])
+                self.scan()
+                self.assertEqual([row["state"] for row in self.ws.deferred("main")], ["conflict"] if edited else [])
+
+    def test_an_apply_after_the_hold_ends_it(self):
+        self.store()
+        self.scan()
+        self.ws.checkout("main", FIRST)
+        first = self.ws.queue_apply("main", FIRST)["id"]
+        self.post("/disconnect")
+        self.assertEqual(self.states(first), ["expired"])
+        self.reopen()
+        self.scan()  # asked for by hand, so it is still sent
+        self.assertEqual((self.written(), self.held()), (["return 'applied while closed'\n"], False))
+        self.ws.checkout("main", FIRST)
+        self.store("return 'applied under the hold'\n")
+        self.scan()
+        self.assertEqual((self.written(), self.held()), (["return 'applied under the hold'\n"], False))
+
+    def test_a_hold_taken_again_outlives_the_edit_applied_before_it(self):
+        for again, handed_out in (("checkout", False), ("checkout", True), ("rebase", True)):
+            with self.subTest(again, handed_out=handed_out):
+                self.ws.checkout("main", FIRST)
+                sent = f"return 'sent, {again} {handed_out}'\n"
+                self.edit(FIRST, sent)
+                jobs = self.fetch() if handed_out else []
+                answer = self.ws.checkout("main", FIRST) if again == "checkout" else self.ws.rebase("main", FIRST, keep="local")
+                self.assertIs(answer["held"], True)
+                job, = jobs or self.fetch()
+                self.finish(job)
+                self.assertEqual((self.sources[FIRST], self.held()), (sent, True))
+                self.still_held()
+
+    def test_taking_the_text_of_the_place_leaves_the_hold_and_says_so(self):
+        for deleted in (True, False):
+            for held in (True, False):
+                with self.subTest(deleted=deleted, held=held):
+                    if held:
+                        self.ws.checkout("main", FIRST)
+                    self.save(FIRST, "return 'mine'\n")
+                    if deleted:
+                        self.ws.work_file("main", FIRST).unlink()
+                    answer = self.ws.rebase("main", FIRST, keep="studio")
+                    self.assertEqual(answer["discarded_sha256"], None if deleted else bridge.digest("return 'mine'\n"))
+                    self.assertEqual((answer["held"], self.held()), (held, held))
+                    self.assertEqual(bridge.read_text(self.ws.work_file("main", FIRST)), self.sources[FIRST])
+                    self.ws.release("main", FIRST)
+
+    def test_the_clock_does_not_put_a_hold_before_the_edit_it_follows(self):
+        for back in (0, 60):
+            with self.subTest(back=back):
+                self.edit(FIRST, f"return 'sent {back}'\n")
+                job, = self.fetch()
+                with self.ws.connect() as connection, patch.object(
+                        bridge.time, "time", return_value=self.row(job["id"])["created"] - back):
+                    self.ws._hold(connection, "main", FIRST)
+                self.finish(job)
+                self.assertIs(self.held(), True)
+                self.still_held()
+                self.ws.release("main", FIRST)
+                self.scan()
+                self.written()
+
+    def test_a_queued_edit_that_a_later_hold_stops_says_so(self):
+        self.ws.checkout("main", FIRST)
+        operation = self.edit(FIRST, "return 'sent'\n")
+        self.ws.checkout("main", FIRST)
+        self.post("/heartbeat", mode="Play", epoch=3)
+        identifier = str(next(self.requests))
+        fields = dict(epoch=4, snapshot_id=identifier)
+        self.post("/snapshot/start", count=len(self.sources), capabilities=["operation_batch"], **fields)
+        self.post("/snapshot/batch", scripts=list(map(self.script, self.sources)), **fields)
+        self.post("/snapshot/finish", **fields)
+        self.assertEqual((self.fetch(epoch=4), self.held()), ([], True))
+        self.assertEqual(self.row(operation)["result"], {"delivery": "not_delivered", "error": bridge.HELD_FIRST})
+
+
 class UnreadableFile(BatchCase):
     """One bad file is reported and never holds the others."""
 

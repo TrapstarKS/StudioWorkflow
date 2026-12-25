@@ -88,8 +88,7 @@ def rest_of_place(others):
                                                "verify_sync, changes and status have nothing to add about sync."}
     return {"place_in_sync": False, "others": {
         "count": others["count"], "files": others["files"],
-        "note": "The files asked for are in the place. These others are not as they are here: leave the ones that are "
-                "not yours."}}
+        "note": "The files asked for are in the place. These others are not in sync: leave the ones that are not yours."}}
 
 
 def in_play(readiness):

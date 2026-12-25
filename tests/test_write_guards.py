@@ -1,6 +1,8 @@
 """What keeps a call from writing in the wrong place, twice, or without saying so."""
 
 import io
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -152,6 +154,23 @@ class LiveDataTests(unittest.TestCase):
         game.cli.assert_not_called()
         mcp.call_tool(game, "pause_sync", {})
         game.cli.assert_called_once_with("pause-outbound")
+
+    def test_nor_does_a_blank_alias_in_a_catalog(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        catalog = mcp.Catalog(root)
+        projects = {name: {"root": str(root)} for name in ("one", "two")}
+        self.enterContext(mock.patch.object(mcp, "read_config", return_value={"places": {"lobby": {}, "arena": {}}}))
+        cli = self.enterContext(mock.patch.object(mcp.Game, "cli", return_value={}))
+        for listed in (["one"], ["one", "two"]):
+            catalog.projects.read = lambda: {name: projects[name] for name in listed}
+            for place in ("", " ", "one/", "one/ ", "/", 5):
+                for paused in (True, False):
+                    with self.subTest(place=place, paused=paused, projects=len(listed)), self.assertRaises(mcp.ToolError):
+                        mcp.call_tool(catalog, "pause_sync", {"place": place, "paused": paused})
+            cli.assert_not_called()
+        for place, sent in (("one/arena", ["--place", "arena"]), ("one", [])):  # the project alone names all its places
+            mcp.call_tool(catalog, "pause_sync", {"place": place, "paused": False})
+            cli.assert_called_with("unpause-outbound", *sent)
 
     def test_confirm_true_is_no_reason_to_refuse(self):
         game = mock.Mock(spec=mcp.Game)
