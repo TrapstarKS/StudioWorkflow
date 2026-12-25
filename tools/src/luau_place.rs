@@ -13,11 +13,14 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const API: &str = include_str!("place_api.luau");
+const EXIT: &str = "the script called process.exit";
 const MEMORY: usize = 256 * 1024 * 1024;
 const SECONDS: u64 = 20;
 const MAX_SECONDS: usize = 50;
 const MAX_SCRIPT: u64 = 2 * 1024 * 1024;
 const DEPTH: usize = 64;
+// about what one value of a JSON tree takes in memory
+const JSON_VALUE: usize = 64;
 // how often the watchdog has the VM check its time and memory
 const TICK: Duration = Duration::from_millis(20);
 
@@ -95,6 +98,9 @@ struct Script<'a> {
     properties: RefCell<HashMap<&'a str, HashMap<String, Rc<Property>>>>,
     ancestry: RefCell<HashMap<&'a str, HashMap<Vec<u8>, bool>>>,
     items: RefCell<HashMap<(&'static str, u32), Option<&'static str>>>,
+    // when the script is late, and the bytes that its JSON may still take: neither passes through the VM
+    deadline: Instant,
+    json_left: Cell<usize>,
 }
 
 fn classes(class: &str) -> impl Iterator<Item = &'static rbx_reflection::ClassDescriptor<'static>> {
@@ -129,7 +135,8 @@ fn plain(value: Value) -> Vec<Value> {
 
 fn short(value: f64) -> String {
     let narrow = value as f32;
-    if f64::from(narrow) == value { narrow.to_string() } else { value.to_string() }
+    // a whole number keeps all its digits: the shortest f32 text of 100000008 is 100000010
+    if f64::from(narrow) == value && value.fract() != 0.0 { narrow.to_string() } else { value.to_string() }
 }
 
 impl<'a> Script<'a> {
@@ -403,7 +410,9 @@ impl<'a> Script<'a> {
                 return self.pack(lua, &value, Some(&property), object);
             }
             if property.wants == Some(VariantType::Ref) {
-                return Ok(plain(Value::Nil));
+                // files do not store Workspace.Terrain
+                let terrain = if key == "Terrain" { self.first(Some(id), false, |id| self.tree.class(id) == key) } else { None };
+                return Ok(plain(terrain.map_or(Value::Nil, |id| Value::LightUserData(handle(Some(id))))));
             }
             if let Some(value) = self.computed(lua, id, key)? {
                 return Ok(value);
@@ -494,6 +503,16 @@ impl<'a> Script<'a> {
     fn to_json(&self, value: &Value, depth: usize) -> mlua::Result<serde_json::Value> {
         if depth > DEPTH {
             return Err(Error::runtime("the table is too deep or holds itself"));
+        }
+        if depth == 0 {
+            self.json_left.set(MEMORY);
+        }
+        let size = JSON_VALUE + if let Value::String(text) = value { text.as_bytes().len() } else { 0 };
+        self.json_left.set(self.json_left.get().checked_sub(size).ok_or_else(|| {
+            Error::runtime(format!("the value takes more than {} MB as JSON: return less", MEMORY >> 20))
+        })?);
+        if Instant::now() > self.deadline {
+            return Err(Error::runtime("the script ran out of time while its value became JSON: return less"));
         }
         let float = |value: f64| short(value).parse::<f64>().ok().filter(|v| v.is_finite()).map_or(json!(null), |value| {
             if value.fract() == 0.0 && value.abs() < 9e15 { json!(value as i64) } else { json!(value) }
@@ -595,9 +614,11 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
         properties: RefCell::default(),
         ancestry: RefCell::default(),
         items: RefCell::default(),
+        deadline: started + options.limit,
+        json_left: Cell::new(MEMORY),
     };
     let output = RefCell::new(Output { text: String::new(), total: 0, from: options.offset, to: options.offset.saturating_add(options.max_chars) });
-    let stopped = Cell::new(false);
+    let stopped = Cell::new(None);
     let lua = Lua::new();
     let limit = options.limit;
     let interrupt = lua.set_interrupt_oneshot(move |lua| {
@@ -647,13 +668,19 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
             }
         }
         Ok(None) => {}
-        Err(_) if stopped.get() => {}
-        Err(error) => result["error"] = json!(message(&error)),
+        Err(error) => match (message(&error), stopped.get()) {
+            (said, Some(code)) if said.ends_with(EXIT) => {
+                if code != 0.0 {
+                    result["exit_code"] = json!(code as i64);
+                }
+            }
+            (said, _) => result["error"] = json!(said),
+        },
     }
     result
 }
 
-fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &RefCell<Output>, stopped: &Cell<bool>) -> mlua::Result<Option<serde_json::Value>> {
+fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &RefCell<Output>, stopped: &Cell<Option<f64>>) -> mlua::Result<Option<serde_json::Value>> {
     lua.scope(|scope| {
         let native = lua.create_table()?;
         macro_rules! native {
@@ -750,7 +777,8 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             let Some(found) = rbx_reflection_database::get_bundled().enums.get(name.as_str()) else { return Ok((None, None)) };
             let value = match &wanted {
                 Value::String(item) => found.items.get(&*item.to_str()?).copied(),
-                other => other.as_f64().map(|value| value as u32),
+                // mlua hands a whole number over as an integer
+                other => other.as_integer().and_then(|value| u32::try_from(value).ok()),
             };
             let item = value.and_then(|value| script.item(found.name, value));
             Ok((item, item.and(value)))
@@ -768,11 +796,13 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
             output.borrow_mut().write(&text.to_string_lossy());
             Ok(())
         });
+        native.raw_set("os", std::env::consts::OS)?;
+        native.raw_set("arch", std::env::consts::ARCH)?;
         native!("isFile", |_, asked: String| Ok(same_file(&asked, file)));
         native!("fileSize", |_, ()| Ok(std::fs::metadata(file).map(|data| data.len() as f64).unwrap_or(0.0)));
-        native!("stop", |_, _code: Option<f64>| -> mlua::Result<()> {
-            stopped.set(true);
-            Err(Error::runtime("the script called process.exit"))
+        native!("stop", |_, code: Option<f64>| -> mlua::Result<()> {
+            stopped.set(Some(code.unwrap_or(0.0)));
+            Err(Error::runtime(EXIT))
         });
         native!("encode", |_, (value, pretty): (Value, bool)| {
             let value = script.to_json(&value, 0)?;
@@ -783,7 +813,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         });
 
         // The API is not inlined, or the levels of its errors would name another line.
-        let compiler = Compiler::new().set_debug_level(1).add_disabled_builtin("typeof");
+        let compiler = Compiler::new().set_debug_level(1).add_disabled_builtin("typeof").add_disabled_builtin("type");
         lua.set_compiler(compiler.clone().set_optimization_level(2));
         let args = lua.create_sequence_from(std::iter::once(file).chain(options.args.iter().map(String::as_str)))?;
         let api: Table = lua.load(API).set_name("=api").set_compiler(compiler).call((native, file, args))?;
@@ -800,7 +830,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
         Ok(match results.len() {
             0 => None,
             1 => Some(script.to_json(&results[0], 0)?),
-            _ => Some(serde_json::Value::Array(results.iter().map(|value| script.to_json(value, 0)).collect::<mlua::Result<_>>()?)),
+            _ => Some(serde_json::Value::Array(results.iter().enumerate().map(|(index, value)| script.to_json(value, index.min(1))).collect::<mlua::Result<_>>()?)),
         })
     })
 }
@@ -809,7 +839,7 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
 mod tests {
     use super::*;
     use crate::dom::Dom;
-    use rbx_dom_weak::types::{Attributes, CFrame, Color3, Content, Enum, Matrix3, Ref, Tags, Vector3};
+    use rbx_dom_weak::types::{Attributes, CFrame, Color3, Content, Enum, Font, FontStyle, FontWeight, Matrix3, Ref, Tags, Vector3};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
     fn sample() -> WeakDom {
@@ -834,7 +864,12 @@ mod tests {
             .with_property("Tags", tags)
             .with_children([handle, InstanceBuilder::new("Sound").with_name("Hit").with_property("SoundId", "rbxassetid://9")]);
         let workspace = InstanceBuilder::new("Workspace").with_name("Workspace")
-            .with_children([sword, InstanceBuilder::new("Part").with_name("Hit"), InstanceBuilder::new("Part").with_name("Size")]);
+            .with_children([sword, InstanceBuilder::new("Part").with_name("Hit"), InstanceBuilder::new("Part").with_name("Size")])
+            .with_children([
+                InstanceBuilder::new("Terrain").with_name("Terrain"),
+                InstanceBuilder::new("TextLabel").with_name("Label")
+                    .with_property("FontFace", Font::new("rbxasset://fonts/families/Arial.json", FontWeight::Bold, FontStyle::Italic)),
+            ]);
         WeakDom::new(InstanceBuilder::new("DataModel").with_children([
             workspace, InstanceBuilder::new("Lighting").with_name("Lighting").with_property("TimeOfDay", "14:30:00"),
         ]))
@@ -857,7 +892,7 @@ mod tests {
     #[test]
     fn a_script_walks_the_place() {
         assert_eq!(value("local names = {} for _, one in place:GetDescendants() do table.insert(names, one.Name) end return names"),
-            json!(["Workspace", "Sword", "Handle", "Hit", "Hit", "Size", "Lighting"]));
+            json!(["Workspace", "Sword", "Handle", "Hit", "Hit", "Size", "Terrain", "Label", "Lighting"]));
         assert_eq!(value("return #game:GetChildren(), workspace.Parent == game, game.Parent, workspace.Sword.Handle:GetFullName()"),
             json!([2, true, null, "Workspace.Sword.Handle"]));
         // the shallowest one wins
@@ -873,7 +908,7 @@ mod tests {
 
     #[test]
     fn query_lists_what_a_loop_would() {
-        assert_eq!(value("return #place:Query{class='BasePart'}, #place:Query{name='hI'}, #place:Query{tag='Weapon'}, #place:Query()"), json!([3, 2, 1, 7]));
+        assert_eq!(value("return #place:Query{class='BasePart'}, #place:Query{name='hI'}, #place:Query{tag='Weapon'}, #place:Query()"), json!([4, 2, 1, 9]));
         assert_eq!(value("return place:Query{class='BasePart', under='Workspace.Sword'}, #workspace.Sword:Query{}"), json!([["Workspace.Sword.Handle"], 2]));
         assert!(problem("place:Query{classs='Part'}").contains("Query takes class, name, tag and under, not classs"));
         assert!(problem("place:Query{under='Workspace.Nope'}").contains("\"Nope\" under Workspace"));
@@ -892,6 +927,8 @@ mod tests {
         assert_eq!(value("return typeof(workspace.Hit.Size), workspace:FindFirstChild('Size').Name, workspace.Hit.Anchored"), json!(["Vector3", "Size", false]));
         assert_eq!(value("return workspace.Hit:Read('Bogus'), workspace.Sword:Read('Handle'), workspace.Sword.Handle:Read('MeshId'), workspace:Read('Name'), \
             workspace.Sword.Handle:StoredProperties()[1]"), json!([null, null, "rbxassetid://123", "Workspace", "CFrame"]));
+        // files do not store this reference
+        assert_eq!(value("return workspace.Terrain.ClassName, workspace.CurrentCamera"), json!(["Terrain", null]));
         assert!(problem("\n\nreturn workspace.Hit.Bogus").starts_with("script:3: Bogus is not a valid member of Part \"Workspace.Hit\""));
     }
 
@@ -909,7 +946,9 @@ mod tests {
         "#;
         let answer = ask("map.rbxl", json!({"code": code, "args": ["^Hi"]}));
         assert_eq!(answer["output"], "Sound 2\nPart 2\n{\"size\":[4,7,0.5]} 2\n", "{answer}");
-        assert!(answer.get("error").is_none());
+        assert!(answer.get("error").is_none() && answer.get("exit_code").is_none());
+        assert_eq!(ask("map.rbxl", json!({"code": "require('@lune/process').exit(1)"}))["exit_code"], 1);
+        assert!(problem("pcall(require('@lune/process').exit) error('later')").contains("later"));
         let top = "return require('@lune/roblox').deserializeModel(require('@lune/fs').readFile('map.rbxm'))[1].Parent";
         assert_eq!(ask("map.rbxm", json!({"code": top}))["returned"], json!(null));
     }
@@ -929,6 +968,12 @@ mod tests {
             json!(["0.1, 2, 3", "ff8000", "{1, 2}, {0.5, 4}", true]));
         assert_eq!(value("return Enum.Material.Neon.Value, Enum.Material.Neon.EnumType == Enum.Material, #Enum.NormalId:GetEnumItems(), typeof(Enum.Material.Neon)"),
             json!([288, true, 6, "EnumItem"]));
+        assert_eq!(value("return Enum.Material:FromValue(288), Enum.Material:FromName('Neon'), Enum.Material:FromValue(-1), workspace.Label.FontFace.Weight, workspace.Label.FontFace.Style"),
+            json!(["Enum.Material.Neon", "Enum.Material.Neon", null, "Enum.FontWeight.Bold", "Enum.FontStyle.Italic"]));
+        assert_eq!(value("local sum = 0 for _, axis in {'X', 'Y', 'z'} do sum += Vector3.new(1, 2, 4)[axis] end return sum, tostring(Vector3.new(100000008, 0.1, 0))"),
+            json!([7, "100000008, 0.1, 0"]));
+        assert_eq!(value("return type(CFrame.new()), type(Enum.Material), type(workspace), type({}), type(Vector3.zero), type(1)"),
+            json!(["userdata", "userdata", "userdata", "table", "vector", "number"]));
     }
 
     #[test]
@@ -964,6 +1009,10 @@ mod tests {
         assert!(problem("local all = {} while true do table.insert(all, string.rep('x', 1000) .. #all) end").contains("256 MB"));
         assert!(problem("return #string.rep('x', 1e9)").contains("rep was asked for more than 64 MB"));
         assert!(problem("local t = {} t.t = t return t").contains("holds itself"));
+        // a small table that is huge as JSON, which the VM does not see
+        assert!(problem("local t = {} for _ = 1, 40 do t = {t, t} end return t").contains("return less"));
+        assert_eq!(value("local encode, s = require('@lune/serde').encode, string.rep('x', 1e6) for _ = 1, 300 do encode('json', s) end return 'done'"), "done");
+        assert!(problem("local s, t = string.rep('x', 1e6), {} for i = 1, 1000 do t[i] = s end return t").contains("return less"));
 
         let code = "for i = 1, 5 do print('né' .. i) end return ('é'):rep(20)";
         let first = ask("map.rbxl", json!({"code": code, "max_chars": 6}));

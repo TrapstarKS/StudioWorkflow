@@ -19,6 +19,12 @@ local function typeOf(value)
     return kind
 end
 
+-- the data types are tables here and userdata in Roblox: a walk over a table must not enter them
+local function typeName(value)
+    local kind = rawType(value)
+    return if kind == "table" and typeOf(value) ~= "table" then "userdata" else kind
+end
+
 local function readOnly()
     error(READ_ONLY, 2)
 end
@@ -85,7 +91,15 @@ local vectorMethods = {
         return a + (b - a) * alpha
     end,
 }
-local vectorGetters = { Magnitude = vector.magnitude, Unit = vector.normalize }
+-- v.X never comes here, v[axis] does
+local vectorGetters = {
+    Magnitude = vector.magnitude,
+    Unit = vector.normalize,
+    X = function(self) return self.x end,
+    Y = function(self) return self.y end,
+    Z = function(self) return self.z end,
+}
+vectorGetters.x, vectorGetters.y, vectorGetters.z = vectorGetters.X, vectorGetters.Y, vectorGetters.Z
 
 native.vectorMeta({
     __type = "Vector3",
@@ -902,8 +916,8 @@ local modules = {
     process = refusing("process", {
         args = arguments,
         env = {},
-        os = "windows",
-        arch = "x86_64",
+        os = native.os,
+        arch = native.arch,
         cwd = "",
         exit = native.stop,
     }),
@@ -937,6 +951,7 @@ end
 
 local globals = table.clone(types)
 globals.typeof = typeOf
+globals.type = typeName
 globals.print = print
 globals.warn = print
 globals.require = require

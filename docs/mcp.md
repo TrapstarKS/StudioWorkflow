@@ -185,9 +185,10 @@ studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren()
 | --- | --- |
 | `output`, `output_chars`, `truncated`, `next_offset` | What the script printed, up to `max_chars` (16,000), and its whole size. For more, repeat with `offset` set to `next_offset`. The script runs again |
 | `returned` | What it returned, as JSON. An instance becomes its path and an enum its name. Several values become a list. Over `max_chars` it comes as the start of that JSON, as text, with its whole size in `returned_chars`, and `offset` does not page it |
+| `exit_code` | Only when the script called `process.exit` with a number other than 0 |
 | `seconds`, `instances` | Time in the script, without opening the file, and the size of the file |
 
-- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. An error names its line, `script:3: …`, and is followed by what was printed before it.
+- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. A returned value also stops there, when it would take more than 256 MB as JSON. An error names its line, `script:3: …`, and is followed by what was printed before it.
 - `Destroy`, `Parent =`, `SetAttribute`, `Instance.new`, `serializePlace` and `writeFile` are errors: use `lune run` to change a copy. So are other files, the network, other processes and modules of your own. Pass data in `args`.
 - `GetDescendants` goes depth first, as in Roblox. Lune goes level by level, so the same list can come in another order.
 
