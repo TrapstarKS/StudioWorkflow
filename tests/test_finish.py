@@ -86,6 +86,13 @@ class InPlaceTests(FinishCase):
                          (True, "not_checked", "luau_check is not built"))
         self.assertIn("nothing compiled them", result["next"])
 
+    def test_without_the_compiler_nothing_is_saved(self):
+        for paths in (["A.luau"], None):
+            game = self.desk(syntax=RuntimeError("luau_check is not built"))
+            result = self.finish(game, paths=paths, save=True, confirm=True)
+            self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "in_place", "not_asked"))
+            self.assertNotIn("studio-save", game.commands)
+
     def test_an_edit_on_its_way_is_pending_and_names_only_the_files_left(self):
         game = self.desk({"changes": [edited("A.luau", "modified")]})
         result = self.finish(game, timeout=0)
