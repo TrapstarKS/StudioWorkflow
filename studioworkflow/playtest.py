@@ -1362,6 +1362,8 @@ def verdict(report):
                 "place_cache_hit", "perf_id", "log", "cancelled"):
         if report.get(key) is not None:
             result[key] = report[key]
+    if isinstance(report.get("place_source"), dict) and "not_latest" in report["place_source"]:
+        result["place_source"] = report["place_source"]
     for key in ("summary", "asset_summary", "error", "profile_note"):
         if isinstance(report.get(key), str):
             result[key] = report[key][:240].partition("\n")[0]

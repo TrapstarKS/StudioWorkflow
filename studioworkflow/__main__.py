@@ -166,7 +166,7 @@ def busy_details(error):
     return {}
 
 
-def saved_status(root, place):
+def saved_status(root, place, timeout=None):
     from .bridge import WorkspaceUnavailable, index_busy
     from .studio import save_status
 
@@ -177,7 +177,7 @@ def saved_status(root, place):
             workspace = Workspace(root, read_only=True)
             if place not in workspace.config["places"]:
                 raise unknown_place(place, workspace.config["places"])
-            return save_status(workspace, place)
+            return save_status(workspace, place, **({"timeout": timeout} if timeout else {}))
         except WorkspaceUnavailable as error:
             # The original first-use initialization is a write. Never retry it.
             if attempt or workspace is not None or busy_details(error):
@@ -474,6 +474,7 @@ def parser():
                                    'Bool, String, Int32 or Float64 (safe integer expected).')
     studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
+    studio_saved.add_argument("--timeout", type=float, help=argparse.SUPPRESS)  # play_test, with a saved copy to play
     fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts and the default sky of Roblox Studio from "
                                                      "Roblox for pictures (dry run without --confirm)")
     fonts.add_argument("--confirm", action="store_true")
@@ -738,7 +739,7 @@ def execute(args):
                     raise ValueError("Use one --targets JSON array of up to 64 KiB without duplicate keys") from None
             return saved_content.verify(args.root, args.place, args.path, version=args.version, sha256=args.sha256,
                                         targets=targets)
-        return saved_status(args.root, args.place)
+        return saved_status(args.root, args.place, args.timeout)
     if args.command in ONE_PLACE and not args.place:
         args.place = only_place(args.root)
     read_only = args.command in ("key-check", "status", "wait-ready", "search", "read", "changes", "history", "verify", "syntax", "console", "operation", "export-version", "packages", "payload-diff", "publish-history")
