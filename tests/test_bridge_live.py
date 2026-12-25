@@ -262,6 +262,31 @@ class Wait(LiveCase):
             current = connection.execute("SELECT inventory_id FROM sessions WHERE place='main'").fetchone()[0]
         self.assertEqual(answer["inventory_id"], current)
 
+    def test_a_wait_that_ends_well_says_what_else_is_left(self):
+        other, new, gone = (f"ReplicatedStorage/{name}.luau" for name in ("Other", "New", "Gone"))
+        self.open(self.record(), self.record("return 5\n", other), self.record("return 6\n", gone))
+        self.assertNotIn("others", self.ask(self.path), "only for a caller that asks")
+        self.assertIsNone(self.ask(self.path, others=True)["others"], "no file was looked at yet")
+        self.ws.archive_local_changes({})
+        with patch.object(bridge_live, "OTHERS_OPENED", 2):
+            self.assertIsNone(self.ask(self.path, others=True)["others"], "three files just saved have to be opened")
+        self.assertEqual(self.ask(self.path, others=True)["others"], {"count": 0, "files": []})
+        bridge.atomic_write(self.ws.work_file("main", other), "return 7\n")
+        bridge.atomic_write(self.ws.work_file("main", new), "return 8\n")
+        with self.ws.connect() as connection:
+            connection.execute("DELETE FROM file_bases WHERE path=?", (gone,))
+        self.ws.work_file("main", gone).unlink()
+        self.assertEqual(self.ask(self.path, others=True, flush=False)["others"], {"count": 3, "files": [
+            {"path": other, "state": "modified"}, {"path": new, "state": "local_only"},
+            {"path": gone, "state": "missing_local"}]})
+        with patch.object(bridge_live, "OTHERS_SHOWN", 1):
+            others = self.ask(self.path, others=True, flush=False)["others"]
+        self.assertEqual((others["count"], len(others["files"])), (3, 1))
+        self.assertNotIn("others", self.ask(self.path, new, others=True, flush=False), "one of them did not arrive")
+        self.ws.work_file("main", other).write_bytes(b"return '\xff'\n")
+        answer = self.ask(self.path, others=True, flush=False)
+        self.assertEqual((answer["done"], "others" in answer), (True, False), "nobody can read the other file")
+
     def test_an_echo_between_reads_does_not_confirm_an_undo(self):
         self.open()
         self.local("return 2\n")

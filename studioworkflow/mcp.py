@@ -2162,7 +2162,7 @@ def offline_wait_seconds(a):
 def tool_wait_synced(game, a, *, owns_files=False):
     offline_wait_seconds(a)
     asked = 60.0 if a.get("timeout") is None else float(a["timeout"])
-    a = {**a, "timeout": asked if owns_files else call_seconds(asked)}
+    a = {**a, "timeout": asked if owns_files else call_seconds(asked), "rest": {}}
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
@@ -2223,6 +2223,7 @@ def tool_wait_synced(game, a, *, owns_files=False):
                         del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
+    result.update(a["rest"])
     if cut and any(item["state"] == "pending" and item.get("sync") not in ("held", "blocked", "package") for item in results):
         result["continues"] = (f"One call waits at most {CALL_SECONDS} s. The sync goes on by itself: call wait_synced "
                                "again with the same paths.")
@@ -2419,7 +2420,8 @@ def waited_file(game, place, item, playing, timeout, *, ready=True):
 
 
 def wait_synced(game, a, place, paths):
-    """The bridge's own wait when it has one, else polling. Both answer in the same words."""
+    """The bridge's own wait when it has one, else polling. Both answer in the same words. a["rest"], when the caller
+    gives one, takes what the bridge says about the rest of the place."""
     grace = offline_wait_seconds(a)
     if isinstance(game, Game):
         timeout = float(a.get("timeout", 60))
@@ -2436,6 +2438,8 @@ def wait_synced(game, a, place, paths):
                 files = [{**item, "state": "waiting", "confirmed": False} if item["state"] == "synced" else item
                          for item in files]
             ready = answer.get("state") == "ready"
+            if trusted and "rest" in a and all(item.get("confirmed") is True for item in files):
+                a["rest"].update(mcp_bridge.rest_of_place(answer.get("others")))
             return ([waited_file(game, place, item, playing, timeout, ready=ready) for item in files],
                     waited or None, None)
         a = {**a, "timeout": max(0.0, timeout - waited)}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import itertools
 import json
 import math
@@ -19,6 +20,7 @@ ROUTES = ["poll", "wait", "wake"]
 POLL_SECONDS = 6  # the plugin gives its request 8
 WAIT_SECONDS = 25
 WAIT_PATHS = 200
+OTHERS_SHOWN, OTHERS_OPENED = 5, 32
 RECHECK_SECONDS = 0.25  # another process commits without telling this one
 SAVE_SETTLE_SECONDS = 0.3
 SHIPPED_DEBOUNCE_SECONDS = 1.5
@@ -226,9 +228,28 @@ class LiveSync:
             elapsed = time.monotonic() - started
             if answer["done"] or elapsed >= limit or stopped():
                 answer.update(timed_out=not answer["done"], elapsed_ms=round(elapsed * 1000))
+                if body.get("others") is True and paths and all(item["confirmed"] for item in answer["files"]):
+                    with suppress(OSError, ValueError, sqlite3.Error):  # a file nobody can read spoils no confirmation
+                        answer["others"] = self._other_files(place, set(paths))
                 return answer
             self._wait_activity(seen, min(limit - elapsed, RECHECK_SECONDS))
             time.sleep(0.02)
+
+    def _other_files(self, place, paths):
+        """How many files besides these, which the place holds, are not in sync, and the first of them. None when the
+        place or one of these files changed meanwhile, or when it takes long to tell, as right after a start."""
+        if place not in self.local_files.places:
+            return None
+        inventory, changes = self.differing_files(place, OTHERS_OPENED)
+        if inventory["state"] != "current" or changes is None or any(row["path"] in paths for row in changes):
+            return None
+        rows = [{"path": row["path"], "state": row["state"]} for row in changes]
+        with self.connect(durable=False) as connection:
+            unbased = connection.execute("""SELECT s.path FROM scripts s LEFT JOIN file_bases b
+                ON b.place=s.place AND b.path=s.path WHERE s.place=? AND b.path IS NULL""", (place,)).fetchall()
+        seen = self.local_files.places.get(place, {})
+        rows += [{"path": row["path"], "state": "missing_local"} for row in unbased if row["path"] not in seen]
+        return {"count": len(rows), "files": rows[:OTHERS_SHOWN]}
 
     def _wait_answer(self, place, paths):
         with self.path_batch(), self.connect(durable=False) as connection:

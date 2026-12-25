@@ -112,6 +112,26 @@ class WaitTests(BridgeCase):
         self.answers = [reply(item("A.luau", "synced"), item("B.luau", "synced"))]
         self.assertIs(self.wait("A.luau", "B.luau", timeout=5)["all_synced"], True)
 
+    def test_a_finished_wait_leaves_nothing_to_check_with_another_call(self):
+        self.answers = [{**reply(item("A.luau", "synced")), "others": {"count": 0, "files": []}}]
+        for result in (self.wait(timeout=5), self.wait("A.luau", timeout=5)):
+            self.assertIs(result["place_in_sync"], True)
+            self.assertIn("verify_sync, changes and status have nothing to add", result["done"])
+        self.assertIs(self.sent()[0]["others"], True)
+        left = [{"path": "B.luau", "state": "local_only"}]
+        self.answers = [{**reply(item("A.luau", "synced")), "others": {"count": 7, "files": left}}]
+        result = self.wait("A.luau", timeout=5)
+        self.assertEqual((result["all_synced"], result["place_in_sync"]), (True, False))
+        self.assertEqual((result["others"]["count"], result["others"]["files"]), (7, left))
+        self.assertNotIn("done", result)
+        self.answers = [reply(item("A.luau", "synced"))]  # a bridge that does not say
+        self.assertNotIn("place_in_sync", self.wait(timeout=5))
+
+    def test_the_rest_of_the_place_is_not_vouched_for_by_an_editor_that_left(self):
+        self.editor.return_value = edit_owner.View("recovering")
+        self.answers = [{**reply(item("A.luau", "synced")), "others": {"count": 0, "files": []}}]
+        self.assertNotIn("place_in_sync", self.wait(timeout=0.2))
+
     def test_an_editor_that_left_right_after_the_answer_confirms_nothing(self):
         self.editor.return_value = edit_owner.View("recovering")
         self.answers = [reply(item("A.luau", "synced"))]

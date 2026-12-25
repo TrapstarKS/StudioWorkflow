@@ -3939,8 +3939,9 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                 "line_endings_only": sum("line_endings_only" in change for change in changes)}
 
     @batch_paths
-    def differing_files(self, place):
-        changes = []
+    def differing_files(self, place, most=math.inf):
+        """(inventory, changes). The changes are None when the index leaves more than `most` files to open."""
+        changes, opened = [], 0
 
         def add(change, local, remote):
             if same_but_line_endings(local, remote):
@@ -3966,6 +3967,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                     ON b.place=s.place AND b.path=s.path WHERE b.place=? AND b.path=?""", (place, path)).fetchone()
                 if row is None:
                     continue
+                if (opened := opened + 1) > most:
+                    return inventory, None
                 local = read_text(self.work_file(place, path))
                 if local == row["source"] == row["remote"]:
                     continue
@@ -3980,6 +3983,8 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             for path in sorted(seen):
                 if path in based:
                     continue
+                if (opened := opened + 1) > most:
+                    return inventory, None
                 try:
                     local = read_text(self.work_file(place, path))
                 except (OSError, UnicodeError, ValueError):
