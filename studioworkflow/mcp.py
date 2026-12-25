@@ -2733,14 +2733,13 @@ PAGE_CHARS = 2000
 
 
 def page_arguments(a, action):
-    """The page of text and the attribute decoding a get asks for, as arguments of the CLI. Only get takes them,
-    and a value the reader would refuse stops here. An offset of 0 is sent: the reader then proves it paged."""
+    """The page of text and the attribute decoding a get asks for, as arguments of the CLI. Only get takes them (run
+    pages its output), and a value the reader would refuse stops here. An offset of 0 is sent: the reader then proves
+    it paged."""
     asked = [key for key in PAGE_LIMITS if a.get(key) is not None]
     decode = flag(a, "decode_attributes")
-    if action != "get":
-        if asked or decode:
-            raise ToolError("offset, max_chars and decode_attributes only go with action=get")
-        return []
+    if action != "get" and (decode or asked and action != "run"):
+        raise ToolError("offset, max_chars and decode_attributes only go with action=get (run takes offset and max_chars)")
     arguments = []
     for key in asked:
         low, high = PAGE_LIMITS[key]
@@ -2748,6 +2747,23 @@ def page_arguments(a, action):
             raise ToolError(f"{key} must be an integer from {low} to {high}")
         arguments += [f"--{key.replace('_', '-')}", a[key]]
     return arguments + (["--decode-attributes"] if decode else [])
+
+
+def run_arguments(a, action, absolute):
+    given = [key for key in ("code", "script", "args", "timeout") if a.get(key) is not None]
+    if action != "run":
+        if given:
+            raise ToolError(f"{', '.join(given)} only go with action=run")
+        return []
+    texts = a.get("args") or []
+    if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+        raise ToolError("args must be a list of texts")
+    if bool(a.get("code")) == bool(a.get("script")):
+        raise ToolError("run needs code (Luau text) or script (a .luau file), one of them")
+    arguments = [f"--code={a['code']}"] if a.get("code") else [f"--run={absolute(a['script'])}"]
+    if a.get("timeout") is not None:
+        arguments += ["--timeout", int(a["timeout"])]
+    return arguments + [f"--arg={text}" for text in texts]
 
 
 def tool_rbxl_query(game, a):
@@ -2772,7 +2788,7 @@ def tool_rbxl_query(game, a):
         raise ToolError('properties must be a list of property names, such as ["Source"]')
     for name in names:
         arguments.append(f"--property={name}")
-    arguments += page_arguments(a, action)
+    arguments += page_arguments(a, action) + run_arguments(a, action, absolute)
     if a.get("out"):
         out = Path(absolute(a["out"])).resolve()
         if not out.is_relative_to(Path(game.root).resolve()):
@@ -5254,7 +5270,13 @@ TOOLS = {
                                                  "description": "only these files (default: every file)"},
                       "limit": {**N, "description": "max errors listed (default 50)"}}),
     "rbxl_query": (tool_rbxl_query, "Inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, scan, get "
-                   "properties, export a subtree as .rbxm. Use instead of writing Lune scripts. Paths are dotted names from "
+                   "properties, export a subtree as .rbxm, run a Luau script. Use instead of Lune to read a file. "
+                   "RUN: code (or script, a .luau file) sees the file as place and game, with the Roblox API for reading "
+                   "(GetDescendants, IsA, CFrame math) and print; a Lune script that opens process.args[1] runs as it is. "
+                   "place:Query{class=, name=, tag=, under=} lists instances without a loop. output has what was printed "
+                   "and returned what the script returned, as JSON; truncated and next_offset page the output. It cannot "
+                   "change the file or read another one. "
+                   "Paths are dotted names from "
                    "the file's top-level instances (Workspace.Map.Door); duplicate names pick the first and report ambiguous. "
                    "Enums come by name (Enum.Material.Neon); a property the file keeps under another name is found "
                    "anyway (ClockTime is stored as TimeOfDay, Position inside CFrame: stored_as says which). The file "
@@ -5280,7 +5302,12 @@ TOOLS = {
                    "attribute_next_offset page their strings. A reader too old to page or decode is refused with an "
                    "update notice, and an answer too large for one reply is refused whole, never cut.",
                    {"file": {**S, "description": "place/model file; relative paths resolve against the game folder"},
-                    "action": {**S, "enum": ["tree", "find", "scan", "get", "export"], "description": "default tree"},
+                    "action": {**S, "enum": ["tree", "find", "scan", "get", "export", "run"],
+                               "description": "default tree"},
+                    "code": {**S, "description": "run: Luau text, such as return #place:Query{class=\"MeshPart\"}"},
+                    "script": {**S, "description": "run: a .luau file in place of code"},
+                    "args": {"type": "array", "items": S, "description": "run: process.args from the second one on"},
+                    "timeout": {**N, "description": "run: seconds the script may take (default 20, up to 50)"},
                     "path": {**S, "description": "tree: start (default: top level); get/export: the instance"},
                     "name": {**S, "description": "find, scan: case-insensitive substring of the name"},
                     "class": {**S, "description": "find: exact ClassName; scan: IsA"},
@@ -5301,12 +5328,13 @@ TOOLS = {
                     # No default key: a client that fills defaults in would send these with another action.
                     "offset": {"type": "integer", "minimum": PAGE_LIMITS["offset"][0],
                                "maximum": PAGE_LIMITS["offset"][1],
-                               "description": "get only: Unicode characters of each text value to skip (default 0). "
+                               "description": "get, run: Unicode characters of each text value, or of the output, to "
+                                              "skip (default 0). "
                                               "Pass the answer's next_offset unchanged for the following page"},
                     "max_chars": {"type": "integer", "minimum": PAGE_LIMITS["max_chars"][0],
                                   "maximum": PAGE_LIMITS["max_chars"][1],
-                                  "description": "get only: Unicode characters of each text value in one page "
-                                                 f"(default {PAGE_CHARS})"},
+                                  "description": "get, run: Unicode characters of each text value in one page "
+                                                 f"(default {PAGE_CHARS}), or of the output (default 16000)"},
                     "decode_attributes": {**B, "description": "get only: true returns typed attributes ({type, value}) "
                                                               "and attribute_status (default false: attributes come "
                                                               "undecoded, and only when properties lists them)"},

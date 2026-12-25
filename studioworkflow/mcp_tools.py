@@ -58,8 +58,9 @@ SHORT = {
                    **same("studio", "open", "save", "saved", "close", "wait"),
                    "tools": ("studio_tools", {}), "call": ("studio_call", {})}),
     "place_file": ("Reads a .rbxl or .rbxm file offline. action: tree (default), find (name, class), scan (properties, "
-                   "pattern, class, under, group_by), get (path, properties), export (out).", "tree",
-                   same("rbxl_query", "tree", "find", "scan", "get", "export")),
+                   "pattern, class, under, group_by), get (path, properties), export (out), run (code: a read-only Luau script "
+                   "that sees the file as place).", "tree",
+                   same("rbxl_query", "tree", "find", "scan", "get", "export", "run")),
     "console": ("New Studio Output lines from Edit and Play. since=0 reads all that is kept.", None, {}),
     "cloud": ("Open Cloud, as service.action. Anything that writes acts on the live game and needs confirm=true for that "
               "exact action, or shows a preview without it.", None, {
