@@ -661,7 +661,7 @@ def planned_route(target, place, studio):
 
 
 # These answer from what the bridge does now, so they wait for a stopped one to start. The rest go on meanwhile.
-BRIDGE_TOOLS = {"status", "wait_synced", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
+BRIDGE_TOOLS = {"status", "wait_synced", "finish", "apply", "hold", "change", "changes", "verify_sync", "checkpoint"}
 # These start, stop or replace the bridge themselves.
 BRIDGE_OWNERS = {"setup", "update", "connect", "disconnect", "studio"}
 
@@ -2681,6 +2681,11 @@ def unsent_reasons(game, place):
     lists = [report.get(name) for name in ("differing", "line_endings_only")]
     return {row.get("path"): {key: row[key] for key in ("sync", "detail") if row.get(key)}
             for rows in lists if isinstance(rows, list) for row in rows if isinstance(row, dict)}
+
+
+def tool_finish(game, a):
+    from . import finish
+    return finish.run(sys.modules[__name__], game, a)
 
 
 def tool_verify_sync(game, a):
@@ -5231,6 +5236,18 @@ TOOLS = {
                                                      "within timeout (default 0: at once). Not used when the sync "
                                                      "bridge is not running"},
                      "check_syntax": B}),
+    "finish": (tool_finish, "The last call of a script task, in place of check_syntax, wait_synced, verify_sync and studio "
+               "saved one by one: compiles the saved files, waits for them and proves that the place holds the same text. "
+               "Give every changed file in paths (none: the whole place). verdict is in_place, syntax_error, pending, "
+               "offline or not_in_place, ok is true only when all is proven, and next is what to do. save=true needs the "
+               "user's request and confirm=true: only after in_place it saves the place once, never repeats it, and "
+               "compares the saved version by hash (saved, content_saved, saved_differs, saved_not_compared, not_saved "
+               "or save_unknown). Past 50 s it answers a job_id for studio action=wait. Never publishes.",
+               {**PLACE, **FILE, "paths": {**A, "items": S, "description": "every changed script file"},
+                "timeout": {**N, "minimum": 0, "description": f"seconds to wait for the sync (default and most: {CALL_SECONDS})"},
+                "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS},
+                "save": {**B, "description": "also save the place to Roblox, once (never publishes)"},
+                "notes": {**S, "description": "save=true: version note, where the save takes one"}, **CONFIRM}),
     "verify_sync": (tool_verify_sync, "Check that the local files match the place: compares every file in "
                     "studio/<place>/Files with the last observed place source and lists differing files (with their sync "
                     "state), local-only files, scripts without a local file, and ambiguous scripts (siblings with the same "

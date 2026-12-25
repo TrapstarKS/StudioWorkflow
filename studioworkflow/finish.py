@@ -1,0 +1,201 @@
+"""One call from the last saved file to a verdict: syntax, delivery, the same text on both sides and, only when asked,
+one save whose version is compared by hash. It reads and saves through the tools that already do each part."""
+
+import copy
+import sqlite3
+import subprocess
+import time
+
+from . import mcp_jobs, observer_save
+from .change import CLOUD_VERSION_PROOF
+
+LISTED = 20
+SAVED_PATHS = 32  # files that one read of a saved version compares
+IN_PLACE = ("in_sync", "applied")
+AGAIN = "The sync goes on by itself. Call finish again with the same paths."
+NEXT = {
+    "pending": AGAIN,
+    "play": "The place is in Play: report the edit as pending, keep Play running and call finish after it.",
+    "busy": "The local index was busy and nothing was read. Call finish again.",
+    "offline": "status says what is connected and what to call. Do not report the files as delivered.",
+    "not_in_place": "Settle each file by its state, then call finish again. Do not report them as delivered.",
+}
+CHANGED = "A file changed while it was being checked. Call finish again."
+NEVER_AGAIN = "Do not save again. "
+COMPARE = NEVER_AGAIN + "studio action=saved with these paths shows whether a saved version holds them."
+SKIPPED = OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError
+
+
+def run(core, game, a):
+    saving = core.flag(a, "save")
+    if saving:
+        core.require_confirm(a, "save=true saves the place to Roblox. Nothing was done.")
+    if "notes" in a and (not saving or not isinstance(a["notes"], str)):
+        raise core.ToolError("notes must be text and only goes with save=true. Nothing was done.")
+    many = a.get("paths")
+    if many is not None and not isinstance(many, list):
+        raise core.ToolError("paths must be a list of file paths")
+    place, paths = core.mcp_reads.scripts(game, a, ([a["path"]] if a.get("path") else []) + (many or []))
+    paths = list(dict.fromkeys(paths))
+    call = core.CALLS.current()
+    if not saving or call is None:
+        return finish(core, game, a, place, paths, saving)
+    own = copy.copy(game)
+
+    def task():
+        with core.CALLS.lent(call):
+            return finish(core, own, a, place, paths, saving)
+    # A save must not be cut in the middle: past the limit of a call it goes on, and its handle tells how it ended.
+    return mcp_jobs.answer(game.root, place, "finish", task, core.CALL_SECONDS, core.CALLS)
+
+
+def finish(core, game, a, place, paths, saving):
+    began = time.monotonic()
+    seconds = core.call_seconds(core.CALL_SECONDS if a.get("timeout") is None else float(a["timeout"]))
+    report = in_place(core, game, place, paths, began + max(0.0, seconds), a.get("offline_wait") or 0)
+    delivered = report.pop("delivered", paths)
+    if saving:
+        report = save(core, game, a, place, delivered, report) if report["ok"] else {**report, "save": "not_asked"}
+    return {**report, "seconds": round(time.monotonic() - began, 1)}
+
+
+def phase(name):
+    if progress := mcp_jobs.callback():
+        progress({"phase": name})
+
+
+def in_place(core, game, place, paths, deadline, offline_wait):
+    """Whether these files compile and the place holds their text. Without paths, the whole place."""
+    phase("checking_files")
+    base, whole = {"ok": False, "place": place}, not paths
+    if whole:
+        listed = core.differing_files(game.cli("changes", "--place", place))
+        if listed is None:
+            raise core.ToolError(core.UNDATED_NOTE)
+        paths = sorted(listed)
+    files = core.place_files(game, place)
+    before = {path: core.file_stamp(core.place_file(files, path)) for path in paths}
+    present = [path for path in paths if before[path]]
+    syntax = compiled(core, game, place, [] if whole else present) if whole or present else {}
+    if syntax.get("ok") is False:
+        return {**base, "verdict": "syntax_error", "errors": syntax.get("errors"),
+                "next": "Fix these lines and call finish again. A saved file is sent as it is, so the place can already "
+                        "hold this text."}
+    unchecked = {} if syntax.get("ok") else {"syntax": "not_checked", "syntax_error": syntax.get("error")} if syntax else {}
+    if paths:
+        phase("waiting_for_sync")
+        answer = core.tool_wait_synced(game, {"place": place, "paths": paths, "offline_wait": offline_wait,
+                                              "timeout": max(0.0, deadline - time.monotonic())})
+        rows = answer["files"]
+        # A write can be confirmed while a newer text of the same file still waits.
+        left = [row if row["state"] not in IN_PLACE else {**row, "state": "pending"} for row in rows
+                if row["state"] not in IN_PLACE or row.get("local_matches_place") is False]
+        if left:
+            return {**base, **unchecked, **undelivered(left, len(rows), answer.get("note"))}
+        if before != {path: core.file_stamp(core.place_file(files, path)) for path in paths}:
+            return {**base, "verdict": "pending", "next": CHANGED}
+    if whole:
+        phase("comparing_place")
+        compared = game.cli("verify", "--place", place, "--limit", LISTED)
+        if compared.get("in_sync") is not True or (compared.get("inventory") or {}).get("state") != "current":
+            return {**base, **unchecked, **different(compared)}
+    return {"ok": True, "verdict": "in_place", "place": place, "checked": compared["matching"] if whole else len(paths),
+            **unchecked, "delivered": paths,
+            "next": "Nothing else to check: the place holds these files. No saved version was compared."}
+
+
+def compiled(core, game, place, paths):
+    try:
+        return game.cli("syntax", "--place", place, "--limit", LISTED, *(part for path in paths for part in ("--path", path)))
+    except (core.ToolError, *SKIPPED) as error:  # without the compiler the delivery still has an answer
+        return {"ok": None, "error": str(error)[:300]}
+
+
+def undelivered(rows, total, note):
+    states = {row["state"] for row in rows}
+    playing = any(row.get("blocked_by") == "play" for row in rows)
+    waiting = states <= {"pending"} and not any(row.get("sync") in ("held", "blocked", "package") for row in rows)
+    kind = ("play" if playing else "pending" if waiting else "busy" if "busy" in states else
+            "offline" if states & {"offline", "waiting_for_editor"} else "not_in_place")
+    kept = [{key: row[key] for key in ("path", "state", "sync", "detail", "operation", "result", "next") if row.get(key)}
+            for row in rows[:LISTED]]
+    if note is None:
+        note = " | ".join(sorted({row["note"] for row in rows if row.get("note")})) or None
+    return {"verdict": "pending" if kind in ("play", "busy") else kind, "in_place": total - len(rows), "not_in_place": len(rows),
+            "files": kept, **({"note": note} if note else {}),
+            "next": next((row["next"] for row in kept if "next" in row), NEXT[kind])}
+
+
+def different(compared):
+    counts = {key: compared[key] for key in ("differing_count", "local_only_count", "missing_local_count") if compared.get(key)}
+    lists = {key: compared[key] for key in ("differing", "local_only", "missing_local") if compared.get(key)}
+    observed = compared.get("state") == "ready" and (compared.get("inventory") or {}).get("state") == "current"
+    kind = "play" if compared.get("state") == "play" else "not_in_place" if observed else "offline"
+    return {"verdict": "pending" if kind == "play" else kind, "in_place": compared.get("matching"), **counts, **lists,
+            "next": NEXT[kind]}
+
+
+def receipt_confirmed(receipt, place):
+    if receipt.get("via") == observer_save.VIA:
+        return observer_save.confirmed(receipt, place)
+    return (receipt.get("via") == "studio-mcp" and receipt.get("state") in ("saved", "nothing_new")
+            and receipt.get("proof") != CLOUD_VERSION_PROOF and receipt.get("receipt_confirmed", True) is True
+            and receipt.get("ok", True) is True and not receipt.get("error") and receipt.get("place", place) == place)
+
+
+def save(core, game, a, place, paths, report):
+    """One request, whatever it answers. After it only the saved version is read."""
+    if core.CALLS.gave_up():
+        return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "next": "The call was cancelled before the save."}
+    phase("saving")
+    wanted = {"place": place, "action": "save", **({"notes": a["notes"]} if a.get("notes") else {})}
+    try:
+        receipt = core.tool_studio(game, wanted)
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("state"), str):
+            raise ValueError("The save gave no answer that says what it did.")
+    except core.studio_lifecycle.Busy as error:
+        earlier = bool(error.status.get("unconfirmed_receipt"))
+        return {**report, "ok": False, "verdict": "save_unknown" if earlier else "not_saved", "save": "not_asked",
+                "note": str(error), "next": COMPARE if earlier else
+                "The files are in the place and nothing was saved: another Studio operation holds this place."}
+    except (core.ToolError, *SKIPPED) as error:
+        return {**report, "ok": False, "verdict": "save_unknown", "save": "unknown", "note": str(error),
+                "next": COMPARE}
+    state, confirmed = receipt["state"], receipt_confirmed(receipt, place)
+    version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
+    report = {**report, "save": state, "receipt_confirmed": confirmed, "instance_edits_verified": False,
+              **{key: receipt[key] for key in ("code", "error", "instance_edits_from_this_server") if receipt.get(key)}}
+    if state not in ("saved", "nothing_new", "unconfirmed"):
+        return {**report, "ok": False, "verdict": "not_saved",
+                "next": receipt.get("next") or receipt.get("action") or receipt.get("note") or "status says what to do."}
+    if not paths:
+        return {**report, "ok": confirmed, "verdict": "saved" if confirmed else "save_unknown",
+                **({"version": version} if version else {}), "saved_content": "not_compared",
+                "next": ("" if confirmed else NEVER_AGAIN) + "studio action=saved with paths compares files with the saved version."}
+    phase("checking_saved_content")
+    return {**report, **saved_content(core, game, place, paths, version, confirmed)}
+
+
+def saved_content(core, game, place, paths, version, confirmed):
+    rows = []
+    try:
+        for start in range(0, len(paths), SAVED_PATHS):
+            query = {"paths": paths[start:start + SAVED_PATHS], **({"version": version} if version else {})}
+            answer = core.saved_proof(game, place, query)
+            version = answer["version"]
+            rows += answer["scripts"]
+    except (core.ToolError, KeyError, *SKIPPED) as error:
+        return {"ok": False, "verdict": "saved_not_compared" if confirmed else "save_unknown", "saved_content": "not_compared",
+                **({"version": version} if version else {}), "note": str(error)[:300],
+                "next": NEVER_AGAIN + "studio action=saved with these paths compares them once Open Cloud can be read."}
+    missing = [{key: row[key] for key in ("path", "contained", "reason") if key in row}
+               for row in rows if row.get("contained") is not True]
+    if missing or len(rows) != len(paths):
+        return {"ok": False, "verdict": "saved_differs" if confirmed else "save_unknown", "version": version,
+                "saved_content": "differs", "files": missing[:LISTED],
+                "next": NEVER_AGAIN + "This version is not shown to hold these files: check changes, then studio action=saved."}
+    if not confirmed:
+        return {"ok": True, "verdict": "content_saved", "version": version, "saved_content": "sha256",
+                "next": NEVER_AGAIN + "This version holds the files. Who saved it and any instance edit are not proven."}
+    return {"ok": True, "verdict": "saved", "version": version, "saved_content": "sha256",
+            "next": "Nothing else to call: this saved version holds the files. It was not published."}

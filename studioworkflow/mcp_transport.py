@@ -59,6 +59,7 @@ def retry_safe(name, args):
     return (name in ("status", "wait_synced", "read_script", "read", "changes", "place_diff",
                      "check_syntax", "verify_sync", "studio_tools")
             or name == "studio" and args.get("action") == "saved"
+            or name == "finish" and args.get("save", False) is False
             or name == "studio_call" and args.get("tool") in ("list_roblox_studios", "get_studio_state"))
 
 
