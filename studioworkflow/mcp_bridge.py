@@ -3,7 +3,7 @@ of a bridge that stopped."""
 
 from __future__ import annotations
 
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 import http.client
 import json
 import sqlite3
@@ -127,6 +127,16 @@ RUNNING_SECONDS = 2.0  # how long a bridge seen running is not looked at again
 FAILED_SECONDS = 30.0
 FAILURES = ("supervisor_error", "bridge_bind_failed", "repeated_start_failure")
 JUST_STARTED_SECONDS = 10.0  # Studio or the observer calls in again within a few seconds
+
+
+@contextmanager
+def auto_start():
+    global AUTO_START
+    before, AUTO_START = AUTO_START, True
+    try:
+        yield
+    finally:
+        AUTO_START = before
 
 
 class Watch:

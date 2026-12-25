@@ -261,6 +261,7 @@ class RestartTests(BridgeCase):
             output.truncate(0)
             output.seek(0)
             self.assertEqual(cli.main(["--root", str(self.root), "call", "status"]), 0)
+            self.assertFalse(mcp_bridge.AUTO_START)
         self.assertEqual(json.loads(output.getvalue())["bridge_start"]["state"], "restarted")
         self.assertEqual(self.waited[1:], [mcp_bridge.START_SECONDS])
 
