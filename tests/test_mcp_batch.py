@@ -350,6 +350,16 @@ class ReadSeveralTests(ObserverCase):
         self.assertEqual((answer["source"], len(answer["results"])), ("last_export", 3))
         self.assertIn("no instance", answer["results"][1]["error"])
 
+    def test_a_saved_copy_does_not_answer_with_another_instance_for_a_name_with_dots(self):
+        self.game.live.side_effect = mcp.NotLive("state: stopped")
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+        # The place has Workspace["A.B"] and Workspace.A.B, and the file reader takes the second.
+        self.query.side_effect = lambda query: {**PART, "name": query["path"].split(".")[-1], "path": query["path"]}
+        answer = self.call("get_instance", paths=[["Workspace", "A.B"], ["Workspace", "Door~1"]], properties=["Anchored"])
+        self.assertIn("led to B, not to A.B", answer["results"][0]["error"])
+        self.assertEqual(answer["results"][1]["name"], "Door")
+
     def test_path_and_paths_together_are_refused(self):
         for arguments in ({"path": "Workspace", "paths": self.PATHS}, {"paths": []}, {"paths": [""]}):
             with self.subTest(arguments=arguments), self.assertRaises(mcp.ToolError):
