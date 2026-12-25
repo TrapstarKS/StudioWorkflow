@@ -445,17 +445,17 @@ After the last edit of a script task call `finish` once with every changed file 
 | `offline` | No editor observes the place. |
 | `not_in_place` | A file needs a decision, such as a conflict, a hold or a script that does not exist in the place yet. |
 
-Without `paths` it covers the whole place: every file is compiled and compared, as `verify_sync` does.
+Without `paths` it covers the whole place: every file is compiled and compared, as `verify_sync` does. That costs more, and with `save` only the files that still differed when the call began are compared with the saved version. With none, `saved_content` is `not_compared`. Name the files to prove them.
 
 `save: true` needs a request from the user and `confirm: true`. Only after `in_place` it asks for one save, as `studio` action `save` does, and then compares every file with that version by SHA-256. Nothing is published. Whatever the save answers, it is never asked again.
 
 | `verdict` with `save` | Meaning |
 | --- | --- |
-| `saved` | The save has a receipt and `version` holds the files. Without `paths` no file is compared and `saved_content` says so. |
+| `saved` | The save has a receipt and `version` holds the files. `saved_files` counts the ones compared. |
 | `content_saved` | `version` holds the files, but nothing proves that this call saved it or that it has the latest instance edits. |
 | `saved_differs`, `saved_not_compared` | There is a receipt, but a file differs in that version or Open Cloud could not be read. |
 | `not_saved` | Nothing was saved. `next` says why. |
-| `save_unknown` | The answer was lost. Do not save again: `studio` action `saved` with the same `paths` compares them. |
+| `save_unknown` | The answer was lost, now or in an earlier save that holds this one back. Do not save again: `studio` action `saved` with the same `paths` compares them. |
 
 A call answers within 50 seconds. A save that needs longer goes on and leaves a `job_id` for `studio` action `wait`. From a terminal, `finish --path FILE --path FILE [--save --confirm]` does the same, waits for the end and exits with 1 unless `ok` is true.
 
