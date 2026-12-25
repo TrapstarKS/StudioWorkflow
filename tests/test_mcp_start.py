@@ -112,7 +112,7 @@ class InstalledTools(unittest.TestCase):
         prebuilt._machine.cache_clear()
         with patch.object(platform, "machine", side_effect=AssertionError("asked WMI")):
             found = prebuilt._machine()
-        self.assertEqual(found, platform.machine().lower())
+        self.assertIn(found, ("amd64", "arm64", "x86"))  # platform.machine() itself is empty when WMI is busy
 
 
 @unittest.skipUnless(os.name == "nt", "Windows")
