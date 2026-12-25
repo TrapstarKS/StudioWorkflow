@@ -3,8 +3,6 @@
 import argparse
 import contextlib
 from functools import lru_cache
-import getpass
-from http.client import RemoteDisconnected
 import json
 import math
 import os
@@ -15,7 +13,13 @@ import sys
 import time
 
 from . import __version__
-from .bridge import Workspace
+from .cli_input import LIMIT, Parser, json_value, standard_input
+
+
+def Workspace(root, **options):
+    """The index. Importing the bridge costs more than a command that needs none, such as syntax or --help."""
+    from .bridge import Workspace as index
+    return index(root, **options)
 
 
 def rbxl_command(args):
@@ -32,7 +36,8 @@ def rbxl_command(args):
 
 
 # With a single place configured these may leave out --place, as the MCP tools do.
-ONE_PLACE = ("wait-ready", "read", "changes", "checkpoint", "verify", "console", "syntax", "history")
+ONE_PLACE = ("wait-ready", "read", "changes", "checkpoint", "verify", "console", "syntax", "history", "apply", "rebase",
+             "checkout", "release", "resume", "packages", "studio-open", "studio-save", "studio-saved", "studio-close")
 PLACE_HELP = "place alias (optional when the workspace has one place)"
 
 
@@ -44,6 +49,9 @@ def only_place(root):
         error.details = {"places": places}
         raise error
     return places[0]
+
+
+JSON_OPTIONS = ("steps", "players", "watch", "perf", "replication", "ids", "asset_paths")
 
 
 def play_command(args):
@@ -60,13 +68,15 @@ def play_command(args):
                                       "probe_target", "strict_apis", "until", "profile", "limit", "on", "allow_http")
                if (value := getattr(args, key, None)) is not None}
     options = playtest.asset_options(options)
+    if sum(getattr(args, field, None) == "-" for field in JSON_OPTIONS) > 1:
+        raise ValueError("Only one option can read standard input. Give the others as @FILE.")
     if getattr(args, "steps", None) is not None:
         try:
-            options["steps"] = json.loads(args.steps)
-        except (ValueError, RecursionError):
-            raise ValueError("--steps must be a JSON array of actions") from None
+            options["steps"] = json_value(args.steps, "--steps")
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"--steps must be a JSON array of actions. {error}") from None
         if not isinstance(options["steps"], list):
-            raise ValueError("--steps must be a JSON array of actions")
+            raise ValueError("--steps must be a JSON array of actions, such as [{\"wait\": 1}]")
     if getattr(args, "script", None):
         options["local_scripts"] = args.script
     if getattr(args, "devices", None):
@@ -86,11 +96,11 @@ def play_command(args):
         raw = getattr(args, field, None)
         if raw is not None:
             try:
-                value = json.loads(raw)
+                value = json_value(raw, f"--{field.replace('_', '-')}")
                 if type(value) not in kinds:
-                    raise ValueError
-            except (ValueError, RecursionError):
-                raise ValueError(f"Invalid --{field.replace('_', '-')} JSON. Use the play_test format.") from None
+                    raise ValueError(f"It is a {type(value).__name__}")
+            except (ValueError, RecursionError) as error:
+                raise ValueError(f"Invalid --{field.replace('_', '-')} JSON. Use the play_test format. {error}") from None
             options[field] = value
     root = args.root.resolve()
     if args.source or args.place is not None:
@@ -139,8 +149,8 @@ def live_command(args):
 
     if args.timeout is not None and not .5 <= args.timeout <= 15:
         raise ValueError("--timeout must be between 0.5 and 15 seconds")
-    code = sys.stdin.read(1_048_577) if args.stdin else args.code
-    if len(code.encode("utf-8")) > 1_048_576:
+    code = standard_input() if args.stdin else args.code
+    if len(code.encode("utf-8")) > LIMIT:
         raise ValueError("live-luau code exceeds 1 MiB")
     with contextlib.closing(mcp.Game(args.root)) as game:
         result = mcp.tool_live_luau(game, {"code": code, "place": args.place, "timeout": args.timeout,
@@ -222,12 +232,12 @@ def progress_callback(args):
 @lru_cache(maxsize=1)
 def parser():
     """Cached: building it costs more than most commands, and parsing never changes it."""
-    result = argparse.ArgumentParser(description="Search and edit Roblox Studio scripts locally.")
+    result = Parser(description="Search and edit Roblox Studio scripts locally.")
     result.add_argument("--version", action="version", version=__version__)
     result.add_argument("--root", type=Path,
                         help="game workspace or projects catalog directory (default: current directory); "
                              "also accepted after the command")
-    commands = result.add_subparsers(dest="command", required=True)
+    commands = result.commands = result.add_subparsers(dest="command", required=True)
     play = commands.add_parser("play-test", help="run a headless Play on a local, saved or exported live copy",
                                allow_abbrev=False)
     seed = commands.add_parser("seed-assets", aliases=["seed_assets"], allow_abbrev=False,
@@ -270,7 +280,8 @@ def parser():
     play.add_argument("--user", help="simulate a username or UserId without logging in")
     play.add_argument("--seconds", type=float, help="game seconds")
     play.add_argument("--real-seconds", type=float, help="wall-clock budget in seconds")
-    play.add_argument("--steps", help="JSON array of Play actions, including optional captures")
+    play.add_argument("--steps", help="JSON array of Play actions, including optional captures. Like every JSON option "
+                      "here it also takes - (standard input) or @FILE")
     play.add_argument("--mode", choices=("play", "edit", "check"))
     play.add_argument("--force", action="store_true", default=None, help="do not reuse a previous Play result")
     devices = play.add_mutually_exclusive_group()
@@ -337,11 +348,20 @@ def parser():
         command = project_commands.add_parser(name)
         command.add_argument("names", nargs="*", help="registered project names")
         command.add_argument("--all", action="store_true", help="explicitly select every registered project")
-    call = commands.add_parser("call", help="invoke a synchronous MCP tool with JSON arguments", allow_abbrev=False)
+    call = commands.add_parser("call", help="run an MCP tool and wait for its answer", allow_abbrev=False)
     call.add_argument("tool")
-    call.add_argument("--json", default="{}", help="JSON object or - to read from stdin")
+    call.add_argument("arguments", nargs="?", help="the same as --json")
+    call.add_argument("--json", help="JSON object, - for standard input or @FILE (default {})")
+    done = commands.add_parser("finish", allow_abbrev=False, help="last command of a script task: syntax, delivery, the same "
+                                                                  "text in the place and, with --save --confirm, one save")
+    done.add_argument("--place", help=PLACE_HELP)
+    done.add_argument("--path", action="append", help="a changed script file (repeatable; default: the whole place)")
+    done.add_argument("--timeout", type=float, help="seconds to wait for the sync (default 50)")
+    done.add_argument("--save", action="store_true", help="save the place to Roblox once, and compare the saved version")
+    done.add_argument("--confirm", action="store_true", help="the user asked for this save")
+    done.add_argument("--notes", help="with --save: version note, where the save takes one")
     change = commands.add_parser("change", allow_abbrev=False, help="guarded script replacements")
-    change.add_argument("--json", required=True, help="MCP change arguments, or - for stdin")
+    change.add_argument("--json", required=True, help="MCP change arguments, - for standard input or @FILE")
     diff = commands.add_parser("place-diff", aliases=["place_diff"], help="observed script events since a cursor")
     diff.add_argument("--place")
     diff.add_argument("--since", type=int)
@@ -422,12 +442,12 @@ def parser():
         if name in ("apply", "rebase"):
             readiness_option(command)
         if name == "apply":
-            selection = command.add_mutually_exclusive_group(required=True)
-            selection.add_argument("--place")
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument("--place", help=PLACE_HELP)
             selection.add_argument("--places", help="comma-separated aliases; copy the first place's local source to each, opening Studio as needed")
             progress_option(command)
         else:
-            command.add_argument("--place", required=True)
+            command.add_argument("--place", help=PLACE_HELP)
         command.add_argument("--path", required=True)
         if name == "rebase":
             command.add_argument("--keep", choices=("local", "studio"),
@@ -441,7 +461,7 @@ def parser():
     operation = commands.add_parser("operation")
     operation.add_argument("id")
     packages = commands.add_parser("packages", help="list Studio packages that contain scripts")
-    packages.add_argument("--place", required=True)
+    packages.add_argument("--place", help=PLACE_HELP)
     publish = commands.add_parser("package-publish", help="publish a package version from Studio (dry run without --confirm)")
     publish.add_argument("--place", required=True)
     publish.add_argument("--package", required=True, help="package ID, root path or root name")
@@ -458,7 +478,7 @@ def parser():
     creator.add_argument("--user", help="user ID that owns the package")
     create.add_argument("--confirm", action="store_true")
     studio_open = commands.add_parser("studio-open", help="open a configured place in Roblox Studio")
-    studio_open.add_argument("--place", required=True)
+    studio_open.add_argument("--place", help=PLACE_HELP)
     progress_option(studio_open)
     studio_save = commands.add_parser(
         "studio-save", help="save without publishing via Team Create or Studio save_place on Windows and macOS",
@@ -471,7 +491,7 @@ def parser():
                      "Without StudioMCP, Windows can still make that read-only check and macOS requires user action. "
                      "--wait-ready waits only for the Edit inventory. Saving never publishes, closes Studio or "
                      "reconnects the observer."))
-    studio_save.add_argument("--place", required=True)
+    studio_save.add_argument("--place", help=PLACE_HELP)
     studio_save.add_argument("--notes", help="request a version history title through save_place")
     progress_option(studio_save)
     readiness_option(studio_save)
@@ -480,7 +500,7 @@ def parser():
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
                      "Use --path to verify selected script contents by hash and --targets for stored properties "
                      "and attributes in the same version. Reads only. No save request or proof of authorship."))
-    studio_saved.add_argument("--place", required=True)
+    studio_saved.add_argument("--place", help=PLACE_HELP)
     studio_saved.add_argument("--path", action="append", help="verify Source by SHA-256 for this Files path (repeatable)")
     studio_saved.add_argument("--targets", action="append", metavar="JSON",
                               help='one array of 1–32 targets, preferably - for stdin. Example: '
@@ -500,7 +520,7 @@ def parser():
                      "save_place. For pending script edits in a verified Edit session without save_place, "
                      "Windows may wait up to 300 seconds for Team Create autosave. An unconfirmed save blocks "
                      "the close request. Reconnecting the observer is a separate action requiring its own approval."))
-    studio_close.add_argument("--place", required=True)
+    studio_close.add_argument("--place", help=PLACE_HELP)
     progress_option(studio_close)
     studio_publish = commands.add_parser("studio-publish",
                                          help="publish the latest saved version to players via Open Cloud, no Studio needed (dry run without --confirm)")
@@ -567,6 +587,7 @@ def ask(question, default):
 
 
 def ask_key(root):
+    import getpass
     from .studio import KEY_HELP
     print("\nOpen Cloud API key (optional; needed for packages, studio-close/publish and servers-restart).\n" + KEY_HELP)
     path = input("Key file path [Enter = paste the key instead]: ").strip()
@@ -656,43 +677,68 @@ def initialize(args):
     return result
 
 
-def json_argument(raw):
-    if raw == "-":
-        raw = sys.stdin.read(1_048_577)
-    if len(raw.encode("utf-8")) > 1_048_576:
-        raise ValueError("JSON input exceeds 1 MiB")
+def job_only_in_the_server(name, data):
+    """A handle lives in the process that gave it, and this one ends with its answer."""
+    if name in ("play_test", "seed_assets") and data.keys() & {"run_id", "cancel", "report_offset"}:
+        raise ValueError(f"A run_id lives in the MCP server that gave it. Here call {name} waits for the whole run.")
+    if name == "studio" and (data.get("background") or data.get("action") == "wait"):
+        raise ValueError("A job_id lives in the MCP server that gave it. Here studio open, save and close wait for the end: "
+                         "leave background out.")
 
-    def unique(items):
-        result = {}
-        for name, value in items:
-            if name in result:
-                raise ValueError("Duplicate JSON field")
-            result[name] = value
-        return result
-    return json.loads(raw, object_pairs_hook=unique)
+
+def played(mcp, game, name, data):
+    """The report of a run that takes longer than one call, whole."""
+    route = {"place": data["place"]} if data.get("place") else {}
+    result = mcp.call_tool(game, name, data)
+    try:
+        while isinstance(result, dict) and result.get("running"):
+            result = mcp.call_tool(game, name, {"run_id": result["run_id"], **route})
+    except KeyboardInterrupt:
+        mcp.call_tool(game, name, {"run_id": result["run_id"], "cancel": True, **route})
+        raise
+    if isinstance(result, dict) and result.get("truncated") and "next_offset" in result:
+        text, offset = "", 0
+        while offset is not None:
+            page = mcp.call_tool(game, name, {"run_id": result["run_id"], "report_offset": offset, **route})
+            text, offset = text + page["report_json"], page["next_offset"]
+        return json.loads(text)
+    return result
 
 
 def invoke(args):
-    from . import mcp
+    from . import mcp, mcp_tools
     name = args.command.replace("-", "_")
-    if name in ("change", "call"):
-        name = args.tool if name == "call" else name
-        data = json_argument(args.json)
+    if name == "call":
+        if args.arguments is not None and args.json is not None:
+            raise ValueError("Give the arguments once: --json JSON, or the JSON right after the tool")
+        name, data = args.tool.replace("-", "_"), json_value(next(
+            (given for given in (args.json, args.arguments) if given is not None), "{}"))
+    elif name == "change":
+        data = json_value(args.json)
     elif name == "read":
-        data = {"paths": json_argument(args.batch), "place": args.place}
+        data = {"paths": json_value(args.batch, "--batch"), "place": args.place}
+    elif name == "finish":
+        data = {"place": args.place, "save": args.save, "confirm": args.confirm,
+                **{key: value for key, value in (("paths", args.path), ("timeout", args.timeout), ("notes", args.notes))
+                   if value is not None}}
     else:
         data = {"place": args.place, "limit": args.limit}
         if args.since is not None:
             data["since"] = args.since
-    if name not in mcp.TOOLS or not isinstance(data, dict):
-        raise ValueError("Expected an MCP tool name and a JSON object.")
-    if name in ("play_test", "seed_assets") or name == "studio" and (
-            data.get("background") or data.get("action") == "wait"):
-        raise ValueError("For asynchronous handles use MCP. For one-shot jobs use play-test or seed-assets.")
+    if not isinstance(data, dict):
+        raise ValueError("The arguments of a tool are a JSON object, such as {\"place\": \"main\"}")
+    name, data = mcp_tools.resolve(name, data)
+    if name not in mcp.TOOLS:
+        import difflib
+        near = difflib.get_close_matches(name, mcp.TOOLS, 3)
+        raise ValueError(f"There is no MCP tool {name!r}. " + (f"Did you mean {' or '.join(near)}? " if near else "")
+                         + "Tools: " + ", ".join(mcp.TOOLS))
+    job_only_in_the_server(name, data)
     if data.get("place") is None:
         data.pop("place", None)
     with contextlib.closing(mcp.find_target(args.root.resolve())) as game:
-        result = mcp.call_tool(game, name, data)
+        run = played if name in ("play_test", "seed_assets") else lambda mcp, *call: mcp.call_tool(*call)
+        result = run(mcp, game, name, data)
         if isinstance(result, mcp.studio_session.Capture):
             return result.details
         return result
@@ -700,7 +746,7 @@ def invoke(args):
 
 def execute(args):
     args.root = workspace_root(args)
-    if args.command in ("call", "change", "place-diff", "place_diff") or (
+    if args.command in ("call", "change", "finish", "place-diff", "place_diff") or (
             args.command == "read" and getattr(args, "batch", None) is not None):
         return invoke(args)
     if args.command == "projects":
@@ -734,6 +780,15 @@ def execute(args):
         return play_command(args)
     if args.command in ("live-luau", "live_luau"):
         return live_command(args)
+    if args.command in ONE_PLACE and not args.place and getattr(args, "places", None) is None:
+        args.place = only_place(args.root)
+    if args.command == "syntax":  # compares nothing with the place, so it needs no index
+        from .config import read_config
+        from .syntax import check_syntax
+        places = read_config(args.root)["places"]
+        if args.place not in places:
+            raise unknown_place(args.place, places)
+        return check_syntax(args.root.resolve(), args.place, args.path, max(1, args.limit))
     if args.command == "studio-saved":
         if args.path is not None or args.version is not None or args.sha256 is not None or args.targets is not None:
             from . import saved_content
@@ -741,13 +796,8 @@ def execute(args):
             if args.targets is not None:
                 if len(args.targets) != 1:
                     raise ValueError("Give --targets once with one JSON array")
-                raw = args.targets[0]
-                if raw == "-":
-                    raw = sys.stdin.read(saved_content.MAX_TARGET_BYTES + 1)
                 try:
-                    if raw == "-" or len(raw.encode()) > saved_content.MAX_TARGET_BYTES:
-                        raise ValueError
-                    targets = json_argument(raw)
+                    targets = json_value(args.targets[0], "--targets", saved_content.MAX_TARGET_BYTES)
                     if not isinstance(targets, list):
                         raise ValueError
                 except (ValueError, RecursionError):
@@ -755,9 +805,7 @@ def execute(args):
             return saved_content.verify(args.root, args.place, args.path, version=args.version, sha256=args.sha256,
                                         targets=targets)
         return saved_status(args.root, args.place, args.timeout)
-    if args.command in ONE_PLACE and not args.place:
-        args.place = only_place(args.root)
-    read_only = args.command in ("key-check", "status", "wait-ready", "search", "read", "changes", "history", "verify", "syntax", "console", "operation", "export-version", "packages", "payload-diff", "publish-history")
+    read_only = args.command in ("key-check", "status", "wait-ready", "search", "read", "changes", "history", "verify", "console", "operation", "export-version", "packages", "payload-diff", "publish-history")
     if args.command == "studio-save" and (args.root / ".studio-workflow" / "index.sqlite3").is_file():
         read_only = True
     waiting = args.command == "wait-ready" or (getattr(args, "wait_ready", None) is not None and args.place)
@@ -845,9 +893,6 @@ def workspace_command(args, resources, read_only, waiting):
         return workspace.verify(args.place, max(1, args.limit))
     if args.command == "console":
         return workspace.console(args.place, args.since, args.level, args.source, args.contains, max(1, args.limit))
-    if args.command == "syntax":
-        from .syntax import check_syntax
-        return check_syntax(workspace.root, args.place, args.path, max(1, args.limit))
     if args.command == "packages":
         from .packages import list_packages
         return list_packages(workspace, args.place)
@@ -957,7 +1002,7 @@ def main(argv=None):
                 # A Windows console code page cannot show every character, such as the claude CLI's check marks.
                 text = json.dumps(result, indent=2)
             print(text)
-        if args.command in ("change", "call", "studio-save") and isinstance(result, dict) and result.get("ok") is False:
+        if args.command in ("change", "call", "finish", "studio-save") and isinstance(result, dict) and result.get("ok") is False:
             return 1
         if args.command == "studio-save" and result.get("state") not in ("saved", "nothing_new"):
             return 1
@@ -995,6 +1040,7 @@ def main(argv=None):
         details = {**(getattr(error, "details", None) or {}), **busy_details(error)}
         if details.get("reason") == "database_locked":
             details.setdefault("hint", "Check status, changes and pending operations before repeating a write.")
+        from http.client import RemoteDisconnected
         if isinstance(error, RemoteDisconnected) and args.command in ("studio-save", "studio-publish"):
             details = {"code": "cloud_disconnected", "hint": "Check Open Cloud connectivity and the current saved or published version before retrying"}
             place = getattr(args, "source", None) or args.place
