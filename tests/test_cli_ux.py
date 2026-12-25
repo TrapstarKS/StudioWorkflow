@@ -288,6 +288,7 @@ class UsualMistakesTest(WorkspaceCase):
         self.assertTrue(self.refused("connect", "--place", "main").endswith(
             "connect is an MCP tool, not a command. Run it with: call connect --json '{...}'"))
         self.assertIn("call cloud_luau --json", self.refused("cloud-luau"))
+        self.assertTrue(self.refused("play_test").endswith("It is play-test"))  # call does not run it
         self.assertIn("unknown command 'verfy'. Close ones: verify", self.refused("verfy"))
         self.assertTrue(self.refused("zzzz").endswith("unknown command 'zzzz'. --help lists them all"))
         self.assertIn("projects_command", self.refused("projects", "zzzz"))
