@@ -274,7 +274,7 @@ class Game:
 
     def cloud(self):
         from .opencloud import OpenCloud
-        return OpenCloud(SimpleWorkspace(self))  # each call reads the key file, which can hold a new key
+        return OpenCloud(SimpleWorkspace(self), CALLS)  # each call reads the key file, which can hold a new key
 
     # --- Studio's own MCP server ---
 
@@ -611,10 +611,8 @@ def is_number(value):
 
 
 INSTANCE_WRITES = ("set_properties", "create_instance", "undo")
-# The rest that changes something without a confirm field. An ignored field could be the one that names the place or
-# that asks for a harmless run, such as read_only=true in cloud_luau.
-UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint", "cloud_luau", "game_passes",
-                      "developer_products")
+# The rest that changes something without a confirm field. An ignored field could be the one that names the place.
+UNCONFIRMED_WRITES = ("setup", "connect", "disconnect", "hold", "pause_sync", "checkpoint")
 
 
 def call_tool(target, name, arguments):
@@ -1179,9 +1177,14 @@ def flag(arguments, field):
     return value
 
 
-def require_confirm(arguments, what):
+def require_confirm(arguments, what, **sends):
+    """sends: what the call would send, for the user to see in the refusal."""
     if not flag(arguments, "confirm"):
-        raise ToolError(f"{what} Repeat the call with confirm: true only after the user explicitly asked for it.")
+        shown = compact_json({name: value for name, value in sends.items() if value is not None}) if sends else ""
+        shown = shown and f" It would send {shown[:600]}{'...' if len(shown) > 600 else ''}. Nothing was sent."
+        error = ToolError(f"{what}{shown} Repeat the call with confirm: true only after the user explicitly asked for it.")
+        error.details = {"code": "confirmation_required", "action": "Show the user what it does and ask before confirm: true."}
+        raise error
 
 
 # --- session tools ---
@@ -5187,27 +5190,59 @@ def send_verified_studio(game, proxy, name, arguments):
 
 # --- Open Cloud tools ---
 
+def cloud_write(game, place, action, task):
+    """A write to Open Cloud, or its preview. What outlasts a call goes on, and its job tells how it ended. The time
+    that the call waited in line counts: its client does not know of the line."""
+    call = CALLS.current()
+    if call is None or not isinstance(game, Game):
+        return task()
+
+    def work():
+        with CALLS.lent(call):
+            return task()
+    seconds = max(CALL_SECONDS / 10, call.began + CALL_SECONDS - time.monotonic())
+    return mcp_jobs.answer(game.root, place, action, work, seconds, CALLS, "Open Cloud")
+
+
 def tool_cloud_luau(game, a):
     place = game.place(a.get("place"))
     if a.get("task"):
         return game.cloud().poll_luau(a["task"])
     script = a.get("script")
     if not script and a.get("file"):
-        script = Path(a["file"]).read_text(encoding="utf-8")
+        from .cli_input import text_of
+        script = text_of(Path(a["file"]).read_bytes(), a["file"])
     if not script:
         raise ToolError("give script (Luau source) or file")
-    return game.cloud().run_luau(game.universe(place), game.place_id(place), script, version=a.get("version"),
-                                 timeout_seconds=a.get("timeout", 60), wait_seconds=a.get("wait", 90))
+    require_confirm(a, "cloud_luau runs this code on a Roblox server with the real data stores of the game.",
+                    place_id=game.place_id(place), version=a.get("version"), script=script)
+    from .opencloud import LUAU_WAIT
+    wait = LUAU_WAIT if a.get("wait") is None else float(a["wait"])
+    if (call := CALLS.current()) is not None:
+        wait = min(wait, call.began + LUAU_WAIT - time.monotonic())
+    return cloud_write(game, place, "cloud_luau", lambda: game.cloud().run_luau(
+        game.universe(place), game.place_id(place), script, version=a.get("version"),
+        timeout_seconds=60 if a.get("timeout") is None else a["timeout"], wait_seconds=wait))
 
 
 def monetization(kind):
     def tool(game, a):
         place = game.place(a.get("place"))
+        action = a.get("action", "list")
         fields = {k: a.get(k) for k in ("name", "description", "price", "isForSale", "isManagedPricingEnabled")}
         if kind == "game-passes":
             fields["isTrialEnabled"] = a.get("isTrialEnabled")
-        return game.cloud().monetization(kind, game.universe(place), a.get("action", "list"), a.get("id"), fields,
-                                         a.get("image"), a.get("page_token"), a.get("for_sale"))
+
+        def task():
+            return game.cloud().monetization(kind, game.universe(place), action, a.get("id"), fields,
+                                             a.get("image"), a.get("page_token"), a.get("for_sale"))
+        if action in ("list", "get"):
+            return task()
+        if action not in ("create", "update"):
+            raise ToolError("action must be list, get, create or update")
+        name = kind.replace("-", "_")
+        require_confirm(a, f"{name} {action} changes what real players can buy.", id=a.get("id"), **fields, image=a.get("image"))
+        return cloud_write(game, place, f"{name} {action}", task)
     return tool
 
 
@@ -5215,41 +5250,50 @@ def tool_datastore(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "list_stores")
     if action in ("set", "delete", "increment"):
-        require_confirm(a, f"{action} changes live player data.")
+        require_confirm(a, f"{action} changes live player data.",
+                        **{k: a.get(k) for k in ("store", "scope", "key", "value", "amount")})
     if action == "set" and a.get("value") is None:
         raise ToolError("set needs value. Nothing was changed.")
     if action == "increment" and (not float(a.get("amount") or 0).is_integer() or not float(a.get("amount") or 0)):
         raise ToolError("increment needs amount, a whole number other than 0. Nothing was changed.")
-    return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
-                                  a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
+
+    def task():
+        return game.cloud().datastore(game.universe(place), action, a.get("store"), a.get("key"), a.get("scope"),
+                                      a.get("value"), a.get("prefix"), a.get("page_token"), a.get("limit"), a.get("amount"))
+    return task() if action in ("list_stores", "list", "get") else cloud_write(game, place, f"datastore {action}", task)
 
 
 def tool_messaging(game, a):
     place = game.place(a.get("place"))
-    require_confirm(a, "Publishing reaches every live server of the experience.")
+    require_confirm(a, "Publishing reaches every live server of the experience.", topic=a.get("topic"), message=a.get("message"))
     if not a.get("topic") or a.get("message") is None:
         raise ToolError("publish_message needs topic and message. Nothing was published.")
-    return game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message"))
+    return cloud_write(game, place, "publish_message",
+                       lambda: game.cloud().publish_message(game.universe(place), a.get("topic"), a.get("message")))
 
 
 def tool_experience(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "info")
-    cloud = game.cloud() if action in ("info", "update_place") else None
     if action == "info":
-        universe = game.universe(place)
+        cloud, universe = game.cloud(), game.universe(place)
         return {"universe_id": universe, "universe": cloud.universe(universe), "place": cloud.place(universe, game.place_id(place))}
     if action == "update_place":
-        require_confirm(a, "This changes the public place page.")
         fields = {k: a.get(k) for k in ("displayName", "description", "serverSize")}
-        return cloud.update_place(game.universe(place), game.place_id(place), fields)
+        require_confirm(a, "This changes the public place page.", **fields)
+        return cloud_write(game, place, "update_place",
+                           lambda: game.cloud().update_place(game.universe(place), game.place_id(place), fields))
     if action == "restart_servers":
         arguments = ["servers-restart", "--place", place]
-        if a.get("bleed_minutes"):
-            arguments += ["--bleed-minutes", int(a["bleed_minutes"])]
+        if a.get("bleed_minutes") is not None:
+            minutes = float(a["bleed_minutes"])
+            if not minutes.is_integer() or not 0 <= minutes <= 60:
+                raise ToolError("bleed_minutes must be a whole number from 1 to 60 (0 or left out: the servers close at once). "
+                                "Nothing was restarted.")
+            arguments += ["--bleed-minutes", int(minutes)]
         if flag(a, "confirm"):
             arguments.append("--confirm")
-        return game.cli(*arguments)
+        return cloud_write(game, place, action, lambda: game.cli(*arguments))
     if action == "publish":
         source = a.get("from")
         arguments = ["studio-publish", "--place", place] + ([f"--from={source}"] if source else [])
@@ -5261,7 +5305,7 @@ def tool_experience(game, a):
             arguments += ["--only", *paths]
         if flag(a, "confirm"):
             arguments.append("--confirm")
-        return game.cli(*arguments)
+        return cloud_write(game, place, action, lambda: game.cli(*arguments))
     if action == "publish_history":
         return game.cli("publish-history", "--place", place)
     if action == "key_check":
@@ -5273,14 +5317,18 @@ def tool_badges(game, a):
     place = game.place(a.get("place"))
     action = a.get("action")
     if action == "create":
-        require_confirm(a, "Creating a badge can spend Robux.")
-        return game.cloud().create_badge(game.universe(place), a.get("name"), a.get("description", ""), a.get("image"),
-                                         int(a.get("expected_cost", 0)))
+        if not isinstance(a.get("name"), str) or not a["name"].strip():
+            raise ToolError("badges create needs name. Nothing was created.")
+        fields = {k: a.get(k) for k in ("name", "description", "image", "expected_cost", "enabled")}
+        require_confirm(a, "Creating a badge can spend Robux.", **fields)
+        return cloud_write(game, place, "badges create",
+                           lambda: game.cloud().create_badge(game.universe(place), **fields))
     if action == "update":
         fields = {k: a.get(k) for k in ("name", "description", "enabled")}
         if a.get("image") or all(value is None for value in fields.values()):
             raise ToolError("update changes name, description or enabled, not the image. Nothing was changed.")
-        return game.cloud().update_badge(a.get("id"), fields)
+        require_confirm(a, "badges update changes a badge that real players see.", id=a.get("id"), **fields)
+        return cloud_write(game, place, "badges update", lambda: game.cloud().update_badge(a.get("id"), fields))
     raise ToolError("action must be create or update")
 
 
@@ -5288,12 +5336,16 @@ def tool_bans(game, a):
     place = game.place(a.get("place"))
     action = a.get("action", "list")
     if action in ("ban", "unban"):
-        require_confirm(a, f"{action} affects a real player.")
+        require_confirm(a, f"{action} affects a real player.", **{k: a.get(k) for k in (
+            "user_id", "duration_seconds", "display_reason", "private_reason", "exclude_alts")})
     if action == "ban" and a.get("duration_seconds") is not None and float(a["duration_seconds"]) < 1:
         raise ToolError("duration_seconds must be 1 or more. Without it the ban has no end. Nobody was banned.")
-    return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
-                                     a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
-                                     a.get("page_token"))
+
+    def task():
+        return game.cloud().restrictions(game.universe(place), action, a.get("user_id"), a.get("duration_seconds"),
+                                         a.get("display_reason"), a.get("private_reason"), a.get("exclude_alts", False),
+                                         a.get("page_token"))
+    return task() if action in ("list", "get") else cloud_write(game, place, f"bans {action}", task)
 
 
 def tool_packages(game, a):
@@ -5307,7 +5359,7 @@ def tool_packages(game, a):
             arguments.append("--offline")
         if flag(a, "confirm"):
             arguments.append("--confirm")
-        return game.cli(*arguments)
+        return cloud_write(game, place, "packages publish", lambda: game.cli(*arguments))
     raise ToolError("action must be list or publish")
 
 
@@ -5790,20 +5842,25 @@ TOOLS = {
                      "template": {**B, "description": "open_place with an ID from the last template page"},
                      "local_file": {**S, "description": "absolute path of a local file already open in Studio"}}),
     "cloud_luau": (tool_cloud_luau, "Run Luau on a Roblox cloud server against the saved place (no Studio; DataModel "
-                   "changes are not saved; DataStores work). Returns return values and logs. task polls a running task.",
-                   {**PLACE, "script": S, "file": S, "version": N, "timeout": N, "wait": N, "task": S}),
+                   "changes are not saved; the DataStores are the real ones, so a script needs confirm). Returns return "
+                   "values and logs. One that still runs answers its task: call again with task, never with the script.",
+                   {**PLACE, "script": S, "file": S, "version": N, "timeout": N,
+                    "wait": {**N, "description": "seconds before answering with task (default and most: 45)"}, "task": S,
+                    **CONFIRM}),
     "game_passes": (monetization("game-passes"), "Game passes via Open Cloud: list, get, create, update (name, "
-                                                 "description, price, isForSale, image file). list answers ID, name, "
+                                                 "description, price, isForSale, image file). create and update need "
+                                                 "confirm. list answers ID, name, "
                                                  "price, icon and sale state; get or full=true everything.",
                     {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                      "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "isTrialEnabled": B,
-                     "image": S, "for_sale": B, "page_token": S, "full": B}),
+                     "image": S, "for_sale": B, "page_token": S, "full": B, **CONFIRM}),
     "developer_products": (monetization("developer-products"), "Developer products via Open Cloud: list, get, "
-                                                               "create, update. list answers ID, name, price and "
+                                                               "create, update (these two need confirm). list "
+                                                               "answers ID, name, price and "
                                                                "sale state; get or full=true everything.",
                            {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                             "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "image": S,
-                            "for_sale": B, "page_token": S, "full": B}),
+                            "for_sale": B, "page_token": S, "full": B, **CONFIRM}),
     "datastore": (tool_datastore, "Standard data stores: list_stores, list (keys), get; set, increment and delete change "
                   "live data and need confirm.",
                   {**PLACE, "action": {**S, "enum": ["list_stores", "list", "get", "set", "increment", "delete"]},
@@ -5815,7 +5872,7 @@ TOOLS = {
                    {**PLACE, "action": {**S, "enum": ["info", "update_place", "restart_servers", "publish", "publish_history", "key_check"]},
                     "displayName": S, "description": S, "serverSize": N, "bleed_minutes": N, "from": S,
                     "only": {**A, "items": S}, **CONFIRM}),
-    "badges": (tool_badges, "Badges: create (may spend Robux; confirm) or update (name, description, enabled).",
+    "badges": (tool_badges, "Badges: create (may spend Robux) or update (name, description, enabled). Both need confirm.",
                {**PLACE, "action": {**S, "enum": ["create", "update"]}, "id": S, "name": S, "description": S,
                 "enabled": B, "image": S, "expected_cost": N, **CONFIRM}),
     "bans": (tool_bans, "Experience bans: list, get, ban, unban (ban/unban need confirm).",
@@ -6002,10 +6059,10 @@ class Unconfigured:
 
 
 class Call:
-    __slots__ = ("id", "stop", "abandoned", "turn", "waiting")
+    __slots__ = ("id", "stop", "abandoned", "turn", "waiting", "began")
 
     def __init__(self, request_id, turn):
-        self.id, self.turn = request_id, turn
+        self.id, self.turn, self.began = request_id, turn, time.monotonic()
         self.stop = None
         self.abandoned = self.waiting = False
 

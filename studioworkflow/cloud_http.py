@@ -44,6 +44,14 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request, source, code, message, headers, url)
 
 
+def stop_if_cancelled(calls):
+    """Asked right before a write leaves, and before each repeat of one that the rate limit turned away."""
+    if calls is not None and calls.gave_up():
+        error = RuntimeError("Cancelled. Nothing was sent.")
+        error.details = {"code": "cancelled", "action": "Ask the user before sending it again.", "state": "cancelled"}
+        raise error
+
+
 def urlopen(request, *, timeout, context=None):
     """urllib's urlopen, with the same errors."""
     return urllib.request.build_opener(_Handler(context), _Redirects).open(request, timeout=timeout)

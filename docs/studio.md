@@ -214,7 +214,7 @@ Open Cloud publishes the entire saved source place. The observer covers scripts 
 studioworkflow servers-restart --place lobby [--place arena] [--bleed-minutes N] [--all-versions]
 ```
 
-This is a dry run. Add `--confirm` only for an explicitly authorized restart of those places. The key needs `universe:write`.
+This is a dry run. Add `--confirm` only for an explicitly authorized restart of those places. `--bleed-minutes` takes 1 to 60. Without it, or with 0, the players are disconnected at once. The key needs `universe:write`.
 
 ## Shared packages
 

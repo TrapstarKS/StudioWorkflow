@@ -17,12 +17,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request
 
-from .cloud_http import urlopen
+from .cloud_http import stop_if_cancelled, urlopen
 from .packages import read_key, tls_context
 
 BASE = "https://apis.roblox.com"
 RETRIES = 4
 SECONDS = 60  # for one answer. A read that is asked again without one stays inside it
+LUAU_WAIT = 45  # a client drops a call after a minute, and with it the task of code that already runs
+POLL_SECONDS = 3
 
 
 UNKNOWN = " The change may have been made: read it back before sending it again."
@@ -66,10 +68,12 @@ def _hint(url):
 
 
 class OpenCloud:
-    def __init__(self, workspace):
-        self.key = read_key(workspace)
+    calls = None  # an mcp.Calls: a cancelled call sends no write
 
-    def call(self, method, path, *, query=None, body=None, form=None, files=None, content_type=None):
+    def __init__(self, workspace, calls=None):
+        self.key, self.calls = read_key(workspace), calls
+
+    def call(self, method, path, *, query=None, body=None, form=None, files=None, content_type=None, seconds=SECONDS):
         url = BASE + path
         if query:
             url += "?" + urlencode({k: (str(v).lower() if isinstance(v, bool) else v) for k, v in query.items() if v is not None})
@@ -81,9 +85,11 @@ class OpenCloud:
             data = json.dumps(body).encode()
             headers["Content-Type"] = content_type or "application/json"
         delay = 1.0
-        left = SECONDS
+        left = seconds
         unknown = "" if method == "GET" else UNKNOWN
         for attempt in range(RETRIES + 1):
+            if method != "GET":
+                stop_if_cancelled(self.calls)
             request = Request(url, data=data, method=method, headers=headers)
             began = time.monotonic()
             try:
@@ -147,8 +153,8 @@ class OpenCloud:
         if action == "create":
             if item_id:
                 raise CloudError("create makes a new item and takes no id. Use update to change one. Nothing was created.")
-            if not form.get("name"):
-                raise CloudError("name is required")
+            if not str(form.get("name") or "").strip():
+                raise CloudError("name is required. Nothing was created.")
             return self.call("POST", root, form=form, files=files)
         if action == "update":
             if not form and not files:
@@ -162,21 +168,24 @@ class OpenCloud:
             return result
         raise CloudError(f"unknown action {action}")
 
-    def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=90):
-        wait_seconds = 90 if wait_seconds is None else float(wait_seconds)  # before the POST: after it the script runs
-        base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{int(version)}" if version else "")
+    def run_luau(self, universe, place, script, version=None, timeout_seconds=60, wait_seconds=LUAU_WAIT):
+        # Everything that can refuse comes before the POST: after it the script runs.
+        deadline = time.monotonic() + (LUAU_WAIT if wait_seconds is None else float(wait_seconds))
+        base = f"/cloud/v2/universes/{universe}/places/{place}" + (f"/versions/{_whole('version', version)}" if version else "")
         task = self.call("POST", f"{base}/luau-execution-session-tasks",
                          body={"script": script, "timeout": f"{max(1, min(int(timeout_seconds), 300))}s"})
         path = task.get("path")
         if not path:
             raise CloudError(f"Unexpected task response: {task}. The code may have run.{UNKNOWN}")
-        deadline = time.monotonic() + wait_seconds
         while task.get("state") in (None, "QUEUED", "PROCESSING", "STATE_UNSPECIFIED"):
-            if time.monotonic() > deadline:
-                return {"state": task.get("state"), "task": path, "note": "Still running; call again with the task path to poll"}
-            time.sleep(2)
+            left = deadline - time.monotonic()
+            if left <= 0 or self.calls is not None and self.calls.gave_up():
+                return {"state": task.get("state"), "task": path,
+                        "note": "The script was sent and still runs. Do not run it again: call again with the task path to poll"}
+            time.sleep(min(2, left))
             try:
-                task = self.call("GET", f"/cloud/v2/{path}")
+                # A look that hangs may not take the task with it: the caller still has to get it.
+                task = self.call("GET", f"/cloud/v2/{path}", seconds=min(SECONDS, max(POLL_SECONDS, left)))
             except CloudError as error:  # without the path, the only way on would be to run the code again
                 return {"state": "UNKNOWN", "task": path, "error": str(error),
                         "note": "The script was sent and may have run, but its state could not be read. Do not run it again: "
@@ -242,9 +251,12 @@ class OpenCloud:
         return self.call("PATCH", f"/cloud/v2/universes/{universe}/places/{place}",
                          query={"updateMask": ",".join(fields)}, body=fields)
 
-    def create_badge(self, universe, name, description="", image=None, expected_cost=0, payment_source=1):
-        form = {"name": name, "description": description, "paymentSourceType": payment_source,
-                "expectedCost": expected_cost, "isActive": True, "idempotencyKey": str(uuid.uuid4())}
+    def create_badge(self, universe, name, description="", image=None, expected_cost=0, payment_source=1, enabled=True):
+        if not isinstance(name, str) or not name.strip():
+            raise CloudError("name is required. Nothing was created.")
+        form = {"name": name, "description": "" if description is None else description, "paymentSourceType": payment_source,
+                "expectedCost": 0 if expected_cost is None else _whole("expected_cost", expected_cost),
+                "isActive": enabled is not False, "idempotencyKey": str(uuid.uuid4())}
         return self.call("POST", f"/legacy-badges/v1/universes/{universe}/badges", form=form,
                          files={"files": Path(image)} if image else {})
 
@@ -302,6 +314,8 @@ def _multipart(fields, files):
     boundary = "----studioworkflow" + secrets.token_hex(12)
     parts = []
     for name, value in fields.items():
+        if value is None:
+            continue  # it would be sent as the word None
         if isinstance(value, bool):
             value = "true" if value else "false"
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())

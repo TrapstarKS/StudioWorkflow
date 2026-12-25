@@ -394,7 +394,7 @@ class KeyCheckRequestsTest(unittest.TestCase):
         scopes = [{"name": "asset", "operations": ["read", "write"]}, {"name": "universe-places", "operations": ["write"]},
                   {"name": "legacy-asset", "operations": ["manage"]}, {"name": "universe", "operations": ["write"]}]
 
-        def call(request):
+        def call(request, **_):
             if request.full_url.endswith("/introspect"):
                 return {"name": "k", "enabled": True, "expired": False, "scopes": scopes}
             if request.full_url.startswith("https://apis.roblox.com/universes/v1/places/"):

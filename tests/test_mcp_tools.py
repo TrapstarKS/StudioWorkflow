@@ -168,21 +168,20 @@ class ShortListTests(unittest.TestCase):
                                 ("cloud", {"action": "bans.ban", "user_id": "1"}),
                                 ("cloud", {"action": "publish_message", "topic": "t", "message": "m"}),
                                 ("cloud", {"action": "badges.create", "name": "n"}),
-                                *(("cloud", {"action": action, "id": "1", **extra})
-                                  for action in sorted(mcp_tools.CONFIRMED["cloud"]) for extra in ({}, {"confirm": "true"}))):
+                                ("luau", {"action": "cloud", "script": "x()"}),
+                                *(("cloud", {"action": f"{tool}.{action}", "id": "1", "name": "n", **extra})
+                                  for tool, action in (("game_passes", "create"), ("game_passes", "update"),
+                                                       ("developer_products", "create"), ("developer_products", "update"),
+                                                       ("badges", "update")) for extra in ({}, {"confirm": "true"}))):
             with self.subTest(name=name, arguments=arguments):
                 reply = mcp.handle(self.game, request(name, place="main", **arguments))
                 self.assertTrue(reply["isError"])
                 self.assertIn("confirm", text(reply))
 
-    def test_a_cloud_write_without_a_confirmation_of_its_own_asks_only_under_the_short_name(self):
-        for action in sorted(mcp_tools.CONFIRMED["cloud"]):
-            with self.subTest(action=action):
-                tool, own = action.split(".")
-                arguments = {"action": action, "id": "1", "confirm": True}
-                self.assertEqual(mcp_tools.resolve("cloud", arguments), (tool, {"action": own, "id": "1"}))
-                self.assertEqual(mcp_tools.resolve(tool, {"action": own, "id": "1"}), (tool, {"action": own, "id": "1"}))
-                self.assertIs(mcp_tools.help_text(mcp.TOOLS, {"topic": f"cloud.{action}"})["needs_confirm"], True)
+    def test_a_confirmation_of_a_cloud_write_reaches_the_older_tool(self):
+        self.assertEqual(mcp_tools.resolve("cloud", {"action": "badges.update", "id": "1", "confirm": True}),
+                         ("badges", {"action": "update", "id": "1", "confirm": True}))
+        self.assertIn("confirm", mcp_tools.help_text(mcp.TOOLS, {"topic": "cloud.game_passes.update"})["fields"])
         self.assertEqual(mcp_tools.resolve("cloud", {"action": "game_passes.list"}), ("game_passes", {"action": "list"}))
 
     def test_studio_opens_nothing_when_the_short_call_names_no_action(self):

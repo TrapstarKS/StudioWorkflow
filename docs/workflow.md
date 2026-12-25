@@ -125,7 +125,7 @@ Use per-workspace login startup or group execution for a given workspace. `proje
 
 Every command that takes `--place` for one script or for Studio may leave it out when the workspace has one place. Publishing and server restarts always name it.
 
-An option with JSON (`--json`, `--batch`, `--steps`, `--targets` and the others of `play-test`) takes the text, `-` for standard input or `@FILE`. UTF-8 with or without a mark, the UTF-16 of PowerShell and both line endings are read. Prefer `-` or `@FILE` where a shell drops quotes, as Windows PowerShell does.
+An option with JSON (`--json`, `--batch`, `--steps`, `--targets` and the others of `play-test`) takes the text, `-` for standard input or `@FILE`. UTF-8 with or without a mark, the UTF-16 of PowerShell and both line endings are read. Text in another code page, as `echo` in `cmd.exe` sends it, is refused and nothing runs: its letters could only be guessed. Prefer `-` or `@FILE` where a shell drops quotes, as Windows PowerShell does.
 
 ## Read several scripts
 

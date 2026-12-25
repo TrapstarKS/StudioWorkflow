@@ -63,6 +63,40 @@ class JsonInputTests(Case):
                              cwd=ROOT, env=environment, capture_output=True, timeout=60)
         self.assertEqual(run.stdout.decode().strip(), ascii(STEPS), run.stderr[-500:])
 
+    def test_text_in_another_code_page_is_refused_and_never_guessed(self):
+        text = json.dumps({"value": "a\u00e7\u00e3o"}, ensure_ascii=False)
+        file = self.base / "value.json"
+        for data, byte in ((text.encode("cp850"), "0x87"), (text.encode("cp1252"), "0xe7"),
+                           (text.encode().replace(b"value", b"val\x96ue"), "0x96"), (text.encode("utf-16")[:-1], "UTF-16")):
+            file.write_bytes(data)
+            for raw in ("-", f"@{file}"):
+                with self.subTest(data=data, raw=raw), stdin(data), \
+                        self.assertRaisesRegex(ValueError, f"{byte}.*Nothing was run. Send it as UTF-8"):
+                    cli_input.json_value(raw)
+        self.configure()
+        environment = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": ""}
+        run = subprocess.run([sys.executable, "-m", "studioworkflow", "--root", str(self.root), "call", "datastore", "--json", "-"],
+                             input=text.encode("cp850"), cwd=ROOT, env=environment, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Nothing was run", json.loads(run.stderr)["error"])
+
+    def test_a_script_in_another_code_page_never_reaches_the_place_or_the_cloud(self):
+        self.configure()
+        script = self.base / "a.luau"
+        script.write_bytes("print('a\u00e7\u00e3o')\r\n".encode("cp850"))
+        with mock.patch.object(mcp, "call_tool") as call, stdin(script.read_bytes()):
+            code, _, error = self.invoke("live-luau", "--place", "main", "--stdin", "--confirm")
+        self.assertEqual(code, 1)
+        self.assertIn("Nothing was run", json.loads(error)["error"])
+        call.assert_not_called()
+        game = mock.Mock(spec=mcp.Game)
+        with self.assertRaisesRegex(ValueError, "a.luau.*Nothing was run"):
+            mcp.call_tool(game, "cloud_luau", {"file": str(script), "confirm": True})
+        game.cloud.assert_not_called()
+        script.write_bytes(b"\xef\xbb\xbfreturn 1\r\n")
+        mcp.call_tool(game, "cloud_luau", {"file": str(script), "confirm": True})
+        self.assertEqual(game.cloud.return_value.run_luau.call_args.args[2], "return 1\n")
+
     def test_a_bad_value_says_where_and_how_to_send_it(self):
         for raw, said in (("{place:main}", "near '{place:main}'"), ("", "Expecting value"), ('{"a":1,"a":2}', "'a'"),
                           ("@missing.json", "cannot read missing.json")):

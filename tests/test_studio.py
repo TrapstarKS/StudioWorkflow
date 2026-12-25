@@ -17,15 +17,28 @@ class RestartServersTest(unittest.TestCase):
                 studio.restart_servers(self.workspace, ["main", "nope"])
             read_key.assert_not_called()
 
-    def test_dry_run_sends_nothing_and_clamps_bleed(self):
+    def test_dry_run_sends_nothing(self):
         with mock.patch.object(studio.packages, "read_key", return_value="k"), \
                 mock.patch.object(studio, "universe_of", return_value=9), \
                 mock.patch.object(studio.packages, "call") as call:
-            result = studio.restart_servers(self.workspace, ["main", "hub"], bleed_minutes=500)
+            result = studio.restart_servers(self.workspace, ["main", "hub"], bleed_minutes=60)
         call.assert_not_called()
         self.assertEqual(result["state"], "dry_run")
         self.assertEqual(result["request"], {"placeIds": [1, 2], "closeAllVersions": False,
                                              "bleedOffServers": True, "bleedOffDurationMinutes": 60})
+
+    def test_a_grace_period_is_given_as_asked_or_nothing_is_restarted(self):
+        with mock.patch.object(studio.packages, "read_key", return_value="k"), \
+                mock.patch.object(studio, "universe_of", return_value=9), \
+                mock.patch.object(studio.packages, "call") as call:
+            for minutes in (0.5, 0.9, -3, 61, 500, "0.5", "soon", True, None):
+                with self.subTest(minutes=minutes), self.assertRaisesRegex(ValueError, "Nothing was restarted"):
+                    studio.restart_servers(self.workspace, ["main"], confirm=True, bleed_minutes=minutes)
+            call.assert_not_called()
+            for minutes, given in ((0, None), (5, 5), ("5", 5), (5.0, 5), (60, 60)):
+                body = studio.restart_servers(self.workspace, ["main"], confirm=True, bleed_minutes=minutes)["request"]
+                self.assertEqual(body.get("bleedOffDurationMinutes"), given)
+                self.assertEqual("bleedOffServers" in body, given is not None)
 
     def test_confirm_posts_to_the_universe(self):
         with mock.patch.object(studio.packages, "read_key", return_value="k"), \

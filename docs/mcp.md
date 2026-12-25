@@ -75,7 +75,7 @@ The table above names 45 tools, whose texts and fields fill a client's context b
 - Most take an `action`, and each action is one of the other 44 tools with the same fields, order and confirmations. `{"action":"wait","paths":[...]}` on `sync` is `wait_synced`. On `cloud` the action is the tool, a dot and its own action, as in `datastore.get`.
 - The list shows the fields of every action together. One that the action called does not take, such as `save` on `wait`, is refused before anything runs, and the answer names the action that takes it.
 - `help` without a topic lists every action with its longer name. `topic: "play.run"` or `topic: "play_test"` returns the full text and fields, and `topic: "pages/save"` a page of the skill.
-- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 45 names as before, so an installed skill, a permission rule or a script that uses them keeps working. `cloud` also asks for `confirm: true` to create or update a game pass or developer product and to update a badge, which the longer names do at once.
+- `tools/call` accepts both sets of names in either mode. A server started without the option lists the 45 names as before, so an installed skill, a permission rule or a script that uses them keeps working. Both ask for the same confirmations.
 
 #### Rules to redo for the short list
 
@@ -98,7 +98,7 @@ A client matches permission rules, "always allow" answers and hooks by tool name
 
 The offline tools need binaries from `tools/`. The Team Create observer and headless `play_test` need binaries from `tc/`. [Selection and compatibility](#binaries) apply independently to each tool. The Studio proxy uses [Studio's launcher](studio.md#studiomcp-discovery).
 
-Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Other protected writes, such as data store updates, refuse unconfirmed requests. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
+Use JSON booleans. A string or number cannot authorize an action. Require explicit permission for the exact target and action even when a tool has no confirmation switch. For `experience` publishing or server restarts and `packages` publishing, omit `confirm` for a preview. Review the result before ever passing `confirm: true`. Every other Open Cloud write refuses without it, and the refusal shows what the call would send: `cloud_luau` with a script, `create` and `update` of `game_passes`, `developer_products` and `badges`, and the writes of `datastore`, `bans`, `publish_message` and `experience`. Nothing is sent by then. Treat `cloud_luau` as live execution. A tool that changes something refuses a field it does not take before it does anything: correct the name instead of dropping the field. `read_only: true` belongs to `live_luau`, so `cloud_luau` with it runs nothing.
 
 ## CLI and MCP coverage
 
@@ -274,7 +274,7 @@ The stdio proxy can replace a failed local worker and retry selected reads once,
 
 The proxy ends a worker that received no tool call in its first two minutes, so a chat that only listed the tools holds about 25 MB less. The next tool call or listing starts a worker again, with the code now on disk. If that is another release, `versions.restart_required` is `true`, because the client still has the tools of the old one. The price is one Python start: the first tool call after that rest waits about 0.3 seconds, and up to 2 seconds on a busy PC. After its first tool call a worker stays until the session ends.
 
-An Open Cloud read without an answer is asked again inside the same time limit, with 6 seconds for each connection. A write is sent once and keeps the whole limit. After a lost connection or an answer of 500 or more the refusal says that the change may have been made: read it back before sending it again. Only a rate limit (429), which turns a request away before it does anything, is waited out.
+An Open Cloud read without an answer is asked again inside the same time limit, with 6 seconds for each connection. A write is sent once and keeps the whole limit. After a lost connection, a redirect, a 408, an answer of 500 or more or one that is not JSON, the refusal has code `delivery_unknown` and says that the change may have been made: read it back before sending it again. This covers the publish of a place or a package and a server restart too. A package that Roblox took is named by its operation. Only a rate limit (429), which turns a request away before it does anything, is waited out.
 
 On errors inspect `code`, `phase`, `message`, `action` and any `retryable` or `retry_safe` fields, including JSON-RPC error data. On `session_busy` reduce concurrent calls. On `session_lost` check health, history, current source and saved content before doing more work. A suggested action never grants permission to repeat a write.
 
@@ -462,7 +462,7 @@ Check for `background`, `job_id` and action `wait` before using background jobs.
 {"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}
 ```
 
-`wait` defaults to 15 seconds (0–50). Read `phase` and `elapsed_s`. For `state: "finished"`, inspect `result` for the [actual Studio outcome](studio.md#open-save-and-close). One background operation per place and up to four across the process can run at once. Finished handles can expire after 30 minutes or be evicted at 32 jobs. An expired handle does not establish failure. Check [health](#health-and-recovery) before another request.
+`wait` defaults to 15 seconds (0–50). Read `phase` and `elapsed_s`. For `state: "finished"`, inspect `result` for the [actual Studio outcome](studio.md#open-save-and-close). One background operation per place and up to four across the process can run at once. Open Cloud writes are counted apart: one per place and up to 16. Finished handles can expire after 30 minutes or be evicted at 32 jobs. An expired handle does not establish failure. Check [health](#health-and-recovery) before another request.
 
 ### Save or inspect a cloud version
 
@@ -690,7 +690,10 @@ The MCP observer rebuild looks for `cargo.exe` on Windows or `cargo` on macOS in
 ## Open Cloud
 
 - A change is sent once. After a server error or a lost reply the answer says that the change may have been made: read it back before you repeat the call. Only reads, and calls refused by the rate limit, are tried again.
-- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end.
+- A field that the tool does not have is refused and nothing runs. `increment` needs `amount`, a whole number other than 0. A ban without `duration_seconds` has no end. A badge needs a `name`, and `enabled: false` creates it switched off. `bleed_minutes` of a restart is a whole number from 1 to 60. With 0 or without it the servers close at once.
+- A write that takes more than 50 seconds, such as the publish of a large place, answers `state: "running"` with a `job_id` and goes on. Read its end with `studio` `action: "wait"`, and do not send it again.
+- `cloud_luau` waits up to `wait` seconds (45 by default, and at most when an MCP client calls) and then answers the `task` of a script that still runs. Call it again with that `task`, never with the script.
+- A call that the client cancelled sends nothing that had not left yet: a publish during its download or export, or a write that the rate limit holds back.
 
 The Open Cloud tools use the key configured with `init --package-key-file` ([setup](setup.md#open-cloud-key)). Add the scopes each API needs:
 

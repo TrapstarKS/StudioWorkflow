@@ -847,6 +847,7 @@ def workspace_command(args, resources, read_only, waiting):
         return workspace
 
     workspace = open_index(read_only or bool(waiting))
+    calls = getattr(args, "operation_calls", None)
     if getattr(args, "place", None) and args.place not in workspace.config["places"]:
         raise unknown_place(args.place, workspace.config["places"])
     if waiting:
@@ -922,8 +923,8 @@ def workspace_command(args, resources, read_only, waiting):
     if args.command == "package-publish":
         from .packages import publish, publish_offline
         if args.offline:
-            return publish_offline(workspace, args.place, args.package, confirm=args.confirm)
-        return publish(workspace, args.place, args.package, confirm=args.confirm, wait=min(max(args.wait, 1), 300))
+            return publish_offline(workspace, args.place, args.package, confirm=args.confirm, calls=calls)
+        return publish(workspace, args.place, args.package, confirm=args.confirm, wait=min(max(args.wait, 1), 300), calls=calls)
     if args.command == "package-create":
         from .packages import create
         return create(workspace, args.file, args.name, group=args.group, user=args.user,
@@ -933,8 +934,7 @@ def workspace_command(args, resources, read_only, waiting):
         return open_place(workspace, args.place, progress=progress_callback(args))
     if args.command == "studio-save":
         from .studio import save_place
-        return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args),
-                          calls=getattr(args, "operation_calls", None))
+        return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args), calls=calls)
     if args.command == "studio-resolve-save":
         from .studio import resolve_save
         return resolve_save(workspace, args.place, progress=progress_callback(args))
@@ -947,7 +947,7 @@ def workspace_command(args, resources, read_only, waiting):
         return close_place(workspace, args.place, progress=progress_callback(args))
     if args.command == "studio-publish":
         from .studio import publish_place
-        return publish_place(workspace, args.place, source=args.source, confirm=args.confirm, only=args.only)
+        return publish_place(workspace, args.place, source=args.source, confirm=args.confirm, only=args.only, calls=calls)
     if args.command == "payload-diff":
         from .publication import payload_diff
         return payload_diff(workspace, args.place, args.source)
@@ -957,7 +957,7 @@ def workspace_command(args, resources, read_only, waiting):
     if args.command == "servers-restart":
         from .studio import restart_servers
         return restart_servers(workspace, args.places, confirm=args.confirm, all_versions=args.all_versions,
-                               bleed_minutes=args.bleed_minutes)
+                               bleed_minutes=args.bleed_minutes, calls=calls)
     if args.command == "package-refresh":
         from .packages import package_scripts, refresh
         wait = min(max(args.wait, 1), 600)

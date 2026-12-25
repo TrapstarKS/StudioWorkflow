@@ -309,6 +309,15 @@ class PackageTest(unittest.TestCase):
         thread.join(10)
         self.assertRegex(str(outcome["error"]), "plugin is outdated")
 
+    def test_an_export_that_nobody_waits_for_is_not_left_for_studio(self):
+        self.snapshot([self.record()])
+        for calls, said in ((None, "did not export"), (mock.Mock(gave_up=lambda: True), "Cancelled. Nothing was sent")):
+            with self.subTest(said=said), mock.patch.object(packages, "upload") as upload, \
+                    self.assertRaisesRegex((ValueError, RuntimeError), said):
+                packages.publish(self.workspace, "lobby", "555", confirm=True, wait=0, calls=calls)
+            upload.assert_not_called()
+        self.assertEqual(self.post("/heartbeat", package_exports=True)["package_exports"], [])
+
     def test_plugin_failure_and_bad_payloads_do_not_upload(self):
         self.snapshot([self.record()])
         with mock.patch.object(packages, "upload") as upload:
@@ -334,7 +343,7 @@ class PackageTest(unittest.TestCase):
                      {"operationId": "op-1", "done": True, "response": {"revisionId": "12"}}]
         requests = []
 
-        def fake_call(request):
+        def fake_call(request, **_):
             requests.append(request)
             return responses[len(requests) - 1]
 
@@ -347,6 +356,48 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(poll.full_url, packages.ASSETS_API + "/operations/op-1")
         self.assertEqual(patch.get_header("X-api-key"), "secret-key")
 
+    def followed(self, *answers):
+        """What an upload says when Roblox took it as op-1 and then gave these answers."""
+        clock = iter(range(0, 1000, 40))
+        with mock.patch.object(packages, "call", side_effect=[{"operationId": "op-1", "done": False}, *answers]) as call, \
+                mock.patch.object(packages, "time", mock.Mock(monotonic=lambda: next(clock))), \
+                self.assertRaises(RuntimeError) as failed:
+            packages.upload("secret-key", "555", MODEL)
+        self.assertEqual(sum(one.args[0].get_method() == "PATCH" for one in call.call_args_list), 1)
+        return failed.exception
+
+    def test_a_version_that_was_taken_is_never_called_a_failure(self):
+        for answers in ([packages.CloudError(502)], [ValueError("not JSON")], [[]], [{"done": True}],
+                        [{"done": True, "response": {}}], [{"done": True, "response": {"revisionId": "soon"}}],
+                        [{"done": False}] * 4):
+            with self.subTest(answers=answers):
+                error = self.followed(*answers)
+                self.assertIsInstance(error, packages.LostWrite)
+                self.assertRegex(str(error), "operation op-1.*may be live")
+                self.assertEqual(error.details["code"], "delivery_unknown")
+        self.assertNotIsInstance(self.followed({"done": True, "error": {"message": "bad file"}}), packages.LostWrite)
+        with mock.patch.object(packages, "call", return_value={}), self.assertRaisesRegex(packages.LostWrite, "without an ID"):
+            packages.upload("secret-key", "555", MODEL)
+
+    def test_a_version_of_our_own_is_not_blamed_on_somebody_else(self):
+        self.snapshot([self.record()])
+        with mock.patch.object(packages, "upload", side_effect=packages.LostWrite("503", packages.VERSION_LOST)), \
+                mock.patch.object(packages, "latest_version", return_value=3):
+            self.assertIn("may be live", str(self.publish_with_plugin(base_version=3)["error"]))
+        with mock.patch.object(packages, "upload") as upload, mock.patch.object(packages, "latest_version", return_value=4):
+            error = str(self.publish_with_plugin(base_version=3)["error"])
+        upload.assert_not_called()
+        self.assertIn("a publish from here", error)
+
+    def test_a_package_that_is_live_is_told_when_its_copy_cannot_be_kept(self):
+        model = self.root / "Thing.rbxm"
+        model.write_bytes(MODEL)
+        with mock.patch.object(packages, "submit", return_value={"assetId": "999", "revisionId": "1"}), \
+                mock.patch.object(packages, "store_cache", side_effect=packages.sqlite3.OperationalError("database is locked")):
+            result = packages.create(self.workspace, model, "Thing", group="77", confirm=True)
+        self.assertEqual((result["state"], result["package_id"]), ("created", "999"))
+        self.assertIn("database is locked", result["cache_error"])
+
     def test_create_posts_a_model_for_the_group_and_caches_the_first_version(self):
         model = self.root / "Thing.rbxm"
         model.write_bytes(MODEL)
@@ -356,7 +407,7 @@ class PackageTest(unittest.TestCase):
                      {"done": True, "response": {"assetId": "999", "revisionId": "1"}}]
         requests = []
 
-        def fake_call(request):
+        def fake_call(request, **_):
             requests.append(request)
             return responses[len(requests) - 1]
 
