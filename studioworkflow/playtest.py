@@ -397,9 +397,10 @@ def capture_plan(request, *, native=False):
     video = play_video.plan(steps, plan)
     if video and request.get("mode") not in (None, "play"):
         raise ValueError("Video requires mode=play to advance the simulation")
-    if plan and not request.get("file") and request.get("source") != "saved":
-        raise ValueError('captures need file or source="saved". A live Studio session cannot provide isolated '
-                         'frames. Choose the saved version explicitly and use local_scripts for pending script edits.')
+    if plan and not request.get("file") and request.get("source") not in ("saved", "live"):
+        raise ValueError('captures need file, source="saved" or source="live". live plays a copy that the connected '
+                         "Team Create observer exports. While Studio has the place, choose the saved version and use "
+                         "local_scripts for pending script edits.")
     if plan and (request.get("players") is not None or any(request.get(k) for k in
                  ("allow_http", "profile", "profile_dir", "reset_profile", "seed", "seed_from_real"))):
         raise ValueError("captures require one simulated player without HTTP, profiles or seeds")
@@ -753,6 +754,7 @@ class Job:
         request = asset_options(request)
         self.workspace = workspace
         self.saved_asset_place_id = None
+        self.one_use_place = False
         self.seed_only = seed_only
         if seed_only:
             _validate_seed(request)
@@ -1271,6 +1273,7 @@ def _asset_report(request, result):
                 report["probe_note"] = ("Script.Source requires PluginOrOpenCloud. Play probes cannot read it. "
                                         "Use the workspace's script files or rbxl_query export on an authorized local copy.")
         visual = report.get("visual")
+        no_id = play_assets.failures_without_id(report)
         play_assets.capture_details(report, visual, request)
         shots = visual.get("captures") if isinstance(visual, dict) else None
         incomplete = isinstance(shots, list) and any(
@@ -1289,7 +1292,13 @@ def _asset_report(request, result):
             hint = ("Check asset_access for the Studio account's asset request results." if authorized else
                     'For restricted assets use asset_auth="studio" with an authorized Studio account.')
             count = report.get("assets_failed")
-            heading = f"{count} asset load failures. " if _integer(count, 1, 2**64 - 1) else ""
+            counted = _integer(count, 1, 2**64 - 1)
+            heading = f"{count} asset load failures. " if counted else ""
+            if no_id and counted:
+                alone = no_id >= count
+                hint = (("None of them names an asset ID" if alone else f"{no_id} of them name no asset ID")
+                        + ", so account access does not change them. See assets_failed_no_id for each address and instance."
+                        + ("" if alone else " " + hint))
             report["asset_note"] = (f"WARNING: {heading}Some content failed to load or was pending. Missing content alone does not "
                                     "confirm a permissions issue. " + hint)
         if plain and not authorized:
@@ -1352,9 +1361,11 @@ def verdict(report):
     result = {"ok": report.get("ok") is True}
     for key in ("mode", "failed_step", "steps_ok", "partial", "timed_out", "crashed", "last_step", "render_incomplete",
                 "assets_failed", "asset_failure_count", "asset_failure_run", "asset_retry_count", "reused",
-                "place_cache_hit", "perf_id", "log", "cancelled"):
+                "place_cache_hit", "worker_retired", "perf_id", "log", "cancelled"):
         if report.get(key) is not None:
             result[key] = report[key]
+    if isinstance(report.get("place_source"), dict) and "not_latest" in report["place_source"]:
+        result["place_source"] = report["place_source"]
     for key in ("summary", "asset_summary", "error", "profile_note"):
         if isinstance(report.get(key), str):
             result[key] = report[key][:240].partition("\n")[0]
@@ -1576,7 +1587,8 @@ def _play(request, job):
         captures.publish(log, json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"), job)
         if not full:
             fields = ("ok", "steps_ok", "summary", "asset_summary", "failed_step", "stopped", "time", "steps", "steps_skipped",
-                      "visual", "video", "assets_failed", "asset_counts",
+                      "visual", "video", "place_cache_hit", "worker_retired", "assets_failed", "asset_counts",
+                      "assets_failed_no_id", "assets_failed_no_id_omitted",
                       "asset_auth", "asset_access", "asset_note", "assets_failed_why", "assets_failed_why_dropped",
                       "asset_failure_count", "asset_failure_run", "asset_retry_count", "asset_failures_truncated",
                       "asset_scope", "asset_failures_reset", "asset_report", "error",

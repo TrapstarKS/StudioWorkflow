@@ -2931,6 +2931,9 @@ PLAY_LOCK = threading.RLock()
 PLAY_SOURCES = ("live", "saved", "last")
 # Another server's run may still open a saved copy it chose this recently.
 SAVED_GRACE_SECONDS = 3600
+# How long Roblox may stay silent about the latest version when a saved copy is here to play instead.
+SAVED_QUERY_SECONDS = 5
+SAVED_RETRY_SECONDS = 0.5
 SAVED_DOWNLOADS = {}
 # Copies this server downloaded, with the mtime it last left. Any other mtime is another server's use.
 SAVED_OURS = {}
@@ -2982,16 +2985,74 @@ def release_saved(hold):
                 del SAVED_HELD[path]
 
 
-def saved_place(game, key, *, captures=None, hold=None):
+def unanswered(error):
+    """No answer from Roblox or a failure of its own. A refusal is an answer."""
+    status = getattr(error, "status", None)
+    if status is None and isinstance(error, urllib.error.HTTPError):
+        status = error.code
+    if status is not None:
+        return status >= 500
+    from .packages import CloudError
+    return isinstance(error, (CloudError, OSError, http.client.HTTPException))
+
+
+def saved_copies(folders, key):
+    """[(version, file)] of the saved copies in these folders, newest first."""
+    copies = []
+    for folder in folders:
+        for file in folder.glob(f"{key}-saved-v*"):
+            match = re.fullmatch(r"-saved-v([0-9]+)\.rbxlx?", file.name[len(key):])
+            if match:
+                copies.append((int(match[1]), file))
+    return sorted(copies, key=lambda copy: copy[0], reverse=True)
+
+
+def unconfirmed_copy(game, key, copies, captures, hold, error):
+    """(file, origin, None) of the newest saved copy here, for when Roblox does not tell the latest version."""
+    if captures:
+        captures.inspect(saved=True, assets=False)
+    ages = {copy["version"]: copy["saved_at"] for _, copy in mcp_route.kept_copies(game.state / "play", key)
+            if copy["source"] == mcp_route.SAVED}
+    for version, file in copies:
+        shared = not captures or file.parent != captures.saved
+        origin = {"from": "saved", "version": version, "saved_seconds_ago": None}
+        if ages.get(version):
+            origin["saved_seconds_ago"] = max(0, round(time.time() - ages[version]))
+            age = f"saved {origin['saved_seconds_ago']} s ago"
+        elif not shared:  # nothing touches a file of captures/saved after its download
+            with contextlib.suppress(OSError):
+                origin["downloaded_seconds_ago"] = max(0, round(time.time() - file.stat().st_mtime))
+            age = f"downloaded {origin.get('downloaded_seconds_ago', '?')} s ago"
+        else:
+            age = "of unknown age"
+        if captures and not captures.cached(file):
+            continue
+        with PLAY_LOCK:
+            if not file.is_file():
+                continue
+            if shared:
+                hold_saved(file, hold)
+        origin["not_latest"] = (f"Roblox did not say which version is the newest ({error}). This is the newest saved "
+                                f"copy on this computer, v{version}, {age}. A later save would be missing here.")
+        return file, origin, None
+    raise ToolError(f"Could not read the saved versions of the place: {error}") from error
+
+
+def saved_place(game, key, *, captures=None, hold=None, unconfirmed=False):
     """Returns (file, origin, download to run on the job thread or None). hold collects the copies this launch
-    plays, for release_saved."""
+    plays, for release_saved. unconfirmed accepts the newest copy here when Roblox does not tell the latest version."""
     from . import packages, playtest, studio
     if captures and (not isinstance(key, str) or not playtest.NAME.fullmatch(key)):
         raise ToolError("Invalid capture place alias")
+    plays = game.state / "play"
+    caches = (captures.saved, plays) if captures else (plays,)
+    copies = saved_copies(caches, key) if unconfirmed else []
     try:
-        status = game.cli("studio-saved", "--place", key)
+        status = game.cli("studio-saved", "--place", key, *(("--timeout", SAVED_QUERY_SECONDS) if copies else ()))
         api_key = packages.read_key(SimpleWorkspace(game))
     except (ValueError, RuntimeError, OSError, KeyError) as error:
+        if copies and isinstance(error, packages.CloudError) and unanswered(error):
+            return unconfirmed_copy(game, key, copies, captures, hold, error)
         raise ToolError(f"Could not read the saved versions of the place: {error}") from error
     asked = time.monotonic()
     version, place_id = status["latest_version"], game.config["places"][key]["place_id"]
@@ -2999,7 +3060,7 @@ def saved_place(game, key, *, captures=None, hold=None):
     if not status.get("safe_to_close", True):
         origin["caution"] = (f"script edits sent {status.get('last_script_edit_seconds_ago')} s ago are newer than this "
                              "saved version (Studio autosaves a Team Create place every few minutes)")
-    folder = captures.saved if captures else game.state / "play"
+    folder = caches[0]
     if captures:
         if type(version) is not int or version < 1:
             raise ToolError("Invalid saved place version for capture")
@@ -3015,7 +3076,6 @@ def saved_place(game, key, *, captures=None, hold=None):
         if type(ago) in (int, float):
             mcp_route.record_saved(folder, key, version, ago + time.monotonic() - asked)
 
-    caches = (folder, game.state / "play") if captures else (folder,)
     for cache in caches:
         for suffix in (".rbxl", ".rbxlx"):
             kept = cache / f"{stem}{suffix}"
@@ -3033,10 +3093,17 @@ def saved_place(game, key, *, captures=None, hold=None):
     target = folder / f"{stem}.rbxl"
 
     def fetch(job):
-        try:
-            data = studio.download_place(api_key, place_id, version)
-        except (ValueError, RuntimeError, OSError, KeyError) as error:
-            raise RuntimeError(f"Could not download the saved place (v{version}): {error}") from error
+        for retry in (True, False):
+            try:
+                data = studio.download_place(api_key, place_id, version)
+                break
+            except (ValueError, RuntimeError, OSError, KeyError, http.client.HTTPException) as error:
+                # An older copy is not played here: Roblox already said that this version exists.
+                if not retry or not unanswered(error):
+                    raise RuntimeError(f"Could not download the saved place (v{version}): "
+                                       f"{str(error) or type(error).__name__}") from error
+            job.raise_if_cancelled()
+            time.sleep(SAVED_RETRY_SECONDS)
         job.raise_if_cancelled()
         return data, target if data.startswith(b"<roblox!") else target.with_suffix(".rbxlx")
 
@@ -3127,7 +3194,7 @@ def play_place(game, a, *, captures=None, hold=None):
         raise ToolError("source must be live, saved or last")
     key = game.place(a.get("place"))
     if source == "saved":
-        path, origin, download = saved_place(game, key, captures=captures, hold=hold)
+        path, origin, download = saved_place(game, key, captures=captures, hold=hold, unconfirmed=True)
         place_id = game.config["places"][key]["place_id"]
         if not play_assets.positive_id(place_id):
             raise ToolError("Invalid saved place identity")
@@ -3138,6 +3205,16 @@ def play_place(game, a, *, captures=None, hold=None):
             job.saved_asset_place_id = place_id
 
         return path, key, origin, None, prepare_saved
+    place_id = None
+    if source == "live" and a.get("asset_auth") == "studio":
+        place_id = game.config["places"][key]["place_id"]
+        if not play_assets.positive_id(place_id):
+            raise ToolError("Invalid live place identity")
+
+    def prepare_live(job):
+        job.saved_asset_place_id = place_id
+        job.one_use_place = True  # each export is a new file, so no later Play finds this one in a warm process
+
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
     if source == "last":
@@ -3158,7 +3235,7 @@ def play_place(game, a, *, captures=None, hold=None):
     except BaseException:
         exported.unlink(missing_ok=True)
         raise
-    return exported, key, None, exported, None
+    return exported, key, None, exported, prepare_live
 
 
 def local_scripts(game, a, key):
@@ -4002,10 +4079,10 @@ def start_kiu_play(game, a, *, visual=None):
         a, visual = play_arguments(a)
     captures = None
     if visual:
-        if not a.get("file") and a.get("source") != "saved":
-            raise ToolError('captures need file or source="saved": a live place is not an isolated copy. '
-                            'source="saved" plays the version last saved to Roblox without connect, and local_scripts '
-                            "adds the script edits it does not have yet.")
+        if not a.get("file") and a.get("source") not in ("saved", "live"):
+            raise ToolError('captures need file, source="saved" or source="live". live plays a copy that the connected '
+                            'observer exports. source="saved" plays the version last saved to Roblox without connect, '
+                            "and local_scripts adds the script edits it does not have yet.")
         # user only names the simulated player. Nobody is signed in and no save is read.
         if (any(a.get(k) for k in ("allow_http", "seed_from_real", "profile", "reset_profile", "seed"))
                 or a.get("players") is not None):
@@ -5243,7 +5320,7 @@ TOOLS = {
                   "copies that player's real save into the profile, read-only (Open Cloud get; never writes or locks the "
                   "real data, the player's live session is untouched; the copy's ProfileStore/Lapis session lock is "
                   "cleared); which entries: seed or play_test.seed in studio-workflow.json. "
-                  'VISUAL: use file or source="saved" with {"capture":true} steps for viewport PNGs in visual.captures. '
+                  'VISUAL: use file, source="saved" or source="live" with {"capture":true} steps for viewport PNGs in visual.captures. '
                   '{"capture":{"focus":"Workspace.Map.Sign"}} alone skips Play unless perf is enabled. Set mode="play" for runtime targets. '
                   'Use click_3d with the player camera and expect before the next capture. No window. Without captures the GPU stays off. '
                   "Captures take one player (user to simulate one) without allow_http, profile or seeds. "
@@ -5329,7 +5406,7 @@ TOOLS = {
                    "steps": {"type": "array", "items": O, "description": 'With replication, use only run or numeric wait as described there. '
                              'Shared Play actions include click (text, path or [x,y]), click_3d (Workspace path), '
                              'capture: true or {focus, yaw, pitch, padding, from, at, hud, region:[x,y,w,h], element, scale, compare, '
-                             'video, fps, duration, preview, wait_assets}. Use file or source=saved. PNG-only steps take up to 100 frames a run. '
+                             'video, fps, duration, preview, wait_assets}. Use file or source=saved or live. PNG-only steps take up to 100 frames a run. '
                              'wait_assets is boolean (true allows 30 seconds) or seconds in (0,30]. For video, preview=true '
                              'defaults to 15 fps and scale 0.5 while preserving explicit cadence and scale. '
                              'capture.video=true with fps (0.1–60 per second of game time) and duration (game seconds, up to 30) '
