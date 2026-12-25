@@ -1036,8 +1036,9 @@ def run(workspace, *, stopped=None):
             return True
 
 
-def ensure_bridge(workspace, timeout=5.0):
-    """Elect one launcher across processes. No request payload crosses this boundary."""
+def ensure_bridge(workspace, timeout=5.0, held=None):
+    """Elect one launcher across processes. No request payload crosses this boundary. `held` says why the bridge has to
+    stay stopped, or None. It is asked right before the launch, because a stop can end during the wait."""
     from .bridge_ports import bridge_locked
     from .config import read_config
     from .installation import _start_direct, _supervisor_running, probe_bridge
@@ -1069,6 +1070,8 @@ def ensure_bridge(workspace, timeout=5.0):
                     if problem not in ("not_running", "no_answer", "timeout"):
                         return report("blocked", problem)
                 elif child is None and not _supervisor_running(workspace):
+                    if held is not None and (reason := held(workspace)):
+                        return report("blocked", reason)
                     child = _start_direct(workspace)
                 elif child is not None and child.poll() is not None and not _supervisor_running(workspace):
                     return report("blocked" if core_status(workspace)["reason"] == "edits_pending" else "offline")

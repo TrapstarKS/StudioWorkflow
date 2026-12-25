@@ -194,7 +194,7 @@ def _start(workspace, seconds):
     from . import installation, supervisor
     elect = getattr(supervisor, "ensure_bridge", None)
     if elect is not None:
-        answer = elect(workspace, timeout=seconds)
+        answer = elect(workspace, timeout=seconds, held=held_back)
         state = "running" if answer.get("ok") is True else "starting" if answer.get("state") == "starting" else "stopped"
         return state, str(answer.get("reason") or answer.get("state") or "no answer")
     # A supervisor that runs restarts its own bridge.
