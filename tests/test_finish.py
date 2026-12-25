@@ -432,6 +432,16 @@ class RealBridgeTests(live.LiveCase):
             result = self.finish(**arguments)
             self.assertEqual((result["ok"], result["verdict"], result["checked"]), (True, "in_place", 1), result)
 
+    def test_a_hold_on_a_file_that_equals_the_place_is_shown(self):
+        """It refuses every Team Create save, and no list of differences has the file."""
+        self.local("return 1\n")
+        for action, held in (("checkout", True), ("release", False)):
+            mcp.call_tool(self.game, "hold", {"action": action, "path": self.path, "place": "main"})
+            listed = mcp.call_tool(self.game, "status", {"place": "main"})["places"]["main"].get("held", [])
+            self.assertEqual([row["path"] for row in listed], [self.path] if held else [])
+            waited = mcp.call_tool(self.game, "wait_synced", {"paths": [self.path], "place": "main"})
+            self.assertEqual((waited["files"][0]["state"], waited["files"][0].get("held", False)), ("in_sync", held))
+
     def test_a_stopped_bridge_is_started_first(self):
         self.local("return 1\n")
         with (mock.patch.object(mcp_bridge, "AUTO_START", True), mock.patch.object(mcp_bridge, "due", return_value=False),

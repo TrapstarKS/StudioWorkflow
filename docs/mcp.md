@@ -268,7 +268,7 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
 
-Use full MCP `status` for binary paths and detailed sync issues. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
+Use full MCP `status` for binary paths, detailed sync issues and `held`, the files that a hold keeps here with its age. A hold on any file refuses a Team Create save, also when the file equals the place. After a connector upgrade verify the loaded schemas. A new wheel on disk does not update a running process.
 
 The stdio proxy can replace a failed local worker and retry selected reads once, including status, batch reads and saved-version inspection. Writes, Play launches and Studio transitions are never replayed automatically. A lost worker can lose job handles and unread reports. This recovery requires the client connection to the proxy to remain open.
 

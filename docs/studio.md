@@ -114,7 +114,7 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `state` | How to interpret the result |
 | --- | --- |
 | `saved` | Require `receipt_confirmed: true` and a positive integer `version`. Use that exact version for [script verification](workflow.md#verify-a-saved-script) and [supported fields](workflow.md#verify-saved-properties-and-attributes). |
-| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. |
+| `blocked` | Refused before dispatch. Inspect the code and the affected prerequisite. With `file_held` a hold keeps a file, also one that equals the place: `held` names the files and `action` the call that ends the hold. With `sync_paused` the sync of the place is paused. |
 | `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 

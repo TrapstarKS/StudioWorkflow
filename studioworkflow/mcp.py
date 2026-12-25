@@ -1318,7 +1318,7 @@ def sync_advice(info, issues):
         return ("Studio runs a plugin older than this bridge accepts, so nothing is sent. The updated plugin loads "
                 "the next time the place opens in Studio: ask before closing or reopening it.")
     if info.get("outbound_paused"):
-        return "Outbound sync is paused, so saved files stay local: pause_sync paused=false resumes it."
+        return f"Outbound sync is paused, so saved files stay local. {observer_save.RESUME}"
     blocked = len(issues) or info.get("sync_issue_count")  # the count comes alone in a status reused from /health
     if type(blocked) is int and blocked > 0:
         return (f"{blocked} file(s) are blocked and are not sent until someone settles them: verify_sync lists them "
@@ -1420,6 +1420,8 @@ def tool_status(game, a):
             "sync_issues": [issue_line(issue) for issue in issues[:8]],
             "observer": summary,
         }
+        if held := observer_save.held_files(game, place):
+            result["places"][place]["held"] = held
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 result["places"][place][field] = info[field]
@@ -2237,6 +2239,10 @@ def tool_wait_synced(game, a, *, owns_files=False):
             syntax = {"ok": None, "error": str(error)}
     began = time.monotonic()
     results, waited, inventory = wait_synced(game, a, place, paths)
+    held = {row["path"] for row in observer_save.held_files(game, place, limit=-1)}
+    for item in results:
+        if item["state"] == "in_sync" and item["path"] in held:
+            item.update(held=True, note=HELD_EQUAL_NOTE)
     # The older way counts in tenths of a second, so its wait can end a little early.
     cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"] - 1
     if many is None:
@@ -2321,6 +2327,8 @@ BUSY_NOTE = ("The local index was busy (database is locked) while another proces
 EDITOR_NOTE = ("The file is saved here and no editor has the place open, so it is not in the place yet. {next} Do not "
                "report it as synced and do not repeat the save.")
 HELD_NOTE = "A checkout holds this file, so it is not sent. hold action=release or apply sends it when it is ready."
+HELD_EQUAL_NOTE = ("A checkout holds this file, which equals the place. Its next edit stays here, and Team Create saves "
+                   "are refused, until hold action=release or apply ends the hold.")
 UNCERTAIN_NOTE = ("This edit was sent and Studio's answer is unknown. It is never sent again by itself. Compare the script "
                   "in the place with the file before anything else.")
 # The bridge looks at a saved file again after its debounce (1.5 s by default). Before that an older block can

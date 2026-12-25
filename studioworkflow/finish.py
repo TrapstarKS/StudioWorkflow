@@ -252,7 +252,7 @@ def save(core, game, a, place, paths, report):
     stand_in = receipt.get("via") == "autosave" and state == "saved"  # the read of a version in place of a save
     version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
     report = {**report, "save": "not_asked" if stand_in else state, "receipt_confirmed": confirmed, "instance_edits_verified": False,
-              **{key: receipt[key] for key in ("code", "error", "instance_edits_from_this_server") if receipt.get(key)}}
+              **{key: receipt[key] for key in ("code", "error", "held", "instance_edits_from_this_server") if receipt.get(key)}}
     if receipt.get("code") == EARLIER:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
