@@ -172,6 +172,14 @@ def _session(ws, place, db, retry=False):
         return _session(ws, place, index, retry)
 
 
+def _record(ws, place):
+    """The observer's own record, or None when it is not one of this place."""
+    try:
+        return bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+    except (FileNotFoundError, ValueError) as error:
+        raise ValueError("observer_record_invalid") from error
+
+
 def _stopping(ws, place):
     if (ws.state / f"tc-{place}.stop").exists():
         return "observer_stopping"
@@ -185,7 +193,7 @@ def _doubt_unsettled(ws, place, observer, row):
     from .bridge_recovery import UNIDENTIFIED, _terminal
     from .mcp import valid_process_record
 
-    item = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+    item = _record(ws, place)
     if not item or item[2] != observer or not valid_process_record(observer):
         return "observer_record_invalid"
     try:
@@ -227,7 +235,7 @@ def _studio_unproven(ws, place, row, terminal):
             or row["heartbeat"] or row["complete"]):
         return "session_not_retired"
     if (ws.state / f"tc-{place}.json").exists():
-        item = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+        item = _record(ws, place)
         if not item:
             return "observer_record_invalid"
         if item[2]["state"] not in terminal:
@@ -265,7 +273,7 @@ def _exit_unproven(ws, place, row, record, terminal):
             WHERE place=? AND decision IS NULL AND expires>?""", (place, time.time())).fetchone() else ""
 
 
-def _unsettled(ws, place, record, observer):
+def _unsettled(ws, place, record):
     """Why an observer that holds its lock is not the live one that the caller saw."""
     if record["state"] != "live":
         return "observer_joining" if record["state"] in JOINING else "observer_lock_held"
@@ -305,7 +313,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                     "observer_joining" if state in JOINING else "observer_lock_held" if held
                     else "observer_record_invalid" if state == "unknown" else "studio_has_place"))
             if observer is None and (ws.state / f"tc-{place}.json").exists():
-                record = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+                record = _record(ws, place)
                 if not record or record[2]["state"] not in _TERMINAL:
                     return View("unverified", why="observer_exit_unrecorded" if record else "observer_record_invalid")
             return View("idle")
@@ -323,7 +331,9 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
             return View(state, source, token, why=why)
 
         if not team and observer and observer.get("state") not in (*_TERMINAL, "not-started"):
-            return unready("recovering", "observer_record_invalid" if observer.get("state") == "unknown" else "observer_running")
+            state = observer.get("state")
+            return unready("recovering", "observer_record_invalid" if state == "unknown" else "observer_joining"
+                           if state in JOINING else "observer_running")
         if not team and not held and bridge.closed_after(ws.state, place, at or heartbeat):
             if bridge.closed_after(ws.state, place, max(heartbeat or 0, at or 0)):
                 return View("closed", source, token)
@@ -332,13 +342,14 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
             lacks = "observer_lock_held" if held else _studio_unproven(ws, place, row, _TERMINAL)
             return unready("recovering", lacks) if lacks else View("closed", source, token)
         if team or held or (ws.state / f"tc-{place}.json").exists():
-            item = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+            item = _record(ws, place)
             if not item:
                 return unready("unverified", "observer_record_invalid")
             record = item[2]
             if team:
                 if (session, epoch) != (record["session"], record["epoch"]):
-                    return unready("recovering", "session_mismatch")
+                    joining = held and record["state"] in JOINING  # the index still has the session before this one
+                    return unready("recovering", "observer_joining" if joining else "session_mismatch")
                 if not held and record["state"] == "stopped" and not heartbeat:
                     return View("stopped", source, token)
                 gone = "observer_exited"  # only connect asks for the rest of the proof
@@ -354,7 +365,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
                         or (ws.state / f"tc-{place}.stop").exists()
                         or observer is not None and any(observer.get(k) != record.get(k) for k in
                             ("pid", "started", "state", "session", "epoch", "mode", "api_port"))):
-                    return unready("recovering", _unsettled(ws, place, record, observer) if held else gone)
+                    return unready("recovering", _unsettled(ws, place, record) if held else gone)
             elif held or record["state"] not in _TERMINAL:
                 return unready("recovering", "observer_lock_held" if held else "observer_exit_unrecorded")
         now = time.time()
@@ -378,7 +389,7 @@ def read(ws, place, *, db=None, observer=None, for_connect=False):
             return unready("refreshing", lacks)
         return View("ready", source, token, team and record["mode"] == "read-only")
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError) as error:
-        if str(error) in REASONS:  # the lock probe names its refusal
+        if str(error) in REASONS:  # the lock probe and the record name their refusal
             return View("unverified", why=str(error))
         busy = isinstance(error, sqlite3.OperationalError) and bridge.index_busy(error)
         return View("unverified", why="index_busy" if busy else "state_unreadable", detail=type(error).__name__)

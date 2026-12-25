@@ -688,6 +688,27 @@ class OwnerTests(unittest.TestCase):
         self.lacks("session_invalid")
         spawn.assert_not_called()
 
+    def test_a_join_over_an_older_session_is_named_as_a_join(self):
+        self.held = True
+        joining = dict(self.team(), state="joining", session="tc2a9999-s0", epoch=0)
+        self.record.write_text(json.dumps(joining), encoding="utf-8")
+        for observer in (None, joining):
+            with self.subTest(observer=observer):
+                view = edit_owner.read(self.game, "main", observer=observer)
+                self.assertEqual((view.state, view.why), ("recovering", "observer_joining"))
+        self.update(session="plugin-a")
+        self.assertEqual(edit_owner.read(self.game, "main", observer=joining).why, "observer_joining")
+        self.assertEqual(edit_owner.read(self.game, "main", observer=dict(joining, state="live")).why, "observer_running")
+
+    def test_a_lost_or_damaged_observer_record_is_not_a_question_of_permissions(self):
+        self.team()
+        self.record.write_text("{", encoding="utf-8")
+        damaged = edit_owner.read(self.game, "main")
+        self.record.unlink()
+        for view in (damaged, edit_owner.read(self.game, "main")):
+            self.assertEqual((view.state, view.source, view.identity, view.why),
+                             ("unverified", "none", (), "observer_record_invalid"))
+
     def test_an_unreadable_index_is_named_with_its_error(self):
         for error, code, detail in ((sqlite3.OperationalError("database is locked"), "index_busy", "OperationalError"),
                                     (PermissionError("secret path"), "state_unreadable", "PermissionError"),
