@@ -14,6 +14,7 @@ from unittest import mock
 from urllib.error import HTTPError, URLError
 
 from studioworkflow import __main__ as cli, mcp, packages, playtest, studio
+from studioworkflow.play_copy import PlaceCopy
 
 
 def unreachable(*_):
@@ -215,9 +216,42 @@ class LivePictures(SourceCase):
         self.assertEqual(Path(request["file"]).parent, self.folder)
         self.assertEqual(Path(request["capture_dir"]).parent, self.state / "captures")
         self.assertEqual(place_id, 5)
-        self.assertTrue(self.one_use, "no process waits for a file that no later Play has")
         self.assertEqual([file.name for file in self.folder.iterdir()], ["demo-last.rbxl"])
         self.game.live.assert_called_once()
+
+    def test_every_export_becomes_the_one_file_that_a_warm_process_knows(self):
+        self.game.live.side_effect = self.export
+        for source in ("live", "live", "last"):
+            self.assertEqual(self.play(source=source)["place"], "live")
+            self.assertFalse(self.one_use)
+        self.assertEqual({request["file"] for request, _ in self.requests}, {str(self.folder / "demo-last.rbxl")})
+        self.assertEqual([file.name for file in self.folder.iterdir()], ["demo-last.rbxl"])
+
+    def test_a_run_never_replaces_the_file_that_another_one_plays(self):
+        self.game.live.side_effect = self.export
+        kept = self.folder / "demo-last.rbxl"
+        kept.write_text("older")
+        other = PlaceCopy(kept)  # as in another server of this workspace
+        other.settle(None)
+        self.assertEqual(self.play(source="live")["place"], "live")
+        self.assertNotEqual(self.requests[0][0]["file"], str(kept))
+        self.assertTrue(self.one_use, "no process waits for a file that no later Play has")
+        self.assertEqual((kept.read_text(), len(list(self.folder.iterdir()))), ("older", 1))
+        other.close()
+        self.play(source="live")
+        self.assertEqual((self.requests[1][0]["file"], self.one_use, kept.read_text()), (str(kept), False, "live"))
+
+    def test_a_cancelled_run_gives_the_file_back(self):
+        kept = self.folder / "demo-last.rbxl"
+        kept.write_text("older")
+        for settled, text in ((False, "older"), (True, "new")):
+            export = self.folder / "demo-1-1.rbxl"
+            export.write_text("new")
+            copy = PlaceCopy(kept, export)
+            if settled:
+                copy.settle(SimpleNamespace(request={}))
+            copy.close(cancelled=True)
+            self.assertEqual((kept.read_text(), export.exists(), copy.held), (text, False, None))
 
     def test_a_place_that_studio_has_is_refused_before_any_picture(self):
         with self.assertRaisesRegex(mcp.ToolError, 'no observer is live.*source="saved"'):

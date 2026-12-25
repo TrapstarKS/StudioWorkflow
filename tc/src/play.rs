@@ -3191,6 +3191,46 @@ fn only_a_profile_writer_saves_changes_and_a_snapshot_can_still_read_its_seed() 
     assert!(snapshot.first_data.is_some());
 }
 
+/// The memory of a finished game, on its way out beside the report about it.
+static LEAVING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Waits for the memory of the game before. Two games never fill it together.
+pub(crate) fn settle() {
+    let last = LEAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(last) = last {
+        let _ = last.join();
+    }
+}
+
+/// A big place takes more than a second to free, which the report does not need to wait for.
+pub(crate) fn leave(engine: Engine, shared: Arc<Shared>) {
+    settle();
+    let free = move || {
+        drop(engine);
+        // The engine's thread ends by itself. Whoever lets go last frees the place, and this thread is waited for.
+        let limit = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&shared) > 1 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(shared);
+    };
+    let started = std::thread::Builder::new().name("play-leaving".into()).spawn(free).ok();
+    *LEAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = started;
+}
+
+#[test]
+fn a_finished_game_is_gone_before_the_next_one_loads() {
+    let shared = shared(Doc::new(kiu_core::io::new_place(true)), None, false);
+    let game = Arc::downgrade(&shared);
+    let held = shared.clone();
+    leave(Engine::start(shared.clone()), shared);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(game.strong_count() >= 2, "it waits for whoever still uses the place");
+    drop(held);
+    settle();
+    assert_eq!(game.strong_count(), 0);
+}
+
 fn play_once(
     plan: &Plan, device: Option<&Device>, doc: Doc, data_dir: &Path, stage: &Stage, assets_failed: &dyn Fn() -> bool,
     media: &Media<'_>,
@@ -3374,6 +3414,10 @@ fn play_once(
     let items = touched_gaps(snapshot, perf.as_mut());
     let layout_gaps = if audited { layout_gaps(&items) } else { Vec::new() };
     let gaps = engine::limit_gaps(Value::Array(items), plan.limit);
+    drop(shared);
+    if !media.persist {
+        leave(run.engine, run.shared);
+    }
     Ok(Played {
         perf,
         diagnostics,
@@ -3727,6 +3771,7 @@ pub(crate) fn scripted_with(
     for (index, device) in plan.devices.iter().enumerate() {
         media.persist = persist && index == 0;
         let data_dir = if index == 0 { stage.data_dir.clone() } else { stage.temp.join(format!("device-{index}")) };
+        settle();
         let doc = load()?;
         load_ms = started.elapsed().as_millis();
         runs.push(play_once(&plan, device.as_ref(), doc, &data_dir, stage, assets_failed, &media)?);

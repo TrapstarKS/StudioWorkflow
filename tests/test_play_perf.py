@@ -818,7 +818,7 @@ class PlayPerformanceTests(unittest.TestCase):
                 else:
                     self.assertTrue(answer["cancelled"])
                     self.assertFalse((self.game.state / performance.DATABASE).exists())
-                    self.assertEqual(list((self.game.state / "play").iterdir()), [])
+                    self.assertEqual([p.name for p in (self.game.state / "play").iterdir()], ["main-last.rbxl"])
 
     def test_discard_after_completion_does_not_claim_a_saved_reference_was_cancelled(self):
         self.reply = measured(output=["x" * mcp.MAX_OUTPUT])

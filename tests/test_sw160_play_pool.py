@@ -269,6 +269,45 @@ class PoolContracts(unittest.TestCase):
             self.assertEqual((code, report["worker_retired"]), (0, "memory 1600 MB"))
             self.assertFalse(play_pool._workers)
 
+    def test_a_process_still_freeing_its_place_is_measured_after_the_answer(self):
+        play_pool._large.return_value = "memory 1600 MB"
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            def answer(seq):
+                exchange.side_effect = [{"seq": seq, "retire": False, "settling": True, "result": {"ok": True}}]
+                self.assertEqual(self.dispatch(), (0, {"ok": True}, ""))
+                seconds, expire, arguments = play_pool.threading.Timer.call_args.args
+                self.assertEqual((seconds, arguments[2]), (play_pool.SETTLE_SECONDS, True))
+                return lambda: expire(*arguments)
+
+            late = answer(1)
+            check = answer(2)
+            late()
+            self.assertEqual(len(play_pool._workers), 1, "a run that came since has its own check")
+            check()
+            self.assertFalse(play_pool._workers)
+            play_pool._large.return_value = None
+            answer(1)()
+            self.assertEqual(len(play_pool._workers), 1)
+            seconds, expire, arguments = play_pool.threading.Timer.call_args.args
+            self.assertEqual((len(arguments), round(seconds)), (2, play_pool.IDLE_SECONDS))
+            expire(*arguments)
+            self.assertFalse(play_pool._workers)
+
+    def test_a_play_soon_after_another_does_not_start_in_a_process_over_the_limit(self):
+        with mock.patch.object(play_pool._Worker, "start", self.start_worker), \
+                mock.patch.object(play_pool._Worker, "exchange") as exchange:
+            def answer(seq):
+                exchange.side_effect = [{"seq": seq, "retire": False, "settling": True, "result": {"ok": True}}]
+                self.assertEqual(self.dispatch(), (0, {"ok": True}, ""))
+                return next(iter(play_pool._workers))
+
+            first = answer(1)
+            play_pool._large.return_value = "memory 1600 MB"
+            self.assertIs(answer(2), first, "its place can still be leaving")
+            first.used -= play_pool.SETTLED_SECONDS
+            self.assertIsNot(answer(1), first)
+
     def test_a_failed_test_keeps_its_process_and_a_process_in_doubt_says_why_it_ended(self):
         short = {"ok": False, "steps_ok": True, "render_incomplete": True, "assets_failed": 3}
         failed = {"ok": False, "failed_step": 2, "error_count": 1, "errors": [{"message": "boom"}]}
@@ -287,6 +326,20 @@ class PoolContracts(unittest.TestCase):
                 exchange.side_effect = [{"seq": seq, **frame, "result": result}]
                 self.assertEqual(self.dispatch()[1]["worker_retired"], why)
                 self.assertFalse(play_pool._workers)
+
+    def test_a_slow_start_on_a_busy_computer_still_serves(self):
+        def answer(worker, job, payload, deadline):
+            if deadline - time.monotonic() < 5:
+                raise subprocess.TimeoutExpired("play_test", 0)
+            return {"serve": 2, "asset_auth": "studio"}
+
+        worker = play_pool._Worker(self.key(mode="play", asset_auth="studio"))
+        self.enterContext(mock.patch.object(play_pool, "_windows_slot", return_value=mock.Mock()))
+        with mock.patch.object(play_pool.subprocess, "Popen"), mock.patch.object(play_process, "_windows_job"), \
+                mock.patch.object(play_process, "own_group"), mock.patch.object(play_pool._Worker, "exchange", answer):
+            self.assertTrue(worker.start(self.job, [str(self.binary)], self.env, time.monotonic() + 60))
+        self.assertFalse(play_pool._unsupported_studio)
+        worker.scratch.cleanup()
 
     def test_a_kept_process_that_ends_by_its_limits_says_which(self):
         def answer(worker, *_):
@@ -634,8 +687,11 @@ class NativeWarmProcess(_NativePlay):
             self.assertEqual(self.told(after), self.told(expected))
 
     def test_a_process_over_the_limit_ends_and_an_offline_check_keeps_its_own(self):
-        with mock.patch.object(play_pool, "MAX_RESIDENT", 1 << 20):
-            self.assertRegex(self.play(steps=[{"wait": 0.1}])["worker_retired"], r"^memory [1-9]\d* MB$")
+        with mock.patch.object(play_pool, "MAX_RESIDENT", 1 << 20), mock.patch.object(play_pool, "SETTLE_SECONDS", 0.05):
+            self.assertNotIn("worker_retired", self.play(steps=[{"wait": 0.1}]), "the report leaves before the place")
+            limit = time.monotonic() + 30
+            while self.processes() and time.monotonic() < limit:
+                time.sleep(0.05)
         self.assertFalse(self.processes())
         self.play(steps=[{"wait": 0.1}])
         check = {"mode": "check", "steps": [{"run": 'error("boom")'}]}

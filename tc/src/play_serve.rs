@@ -70,8 +70,8 @@ fn resident() -> usize {
     }
 }
 
-/// The host measures this process as soon as it reads a report, and the memory of a Play leaves a moment later, with
-/// the thread of its engine. Only a worker over the limit waits for it, and then lets go of the assets it kept.
+/// The host measures this process a few seconds after a report that says `settling`, when the memory of its Play has
+/// left. Only a worker still over the limit waits, and then lets go of the assets it kept.
 fn give_back(resident: impl Fn() -> usize, trim: impl FnOnce(), wait: Duration) {
     let settled = || {
         let limit = Instant::now() + wait;
@@ -431,14 +431,16 @@ impl Resources {
             spent.or((seq == MAX_JOBS).then_some("run limit"))
         };
         let mut frame = json!({"seq":seq, "retire":why.is_some()});
-        if let Some(why) = why {
-            frame["why"] = json!(why);
-        } else {
-            let pool = self.pool.as_ref().map(|(_, pool)| pool.clone());
-            give_back(resident, || { pool.map(|pool| pool.trim()); }, Duration::from_millis(200));
-        }
+        frame[if why.is_some() { "why" } else { "settling" }] = why.map_or(json!(true), |why| json!(why));
         frame["result"] = result;
         frame
+    }
+
+    /// After the report left.
+    fn rest(&self) {
+        play::settle();
+        let pool = self.pool.as_ref().map(|(_, pool)| pool.clone());
+        give_back(resident, || { pool.map(|pool| pool.trim()); }, Duration::from_millis(200));
     }
 
     fn studio_frame(&mut self, seq: usize, response: Result<Value, String>, cleanup_failed: bool) -> Value {
@@ -766,6 +768,7 @@ pub(super) fn serve_studio() -> Result<Value, String> {
         if frame["retire"] == true {
             break;
         }
+        worker.resources.rest();
     }
     Ok(Value::Null)
 }
@@ -807,6 +810,7 @@ pub(super) fn serve() -> Result<Value, String> {
         if frame["retire"] == true {
             break;
         }
+        worker.resources.rest();
     }
     Ok(Value::Null)
 }
@@ -839,6 +843,27 @@ mod tests {
         changed[0] = 0;
         fs::write(&file, changed).unwrap();
         assert!(worker.load(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_place_exports_the_same_bytes_and_a_changed_one_does_not() {
+        let dir = super::super::scratch().unwrap();
+        let mut doc = Doc::new(io::new_place(true));
+        let workspace = doc.service("Workspace").unwrap();
+        for n in 0..40 {
+            let part = doc.create(["Part", "Folder", "Script", "TextLabel"][n % 4], workspace);
+            doc.set_name(part, &format!("Item{n}"));
+        }
+        let export = |doc: &Doc, name: &str| {
+            let file = dir.join(name);
+            io::save_place(&engine::scratch_copy(doc).dom, &file).unwrap();
+            fs::read(file).unwrap()
+        };
+        let first = export(&doc, "a.rbxl");
+        assert!(first == export(&doc, "b.rbxl"));
+        doc.set_name(workspace, "Other");
+        assert!(first != export(&doc, "c.rbxl"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -965,7 +990,7 @@ mod tests {
             json!({"ok":false,"probe":{"finished":false},"stopped":"time cap (5 s)"}),
             json!({"ok":false,"kicked":[{"message":"bye"}],"runs":[{"ok":false,"failed_step":1},{"ok":true}]}),
         ] {
-            assert_eq!(frame(1, failed.clone(), false), json!({"seq":1, "retire":false, "result":failed}));
+            assert_eq!(frame(1, failed.clone(), false), json!({"seq":1, "retire":false, "settling":true, "result":failed}));
         }
         for (result, seq, left, why) in [
             (json!({"ok":true}), MAX_JOBS, false, "run limit"),

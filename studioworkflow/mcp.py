@@ -3346,7 +3346,8 @@ def drop_older_saved(folder, key, version):
 
 
 def play_place(game, a, *, captures=None, hold=None):
-    """Returns (place file, profile key, origin or None, export to keep or drop afterwards, prepare step or None)."""
+    """Returns (place file, profile key, origin or None, PlaceCopy to close afterwards or None, prepare step or None)."""
+    from .play_copy import PlaceCopy
     source = a.get("source")
     if a.get("file"):
         if source:
@@ -3381,7 +3382,7 @@ def play_place(game, a, *, captures=None, hold=None):
 
     def prepare_live(job):
         job.saved_asset_place_id = place_id
-        job.one_use_place = True  # each export is a new file, so no later Play finds this one in a warm process
+        exported.settle(job)
 
     folder = game.state / "play"
     last = folder / f"{key}-last.rbxl"
@@ -3389,21 +3390,24 @@ def play_place(game, a, *, captures=None, hold=None):
         if not last.is_file():
             raise ToolError('No earlier export of this place is kept (a live play_test leaves one); use source="saved" '
                             "or file=")
-        return last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, None, None
+        copy = PlaceCopy(last)
+        return (last, key, {"from": "last", "exported_seconds_ago": round(time.time() - last.stat().st_mtime)}, copy,
+                copy.settle)
     folder.mkdir(parents=True, exist_ok=True)
-    exported = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
+    path = folder / f"{key}-{os.getpid()}-{time.time_ns()}.rbxl"
+    exported = PlaceCopy(last, path)
     try:
-        game.live(key, "export", path=str(exported))
+        game.live(key, "export", path=str(path))
     except NotLive as error:
-        exported.unlink(missing_ok=True)
+        exported.close(cancelled=True)
         kept = ', source="last" the copy a play_test last exported' if last.is_file() else ""
         raise ToolError(f"play_test plays the live place and no observer is live for it ({error.detail}). Without "
                         'connect (Roblox Studio may keep the place open): source="saved" plays the version last saved '
                         f"to Roblox{kept}, file= a local .rbxl.") from error
     except BaseException:
-        exported.unlink(missing_ok=True)
+        exported.close(cancelled=True)
         raise
-    return exported, key, None, exported, prepare_live
+    return path, key, None, exported, prepare_live
 
 
 def local_scripts(game, a, key):
@@ -3413,14 +3417,6 @@ def local_scripts(game, a, key):
     if not folder.is_dir():
         raise ToolError(f"No script files of {key} in this workspace ({folder})")
     return folder
-
-
-def keep_export(exported, key):
-    """Kept as <key>-last.rbxl for source="last"."""
-    try:
-        os.replace(exported, exported.with_name(f"{key}-last.rbxl"))
-    except OSError:
-        exported.unlink(missing_ok=True)
 
 
 def pending_plays():
@@ -3434,7 +3430,8 @@ def pending_plays():
                 del PLAYS[run_id]
             else:
                 # The clock can tick coarsely. Runs that ended together go in the order they started.
-                unread.setdefault(job.root, []).append((job.ended, started, run_id))
+                read = getattr(job, "answered", None) is not None
+                unread.setdefault(job.root, []).append((not read, job.ended, started, run_id))
         for finished in unread.values():
             for *_, run_id in sorted(finished)[:-MAX_PROJECT_REPORTS]:
                 del PLAYS[run_id]
@@ -3443,7 +3440,8 @@ def pending_plays():
 
 def project_plays(root):
     with PLAY_LOCK:
-        return {run_id: job for run_id, job in pending_plays().items() if job.root == root}
+        return {run_id: job for run_id, job in pending_plays().items()
+                if job.root == root and getattr(job, "answered", None) is None}
 
 
 @contextlib.contextmanager
@@ -3524,9 +3522,10 @@ def wait_for_play(job, seconds):
 
 
 def once_per_session(root, result, full):
+    """How many limits an earlier report of this session already told."""
     items = result.get("not_covered")
     if not isinstance(items, list):
-        return
+        return 0
     fresh, repeated = [], 0
     with PLAY_LOCK:
         for item in items:
@@ -3536,9 +3535,18 @@ def once_per_session(root, result, full):
             else:
                 repeated += 1
             PLAY_TOPICS.add((root, topic))
-    if repeated:
-        fresh.append(f'+{repeated} more, as in an earlier report of this session (report="full" repeats them)')
-    result["not_covered"] = fresh
+    if fresh or not repeated:
+        result["not_covered"] = fresh
+    else:
+        del result["not_covered"]
+    return repeated
+
+
+def told_before(root, topic):
+    """Under PLAY_LOCK. True from the second time on in this session."""
+    known = (root, topic) in PLAY_TOPICS
+    PLAY_TOPICS.add((root, topic))
+    return known
 
 
 def isolated_play_preview(report):
@@ -3962,13 +3970,32 @@ def take_play_answer(run_id, job, full, offset):
         if isinstance(job.error, (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError)):
             raise ToolError(str(job.error)) from job.error
         raise job.error
+    full = full or offset is not None  # a page is of the whole report
+    if getattr(job, "answered", None) is not None and not full:
+        return job.answered  # the client can have lost it
     if job.report_json is None:
         report = job.result
+        short, omitted = report, []
         if not job.isolated:
-            once_per_session(job.root, report, full)
-            preload = getattr(job, "preload_steps", ())
-            play_hints(report, preload if isinstance(preload, tuple) else ())
+            if getattr(job, "answered", None) is None:
+                preload = getattr(job, "preload_steps", ())
+                play_hints(report, preload if isinstance(preload, tuple) else ())
+            if not full and getattr(job, "seed_only", None) is not True:
+                from .play_brief import brief
+                short = dict(report)
+                repeated = once_per_session(job.root, short, False)
+                short, omitted = brief(short, functools.partial(told_before, job.root))
+                omitted += ["not_covered"] * bool(repeated)
+            else:
+                once_per_session(job.root, report, full)
         text = compact_json(report)
+        short = {**short, "run_id": run_id, "omitted": omitted}
+        if omitted and len(compact_json(short)) < min(len(text), MAX_OUTPUT - 1000):
+            # The rest waits for report="full" as an unread report does, and leaves before any of those.
+            if not told_before(job.root, "omitted"):
+                short["note"] = 'play_test with this run_id and report="full" returns the omitted parts (kept 30 minutes).'
+            job.answered = short
+            return short
         if len(text) <= MAX_OUTPUT:
             PLAYS.pop(run_id, None)
             return report
@@ -4345,10 +4372,7 @@ def start_kiu_play(game, a, *, visual=None):
             finally:
                 release_saved(held)
                 if exported is not None:
-                    if job.cancelled:
-                        exported.unlink(missing_ok=True)
-                    else:
-                        keep_export(exported, key)
+                    exported.close(job.cancelled)
             if job.result is not None:
                 if seed_report is not None:
                     job.result["seeded_from_real"] = seed_report
@@ -4373,7 +4397,7 @@ def start_kiu_play(game, a, *, visual=None):
         if job is None:
             release_saved(held)
             if exported is not None:
-                exported.unlink(missing_ok=True)
+                exported.close(cancelled=True)
 
 
 # --- Studio MCP proxy ---
@@ -5684,10 +5708,11 @@ TOOLS = {
                   'again with that run_id and the same catalog route if any, or with cancel=true to stop it. '
                   f"Up to {MAX_PROJECT_PLAYS} runs play at once in a workspace, each on its own, and other calls are "
                   "answered while one waits. Keep every run_id: it is the only handle to that run. "
-                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, each step "
-                  "(why and similar names when it failed), watch from/to, errors (the game's own; assets_failed and "
-                  "http_off count assets that did not load and web calls refused), not_covered (what still needs "
-                  'Studio; each topic once per session); report="full" adds output and details. A report too large '
+                  "Short reply: ok (false when a step failed or the game kicked a player: kicked), summary, the steps "
+                  "that failed (why and similar names) or answered a value, watch from/to, errors (the game's own; "
+                  "assets_failed and http_off count assets that did not load and web calls refused), not_covered (what "
+                  'still needs Studio; each topic once per session); report="full" adds output and details. omitted names what a '
+                  'reply left out: its run_id with report="full" returns that without another Play. A report too large '
                   "for one reply comes as truncated + run_id with the verdict, warnings and file paths, and "
                   "report_offset pages the whole JSON.",
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
