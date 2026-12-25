@@ -26,7 +26,9 @@ _UNKNOWN = ("A save may have occurred. Do not resend or close. studio action=res
             "and settles it.")
 _ACTIONS = {
     "observer_update_required": _UPDATE,
-    "unsupported_notes": "Team Create save does not accept notes.",
+    "unsupported_notes": "Team Create save does not accept notes. Nothing was sent. Ask once more without notes.",
+    "save_state_busy": "The observer still holds an earlier save, so nothing was sent. studio action=resolve_save tells it how "
+                       "that one ended and saves nothing.",
     "sync_pending": "Inspect changes and wait_synced. Resolve held, pending or unconfirmed writes before saving.",
     "previous_save_unconfirmed": _UNKNOWN,
 }
