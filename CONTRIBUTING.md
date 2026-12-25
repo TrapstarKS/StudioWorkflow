@@ -50,6 +50,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
+| `studioworkflow/new_scripts.py` | `apply` with `create=true`: the order of new files, one create per script and what an error proves about it. An answer that proves nothing stays `unknown` and ends the call |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/mac_process.py`, `mac_windows.py`, `mac_events.py` | macOS facts through ctypes, with no program started: processes and sockets, Studio windows, file events. `tests/test_mac_port.py` plays the system on any host, `tests/test_mac_native.py` and `tests/mac_check.py` need a Mac |
 | `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |

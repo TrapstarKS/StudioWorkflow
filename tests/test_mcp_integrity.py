@@ -562,7 +562,7 @@ class NextCallTests(unittest.TestCase):
         self.game.cli.assert_called_once()
 
     def test_apply_has_no_way_past_a_module_the_place_does_not_hold(self):
-        self.assertEqual(set(mcp.TOOLS["apply"][2]), {"place", "path", "wait", "force", "confirm"})
+        self.assertEqual(set(mcp.TOOLS["apply"][2]), {"place", "path", "paths", "create", "wait", "force", "confirm"})
         self.assertEqual(set(mcp.TOOLS["hold"][2]), {"place", "path", "action", "keep"})
         held = bridge.ApplyConflict("Requires B.luau, which is blocked.", code="required_module_blocked",
                                     module="B.luau", hint="changes --place lobby")

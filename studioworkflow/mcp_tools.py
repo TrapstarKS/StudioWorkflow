@@ -29,8 +29,8 @@ SHORT = {
                  "read": ("read_script", {}), "search": ("search", {}), "changes": ("changes", {}),
                  "diff": ("place_diff", {}), "history": ("history", {}), "syntax": ("check_syntax", {})}),
     "edit": ("Script edits with a base. action: change (default: edits [{path, old, new}], checked and delivered), "
-             "checkout, release, rebase or resume a path, apply (sends one held path), pause, unpause, checkpoint. For "
-             "free edits write under Files/ and call sync.", "change", {
+             "checkout, release, rebase or resume a path, apply (sends one held path, or create=true and paths for new "
+             "files), pause, unpause, checkpoint. For free edits write under Files/ and call sync.", "change", {
                  "change": ("change", {}), **same("hold", "checkout", "release", "rebase", "resume"),
                  "apply": ("apply", {}), "pause": ("pause_sync", {"paused": True}),
                  "unpause": ("pause_sync", {"paused": False}), "checkpoint": ("checkpoint", {})}),

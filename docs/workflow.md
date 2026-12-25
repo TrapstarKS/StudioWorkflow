@@ -51,6 +51,7 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `rbxl --file FILE [--action tree\|find\|get\|export]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
 | `checkout --place lobby --path PATH` | Hold the base before reading and editing. |
 | `apply --place lobby --path PATH [--wait [SECONDS]]` | Queue one compare-and-swap update and wait for matching source observation. The default is 20 seconds, a bare flag gives 60 seconds and zero returns immediately. |
+| `call apply --json '{"place":"lobby","create":true,"paths":[PATH]}'` | [Create the scripts](#create-scripts-from-new-files) that exist only as files. |
 | `apply --places lobby,arena --path PATH` | Deliver the first alias's local source to each listed place. Open offline places as needed and report each confirmed hash or failure. |
 | `operation ID` | Inspect the actual delivery outcome. |
 | `rebase --place lobby --path PATH` | Prepare a three-way merge; a clean result stays held for review. |
@@ -148,6 +149,29 @@ Read `phase`, `delivery`, `sync`, `save` and any `rollback`. Local writing, deli
 
 On `unknown`, `write_unconfirmed`, a missing reply or a partial rollback, preserve the files and inspect [operation history](#investigate-an-uncertain-write), `changes`, named-path `wait_synced` and [saved hashes](#verify-a-saved-script). Never replay the batch on a timeout. There is no remote rollback.
 
+### Create scripts from new files
+
+Saving a file never creates a script. After the user asked for the new scripts in the place, one call creates them from the files:
+
+```text
+apply(place="lobby", create=true, paths=["ReplicatedStorage/Shop.luau", "ReplicatedStorage/Shop/Items.luau", "ServerScriptService/Main.server.luau"])
+```
+
+From a terminal, `call apply --json '{"place":"lobby","create":true,"paths":["ReplicatedStorage/Shop.luau"]}'` does the same (`--json -` reads the object from the standard input).
+
+- The ending gives the class: `.luau` a ModuleScript, `.local.luau` a LocalScript, `.legacy.luau`, `.server.luau`, `.client.luau` and `.plugin.luau` a Script with that RunContext. A script with children is `Shop.luau` beside the folder `Shop/`. There is no `init.luau`: a file with that name becomes a script named `init`.
+- A call takes 1 to 100 files. Missing folders are created, a script goes before the ones under it, and a module goes before the scripts that require it. Each instance leaves once, through the editor that has the place (the observer or the open Studio).
+- `wait` is the time of the whole call, 45 seconds by default. When it ends, the files that did not leave come back as `refused`. Call again with the same paths: what is already there stays as it is.
+
+| `state` | Meaning |
+| --- | --- |
+| `created` | `confirmed: true` when the bridge observed the script with the exact text of the file. The file has its base from then on, so later saves are sent like any other. `confirmed: false` says why in `reason`. |
+| `already_exists` | The place has this script. Nothing was sent. `same_source` compares the text. |
+| `refused` | Nothing was sent for this file, and `reason` says why: a sibling with the same name, a hold, a parent or required module that is missing, a file that cannot be read, or a call that stopped before it. |
+| `unknown` | It left and no valid answer came back, and the place was not seen holding it. The rest of the call stopped. Look for it with `get_instance`. It is never sent again by itself. |
+
+`ok` is true only when every file is in the place with its own text. `folders` lists the folders that were created. A pause refuses the whole call. Nothing is kept for later: with no editor, in Play or during a handoff nothing is sent. Creating never replaces, renames or deletes a script, and a file that is gone deletes nothing. An edit of an existing script that requires a new one waits for it, so call `wait_synced` with every saved path afterwards. Whether a [saved version](#verify-a-saved-script) holds the scripts is a separate question.
+
 ## Diagnose the installation
 
 `doctor` returns `checks` with `name`, `ok` and `detail`. A failing check adds a suggested `fix` with platform quoting. `next` is the first suggestion. Review its target and effects before proceeding. Repeat `doctor` after an authorized repair.
@@ -207,7 +231,7 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 | Change state | What to do |
 | --- | --- |
 | `unknown` | Wait for the first complete inventory. |
-| `local_only` | Check the exact path and whether an instance needs a separate, authorized creation. |
+| `local_only` | Check the exact path. A save never creates a script, so [create it from the file](#create-scripts-from-new-files) when it belongs in the place. |
 | `unbased` | Compare the local and observed versions. Review identity, then [rebase](#resolve-a-conflict) before any delivery. |
 | `modified` | Check the local change, base and any Studio change before delivery. |
 | `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
@@ -217,7 +241,7 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 Hold the affected files **before editing**. By default, automatic sync can keep a consumer `waiting` or `blocked` when it recognizes a static `require` of a module with outstanding local edits. Manual `apply` can also refuse the consumer, even with `force`. A `required_module_pending` or `required_module_blocked` refusal queues nothing for that attempt and does not submit the dependency.
 
 1. Inspect the reported `module` in `changes`, `verify_sync` and history. For a pending operation, wait for confirmation. For a held local edit, keep the hold until review and authorization. Never follow an `apply` hint blindly.
-2. Resolve a missing instance, changed identity, missing base or conflict separately. A new local file alone cannot create the required module. Review any [rebase](#resolve-a-conflict) before delivery.
+2. Resolve a missing instance, changed identity, missing base or conflict separately. A new local file alone cannot create the required module: [create it](#create-scripts-from-new-files) first. Review any [rebase](#resolve-a-conflict) before delivery.
 3. Check the module's identity and observed source in a current Edit inventory. Recheck the consumer and its history before considering a manual delivery. Automatic sync may already have resumed.
 
 The scan recognizes simple paths and some local names. Dynamic references, entirely absent modules, unreadable sources and scripts over 2,000,000 characters can escape detection. Traversal is bounded and one path can go first in a cycle. Each write stands alone. Verify all intended paths even after a successful delivery.

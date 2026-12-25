@@ -128,6 +128,8 @@ def closed_after(state, place, heartbeat):
         return False
 
 
+MISSING_SCRIPT = ("Script missing or unbased. For a file that has no script in the place yet use apply with create=true "
+                  "and paths (CLI: call apply). For an unbased file use rebase")
 UNSAVED_EDIT = ("Studio took this edit and was closed without saving the place, which now has an older text. The file keeps "
                 "the edit: apply sends it again, and rebase with keep=studio takes the text of the place")
 
@@ -2958,7 +2960,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             if deferred is not None and not self._still_deferred(connection, deferred, base):
                 return {"state": "withdrawn"}
             if not record or not base:
-                raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
+                raise ValueError(MISSING_SCRIPT)
             if expected_studio_hash is not None and record["hash"] != expected_studio_hash:
                 raise ApplyConflict("Studio source changed while preparing this delivery; inspect and retry from the current source",
                                     code="source_changed", place=place, path=path,
@@ -3073,7 +3075,7 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             reason = self._readiness(connection, place)[1]["reason"]
             base = connection.execute("SELECT source FROM file_bases WHERE place=? AND path=?", (place, path)).fetchone()
             if not base:
-                raise ValueError("Script missing or unbased; creation/deletion uses explicit Studio operations")
+                raise ValueError(MISSING_SCRIPT)
             local = read_text(self.work_file(place, path))
             if local is None:
                 raise ValueError("Local file deleted; no implicit Studio deletion")
