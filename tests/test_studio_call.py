@@ -146,6 +146,7 @@ class StudioCallTest(unittest.TestCase):
         for name in ("save_place", "close_place"):
             self.assertIn("Inspect the selected Studio", studio_reply.refusal(name, "private")[0])
 
+    @mock.patch.object(mcp, "STUDIO_PATIENCE", 0)
     def test_a_window_that_cannot_be_identified_does_not_hide_the_others(self):
         mine = {"placeId": 7, "id": "s1", "name": "Main"}
         for odd, why in (({"id": "s2"}, "without a placeId"), ({"id": "s2", "responsive": False}, "not responding"),
@@ -170,6 +171,46 @@ class StudioCallTest(unittest.TestCase):
                 else:
                     self.assertEqual(mcp.tool_studio_call(game, run), {"ok": True})
         self.assertNotIn("note", mcp.tool_studio_call(self.game([[mine]]), {"tool": "list_roblox_studios"}))
+
+    def waiting(self, listing, tool="execute_luau", **options):
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+        game = self.game([], lambda: listing(now[0]))
+        with mock.patch.object(mcp.time, "monotonic", lambda: now[0]), mock.patch.object(mcp.time, "sleep", sleep):
+            try:
+                answer = mcp.tool_studio_call(game, {"tool": tool, "arguments": {"code": "return 1", "studio_id": "s1"},
+                                                     **options})
+            except mcp.ToolError as error:
+                answer = str(error)
+        return answer, now[0], game
+
+    def test_a_window_that_is_busy_for_a_moment_is_waited_for_before_anything_is_sent(self):
+        awake = {"placeId": 7, "id": "s1", "name": "Main"}
+        for busy in ({**awake, "responsive": False}, {"id": "s1", "responsive": False},
+                     {"id": "s1", "name": "Main", "responsive": False}):
+            with self.subTest(busy=busy):
+                answer, waited, game = self.waiting(lambda now: [busy if now < 3 else awake])
+                self.assertEqual((answer, len(game.calls)), ({"ok": True}, 1))
+                self.assertLess(waited, 4)
+        answer, waited, game = self.waiting(lambda now: [{**awake, "responsive": False}])
+        self.assertEqual((answer, game.calls), (mcp.STUDIO_BUSY, []))
+        self.assertAlmostEqual(waited, mcp.STUDIO_PATIENCE)
+
+    def test_only_a_busy_window_is_waited_for(self):
+        for rows, said in (([{"id": "s1"}], "without a placeId"), ([{"id": "s1", "placeId": 9}], "another place"),
+                           ([], "no longer open")):
+            with self.subTest(rows=rows):
+                answer, waited, game = self.waiting(lambda now: rows)
+                self.assertIn(said, answer)
+                self.assertEqual((waited, game.calls), (0, []))
+        busy = mock.Mock(side_effect=mcp.StudioBusy("busy"))
+        for name in ("open_place", "close_place", "save_place", "start_stop_play", "list_place"):
+            busy.reset_mock()
+            with self.assertRaises(mcp.StudioBusy):
+                mcp.awake_studio(60, name, busy)
+            busy.assert_called_once()
 
     def test_the_named_window_itself_must_be_identified(self):
         game = self.game([[{"placeId": 7, "id": "s1"}, {"id": "s2"}]])

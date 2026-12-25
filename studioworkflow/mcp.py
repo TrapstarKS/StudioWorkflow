@@ -4380,6 +4380,10 @@ def studio_place_scope(game, a, selected):
     return {ids[game.place(place)]} if place is not None else allowed
 
 
+class StudioBusy(ToolError):
+    """A window that may hold this place does not respond right now. Nothing was sent."""
+
+
 def studio_window(row, sessions, diagnostic):
     key = studio_session_id(row.get("id"))
     if key in sessions:
@@ -4394,8 +4398,7 @@ def studio_window(row, sessions, diagnostic):
                 or "name" in row and (not isinstance(row["name"], str) or not row["name"].strip())):
             raise ToolError("Contradictory Studio place identity.")
     elif not studio_session.start_page(row) and not (isinstance(row.get("name"), str) and row["name"].strip()):
-        raise ToolError(STUDIO_BUSY if row.get("responsive") is False
-                        else UNIDENTIFIED_WINDOW)
+        raise StudioBusy(STUDIO_BUSY) if row.get("responsive") is False else ToolError(UNIDENTIFIED_WINDOW)
     return key, row
 
 
@@ -4471,7 +4474,7 @@ def responsive_studio(row, name):
     """Only the state read goes to a window that says it is not responding: anything else would have an
     unknown outcome."""
     if row.get("responsive") is False and name != "get_studio_state":
-        raise ToolError(STUDIO_BUSY)
+        raise StudioBusy(STUDIO_BUSY)
     return row
 
 
@@ -4499,12 +4502,14 @@ def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
                     raise ToolError("This Studio is not the requested local file.")
             elif "placeId" not in row:
                 # A busy window can be listed without its place. That is not evidence of another project.
-                raise ToolError(STUDIO_BUSY if row.get("responsive") is False else
-                                "The selected Studio reports no place ID, so it cannot be matched to this project. "
+                if row.get("responsive") is False:
+                    raise StudioBusy(STUDIO_BUSY)
+                raise ToolError("The selected Studio reports no place ID, so it cannot be matched to this project. "
                                 "Nothing was sent. Check list_roblox_studios again.")
             elif studio_place_id(row["placeId"]) not in place_ids:
-                raise ToolError(STUDIO_BUSY_ELSEWHERE if row.get("responsive") is False else
-                                "The selected studio_id belongs to another place or project.")
+                if row.get("responsive") is False:
+                    raise StudioBusy(STUDIO_BUSY_ELSEWHERE)
+                raise ToolError("The selected studio_id belongs to another place or project.")
             return responsive_studio(row, name), sessions
         matches = [row for row in sessions.values() if "placeId" in row and studio_place_id(row["placeId"]) in place_ids]
         if len(matches) > 1:
@@ -4516,10 +4521,29 @@ def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
         if time.monotonic() >= deadline:
             if any(row.get("responsive") is False for row in sessions.values()):
                 # Opening the place again beside a window that may already have it would end one of the two sessions.
-                raise ToolError("No responsive Studio reports this place, and a Studio window is not responding "
-                                "(responsive: false), which can hide its place ID or list one it is leaving. Nothing "
-                                "was sent and nothing should be opened: wait, then check list_roblox_studios again.")
+                raise StudioBusy("No responsive Studio reports this place, and a Studio window is not responding "
+                                 "(responsive: false), which can hide its place ID or list one it is leaving. Nothing "
+                                 "was sent and nothing should be opened: wait, then check list_roblox_studios again.")
             raise ToolError("No open Studio has this place; use studio(action=open)")
+        pause(delays, deadline)
+
+
+STUDIO_PATIENCE = 6.0  # seconds that a studio_call gives a busy window. Only the list is read meanwhile
+
+
+def awake_studio(patience, name, choose):
+    """select_studio, asked again while the window is busy: heavy code or a load often holds it for a few seconds.
+    Opening, closing and saving never wait: they act on the windows as they are."""
+    if name in studio_session.START | studio_session.TRANSITIONS | {"save_place"}:
+        patience = 0
+    deadline = time.monotonic() + patience
+    delays = backoff(1.0, first=0.5)
+    while True:
+        try:
+            return choose()
+        except StudioBusy:
+            if time.monotonic() >= deadline or CALLS.gave_up():
+                raise
         pause(delays, deadline)
 
 
@@ -4669,12 +4693,12 @@ def tool_studio_call(game, a):
                 for place in aliases:
                     stack.enter_context(studio_operation(game, place, tool))
             with mcp_route.studio_turn(game):
-                return dispatch_studio(game, a)
+                return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
     except ValueError as error:
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False, patience=0):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -4734,7 +4758,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
     checked = False
     if "studio_id" in properties or "studio_id" in required:
         place_ids = studio_place_scope(game, a, selected)
-        row, sessions = select_studio(game, proxy, place_ids, selected, name, local, settle=settle)
+        row, sessions = awake_studio(patience, name, lambda: select_studio(game, proxy, place_ids, selected, name, local,
+                                                                           settle=settle))
         arguments["studio_id"] = row["id"]
         if name in ("save_place", "close_place"):
             return studio_place_call(game, proxy, tools, name, arguments, dict(row), local, selected)

@@ -290,6 +290,8 @@ For `get_studio_state` the proxy accepts structured content, JSON and a labelled
 
 `list_roblox_studios` and `get_studio_state` can return `state_unparsed` and bounded or redacted `state_raw` for diagnosis. Keep that text private. Use the other rows only with their own verified identities. A parse warning cannot establish Edit, absence of Play or availability of a target. Re-read the selected session and stop any mutation if the evidence is incomplete. Conflicting identity can still fail the read.
 
+A `studio_call` waits up to 6 seconds for a window with `responsive: false`, since heavy code or a load often holds it for a moment. Only the list is read meanwhile and nothing is sent. `open_place`, `close_place`, `save_place` and `start_stop_play` do not wait.
+
 A window that cannot be identified, often one that is still opening or closing, stays in the list as `{"id", "unidentified": "why"}` and takes no edit. The other windows are listed beside it and keep working when the call names one in `arguments.studio_id`. Without that ID the call is refused, since the unidentified window could be a second one of the same place. `open_place`, `close_place`, `save_place` and `start_stop_play` still need every window identified.
 
 ### Choose and verify one DataModel
