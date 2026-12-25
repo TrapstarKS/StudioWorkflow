@@ -45,7 +45,7 @@ class Place:
         self.inventory, self.sync = inventory, sync
         self.changes, self.issues, self.differing = list(changes), list(issues), list(differing)
         self.operations = operations or {}  # path -> what the core answers about the write queued for it
-        self.commands = []
+        self.line_endings, self.commands = [], []
         self.during_poll = self.verify_error = None
 
     def place(self, name=None):
@@ -75,7 +75,7 @@ class Place:
         if command == "verify":
             if self.verify_error:
                 raise self.verify_error
-            return {"differing": self.differing}
+            return {"differing": self.differing, "line_endings_only": self.line_endings}
         raise AssertionError(command)
 
 
@@ -231,6 +231,9 @@ class SyncProofTests(SyncCase):
         self.assertEqual((result["state"], result["change"], result["sync"], result["detail"]),
                          ("pending", "modified", "waiting", waiting["detail"]))
         self.assertEqual(game.commands.count("verify"), 1)
+        game = self.place(changes=[edited("B.luau")])
+        game.line_endings = [{**waiting, "sync": "held"}]
+        self.assertEqual(self.wait(game, path="B.luau", timeout=0)["sync"], "held")
         game = self.place(changes=[edited("B.luau")])
         game.verify_error = mcp.ToolError("The local index stayed busy")
         result = self.wait(game, path="B.luau", timeout=0)

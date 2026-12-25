@@ -971,6 +971,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except Exception as error:
+        if args.command == "serve":
+            from .bridge import report_failure
+            report_failure("serve", error)
         details = {**(getattr(error, "details", None) or {}), **busy_details(error)}
         if details.get("reason") == "database_locked":
             details.setdefault("hint", "Check status, changes and pending operations before repeating a write.")

@@ -1803,8 +1803,8 @@ def _mac_commands(*, names_only=False, timeout=4):
         return {pid: "" if names_only else mac_process.command_line(pid) for pid in mac_process.studio_pids()}
     columns = "pid=,comm=" if names_only else "pid=,command="
     # Without -a: another user's Studio is not this user's.
-    listing = subprocess.run(["/bin/ps", "-xww", "-o", columns], capture_output=True, text=True,
-                             timeout=timeout, check=True).stdout
+    listing = subprocess.run(["/bin/ps", "-xww", "-o", columns], stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=timeout, check=True).stdout
     commands = {}
     for line in listing.splitlines():
         fields = line.split(None, 1)

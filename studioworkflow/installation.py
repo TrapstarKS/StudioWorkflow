@@ -391,8 +391,8 @@ def _install_plugin(claude, commands, config_dir=None):
         environment["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser().resolve())
 
     def run(*arguments):
-        done = subprocess.run([claude, *arguments], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", env=environment)
+        done = subprocess.run([claude, *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=environment)
         return {"command": " ".join(arguments), "ok": done.returncode == 0, "output": (done.stdout + done.stderr).strip()}
 
     listing = run("plugin", "marketplace", "list")
@@ -788,10 +788,11 @@ def _unloaded(service):
     """Take a service out of launchd. False when it stays there. bootout answers 36, or 3 once the service is gone,
     while the supervisor still closes the bridge."""
     def loaded():
-        return subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+        return subprocess.run(["launchctl", "print", service], stdin=subprocess.DEVNULL,
+                              capture_output=True).returncode == 0
     if not loaded():
         return True
-    answer = subprocess.run(["launchctl", "bootout", service], capture_output=True)
+    answer = subprocess.run(["launchctl", "bootout", service], stdin=subprocess.DEVNULL, capture_output=True)
     deadline = time.monotonic() + (30 if answer.returncode in (0, 3, 36) else 0)
     while loaded():
         if time.monotonic() >= deadline:

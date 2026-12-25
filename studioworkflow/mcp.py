@@ -2031,8 +2031,8 @@ def changes_page(rows, offset):
     """A short list whole. A long one, such as after a formatter ran, by pages and without the hashes."""
     if len(rows) <= WHOLE_CHANGES and not offset:
         return {"changes": rows}
-    page = [{key: row[key] for key in ("path", "state", "studio_changed") if row.get(key) not in (None, False, "unknown")}
-            for row in rows[max(0, offset):][:CHANGES_PAGE]]
+    page = [{key: row[key] for key in ("path", "state", "studio_changed", "line_endings_only")
+             if row.get(key) not in (None, False, "unknown")} for row in rows[max(0, offset):][:CHANGES_PAGE]]
     result = {"total": len(rows), "by_state": dict(collections.Counter(str(row.get("state")) for row in rows)), "changes": page}
     if max(0, offset) + len(page) < len(rows):
         result["next_offset"] = max(0, offset) + len(page)
@@ -2618,11 +2618,12 @@ def unsent_reasons(game, place):
     """Per differing file, the state the bridge's own sync gave it and why: held by a checkout, waiting for a
     module it requires, blocked. One read, made only for files that a full wait did not settle."""
     try:
-        differing = game.cli("verify", "--place", place, "--limit", 200).get("differing")
+        report = game.cli("verify", "--place", place, "--limit", 200)
     except (ToolError, RuntimeError, ValueError, OSError):
         return {}
+    lists = [report.get(name) for name in ("differing", "line_endings_only")]
     return {row.get("path"): {key: row[key] for key in ("sync", "detail") if row.get(key)}
-            for row in differing if isinstance(row, dict)} if isinstance(differing, list) else {}
+            for rows in lists if isinstance(rows, list) for row in rows if isinstance(row, dict)}
 
 
 def tool_verify_sync(game, a):

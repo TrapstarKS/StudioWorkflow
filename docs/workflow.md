@@ -161,6 +161,14 @@ The service check tells apart:
 | The program on the port closed the connection | If it is this workspace's bridge, read `serve.log` and run `update`; otherwise free the port or `init --port PORT`. |
 | HTTP error such as 401, or an invalid answer | Verify the intended workspace, bridge identity and authentication. Preserve other processes. Coordinate any port or configuration change with the owner during maintenance. |
 
+In `serve.log` each error of the bridge is one line of fixed fields, with nothing from its message, which can hold a path or a source:
+
+```json
+{"failure": {"at": "2026-01-02T03:04:05Z", "phase": "maintenance", "file": "bridge.py", "line": 3490, "type": "OperationalError", "code": "SQLITE_BUSY"}}
+```
+
+`at` is UTC. `phase` is `serve` (the bridge did not start, or ended), `maintenance` (the scan that sends saves), `checkpoint` or `request`. `file` and `line` are the last place inside StudioWorkflow, in the version that ran. `code` tells apart errors of one type, such as `SQLITE_BUSY` (another process holds the index) and `SQLITE_IOERR` (the disk), and is a system error number for the others. A `TimeoutExpired` in `checkpoint` is a Git command that took too long. Any other output of the bridge that this log does not recognize appears as `[diagnostic omitted]`. In a terminal, `serve` also prints the message.
+
 `latency` holds `health_round_trip_ms` and each place's `heartbeat_age_seconds`; a reachable service check also has `round_trip_ms`. `warnings` lists slowness that does not fail a check: a `/health` reply over 1 second, or a ready place whose last plugin heartbeat is more than 15 seconds old. Shorter silences are normal while the plugin rescans or backs off; a place goes offline after `heartbeat_timeout_seconds`. On Windows, doctor reads the TCP listener table, so a stopped bridge is reported at once instead of after a connection timeout.
 
 ## Recover without interrupting other sessions
@@ -211,6 +219,8 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 | `unbased` | Compare the local and observed versions. Review identity, then [rebase](#resolve-a-conflict) before any delivery. |
 | `modified` | Check the local change, base and any Studio change before delivery. |
 | `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
+
+`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. One that another program holds open waits for the next inventory and stays `unbased` until then. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. A file that has a base is sent exactly as saved, with its line endings.
 
 ### Deliver linked edits
 
