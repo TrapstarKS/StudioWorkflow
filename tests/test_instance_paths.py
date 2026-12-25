@@ -32,8 +32,8 @@ class PathForms(unittest.TestCase):
                 self.assertEqual(instance_paths.normal(given), given)
 
     def test_close_names_come_first(self):
-        names = ["Menu", "MenuNavigation", "Capsule", "menunav", "CapsuleShop"]
-        self.assertEqual(instance_paths.near("MenuNav", names)[:3], ["menunav", "Menu", "MenuNavigation"])
+        names = ["Door", "DoorFrame", "Window", "doorf", "WindowSill"]
+        self.assertEqual(instance_paths.near("DoorF", names)[:3], ["doorf", "Door", "DoorFrame"])
         self.assertEqual(instance_paths.near("Zebra", names), [])
 
     def test_a_hint_is_short_and_a_failed_look_gives_none(self):
