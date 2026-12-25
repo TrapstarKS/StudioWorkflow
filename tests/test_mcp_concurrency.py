@@ -665,6 +665,51 @@ class SavedCopyTests(PlayCase):
             self.assertEqual(self.names(), ["demo-saved-v2.rbxl"], "a cache hit also drops what nobody plays")
         self.assertEqual(fetched.call_count, 2)
 
+    def test_captures_and_seeds_keep_only_the_newest_copy_that_nobody_uses(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / "demo-saved-v43.rbxl").write_bytes(b"<roblox!43")
+        ordinary = self.folder / "demo-saved-v40.rbxl"
+        ordinary.write_bytes(b"<roblox!40")
+        saved = self.game.state / "captures" / "saved"
+
+        def names():
+            return [int(path.stem.rpartition("v")[2]) for path in sorted(saved.iterdir())]
+
+        def age(*versions):
+            date = time.time() - mcp.SAVED_GRACE_SECONDS - 60
+            for path in [saved / f"demo-saved-v{version}.rbxl" for version in versions] + [ordinary]:
+                os.utime(path, (date, date))
+
+        def capture(version, seconds, **options):
+            self.game.cli.return_value = {"latest_version": version}
+            return self.play(source="saved", seconds=seconds, steps=[{"capture": True}], **options)
+
+        def seed(version):
+            self.game.cli.return_value = {"latest_version": version}
+            with mock.patch.object(playtest, "seed_assets", return_value={"ok": True}):
+                return mcp.tool_seed_assets(self.game, {"source": "saved", "place": "demo", "asset_auth": "studio"})
+
+        self.stage.release(2, 3, 4)
+        with self.versions():
+            playing = capture(41, 1, wait=0)["run_id"]
+            self.assertTrue(self.stage.entered.acquire(timeout=10))
+            age(41)
+            capture(42, 2, wait=10)
+            self.assertEqual(names(), [41, 42], "v41 is still playing")
+            self.stage.release(1)
+            self.play(run_id=playing, wait=10)
+            capture(43, 3, wait=10)
+            self.assertEqual(names(), [42], "v43 came from play/. Another server may have used v42 this hour")
+            age(42)
+            self.assertTrue(seed(44)["ok"])
+            self.assertEqual(names(), [44])
+            capture(45, 4, wait=10)
+            age(44)
+            self.assertTrue(seed(45)["ok"])
+            self.assertEqual(names(), [45], "a copy that is already here drops the older ones too")
+        self.assertTrue(ordinary.is_file(), "ordinary runs drop their own copies")
+        self.assertFalse(mcp.SAVED_HELD)
+
     def test_a_failed_launch_gives_its_saved_copy_back(self):
         with self.versions():
             self.assertEqual(self.saved_run(1, 1), 1)

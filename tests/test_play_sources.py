@@ -105,8 +105,8 @@ class SilentRoblox(SourceCase):
         source = self.play(source="saved", steps=[{"capture": True}])["place_source"]
         self.assertEqual(self.requests[0][0]["file"], str(kept))
         self.assertEqual(source["version"], 7)
-        self.assertAlmostEqual(source["downloaded_seconds_ago"], 300, delta=5)
-        self.assertRegex(source["not_latest"], r"v7, downloaded 30\d s ago")
+        self.assertAlmostEqual(source["used_seconds_ago"], 300, delta=5)
+        self.assertRegex(source["not_latest"], r"v7, last used 30\d s ago")
         self.assertFalse(mcp.SAVED_HELD)
 
     def test_the_copy_stays_while_it_plays_and_one_that_vanished_gives_way(self):
@@ -124,6 +124,18 @@ class SilentRoblox(SourceCase):
                 self.assertEqual(self.play(source="saved", **steps)["place"], "v9")
         self.assertEqual(during, [True, True])
         self.assertFalse(mcp.SAVED_HELD)
+        # Captures drop older copies from their own folder too.
+        pictured = self.keep(12, folder=self.state / "captures" / "saved")
+
+        def capture(request, job=None):
+            os.utime(pictured, (time.time() - 2 * mcp.SAVED_GRACE_SECONDS,) * 2)
+            mcp.drop_older_saved(pictured.parent, "demo", 13)
+            during.append(pictured.is_file())
+            return self.report(request, job)
+        with mock.patch.object(playtest, "play_test", side_effect=capture):
+            self.assertEqual(self.play(source="saved", steps=[{"capture": True}])["place"], "v12")
+        self.assertEqual((during[2:], mcp.SAVED_HELD), ([True], {}))
+        pictured.unlink()
         found = mcp.saved_copies
 
         def vanished(folders, key):
