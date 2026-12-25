@@ -109,6 +109,32 @@ class SilentRoblox(SourceCase):
         self.assertRegex(source["not_latest"], r"v7, downloaded 30\d s ago")
         self.assertFalse(mcp.SAVED_HELD)
 
+    def test_the_copy_stays_while_it_plays_and_one_that_vanished_gives_way(self):
+        kept = self.keep(9, age=7200)
+        os.utime(kept, (time.time() - 2 * mcp.SAVED_GRACE_SECONDS,) * 2)
+        during = []
+
+        def play(request, job=None):
+            os.utime(kept, (time.time() - 2 * mcp.SAVED_GRACE_SECONDS,) * 2)
+            mcp.drop_older_saved(self.folder, "demo", 10)  # another run meanwhile got the version 10
+            during.append(kept.is_file())
+            return self.report(request, job)
+        with mock.patch.object(playtest, "play_test", side_effect=play):
+            for steps in ({}, {"steps": [{"capture": True}]}):
+                self.assertEqual(self.play(source="saved", **steps)["place"], "v9")
+        self.assertEqual(during, [True, True])
+        self.assertFalse(mcp.SAVED_HELD)
+        found = mcp.saved_copies
+
+        def vanished(folders, key):
+            return [(11, folder / f"{key}-saved-v11.rbxl") for folder in folders] + found(folders, key)
+        with mock.patch.object(mcp, "saved_copies", vanished):
+            for steps in ({}, {"steps": [{"capture": True}]}):
+                self.assertEqual(self.play(source="saved", **steps)["place_source"]["version"], 9)
+            kept.unlink()
+            with self.assertRaisesRegex(mcp.ToolError, "Could not read the saved versions"):
+                self.play(source="saved")
+
     def test_a_read_of_instances_still_hears_that_roblox_did_not_answer(self):
         self.keep(8, age=1)
         with self.assertRaisesRegex(mcp.ToolError, "unreachable"):

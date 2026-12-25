@@ -1296,7 +1296,7 @@ def _asset_report(request, result):
             heading = f"{count} asset load failures. " if counted else ""
             if no_id and counted:
                 alone = no_id >= count
-                hint = (("None of them names an asset ID" if alone else f"{no_id} of them name no asset ID")
+                hint = (("None of them names an asset ID" if alone else f"At least {no_id} of them name no asset ID")
                         + ", so account access does not change them. See assets_failed_no_id for each address and instance."
                         + ("" if alone else " " + hint))
             report["asset_note"] = (f"WARNING: {heading}Some content failed to load or was pending. Missing content alone does not "

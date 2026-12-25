@@ -4293,9 +4293,11 @@ mod log_tests {
         assert_eq!(report["errors_more"], 1);
         assert_eq!(report["warnings_more"], 2);
         assert!(report["summary"].as_str().unwrap().contains("2 errors"));
-        for key in ["log_incomplete", "problems", "output", "perf", "visual"] {
+        for key in ["log_incomplete", "problems", "output", "perf", "visual", FAULT] {
             assert!(report.get(key).is_none());
         }
+        played.fault = Some(GRAPHICS_FAULT);
+        assert_eq!(run_json(&plan, &mut played, &stage)[FAULT], GRAPHICS_FAULT);
     }
 }
 

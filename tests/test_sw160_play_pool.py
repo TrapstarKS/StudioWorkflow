@@ -307,7 +307,7 @@ class PoolContracts(unittest.TestCase):
             self.assertEqual(self.dispatch()[1]["worker_retired"], "live export used once")
         self.assertFalse(play_pool._workers)
 
-    def test_the_owner_asked_for_a_light_computer(self):
+    def test_waiting_processes_stay_few_short_and_small(self):
         self.assertLessEqual((play_pool.IDLE_SECONDS, play_pool.MAX_WORKSPACE, play_pool.MAX_TOTAL), (60, 2, 4))
         self.assertLessEqual(play_pool.MAX_RESIDENT, 1536 << 20)
 

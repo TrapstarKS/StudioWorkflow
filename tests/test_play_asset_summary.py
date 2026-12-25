@@ -54,7 +54,7 @@ class AssetSummary(unittest.TestCase):
         self.assertIn("None of them names an asset ID", report["asset_note"])
         self.assertNotIn("asset_auth", report["asset_note"])
         some = told([row()], 9, assets_failed_no_id_omitted=2)
-        self.assertIn("3 of them name no asset ID", some["asset_note"])
+        self.assertIn("At least 3 of them name no asset ID", some["asset_note"])
         self.assertIn('asset_auth="studio"', some["asset_note"])
         hidden = told([row("https://example.invalid/a?key=secret", "Workspace.https://example.invalid", "private words"),
                        row("rbxasset://textures/a.exe", "Workspace.Token", "http_403")], 2)
