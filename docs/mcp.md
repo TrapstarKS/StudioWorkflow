@@ -204,6 +204,7 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 
 - The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
+- `delivery.status` is the result of an edit through the observer. `sent`: the whole edit left. `partial`: a part did not, and `warnings`, `not_replicated` or `unverified_properties` name it. `failed`: nothing changed. `session_ended`: the session ended during the edit, so what the place kept is unknown. `ok` stays false and `server_confirmed` false after any change, also with `sent`, because Team Create acknowledges no instance change. Read the instance back before relying on it.
 - With the place in Play, in a handoff or closed, nothing is sent and the error says so. An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.

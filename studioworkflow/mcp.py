@@ -2773,13 +2773,13 @@ def tool_find_instances(game, a):
                           limit=a.get("limit"), **{"class": a.get("class")})
 
 
-DELIVERY_FIELDS = ("ok", "local_ok", "server_confirmed", "save_confirmed", "delivery", "warnings", "not_replicated",
+DELIVERY_FIELDS = ("ok", "delivery", "local_ok", "server_confirmed", "save_confirmed", "warnings", "not_replicated",
                    "unverified_properties")
 DELIVERY_NOTES = {
-    "unconfirmed": ("The edit was made in this observer's copy and sent, but Team Create acknowledges no instance "
-                    "change, so ok stays false. Read it back (get_instance or explorer) before relying on it and do "
-                    "not repeat the call: delivery.retry_safe is false. Whether a saved version holds it is a "
-                    "separate question (studio action=saved)."),
+    "sent": ("delivery.status sent: the whole edit was made in this observer's copy and sent, with nothing left out. "
+             "ok stays false only because Team Create acknowledges no instance change, so it is no failure. Read it "
+             "back (get_instance or explorer) before relying on it and do not repeat the call: delivery.retry_safe "
+             "is false. Whether a saved version holds it is a separate question (studio action=saved)."),
     "partial": ("Part of this edit did not reach the place: warnings, not_replicated and scripts say what. Read the "
                 "instance back before any retry, since repeating the call would apply the rest twice."),
     "failed": "This call changed nothing in the place: error or warnings say why.",
@@ -2817,8 +2817,15 @@ def live_write(game, place, operation, **fields):
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
     if status not in ("not_needed", "failed") and not scratch:
         LIVE_EDITS[key] = time.time()
+    if status == "unconfirmed":  # the observer's word for an edit that left whole
+        status = "sent" if result.get("local_ok") is True and not result.get("not_replicated") else "partial"
     if status not in DELIVERY_NOTES:
         return result
+    batches = delivery.get("batches")
+    if isinstance(batches, list):
+        delivery = {**delivery, "batches": [{**batch, "status": status} if isinstance(batch, dict) else batch
+                                            for batch in batches]}
+    result = {**result, "delivery": {"status": status, **{key: delivery[key] for key in delivery if key != "status"}}}
     verdict = {field: result[field] for field in DELIVERY_FIELDS if field in result}
     said = result.get("note")
     verdict["note"] = " ".join(filter(None, (DELIVERY_NOTES[status], said if isinstance(said, str) else None)))
@@ -5144,7 +5151,8 @@ TOOLS = {
                        "strings, booleans, [x,y,z], [r,g,b] or \"#rrggbb\", UDim2 [xs,xo,ys,yo], enum item names, "
                        "instance paths for refs; Name, Parent (path), Attributes {k: v|null}, Tags [..]. Edit script source through its file. "
                        "The observer's answer tells its copy (local_ok) from the server: after a change ok is false "
-                       "and server_confirmed false, because Team Create acknowledges no instance change. Read the "
+                       "and server_confirmed false, because Team Create acknowledges no instance change. "
+                       "delivery.status is the result: sent (all of it left), partial, failed or session_ended. Read the "
                        "instance back and do not repeat the call (delivery.retry_safe false); warnings and "
                        "not_replicated name what was not sent.",
                        {**PLACE, **PATH, "properties": O}),

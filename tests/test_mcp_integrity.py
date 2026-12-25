@@ -749,10 +749,11 @@ class LiveWriteTests(unittest.TestCase):
     def test_an_edit_the_server_did_not_confirm_leads_with_its_verdict(self):
         self.game.live.return_value = delivery("unconfirmed")
         result = self.set()
-        self.assertEqual(list(result)[:7], ["ok", "local_ok", "server_confirmed", "save_confirmed", "delivery",
+        self.assertEqual(list(result)[:7], ["ok", "delivery", "local_ok", "server_confirmed", "save_confirmed",
                                             "warnings", "note"])
         self.assertEqual((result["ok"], result["local_ok"], result["server_confirmed"]), (False, True, False))
-        self.assertEqual(result["note"], mcp.DELIVERY_NOTES["unconfirmed"])
+        self.assertEqual(next(iter(result["delivery"].items())), ("status", "sent"))
+        self.assertEqual(result["note"], mcp.DELIVERY_NOTES["sent"])
         for said in ("Read it back", "do not repeat the call", "studio action=saved"):
             self.assertIn(said, result["note"])
         self.assertEqual(result["path"], "Workspace.Part")
@@ -769,8 +770,7 @@ class LiveWriteTests(unittest.TestCase):
             self.assertIn(said, shown["preview"])
 
     def test_each_delivery_state_reads_as_what_it_is(self):
-        states = (("unconfirmed", True), ("partial", True), ("session_ended", True), ("failed", False),
-                  ("not_needed", False))
+        states = (("sent", True), ("partial", True), ("session_ended", True), ("failed", False), ("not_needed", False))
         for status, recorded in states:
             with self.subTest(status=status):
                 mcp.LIVE_EDITS.clear()
@@ -786,6 +786,20 @@ class LiveWriteTests(unittest.TestCase):
         self.game.live.return_value = {"ok": True, "path": "Workspace.Part"}
         self.assertEqual(self.set(), {"ok": True, "path": "Workspace.Part", "source": "observer"})
         self.assertIn(self.key, mcp.LIVE_EDITS)
+
+    def test_sent_is_only_an_edit_that_left_whole(self):
+        batch = {"batch": 1, "events": 3, "status": "unconfirmed"}
+        for fields, status in (({}, "sent"), ({"local_ok": False}, "partial"),
+                               ({"not_replicated": ["SurfaceAppearance.ColorMap"]}, "partial")):
+            with self.subTest(fields=fields):
+                answer = delivery("unconfirmed", **fields)
+                answer["delivery"]["batches"] = [dict(batch)]
+                self.game.live.return_value = answer
+                result = self.set()
+                self.assertEqual((result["ok"], result["delivery"]["status"]), (False, status))
+                self.assertEqual(result["delivery"]["batches"], [{**batch, "status": status}])
+                self.assertIs(result["delivery"]["retry_safe"], False)
+                self.assertEqual(result["note"], mcp.DELIVERY_NOTES[status])
 
     def test_a_call_that_got_no_reply_may_have_edited_the_place(self):
         silent = mcp.ToolError("observer API unreachable: timed out")
@@ -825,7 +839,7 @@ class LiveWriteTests(unittest.TestCase):
         self.game.live.return_value = delivery("unconfirmed")
         result = mcp.tool_live_luau(self.game, {"code": "return 1", "read_only": True})
         self.assertIs(result["scratch_confirmed"], False)
-        self.assertEqual(result["note"], f"{mcp.SCRATCH_NOTE} {mcp.DELIVERY_NOTES['unconfirmed']}")
+        self.assertEqual(result["note"], f"{mcp.SCRATCH_NOTE} {mcp.DELIVERY_NOTES['sent']}")
         self.assertIn("scratch_confirmed=false", mcp.TOOLS["live_luau"][1])
 
     def test_a_delete_and_code_on_the_live_place_need_confirm_every_time(self):
@@ -854,7 +868,7 @@ class LiveWriteTests(unittest.TestCase):
         self.assertNotIn(self.key, mcp.LIVE_EDITS)
         self.game.live.return_value = delivery("unconfirmed")
         undone = mcp.tool_undo(self.game, {})
-        self.assertEqual((undone["note"], undone["source"]), (mcp.DELIVERY_NOTES["unconfirmed"], "observer"))
+        self.assertEqual((undone["note"], undone["source"]), (mcp.DELIVERY_NOTES["sent"], "observer"))
         self.game.live.assert_called_with("lobby", "undo")
         self.assertIn(self.key, mcp.LIVE_EDITS)
 
