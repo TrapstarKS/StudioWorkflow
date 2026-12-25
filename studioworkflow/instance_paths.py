@@ -18,16 +18,25 @@ SHOWN = 12  # names in a hint
 LISTED = 1000  # children compared
 
 
+def trimmed(path):
+    """Text without the spaces around it, except those that end the name of an instance: Workspace["Map "] is not
+    Workspace.Map. The place, a service and a script file end in none."""
+    text = path.strip()
+    below = re.search(r"[./]", text.removeprefix("game/").removeprefix("game."))
+    return path.lstrip() if below and not ("/" in text and _SCRIPT_FILE.search(text)) else text
+
+
 def normal(path):
     """A path in the form of a script file, ReplicatedStorage/Shared/Config.luau, as the names it stands for, and
     game:GetService("X") or workspace as the service. Only a path whose first name could not be one is changed, so
-    an instance with a slash in its name keeps it."""
+    an instance with a slash in its name keeps it. One that ends with a space becomes its names too, because both
+    editors trim a text."""
     if not isinstance(path, str):
         return path
-    text = _CALL.sub(lambda found: found[1] or "Workspace", path.strip())
+    text = _CALL.sub(lambda found: found[1] or "Workspace", trimmed(path))
     names = text.removeprefix("game/").removeprefix("game.").strip("/").split("/")
     if len(names) < 2 or names[0] not in SERVICES or not all(names):
-        return text
+        return text if text == text.rstrip() else text.removeprefix("game.").split(".")
     stem = _SCRIPT_FILE.sub("", names[-1])
     if stem and stem != names[-1]:  # a file path holds the unsafe characters of a name percent-encoded
         names = [unquote(name) for name in (*names[:-1], stem)]
@@ -37,7 +46,8 @@ def normal(path):
 def script_file(path):
     """The dotted path of the instance that a script file stands for, or None for any other path. The first of the
     siblings with one name answers to it, which can be a folder, so an edit does not take the file for the instance."""
-    return dotted(path) if isinstance(normal(path), list) and _SCRIPT_FILE.search(str(path).strip()) else None
+    text = str(path).strip()
+    return dotted(text) if isinstance(normal(text), list) and _SCRIPT_FILE.search(text) else None
 
 
 def dotted(path):

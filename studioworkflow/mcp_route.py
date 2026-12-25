@@ -16,7 +16,7 @@ import threading
 import time
 import urllib.error
 
-from . import edit_owner
+from . import edit_owner, instance_paths
 
 
 SCRIPT = Path(__file__).with_name("studio_instances.luau")
@@ -414,9 +414,8 @@ CLASS_NOTE = "class matches the exact class name in a saved file, not its subcla
 
 
 def saved_path(path):
-    if isinstance(path, list):
-        path = ".".join(map(str, path))
-    text = re.sub(r"^game(\.|$)", "", str(path or "").strip())
+    text = ".".join(map(str, path)) if isinstance(path, list) else instance_paths.trimmed(str(path or ""))
+    text = re.sub(r"^game(\.|$)", "", text)
     for number in re.findall(r"~([0-9]+)(?=\.|$)", text):
         if int(number) > 1:
             raise Answered("a saved file cannot tell same-named siblings apart, and this path asks for one after the "

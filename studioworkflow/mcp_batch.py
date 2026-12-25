@@ -43,7 +43,7 @@ UNDO = {mcp_route.OBSERVER: " undo with steps takes them back, the last one firs
 def names_of(path):
     if not isinstance(path, str):
         return list(path)
-    text = re.sub(r"^game(\.|$)", "", path.strip())
+    text = re.sub(r"^game(\.|$)", "", instance_paths.trimmed(path))
     return text.split(".") if text else []
 
 
@@ -82,8 +82,18 @@ def check_target(host, edit, called=""):
                 value.keys() <= {"x", "y", "z"} and "CFrame" not in name and name not in CFRAMES):
             refuse(f"properties.{name} takes a list such as [x, y, z], or an object with position and/or rotation for a "
                    "CFrame.")
+        # Both editors trim a path and would point at the sibling without the space.
+        if (isinstance(value, str) and name != "Parent" and name not in texts_of(edit)
+                and isinstance(names := instance_paths.normal(value), list) and names[0] in instance_paths.SERVICES
+                and names[-1] != names[-1].rstrip()):
+            refuse(f"properties.{name} ends with a space. If it is a path, give it as a list of names: {json.dumps(names)}.")
     if edit.get("source") and edit.get("class") not in SCRIPTS:
         refuse(f"source is only for {', '.join(SCRIPTS)}, and class is {edit.get('class')}.")
+
+
+def texts_of(edit):
+    """The properties that hold text and never a path. The class is not known when a property is set."""
+    return {"Tags", *TEXTS, *(("Value",) if edit.get("class") == "StringValue" else ())}
 
 
 def shown(path):
@@ -174,7 +184,7 @@ def unclear_here(edits):
     another one: a parent with a ~number there, and every property."""
     made = []
     for index, edit in enumerate(edits):
-        texts = {"Tags", *TEXTS, *(("Value",) if edit["class"] == "StringValue" else ())}
+        texts = texts_of(edit)
         paths = [("parent", edit["parent"], ("unclear",)),
                  *((f"properties.{name}", value, ("plain", "unclear")) for name, value in edit.get("properties", {}).items()
                    if valid_path(value) and name not in texts)]

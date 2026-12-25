@@ -196,6 +196,17 @@ class ObserverEditTests(ObserverCase):
                 self.call("delete_instance", confirm=True, **arguments)
         self.assertEqual(self.asked, [])
 
+    def test_a_reference_that_ends_with_a_space_needs_its_names(self):
+        for arguments in ({"path": "Workspace.Kit", "properties": {"PrimaryPart": "Workspace.Kit.Door "}},
+                          {"edits": [{"path": "Workspace.Kit", "properties": {"PrimaryPart": "Workspace.Kit.Door "}}]}):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(
+                    mcp.ToolError, r'PrimaryPart ends with a space.*"Door "\].*Nothing was sent'):
+                self.call("set_properties", **arguments)
+        self.assertEqual(self.asked, [])
+        for properties in ({"PrimaryPart": ["Workspace", "Kit", "Door "]}, {"Text": "Workspace.Kit "}, {"Value": "Hello. "}):
+            self.call("set_properties", path="Workspace.Kit", properties=properties)
+        self.assertEqual([fields["properties"] for _, fields in self.asked][0]["PrimaryPart"][-1], "Door ")
+
     def test_an_object_that_no_editor_reads_as_a_value_sends_nothing(self):
         # Both editors took these for a CFrame without position and rotation, changed nothing and called it done.
         for value in ({"x": 1, "y": 2, "z": 3}, {"Position": [1, 2, 3]}, {"position": [1, 2, 3], "angle": 90}, {}):
@@ -514,6 +525,23 @@ class StudioBatchTests(RouteCase):
             answer = self.call("set_properties", edits=[{"path": "Workspace.Door", "properties": {"CFrame": value}}
                                                         for value in ({"x": 1, "y": 2, "z": 3}, {}, {"position": [1, 2, 3]})])
         self.assertEqual(statuses(answer), ["refused", "refused", "applied_in_studio"])
+
+    def test_a_path_that_ends_with_a_space_is_not_its_sibling_without_it(self):
+        self.TREE = {"Workspace": [{"name": "Map", "class": "Folder"}, {"name": "Map ", "class": "Part"}]}
+        path = self.call("find_instances", name="Map")["results"][1]["path"]
+        self.assertEqual(path, "Workspace.Map ")
+        self.assertEqual(self.call("get_instance", path=path)["class"], "Part")
+        for arguments in ({"path": path, "properties": {"Anchored": True}},
+                          {"edits": [{"path": path, "properties": {"Anchored": True}}]}):
+            with self.subTest(arguments=arguments):
+                self.assertIs(self.call("set_properties", **arguments)["ok"], True)
+                self.assertEqual([child.get("anchored") for child in self.after["tree"]["Workspace"]], [None, True])
+        for arguments in ({"path": path}, {"paths": [path]}):
+            with self.subTest(arguments=arguments):
+                self.call("delete_instance", confirm=True, **arguments)
+                self.assertEqual(self.children(), [("Map", "Folder")])
+        with self.assertRaisesRegex(mcp.ToolError, 'no child named "Map  ".*Close names there: Map'):
+            self.call("delete_instance", path=path + " ", confirm=True)
 
     def test_a_reference_never_means_the_place_itself(self):
         answer = self.call("create_instance", edits=[
