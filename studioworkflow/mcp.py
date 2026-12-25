@@ -1789,7 +1789,8 @@ def studio_locked(game, a):
         # One request. Whatever it answers, nothing here asks again.
         if CALLS.gave_up():
             raise ToolError("Save cancelled.")
-        saved = game.cli("studio-save", "--place", place, *(["--notes", a["notes"]] if a.get("notes") else []))
+        # Joined, or a note that starts with a dash is read as an option.
+        saved = game.cli("studio-save", "--place", place, *([f"--notes={a['notes']}"] if a.get("notes") else []))
         return save_answer(game, place, saved)
     if action == "resolve_save":
         return unsaved_instance_edits(game, place, game.cli("studio-resolve-save", "--place", place))

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from studioworkflow import __main__ as cli
 from studioworkflow import mcp, tool_texts
 
 
@@ -63,8 +64,11 @@ class SaveRequestTests(StudioCase):
 
     def test_notes_go_with_the_one_request(self):
         saved = {"place": "lobby", "via": "studio-mcp", "state": "saved", "version": 12, "notesSaved": True}
-        self.assertEqual(self.save(dict(saved), notes="Checkpoint"), saved)
-        self.game.cli.assert_called_once_with("studio-save", "--place", "lobby", "--notes", "Checkpoint")
+        for notes in ("Checkpoint", "-fixed", "--- Shop ---"):
+            self.assertEqual(self.save(dict(saved), notes=notes), saved)
+            self.game.cli.assert_called_once()
+            sent = cli.parser().parse_args(self.game.cli.call_args.args)
+            self.assertEqual((sent.command, sent.place, sent.notes), ("studio-save", "lobby", notes))
 
     def test_a_lost_answer_is_never_followed_by_a_second_request(self):
         lost = ({"place": "lobby", "via": "studio-mcp", "state": "unconfirmed", "message": "No reply",
@@ -82,7 +86,7 @@ class SaveRequestTests(StudioCase):
         answer = {"place": "lobby", "state": "saved", "via": "studio-mcp", "version": 12,
                   "previous_version": 11, "receipt_confirmed": False, "proof": "cloud_version_after_script_edit"}
         result = self.save(dict(answer), notes="Checkpoint")
-        self.game.cli.assert_called_once_with("studio-save", "--place", "lobby", "--notes", "Checkpoint")
+        self.game.cli.assert_called_once_with("studio-save", "--place", "lobby", "--notes=Checkpoint")
         for key, value in answer.items():
             self.assertEqual(result[key], value)
         self.assertNotIn("notesSaved", result)

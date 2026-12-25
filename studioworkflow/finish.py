@@ -32,6 +32,8 @@ NEVER_AGAIN = "Do not save again. "
 SETTLE = NEVER_AGAIN + "studio action=resolve_save settles it: it reads the saved versions and saves nothing."
 SYNC_SETTLES = 3  # seconds. The bridge closes its own row of a file a moment after the place has the text
 COMPARE = NEVER_AGAIN + "studio action=saved with these paths shows whether a saved version holds them."
+NEVER_LEFT = ("The files are in the place and nothing was saved: this save stopped before anything was sent, and note says why. "
+              "Settle that, then ask for the same save again.")
 STAND_IN = ("This call saved nothing: Studio has no save tool, and Team Create saves by itself every few minutes. "
             "studio action=saved with paths shows later whether a version holds them.")
 SKIPPED = OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError
@@ -234,6 +236,14 @@ def settled(core, game, place, edited):
         time.sleep(0.1)
 
 
+def never_left(core, game, place, since):
+    """Whether the record of this call proves that its save sent nothing. A save leaves the phase starting, on the disk,
+    before its first request to anyone. An error that its own record does not explain proves nothing."""
+    record = core.studio_lifecycle.status(game, place)
+    return ((record.get("operation"), record.get("phase"), record.get("owner_pid")) == ("save", "starting", os.getpid())
+            and record["started_at"] >= since and not record["active"] and not record.get("unconfirmed_receipt"))
+
+
 def save(core, game, a, place, paths, report, edited):
     """One request, whatever it answers. After it only the saved version is read."""
     phase("settling")
@@ -244,18 +254,20 @@ def save(core, game, a, place, paths, report, edited):
         return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "next": "The call was cancelled before the save."}
     phase("saving")
     wanted = {"place": place, "action": "save", **({"notes": a["notes"]} if a.get("notes") else {})}
+    unknown, since = {**report, "ok": False, "verdict": "save_unknown", "save": "unknown", "next": COMPARE}, time.time()
     try:
         receipt = core.tool_studio(game, wanted)
-        if not isinstance(receipt, dict) or not isinstance(receipt.get("state"), str):
-            raise ValueError("The save gave no answer that says what it did.")
     except core.studio_lifecycle.Busy as error:
         earlier = bool(error.status.get("unconfirmed_receipt"))
         return {**report, "ok": False, "verdict": "save_unknown" if earlier else "not_saved", "save": "not_asked",
                 "note": str(error), "next": held_back(core, error.status) if earlier else
                 "The files are in the place and nothing was saved: another Studio operation holds this place."}
     except (core.ToolError, *SKIPPED) as error:
-        return {**report, "ok": False, "verdict": "save_unknown", "save": "unknown", "note": str(error),
-                "next": COMPARE}
+        if never_left(core, game, place, since):
+            return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "note": str(error), "next": NEVER_LEFT}
+        return {**unknown, "note": str(error)}
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("state"), str):
+        return {**unknown, "note": "The save gave no answer that says what it did."}
     state, confirmed = receipt["state"], receipt_confirmed(receipt, place)
     stand_in = receipt.get("via") == "autosave" and state == "saved"  # the read of a version in place of a save
     version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)

@@ -27,6 +27,10 @@ TARGET = dict(session=SESSION, epoch=0, place_id=1)
 RECEIPT = dict(state="saved", via="team-create", receipt_confirmed=True, retryable=False, version=17)
 
 
+def fail_with(error):
+    raise error
+
+
 def response(data, *, status=200, **extra):
     raw = data if isinstance(data, bytes) else json.dumps(data).encode()
     headers = {"Content-Length": str(len(raw)), "Content-Type": "application/json", **extra}
@@ -173,6 +177,12 @@ class ObserverCase(unittest.TestCase):
     def save(self, **additional):
         return mcp.call_tool(self.game, "studio", dict(action="save", place="main", **additional))
 
+    def finish(self):
+        with (patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}),
+              patch.object(mcp_bridge, "routes", return_value=[]),
+              patch.object(mcp, "saved_proof", return_value={"version": 17, "scripts": [{"path": self.path, "contained": True}]})):
+            return mcp.call_tool(self.game, "finish", dict(paths=[self.path], place="main", save=True, confirm=True))
+
     def assert_blocked(self, result):
         self.assertEqual(result["state"], "blocked")
         for key in ("ok", "retryable", "receipt_confirmed", "safe_to_close"):
@@ -287,17 +297,32 @@ class SaveTests(ObserverCase):
         self.assertEqual(self.save()["state"], "saved")
 
     def test_a_hold_that_refuses_a_save_is_named_with_the_call_that_ends_it(self):
-        self.enterContext(patch.object(syntax, "check_syntax", return_value={"ok": True, "errors": []}))
-        self.enterContext(patch.object(mcp_bridge, "routes", return_value=[]))
         mcp.call_tool(self.game, "hold", dict(action="checkout", path=self.path, place="main"))
-        finish = dict(paths=[self.path], place="main", save=True, confirm=True)
-        for result in (self.save(), mcp.call_tool(self.game, "finish", finish)):
+        for result in (self.save(), self.finish()):
             self.assertEqual((result["code"], [row["path"] for row in result["held"]]), ("file_held", [self.path]))
             self.assertIn(f'hold action=release path="{self.path}" place="main"', result.get("action") or result["next"])
         self.assertEqual((result["verdict"], result["save"]), ("not_saved", "blocked"))
         self.connection.assert_not_called()
         mcp.call_tool(self.game, "hold", dict(action="release", path=self.path, place="main"))
         self.assertEqual(self.save()["state"], "saved")
+
+    def test_finish_tells_an_error_before_the_request_from_one_after_it(self):
+        real = mcp.run_cli
+        busy = lambda root, *asked: real(root, *asked) if asked[0] != "studio-save" else fail_with(
+            mcp.index_busy_error("studio-save"))
+        with patch.object(mcp, "run_cli", side_effect=busy):
+            result = self.finish()
+        self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
+        self.assertIn("ask for the same save again", result["next"])
+        self.connection.assert_not_called()
+        with patch.object(mcp, "tool_studio", side_effect=mcp.ToolError("no record of this call")):
+            self.assertEqual(self.finish()["verdict"], "save_unknown")  # the record is the one of the save before it
+        self.assertEqual(self.finish()["verdict"], "saved")
+        with patch.object(mcp, "save_answer", side_effect=ValueError("lost on the way back")):
+            result = self.finish()
+        self.assertEqual((result["verdict"], result["save"]), ("save_unknown", "unknown"))
+        self.assertTrue(result["next"].startswith("Do not save again."))
+        self.assertEqual(self.transport.request.call_count, 2)
 
     def test_a_pause_that_refuses_a_save_is_named_with_the_call_that_ends_it(self):
         for scope in ({"place": "main"}, {}):

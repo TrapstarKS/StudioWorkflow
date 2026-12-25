@@ -215,7 +215,7 @@ class SaveTests(FinishCase):
         self.assertEqual((result["ok"], result["verdict"], result["version"], result["receipt_confirmed"], result["saved_content"]),
                          (True, "saved", 12, True, "sha256"))
         self.assertEqual(result["saved_files"], 2)
-        self.assertIn("--notes", game.asked)
+        self.assertIn("--notes=Checkpoint", game.asked)
         self.assertEqual([name for name in game.commands if name.startswith("studio")], ["studio-save", "studio-saved"])
 
     def test_an_unknown_save_is_never_repeated(self):
