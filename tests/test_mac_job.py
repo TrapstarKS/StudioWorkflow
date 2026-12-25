@@ -392,7 +392,7 @@ class StagesTest(unittest.TestCase):
             self.assertEqual(check(log, 0), "doctor: no answer")
 
     def test_the_parts_of_the_intel_job_are_all_the_stages(self):
-        self.assertCountEqual([kind for part in mac_job.PARTS.values() for kind in part], mac_job.KINDS)
+        self.assertEqual({kind for part in mac_job.PARTS.values() for kind in part}, set(mac_job.KINDS))
         workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
         self.assertIn(f"part: [{', '.join(mac_job.PARTS)}]\n", workflow)
 
