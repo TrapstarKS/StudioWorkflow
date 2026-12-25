@@ -251,6 +251,44 @@ class SaveTests(FinishCase):
         self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
         self.assertNotIn("studio-save", game.commands)
 
+    def test_a_call_cancelled_while_the_sync_settles_asked_no_save(self):
+        game, cancelled = self.desk(), []
+        game.bridge_health = lambda: cancelled.append(True) or {"status": {"lobby": {"sync_pending": 1}}}
+        with mock.patch.object(mcp.Calls, "gave_up", side_effect=lambda: bool(cancelled)):
+            result = self.save(game)
+        self.assertEqual((result["verdict"], result["save"]), ("not_saved", "not_asked"))
+        self.assertNotIn("studio-save", game.commands)
+
+    def test_a_lost_team_create_answer_always_names_what_settles_it(self):
+        lost = observer_save.answer("lobby", {"via": observer_save.VIA})
+        for paths, holds, verdict in ((None, True, "save_unknown"), (["A.luau"], True, "content_saved"),
+                                      (["A.luau"], False, "save_unknown")):
+            result = self.save(self.desk(receipt=lost, holds=holds), paths=paths)
+            self.assertEqual(result["verdict"], verdict)
+            self.assertTrue(result["next"].startswith(finish.SETTLE), result["next"])
+        game = self.desk(receipt=lost)
+        original = game.cli
+        game.cli = lambda command, *rest: (command == "studio-save" and self.write("A.luau", "return 22\n"),
+                                           original(command, *rest))[1]
+        result = self.save(game)
+        self.assertEqual((result["ok"], result["verdict"]), (False, "saved_newer_text"))
+        self.assertTrue(result["next"].startswith(finish.SETTLE), result["next"])
+
+    def test_the_read_that_stands_in_for_a_save_is_no_save(self):
+        read = {"place": "lobby", "via": "autosave", "state": "saved", "version": 12}
+        for paths, holds, ok, verdict in ((["A.luau"], True, True, "content_saved"), (["A.luau"], False, False, "not_saved"),
+                                          (None, True, False, "not_saved")):
+            with self.subTest(paths=paths, holds=holds):
+                result = self.save(self.desk(receipt=read, holds=holds), paths=paths)
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (ok, verdict, "not_asked"))
+                self.assertIn("saved nothing", result["next"])
+
+    def test_a_file_that_could_not_be_compared_is_not_said_to_differ(self):
+        result = self.save(self.desk(holds=None))
+        self.assertEqual((result["ok"], result["verdict"], result["version"], result["saved_content"]),
+                         (False, "saved_not_compared", 12, "not_compared"))
+        self.assertEqual(result["files"][0], {"path": "A.luau", "contained": None})
+
     def test_a_save_longer_than_a_call_answers_its_handle_and_goes_on(self):
         self.enterContext(mock.patch.object(finish, "SAVE_MARGIN", 0))
         game, release = self.desk(), threading.Event()
@@ -302,6 +340,33 @@ class RealBridgeTests(live.LiveCase):
               mock.patch.object(mcp_bridge, "ensure", return_value=None) as ensure):
             self.assertEqual(self.finish(paths=[self.path])["verdict"], "in_place")
         ensure.assert_called_once_with(self.game)
+
+    def test_a_save_held_back_by_another_one_names_what_tells_its_outcome(self):
+        self.local("return 1\n")
+        record = self.ws.state / "studio-main.state.json"
+        for via, settles in (("team-create", True), ("studio-mcp", False)):
+            asked, ended = threading.Event(), threading.Event()
+
+            def other():
+                with studio_lifecycle.operation(self.ws, "main", "save") as operation:
+                    operation.update("saving", via=via)
+                    asked.set()
+                    ended.wait(30)
+
+            waiting = self.background(other)
+            self.assertTrue(asked.wait(10))
+            cut = record.read_bytes()
+            during = self.finish(paths=[self.path], save=True, confirm=True)
+            ended.set()
+            waiting()
+            record.write_bytes(cut)  # as a process that died during its save leaves it
+            after = self.finish(paths=[self.path], save=True, confirm=True)
+            record.unlink()
+            for result in (during, after):
+                self.assertEqual((result["ok"], result["verdict"], result["save"]), (False, "save_unknown", "not_asked"), result)
+                self.assertTrue(result["next"].startswith("Do not save again."))
+            self.assertNotIn("resolve_save", during["next"])
+            self.assertEqual("resolve_save" in after["next"], settles, via)
 
     def test_an_edit_is_finished_when_the_editor_confirms_it(self):
         self.local("return 2\n")

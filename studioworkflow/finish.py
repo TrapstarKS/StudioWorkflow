@@ -29,6 +29,8 @@ NEVER_AGAIN = "Do not save again. "
 SETTLE = NEVER_AGAIN + "studio action=resolve_save settles it: it reads the saved versions and saves nothing."
 SYNC_SETTLES = 3  # seconds. The bridge closes its own row of a file a moment after the place has the text
 COMPARE = NEVER_AGAIN + "studio action=saved with these paths shows whether a saved version holds them."
+STAND_IN = ("This call saved nothing: Studio has no save tool, and Team Create saves by itself every few minutes. "
+            "studio action=saved with paths shows later whether a version holds them.")
 SKIPPED = OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError
 
 
@@ -68,7 +70,8 @@ def finish(core, game, a, place, paths, saving):
     elif saving:
         report = save(core, game, a, place, delivered, report) if report["ok"] else {**report, "save": "not_asked"}
         if report["ok"] and checked and checked[1] != stamps(core, *checked[0], checked[2]):
-            report.update(ok=False, verdict="saved_newer_text", next=NEVER_AGAIN + "A file changed during the save, so this "
+            first = f"{SETTLE} " if report["next"].startswith(SETTLE) else NEVER_AGAIN
+            report.update(ok=False, verdict="saved_newer_text", next=first + "A file changed during the save, so this "
                           "version can hold a text that nobody compiled. Call finish again with the same paths, without save.")
     return {**report, "seconds": round(time.monotonic() - began, 1)}
 
@@ -185,10 +188,10 @@ def settled(core, game, place):
 
 def save(core, game, a, place, paths, report):
     """One request, whatever it answers. After it only the saved version is read."""
-    if core.CALLS.gave_up():
-        return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "next": "The call was cancelled before the save."}
     phase("settling")
     settled(core, game, place)
+    if core.CALLS.gave_up():
+        return {**report, "ok": False, "verdict": "not_saved", "save": "not_asked", "next": "The call was cancelled before the save."}
     phase("saving")
     wanted = {"place": place, "action": "save", **({"notes": a["notes"]} if a.get("notes") else {})}
     try:
@@ -198,29 +201,41 @@ def save(core, game, a, place, paths, report):
     except core.studio_lifecycle.Busy as error:
         earlier = bool(error.status.get("unconfirmed_receipt"))
         return {**report, "ok": False, "verdict": "save_unknown" if earlier else "not_saved", "save": "not_asked",
-                "note": str(error), "next": SETTLE if earlier else
+                "note": str(error), "next": held_back(core, error.status) if earlier else
                 "The files are in the place and nothing was saved: another Studio operation holds this place."}
     except (core.ToolError, *SKIPPED) as error:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "unknown", "note": str(error),
                 "next": COMPARE}
     state, confirmed = receipt["state"], receipt_confirmed(receipt, place)
+    stand_in = receipt.get("via") == "autosave" and state == "saved"  # the read of a version in place of a save
     version = next((receipt[key] for key in ("version", "observed_version") if type(receipt.get(key)) is int), None)
-    report = {**report, "save": state, "receipt_confirmed": confirmed, "instance_edits_verified": False,
+    report = {**report, "save": "not_asked" if stand_in else state, "receipt_confirmed": confirmed, "instance_edits_verified": False,
               **{key: receipt[key] for key in ("code", "error", "instance_edits_from_this_server") if receipt.get(key)}}
     if receipt.get("code") == EARLIER:
         return {**report, "ok": False, "verdict": "save_unknown", "save": "not_asked", "next": SETTLE}
     if state not in ("saved", "nothing_new", "unconfirmed"):
         return {**report, "ok": False, "verdict": "not_saved",
                 "next": receipt.get("next") or receipt.get("action") or receipt.get("note") or "status says what to do."}
-    if not paths:
-        return {**report, "ok": confirmed, "verdict": "saved" if confirmed else "save_unknown",
-                **({"version": version} if version else {}), "saved_content": "not_compared",
-                "next": ("" if confirmed else NEVER_AGAIN) + "studio action=saved with paths compares files with the saved version."}
-    phase("checking_saved_content")
-    report = {**report, **saved_content(core, game, place, paths, version, confirmed)}
-    if not confirmed and receipt.get("via") == observer_save.VIA:  # its block stays until the versions settle it
+    if paths:
+        phase("checking_saved_content")
+        report = {**report, **saved_content(core, game, place, paths, version, confirmed)}
+    else:
+        report = {**report, "ok": confirmed, "verdict": "saved" if confirmed else "save_unknown",
+                  **({"version": version} if version else {}), "saved_content": "not_compared",
+                  "next": ("" if confirmed else NEVER_AGAIN) + "studio action=saved with paths compares files with the saved version."}
+    if stand_in:
+        report.update(next="This call saved nothing. This version holds the files. No instance edit is proven."
+                      if report["ok"] else STAND_IN, verdict="content_saved" if report["ok"] else "not_saved")
+    elif not confirmed and receipt.get("via") == observer_save.VIA:  # its block stays until the versions settle it
         report["next"] = f"{SETTLE} {report['next'].removeprefix(NEVER_AGAIN)}"
     return report
+
+
+def held_back(core, status):
+    """What tells the outcome of the save that holds this one back."""
+    if status.get("active") and status.get("phase") in ("saving", "confirming_saved_version"):
+        return f"{NEVER_AGAIN}Another call is saving this place now. After it, {COMPARE.removeprefix(NEVER_AGAIN)}"
+    return SETTLE if core.studio_lifecycle.blocks_studio_save(status) else COMPARE  # only Team Create saves are settled
 
 
 def saved_content(core, game, place, paths, version, confirmed):
@@ -238,8 +253,9 @@ def saved_content(core, game, place, paths, version, confirmed):
     missing = [{key: row[key] for key in ("path", "contained", "reason") if key in row}
                for row in rows if row.get("contained") is not True]
     if missing or len(rows) != len(paths):
-        return {"ok": False, "verdict": "saved_differs" if confirmed else "save_unknown", "version": version,
-                "saved_content": "differs", "files": missing[:LISTED],
+        differs = any(row.get("contained") is False for row in missing)  # None is a file that could not be compared
+        return {"ok": False, "verdict": ("saved_differs" if differs else "saved_not_compared") if confirmed else "save_unknown",
+                "version": version, "saved_content": "differs" if differs else "not_compared", "files": missing[:LISTED],
                 "next": NEVER_AGAIN + "This version is not shown to hold these files: check changes, then studio action=saved."}
     proof = {"ok": True, "version": version, "saved_content": "sha256", "saved_files": len(rows)}
     if not confirmed:
