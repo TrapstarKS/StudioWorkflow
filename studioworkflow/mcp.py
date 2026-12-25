@@ -2835,8 +2835,15 @@ def tool_get_instance(game, a):
 
 
 def tool_find_instances(game, a):
-    return read_instances(game, a, "find", name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
-                          limit=a.get("limit"), **{"class": a.get("class")})
+    names = a.get("properties")
+    if names is not None and not (isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)):
+        raise ToolError('properties must be a list of property names, such as ["Size"]')
+    found = read_instances(game, a, "find", name=a.get("name"), under=a.get("under"), exact=a.get("exact"),
+                           limit=a.get("limit"), **{"class": a.get("class")})
+    if names is None:
+        return found
+    from . import mcp_batch
+    return mcp_batch.with_properties(sys.modules[__name__], game, game.place(a.get("place")), found, names)
 
 
 DELIVERY_FIELDS = ("ok", "delivery", "local_ok", "server_confirmed", "save_confirmed", "warnings", "not_replicated",
@@ -5347,8 +5354,10 @@ TOOLS = {
                      "results in that order, each its instance or its error.",
                      {**PLACE, **PATH, "paths": {**A, "items": S}, "properties": {**A, "items": S}}),
     "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
-                       "and age as in explorer.",
-                       {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N}),
+                       "and age as in explorer. properties adds those values to each match, in place of a script that "
+                       "goes through the place. Attributes and Tags are names too.",
+                       {**PLACE, "name": S, "class": S, "under": S, "exact": B, "limit": N,
+                        "properties": {**A, "items": S}}),
     "set_properties": (tool_set_properties, "Change live instance properties, replicated to collaborators. It goes to the "
                        "editor that has the place, the observer or an open Studio (source), once: an answer that does "
                        "not come back is reported as unknown and never repeated. Values: numbers, "

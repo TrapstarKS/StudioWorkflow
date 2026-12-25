@@ -356,6 +356,51 @@ class StudioBatchTests(RouteCase):
             self.assertEqual(self.call("get_instance", paths=paths, properties=["Anchored"])["not_read"], paths[1:])
 
 
+class FindPropertiesTests(ObserverCase):
+    MATCHES = [{**PART, "path": f"Workspace.{name}"} for name in "ABC"]
+
+    def live(self, place, operation, **fields):
+        if operation == "find":
+            return {"results": [dict(match) for match in self.MATCHES], "truncated": False}
+        return super().live(place, operation, **fields)
+
+    def test_each_match_comes_with_the_properties_asked(self):
+        self.answers["Workspace.B"] = refused("Workspace has no child named \"B\"")
+        self.answers["Workspace.C"] = {**PART, "class": "Model", "path": "Workspace.C", "properties": {}}
+        answer = self.call("find_instances", **{"class": "Part"}, properties=["Anchored"])
+        self.assertEqual(answer["results"][0], {**self.MATCHES[0], "properties": {"Anchored": True}})
+        self.assertIn("no child", answer["results"][1]["error"])
+        self.assertIn("changed meanwhile", answer["results"][2]["error"])
+        self.assertEqual(self.asked[0], ("get", {"path": "Workspace.A", "properties": ["Anchored"]}))
+        with self.assertRaisesRegex(mcp.ToolError, "list of property names"):
+            self.call("find_instances", name="Part", properties="Anchored")
+
+    def test_a_long_answer_keeps_every_match_and_counts_those_without_properties(self):
+        with mock.patch.object(mcp_route, "REPLY_CHARS", 10):
+            answer = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertEqual((len(answer["results"]), answer["without_properties"]), (3, 2))
+        self.assertNotIn("properties", answer["results"][1])
+
+    def test_a_source_that_leaves_between_both_reads_does_not_mix(self):
+        self.answers["Workspace.A"] = lost()
+        self.game.window.answer = lambda request: {"ok": True, "result": {"results": [
+            {"ok": True, "result": dict(PART)} for _ in request["batch"]]}}
+        answer = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertEqual((answer["source"], answer["results"]), ("observer", self.MATCHES))
+        self.assertIn("Another source", answer["properties_error"])
+
+    def test_same_named_siblings_of_a_saved_file_get_no_values(self):
+        self.game.live.side_effect = mcp.NotLive("state: stopped")
+        self.running.return_value = False
+        self.keep("main-last.rbxl", age=60)
+        self.query.side_effect = lambda query: ({"matches": [dict(PART), dict(PART)], "truncated": False}
+                                                if query["action"] == "find" else
+                                                {**PART, "ambiguous": True, "properties": {"Anchored": True}})
+        answer = self.call("find_instances", name="Part", properties=["Anchored"])
+        self.assertEqual([match["error"] for match in answer["results"]],
+                         ["a saved file cannot tell same-named siblings apart"] * 2)
+
+
 class StudioReplyTests(RouteCase):
     EDITS = ObserverEditTests.EDITS
 

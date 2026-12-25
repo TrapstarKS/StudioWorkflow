@@ -249,6 +249,7 @@ One call takes up to 100 instances and 200,000 characters. The calls with one in
 | Call | List | Example |
 | --- | --- | --- |
 | `get_instance` | `paths` in place of `path` | `{"paths":["Workspace.Map.Door~1","Workspace.Map.Door~2"],"properties":["Size","CFrame"]}` |
+| `find_instances` | `properties` for each match | `{"class":"BasePart","under":"Workspace.Map","properties":["Size","Material"]}` |
 | `set_properties` | `edits` with `path` and `properties` | `{"properties":{"AutoLocalize":false},"edits":[{"path":"StarterGui.A"},{"path":"StarterGui.B"}]}` |
 | `create_instance` | `edits` with `parent`, `class`, `name`, `properties` and `source` | `{"class":"Part","parent":"Workspace.Kit","edits":[{"class":"Model","parent":"Workspace","name":"Kit"},{"name":"Leaf"}]}` |
 | `delete_instance` | `paths` in place of `path`, with one `confirm` | `{"paths":["Workspace.Old","Workspace.Map.Spare"],"confirm":true}` |
@@ -286,7 +287,7 @@ With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use th
 | --- | --- | --- |
 | `explorer` | `tree` | Instance hierarchy |
 | `get_instance` | `get` | Instance properties |
-| `find_instances` | `find` | Matching instances. |
+| `find_instances` | `find` | Matching instances. With `properties`, one more `get` for each |
 | `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
 | `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
 

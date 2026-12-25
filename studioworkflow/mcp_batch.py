@@ -166,6 +166,34 @@ def small_enough(refuse, items):
         refuse(f"This list has {size} characters and one call takes {MAX_CHARS}. Split it.")
 
 
+# --- reads ---
+
+def with_properties(host, game, place, found, names):
+    """The matches of a find with these properties, read from the same source right after it."""
+    matches = found.get("results") if isinstance(found, dict) else None
+    if not matches:
+        return found
+    asked = {"paths": [match["path"] for match in matches], "properties": names}
+    try:
+        read = mcp_route.read(host, game, place, "get", asked)
+    except host.ToolError as error:
+        return {**found, "properties_error": mcp_route.short(error)}
+    if (read["source"], read.get("version")) != (found["source"], found.get("version")):
+        return {**found, "properties_error": "Another source answers now. Call it again."}
+    for match, item in zip(matches, read["results"]):
+        if "error" in item:
+            match["error"] = item["error"]
+        elif item.get("ambiguous"):
+            match["error"] = "a saved file cannot tell same-named siblings apart"
+        elif item.get("class") != match["class"]:
+            match["error"] = "the place changed meanwhile"
+        else:
+            match["properties"] = item.get("properties")
+    left = len(matches) - len(read["results"])
+    return {**found, **({"without_properties": left, "properties_note": "The answer was full or late for the last "
+                         "matches. Ask with fewer properties or a lower limit."} if left else {})}
+
+
 # --- the edits ---
 
 def write(host, game, place, operation, edits):
