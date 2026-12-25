@@ -3806,6 +3806,17 @@ def play_preview(report):
     """What a caller needs before paging a large report. Small values are copied whole, never cut."""
     preview = {key: report[key] for key in PREVIEW_FIELDS
                if report.get(key) is not None and len(compact_json(report[key])) <= PREVIEW_VALUE}
+    problems = report.get("problems")
+    if isinstance(problems, dict):
+        preview["problems"] = {key: value for key, value in problems.items() if type(value) is int}
+    rows = report.get("errors", problems.get("groups") if isinstance(problems, dict) else None)
+    # ok can be true beside script errors, so the first ones are told here.
+    rows = [row for row in rows if not isinstance(row, dict) or row.get("level", "error") == "error"][:3] if isinstance(
+        rows, list) else []
+    if rows:
+        preview["errors"] = [{key: value[:300] if isinstance(value, str) else value for key, value in row.items()
+                              if key in ("message", "script", "line", "count")} if isinstance(row, dict)
+                             else str(row)[:300] for row in rows]
     assets = report.get("asset_report")
     if isinstance(assets, dict) and "asset_report" not in preview and isinstance(assets.get("failed"), list):
         preview["asset_report"] = play_assets.short_report(assets, limit=0)
@@ -3930,7 +3941,9 @@ def take_play_answer(run_id, job, full, offset):
                                    "groups_is_lower_bound applies only to groups.")
         else:
             # The verdict, the warnings and where the files are, so that paging is only for the details.
-            job.result.update({key: value for key, value in play_preview(report).items() if key not in job.result})
+            preview = play_preview(report)
+            job.result.update({key: value for key, value in preview.items() if key not in job.result})
+            job.result["omitted"] = [key for key in report if key != "ok" and preview.get(key) != report[key]]
     if offset is None:
         return job.result
     text = job.report_json
@@ -4043,10 +4056,13 @@ def tool_play_test(game, a):
             with PLAY_LOCK:
                 if PLAYS.get(run_id) is not job:
                     raise no_play(run_id)
-                if job.done.is_set() and job.result and "perf_id" in job.result:
+                if job.done.is_set() and isinstance(job.result, dict) and not job.cancelled:
                     del PLAYS[run_id]
-                    return {"run_id": run_id, "cancelled": False, "discarded": True, "perf_id": job.result["perf_id"],
-                            "note": "Play already finished. The report was discarded. Its performance reference is still saved."}
+                    reply = {"run_id": run_id, "cancelled": False, "discarded": True,
+                             "note": "Play already finished. The report was discarded."}
+                    if "perf_id" in job.result:
+                        reply["note"] += " Its performance reference is still saved."
+                    return {**reply, **{key: job.result[key] for key in ("ok", "perf_id") if key in job.result}}
             job.cancel()
             wait = min(10, wait)
         return play_answer(run_id, job, wait, a.get("report") == "full", offset)
