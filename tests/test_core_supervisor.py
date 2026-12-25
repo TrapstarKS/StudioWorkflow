@@ -6,6 +6,7 @@ from http.client import HTTPConnection, IncompleteRead
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -677,6 +678,12 @@ class Daemon(Fixture):
             time.sleep(0.025)
         self.assertFalse(supervisor.helper_busy(self.ws))
         self.assertFalse((self.ws.state / "finished-close").exists())
+        # The lock is free a moment before the process ends, and Windows keeps the folder that it runs in until then.
+        deadline = time.monotonic() + 30
+        while self.package.exists() and time.monotonic() < deadline:
+            shutil.rmtree(self.package, ignore_errors=True)
+            time.sleep(0.025)
+        self.assertFalse(self.package.exists(), "the orphaned helper never ended")
 
     def test_repeated_helper_crashes_fall_back_only_for_the_affected_workspace(self):
         other = self.workspace("other")
