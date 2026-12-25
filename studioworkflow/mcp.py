@@ -43,7 +43,7 @@ from pathlib import Path
 
 from . import binaries, edit_owner, observer_save, play_assets, replication, studio_session
 from .observer_save import observer_port
-from . import change, mcp_bridge, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
+from . import change, mcp_bridge, mcp_brief, mcp_health, mcp_jobs, mcp_lanes, mcp_reads, mcp_route, mcp_tools, mcp_transport
 from . import studio_lifecycle
 from .config import read_config
 
@@ -5236,7 +5236,7 @@ TOOLS = {
                     "state), local-only files, scripts without a local file, and ambiguous scripts (siblings with the same "
                     "name, which never sync; ambiguous_groups names, ambiguous_scripts scripts in them) with a rename "
                     "suggestion. Read-only; use it instead of comparing by hand.",
-                    {**PLACE, "limit": {**N, "description": "max paths per list (default 20)"}}),
+                    {**PLACE, "limit": {**N, "description": "max paths per list (default 20)"}, "full": B}),
     "console": (tool_console, "Studio's Output (print, warn, errors with stack) from Edit, the Play server and the Play client, "
                 "forwarded by the StudioWorkflow plugin. Each call returns only lines new since your previous call "
                 "(since=0 reads everything kept); repeated lines come once with a count. Use it after execute_luau or "
@@ -5318,7 +5318,7 @@ TOOLS = {
     "checkpoint": (tool_checkpoint, "Commit the current place scripts to the workspace's local git history.", {**PLACE}),
     "explorer": (tool_explorer, "Instance tree: children of path down to depth (1-6); class filters by IsA. Same call with "
                  "the place in the observer, open in Studio or closed: source says who answered (observer, studio, "
-                 "saved_version, last_export) and age_seconds how old that is.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N}),
+                 "saved_version, last_export) and age_seconds how old that is.", {**PLACE, **PATH, "depth": N, "class": S, "limit": N, "full": B}),
     "get_instance": (tool_get_instance, "One instance: set properties (or the listed ones with defaults), attributes, "
                      "tags, script file. Sources and age as in explorer.", {**PLACE, **PATH, "properties": {**A, "items": S}}),
     "find_instances": (tool_find_instances, "Find instances by name (substring unless exact) and/or class (IsA). Sources "
@@ -5530,7 +5530,7 @@ TOOLS = {
              "skips what a collaborator changed since); history shows the next labels.",
              {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}}),
     "studio_tools": (tool_studio_tools, "List live Studio MCP tools. Use names_only=true or tool for its full schema.",
-                     {**PLACE, "names_only": B, "tool": S}),
+                     {**PLACE, "names_only": B, "tool": S, "full": B}),
     "studio_call": (tool_studio_call, "Call one advertised Studio tool. Check list_roblox_studios and get_studio_state. "
                     "Pin arguments.studio_id during Play, for ambiguous sessions, local files and the start page (list_place/open_place). "
                     "Keep Play running while editing or verifying. Explicitly choose "
@@ -5551,11 +5551,11 @@ TOOLS = {
                     "description, price, isForSale, image file).",
                     {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                      "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "isTrialEnabled": B,
-                     "image": S, "for_sale": B, "page_token": S}),
+                     "image": S, "for_sale": B, "page_token": S, "full": B}),
     "developer_products": (monetization("developer-products"), "Developer products via Open Cloud: list, get, create, update.",
                            {**PLACE, "action": {**S, "enum": ["list", "get", "create", "update"]}, "id": S, "name": S,
                             "description": S, "price": N, "isForSale": B, "isManagedPricingEnabled": B, "image": S,
-                            "for_sale": B, "page_token": S}),
+                            "for_sale": B, "page_token": S, "full": B}),
     "datastore": (tool_datastore, "Standard data stores: list_stores, list (keys), get; set, increment and delete change "
                   "live data and need confirm.",
                   {**PLACE, "action": {**S, "enum": ["list_stores", "list", "get", "set", "increment", "delete"]},
@@ -5649,7 +5649,8 @@ def handle(game, message):
             raise LookupError(f"Unknown tool {name}")
         try:
             name, arguments = mcp_tools.resolve(name, arguments)
-            value = mcp_tools.help_text(TOOLS, arguments) if name == "help" else call_tool(game, name, arguments)
+            value = (mcp_tools.help_text(TOOLS, arguments) if name == "help" else
+                     mcp_brief.shorten(name, arguments, call_tool(game, name, arguments)))
             if isinstance(value, studio_session.Capture):
                 if value.image:
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
