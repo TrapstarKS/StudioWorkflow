@@ -93,7 +93,7 @@ class RunTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "área"
         (self.root / "tests").mkdir(parents=True)
-        for name in ("run.py", "impact.py"):
+        for name in ("run.py", "impact.py", "turn.py"):
             shutil.copy(TESTS / name, self.root / "tests" / name)
         self.write("studioworkflow/__init__.py", "")
         self.write("studioworkflow/binaries.py", "OVERRIDES = {}\n")

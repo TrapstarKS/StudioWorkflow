@@ -47,7 +47,7 @@ SDIST_GUIDES = (
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
     "setup.ps1", "setup.sh", "tests/measure_play.py", "tests/prepare_prebuilt.py", "tests/run.py", "tests/impact.py",
-    "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
+    "tests/turn.py", "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
     "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
     "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",
     "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
