@@ -11,7 +11,7 @@ git clone https://github.com/TrapstarKS/StudioWorkflow.git
 cd StudioWorkflow
 ```
 
-Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. Keep one heavy command at a time on a computer, a build, the whole suite or a measurement. Each of them already uses six cores.
+Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. One heavy command runs at a time on a computer, a build, the whole suite or a measurement, because each of them already uses six cores. `run.py`, `edit_cycle.py` and `local_ci.py` [take turns](#local-edit-cycle) by themselves. Start any other heavy command, also `measure_play.py`, as `python tests/turn.py -- COMMAND`.
 
 On macOS use a native Python interpreter.
 
@@ -50,6 +50,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
+| `studioworkflow/new_scripts.py` | `apply` with `create=true`: the order of new files, one create per script and what an error proves about it. An answer that proves nothing stays `unknown` and ends the call |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |
 | `studioworkflow/mac_process.py`, `mac_windows.py`, `mac_events.py` | macOS facts through ctypes, with no program started: processes and sockets, Studio windows, file events. `tests/test_mac_port.py` plays the system on any host, `tests/test_mac_native.py` and `tests/mac_check.py` need a Mac |
 | `studioworkflow/play_guard.py` | Ends the Play groups of a server that died, on macOS and Linux |
@@ -60,6 +61,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/play_pool.py`, `play_pool_scripts.py`, `tc/src/play_serve.rs` | Bounded guest processes, script snapshots, parsed places and selective check reuse |
 | `tc/src/asset_auth.rs`, `asset_broker.rs`, `asset_cache.rs` | Per-run authorization, HTTP limits, the CDN transfers all games share and private byte cache |
 | `studioworkflow/playtest.py`, `performance.py` | Play subprocess, cancellation, capture checks, workspace performance references and comparisons |
+| `studioworkflow/play_retention.py` | Which old capture pictures are deleted, and when. It only deletes names that the run's own report lists |
 | `studioworkflow/rbxl.py`, `syntax.py`, `binaries.py`, `prebuilt.py` | Offline tools, binary selection and verified installation |
 | `tc/src/play.rs`, `perf.rs`, `api_diagnostics.rs`, `visual_compare.rs` | Scripted Play, optional collection, gap evidence and image comparisons |
 | `tc/src/play_pace.rs`, `visual_ready.rs` | The game clock and the picture while downloads are on their way |
@@ -75,6 +77,8 @@ A few things that are easy to break:
 
 - `serve()` calls `Workspace.pool_connections()` to reuse idle SQLite connections. A pooled workspace keeps the index and its WAL open, so call `close()` before deleting it, and fetch rows inside the `connect()` block.
 - The client waits for two Python starts before its first answer. `mcp.py` without `--worker` only relays, and leaves before the other imports. Import what a single tool uses inside that tool. `tests/test_mcp_start.py` lists the modules that must stay out.
+- A program started from the package gets an input of its own, `stdin=subprocess.DEVNULL` or a pipe. The MCP server always has a read pending on its input. On Windows a console program inherits it, even with no stream redirected, and hangs until the client writes. A `timeout` does not free the call when that program started another, as the `git.exe` on the usual PATH does. `tests/test_child_input.py` lists the ones that forget.
+- The relay ends a worker that received no `tools/call` within `REST_SECONDS`, and starts another when one arrives. A worker must hold nothing worth keeping before its first tool call.
 - A save waits for the maintenance thread. Its scan looks only at files that changed and at places with a live session, and the bridge never creates a thread for one request: with every core busy that alone can take a second.
 - That thread also runs once a second with nothing to do. Any query in it needs an index (each `operations` row holds two whole sources, and `events` is never pruned) and any comparison of the file lists must end at identity.
 - The first inventory of a session can show a text older than the last edit Studio took: it left without saving the place. `_edit_never_saved` tells that from a change made in Studio, and only then does the file keep its text.
@@ -118,6 +122,17 @@ Test each part as soon as it is written, with the smallest of these that covers 
 | A change to `tools/`, `core/` or `tc/` | `python tests/edit_cycle.py tools --rust-tests` (or `core`, `play`, `observer`, `tc`) |
 | A larger piece | `python tests/run.py` |
 
+`run.py`, `edit_cycle.py` and `local_ci.py` run below normal priority (`nice` 10 on macOS and Linux) with all that
+they start, so whoever uses the computer goes first. A priority you chose stays, and GitHub keeps its own. With
+sccache, `rustc` is a child of the sccache server and has the priority that server was started with.
+
+They also take turns, in every checkout of this user: a whole `run.py`, the Cargo build with the Rust tests of
+`edit_cycle.py`, and each step of `local_ci.py`, so another run can enter between two steps. The one
+that waits says who has the turn, and gives up after 30 minutes. `--now` neither waits nor makes others wait. Named
+tests, `--changed` and `--list` never wait, and GitHub takes no turns. A turn ends with its process, also a killed
+one. A direct `cargo` command and other repositories take part only as `python tests/turn.py -- COMMAND`, which
+lowers the priority too, so compare only measurements that were started the same way.
+
 `tests/run.py` runs every Python test in six processes. Each has its own temporary folder, and settings of
 this machine (`STUDIOWORKFLOW_*`) stay out. It commits test databases without waiting for the disk, which no
 test can tell apart. On Python 3.12 or newer it also records in `build/` which functions each test entered and
@@ -150,7 +165,7 @@ To build `tc/` with a local engine checkout, keep a Cargo configuration outside 
 3. It installs that wheel for Python 3.11 and 3.14, compares it with the checkout and runs the whole suite on each with the built executables. The suites of a public executable may not skip. On Windows it downloads the pinned official Python and Lune builds it does not find.
 4. It writes `build/ci/results/<commit>.json` with the steps, counts, skips and the SHA-256 of every file it built.
 
-A stopped or failed run continues where it was: run the command again. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
+A stopped or failed run continues where it was: run the command again. A suite that failed repeats only the tests that failed or skipped, if the wheel, the executables and the interpreter are the same, and `retried` in the result names the ones that failed. After a crash or a test without an outcome the whole suite runs. `--native` stops after the executables and `--python 3.11` runs one suite, so the parts can also run apart. A crate counts as tested in another commit too when its sources, the compiler and these scripts are the same and its executables still have the tested bytes. `--fresh` runs everything again.
 
 A pull request runs Linux only on GitHub, and `main` adds Windows and an Intel Mac, so run this before you open one from Windows or macOS. Without access to the engine, say that `--engine` did not run. The standard runner works too: `python -m unittest discover -s tests -v`.
 
@@ -190,7 +205,9 @@ python tests/local_ci.py --engine              # test that commit; an unchanged 
 python tests/package.py --legal TEXTS          # build/release/<version>/public, with SHA256SUMS
 ```
 
-`TEXTS` holds the reviewed `LICENSE` and `THIRD-PARTY-NOTICES.txt`. A release executable keeps the path of the folder it was built in: set `STUDIOWORKFLOW_CI_FOLDER` to one outside your home folder for every command above. `package.py` refuses an executable that names your home folder, a checkout with changes, a commit that `local_ci.py` did not pass with every step and both Pythons, executables that changed after their test and a package that differs from its pins. `local_ci.py --cross linux-x64` also builds another system's executables, and `package.py --untested linux-x64` includes them although nobody ran them here.
+`TEXTS` holds the reviewed `LICENSE` and `THIRD-PARTY-NOTICES.txt`. A release executable keeps the path of the folder it was built in: set `STUDIOWORKFLOW_CI_FOLDER` to one outside your home folder for every command above. `package.py` refuses an executable that names your home folder, a checkout with changes, a commit that `local_ci.py` did not pass with every step and both Pythons, executables that changed after their test and a package that differs from its pins. `local_ci.py --cross linux-x64` also builds another system's executables, which stay for a commit that changes neither a crate nor the build script of that system, such as the one with the checksums, and `package.py --untested linux-x64` includes them although nobody ran them here.
+
+Keep one build folder, outside your home folder, for every version and worktree, and do not delete its `target` between releases: a new folder compiles about 1,600 crates from zero, and a warm one saves about 60% of that work. `git config studioworkflow.ciFolder D:/sw-ci` names it once for all worktrees of a clone, or for every clone with `--global`. `STUDIOWORKFLOW_CI_FOLDER` wins over it, and without either it is `build/ci` of the checkout. The folder takes 8 to 11 GB. One command at a time uses it: a second `local_ci.py` or `package.py` stops with a message.
 
 Then run this sequence on **native Windows x64 and then native macOS arm64**, using ordinary user permissions. Intel Mac requires its own evidence. Record host architecture, Python, engine revision, build options, hashes, skips and failures. Mock results and the public CI matrix cannot verify native Studio automation, private engine behavior or rendering.
 

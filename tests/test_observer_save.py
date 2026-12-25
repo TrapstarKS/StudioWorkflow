@@ -103,7 +103,7 @@ QUEUE_SECONDS, FRESH_SECONDS = observer_save._QUEUE_SECONDS, observer_save._FRES
 class ObserverCase(unittest.TestCase):
     def setUp(self):
         # A busy machine can stop for longer than these. Only the tests of a limit keep it.
-        self.enterContext(patch.multiple(observer_save, _QUEUE_SECONDS=60, _FRESH_SECONDS=60))
+        self.enterContext(patch.multiple(observer_save, _QUEUE_SECONDS=60, _FRESH_SECONDS=60, _SETTLE_SECONDS=0))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = dict(version=1, installation_id="0123456789abcdef", port=30900, places={"main": {"place_id": 1}})
         (self.root / "studio-workflow.json").write_text(json.dumps(config), encoding="utf-8")

@@ -30,6 +30,7 @@ TESTS = ROOT / "tests"
 sys.path[:0] = [str(TESTS), str(ROOT)]
 
 import impact
+import turn
 from studioworkflow import binaries
 
 WORKERS = 6
@@ -277,7 +278,7 @@ class Run:
         self.workers, self.folder, self.memory, self.repeat, self.stall = workers, folder, memory, repeat, stall
         self.events, self.children, self.started = queue.Queue(), [], 0
         self.results, self.listed, self.eager = {}, {}, {}
-        self.runs, self.failures = Counter(), []
+        self.runs, self.failures, self.crashes = Counter(), [], 0
 
     def spawn(self):
         self.children.append(Child(self.started, self.folder, self.events, self.stall))
@@ -359,6 +360,7 @@ class Run:
         code = child.process.wait()
         if not child.job:
             return
+        self.crashes += 1
         tests = child.job.get("tests", ())
         name = child.current or (tests[0] if tests else child.job["module"])  # a fixture runs before the first test
         self._finished(child, {"test": name, "outcome": "error", "seconds": 0, "extra": [], "entered": None,
@@ -410,6 +412,7 @@ def main(argv=None):
     parser.add_argument("--stall", type=float, default=0, metavar="SECONDS",
                         help="the clocks jump this far at a random moment of each test, to find those that a busy "
                              "machine can fail")
+    parser.add_argument("--now", action="store_true", help=f"with every test, {turn.NOW}")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.worker:
@@ -420,7 +423,16 @@ def main(argv=None):
         return 0
     if args.names and args.changed:
         parser.error("choose --changed or names")
+    if args.now or args.names or args.changed or args.list:
+        return execute(args)
+    try:
+        with turn.hold():
+            return execute(args)
+    except TimeoutError as error:
+        raise SystemExit(str(error))
 
+
+def execute(args):
     began = monotonic()
     tree, memory = impact.Tree(), impact.Memory(args.memory)
     folder = Path(tempfile.mkdtemp(prefix="swt")).resolve()
@@ -466,6 +478,7 @@ def summary(args, run, elapsed):
     if args.report:
         args.report.write_text(json.dumps({
             "python": sys.version.split()[0], "seconds": round(elapsed, 1), "failures": sorted(set(run.failures)),
+            "crashes": run.crashes,
             "tests": {name: [result["outcome"], result["seconds"]] for name, result in sorted(run.results.items())},
             "skipped": dict(skipped)}, indent=1) + "\n", encoding="utf-8")
     total = sum(run.runs.values())
@@ -485,4 +498,6 @@ def summary(args, run, elapsed):
 if __name__ == "__main__":
     for output in (sys.stdout, sys.stderr):
         output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
+    if "--worker" not in sys.argv:  # its parent already did
+        turn.lower_priority()
     sys.exit(main())

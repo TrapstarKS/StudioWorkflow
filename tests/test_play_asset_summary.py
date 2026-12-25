@@ -38,6 +38,35 @@ class AssetSummary(unittest.TestCase):
         self.assertTrue(lost["asset_note"].endswith(playtest.PLAIN_MATERIALS))
         self.assertNotIn("asset_note", run({}, {}))
 
+    def test_a_failure_without_an_asset_id_says_what_and_where(self):
+        def row(asked="rbxasset://fonts/head.mesh", where="Workspace.Rig.Head", reason="request failed", **extra):
+            return {"kind": "mesh", "asked": asked, "where": where, "reason": reason, **extra}
+
+        def told(rows, failed, **extra):
+            report = {"ok": False, "render_incomplete": True, "assets_failed": failed, "assets_failed_no_id": rows,
+                      "visual": {"captures": [], "render_incomplete": True}, **extra}
+            playtest._asset_report({"capture_dir": "x"}, report)
+            return report
+        report = told([row()], 1)
+        self.assertIs(report["ok"], False)
+        self.assertEqual(report["assets_failed_no_id"], [row()])
+        self.assertIn("1 asset load failures. ", report["asset_note"])
+        self.assertIn("None of them names an asset ID", report["asset_note"])
+        self.assertNotIn("asset_auth", report["asset_note"])
+        some = told([row()], 9, assets_failed_no_id_omitted=2)
+        self.assertIn("At least 3 of them name no asset ID", some["asset_note"])
+        self.assertIn('asset_auth="studio"', some["asset_note"])
+        hidden = told([row("https://example.invalid/a?key=secret", "Workspace.https://example.invalid", "private words"),
+                       row("rbxasset://textures/a.exe", "Workspace.Token", "http_403")], 2)
+        self.assertEqual(hidden["assets_failed_no_id"], [
+            row("(redacted)", "(redacted)", "unknown"), row("(redacted)", "(redacted)", "http_403")])
+        for bad in ([], [row()] * 33, [row(extra=1)], [row(asked=7)], [row(where="a\nb")], [dict(row(), kind="font")], "x"):
+            with self.subTest(bad=str(bad)[:60]), self.assertRaisesRegex(ValueError, "assets_failed_no_id"):
+                told(bad, 1)
+        with self.assertRaisesRegex(ValueError, "assets_failed_no_id"):
+            told([row()], 1, assets_failed_no_id_omitted=-1)
+        self.assertNotIn("assets_failed_no_id", told(None, 1)["asset_note"])
+
     def test_account_refusals_use_validated_counts_without_the_guest_hint(self):
         report = {"ok": True, "asset_auth": "studio", "player": {"from": "default", "user_id": -1},
                   "asset_access": {"scope": "saved_static", "authorized": 2, "downloaded": 1,

@@ -425,6 +425,11 @@ class LargeReportTests(PlayCase):
         self.assertFalse(mcp.PLAYS)
         self.assertEqual(mcp.play_preview(short)["visual"]["capture_count"], 90)
 
+    def test_the_preview_says_why_a_worker_ended_and_which_assets_had_no_id(self):
+        told = {"worker_retired": "memory 1600 MB", "assets_failed_no_id_omitted": 2,
+                "assets_failed_no_id": [{"kind": "image", "asked": "rbxasset://a.png", "where": "Hud.Icon", "reason": "missing"}]}
+        self.assertEqual(mcp.play_preview({"ok": False, **told}), mcp.play_preview({"ok": False}) | told)
+
 
 EDIT = "- Current Studio Mode: Edit\n- Available DataModels: Edit"
 MARKER = "game.ServerStorage.PrivateName"
@@ -867,11 +872,11 @@ class SavedLookupTests(PlayCase):
         self.assertFalse(mcp.PLAYS)
         self.assertFalse(mcp.PLAY_STARTING)
 
-    def test_a_capture_of_the_live_place_says_which_copy_to_use(self):
-        for source in ({}, {"source": "live"}, {"source": "last"}):
+    def test_a_capture_without_a_named_copy_says_which_one_to_use(self):
+        for source in ({}, {"source": "last"}):
             with self.subTest(source=source), self.assertRaises(mcp.ToolError) as refused:
                 self.play(steps=[{"capture": True}], **source)
-            self.assertIn('captures need file or source="saved"', str(refused.exception))
+            self.assertIn('captures need file, source="saved" or source="live"', str(refused.exception))
             self.assertIn("local_scripts", str(refused.exception))
         self.assertFalse(self.stage.requests)
 

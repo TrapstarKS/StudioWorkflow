@@ -16,14 +16,14 @@ description: Edit, hotfix, test or optimize Roblox game scripts in a StudioWorkf
 
 | Goal | Call |
 |---|---|
-| Find and read scripts | `search`, `read_script` with `paths`, `changes`, `history` |
+| Find and read scripts | Your file tools under `Files/`. `search` for the last observed copy, `changes` for unsent work, `history` for older versions |
 | Change scripts | Edit under `Files/`, then one `wait_synced` with every saved path in `paths`. For small exact replacements use `change` |
 | Look at instances | `explorer`, `find_instances`, `get_instance`. They work with the place in the observer, in Studio or closed |
 | Change instances | `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
 | Run the game without Studio | `play_test` with `file`, or `source: "saved"` while Studio has the place |
 | Use the open Studio | `studio_tools`, then `studio_call` with a pinned `studio_id` |
 | Save the place once | `studio(action="save", place=ALIAS)`, then `studio(action="saved", ...)` to check |
-| Look inside a place or model file | `rbxl_query` |
+| Look inside a place or model file | `rbxl_query`. `action: "scan"` answers about the whole file, such as every use of an asset. It stays open between calls, while a Lune script opens it again |
 | Roblox cloud | `cloud_luau`, `datastore`, `game_passes`, `developer_products`, `experience` and others |
 
 Inspect the loaded schema before using an option. An older connector can miss a field that this page names.
@@ -44,8 +44,8 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 ## Edit, check, save
 
 1. Read the script and what depends on it. For work that spans several files, or that needs tests before delivery, take `hold(action="checkout", place=ALIAS, path=PATH)` first and release it with `apply`.
-2. Edit only what the task needs, under `Files/`. Creating or deleting a file never creates or deletes the script.
-3. Call `check_syntax` on the changed `paths`, then the project's own tests or `play_test`.
+2. Edit only what the task needs, under `Files/`. A saved new file never creates its script: when the user wants it in the place, call `apply` once with `create: true` and all the new `paths`. Deleting a file never deletes the script.
+3. Held files: call `check_syntax` on the changed `paths`, then the project's own tests or `play_test`, then `apply`. Files without a hold are sent as you save them, so check them with `check_syntax: true` in step 4.
 4. Call `wait_synced` once with all the `paths`. Only `in_sync` and `applied` are delivered, file by file.
 5. Save once if that is authorized. A delivery is not a save and a save is not a publication.
 
@@ -54,7 +54,9 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 | `in_sync`, `applied` | Delivered. Compare `sha256` when the exact text matters |
 | `waiting_for_editor` | Nobody has the place open. The file is kept and goes by itself later. Report it as pending and do not save it again |
 | `pending` with `blocked_by: "play"` | Leave Play running. It goes when Edit is back |
-| `blocked`, `unbased`, `local_only` | Read `detail` and `next`. Settle it with `hold`, never by force |
+| `blocked`, `unbased` | Read `detail` and `next`. Settle it with `hold`, never by force |
+| `local_only` | A new file. `apply` with `create: true` creates its script |
+| `continues` | Call it again with the same paths |
 | `uncertain` | It was sent and the answer is unknown. Compare the script in the place first |
 
 ## Rules that hold everywhere
@@ -68,7 +70,8 @@ A server started with `--tools short` shows 13 tools with an `action` instead. T
 - `bridge_start` in an answer means that the sync bridge had stopped. `restarted` needs nothing from you, and `starting` only a few seconds. For `stopped`, read `reason` before `connect`.
 - With the shared bridge, `rust_fallback` means Python took over this workspace. Keep the index and receipts. Check pending operations before retrying an edit.
 - Send independent reads together. Edits to one place run in the order sent.
-- A stopped or refused action never justifies another account, another tool or a workaround.
+- A refusal names its reason, a code in brackets and `Next:`. Follow it, and do not repeat the call before. It never justifies another account, another tool or a workaround.
+- `ok: false` with `steps_ok: true` and no `errors` is not a failed test: only a picture or an asset is missing. Report what `missing` and `assets_failed` name and go on. Run again only if that picture is what you were asked to show.
 
 ## Pages
 

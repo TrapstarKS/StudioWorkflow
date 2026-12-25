@@ -144,6 +144,9 @@ def plugin_connected(workspace, place):
 
 def _problem(error, phase):
     retryable = False
+    refused = getattr(error, "details", None) or {}
+    if isinstance(refused, dict) and refused.get("code") in edit_owner.REASONS:
+        return dict(code=refused["code"], message=str(error), action=refused["action"], retryable=False, phase=phase)
     if isinstance(error, _StudioUnsafe) and isinstance(error.__cause__, (sqlite3.Error, CloudError, APIKeyError)):
         return _problem(error.__cause__, phase)
     if isinstance(error, CloudError):
@@ -249,7 +252,9 @@ def _opening_session(workspace, place):
             raise ValueError("Workspace configuration changed.")
         return mcp.open_guard(game, place)
     except mcp.ToolError as error:
-        raise ValueError(str(error)) from error
+        refused = ValueError(str(error))
+        refused.details = getattr(error, "details", None)
+        raise refused from error
 
 
 @_serialized("open")
@@ -312,7 +317,7 @@ def _launch_place(workspace, place, place_id, progress, *, title=None, owner=Non
         if current and current.ready:
             return {**result, "state": "already_open", **current.public()}
         if current != owner:
-            raise ValueError(edit_owner.WAIT)
+            raise edit_owner.refusal(current, code="edit_owner_changed")
         update("launching")
         started = time.monotonic()
         launched = time.time()
@@ -1277,6 +1282,17 @@ def _baseline(workspace, place, access, selection):
         return None
 
 
+def resolve_save(workspace, place, *, progress=None):
+    with Progress("studio-resolve-save", place, progress) as report:
+        try:
+            result = observer_save.resolve(workspace, place, report, _observer_started)
+        except studio_lifecycle.Busy as error:
+            result = {"place": place, "state": "busy", "ok": False, "code": "studio_busy", "message": str(error),
+                      "lifecycle": error.status}
+        report.update(result["state"])
+        return result
+
+
 def _lost_save_route(workspace, place):
     if not hasattr(workspace, "database"):
         return None
@@ -1803,8 +1819,8 @@ def _mac_commands(*, names_only=False, timeout=4):
         return {pid: "" if names_only else mac_process.command_line(pid) for pid in mac_process.studio_pids()}
     columns = "pid=,comm=" if names_only else "pid=,command="
     # Without -a: another user's Studio is not this user's.
-    listing = subprocess.run(["/bin/ps", "-xww", "-o", columns], capture_output=True, text=True,
-                             timeout=timeout, check=True).stdout
+    listing = subprocess.run(["/bin/ps", "-xww", "-o", columns], stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=timeout, check=True).stdout
     commands = {}
     for line in listing.splitlines():
         fields = line.split(None, 1)
@@ -2580,8 +2596,8 @@ def close_place(workspace, place, wait=45, *, progress=None):
                 access.mcp.deadline = time.monotonic() + MCP_TIMEOUT_SECONDS
             access.verify()
             selection.verify(workspace, place)
-            if hasattr(workspace, "database") and edit_owner.studio_route(workspace, place) != owner:
-                raise _StudioUnsafe(edit_owner.WAIT)
+            if hasattr(workspace, "database") and (latest := edit_owner.studio_route(workspace, place)) != owner:
+                raise edit_owner.refusal(latest, _StudioUnsafe, code="edit_owner_changed")
             terminate(target)
             advance("waiting_for_exit", attempt=1, timeout_seconds=wait)
             if _wait_for_exit(workspace, place, selection, wait, report):

@@ -1,6 +1,6 @@
 # StudioWorkflow 1.8.2 for Windows, Linux and Mac
 
-This release corrects one thing: a place whose Studio was closed by hand can be joined again. Everything in [1.8.1](release-1.8.1.md) still applies, including its known limits.
+This release corrects one thing: a place whose Studio was closed by hand can be joined again. Everything in [1.8.1](release-1.8.1.md) still applies, including its known limits. Use [1.8.3](release-1.8.3.md), which can also join a place whose observer died.
 
 ## What was wrong in 1.8.1
 

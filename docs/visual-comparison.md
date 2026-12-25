@@ -58,7 +58,7 @@ An `inconclusive` result includes a short `reason` and no invented measurements.
 | `candidate_assets`, `reference_assets` | Missing meshes or textures, loading, sky, pending assets, GUI images, fonts or logged asset failures. |
 | `view_mismatch`, `crop_mismatch` | View version, logical viewport, insets, scale, HUD, target, effective camera position, forward, up and vertical FOV, then actual crop origin and size. |
 | `mode_or_time`, `capture_schedule` | Edit versus Play, game time or earlier capture instants. |
-| `reference_unavailable`, `reference_metadata`, `reference_frame`, `candidate_metadata` | Missing or unsafe entry, missing data, wrong frame, invalid report or a capture from an older binary. Record a fresh baseline. |
+| `reference_unavailable`, `reference_metadata`, `reference_frame`, `candidate_metadata` | Missing or unsafe entry, missing data, wrong frame, invalid report or a capture from an older binary. A run with a video cannot be a baseline. With `play_test.capture_days` set, [old pictures](recording.md#what-stays-on-disk) are gone. Record a fresh baseline without video. |
 | `reference_failed` | The baseline failed, lost log evidence, logged errors, skipped work, had an incomplete probe or lacked a passing result for every requested comparison. |
 | `incomplete_log` | The current Play run lost log evidence. Reduce noisy output and repeat the affected run. |
 | `candidate_size`, `pixel_limit`, `file_size`, `invalid_png`, `deadline` | Size, PNG format, truncation or time budget. Reduce the region or shorten the run. |

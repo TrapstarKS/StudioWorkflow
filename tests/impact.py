@@ -15,7 +15,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("studioworkflow", "tests")
 IGNORED = {".git", "build", "dist", "target", "__pycache__", ".venv", "venv"}
-RUNNER = {"tests/run.py", "tests/impact.py"}  # present in every test, tested only by the modules that import them
+# Present in every test, tested only by the modules that import them.
+RUNNER = {"tests/run.py", "tests/impact.py", "tests/turn.py"}
 FORMAT = 1
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 MODULE = ""          # code outside every function

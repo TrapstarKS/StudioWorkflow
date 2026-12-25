@@ -74,6 +74,13 @@ class RbxlQueryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rbxl.rbxl_query({"file": "map.rbxl", "action": "delete"})
 
+    def test_a_binary_from_before_scan_asks_for_an_update(self):
+        old = {"error": 'unknown action "scan": use tree, find, get or export'}
+        with mock.patch.object(rbxl, "query_binary", return_value=Path("rbx_query")), \
+                mock.patch.object(rbxl.subprocess, "run", return_value=completed(old, 1)), \
+                self.assertRaisesRegex(RuntimeError, "too old to scan. Update the binary"):
+            rbxl.rbxl_query({"file": "map.rbxl", "action": "scan", "pattern": "x"})
+
     def test_cli_maps_arguments_without_a_workspace(self):
         args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "map.rbxl", "--action", "get",
                                         "--path", "Workspace.Map", "--property", "Size", "--property", "Color"])
@@ -83,6 +90,12 @@ class RbxlQueryTest(unittest.TestCase):
         self.assertEqual(request["action"], "get")
         self.assertEqual(request["properties"], ["Size", "Color"])
         self.assertTrue(Path(request["file"]).is_absolute())
+        args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "m.rbxl", "--action", "scan",
+                                        "--property", "MeshId", "--pattern", "-1", "--group-by", "match", "--context", "0"])
+        with mock.patch.object(rbxl, "rbxl_query", return_value={"ok": True}) as query:
+            cli.execute(args)
+        self.assertEqual({key: value for key, value in query.call_args.args[0].items() if value is not None and key != "file"},
+                         {"action": "scan", "properties": ["MeshId"], "pattern": "-1", "group_by": "match", "context": 0})
         args = cli.parser().parse_args(["--root", str(self.root), "rbxl", "--file", "m.rbxl", "--action", "export"])
         with self.assertRaisesRegex(ValueError, "--out"):
             cli.execute(args)
@@ -94,6 +107,12 @@ class RbxlQueryTest(unittest.TestCase):
                                    "limit": 5})
         self.assertEqual(game.calls[-1], ("rbxl", "--file", str(self.root / "maps/city.rbxl"), "--action", "find",
                                           "--name=-door", "--class=Part", "--limit", 5))
+        mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "scan", "class": "Sound", "properties": ["SoundId"],
+                                   "pattern": "--x", "group_by": "value", "context": 0, "limit": 9})
+        self.assertEqual(game.calls[-1][4:], ("scan", "--class=Sound", "--pattern=--x", "--group-by=value", "--limit", 9,
+                                              "--context", 0, "--property=SoundId"))
+        with self.assertRaisesRegex(mcp.ToolError, "list of property names"):
+            mcp.tool_rbxl_query(game, {"file": "p.rbxl", "action": "scan", "properties": "SoundId"})
         absolute = str(self.root / "abs.rbxm")
         mcp.tool_rbxl_query(game, {"file": absolute, "action": "export", "path": "Workspace.Map", "out": "out/map.rbxm"})
         self.assertEqual(game.calls[-1], ("rbxl", "--file", absolute, "--action", "export", "--path=Workspace.Map",
@@ -138,6 +157,35 @@ class RbxlQueryTest(unittest.TestCase):
                          "Map.Logic")
         with self.assertRaisesRegex(ValueError, "Nope"):
             rbxl.rbxl_query({"file": str(model), "action": "get", "path": "Map.Nope"})
+
+    def test_real_binary_scans(self):
+        native_query_binary()
+        model = self.root / "map.rbxmx"
+        model.write_text(MODEL, encoding="utf-8")
+        game = SimpleNamespace(root=self.root, cli=lambda *arguments: mcp.run_cli(self.root, *arguments))
+
+        def scan(**arguments):
+            return mcp.tool_rbxl_query(game, {"file": "map.rbxmx", "action": "scan", **arguments})
+
+        try:
+            size = scan(**{"class": "BasePart"}, properties=["Size", "Anchored"], pattern="7|true")
+        except RuntimeError as error:
+            if not os.environ.get(OVERRIDE) and "too old to scan" in str(error):
+                self.skipTest("this rbx_query is from before scan")
+            raise
+        self.assertEqual((size["total"], size["scanned"], size["read"]), (1, 4, 2))
+        self.assertEqual(size["matches"], [{"path": "Map.Door", "class": "Part",
+                                            "values": {"Size": [4, 7, 0.5], "Anchored": True}}])
+        source = scan(properties=["Source"], pattern="hi", context=1)["matches"][0]["values"]["Source"]
+        self.assertEqual(source, {"chars": 11, "hits": 1, "excerpts": [{"line": 1, "text": '"hi"'}]})
+        self.assertIn("Source", scan(pattern="hi")["not_read"])
+        classes = scan(under="Map", group_by="class")
+        self.assertEqual([(row["class"], row["count"]) for row in classes["groups"]], [("Part", 2), ("Script", 1)])
+        self.assertIn("none matched", scan(properties=["Name"], pattern="Nope")["note"])
+        with self.assertRaisesRegex(ValueError, "pattern is not valid"):
+            scan(pattern="(")
+        with self.assertRaisesRegex(ValueError, "require action=scan"):
+            rbxl.rbxl_query({"file": str(model), "action": "tree", "pattern": "x"})
 
 
 class KeptOpenTest(unittest.TestCase):

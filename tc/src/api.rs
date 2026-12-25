@@ -212,7 +212,7 @@ fn serve_connection(stream: TcpStream, key: &str, sender: SyncSender<Request>, a
             None => (400, json!({ "error": "Invalid JSON" })),
             Some(body) => match Ticket::parse(&body) {
                 Ok(save) => submit(sender, body, save, accepted),
-                Err(()) => (400, json!({ "error": "Invalid save_version request" })),
+                Err(()) => (400, json!({ "error": "Invalid save request" })),
             },
         }
     };

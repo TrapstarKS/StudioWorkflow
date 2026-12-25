@@ -14,6 +14,8 @@ const MAX_PLACE: u64 = 256 << 20;
 /// An edit and its next Play come closer than this. After it, the decoded assets only cost memory.
 const REST: Duration = Duration::from_secs(10);
 const MAX_JOBS: usize = 12;
+/// What the host lets a waiting worker hold, the same as in `play_pool.py`.
+const MAX_RESIDENT: usize = 1536 << 20;
 
 /// A heap keeps the pages that a Play freed for its next allocation. A resting worker gives them back.
 fn settle_heap() {
@@ -34,6 +36,59 @@ fn settle_heap() {
         unsafe {
             HeapSetInformation(std::ptr::null_mut(), HEAP_OPTIMIZE_RESOURCES, (&raw const ask).cast(), size_of::<Optimize>());
         }
+    }
+}
+
+/// 0 when the system does not say. The host measures by itself.
+fn resident() -> usize {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            size: u32,
+            faults: u32,
+            peak: usize,
+            resident: usize,
+            others: [usize; 6],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, info: *mut Counters, len: u32) -> i32;
+        }
+        let mut info = Counters { size: size_of::<Counters>() as u32, ..Default::default() };
+        // SAFETY: the handle of this process needs no closing, and `info` has the size it tells.
+        let told = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut info, info.size) };
+        if told == 0 { 0 } else { info.resident }
+    }
+    #[cfg(not(windows))]
+    {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status.lines().find_map(|line| line.strip_prefix("VmRSS:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())
+            .map_or(0, |kib| kib << 10)
+    }
+}
+
+/// The host measures this process as soon as it reads a report, and the memory of a Play leaves a moment later, with
+/// the thread of its engine. Only a worker over the limit waits for it, and then lets go of the assets it kept.
+fn give_back(resident: impl Fn() -> usize, trim: impl FnOnce(), wait: Duration) {
+    let settled = || {
+        let limit = Instant::now() + wait;
+        loop {
+            if resident() <= MAX_RESIDENT {
+                return true;
+            }
+            settle_heap();
+            if Instant::now() >= limit {
+                return resident() <= MAX_RESIDENT;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    if !settled() {
+        trim();
+        settled();
     }
 }
 
@@ -139,6 +194,7 @@ pub(super) fn run(
     } else {
         super::play(request, temp, cached, resources)?
     };
+    resources.spent = take_fault(&mut result);
     if request["mode"] == "check" {
         if let Some(runs) = result.get_mut("runs").and_then(Value::as_array_mut) {
             runs.iter_mut().for_each(check_run);
@@ -299,6 +355,8 @@ impl Owner {
 
 #[derive(Default)]
 pub(super) struct Resources {
+    /// Why this process cannot serve another Play.
+    spent: Option<&'static str>,
     owner: Option<Owner>,
     pool: Option<(AssetScope, Arc<AssetStores>)>,
     start: Option<Box<dyn FnOnce() -> Result<(), String>>>,
@@ -358,18 +416,38 @@ impl FontSource for Fonts {
 }
 
 impl Resources {
+    /// A failed test alone ends no process: the next Play starts from a clean copy of the place, with an engine, saves
+    /// and an asset run of its own.
+    fn frame(&mut self, seq: usize, response: Result<Value, String>, cleanup_failed: bool) -> Value {
+        let result = response.unwrap_or_else(|error| json!({"error":error}));
+        let spent = self.spent.take();
+        let why = if result["error"].is_string() {
+            Some("run error")
+        } else if cleanup_failed {
+            Some("temporary files left")
+        } else if self.owner.is_some() && result["asset_auth"] != "studio" {
+            Some("account not confirmed")
+        } else {
+            spent.or((seq == MAX_JOBS).then_some("run limit"))
+        };
+        let mut frame = json!({"seq":seq, "retire":why.is_some()});
+        if let Some(why) = why {
+            frame["why"] = json!(why);
+        } else {
+            let pool = self.pool.as_ref().map(|(_, pool)| pool.clone());
+            give_back(resident, || { pool.map(|pool| pool.trim()); }, Duration::from_millis(200));
+        }
+        frame["result"] = result;
+        frame
+    }
+
     fn studio_frame(&mut self, seq: usize, response: Result<Value, String>, cleanup_failed: bool) -> Value {
         // Only an unused start callback proves that the host could not have started the game.
         let preparing = self.start.take().is_some();
-        let result = match response {
-            Err(_) if preparing => return json!({"seq":seq, "retire":true, "retry_fresh":true}),
-            Err(error) => json!({"error":error}),
-            Ok(result) => result,
-        };
-        let retire = cleanup_failed || seq == MAX_JOBS || !healthy(&result) || result["asset_auth"] != "studio";
-        let mut frame = json!({"seq":seq, "retire":retire});
-        frame["result"] = result;
-        frame
+        if preparing && response.is_err() {
+            return json!({"seq":seq, "retire":true, "retry_fresh":true});
+        }
+        self.frame(seq, response, cleanup_failed)
     }
 
     pub(super) fn authorize_start(&mut self) -> Result<(), String> {
@@ -457,7 +535,7 @@ fn reusable(request: &Value) -> bool {
 }
 
 fn clean(result: &Value) -> bool {
-    healthy(result)
+    passed(result)
         && ["error", "errors", "warnings", "warnings_more", "log_incomplete", "partial", "kicked", "failed_step",
             "asset_failures", "render_incomplete", "steps_skipped", "http_off", "output_dropped"]
             .iter().all(|&key| result.get(key).is_none())
@@ -466,6 +544,28 @@ fn clean(result: &Value) -> bool {
         && result["problems"]["warnings"].as_u64().unwrap_or(0) == 0
         && result["problems"]["errors"].as_u64().unwrap_or(0) == 0
         && result["runs"].as_array().is_none_or(|list| list.iter().all(clean))
+}
+
+fn passed(result: &Value) -> bool {
+    result["ok"] == true && !result["error"].is_string()
+        && result["problems"]["errors"].as_u64().unwrap_or(0) == 0
+        && result["error_count"].as_u64().unwrap_or(0) == 0
+        && result["errors"].as_array().is_none_or(Vec::is_empty)
+        && result.get("log_incomplete").is_none()
+        && result.get("probe").is_none_or(api_diagnostics::probe_complete)
+        && result["runs"].as_array().is_none_or(|runs| runs.iter().all(passed))
+}
+
+/// What of a finished run leaves its process in doubt. The mark of the run is for this process and leaves its report.
+fn take_fault(result: &mut Value) -> Option<&'static str> {
+    let told = result.as_object_mut().and_then(|report| report.remove(play::FAULT));
+    let own = [play::ENGINE_FAULT, play::GRAPHICS_FAULT].into_iter()
+        .find(|fault| told.as_ref().is_some_and(|told| told == fault))
+        .or_else(|| result.get("log_incomplete").is_some().then_some("incomplete log"));
+    let runs = result.get_mut("runs").and_then(Value::as_array_mut);
+    // Every run gives up its mark.
+    let runs: Vec<_> = runs.into_iter().flatten().filter_map(take_fault).collect();
+    own.or(runs.first().copied())
 }
 
 impl Worker {
@@ -594,7 +694,7 @@ fn await_start(seq: usize, input: &mpsc::Receiver<Vec<u8>>, mut output: impl Wri
     Ok(())
 }
 
-pub(super) fn serve_studio() -> Result<Value, String> {
+fn input_lines() -> Result<mpsc::Receiver<Vec<u8>>, String> {
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new().name("play-input".into()).spawn(move || {
         let mut input = std::io::stdin().lock();
@@ -604,34 +704,43 @@ pub(super) fn serve_studio() -> Result<Value, String> {
             }
         }
     }).map_err(|_| "cannot start Play worker")?;
-    let rx = std::rc::Rc::new(rx);
+    Ok(rx)
+}
+
+/// The next job, or None when the host is gone or `leave` says so. A worker that rests gives memory back.
+fn next_job(input: &mpsc::Receiver<Vec<u8>>, resources: &Resources, leave: impl Fn(Duration) -> bool) -> Option<Vec<u8>> {
+    let idle = Instant::now();
+    let mut resting = false;
+    loop {
+        match input.recv_timeout(Duration::from_secs(5)) {
+            Ok(line) => return Some(line),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {
+                if leave(idle.elapsed()) {
+                    return None;
+                }
+                if !resting && idle.elapsed() >= REST {
+                    resting = true;
+                    if let Some((_, pool)) = &resources.pool {
+                        pool.trim();
+                    }
+                    settle_heap();
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn serve_studio() -> Result<Value, String> {
+    let rx = std::rc::Rc::new(input_lines()?);
     let mut output = std::io::stdout();
     let mut worker = Worker::default();
     writeln!(output, "{{\"serve\":2,\"asset_auth\":\"studio\"}}")
         .and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
     for seq in 1..=MAX_JOBS {
-        let idle = Instant::now();
-        let mut resting = false;
-        let line = loop {
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(line) => break line,
-                Err(RecvTimeoutError::Disconnected) => return Ok(Value::Null),
-                Err(RecvTimeoutError::Timeout) => {
-                    if idle.elapsed() >= Duration::from_secs(60)
-                        || worker.resources.owner.as_ref().is_some_and(|owner| !owner.matches(kiu_mesh::studio_user_id()))
-                    {
-                        return Ok(Value::Null);
-                    }
-                    if !resting && idle.elapsed() >= REST {
-                        resting = true;
-                        if let Some((_, pool)) = &worker.resources.pool {
-                            pool.trim();
-                        }
-                        settle_heap();
-                    }
-                }
-            }
-        };
+        let leave = |idle| idle >= Duration::from_secs(60)
+            || worker.resources.owner.as_ref().is_some_and(|owner| !owner.matches(kiu_mesh::studio_user_id()));
+        let Some(line) = next_job(&rx, &worker.resources, leave) else { break };
         let mut cleanup_failed = false;
         let response = (|| -> Result<Value, String> {
             let envelope = serde_json::from_slice(&line).map_err(|_| "invalid Play request")?;
@@ -662,13 +771,14 @@ pub(super) fn serve_studio() -> Result<Value, String> {
 }
 
 pub(super) fn serve() -> Result<Value, String> {
-    let mut input = std::io::stdin().lock();
+    let input = input_lines()?;
     let mut output = std::io::stdout();
     let mut worker = Worker::default();
     let mut offline = None;
     writeln!(output, "{{\"serve\":1}}").and_then(|_| output.flush()).map_err(|_| "handshake failed")?;
     for seq in 1..=MAX_JOBS {
-        let Some(line) = read_line(&mut input)? else { break };
+        // The host ends an idle guest.
+        let Some(line) = next_job(&input, &worker.resources, |_| false) else { break };
         let mut cleanup_failed = false;
         let response = (|| -> Result<Value, String> {
             let request: Value = serde_json::from_slice(&line).map_err(|_| "invalid Play request")?;
@@ -692,26 +802,13 @@ pub(super) fn serve() -> Result<Value, String> {
             cleanup_failed = fs::remove_dir_all(temp).is_err();
             result
         })();
-        let result = response.unwrap_or_else(|error| json!({"error":error}));
-        let retire = cleanup_failed || seq == MAX_JOBS || !healthy(&result);
-        let mut frame = json!({"seq":seq, "retire":retire});
-        frame["result"] = result;
+        let frame = worker.resources.frame(seq, response, cleanup_failed);
         writeln!(output, "{frame}").and_then(|_| output.flush()).map_err(|_| "response failed")?;
-        if retire {
+        if frame["retire"] == true {
             break;
         }
     }
     Ok(Value::Null)
-}
-
-fn healthy(result: &Value) -> bool {
-    result["ok"] == true && !result["error"].is_string()
-        && result["problems"]["errors"].as_u64().unwrap_or(0) == 0
-        && result["error_count"].as_u64().unwrap_or(0) == 0
-        && result["errors"].as_array().is_none_or(Vec::is_empty)
-        && result.get("log_incomplete").is_none()
-        && result.get("probe").is_none_or(api_diagnostics::probe_complete)
-        && result["runs"].as_array().is_none_or(|runs| runs.iter().all(healthy))
 }
 
 #[cfg(test)]
@@ -852,7 +949,125 @@ mod tests {
         let start = res.start.take().unwrap();
         start().unwrap();
         let failed = res.studio_frame(3, Err("game stopped".into()), false);
-        assert_eq!(failed, json!({"seq":3, "retire":true, "result":{"error":"game stopped"}}));
+        assert_eq!(failed, json!({"seq":3, "retire":true, "why":"run error", "result":{"error":"game stopped"}}));
+    }
+
+    #[test]
+    fn only_a_process_in_doubt_retires_and_the_host_hears_why() {
+        let frame = |seq, mut result: Value, left| {
+            let mut res = Resources { spent: take_fault(&mut result), ..Default::default() };
+            res.frame(seq, Ok(result), left)
+        };
+        for failed in [
+            json!({"ok":false,"steps_ok":true,"render_incomplete":true,"assets_failed":3}),
+            json!({"ok":false,"failed_step":2,"steps":[{"i":2,"ok":false}]}),
+            json!({"ok":false,"error_count":4,"errors":[{"message":"boom"}],"problems":{"errors":4}}),
+            json!({"ok":false,"probe":{"finished":false},"stopped":"time cap (5 s)"}),
+            json!({"ok":false,"kicked":[{"message":"bye"}],"runs":[{"ok":false,"failed_step":1},{"ok":true}]}),
+        ] {
+            assert_eq!(frame(1, failed.clone(), false), json!({"seq":1, "retire":false, "result":failed}));
+        }
+        for (result, seq, left, why) in [
+            (json!({"ok":true}), MAX_JOBS, false, "run limit"),
+            (json!({"ok":true}), 1, true, "temporary files left"),
+            (json!({"ok":false,"log_incomplete":{}}), 1, false, "incomplete log"),
+            (json!({"ok":true,"runs":[{"ok":true},{"ok":false,"log_incomplete":{}}]}), 1, false, "incomplete log"),
+            (json!({"ok":false,"error":"no place file"}), 1, false, "run error"),
+        ] {
+            assert_eq!(frame(seq, result.clone(), left), json!({"seq":seq, "retire":true, "why":why, "result":result}));
+        }
+        for fault in [play::ENGINE_FAULT, play::GRAPHICS_FAULT] {
+            let mut one = json!({"ok":false});
+            one[play::FAULT] = json!(fault);
+            for marked in [one.clone(), json!({"ok":false,"runs":[{"ok":true}, one.clone(), one]})] {
+                let told = frame(1, marked, false);
+                assert_eq!((&told["retire"], &told["why"]), (&json!(true), &json!(fault)));
+                assert!(!told["result"].to_string().contains(play::FAULT), "{told}");
+            }
+        }
+        let mut studio = Resources::default();
+        studio.owner = Some(Owner { workspace: "a".into(), file: "b".into(), place: None, principal: 7 });
+        assert_eq!(studio.frame(1, Ok(json!({"ok":true,"asset_auth":"studio"})), false)["retire"], false);
+        assert_eq!(studio.frame(2, Ok(json!({"ok":true})), false)["why"], "account not confirmed");
+    }
+
+    #[test]
+    fn only_a_worker_over_the_limit_waits_and_lets_its_assets_go() {
+        use std::cell::Cell;
+        let (asked, trimmed) = (Cell::new(0), Cell::new(false));
+        let run = |sizes: &dyn Fn(usize) -> usize| {
+            asked.set(0);
+            trimmed.set(false);
+            let measure = || {
+                asked.set(asked.get() + 1);
+                sizes(asked.get())
+            };
+            give_back(measure, || trimmed.set(true), Duration::from_millis(60));
+            (asked.get(), trimmed.get())
+        };
+        assert_eq!(run(&|_| MAX_RESIDENT), (1, false));
+        assert_eq!(run(&|n| if n < 3 { MAX_RESIDENT + 1 } else { 1 }), (3, false));
+        assert!(run(&|_| if trimmed.get() { 1 } else { usize::MAX }).1);
+        let started = Instant::now();
+        assert!(run(&|_| usize::MAX).1);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!((1 << 20..64 << 30).contains(&resident()));
+        }
+    }
+
+    #[test]
+    fn a_failed_play_leaves_nothing_for_the_next_one_in_its_process() {
+        let _gate = play::perf_gate();
+        play::seal_test_engine();
+        let dir = super::super::scratch().unwrap();
+        let file = dir.join("input.rbxl");
+        let mut dom = io::new_place(true);
+        let scripts = dom.root().children().iter().copied()
+            .find(|&r| dom.get_by_ref(r).unwrap().class == "ServerScriptService").unwrap();
+        dom.insert(scripts, kiu_core::InstanceBuilder::new("Script").with_name("Main").with_property("Source",
+            "workspace:SetAttribute('Runs', (workspace:GetAttribute('Runs') or 0) + 1)\nprint('started')"));
+        io::save_place(&dom, &file).unwrap();
+        let play = |worker: &mut Worker, seq: usize, fields: Value| {
+            let temp = super::super::scratch().unwrap();
+            let mut request = json!({"file":file, "seconds":5, "on":"server"});
+            request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let response = worker.job(request, &temp);
+            let frame = worker.resources.frame(seq, response, fs::remove_dir_all(temp).is_err());
+            assert_eq!(frame["retire"], false, "{frame}");
+            frame["result"].clone()
+        };
+        // Files that this Studio lacks are told by the clock of the computer, sometimes after so short a Play.
+        let told = |report: &Value| ["ok", "summary", "steps", "stopped", "probe", "played_seconds", "problems", "output", "engine_gaps"]
+            .map(|key| report[key].clone());
+        let clean = json!({"steps":[{"wait":0.5}], "report":"full", "probe":"
+            local store = game:GetService('DataStoreService'):GetDataStore('Saves')
+            local names = {}
+            for _, item in workspace:GetChildren() do table.insert(names, item.Name) end
+            table.sort(names)
+            return {runs = workspace:GetAttribute('Runs'), names = names, left = _G.Left or shared.Left or 'none',
+                saved = store:GetAsync('coins') or 'none', gravity = workspace.Gravity,
+                time = math.round(workspace.DistributedGameTime), players = #game:GetService('Players'):GetPlayers()}"});
+        let expected = play(&mut Worker::default(), 1, clean.clone());
+        assert_eq!(expected["ok"], true, "{expected}");
+        assert_eq!((&expected["probe"]["value"]["runs"], &expected["probe"]["value"]["saved"]), (&json!(1), &json!("none")));
+        let mut worker = Worker::default();
+        let mess = "_G.Left = 1; shared.Left = 1; workspace.Gravity = 1; workspace:SetAttribute('Runs', 40)
+            Instance.new('Folder', workspace).Name = 'Left'
+            game:GetService('DataStoreService'):GetDataStore('Saves'):SetAsync('coins', 9)
+            task.spawn(function() while true do task.wait() workspace:SetAttribute('Runs', 50) end end)";
+        for (index, failed) in [
+            json!({"steps":[{"run":format!("{mess} error('boom')")}]}),
+            json!({"steps":[{"run":mess}, {"wait":"false", "timeout":0.2}]}),
+            json!({"steps":[{"run":format!("{mess} task.spawn(error, 'late')")}, {"wait":0.2}], "until":"false", "seconds":1}),
+            json!({"steps":[{"run":mess}, {"run":"game.Players:GetPlayers()[1]:Kick('bye')"}, {"wait":1}]}),
+            json!({"steps":[{"run":mess}], "probe":"while true do task.wait() end"}),
+        ].into_iter().enumerate() {
+            let report = play(&mut worker, index * 2 + 1, failed);
+            assert!(report["ok"] != true || report["probe"]["finished"] == false || report["error_count"].is_u64(), "{report}");
+            assert_eq!(told(&play(&mut worker, index * 2 + 2, clean.clone())), told(&expected));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

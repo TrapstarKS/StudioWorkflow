@@ -118,11 +118,34 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
-The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`). Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which a settled save lifts. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 
-**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match cannot clear it. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
+**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match of selected files cannot clear it: only the check below does. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
+
+**Settle an unconfirmed save.** `studioworkflow studio-resolve-save --place lobby` or MCP `studio` with `{"action":"resolve_save","place":"lobby"}` reads the saved versions since the request with the Studio account of this computer, the one that joins the place. It needs neither Studio nor an Open Cloud key. It never saves, publishes or closes.
+
+The time comes first. If the newest version is from before the request, nothing was saved. Otherwise up to three versions from after the request are read, and all their scripts are compared with those that the place had when the save was asked, and with those it has now. An edit made after the save does not hide it, and the place does not have to be connected.
+
+| `state` | What was proven |
+| --- | --- |
+| `saved` | `version` was made after the request and holds every script of the place, as it was then or as it is now. The block is gone. `different` and `paths` name the scripts that changed since. |
+| `not_saved` | The newest version is from before the request. The block is gone and one new save may be requested, with the usual approval. |
+| `blocked` | Nothing was proven and nothing changed. Read `code` and `next`. |
+
+| `code` | Why nothing was proven |
+| --- | --- |
+| `too_soon` | No version yet, and the save can still land for three minutes. |
+| `saved_scripts_differ` | There are versions after the request, but the ones read hold neither the scripts of the request nor those of the place now. |
+| `version_time_uncertain` | The version is so close to the request that the two clocks do not tell which came first. After a restart of the computer, that is within a minute. |
+| `request_time_unknown` | An older StudioWorkflow recorded the save without its time, and no version is surely newer. |
+| `sync_pending` | The place is not connected, and the scripts recorded with the request are in none of the versions, or were not recorded by an older StudioWorkflow. Connect, wait for a complete inventory and ask again. |
+| `observer_busy` | The observer still waits for Team Create, or is reconnecting. |
+
+A later save by Team Create itself, which follows an edit, settles the middle three. `connect` is not refused while a Team Create save waits, since joining saves nothing.
+
+The answer covers scripts. Instance edits stay unverified (`instance_edits_verified: false`): one made after the version is not in it, and `instance_edits_from_this_server` names one sent from here. `observer: "restart_required"` means that the running observer did not take the message and still refuses saves. Asking again repeats the message, and a disconnect and connect always helps.
 
 #### Save through an already open Studio
 
@@ -171,7 +194,7 @@ After a confirmed `saved` or `nothing_new`, closing checks the cloud timing agai
 
 `dialog_open` can identify a blocking dialog on the selected window. On macOS this needs Accessibility. Leave the process running and let the owner resolve it. Recheck the window, mode and saved version before any further action. Never use a timeout to infer closure.
 
-On macOS a second graceful quit requires an explicit plugin disconnect and confirmation of the original app's sole start window. Missing heartbeats alone cannot establish exit. Treat `not_saved`, `still_open`, errors and timeouts as unresolved. Leave the session intact, check the bridge, permissions and Studio dialogs, and do not reconnect. Only `closed` or verified `not_open` can allow an explicitly requested MCP `reconnect: true`. Inspect `reconnected` separately. A Studio closed by hand counts as closed once the plugin has disconnected and the exact process it ran in has exited: `close` then answers `not_open` and an explicit `connect` can join, also in a place that never had an observer. If that process cannot be checked, the place stays `recovering`.
+On macOS a second graceful quit requires an explicit plugin disconnect and confirmation of the original app's sole start window. Missing heartbeats alone cannot establish exit. Treat `not_saved`, `still_open`, errors and timeouts as unresolved. Leave the session intact, check the bridge, permissions and Studio dialogs, and do not reconnect. Only `closed` or verified `not_open` can allow an explicitly requested MCP `reconnect: true`. Inspect `reconnected` separately. A Studio closed by hand counts as closed once the plugin has disconnected and the exact process it ran in has exited: `close` then answers `not_open` and an explicit `connect` can join, also in a place that never had an observer. If that process cannot be checked, the place stays `recovering`. An observer that ended without a goodbye, as when its process tree is killed, frees the place for an explicit `connect` in the same way: its exact process is gone, its lock is free, its last session is the indexed one and no operation, export or change of owner is unanswered.
 
 ## Compare and publish
 

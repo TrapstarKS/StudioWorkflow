@@ -1,10 +1,10 @@
 # Record a local Play
 
-These examples target **1.8.2**. Check [qualification requirements](release-1.8.2.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
+These examples target **1.8.3**. Check [qualification requirements](release-1.8.3.md) for your host before relying on them. Inspect the [CLI help and MCP tool list](mcp.md#cli-and-mcp-coverage) and the [effective binary](mcp.md#binaries) before using the examples. A version number on disk is insufficient.
 
 ## Pick the input and the player
 
-1. Start with a small trusted `.rbxl` or `.rbxlx` on local disk. Substitute the actual name for `sample.rbxl` in these MCP requests. Keep the same path and content throughout the run. A configured `"source":"saved","place":"demo"` can replace `"file":"sample.rbxl"` if retrieving that version via Open Cloud is authorized. Check `place_source.version` and [verify the content](workflow.md#what-the-evidence-proves) if a specific change matters. Captures reject implicit live access, `live` and `last`. Stop and choose a source explicitly.
+1. Start with a small trusted `.rbxl` or `.rbxlx` on local disk. Substitute the actual name for `sample.rbxl` in these MCP requests. Keep the same path and content throughout the run. A configured `"source":"saved","place":"demo"` can replace `"file":"sample.rbxl"` if retrieving that version via Open Cloud is authorized. Check `place_source.version` and [verify the content](workflow.md#what-the-evidence-proves) if a specific change matters. While the connected observer has the place, `"source":"live","place":"demo"` pictures it as it is now, and every run exports a new copy. Captures reject implicit live access and `last`. Stop and choose a source explicitly.
 2. For an ordinary guest, omit both account fields, `user` and `profile`. If access to private content is needed and authorized, choose `"asset_auth":"studio"`. Only **asset preparation** uses existing Studio access. The player remains a guest. `"user":"-2"` selects a different simulated local ID. A positive ID or name can trigger a public lookup. Leave game HTTP off and omit seeds, profiles and additional players for capture.
 3. Run a small startup check before requesting a GPU capture. For example, call `play_test` with the following arguments when Studio asset access is authorized.
 
@@ -39,7 +39,7 @@ This operation prepares supported static references without starting the simulat
 
 Both hosts require a local seed file to be inside the selected workspace. Use a trusted copy directly beside the existing `.studio-workflow` directory or in a [supported workspace subdirectory](play-test.md#asset-scope-and-diagnostics). With `source: "saved"`, compare `place_source.version` on preparation and recording. A newer save may have appeared between them.
 
-Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated run cannot inherit private access from preparation. A cache hit still requires a new access check. For a local file keep the same absolute path. For trusted saved downloads, the same workspace, account and place can reuse authorized content across versions. Check the version to confirm the input. A successful seed cannot warm a GPU or guarantee a complete frame.
+Keep using `asset_auth: "studio"` on the actual recording. An unauthenticated run cannot inherit private access from preparation. A cache hit still requires a new access check. Local files reuse authorized content within the same workspace and account. For trusted saved downloads, the same workspace, account and place can reuse it across versions. Check the version to confirm the input. A successful seed cannot warm a GPU or guarantee a complete frame.
 
 ## Retry a subset
 
@@ -177,6 +177,18 @@ Use Play mode and prefer a single required video step. Multiple video steps must
 | MP4 verification | Up to 30 additional wall seconds, with at most 2 MiB of packet metadata. An incomplete inspection fails the video request. |
 
 If the host or binary rejects the request, reports a budget limit or times out, keep the diagnostic and mark the recording incomplete. Try a shorter clip at the same cadence or reduce resolution. Do not disable safeguards or change the output rate to compensate.
+
+### What stays on disk
+
+A 720p frame takes about 1 MB, so a long clip leaves a gigabyte of PNGs beside an MP4 of a few megabytes. A day after a finished video, the next Play in the workspace deletes the frames between its first and its last one. This happens at most once an hour, whatever the number of agents, and the next report says so in `captures_removed`. Copy a frame out of the run's folder if you still need it.
+
+| Kept | Until |
+| --- | --- |
+| MP4, `report.json`, first and last frame of a finished video | You delete them |
+| The other frames of a finished video | 24 hours after the newest date of the run's folder, MP4 and report |
+| Ordinary PNGs, also in the same run, and the frames of a video that failed | You delete them, or [`play_test.capture_days`](setup.md#configuration) days if you set it |
+
+A finished video has `video.ok: true`, its MP4 and as many frames as requested. A run whose report lists no pictures, because it crashed, timed out or lost its report, keeps them all, also with `capture_days`: delete it by hand. A link, a file with another name and a frame changed after the MP4 was made stay too. `capture.compare` renews the date of the run it names. Against an ordinary picture that is gone it is `inconclusive` with `reference_unavailable`. A run with a video was never a baseline (`reference_metadata`).
 
 ### Check the result
 

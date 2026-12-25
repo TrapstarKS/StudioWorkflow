@@ -233,7 +233,8 @@ class Recording(unittest.TestCase):
 
     def test_live_and_source_errors_are_actionable(self):
         with self.assertRaisesRegex(ValueError, "saved"):
-            playtest.capture_plan({"steps": [{"capture": True}], "source": "live"})
+            playtest.capture_plan({"steps": [{"capture": True}], "source": "last"})
+        self.assertTrue(playtest.capture_plan({"steps": [{"capture": True}], "source": "live"}))
         self.run.return_value = reply({"ok": False, "probe": {"error": {"message": "lacking capability PluginOrOpenCloud"}}})
         report = playtest.play_test(self.request)
         self.assertIn("Script.Source", report["probe_note"])

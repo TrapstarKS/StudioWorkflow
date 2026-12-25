@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 4096;
 const DEADLINE: Duration = Duration::from_secs(35);
 type Reply = Sender<(u16, Value)>;
+/// The saved versions told what became of the uncertain request. It carries the fields of a save.
+const SETTLED: &str = "save_settled";
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,11 +28,11 @@ pub(crate) struct Ticket {
 
 impl Ticket {
     pub fn parse(body: &Value) -> Result<Option<Self>, ()> {
-        if body["op"] != "save_version" {
+        if body["op"] != "save_version" && body["op"] != SETTLED {
             return Ok(None);
         }
         let ticket = Self::deserialize(body).map_err(|_| ())?;
-        if ticket.op != "save_version" || ticket.place_id == 0
+        if ticket.place_id == 0
             || ticket.session.is_empty() || ticket.session.len() > 100
             || ticket.request_id.len() != 32
             || !ticket.request_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -52,6 +54,10 @@ impl Ticket {
                 body["state"] = json!("saved");
                 return (200, body);
             }
+            Outcome::Settled => {
+                body["state"] = json!("settled");
+                return (200, body);
+            }
             Outcome::Blocked(code) => ("blocked", code),
             Outcome::Failed => ("failed", "save_refused"),
             Outcome::Unconfirmed(code) => ("unconfirmed", code),
@@ -70,16 +76,16 @@ impl Ticket {
             && status.value["epoch"] == self.epoch && status.value["state"] == "live"
             && status.value["mode"] == "edit" && status.value["bridge_error"].is_null()
             && matches!(client.state, State::Live) && matches!(client.mode(), Mode::Edit)
-            && !observer.read_only && observer.initialized && observer.api_writable
-            && observer.pause_until.is_none() && observer.last_heartbeat.elapsed() < Duration::from_secs(1)
+            && !observer.read_only && observer.initialized && observer.pause_until.is_none()
     }
 
-    fn health(&self, observer: &Observer, status: &Status) -> bool {
-        let Some(alias) = status.value["alias"].as_str() else { return false };
-        observer.bridge.health().read().is_some_and(|h| {
-            healthy(&h, alias, observer.sent.len())
-                && same_owner(&h["status"][alias], self.place_id, &self.session, self.epoch)
-        })
+    fn health(&self, observer: &Observer, status: &Status) -> Health {
+        let Some(alias) = status.value["alias"].as_str() else { return Health::Wrong };
+        let Some(health) = observer.bridge.health().read() else { return Health::Late };
+        if !same_owner(&health["status"][alias], self.place_id, &self.session, self.epoch) {
+            return Health::Wrong;
+        }
+        judge(health, alias, observer.sent.len())
     }
 }
 
@@ -97,6 +103,7 @@ pub(crate) enum Outcome {
     Blocked(&'static str),
     Failed,
     Unconfirmed(&'static str),
+    Settled,
 }
 
 fn empty(value: &Value) -> bool {
@@ -108,6 +115,25 @@ pub(crate) fn clean_heartbeat(value: &Value, epoch: u64) -> bool {
         && value.get("sync_pending").is_none_or(|n| n.as_u64() == Some(0))
         && empty(&value["operations"]) && empty(&value["sync_issues"])
         && empty(&value["package_exports"])
+}
+
+/// What the bridge says of the place. Late is no answer, or one from before the last heartbeat arrived.
+#[derive(Debug, PartialEq, Eq)]
+enum Health {
+    Ready,
+    Late,
+    Wrong,
+}
+
+fn judge(mut health: Value, alias: &str, count: usize) -> Health {
+    if healthy(&health, alias, count) {
+        return Health::Ready;
+    }
+    let old = health["status"][alias]["heartbeat_age_seconds"].as_f64().is_some_and(|age| age >= 1.0);
+    if old {
+        health["status"][alias]["heartbeat_age_seconds"] = json!(0);
+    }
+    if old && healthy(&health, alias, count) { Health::Late } else { Health::Wrong }
 }
 
 fn healthy(health: &Value, alias: &str, count: usize) -> bool {
@@ -129,6 +155,13 @@ fn settled(session: &mut Session, scanned: Option<u64>) -> bool {
         && client.unconfirmed() == 0 && !client.drafts.has_unsubmitted()
         && !client.has_events()
         && !client.drafts.ids().any(|id| client.drafts.conflict(id) || client.drafts.awaiting_echo(id))
+}
+
+// The next heartbeat goes out only after this second, so a healthy session is briefly past it every time, and
+// for longer on a busy computer. That delays a request. It never ends one: once sent, the receipt waits for a
+// heartbeat that began after it, and a bridge that is gone interrupts the call from the main loop.
+fn fresh(observer: &Observer) -> bool {
+    observer.api_writable && observer.whole_heartbeat.elapsed() < Duration::from_secs(1)
 }
 
 struct Call {
@@ -174,9 +207,14 @@ impl Call {
                 return Some(Outcome::Unconfirmed("sync_changed"));
             }
             let result = attempt.observe(&session.client.save);
-            let result = self.receipt_after_heartbeat(result, observer.last_heartbeat)?;
-            if matches!(result, Outcome::Saved(_))
-                && (!settled(session, observer.scanned_version) || !self.ticket.health(observer, status)
+            let result = self.receipt_after_heartbeat(result, observer.whole_heartbeat)?;
+            let saved = matches!(result, Outcome::Saved(_));
+            let health = if saved { self.ticket.health(observer, status) } else { Health::Ready };
+            if health == Health::Late {
+                return None; // The version is confirmed. The bridge gets until the deadline to say the rest.
+            }
+            if saved
+                && (health == Health::Wrong
                     || !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
                     || stopping(stop) || Instant::now() >= self.deadline)
             {
@@ -185,14 +223,16 @@ impl Call {
             return Some(result);
         }
         // Require a normal heartbeat *after* dequeue. Never solicit another delivery here.
-        if observer.last_heartbeat <= self.queued {
+        if observer.whole_heartbeat <= self.queued || !fresh(observer) {
             return None;
         }
         if !observer.save_ready || !settled(session, observer.scanned_version) {
             return Some(Outcome::Blocked("sync_pending"));
         }
-        if !self.ticket.health(observer, status) {
-            return Some(Outcome::Blocked("bridge_not_ready"));
+        match self.ticket.health(observer, status) {
+            Health::Ready => {}
+            Health::Late => return None,
+            Health::Wrong => return Some(Outcome::Blocked("bridge_not_ready")),
         }
         if !settled(session, observer.scanned_version) || !self.ticket.current(observer, session, status)
             || stopping(stop) || Instant::now() >= self.deadline
@@ -261,6 +301,7 @@ impl Attempt {
 #[derive(Default)]
 pub(crate) struct Saves {
     pending: Option<Call>,
+    settling: Option<(Ticket, Reply)>,
     seen: HashSet<String>,
     completed: Option<Instant>,
     previous: Option<u64>,
@@ -285,7 +326,25 @@ impl Saves {
         self.interrupt("partial_edit");
     }
 
+    /// A request that Team Create can still answer keeps its place: its late receipt would pass for that of
+    /// the next one.
+    fn settle(&mut self, state: &mut SaveState) -> Outcome {
+        if self.pending.is_some() || matches!(state, SaveState::Pending { .. }) {
+            return Outcome::Blocked("save_state_busy");
+        }
+        if let SaveState::Done { version, .. } = state {
+            self.previous = self.previous.max(*version);
+        }
+        *state = SaveState::Idle;
+        self.uncertain = false;
+        Outcome::Settled
+    }
+
     pub fn enqueue(&mut self, ticket: Ticket, accepted: Instant, reply: Reply) {
+        if ticket.op == SETTLED {
+            self.settling = Some((ticket, reply));
+            return;
+        }
         // Never evict an ID while this observer can still receive a replay.
         let reason = if self.uncertain {
             "prior_save_uncertain"
@@ -307,6 +366,14 @@ impl Saves {
     }
 
     pub fn advance(&mut self, session: &mut Session, observer: &Observer, status: &Status, stop: &Path) {
+        if let Some((ticket, reply)) = self.settling.take() {
+            let result = if ticket.current(observer, session, status) {
+                self.settle(&mut session.client.save)
+            } else {
+                Outcome::Blocked("session_unavailable")
+            };
+            let _ = reply.send(ticket.response(result));
+        }
         if let Some(call) = &mut self.pending
             && let Some(result) = call.advance(session, observer, status, stop, self.previous)
         {

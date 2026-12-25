@@ -43,7 +43,7 @@ _THUMB = (r"(?:type=(?:Asset|Avatar|AvatarBust|AvatarHeadShot|BadgeIcon|BundleTh
 UI_ASKED = re.compile(
     rf"(?:[0-9]{{1,20}}|rbxassetid://[0-9]{{1,20}}|rbxthumb://{_THUMB}(?:&{_THUMB}){{0,7}}"
     r"|rbxasset://(?:[A-Za-z0-9_@ -][A-Za-z0-9_@. -]*/)*[A-Za-z0-9_@ -][A-Za-z0-9_@. -]*"
-    r"\.(?i:json|ttf|otf|png|jpe?g|bmp|tga|dds|gif)"
+    r"\.(?i:json|ttf|otf|png|jpe?g|bmp|tga|dds|gif|mesh)"
     r"|a web address|an EditableImage|\(redacted\))(?: \(other text omitted\))?(?: [0-9]{1,4}(?: italic)?)?")
 UI_DRAWN = re.compile(r"its public thumbnail|a plain bar|rbxassetid://[0-9]{1,20}(?: \(other text omitted\))?"
                       r"|[A-Za-z0-9_-]{1,64}|\(redacted\)")
@@ -202,6 +202,28 @@ def _ui_row(row):
                 row[key] = "unknown"
         elif not (UI_ASKED if key == "asked" else UI_DRAWN).fullmatch(text) or UI_KEY.search(text):
             row[key] = "(redacted)"
+
+
+def failures_without_id(report):
+    """Check and redact the rows of what failed under an address that names no asset id. Returns how many there are."""
+    rows, omitted = report.get("assets_failed_no_id"), report.get("assets_failed_no_id_omitted", 0)
+    if rows is None and not omitted:
+        return 0
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 32 or type(omitted) is not int or not 0 <= omitted < 2**32:
+        raise ValueError("Invalid assets_failed_no_id")
+    for row in rows:
+        if (not isinstance(row, dict) or row.keys() != {"kind", "asked", "where", "reason"}
+                or row["kind"] not in ("image", "mesh")
+                or any(not isinstance(row[key], str) or len(row[key]) > 256 or not row[key].isprintable()
+                       for key in ("asked", "where", "reason"))):
+            raise ValueError("Invalid assets_failed_no_id row")
+        if not UI_ASKED.fullmatch(row["asked"]) or UI_KEY.search(row["asked"]):
+            row["asked"] = "(redacted)"
+        if not _public_path(row["where"]):
+            row["where"] = "(redacted)"
+        if row["reason"] not in ACCESS_REASONS and not FAILURE_REASON.fullmatch(row["reason"]):
+            row["reason"] = "unknown"
+    return len(rows) + omitted
 
 
 def validate_report(result, budget):

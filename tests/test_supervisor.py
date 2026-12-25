@@ -52,7 +52,7 @@ class WindowsShutdownTests(unittest.TestCase):
         self.taskkill.side_effect = timeout
         self.force()
         self.taskkill.assert_called_once_with(
-            ["taskkill", "/PID", "76543", "/T", "/F"], stdout=subprocess.DEVNULL,
+            ["taskkill", "/PID", "76543", "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=2, check=True)
         self.child.kill.assert_called_once_with()
         self.child.wait.assert_called_once_with(timeout=6)

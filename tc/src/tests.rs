@@ -934,7 +934,7 @@ mod observer {
         let _ = live.edits.as_ref().unwrap().try_iter().count();
         let stop = live.root.join("stop");
         for gate in ["session", "epoch", "place", "client_place", "read_only", "offline", "inventory",
-                     "heartbeat", "pause", "play", "mode", "switched", "unsent"] {
+                     "pause", "play", "switched", "unsent"] {
             let mut observer = observer(0);
             observer.initialized = true;
             observer.api_writable = true;
@@ -955,10 +955,8 @@ mod observer {
                 "read_only" => observer.read_only = true,
                 "offline" => status.set("bridge_error", json!("bridge_unreachable")),
                 "inventory" => observer.initialized = false,
-                "heartbeat" => observer.last_heartbeat = Instant::now() - Duration::from_secs(5),
                 "pause" => observer.pause_until = Some(Instant::now() + Duration::from_secs(1)),
                 "play" => status.set("mode", json!("play")),
-                "mode" => observer.api_writable = false,
                 _ => {}
             }
             let ticket = Ticket::parse(&body).unwrap().unwrap();
@@ -972,6 +970,7 @@ mod observer {
                     observer.bridge.new_session();
                 } else {
                     observer.last_heartbeat = Instant::now() + Duration::from_millis(1);
+                    observer.whole_heartbeat = observer.last_heartbeat;
                     observer.save_ready = true;
                     live.session.client.unsynced.push("fixture".into());
                 }
@@ -981,6 +980,81 @@ mod observer {
             assert_eq!(http, 200);
             assert_eq!(response["state"], "blocked", "{gate}");
             assert!(live.edits.as_ref().unwrap().try_recv().is_err());
+        }
+    }
+
+    // The next heartbeat goes out only after a second, and its answer can take longer on a busy computer.
+    #[test]
+    fn a_late_heartbeat_delays_a_save_and_never_ends_it() {
+        use crate::save::{Saves, Ticket};
+        use kiu_net::client::{SaveKind, SaveState};
+
+        for sent in [false, true] {
+            let mut live = live(&format!("late-heartbeat-{sent}"), vec![]);
+            let _ = live.edits.as_ref().unwrap().try_iter().count();
+            live.session.client.place = 20;
+            let mut observer = observer(0);
+            observer.initialized = true;
+            observer.save_ready = true;
+            observer.scanned_version = Some(live.session.doc.version);
+            let mut status = crate::Status::new(&live.root, "test", 20, false);
+            status.set("state", json!("live"));
+            status.set("epoch", json!(0));
+            status.set("session", json!(observer.bridge.session()));
+            let stop = live.root.join("stop");
+            let (mut saves, rx) = if sent {
+                live.session.client.save = SaveState::Done { kind: SaveKind::Save, version: Some(43) };
+                Saves::with_receipt(&observer, live.session.doc.version)
+            } else {
+                let body = json!({"op":"save_version", "place_id":20, "session":observer.bridge.session(),
+                    "epoch":0, "request_id":"123456789abcdef0123456789abcdef0"});
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut saves = Saves::default();
+                saves.enqueue(Ticket::parse(&body).unwrap().unwrap(), Instant::now(), tx);
+                (saves, rx)
+            };
+            observer.api_writable = false;
+            observer.last_heartbeat = Instant::now() - Duration::from_secs(5);
+            observer.whole_heartbeat = observer.last_heartbeat;
+            for _ in 0..3 {
+                saves.advance(&mut live.session, &observer, &status, &stop);
+                assert!(rx.try_recv().is_err(), "sent={sent}");
+            }
+            // The late answer arrives and the save goes on to its next check, which has no bridge here.
+            std::thread::sleep(Duration::from_millis(2));
+            observer.api_writable = true;
+            observer.last_heartbeat = Instant::now();
+            observer.whole_heartbeat = observer.last_heartbeat;
+            saves.advance(&mut live.session, &observer, &status, &stop);
+            assert!(rx.try_recv().is_err(), "a bridge that does not answer yet ends nothing, sent={sent}");
+            status.set("alias", Value::Null);
+            saves.advance(&mut live.session, &observer, &status, &stop);
+            assert_eq!(rx.try_recv().unwrap().1["code"], if sent { "owner_unverified" } else { "bridge_not_ready" });
+            assert!(live.edits.as_ref().unwrap().try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_observer_of_the_session_is_told_that_a_save_was_settled() {
+        use crate::save::{Saves, Ticket};
+
+        let mut live = live("settled", vec![]);
+        live.session.client.place = 20;
+        let mut observer = observer(0);
+        observer.initialized = true;
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        status.set("state", json!("live"));
+        status.set("epoch", json!(0));
+        status.set("session", json!(observer.bridge.session()));
+        for (session, state) in [("tc99-s9", "blocked"), (observer.bridge.session(), "settled")] {
+            let body = json!({"op":"save_settled", "place_id":20, "session":session, "epoch":0,
+                              "request_id":"123456789abcdef0123456789abcdef0"});
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut saves = Saves::default();
+            saves.enqueue(Ticket::parse(&body).unwrap().unwrap(), Instant::now(), tx);
+            saves.advance(&mut live.session, &observer, &status, &live.root.join("stop"));
+            let response = rx.try_recv().unwrap().1;
+            assert_eq!((&response["state"], &response["receipt_confirmed"]), (&json!(state), &json!(false)));
         }
     }
 
@@ -1014,6 +1088,7 @@ mod observer {
                 _ => unreachable!(),
             }
             observer.last_heartbeat = Instant::now();
+            observer.whole_heartbeat = observer.last_heartbeat;
             saves.advance(&mut live.session, &observer, &status, &live.root.join("stop"));
             let response = rx.try_recv().unwrap().1;
             assert_eq!(response["session"], original);
@@ -1414,6 +1489,7 @@ mod observer {
             initialized: false,
             scanned_version: None,
             last_heartbeat: Instant::now(),
+            whole_heartbeat: Instant::now(),
             pause_until: None,
             read_only: false,
             api_writable: false,
@@ -2253,6 +2329,51 @@ mod observer {
         assert!(observer.save_ready && agree(&observer, &bridge));
         assert!(rx.try_recv().is_err());
         assert_eq!(MockBridge::endpoints(&bridge.take()), ["/heartbeat"]);
+    }
+
+    // While another place holds its lock, the bridge answers a heartbeat without looking at the edits.
+    #[test]
+    fn a_short_answer_of_a_busy_bridge_neither_ends_a_save_nor_confirms_it() {
+        let bridge = MockBridge::start();
+        let (mut live, mut observer) = two_writes("busy-save", &bridge);
+        bridge.operations.lock().unwrap().clear();
+        let mut status = crate::Status::new(&live.root, "test", 20, false);
+        let stop = live.root.join("stop");
+        observer.initialized = true;
+        assert!(matches!(observer.heartbeat(&mut live.session, &mut status, &stop), Ok(None)));
+        assert!(observer.save_ready);
+        let (mut saves, rx) = crate::save::Saves::with_receipt(&observer, live.session.doc.version);
+        let whole = observer.whole_heartbeat;
+        let short = json!({ "ok": true, "complete": true, "busy": true, "operations": [], "snapshot_required": false,
+            "restart_required": false, "outbound_paused": false, "pause_reason": null, "sync_issues": [], "epoch": 0 });
+        bridge.answers.lock().unwrap().push(("/heartbeat".into(), 0, short.to_string()));
+        assert!(matches!(observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves), Ok(None)));
+        assert!(rx.try_recv().is_err() && observer.save_ready && observer.api_writable);
+        assert!(observer.whole_heartbeat == whole && observer.last_heartbeat > whole);
+        // The version that Team Create confirmed waits for a whole answer: the short one says nothing of the edits.
+        live.session.client.place = 20;
+        live.session.client.save = kiu_net::client::SaveState::Done { kind: kiu_net::client::SaveKind::Save, version: Some(43) };
+        observer.scanned_version = Some(live.session.doc.version);
+        for (key, value) in [("state", json!("live")), ("epoch", json!(0)), ("session", json!(observer.bridge.session()))] {
+            status.set(key, value);
+        }
+        status.set("alias", Value::Null); // The next check of the save refuses this, so passing the wait shows.
+        saves.advance(&mut live.session, &observer, &status, &stop);
+        assert!(rx.try_recv().is_err(), "a short answer is no heartbeat after the receipt");
+        // Nor does it end one that waits to be sent after a heartbeat with edits.
+        observer.save_ready = false;
+        bridge.answers.lock().unwrap().push(("/heartbeat".into(), 0, short.to_string()));
+        assert!(matches!(observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves), Ok(None)));
+        assert!(rx.try_recv().is_err() && !observer.save_ready);
+        observer.save_ready = true;
+        saves.advance(&mut live.session, &observer, &status, &stop);
+        assert!(rx.try_recv().is_err());
+        // A pause is told even by a short answer, and still ends the save.
+        let mut paused = short;
+        paused["outbound_paused"] = json!(true);
+        bridge.answers.lock().unwrap().push(("/heartbeat".into(), 0, paused.to_string()));
+        let _ = observer.poll_bridge(&mut live.session, &mut status, &stop, None, &mut saves);
+        assert_eq!(rx.try_recv().unwrap().1["code"], "sync_pending");
     }
 
     // The bridge takes the heartbeat and hands a write out, and the answer is lost. It answers the
@@ -3205,9 +3326,21 @@ long.Parent = layout
         doc
     }
 
+    // The library seals only the process of its own tests. Unsealed, Play finds the Studio of this
+    // computer and asks for assets as its account.
+    fn seal() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            std::env::set_var("KIU_LOCAL_STORES", "1");
+            std::env::set_var("KIUSTUDIO_SUPPORT_DIR", std::env::temp_dir().join(format!("studioworkflow-play-support-{}", std::process::id())));
+            play::replication::go_offline();
+        });
+        crate::engine::set_network(false);
+    }
+
     // Err when the harness refuses the request
     fn run(name: &str, request: Value) -> Result<Value, String> {
-        crate::engine::set_network(false);
+        seal();
         let temp = std::env::temp_dir().join(format!("studioworkflow-play-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let count = request["players"].as_u64().unwrap_or(1) as usize;

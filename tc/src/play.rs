@@ -1688,6 +1688,13 @@ fn asset_reason(text: &str) -> String {
 
 // The ids one report lists as failed. A place names at most this many.
 const MAX_FAILED: usize = 16384;
+// The failures without an asset id that one report tells.
+const MAX_UNNAMED: usize = 32;
+
+/// Why the process of a run may not serve another, whatever the run's verdict. For `play_serve` alone.
+pub(crate) const FAULT: &str = "process_fault";
+pub(crate) const ENGINE_FAULT: &str = "engine fault";
+pub(crate) const GRAPHICS_FAULT: &str = "graphics fault";
 
 // `Image "rbxassetid://123" failed to load in "Hud": http 403`
 fn failed_asset(text: &str) -> Option<u64> {
@@ -1766,6 +1773,9 @@ pub struct PlayLog {
     // Each failed asset id with its first reason.
     failed: BTreeMap<u64, String>,
     failed_lost: bool,
+    // What failed under an address that names no id.
+    unnamed: Vec<Value>,
+    unnamed_lost: usize,
     pub refused: usize,
     pub problems: engine::Problems,
     prints: Option<Prints>,
@@ -1818,7 +1828,7 @@ impl PlayLog {
         Self {
             cursor: 0, gap: false, signals: Vec::new(), signal_bytes: 0, signals_lost: 0,
             kicked: Vec::new(), kicks_seen: 0, kicks_lost: 0, assets: 0, reasons: Map::new(), reasons_dropped: 0,
-            failed: BTreeMap::new(), failed_lost: false,
+            failed: BTreeMap::new(), failed_lost: false, unnamed: Vec::new(), unnamed_lost: 0,
             refused: 0, problems: engine::Problems::new(limit), prints: full.then(Prints::default),
             muted: None, fault: None,
         }
@@ -1910,6 +1920,8 @@ impl PlayLog {
                 } else {
                     self.failed_lost = true;
                 }
+            } else {
+                self.record_unnamed(visual::unnamed_failure(&line.text, &reason));
             }
             if let Some(count) = self.reasons.get_mut(&reason) {
                 *count = json!(count.as_u64().unwrap_or(0) + 1);
@@ -1933,6 +1945,17 @@ impl PlayLog {
             && (line.kind == LogKind::Print || (line.kind == LogKind::Info && !line.text.starts_with("Stack: ")))
         {
             prints.record(line, 2000, 1024 * 1024);
+        }
+    }
+
+    fn record_unnamed(&mut self, row: Value) {
+        if self.unnamed.contains(&row) {
+            return;
+        }
+        if self.unnamed.len() < MAX_UNNAMED {
+            self.unnamed.push(row);
+        } else {
+            self.unnamed_lost += 1;
         }
     }
 
@@ -2005,6 +2028,12 @@ impl PlayLog {
             report["assets_failed_why"] = json!(self.reasons);
             if self.reasons_dropped > 0 {
                 report["assets_failed_why_dropped"] = json!(self.reasons_dropped);
+            }
+        }
+        if !self.unnamed.is_empty() {
+            report["assets_failed_no_id"] = json!(self.unnamed);
+            if self.unnamed_lost > 0 {
+                report["assets_failed_no_id_omitted"] = json!(self.unnamed_lost);
             }
         }
         if self.incomplete() {
@@ -3059,6 +3088,7 @@ struct Played {
     layout: Option<Value>,
     probe: Option<Value>,
     layout_gaps: Vec<String>,
+    fault: Option<&'static str>,
 }
 
 // Asset failures can arrive after readback. The log cannot reliably attribute them to a single frame.
@@ -3105,6 +3135,14 @@ fn steps_passed(
         reconcile_comparisons(shots, steps, failed, stopped, reason);
     }
     failed.is_none()
+}
+
+/// A limit of the run and lost output end it with the engine still in order.
+fn process_fault(stop: Option<&Stop>, gpu_failed: bool) -> Option<&'static str> {
+    match stop {
+        Some(Stop::Engine(_)) => Some(ENGINE_FAULT),
+        _ => gpu_failed.then_some(GRAPHICS_FAULT),
+    }
 }
 
 pub(crate) fn shared(doc: Doc, run: Option<&AssetRun>, drawing: bool) -> Arc<Shared> {
@@ -3295,6 +3333,7 @@ fn play_once(
     if let Err(error) = run.engine.stop() {
         run.stop = Some(Stop::Engine(error));
     }
+    let fault = process_fault(run.stop.as_ref(), run.visual.as_ref().is_some_and(|session| session.gpu_failed));
     run.drain();
     let mut stopped = match (&failed, &until, &run.stop) {
         (Some((index, _)), _, _) => format!("step {index} failed"),
@@ -3355,6 +3394,7 @@ fn play_once(
         layout,
         probe,
         layout_gaps,
+        fault,
     })
 }
 
@@ -3591,6 +3631,9 @@ fn run_json(plan: &Plan, played: &mut Played, stage: &Stage) -> Value {
     if let Some((i, _)) = played.failed {
         out.insert("failed_step".into(), json!(i));
     }
+    if let Some(fault) = played.fault {
+        out.insert(FAULT.into(), json!(fault));
+    }
     let mut report = Value::Object(out);
     played.log.annotate(&mut report);
     if let Some(diagnostics) = &played.diagnostics {
@@ -3817,6 +3860,7 @@ impl Plan {
         if incomplete && failed.is_none() {
             reason = "Edit capture incomplete: assets missing or pending".into();
         }
+        let gpu_failed = session.gpu_failed;
         let visual = self.visual_report(session, load_ms);
         let unrendered = visual::unrendered(&visual);
         let mut report = json!({"ok":failed.is_none() && !incomplete,"steps_ok":failed.is_none(),"stopped":reason,"summary":reason,"failed_step":failed,
@@ -3826,6 +3870,9 @@ impl Plan {
             "visual":visual});
         if unrendered > 0 {
             report["engine_gaps"] = json!({ "total": 0, "not_rendered": unrendered_gap(unrendered) });
+        }
+        if gpu_failed {
+            report[FAULT] = json!(GRAPHICS_FAULT);
         }
         Ok(report)
     }
@@ -4058,6 +4105,50 @@ mod log_tests {
     }
 
     #[test]
+    fn a_failure_without_an_asset_id_says_where_it_is_and_nothing_private() {
+        let mut log = PlayLog::new(1, false);
+        let told = |log: &PlayLog| {
+            let mut report = json!({});
+            log.annotate(&mut report);
+            report
+        };
+        let mut seq = 0;
+        let mut fail = |log: &mut PlayLog, text: &str| {
+            seq += 1;
+            log.record(&line(seq, LogKind::Error, "kiustudio", text), &scripted());
+        };
+        for text in [
+            r#"Image "rbxasset://textures/face.png" failed to load in "Players.Guest1.PlayerGui.Hud.Icon": Request failed"#,
+            r#"Image "rbxasset://textures/face.png" failed to load in "Players.Guest1.PlayerGui.Hud.Icon": Request failed"#,
+            r#"Mesh "rbxasset://fonts/torso.mesh" failed to load in "Workspace.Rig "Old": x.Torso": HTTP 404 (Not Found)"#,
+            r#"Image "https://example.invalid/a.png?key=secret" failed to load in "Workspace.Sign.Decal": Request failed"#,
+            r#"Image "my picture" failed to load in "Workspace.https://example.invalid": private words"#,
+            r#"Image "rbxassetid://12" failed to load in "Workspace.Known": HTTP 403 (Forbidden)"#,
+            r#"6 meshes failed to load: Request failed. The first ones: Mesh "rbxasset://fonts/head.mesh" failed to load in "Workspace.A"; Mesh "id" failed to load in "Workspace.B""#,
+        ] {
+            fail(&mut log, text);
+        }
+        let report = told(&log);
+        assert_eq!(log.assets, 7, "every failure is still counted");
+        assert_eq!(report["assets_failed_no_id"], json!([
+            {"kind":"image", "asked":"rbxasset://textures/face.png", "where":"Players.Guest1.PlayerGui.Hud.Icon", "reason":"request failed"},
+            {"kind":"mesh", "asked":"rbxasset://fonts/torso.mesh", "where":"(redacted)", "reason":"HTTP 404"},
+            {"kind":"image", "asked":"a web address", "where":"Workspace.Sign.Decal", "reason":"request failed"},
+            {"kind":"image", "asked":"(redacted)", "where":"(redacted)", "reason":"unknown"},
+            {"kind":"mesh", "asked":"rbxasset://fonts/head.mesh", "where":"Workspace.A", "reason":"unknown"},
+        ]));
+        assert!(report.get("assets_failed_no_id_omitted").is_none());
+        for n in 0..40 {
+            fail(&mut log, &format!(r#"Image "rbxasset://textures/{n}.png" failed to load in "Hud": Request failed"#));
+        }
+        let report = told(&log);
+        assert_eq!(report["assets_failed_no_id"].as_array().unwrap().len(), MAX_UNNAMED);
+        assert_eq!(report["assets_failed_no_id_omitted"], 40 + 5 - MAX_UNNAMED);
+        assert_eq!(report["assets_failed_why"]["request failed"], 43);
+        assert!(told(&PlayLog::new(1, false)).as_object().unwrap().is_empty());
+    }
+
+    #[test]
     fn reason_samples_can_end_while_asset_totals_keep_growing() {
         let mut log = PlayLog::new(1, true);
         for seq in 1u64..=66 {
@@ -4194,7 +4285,7 @@ mod log_tests {
             perf: None, diagnostics: None, visual: None, device: None, ok: true, steps_ok: true,
             steps: vec![], failed: None, skipped: 0, until: None, watched: vec![],
             stopped: "steps done".into(), played: 2.0, real: 0.0, log,
-            gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![],
+            gaps: json!({"total":0,"items":[]}), layout: None, probe: None, layout_gaps: vec![], fault: None,
         };
         let report = run_json(&plan, &mut played, &stage);
         assert_eq!(report["ok"], true);
@@ -4202,9 +4293,11 @@ mod log_tests {
         assert_eq!(report["errors_more"], 1);
         assert_eq!(report["warnings_more"], 2);
         assert!(report["summary"].as_str().unwrap().contains("2 errors"));
-        for key in ["log_incomplete", "problems", "output", "perf", "visual"] {
+        for key in ["log_incomplete", "problems", "output", "perf", "visual", FAULT] {
             assert!(report.get(key).is_none());
         }
+        played.fault = Some(GRAPHICS_FAULT);
+        assert_eq!(run_json(&plan, &mut played, &stage)[FAULT], GRAPHICS_FAULT);
     }
 }
 
@@ -4360,6 +4453,17 @@ mod perf_tests {
         assert_eq!(complete["steps"][1]["ok"], true);
         assert_eq!(complete["perf"]["frames"], 96);
         assert_eq!(complete["probe"]["finished"], true);
+    }
+
+    #[test]
+    fn only_a_broken_engine_or_gpu_puts_the_process_in_doubt() {
+        for stop in [None, Some(Stop::Cap), Some(Stop::Budget), Some(Stop::Log)] {
+            assert_eq!(process_fault(stop.as_ref(), false), None);
+            assert_eq!(process_fault(stop.as_ref(), true), Some(GRAPHICS_FAULT));
+        }
+        for gpu in [false, true] {
+            assert_eq!(process_fault(Some(&Stop::Engine("no answer".into())), gpu), Some(ENGINE_FAULT));
+        }
     }
 
     #[test]

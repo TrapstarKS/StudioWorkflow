@@ -4,6 +4,8 @@ import itertools
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,6 +14,9 @@ import unittest
 from unittest.mock import patch
 
 from studioworkflow import bridge, bridge_recovery, edit_owner, mcp, observer_save, studio, studio_lifecycle
+
+# The fixture answers for these; a test about the exact process puts them back.
+PROCESS_IDENTITY, PROCESS_MATCHES = mcp.process_identity, mcp.process_matches
 
 
 class OwnerTests(unittest.TestCase):
@@ -464,6 +469,309 @@ class OwnerTests(unittest.TestCase):
               patch.object(mcp, "tool_connect", side_effect=AssertionError)):
             result = mcp.tool_studio(self.game, {"action": "close", "place": "main", "reconnect": True})
         self.assertFalse(result["reconnected"])
+
+    def died(self, **fields):
+        """A Team Create observer that ended without a goodbye, as the bridge records it."""
+        self.team()
+        self.held = False
+        (self.ws.state / "tc-main.observer.lock").touch()
+        now = time.time()
+        self.update(heartbeat=now - 300)
+        record = dict(alias="main", place_id=1, pid=42, lifetime_lock=True, mode="edit", exe="studioworkflow-tc.exe",
+                      state="exited", exit_reason="unrecorded", last_error="observer_exited_without_reason",
+                      started=now - 900, updated=now - 290, exit_detected_at=now - 200,
+                      session="tc2a1234-s1", epoch=1, bridge_error="bridge_unreachable")
+        record.update(fields)
+        self.record.write_text(json.dumps({k: v for k, v in record.items() if v is not None}), encoding="utf-8")
+        self.enterContext(patch.object(mcp, "process_matches", PROCESS_MATCHES))
+        return self.enterContext(patch.object(mcp, "process_identity", return_value=None))
+
+    def refused(self, spawn):
+        with self.assertRaises(mcp.ToolError):
+            self.connect(rebuild=False)
+        spawn.assert_not_called()
+
+    def test_connect_follows_an_observer_that_died_once_its_process_is_gone(self):
+        identity = self.died()
+        _, spawn = self.joining()
+        # Alive, unreadable, or perhaps the same process: none of them proves an exit.
+        started = json.loads(self.record.read_text(encoding="utf-8"))["started"]
+        for answer in (("studioworkflow-tc.exe", started - 1), (None, None), ("studioworkflow-tc.exe", None)):
+            identity.return_value = answer
+            with self.subTest(answer=answer):
+                self.refused(spawn)
+        # The PID now belongs to another process, or to none.
+        for answer in (("studioworkflow-tc.exe", started + 60), ("notepad.exe", started + 60), None):
+            identity.return_value = answer
+            with self.subTest(answer=answer):
+                self.assertEqual(edit_owner.read(self.game, "main").state, "recovering")
+                self.assertEqual(edit_owner.read(self.game, "main", for_connect=True).state, "stopped")
+        with self.assertRaises(mcp.ToolError):
+            self.opened()
+        self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+
+    def test_an_observer_that_died_still_refuses_while_its_lock_or_a_studio_has_the_place(self):
+        self.died()
+        studios, spawn = self.joining([77])
+        self.refused(spawn)
+        studios.return_value = []
+        self.held = True
+        self.refused(spawn)
+        self.held = False
+        (self.ws.state / "tc-main.observer.lock").unlink()
+        self.refused(spawn)
+        (self.ws.state / "tc-main.observer.lock").touch()
+        for name in ("tc-main.stop", "supervisor.stop"):
+            (self.ws.state / name).touch()
+            with self.subTest(name=name):
+                self.refused(spawn)
+            (self.ws.state / name).unlink()
+        for record in ({}, {"receipt_via": "studio-mcp"}):
+            with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True, **record}):
+                self.refused(spawn)
+        # Joining saves nothing, and settling a Team Create save can need the inventory of a joined place.
+        with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True, "receipt_via": "team-create"}):
+            self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+
+    def test_an_observer_that_died_must_be_the_indexed_session(self):
+        self.died()
+        _, spawn = self.joining()
+        for change in (dict(epoch=2), dict(epoch=1, session="tc2b1234-s1"), dict(session="tc2a1234-s2"),
+                       dict(session="tc2a1234-s1", mode="Play"), dict(mode="Edit", protocol_version=2),
+                       dict(protocol_version=3, heartbeat=time.time())):
+            self.update(**change)
+            with self.subTest(change=change):
+                self.refused(spawn)
+        self.update(heartbeat=time.time() - 300)
+        self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+
+    def test_an_incomplete_record_of_a_dead_observer_refuses(self):
+        self.died()
+        _, spawn = self.joining()
+        whole = json.loads(self.record.read_text(encoding="utf-8"))
+        for change in (dict(exe=None), dict(updated=None), dict(exit_detected_at=None), dict(mode=None), dict(pid=None),
+                       dict(exit_reason=None), dict(exit_reason="panic"), dict(exit_code=101), dict(started="1"),
+                       dict(exit_detected_at=time.time() + 3600), dict(updated=whole["started"] - 1),
+                       dict(lifetime_lock=None), dict(state="live"), dict(session="tc2a1234-s0")):
+            record = {k: v for k, v in {**whole, **change}.items() if v is not None}
+            self.record.write_text(json.dumps(record), encoding="utf-8")
+            with self.subTest(change=change):
+                self.assertFalse(edit_owner.read(self.game, "main", for_connect=True).vacant)
+        self.record.write_text(json.dumps(whole)[:-9], encoding="utf-8")
+        self.refused(spawn)
+
+    def test_unanswered_work_of_a_dead_observer_refuses(self):
+        self.died()
+        _, spawn = self.joining()
+        with self.ws.connect() as db:
+            columns = [row["name"] for row in db.execute("PRAGMA table_info(operations)") if row["notnull"]]
+            values = dict.fromkeys(columns, "") | dict(id="job", place="main", created=time.time())
+            for state, observed in (("queued", 0), ("delivered", 0), ("uncertain", 0), ("applied", 0)):
+                row = values | dict(state=state, observed=observed)
+                db.execute(f"INSERT OR REPLACE INTO operations({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                           tuple(row.values()))
+                db.commit()
+                with self.subTest(state=state):
+                    self.refused(spawn)
+            db.execute("UPDATE operations SET state='applied',observed=1")
+            db.execute("""INSERT INTO package_exports(id,place,package_id,state,created)
+                          VALUES('export','main','7','delivered',?)""", (time.time(),))
+            db.commit()
+            self.refused(spawn)
+            db.execute("DELETE FROM package_exports")
+            db.execute("""INSERT INTO studio_recovery(place,session,client_pid,client_started,expires)
+                          VALUES('main','plugin-a',17,10,?)""", (time.time() + 60,))
+            db.commit()
+            self.refused(spawn)
+            db.execute("UPDATE studio_recovery SET expires=?", (time.time() - 1,))
+        self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+
+    def test_a_killed_process_frees_the_place_and_the_bridge_takes_the_next_session(self):
+        self.died()
+        _, spawn = self.joining()
+        self.enterContext(patch.object(mcp, "process_identity", PROCESS_IDENTITY))
+        child = subprocess.Popen([sys.executable, "-c", "print(flush=True); input()"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.stdin.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        child.stdout.readline()  # Python of a macOS framework starts as one program and goes on as another.
+        exe, created = PROCESS_IDENTITY(child.pid)
+        session = f"tc{child.pid:x}1234-s1"
+        self.update(session=session, heartbeat=created, last_snapshot=created)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        for key in ("exit_reason", "last_error", "exit_detected_at"):
+            del record[key]
+        self.record.write_text(json.dumps(record | dict(
+            state="live", pid=child.pid, exe=exe, session=session, started=created, updated=created)), encoding="utf-8")
+        bridge._record_unexpected_exit(self.ws.state, "main", 1)
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["state"], "live")
+        self.assertNotEqual(edit_owner.read(self.game, "main", for_connect=True).state, "stopped")
+        child.kill()
+        child.wait()
+        bridge._record_unexpected_exit(self.ws.state, "main", 1)
+        self.assertEqual(json.loads(self.record.read_text(encoding="utf-8"))["exit_reason"], "unrecorded")
+        self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+        self.update(heartbeat=time.time() - 300)
+        self.snapshot("tc2c1234-s1")
+        with self.ws.connect() as db:
+            self.assertTrue(self.ws._retired(db, "main", session))
+            self.assertEqual(db.execute("SELECT session FROM sessions WHERE place='main'").fetchone()[0], "tc2c1234-s1")
+
+    def lacks(self, code, tool="connect"):
+        """The refusal names this proof, offers one step and speaks of Play only in Play."""
+        with self.assertRaises(mcp.ToolError) as raised:
+            self.connect(rebuild=False) if tool == "connect" else self.opened()
+        text = str(raised.exception)
+        self.assertIn(f"[{code}]", text)
+        self.assertEqual(raised.exception.details, {"code": code, "action": edit_owner.REASONS[code][1]})
+        self.assertEqual(text.count("Next: "), 1)
+        self.assertEqual("Play" in text, code == "play")
+
+    def test_every_refusal_of_a_dead_observer_names_the_proof_it_lacks(self):
+        identity = self.died()
+        studios, spawn = self.joining()
+        lock = self.ws.state / "tc-main.observer.lock"
+        whole = json.loads(self.record.read_text(encoding="utf-8"))
+        identity.return_value = (whole["exe"], whole["started"] - 1)
+        self.lacks("observer_process_running")
+        identity.return_value = None
+        lock.unlink()
+        self.lacks("observer_lock_missing")
+        lock.touch()
+        for name, code in (("tc-main.stop", "observer_stopping"), ("supervisor.stop", "bridge_stopping")):
+            (self.ws.state / name).touch()
+            self.lacks(code)
+            (self.ws.state / name).unlink()
+        self.held = True
+        self.lacks("observer_lock_held")
+        self.held = False
+        for change, code in ((dict(exit_reason="panic"), "observer_exit_unproven"),
+                             (dict(updated=None), "observer_record_invalid"),
+                             (dict(epoch=2), "session_mismatch"), (dict(lifetime_lock=None), "observer_record_invalid")):
+            self.record.write_text(json.dumps({**whole, **change}), encoding="utf-8")
+            with self.subTest(change=change):
+                self.lacks(code)
+        self.record.write_text(json.dumps(whole), encoding="utf-8")
+        with self.ws.connect() as db:
+            columns = [row["name"] for row in db.execute("PRAGMA table_info(operations)") if row["notnull"]]
+            row = dict.fromkeys(columns, "") | dict(id="job", place="main", created=time.time(), state="delivered", observed=0)
+            db.execute(f"INSERT INTO operations({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+            db.commit()
+            self.lacks("pending_operation")
+            db.execute("DELETE FROM operations")
+            db.execute("""INSERT INTO studio_recovery(place,session,client_pid,client_started,expires)
+                          VALUES('main','plugin-a',17,10,?)""", (time.time() + 60,))
+            db.commit()
+            self.lacks("handoff_pending")
+            db.execute("DELETE FROM studio_recovery")
+        with patch.object(studio_lifecycle, "status", return_value={"unconfirmed_receipt": True}):
+            self.lacks("receipt_unconfirmed")
+        studios.return_value = [77]
+        self.lacks("studio_may_have_place")
+        studios.side_effect = OSError("denied")
+        self.lacks("studio_unverified")
+        spawn.assert_not_called()
+
+    def test_every_refusal_of_a_studio_session_names_what_happened_to_it(self):
+        self.snapshot()
+        _, spawn = self.joining()
+        for change, code in ((dict(mode="Play"), "play"), (dict(mode="Edit", complete=0), "inventory_incomplete"),
+                             (dict(complete=1, plugin_transport_error="transport_failed"), "plugin_transport_error"),
+                             (dict(plugin_transport_error=None, heartbeat=time.time() - 3600), "studio_silent"),
+                             (dict(heartbeat=0, unloaded=1, complete=0), "studio_exit_unproven")):
+            self.update(**change)
+            for tool in ("connect", "open"):
+                with self.subTest(change=change, tool=tool):
+                    self.lacks(code, tool)
+        self.update(session="", unloaded=0)
+        self.lacks("session_invalid")
+        spawn.assert_not_called()
+
+    def test_a_join_over_an_older_session_is_named_as_a_join(self):
+        self.held = True
+        joining = dict(self.team(), state="joining", session="tc2a9999-s0", epoch=0)
+        self.record.write_text(json.dumps(joining), encoding="utf-8")
+        for observer in (None, joining):
+            with self.subTest(observer=observer):
+                view = edit_owner.read(self.game, "main", observer=observer)
+                self.assertEqual((view.state, view.why), ("recovering", "observer_joining"))
+        self.update(session="plugin-a")
+        self.assertEqual(edit_owner.read(self.game, "main", observer=joining).why, "observer_joining")
+        self.assertEqual(edit_owner.read(self.game, "main", observer=dict(joining, state="live")).why, "observer_running")
+
+    def test_a_lost_or_damaged_observer_record_is_not_a_question_of_permissions(self):
+        self.team()
+        self.record.write_text("{", encoding="utf-8")
+        damaged = edit_owner.read(self.game, "main")
+        self.record.unlink()
+        for view in (damaged, edit_owner.read(self.game, "main")):
+            self.assertEqual((view.state, view.source, view.identity, view.why),
+                             ("unverified", "none", (), "observer_record_invalid"))
+
+    def test_an_unreadable_index_is_named_with_its_error(self):
+        for error, code, detail in ((sqlite3.OperationalError("database is locked"), "index_busy", "OperationalError"),
+                                    (PermissionError("secret path"), "state_unreadable", "PermissionError"),
+                                    (ValueError("observer_lock_invalid"), "observer_lock_invalid", "")):
+            with self.subTest(code=code), patch.object(edit_owner, "_session", side_effect=error):
+                view = edit_owner.read(self.game, "main")
+                self.assertEqual((view.state, view.why, view.detail), ("unverified", code, detail))
+                self.assertNotIn("secret", str(edit_owner.refusal(view)))
+
+    def test_the_missing_proof_is_no_part_of_the_owner(self):
+        view = edit_owner.View("recovering", edit_owner.OBSERVER, ("tc", 1), why="observer_exited")
+        self.assertEqual(view, edit_owner.View("recovering", edit_owner.OBSERVER, ("tc", 1), why="session_mismatch"))
+        self.assertNotIn("why", view.public())
+        for code, (reason, step) in edit_owner.REASONS.items():
+            with self.subTest(code=code):
+                self.assertEqual("Play" in reason + step, code == "play")
+        for state in ("play", "offline", "refreshing", "ready", "idle", "closed", "stopped", "recovering", "unverified"):
+            self.assertIn(edit_owner.View(state).lacks()["code"], edit_owner.REASONS)
+
+    def test_status_and_health_show_the_reason_that_connect_would_give(self):
+        identity = self.died()
+        _, spawn = self.joining()
+        alive = json.loads(self.record.read_text(encoding="utf-8"))
+        ready = {"code": {"fingerprint": "other"}, "status": {"main": {"state": "offline"}}}
+        with (patch.object(self.game, "bridge_health", return_value=ready),
+              patch.object(self.game, "version_warnings", return_value=[]),
+              patch("studioworkflow.studio.studio_mcp_command", return_value=None)):
+            for answer, code in (((alive["exe"], alive["started"] - 1), "observer_process_running"), (None, "observer_exited")):
+                identity.return_value = answer
+                health = mcp.call_tool(self.game, "status", {"mode": "health"})["places"]["main"]
+                full = mcp.call_tool(self.game, "status", {})["places"]["main"]
+                with self.subTest(code=code):
+                    self.assertEqual(health["edit_state"], "recovering")
+                    self.assertEqual(health["edit_refusal"]["code"], code)
+                    self.assertEqual(full["edit_refusal"], health["edit_refusal"])
+                    self.assertEqual(full["next"], health["edit_refusal"]["next"])
+                    self.assertNotIn("Play", json.dumps(health))
+                if answer:
+                    self.lacks(code)
+        self.connect(rebuild=False, timeout=0)
+        spawn.assert_called_once()
+
+    def test_writes_and_cli_commands_name_the_missing_proof_too(self):
+        self.team()
+        with (patch.object(mcp, "loopback_opener", side_effect=AssertionError),
+              patch.object(self.game, "key", return_value="fixture")):
+            self.update(epoch=2)
+            with self.assertRaisesRegex(mcp.ToolError, r"\[session_mismatch\].*Nothing was sent"):
+                self.game.live("main", "set")
+            self.update(epoch=1)
+            self.team(mode="read-only")
+            with self.assertRaisesRegex(mcp.ToolError, r"\[observer_read_only\].*Nothing was sent"):
+                self.game.live("main", "set")
+        closed = studio.close_place(self.ws, "main")
+        self.assertEqual((closed["state"], closed["code"]), ("still_open", "observer_owns_edit"))
+        with self.assertRaisesRegex(ValueError, r"\[observer_read_only\]"):
+            self.game.cli("apply", "--place", "main", "--path", "A.luau")
 
     def test_changed_session_or_epoch_blocks_instance_write_before_dispatch(self):
         self.team()

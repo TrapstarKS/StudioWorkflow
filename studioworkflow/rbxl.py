@@ -17,7 +17,7 @@ from .binaries import build_hint, cargo_binary, on_path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-ACTIONS = ("tree", "find", "get", "export")
+ACTIONS = ("tree", "find", "scan", "get", "export")
 DEFAULT_CHARS = 2000
 MAX_CHARS = 16_000
 MAX_OFFSET = 2_147_483_647
@@ -125,6 +125,8 @@ def rbxl_query(request: dict) -> dict:
                 raise RuntimeError(f"rbx_query get failed to return JSON (exit {completed.returncode})")
             raise RuntimeError(f"rbx_query failed: {(completed.stderr or completed.stdout).strip()[-500:]}")
     if "error" in result:
+        if action == "scan" and str(result["error"]).startswith("unknown action"):
+            raise RuntimeError("This rbx_query is too old to scan. Update the binary.")
         raise ValueError(result["error"])
     if action == "get":
         properties = result.get("properties")

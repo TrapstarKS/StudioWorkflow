@@ -475,6 +475,10 @@ class StudioProxyTests(WorkspaceTest):
 
         with mock.patch.object(mcp, "run_cli", side_effect=cancelled), mock.patch.object(mcp, "tool_connect") as connect:
             result = mcp.tool_studio(self.game, {"place": "main", "action": "close", "reconnect": True})
+            # A call that was given up is answered at once. The close ends by itself, and is what must not reconnect.
+            mcp.mcp_jobs.drain(30)
+            if result.get("state") == "running":
+                result = mcp.mcp_jobs.wait(self.game.root, "main", result["job_id"], 0, self.calls)["result"]
         self.assertFalse(result["reconnected"])
         self.assertFalse(self.calls.end())
         self.assertIsNone(self.game._studio_tools)

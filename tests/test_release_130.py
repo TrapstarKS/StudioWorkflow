@@ -41,15 +41,15 @@ SDIST_GUIDES = (
     "docs/visual-comparison.md", "docs/performance.md", "docs/measure-play.md", "docs/recording.md",
     "docs/release-1.3.0.md", "docs/release-1.4.0.md", "docs/release-1.5.0.md",
     "docs/release-1.6.0.md", "docs/release-1.6.1.md", "docs/release-1.7.0.md", "docs/release-1.7.1.md", "docs/release-1.7.2.md",
-    "docs/release-1.8.0.md", "docs/release-1.8.1.md", "docs/release-1.8.2.md",
+    "docs/release-1.8.0.md", "docs/release-1.8.1.md", "docs/release-1.8.2.md", "docs/release-1.8.3.md",
 )
 SDIST_SOURCES = (
     *PACKAGE_SOURCES, *SDIST_GUIDES, "README.md", "LICENSE", "MANIFEST.in", "pyproject.toml",
     "setup.ps1", "setup.sh", "tests/measure_play.py", "tests/prepare_prebuilt.py", "tests/run.py", "tests/impact.py",
-    "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
+    "tests/turn.py", "tests/observer_lifecycle.luau", "tests/operation_chunks.luau",
     "tests/fixtures/api_parity/compare.py", "tests/fixtures/replication/scenarios.py",
     "tc/Cargo.toml", "tc/Cargo.lock", "tools/Cargo.toml", "tools/Cargo.lock",
-    "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs",
+    "tools/src/bin/luau_check.rs", "tools/src/bin/rbx_query.rs", "tools/src/attributes.rs", "tools/src/scan.rs",
     "tc/src/api.rs", "tc/src/main.rs", "tc/src/protocol.rs", "tc/src/bin/play_test.rs",
     "tc/src/save.rs", "tc/src/save_tests.rs", "tc/src/tests.rs", "tc/src/replication/bridge.luau",
     "tests/test_binaries_140.py", "tests/test_edit_owner.py", "tests/test_mcp.py",

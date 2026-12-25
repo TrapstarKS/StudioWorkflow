@@ -138,6 +138,22 @@ fn health_rejects_offline_play_wrong_inventory_conflicts_and_pending_edits() {
 }
 
 #[test]
+fn a_late_answer_is_told_from_a_wrong_one() {
+    let mut told = json!({"ok":true,"status":{"main":{
+        "place":"main", "state":"ready", "observer_version":crate::OBSERVER_VERSION,
+        "protocol_version":3, "scripts":10, "last_full_snapshot":1, "heartbeat_age_seconds":0.1,
+        "restart_required":false, "outbound_paused":false, "sync_pending":0, "sync_issues":[]
+    }}});
+    assert_eq!(judge(told.clone(), "main", 10), Health::Ready);
+    told["status"]["main"]["heartbeat_age_seconds"] = json!(1.4);
+    assert_eq!(judge(told.clone(), "main", 10), Health::Late);
+    assert_eq!(judge(told.clone(), "main", 9), Health::Wrong);
+    told["status"]["main"]["sync_pending"] = json!(1);
+    assert_eq!(judge(told, "main", 10), Health::Wrong);
+    assert_eq!(judge(Value::Null, "main", 10), Health::Wrong);
+}
+
+#[test]
 fn confirmation_requires_a_new_sent_save_then_a_higher_version() {
     assert!(can_start(&SaveState::Idle, None));
     assert!(can_start(&done(Some(42)), Some(42)));
@@ -293,6 +309,33 @@ fn timeout_quarantines_late_receipts_for_the_connection() {
 }
 
 #[test]
+fn a_settled_save_frees_the_connection_only_when_nothing_can_still_answer() {
+    let mut saves = Saves::default();
+    let rx = enqueue(&mut saves, 1);
+    saves.pending.as_mut().unwrap().attempt = Some(attempt());
+    let mut state = pending(Instant::now());
+    assert_eq!(saves.settle(&mut state), Outcome::Blocked("save_state_busy"));
+    saves.interrupt("timeout");
+    assert_eq!(rx.try_recv().unwrap().1["state"], "unconfirmed");
+    assert_eq!(saves.settle(&mut state), Outcome::Blocked("save_state_busy"));
+    assert_eq!(enqueue(&mut saves, 2).try_recv().unwrap().1["code"], "prior_save_uncertain");
+    // The late receipt sets the floor: the same version can never confirm the next save.
+    state = done(Some(43));
+    assert_eq!(saves.settle(&mut state), Outcome::Settled);
+    assert!(matches!(state, SaveState::Idle));
+    assert_eq!(saves.previous, Some(43));
+    assert!(enqueue(&mut saves, 3).try_recv().is_err());
+    for mut state in [SaveState::Idle, SaveState::Failed("opaque".into()), done(None)] {
+        let mut saves = Saves::default();
+        saves.uncertain = true;
+        saves.previous = Some(43);
+        assert_eq!(saves.settle(&mut state), Outcome::Settled);
+        assert!(can_start(&state, saves.previous));
+        assert_eq!(saves.previous, Some(43));
+    }
+}
+
+#[test]
 fn explicit_foreign_owner_or_play_never_completes_a_save() {
     let bound = json!({"place_id":20, "session":"tc12-s1", "epoch":0, "mode":"Edit"});
     assert!(same_owner(&bound, 20, "tc12-s1", 0));
@@ -300,7 +343,7 @@ fn explicit_foreign_owner_or_play_never_completes_a_save() {
     for (key, value) in [
         ("place_id", json!(21)), ("session", json!("tc12-s2")), ("session", json!("plugin")),
         ("epoch", json!(1)), ("epoch", json!(false)), ("mode", json!("Play")),
-        ("plugin_version", json!("1.8.2")),
+        ("plugin_version", json!("1.8.3")),
     ] {
         let mut changed = bound.clone();
         changed[key] = value;

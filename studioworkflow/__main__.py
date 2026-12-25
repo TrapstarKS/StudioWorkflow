@@ -25,7 +25,7 @@ def rbxl_command(args):
     request = {"file": str(args.file.resolve()), "action": args.action, "path": args.path, "name": args.name,
                "class": args.class_name, "under": args.under, "depth": args.depth, "limit": args.limit,
                "properties": args.property, "out": str(args.out.resolve()) if args.out else None}
-    for name in ("offset", "max_chars", "decode_attributes"):
+    for name in ("offset", "max_chars", "decode_attributes", "pattern", "group_by", "context"):
         if getattr(args, name, None) is not None:
             request[name] = getattr(args, name)
     return rbxl_query(request)
@@ -50,7 +50,8 @@ def play_command(args):
     from types import SimpleNamespace
     from . import mcp, play_assets, playtest
 
-    if not args.file and args.source != "saved":
+    live = args.source == "live" and args.command == "play-test"
+    if not args.file and args.source != "saved" and not live:
         raise ValueError(f"{args.command} requires a local --file or --source saved")
     options = {key: value for key in ("file", "source", "place", "asset_auth", "asset_account", "user", "seconds",
                                       "asset_limit", "reset_failed_assets", "from_run", "asset_rest", "asset_scope",
@@ -166,7 +167,7 @@ def busy_details(error):
     return {}
 
 
-def saved_status(root, place):
+def saved_status(root, place, timeout=None):
     from .bridge import WorkspaceUnavailable, index_busy
     from .studio import save_status
 
@@ -177,7 +178,7 @@ def saved_status(root, place):
             workspace = Workspace(root, read_only=True)
             if place not in workspace.config["places"]:
                 raise unknown_place(place, workspace.config["places"])
-            return save_status(workspace, place)
+            return save_status(workspace, place, **({"timeout": timeout} if timeout else {}))
         except WorkspaceUnavailable as error:
             # The original first-use initialization is a write. Never retry it.
             if attempt or workspace is not None or busy_details(error):
@@ -227,13 +228,19 @@ def parser():
                         help="game workspace or projects catalog directory (default: current directory); "
                              "also accepted after the command")
     commands = result.add_subparsers(dest="command", required=True)
-    play = commands.add_parser("play-test", help="run a headless Play on a local or saved copy", allow_abbrev=False)
+    play = commands.add_parser("play-test", help="run a headless Play on a local, saved or exported live copy",
+                               allow_abbrev=False)
     seed = commands.add_parser("seed-assets", aliases=["seed_assets"], allow_abbrev=False,
                                help="prepare authorized assets without running scripts")
     for target in (play, seed):
         source = target.add_mutually_exclusive_group(required=True)
         source.add_argument("--file", help="local place file, relative to --root or absolute")
-        source.add_argument("--source", choices=("saved",), help="use the saved version from Open Cloud")
+        if target is play:
+            source.add_argument("--source", choices=("saved", "live"),
+                                help="saved plays the version from Open Cloud, live a copy that the connected Team "
+                                     "Create observer exports")
+        else:
+            source.add_argument("--source", choices=("saved",), help="use the saved version from Open Cloud")
         target.add_argument("--place", help="configured place alias")
         target.add_argument("--asset-auth", choices=("studio",), help="use Studio permission for assets only")
         target.add_argument("--asset-account", choices=("studio",), help="alias of --asset-auth")
@@ -378,16 +385,23 @@ def parser():
     syntax.add_argument("--place", help=PLACE_HELP)
     syntax.add_argument("--path", action="append", help="only this file (relative to studio/<place>/Files); repeatable")
     syntax.add_argument("--limit", type=int, default=50)
-    rbxl = commands.add_parser("rbxl", help="inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: tree, find, get, export")
+    rbxl = commands.add_parser("rbxl", help="inspect a .rbxl/.rbxm/.rbxlx/.rbxmx file offline: "
+                                            "tree, find, scan, get, export")
     rbxl.add_argument("--file", required=True, type=Path)
-    rbxl.add_argument("--action", choices=("tree", "find", "get", "export"), default="tree")
+    rbxl.add_argument("--action", choices=("tree", "find", "scan", "get", "export"), default="tree")
     rbxl.add_argument("--path", help="dotted instance path from the file's top-level instances, e.g. Workspace.Map")
-    rbxl.add_argument("--name", help="find: case-insensitive substring of the instance name")
-    rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName")
-    rbxl.add_argument("--under", help="find: only below this dotted path")
+    rbxl.add_argument("--name", help="find, scan: case-insensitive substring of the instance name")
+    rbxl.add_argument("--class", dest="class_name", help="find: exact ClassName; scan: the class and its subclasses")
+    rbxl.add_argument("--under", help="find, scan: only below this dotted path")
     rbxl.add_argument("--depth", type=int, help="tree: levels below path (default 2)")
-    rbxl.add_argument("--limit", type=int, help="tree: max nodes (default 200); find: max matches (default 100)")
-    rbxl.add_argument("--property", action="append", help="get: repeat to select properties. Select Source explicitly")
+    rbxl.add_argument("--limit", type=int, help="tree: max nodes (default 200); find: max matches (default 100); "
+                                                     "scan: max rows (default 50)")
+    rbxl.add_argument("--property", action="append",
+                      help="get, scan: repeat to select properties. Select Source explicitly")
+    rbxl.add_argument("--pattern", help="scan: regular expression a value must match")
+    rbxl.add_argument("--group-by", choices=("value", "match", "class", "property", "parent"),
+                      help="scan: counts in place of instances")
+    rbxl.add_argument("--context", type=int, help="scan: characters around a match in a long text (default 60)")
     rbxl.add_argument("--offset", type=int, help="get: Unicode character offset from 0 to 2147483647 (default 0)")
     rbxl.add_argument("--max-chars", type=int, help="get: 1 to 16000 characters per text value (default 2000)")
     rbxl.add_argument("--decode-attributes", action="store_true", default=None, help="get: request typed attributes")
@@ -460,6 +474,14 @@ def parser():
     studio_save.add_argument("--notes", help="request a version history title through save_place")
     progress_option(studio_save)
     readiness_option(studio_save)
+    studio_resolve = commands.add_parser(
+        "studio-resolve-save", help="settle a Team Create save whose receipt was lost, by reading the saved version",
+        description=("Read the saved versions with the Studio account that joins the place. The save is settled as saved "
+                     "when a version made after the request holds every script of the place, as it was then or as it is "
+                     "now, and as not saved when the newest version is from before the request, which allows one new "
+                     "save. Without that proof the block stays. Never saves, publishes or closes."))
+    studio_resolve.add_argument("--place", required=True)
+    progress_option(studio_resolve)
     studio_saved = commands.add_parser(
         "studio-saved", help="check save timing or inspect one version with --path and/or --targets",
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
@@ -474,6 +496,7 @@ def parser():
                                    'Bool, String, Int32 or Float64 (safe integer expected).')
     studio_saved.add_argument("--version", type=int, help="saved version for --path or --targets (default latest)")
     studio_saved.add_argument("--sha256", help="expected SHA-256 for one --path in place of the local snapshot")
+    studio_saved.add_argument("--timeout", type=float, help=argparse.SUPPRESS)  # play_test, with a saved copy to play
     fonts = commands.add_parser("studio-fonts", help="on Linux, download the fonts and the default sky of Roblox Studio from "
                                                      "Roblox for pictures (dry run without --confirm)")
     fonts.add_argument("--confirm", action="store_true")
@@ -738,7 +761,7 @@ def execute(args):
                     raise ValueError("Use one --targets JSON array of up to 64 KiB without duplicate keys") from None
             return saved_content.verify(args.root, args.place, args.path, version=args.version, sha256=args.sha256,
                                         targets=targets)
-        return saved_status(args.root, args.place)
+        return saved_status(args.root, args.place, args.timeout)
     if args.command in ONE_PLACE and not args.place:
         args.place = only_place(args.root)
     read_only = args.command in ("key-check", "status", "wait-ready", "search", "read", "changes", "history", "verify", "syntax", "console", "operation", "export-version", "packages", "payload-diff", "publish-history")
@@ -772,10 +795,10 @@ def workspace_command(args, resources, read_only, waiting):
             try:
                 observer = game.observer_status(target)
             except mcp.ToolError:
-                raise ValueError(edit_owner.WAIT) from None
+                raise edit_owner.refusal(None, code="observer_record_invalid") from None
             owner = edit_owner.read(workspace, target, observer=observer)
             if not owner.ready or game.config != workspace.config:
-                raise ValueError(edit_owner.WAIT)
+                raise edit_owner.refusal(owner, code="workspace_changed")
             return {**ready, **owner.public(port=observer_save.observer_port(observer, game.config.get("port")))}
         if not read_only:
             resources.close()
@@ -849,6 +872,9 @@ def workspace_command(args, resources, read_only, waiting):
         from .studio import save_place
         return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args),
                           calls=getattr(args, "operation_calls", None))
+    if args.command == "studio-resolve-save":
+        from .studio import resolve_save
+        return resolve_save(workspace, args.place, progress=progress_callback(args))
     if args.command == "key-check":
         from .studio import key_check
         from .mcp_health import key_result
@@ -896,7 +922,7 @@ def workspace_command(args, resources, read_only, waiting):
         if not owner.ready and not args.force and owner.state != "unverified":
             return workspace.defer_apply(args.place, args.path)
         if not owner.ready or owner.read_only:
-            raise ValueError(edit_owner.WAIT)
+            raise edit_owner.refusal(owner)
         result = workspace.queue_apply(args.place, args.path, force=args.force)
         if result["state"] in ("queued", "delivered", "applied") and result.get("id") is not None:
             try:
@@ -939,7 +965,7 @@ def main(argv=None):
                 # A Windows console code page cannot show every character, such as the claude CLI's check marks.
                 text = json.dumps(result, indent=2)
             print(text)
-        if args.command in ("change", "call", "studio-save") and isinstance(result, dict) and result.get("ok") is False:
+        if args.command in ("change", "call", "studio-save", "studio-resolve-save") and isinstance(result, dict) and result.get("ok") is False:
             return 1
         if args.command == "studio-save" and result.get("state") not in ("saved", "nothing_new"):
             return 1
@@ -971,6 +997,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except Exception as error:
+        if args.command == "serve":
+            from .bridge import report_failure
+            report_failure("serve", error)
         details = {**(getattr(error, "details", None) or {}), **busy_details(error)}
         if details.get("reason") == "database_locked":
             details.setdefault("hint", "Check status, changes and pending operations before repeating a write.")

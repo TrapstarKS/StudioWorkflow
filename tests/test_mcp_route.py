@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 import urllib.error
 
-from studioworkflow import edit_owner, mcp, mcp_route, rbxl
+from studioworkflow import edit_owner, mcp, mcp_route, rbxl, studio_lifecycle
 
 
 CLOSED = edit_owner.View("closed")
@@ -371,9 +371,9 @@ class WriteRouteTests(RouteCase):
     def test_nothing_leaves_without_an_editor_or_while_one_is_changing(self):
         cases = ((CLOSED, False, "No editor has this place open"),
                  (edit_owner.View("play", edit_owner.PLUGIN), True, "Studio is in Play"),
-                 (edit_owner.View("recovering"), True, "Wait for a complete Edit snapshot"),
-                 (edit_owner.View("unverified"), True, "Wait for a complete Edit snapshot"),
-                 (edit_owner.View("ready", edit_owner.OBSERVER), True, "Wait for a complete Edit snapshot"))
+                 (edit_owner.View("recovering", why="observer_lock_held"), True, "still holds the lock"),
+                 (edit_owner.View("unverified"), True, "state cannot be read"),
+                 (edit_owner.View("ready", edit_owner.OBSERVER), True, "owner of this place changed"))
         for view, running, text in cases:
             with self.subTest(view=view):
                 self.owner.return_value, self.running.return_value = view, running
@@ -381,6 +381,20 @@ class WriteRouteTests(RouteCase):
                     self.call("set_properties", **self.EDIT)
         self.assertEqual(self.game.window.sent, [])
         self.assertFalse(self.recorded())
+
+    def test_no_edit_reaches_a_window_that_is_closing(self):
+        luau = {"tool": "execute_luau", "arguments": {"studio_id": "window", "code": "return 1"}}
+        with studio_lifecycle.operation(self.game, "main", "close"):
+            for tool, arguments in (("set_properties", self.EDIT), ("studio_call", luau),
+                                    ("live_luau", {"code": "return 1", "confirm": True})):
+                with self.subTest(tool=tool), self.assertRaisesRegex(mcp.ToolError, "is closing.*Nothing was sent") as refused:
+                    self.call(tool, **arguments)
+                self.assertEqual(refused.exception.details["code"], "studio_busy")
+            self.assertEqual(self.game.window.sent, [])
+            self.assertFalse(self.recorded())
+            self.assertEqual(self.call("explorer")["source"], "studio")
+        with studio_lifecycle.operation(self.game, "main", "open"):
+            self.call("studio_call", **luau)
 
     def test_no_edit_leaves_during_a_play_that_only_studio_knows_about(self):
         self.game.window.playing = True

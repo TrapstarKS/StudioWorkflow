@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
+import turn
 from studioworkflow import binaries
 
 
@@ -53,10 +54,17 @@ def stage(label):
         print(f"{label} elapsed {monotonic() - start:.2f}s", flush=True)
 
 
+# sccache puts every CARGO_* variable in the key of each Rust object. These change none, so a shell that sets one more
+# would compile the whole engine again. The network ones may be needed to fetch it, and go in the command.
+NETWORK = {"CARGO_NET_GIT_FETCH_WITH_CLI": "net.git-fetch-with-cli", "CARGO_NET_OFFLINE": "net.offline"}
+
+
 def cargo_build(cargo, options, env, folder, log=None):
     """Cargo's messages. One command builds everything a profile needs: an antivirus may delete a build script that
     just ran, and the next command would then compile again all that depends on it."""
-    command = [cargo, "build", *map(str, options), "--message-format=json-render-diagnostics"]
+    settings = [part for name, key in NETWORK.items() if env.get(name) for part in ("--config", f"{key}={env[name]}")]
+    env = {name: value for name, value in env.items() if name not in NETWORK and not name.startswith("CARGO_TERM_")}
+    command = [cargo, "build", *settings, *map(str, options), "--message-format=json-render-diagnostics"]
     if log:
         log.write("> " + subprocess.list2cmdline(map(str, command)) + "\n")
         log.flush()
@@ -226,7 +234,7 @@ def cycle(scope, rust_tests, config=None):
     for crate in ("tools", "core", "tc"):
         names = [name for name in SCOPES[scope] if binaries.CRATES[name] == crate]
         if names:
-            with committed(ROOT / crate / "Cargo.lock"):
+            with turn.hold(), committed(ROOT / crate / "Cargo.lock"):
                 overrides.update(build(crate, names, env, rust_tests, config if crate == "tc" else None))
     suites = ["test_protocol_integration", *(suite for name in SCOPES[scope] for suite in SUITES[name])]
     env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
@@ -240,6 +248,7 @@ def main(argv=None):
     parser.add_argument("--rust-tests", action="store_true", help="also test the selected Rust binaries")
     parser.add_argument("--engine-config", type=Path, help="Cargo configuration outside the checkout that builds tc/ "
                         "with a local engine and sets resolver.lockfile-path")
+    parser.add_argument("--now", action=turn.Now)
     args = parser.parse_args(argv)
     if args.scope == "python" and args.rust_tests:
         parser.error("--rust-tests requires a native scope")
@@ -263,7 +272,7 @@ def main(argv=None):
         print(f"Edit cycle failed ({error})", file=sys.stderr)
         return 1
     finally:
-        elapsed = monotonic() - start
+        elapsed = monotonic() - start - turn.waited
         budget = "exceeded 600s" if elapsed > 600 else "within 600s"
         print(f"Partial development run ({args.scope}) {status}, total {elapsed:.2f}s, {budget}. "
               "Never qualifies a release or performance baseline.", flush=True)
@@ -272,4 +281,5 @@ def main(argv=None):
 if __name__ == "__main__":
     for output in (sys.stdout, sys.stderr):
         output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
+    turn.lower_priority()
     sys.exit(main())

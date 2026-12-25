@@ -51,6 +51,7 @@ The index keeps the size, time and SHA-256 of each file the bridge read. A searc
 | `rbxl --file FILE [--action tree\|find\|get\|export]` | Inspect a `.rbxl`, `.rbxm`, `.rbxlx` or `.rbxmx` file offline. See [text pages and typed attributes](mcp.md#read-long-text-and-attributes) for `get`. Needs `rbx_query` from `tools/`. |
 | `checkout --place lobby --path PATH` | Hold the base before reading and editing. |
 | `apply --place lobby --path PATH [--wait [SECONDS]]` | Queue one compare-and-swap update and wait for matching source observation. The default is 20 seconds, a bare flag gives 60 seconds and zero returns immediately. |
+| `call apply --json '{"place":"lobby","create":true,"paths":[PATH]}'` | [Create the scripts](#create-scripts-from-new-files) that exist only as files. |
 | `apply --places lobby,arena --path PATH` | Deliver the first alias's local source to each listed place. Open offline places as needed and report each confirmed hash or failure. |
 | `operation ID` | Inspect the actual delivery outcome. |
 | `rebase --place lobby --path PATH` | Prepare a three-way merge; a clean result stays held for review. |
@@ -148,6 +149,29 @@ Read `phase`, `delivery`, `sync`, `save` and any `rollback`. Local writing, deli
 
 On `unknown`, `write_unconfirmed`, a missing reply or a partial rollback, preserve the files and inspect [operation history](#investigate-an-uncertain-write), `changes`, named-path `wait_synced` and [saved hashes](#verify-a-saved-script). Never replay the batch on a timeout. There is no remote rollback.
 
+### Create scripts from new files
+
+Saving a file never creates a script. After the user asked for the new scripts in the place, one call creates them from the files:
+
+```text
+apply(place="lobby", create=true, paths=["ReplicatedStorage/Shop.luau", "ReplicatedStorage/Shop/Items.luau", "ServerScriptService/Main.server.luau"])
+```
+
+From a terminal, `call apply --json '{"place":"lobby","create":true,"paths":["ReplicatedStorage/Shop.luau"]}'` does the same (`--json -` reads the object from the standard input).
+
+- The ending gives the class: `.luau` a ModuleScript, `.local.luau` a LocalScript, `.legacy.luau`, `.server.luau`, `.client.luau` and `.plugin.luau` a Script with that RunContext. A script with children is `Shop.luau` beside the folder `Shop/`. There is no `init.luau`: a file with that name becomes a script named `init`.
+- A call takes 1 to 100 files. Missing folders are created, a script goes before the ones under it, and a module goes before the scripts that require it. Each instance leaves once, through the editor that has the place (the observer or the open Studio).
+- `wait` is the time of the whole call, 45 seconds by default. When it ends, the files that did not leave come back as `refused`. Call again with the same paths: what is already there stays as it is.
+
+| `state` | Meaning |
+| --- | --- |
+| `created` | `confirmed: true` when the bridge observed the script with the exact text of the file. The file has its base from then on, so later saves are sent like any other. `confirmed: false` says why in `reason`. With `delivery: "partial"` the editor kept a part of it from Team Create, `warnings` say what it knows and the rest of the call stopped. |
+| `already_exists` | The place has this script. Nothing was sent. `same_source` compares the text. |
+| `refused` | Nothing was sent for this file, and `reason` says why: a sibling with the same name, a hold, a parent or required module that is missing, a file that cannot be read, or a call that stopped before it. |
+| `unknown` | It left and no valid answer came back, and the place was not seen holding it. The rest of the call stopped. Look for it with `get_instance`. It is never sent again by itself. |
+
+`ok` is true only when every file is in the place with its own text. `folders` lists the folders that were created. A pause refuses the whole call. Nothing is kept for later: with no editor, in Play or during a handoff nothing is sent. Creating never replaces, renames or deletes a script, and a file that is gone deletes nothing. An edit of an existing script that requires a new one waits for it, so call `wait_synced` with every saved path afterwards. Whether a [saved version](#verify-a-saved-script) holds the scripts is a separate question.
+
 ## Diagnose the installation
 
 `doctor` returns `checks` with `name`, `ok` and `detail`. A failing check adds a suggested `fix` with platform quoting. `next` is the first suggestion. Review its target and effects before proceeding. Repeat `doctor` after an authorized repair.
@@ -160,6 +184,14 @@ The service check tells apart:
 | `/health` timed out | The bridge may be activating a large snapshot: retry, then read `serve.log` and run `update`. |
 | The program on the port closed the connection | If it is this workspace's bridge, read `serve.log` and run `update`; otherwise free the port or `init --port PORT`. |
 | HTTP error such as 401, or an invalid answer | Verify the intended workspace, bridge identity and authentication. Preserve other processes. Coordinate any port or configuration change with the owner during maintenance. |
+
+In `serve.log` each error of the bridge is one line of fixed fields, with nothing from its message, which can hold a path or a source:
+
+```json
+{"failure": {"at": "2026-01-02T03:04:05Z", "phase": "maintenance", "file": "bridge.py", "line": 3490, "type": "OperationalError", "code": "SQLITE_BUSY"}}
+```
+
+`at` is UTC. `phase` is `serve` (the bridge did not start, or ended), `maintenance` (the scan that sends saves), `checkpoint` or `request`. `file` and `line` are the last place inside StudioWorkflow, in the version that ran. `code` tells apart errors of one type, such as `SQLITE_BUSY` (another process holds the index) and `SQLITE_IOERR` (the disk), and is a system error number for the others. A `TimeoutExpired` in `checkpoint` is a Git command that took too long. Any other output of the bridge that this log does not recognize appears as `[diagnostic omitted]`. In a terminal, `serve` also prints the message.
 
 `latency` holds `health_round_trip_ms` and each place's `heartbeat_age_seconds`; a reachable service check also has `round_trip_ms`. `warnings` lists slowness that does not fail a check: a `/health` reply over 1 second, or a ready place whose last plugin heartbeat is more than 15 seconds old. Shorter silences are normal while the plugin rescans or backs off; a place goes offline after `heartbeat_timeout_seconds`. On Windows, doctor reads the TCP listener table, so a stopped bridge is reported at once instead of after a connection timeout.
 
@@ -181,7 +213,7 @@ studioworkflow --root "WORKSPACE" verify --place demo --limit 20
 | A window vanished, changed ID or shows `responsive: false` | Preserve the old identity for investigation. Wait for responsiveness, then repeat only the [StudioWorkflow list and state reads](mcp.md#target-a-running-studio). Match the configured place, responsive window, ID, mode and available targets again. A busy window can lack identity information. If the choice remains ambiguous, leave the action pending. |
 | MCP session expired | Preserve pending paths, holds, operation IDs, exact Play IDs and existing reports privately. A connector failure says nothing about the outcome of a submitted write. Use the CLI reads above if available. Ask the session owner to restore that connection when safe. Recheck versions, workspace and inventory. A new server may no longer recognize old job IDs. Never restart a shared server, connect a second proxy or resend a mutation to test recovery. |
 | Local index busy | CLI `index_busy` / `database_locked` suggests `retry_after_seconds` (2 seconds). The MCP server has a 3-second retry budget for selected reads, including `status` and `changes`. Let the writer finish. Check `history` and any returned operation ID before deciding what remains. A write may have reached the queue before the reply failed. Never delete SQLite files or retry a write blindly. |
-| A capture rejects the player or source | Omit `players` entirely, even for one player. Use an optional simulated `user` and an explicit local `file` or authorized `source: "saved"`. Split multiplayer behavior checks from [single-player recording](recording.md#pick-the-input-and-the-player). Never switch the source silently. |
+| A capture rejects the player or source | Omit `players` entirely, even for one player. Use an optional simulated `user` and an explicit local `file`, authorized `source: "saved"` or, with `connect`, `source: "live"`. Split multiplayer behavior checks from [single-player recording](recording.md#pick-the-input-and-the-player). Never switch the source silently. |
 
 Keep the observer, bridge and Studio session intact. A suggested `connect`, `update` or `studio` action `open` can affect other users or deliver pending work. A CLI version identifies only that launcher. Check the loaded connector's tool list and schemas separately. When in doubt, continue on a disposable file outside the mirror.
 
@@ -196,7 +228,7 @@ Use one record per intended path or property. Include the place, session and obs
 | `applied` operation | The bridge recorded an application result. A direct MCP `apply` can return `confirmed: false` while observation is missing. | Read the operation by ID. Leave it unconfirmed until the intended source is observed. Never apply again to check. |
 | Observed operation | Require `observed`, `current_identity_matches` and `source_matches_requested`. Compare both `requested_sha256` and `confirmed_sha256` with the intended bytes. | `historical_confirmed_sha256` can outlive a later change. Recheck the current session, epoch, instance and dependencies. |
 | Current sync | [`wait_synced`](mcp.md#waiting-for-a-save) with explicit `paths` compares stable local text with the observed `Source/` copy for `in_sync`. Check each `sha256` and `inventory_age_seconds` against a fresh, complete Edit inventory. | `applied` refers to an operation. `local_matches_place` reflects the difference list. Verify each expected file still exists. Even equal text cannot establish which write produced it. |
-| Live instance operation | `local_ok` describes the observer's copy. A batch can be `partial` or `unconfirmed` with `server_confirmed: false` and `save_confirmed: false`. | Inspect `delivery.status`, warnings and `not_replicated`. Verify each property independently against authorized remote and saved observations. Do not replay the batch. |
+| Live instance operation | `local_ok` describes the observer's copy. An edit can be `sent` or `partial` with `server_confirmed: false` and `save_confirmed: false`. | Inspect `delivery.status`, warnings and `not_replicated`. Verify each property independently against authorized remote and saved observations. Do not replay the batch. |
 | Save request | A confirmed Team Create receipt (1.6.1) identifies a positive version number. A direct `save_place` receipt describes Studio's response. | Check [the original outcome](studio.md#save-once-in-edit). An accepted task or newer timestamp cannot replace a receipt. Avoid another write even if the reply is lost. |
 | Saved version | Plain `studio-saved` reports `script_edits` and `latest_version`. `safe_to_close` can be true even without an applied operation. | [Interpret the timing evidence](studio.md#interpret-the-windows-autosave-fallback), [verify script content](#verify-a-saved-script) and inspect intended instance properties independently in the same version. Publication is a separate action. |
 
@@ -207,17 +239,19 @@ For CLI `changes` and `verify` or MCP `changes` and `verify_sync` check `invento
 | Change state | What to do |
 | --- | --- |
 | `unknown` | Wait for the first complete inventory. |
-| `local_only` | Check the exact path and whether an instance needs a separate, authorized creation. |
+| `local_only` | Check the exact path. A save never creates a script, so [create it from the file](#create-scripts-from-new-files) when it belongs in the place. |
 | `unbased` | Compare the local and observed versions. Review identity, then [rebase](#resolve-a-conflict) before any delivery. |
 | `modified` | Check the local change, base and any Studio change before delivery. |
 | `place_ahead` or `deleted_in_studio` | Resolve the remote change or deletion deliberately. Preserve local files and history. |
+
+`line_endings_only: true` in an entry means that the file and the place differ only in CRLF against LF. The count of those entries has the same name in CLI `changes`. The files of a place keep the exact text of its scripts. A file without a base that holds the same code as its script with other line endings takes the text of the place, unless a checkout holds it, so later saves of it are sent. One that another program holds open waits for the next inventory and stays `unbased` until then. This is what happens to a CRLF file whose script was just created from a long string of Luau, which always holds LF. The replaced text stays in history. A file that has a base is sent exactly as saved, with its line endings.
 
 ### Deliver linked edits
 
 Hold the affected files **before editing**. By default, automatic sync can keep a consumer `waiting` or `blocked` when it recognizes a static `require` of a module with outstanding local edits. Manual `apply` can also refuse the consumer, even with `force`. A `required_module_pending` or `required_module_blocked` refusal queues nothing for that attempt and does not submit the dependency.
 
 1. Inspect the reported `module` in `changes`, `verify_sync` and history. For a pending operation, wait for confirmation. For a held local edit, keep the hold until review and authorization. Never follow an `apply` hint blindly.
-2. Resolve a missing instance, changed identity, missing base or conflict separately. A new local file alone cannot create the required module. Review any [rebase](#resolve-a-conflict) before delivery.
+2. Resolve a missing instance, changed identity, missing base or conflict separately. A new local file alone cannot create the required module: [create it](#create-scripts-from-new-files) first. Review any [rebase](#resolve-a-conflict) before delivery.
 3. Check the module's identity and observed source in a current Edit inventory. Recheck the consumer and its history before considering a manual delivery. Automatic sync may already have resumed.
 
 The scan recognizes simple paths and some local names. Dynamic references, entirely absent modules, unreadable sources and scripts over 2,000,000 characters can escape detection. Traversal is bounded and one path can go first in a cycle. Each write stands alone. Verify all intended paths even after a successful delivery.

@@ -201,10 +201,10 @@ class Processes(MacCase):
         path = SimpleNamespace(isfile=lambda name: False)
         self.enterContext(patch.object(play_pool, "os", SimpleNamespace(name="posix", path=path)))
         self.enterContext(patch.object(play_pool, "sys", SimpleNamespace(platform="darwin")))
-        for size, large in ((1 << 20, False), (play_pool.MAX_RESIDENT + 1, True)):
+        for size, large in ((1 << 20, None), (play_pool.MAX_RESIDENT, None), (1600 << 20, "memory 1600 MB")):
             self.lib.resident[60] = size
-            self.assertIs(play_pool._large(SimpleNamespace(pid=60)), large)
-        self.assertTrue(play_pool._large(SimpleNamespace(pid=999)))
+            self.assertEqual(play_pool._large(SimpleNamespace(pid=60)), large)
+        self.assertEqual(play_pool._large(SimpleNamespace(pid=999)), "memory unknown")
 
 
 class PlayRepair(unittest.TestCase):

@@ -322,12 +322,15 @@ def claude_plugin(output=None, *, install=False, config_dirs=()):
     """A local Claude Code marketplace with the plugin. The MCP server finds the workspace from the
     directory Claude Code was opened in, so one plugin serves every game."""
     from . import __version__
+    from .mcp_transport import interpreter
     output = Path(output or user_home() / ".studio-workflow" / "claude-marketplace").expanduser().resolve()
     plugin = output / "plugins" / "studioworkflow"
     contents = {**{f"skills/studioworkflow/{name}": text for name, text in _skill_files().items()},
                 "commands/setup.md": (PACKAGE_ROOT / "claude/setup.md").read_text(encoding="utf-8")}
+    python, extra = interpreter()
     # Saved deny rules and hooks name the longer tools, so the short list stays the user's choice.
-    server = {"mcpServers": {"studioworkflow": {"command": sys.executable, "args": ["-m", "studioworkflow.mcp"]}}}
+    server = {"mcpServers": {"studioworkflow": {"command": python, "args": ["-m", "studioworkflow.mcp"],
+                                                **({"env": extra} if extra else {})}}}
     # Claude Code caches plugins by version, so the version includes a digest of the contents.
     digest = hashlib.sha256(json.dumps([contents, server], sort_keys=True).encode("utf-8")).hexdigest()[:10]
     version = f"{__version__}+{digest}"
@@ -391,8 +394,8 @@ def _install_plugin(claude, commands, config_dir=None):
         environment["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser().resolve())
 
     def run(*arguments):
-        done = subprocess.run([claude, *arguments], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", env=environment)
+        done = subprocess.run([claude, *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=environment)
         return {"command": " ".join(arguments), "ok": done.returncode == 0, "output": (done.stdout + done.stderr).strip()}
 
     listing = run("plugin", "marketplace", "list")
@@ -700,6 +703,33 @@ def _launcher_module(workspace, record, text):
     return None
 
 
+def package_version(module):
+    """The version in the copy of this package under `module`, read without importing it, or None."""
+    if module.drive.startswith("\\\\") or module.resolve() != module:
+        return None
+    init = module / "studioworkflow/__init__.py"
+    if not init.is_file() or init.resolve() != init:
+        return None
+    with init.open("rb") as stream:
+        version = re.search(rb"""(?m)^__version__ = ["']([0-9]{1,5}(?:\.[0-9]{1,5}){2})["']\r?$""", stream.read(8192))
+    return version[1].decode("ascii") if version else None
+
+
+def other_copy(workspace):
+    """(version, Python) of the StudioWorkflow that set this workspace up. None when it is this copy, or when it is not
+    there to be used. Only for a message: nothing here runs it."""
+    try:
+        record = _read_record(workspace)
+        _record_matches(record, workspace.root, workspace.config["installation_id"])
+        module, python = Path(record["module_directory"]), Path(record["python_executable"])
+        if not module.is_absolute() or module == PACKAGE_ROOT.parent or not python.is_absolute():
+            return None
+        version = package_version(module)
+        return (version, str(python)) if version and python.is_file() else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return None
+
+
 def startup_status(workspace):
     """Report the actual login target. Never start a process or load code from it."""
     from . import __version__
@@ -724,14 +754,7 @@ def startup_status(workspace):
         if module is None:
             return dict(result, warning="Cannot identify the login launcher. Check its ownership and Python path.")
         result["python_path"] = str(module)
-        if not module.drive.startswith("\\\\") and module.resolve() == module:
-            init = module / "studioworkflow/__init__.py"
-            if init.is_file() and init.resolve() == init:
-                with init.open("rb") as stream:
-                    version = re.search(rb"""(?m)^__version__ = ["']([0-9]{1,5}(?:\.[0-9]{1,5}){2})["']\r?$""",
-                                        stream.read(8192))
-                if version:
-                    result["version"] = version[1].decode("ascii")
+        result["version"] = package_version(module)
         if (path != Path(record["startup"]) or record.get("startup_platform") != sys.platform
                 or hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256")):
             result["warning"] = "The login launcher differs from the installation record"
@@ -788,10 +811,11 @@ def _unloaded(service):
     """Take a service out of launchd. False when it stays there. bootout answers 36, or 3 once the service is gone,
     while the supervisor still closes the bridge."""
     def loaded():
-        return subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+        return subprocess.run(["launchctl", "print", service], stdin=subprocess.DEVNULL,
+                              capture_output=True).returncode == 0
     if not loaded():
         return True
-    answer = subprocess.run(["launchctl", "bootout", service], capture_output=True)
+    answer = subprocess.run(["launchctl", "bootout", service], stdin=subprocess.DEVNULL, capture_output=True)
     deadline = time.monotonic() + (30 if answer.returncode in (0, 3, 36) else 0)
     while loaded():
         if time.monotonic() >= deadline:
