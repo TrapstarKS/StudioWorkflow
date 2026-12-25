@@ -70,7 +70,7 @@ class StudioCallTest(unittest.TestCase):
             sleeps.append(seconds)
             now[0] += seconds
         with mock.patch.object(mcp.time, "monotonic", lambda: now[0]), mock.patch.object(mcp.time, "sleep", sleep):
-            with self.assertRaisesRegex(mcp.ToolError, "No open Studio"):
+            with self.assertRaisesRegex(mcp.ToolError, "No open Studio.* without Studio.*live_luau.*user's approval"):
                 mcp.tool_studio_call(game, {"tool": "execute_luau", "arguments": {"code": "return 1"}})
         self.assertEqual(sleeps[0], 0.25)  # first retry comes early, so a slightly late listing is found fast
         self.assertAlmostEqual(sum(sleeps), 1.5)

@@ -929,8 +929,7 @@ class BusyStudioTests(unittest.TestCase):
         for said in ("not responding", "Nothing was sent and nothing should be opened"):
             self.assertIn(said, hidden)
         self.assertNotIn("action=open", hidden)
-        for said in ("No open Studio has this place", "without Studio", "live_luau", "needs the user's approval"):
-            self.assertIn(said, absent)
+        self.assertEqual(absent, "No open Studio has this place")
 
 
 class PartialRunTests(unittest.TestCase):

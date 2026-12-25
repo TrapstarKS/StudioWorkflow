@@ -4384,6 +4384,13 @@ class StudioBusy(ToolError):
     """A window that may hold this place does not respond right now. Nothing was sent."""
 
 
+class NoStudio(ToolError):
+    """No window of this place. mcp_route goes on to the saved copy, so the advice is for studio_call alone."""
+
+    ADVICE = (". Nothing was sent. explorer, get_instance and find_instances read it without Studio, and live_luau or "
+              "set_properties edit it while the observer has it. studio action=open opens it and needs the user's approval.")
+
+
 class NoPlaceYet(ToolError):
     """A window that names neither its place nor itself, as one that is opening does."""
 
@@ -4528,9 +4535,7 @@ def select_studio(game, proxy, place_ids, selected, name, local, *, settle=1.5):
                 raise StudioBusy("No responsive Studio reports this place, and a Studio window is not responding "
                                  "(responsive: false), which can hide its place ID or list one it is leaving. Nothing "
                                  "was sent and nothing should be opened: wait, then check list_roblox_studios again.")
-            raise ToolError("No open Studio has this place. Nothing was sent. explorer, get_instance and find_instances "
-                            "read it without Studio, and live_luau or set_properties edit it while the observer has it. "
-                            "studio action=open opens it and needs the user's approval.")
+            raise NoStudio("No open Studio has this place")
         pause(delays, deadline)
 
 
@@ -4700,6 +4705,9 @@ def tool_studio_call(game, a):
                     stack.enter_context(studio_operation(game, place, tool))
             with mcp_route.studio_turn(game):
                 return dispatch_studio(game, a, patience=STUDIO_PATIENCE)
+    except NoStudio as error:
+        error.args = (f"{error}{NoStudio.ADVICE}",)
+        raise
     except ValueError as error:
         raise ToolError(str(error)) from error
 
