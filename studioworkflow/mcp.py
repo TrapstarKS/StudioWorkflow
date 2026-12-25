@@ -231,8 +231,8 @@ class Game:
                 raise edit_owner.refusal(latest, ToolError, code="edit_owner_changed", note=mcp_route.NOT_SENT)
         started = time.monotonic()
         try:
-            # The observer answers an edit within 41 s. A read has other sources, so it does not wait that long.
-            with loopback_opener().open(request, timeout=45 if writing or operation == "run" else 15) as response:
+            # The observer answers within 41 s. These reads have other sources, so they do not wait that long.
+            with loopback_opener().open(request, timeout=15 if operation in ("tree", "get", "find") else 45) as response:
                 result = json.loads(response.read())
                 if writing and edit_owner.read(self, place, observer=status) != owner:
                     LIVE_EDITS[(str(self.root), place)] = time.time()
@@ -5698,7 +5698,7 @@ def handle(game, message):
                     return {"content": [{"type": "text", "text": render(value.details)}, value.image]}
                 value = {"note": "Image omitted. Expected one PNG or JPEG up to 512 KiB.", "details": value.details}
             if (isinstance(value, dict) and value.get("ok") is False and
-                    (value.get("code") == mcp_route.UNKNOWN_DETAILS["code"] and "results" in value or
+                    (value.get("code") == mcp_route.UNKNOWN_DETAILS["code"] and ("results" in value or name == "undo") or
                      name == "studio" and value.get("via") == observer_save.VIA or
                      name == "change" and value.get("save_via") == observer_save.VIA)):
                 return {"content": [{"type": "text", "text": render(value)}], "isError": True}

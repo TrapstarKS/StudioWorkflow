@@ -1,5 +1,6 @@
 """Several instances in one call, through a simulated observer, a simulated Studio and a saved copy."""
 
+import io
 import json
 from pathlib import Path
 import shutil
@@ -158,7 +159,9 @@ class ObserverEditTests(ObserverCase):
                  [edit("Workspace.Door", Name="A"), edit("Workspace.Door", Anchored=True)],
                  [edit("Workspace.Map", Parent="ServerStorage"), edit("Workspace.Map.Door", Anchored=True)],
                  [edit("Workspace.Old", Name="New"), edit("game.Workspace.New.Door", Anchored=True)],
-                 [edit("Workspace.A", Name="B"), edit("Workspace.C", Parent="Workspace.A")])
+                 [edit("Workspace.A", Name="B"), edit("Workspace.C", Parent="Workspace.A")],
+                 [edit("Workspace.Kit.A", Name="B"), edit("Workspace.Kit", PrimaryPart="Workspace.Kit.A")],
+                 [edit("Workspace.A", Parent="Lighting"), edit("Workspace.Weld", Part0=["Workspace", "A"])])
         for edits in wrong:
             with self.subTest(edits=edits), self.assertRaisesRegex(mcp.ToolError, "last.*Nothing was sent"):
                 self.call("set_properties", edits=edits)
@@ -176,6 +179,15 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual([fields["parent"] for _, fields in self.asked],
                          ["Workspace", ["Workspace", "Kit~2"], ["Workspace", "Kit~2", "Tree"], "Lighting"])
         self.assertEqual(statuses(answer), ["sent"] * 4)
+
+    def test_a_name_among_the_properties_is_the_name_of_the_new_parent(self):
+        # Both editors apply it after the name. An older Folder or New must not get the child.
+        self.answers["Folder"] = sent("Workspace.New~2")
+        answer = self.call("create_instance", edits=[
+            {"parent": "Workspace", "class": "Folder", "name": "Folder", "properties": {"Name": "New"}},
+            {"parent": "Workspace.New", "class": "Part", "name": "Leaf"}])
+        self.assertEqual(self.asked[1][1]["parent"], ["Workspace", "New~2"])
+        self.assertEqual(statuses(answer), ["sent"] * 2)
 
     def test_children_of_a_parent_that_was_refused_are_not_sent_to_an_older_one(self):
         self.answers["Kit"] = refused("Foldr is not a creatable class")
@@ -228,6 +240,20 @@ class OwnerTests(test_new_scripts.NewScriptCase):
         self.assertEqual(statuses(answer), ["sent", "not_sent", "not_sent"])
         self.assertIn("workspace_changed", answer["stopped"])
         self.assertEqual(len(self.place.creates), 1)
+
+
+    def test_only_the_reads_with_another_source_give_up_early(self):
+        # The export of a large place can take longer than any of them, and Play needs it.
+        waits = {}
+
+        def opened(request, timeout):
+            waits[json.loads(request.data)["op"]] = timeout
+            return io.BytesIO(b"{}")
+        with mock.patch.object(mcp, "loopback_opener") as transport:
+            transport.return_value.open.side_effect = opened
+            for operation in ("tree", "get", "find", "export", "set", "run"):
+                self.game.live("main", operation)
+        self.assertEqual(waits, {"tree": 15, "get": 15, "find": 15, "export": 45, "set": 45, "run": 45})
 
 
 class ReadSeveralTests(ObserverCase):
@@ -411,6 +437,9 @@ class UndoStepsTests(RouteCase):
         self.game.live.side_effect = [undone("set C"), lost()]
         answer = self.call("undo", steps=5)
         self.assertEqual((answer["steps"], answer["code"]), (1, "delivery_unknown"))
+        self.game.live.side_effect = [undone("set C"), lost()]
+        reply = mcp.handle(self.game, {"method": "tools/call", "params": {"name": "undo", "arguments": {"steps": 5}}})
+        self.assertTrue(reply["isError"])
         self.game.live.side_effect = [undone("set C")]
         self.assertEqual(self.call("undo")["undone"], "set C")
         self.game.live.side_effect = None

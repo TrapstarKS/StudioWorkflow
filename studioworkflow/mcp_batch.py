@@ -69,8 +69,13 @@ def through(path, spot):
             and path[last][1] >= spot[last][1])
 
 
+def paths_in(edit):
+    """Its path and every value that may be one: Parent, PrimaryPart, Part0 and the like take a path."""
+    return [path for path in (edit["path"], *edit["properties"].values()) if valid_path(path)]
+
+
 def shifted(edits):
-    """(edit, later one) where a rename or a move changes which instance the later path means, or None."""
+    """(edit, later one) where a rename or a move changes which instance a path in the later one means, or None."""
     for index, edit in enumerate(edits):
         changed, old = edit["properties"], steps(edit["path"])
         if not old or not changed.keys() & {"Name", "Parent"}:
@@ -78,8 +83,7 @@ def shifted(edits):
         parent = steps(changed["Parent"]) if valid_path(changed.get("Parent")) else old[:-1]
         new = parent + ((str(changed.get("Name", old[-1][0])), 1),)
         for later in range(index + 1, len(edits)):
-            asked = [edits[later]["path"], edits[later]["properties"].get("Parent")]
-            if any(through(steps(path), spot) for path in asked if valid_path(path) for spot in (old, new)):
+            if any(through(steps(path), spot) for path in paths_in(edits[later]) for spot in (old, new)):
                 return index, later
     return None
 
@@ -89,6 +93,12 @@ def deletion_order(paths):
     def key(index):
         return tuple((name, -number) for name, number in steps(paths[index])) + ((chr(0x10FFFF), 0),)
     return sorted(range(len(paths)), key=key)
+
+
+def created_name(edit):
+    """Both editors apply properties after the name, so a Name there wins."""
+    name = edit.get("properties", {}).get("Name")
+    return name if isinstance(name, str) else edit.get("name", edit["class"])
 
 
 def parents_made_here(edits):
@@ -101,7 +111,7 @@ def parents_made_here(edits):
             if parent[:len(spot)] == spot:
                 found[index] = earlier, names_of(edit["parent"])[len(spot):]
                 break
-        made.append((index, parent + ((edit.get("name") or edit["class"], 1),)))
+        made.append((index, parent + ((created_name(edit), 1),)))
     return found
 
 
@@ -133,7 +143,7 @@ def edits_of(host, a, operation):
                 refuse(f"edits[{index}] needs {name}.")
         checked.append(edit)
     if operation == "set" and (pair := shifted(checked)):
-        refuse(f"edits[{pair[0]}] renames or moves {shown(checked[pair[0]]['path'])}, which changes what the path of "
+        refuse(f"edits[{pair[0]}] renames or moves {shown(checked[pair[0]]['path'])}, which changes what a path in "
                f"edits[{pair[1]}] means. Put renames and moves last, the highest ~number first.")
     small_enough(refuse, checked)
     return checked
@@ -214,7 +224,7 @@ def write(host, game, place, operation, edits):
 def where(operation, edit):
     if operation != "create":
         return shown(edit["path"])
-    return ".".join([*names_of(edit["parent"]), edit.get("name") or edit["class"]])
+    return ".".join([*names_of(edit["parent"]), created_name(edit)])
 
 
 def to_observer(host, game, place, operation, edits, order, under, results):
@@ -255,9 +265,8 @@ def to_observer(host, game, place, operation, edits, order, under, results):
         if results[index]["status"] == "session_ended":
             return "The Team Create session ended."
         if operation == "create":
-            name = edits[index].get("name") or edits[index]["class"]
             number = re.search(r"~[0-9]+$", str(results[index]["path"]))
-            made[index] = names_of(fields["parent"]) + [name + (number[0] if number else "")]
+            made[index] = names_of(fields["parent"]) + [created_name(fields) + (number[0] if number else "")]
     return None
 
 
