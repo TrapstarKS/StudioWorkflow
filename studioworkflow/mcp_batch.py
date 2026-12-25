@@ -9,7 +9,7 @@ import json
 import re
 import time
 
-from . import instance_paths, mcp_route
+from . import instance_paths, mcp_route, undo_steps
 from .new_scripts import outcome
 
 
@@ -37,10 +37,11 @@ PARENT_EDIT_NOTE = (" Where a result has parent_edit, that edit goes under what 
                     "place first.")
 UNKNOWN_NOTE = ("One edit left and no valid answer came back, so it may have been made or not. Nothing was sent after it. "
                 "Read it back with get_instance before any other edit and do not repeat it. ")
+SAME_NOTE = "Every instance already had these values, so nothing was sent and undo has no step for it."
+SOME_SAME = " not_needed already had these values: nothing was sent for it, and undo has no step for it."
 ENDED_NOTE = ("The Team Create session ended during the last edit that left, so what the place kept of it is unknown. Call "
               "status and read it back once the observer is live again. ")
-UNDO = {mcp_route.OBSERVER: " undo with steps takes them back, the last one first.",
-        mcp_route.STUDIO: " One Ctrl+Z in Studio undoes them all."}
+STUDIO_UNDO = " One Ctrl+Z in Studio undoes them all."
 
 
 # --- paths ---
@@ -342,14 +343,17 @@ def write(host, game, place, operation, edits):
     order = deletion_order([edit["path"] for edit in edits]) if operation == "delete" else list(range(len(edits)))
     under = parents_made_here(edits) if operation == "create" else {}
     results = [{"status": "not_sent", "path": where(operation, edit)} for edit in edits]
-    source, undo = mcp_route.OBSERVER, True
+    source = mcp_route.OBSERVER
     try:
         stopped = to_observer(host, game, place, operation, edits, order, under, results)
     except host.NotLive as error:  # raised before anything is sent
         if not isinstance(game, host.Game):
             raise
         source = mcp_route.STUDIO
-        stopped, undo = to_studio(host, game, place, operation, edits, order, under, results, error)
+        stopped, one_step = to_studio(host, game, place, operation, edits, order, under, results, error)
+        undo = None, STUDIO_UNDO if one_step else ""
+    else:
+        undo = undo_steps.offer(host, game, place, results)
     if operation == "create":
         name_parents(edits, under, results)
     else:
@@ -448,7 +452,8 @@ def to_studio(host, game, place, operation, edits, order, under, results, absent
     return stopped, answer.get("undo_step") is True
 
 
-def verdict(results, source, stopped, undo):
+def verdict(results, source, stopped, undo=(None, "")):
+    """`undo` is the id and the steps of this call in the observer, or None, and what the note says of taking it back."""
     counts = collections.Counter(result["status"] for result in results)
     unverified = any("unverified_properties" in result for result in results)
     whole = "applied_in_studio" if source == mcp_route.STUDIO else "sent"
@@ -456,59 +461,31 @@ def verdict(results, source, stopped, undo):
         status, note = "unknown", UNKNOWN_NOTE + MIXED_NOTE
     elif counts["session_ended"]:
         status, note = "session_ended", ENDED_NOTE + MIXED_NOTE
-    elif set(counts) == {whole}:
+    elif set(counts) == {"not_needed"}:
+        status, note = "not_needed", SAME_NOTE
+    elif set(counts) <= {whole, "not_needed"}:
         status, note = whole, mcp_route.STUDIO_NOTE if source == mcp_route.STUDIO else SENT_NOTE
     elif any(counts[name] for name in MADE):
         status, note = "partial", MIXED_NOTE
     else:
         status, note = "failed", MIXED_NOTE
+    if counts["not_needed"] and status != "not_needed":
+        note += SOME_SAME
     if any("parent" in result for result in results):
         note += PARENT_NOTE
     if any("parent_edit" in result for result in results):
         note += PARENT_EDIT_NOTE
-    if undo and any(counts[name] for name in MADE):
-        note += UNDO[source]
+    if any(counts[name] for name in MADE):
+        note += undo[1]
     if any("path_changed" in result for result in results):
         note += (" A later rename, move or deletion changed what the paths with path_changed mean: find those instances "
                  "again before the next call.")
     if unverified:
         note += " Some properties read back differently: see unverified_properties."
-    answer = {"ok": status == "applied_in_studio" and not unverified, "source": source,
+    answer = {"ok": status in ("applied_in_studio", "not_needed") and not unverified, "source": source,
               "delivery": {"status": status, "retry_safe": False}, "server_confirmed": False,
-              "counts": dict(counts), **({"stopped": stopped} if stopped else {}), "note": note.strip()}
+              "counts": dict(counts), **({"stopped": stopped} if stopped else {}),
+              **({"undo": undo[0]} if undo[0] else {}), "note": note.strip()}
     if status == "unknown":
         answer.update(mcp_route.UNKNOWN_DETAILS)
     return {**answer, "results": results}
-
-
-# --- undo ---
-
-def take_back(host, game, place, action, steps):
-    """`steps` undos or redos, one request each. It ends at the first one that did not leave whole."""
-    if isinstance(steps, float) and steps.is_integer():
-        steps = int(steps)
-    if type(steps) is not int or not 1 <= steps <= MAX_EDITS:
-        raise host.ToolError(f"steps must be an integer from 1 to {MAX_EDITS}. {mcp_route.NOT_SENT}")
-    said, done, stopped = {"undo": "undone", "redo": "redone"}[action], [], None
-    until, last = time.monotonic() + mcp_route.BATCH_SECONDS, {}
-    for _ in range(steps):
-        if done and time.monotonic() >= until:
-            stopped = f"This call had {mcp_route.BATCH_SECONDS} s."
-            break
-        try:
-            last = host.live_write(game, place, action)
-        except host.ToolError as error:
-            if not done:
-                raise
-            stopped = mcp_route.short(error) + "."
-            if outcome(error, host) == "unknown":  # what the one before it said is not said of this one
-                last = {"ok": False, "delivery": {"status": "unknown", "retry_safe": False}, "server_confirmed": False,
-                        "note": f"The {action} after the ones in {said} left and its result is unknown. Call it with "
-                                "action=history and read the instances back before any other edit.", **mcp_route.UNKNOWN_DETAILS}
-            break
-        done.append(last.get(said))
-        if (last.get("delivery") or {}).get("status") in ("partial", "failed", "session_ended"):
-            stopped = "The last one did not leave whole: see warnings and delivery."
-            break
-    return {**last, said: done, "steps": len(done), **({"stopped": stopped} if stopped else {}),
-            "source": mcp_route.OBSERVER}

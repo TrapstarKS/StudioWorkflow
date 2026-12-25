@@ -716,29 +716,6 @@ class FindPropertiesTests(ObserverCase):
                          ["a saved file cannot tell same-named siblings apart"] * 2)
 
 
-class UndoStepsTests(RouteCase):
-    def test_steps_end_at_the_first_one_that_does_not_leave(self):
-        def undone(label):
-            return {"undone": label, "next_undo": None, "local_ok": True, "delivery": {"status": "unconfirmed"}}
-
-        self.game.live.side_effect = [undone("set C"), undone("set B"), refused("nothing to undo")]
-        answer = self.call("undo", steps=5)
-        self.assertEqual((answer["undone"], answer["steps"], answer["stopped"]), (["set C", "set B"], 2, "nothing to undo."))
-        self.game.live.side_effect = [undone("set C"), lost()]
-        answer = self.call("undo", steps=5)
-        self.assertEqual((answer["steps"], answer["code"]), (1, "delivery_unknown"))
-        self.assertEqual((answer["delivery"]["status"], "was sent" in answer["note"]), ("unknown", False))
-        self.game.live.side_effect = [undone("set C"), lost()]
-        reply = mcp.handle(self.game, {"method": "tools/call", "params": {"name": "undo", "arguments": {"steps": 5}}})
-        self.assertTrue(reply["isError"])
-        self.game.live.side_effect = [undone("set C")]
-        self.assertEqual(self.call("undo")["undone"], "set C")
-        self.game.live.side_effect = None
-        for steps in (0, 1.5, 101):
-            with self.subTest(steps=steps), self.assertRaisesRegex(mcp.ToolError, "Nothing was sent"):
-                self.call("undo", steps=steps)
-
-
 class StudioReplyTests(RouteCase):
     EDITS = ObserverEditTests.EDITS
 

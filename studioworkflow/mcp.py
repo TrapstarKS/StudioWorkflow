@@ -81,6 +81,12 @@ class NotLive(ToolError):
 
 # --- workspace access ---
 
+def no_bridge(status):
+    reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
+    return ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
+                     "Call connect without take_over to restore the bridge, then check status.")
+
+
 def offline_read(operation, fields):
     """Keep this allowlist in step with tc/src/api.rs::offline_read."""
     return operation in ("tree", "get", "find", "history") or (operation == "run" and fields.get("read_only") is True)
@@ -198,6 +204,7 @@ class Game:
 
     pinned = None  # in the copy that one call edits with: the Team Create session of its first edit
     shared = None  # and the Game it was copied from, whose Studio connection it uses
+    call = None  # and the id of that call in the undo history of the observer
 
     def live(self, place, operation, **fields):
         if operation == "save_version":
@@ -214,9 +221,7 @@ class Game:
             raise ToolError("Cannot override the observer operation.")
         if status.get("bridge_error") is not None and not (
                 status.get("offline_reads") is True and offline_read(operation, fields)):
-            reason = str(status["bridge_error"] or "unavailable").splitlines()[0][:160]
-            raise ToolError(f"Observer bridge_error: {reason}. Request not queued (0 ms). "
-                            "Call connect without take_over to restore the bridge, then check status.")
+            raise no_bridge(status)
         writing = operation in ("set", "delete", "create", "undo", "redo", "run") and not offline_read(operation, fields)
         if writing and self.pinned is not None:
             seen = status.get("session"), status.get("epoch")
@@ -3007,7 +3012,10 @@ def never_sent(error):
 def live_write(game, place, operation, **fields):
     """An edit through the observer. Its reply says what ran in the observer's copy, never that the server kept
     it: the verdict goes first, where a long reply is cut last, and studio action=saved is told of the edit."""
+    from . import undo_steps
     key = (str(getattr(game, "root", "")), place)
+    if call := undo_steps.name_of(game, operation, fields):
+        fields["call"] = call
     try:
         result = game.live(place, operation, **fields)
     except ToolError as error:
@@ -3021,6 +3029,8 @@ def live_write(game, place, operation, **fields):
         raise
     if not isinstance(result, dict):
         return result
+    if undo_id := undo_steps.record(game, place, operation, fields, result):
+        result = {**result, "undo_id": undo_id}
     delivery = result.get("delivery")
     status = delivery.get("status") if isinstance(delivery, dict) else None
     scratch = operation == "run" and fields.get("read_only") is True and result.get("read_only") is True
@@ -3112,13 +3122,13 @@ def tool_undo(game, a):
     if action not in ("undo", "redo", "history"):
         raise ToolError("action must be undo, redo or history")
     place = game.place(a.get("place"))
-    if a.get("steps") not in (None, 1) and action != "history":
-        from . import mcp_batch
-        return going_on(game, place, action, lambda own: mcp_batch.take_back(
-            sys.modules[__name__], own, place, action, a["steps"]))
     if action != "history":
+        from . import undo_steps
+        asked = undo_steps.asked(sys.modules[__name__], a)
         refuse_during_edits(game, place)
-    result = game.live(place, action) if action == "history" else live_write(game, place, action)
+        return going_on(game, place, action, lambda own: undo_steps.take_back(
+            sys.modules[__name__], own, place, action, **asked))
+    result = game.live(place, action)
     return {**result, "source": mcp_route.OBSERVER} if isinstance(result, dict) else result
 
 
@@ -5800,9 +5810,12 @@ TOOLS = {
                               "description": "seconds to wait before answering run_id"},
                      "run_id": {**S},
                      "cancel": B}),
-    "undo": (tool_undo, "Undo or redo this session's instance and live_luau edits (steps of them, default 1; each edit of "
-                        "a list is one step; skips what a collaborator changed since). history shows the next labels.",
-             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "steps": N}),
+    "undo": (tool_undo, "Undo or redo instance and live_luau edits in the observer, whose one history every agent and session "
+                        "of the place shares. id (undo_id or undo.id in the answer of an edit) takes all steps of that call, "
+                        "or its newest steps, and stops at another one's: name it when several agents use this connection. "
+                        "Without id: the last edit of this connection, refused when another step is on top. label takes the "
+                        "step on top that history shows, whoever made it. Skips what a collaborator changed since.",
+             {**PLACE, "action": {**S, "enum": ["undo", "redo", "history"]}, "id": S, "steps": N, "label": S}),
     "studio_tools": (tool_studio_tools, "List live Studio MCP tools: names_only=true for the names, tool for the "
                                         "fields of one (full=true: its schema as Studio sends it).",
                      {**PLACE, "names_only": B, "tool": S, "full": B}),

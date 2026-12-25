@@ -53,6 +53,7 @@ Use the venv interpreter for `python` below. Use half of the processor threads f
 | `studioworkflow/studio_registry.py` | Which place each local Studio process has open |
 | `studioworkflow/bridge_files.py` | Which files under `Files/` the index already knows word for word, and the search that opens only the others |
 | `studioworkflow/change.py`, `mcp_reads.py` | Staged script edits, bounded reads and event cursors |
+| `studioworkflow/undo_steps.py` | Whose the undo steps of the shared observer are. The observer keeps the id of a call beside each step and refuses another one. Without an id `undo` reads the step on top and takes back only the last edit of this server or a named label |
 | `studioworkflow/new_scripts.py` | `apply` with `create=true`: the order of new files, one create per script and what an error proves about it. An answer that proves nothing stays `unknown` and ends the call |
 | `studioworkflow/finish.py` | The verdict of `finish`, made of the answers of the tools it stands in for. It asks for a save at most once and never turns a lost answer into a refusal |
 | `studioworkflow/bridge_ports.py`, `bridge_recovery.py`, `bridge_repair.py` | Bind diagnostics, observer recovery and workspace Play replacement |

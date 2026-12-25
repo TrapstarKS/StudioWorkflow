@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import threading
 import time
@@ -549,7 +550,7 @@ def one_session(host, game):
     if not isinstance(game, host.Game) or game.pinned is not None:
         return game
     own = copy.copy(game)
-    own.pinned, own.shared = [], game
+    own.pinned, own.shared, own.call = [], game, secrets.token_hex(4)
     return own
 
 

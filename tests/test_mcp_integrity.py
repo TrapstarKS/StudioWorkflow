@@ -861,12 +861,14 @@ class LiveWriteTests(unittest.TestCase):
         self.assertIn("every time", mcp.TOOLS["delete_instance"][1])
 
     def test_reading_the_undo_history_is_not_an_edit(self):
+        self.game.observer_status = lambda place: {"state": "live", "session": "s1", "epoch": 1}
         self.game.live.return_value = {"undo": [], "redo": []}
         self.assertEqual(mcp.tool_undo(self.game, {"action": "history"}), {"undo": [], "redo": [], "source": "observer"})
         self.game.live.assert_called_once_with("lobby", "history")
         self.assertNotIn(self.key, mcp.LIVE_EDITS)
-        self.game.live.return_value = delivery("unconfirmed")
-        undone = mcp.tool_undo(self.game, {})
+        self.game.live.side_effect = lambda place, operation, **fields: (
+            {"undo": "set Workspace.Part", "redo": None} if operation == "history" else delivery("unconfirmed"))
+        undone = mcp.tool_undo(self.game, {"label": "set Workspace.Part"})
         self.assertEqual((undone["note"], undone["source"]), (mcp.DELIVERY_NOTES["sent"], "observer"))
         self.game.live.assert_called_with("lobby", "undo")
         self.assertIn(self.key, mcp.LIVE_EDITS)

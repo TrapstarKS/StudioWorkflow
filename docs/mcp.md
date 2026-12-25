@@ -351,7 +351,20 @@ Edits are made in the order given, and `results` keeps it. Each one has its own 
 - An edit names one instance. The place itself (`game`), the path of a script file, a `Parent` that is empty, `null` or `game`, a `source` for a class that is no script, and an object for a `CFrame` without `position` or `rotation` are refused before anything is sent, here and in a call with one edit. A space at the end of a path is part of the last name: `Workspace.Map ` is not `Workspace.Map`.
 - In `create_instance` a reference such as `PrimaryPart` or `Value` cannot name what the same list creates: create first, then set it with the path from the result.
 - When the last edit of a list takes too long or the call is cancelled, that edit is still on its way. The same goes for a call with one edit through Studio. Until it ends, any other edit, `undo`, `disconnect`, `studio_call` or Studio action of that place is refused with code `studio_busy`, and `studio action=wait` with the `job_id` gives the results.
-- `undo` with `steps` takes back that many edits of the observer, the last one first. Call it with `{"action":"history"}` first when other sessions share the observer, because the steps are the observer's, not only yours.
+
+### Undo in the observer
+
+The observer has one undo history for a place, and every agent and session that shares it writes there. Each edit and each edit of a list is one step. `undo` and `redo` read the step on top first and refuse one that was not meant:
+
+| Call | What it takes back |
+| --- | --- |
+| `{}` | The last edit of this connection. Refused when another step is on top |
+| `{"id":"3f2a91c0"}` | Every step of that call, the last one first, or its newest `steps`. The id is `undo_id` in the answer of an edit and `undo.id` in the answer of a list. It ends at a step of another call, and `stopped` says how many of this one lie under it |
+| `{"label":"set Workspace.Door"}` | The step on top, if it has this label, whoever made it. `{"action":"history"}` shows the next labels |
+
+Agents that share one connection, such as subagents, name the `id`: for the server they are one. Every `studioworkflow call` is a connection of its own, so name the `id` or the `label` there. A step that a collaborator changed since is left as it is and named in `skipped`. After the Team Create session changed, no step of the old one is left, and its `id` is refused.
+
+An observer that started before an update keeps only the labels, so its answers have no `id`, and an `id` is refused. Undo goes one step at a time there. Two sessions that edited the same instance have the same label, and an undo of a step that a collaborator changed goes on to the one below it, which `stopped` then names. Disconnect and connect it when nobody else uses it.
 
 ## Login and connection diagnostics
 
@@ -368,7 +381,7 @@ With `bridge_error`, check `places[ALIAS].observer` in MCP `status`. Only use th
 | `explorer` | `tree` | Instance hierarchy |
 | `get_instance` | `get` | Instance properties |
 | `find_instances` | `find` | Matching instances. With `properties`, one more `get` for each, so keep `limit` near 50 |
-| `undo` with `{"action":"history"}` | `history` | This session's undo and redo labels only |
+| `undo` with `{"action":"history"}` | `history` | The next undo and redo label of the observer, whoever made the edit |
 | `live_luau` with `"read_only":true` | `run` | A disposable copy of the observer's document |
 
 Require a boolean `true` for the scratch run and verify `read_only: true` in the reply. Stop if the copy is unconfirmed. Never omit `action` on `undo`, which defaults to a mutation. Writes, undo, redo and exports remain blocked even with confirmation. Recheck status after an expired request or session change.

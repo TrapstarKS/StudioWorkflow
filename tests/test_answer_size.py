@@ -38,7 +38,7 @@ class ToolListTests(unittest.TestCase):
                 self.assertEqual(answer["text"], long)
                 self.assertGreater(len(long), len(self.listed[name]["description"]))
                 self.assertEqual(set(answer["fields"]), set(mcp.TOOLS[name][2]))
-        self.assertIn("each edit of a list is one step", ask("help", topic="undo")["text"])
+        self.assertIn("takes all steps of that call", ask("help", topic="undo")["text"])
         for name in ("play_test", "studio"):
             self.assertIn(f"help topic={name}", self.listed[name]["description"])
 
