@@ -1104,6 +1104,42 @@ mod observer {
     }
 
     #[test]
+    fn no_edit_means_the_whole_place() {
+        let mut model = live("whole-place", vec![]);
+        let end = Instant::now() + Duration::from_secs(55);
+        let mut ask = |body: Value| crate::api::handle(&mut model.session, false, &body, end);
+        for (class, name) in [("Part", "Door"), ("ObjectValue", "Link"), ("Folder", "gameplay")] {
+            ask(json!({"op":"create","class":class,"parent":"Workspace","name":name})).unwrap();
+        }
+        for path in [Value::Null, json!(""), json!(" "), json!("game"), json!("game."), json!([])] {
+            for body in [
+                json!({"op":"set","path":path,"properties":{"Attributes":{"Wave":5}}}),
+                json!({"op":"delete","path":path}),
+                json!({"op":"set","path":"Workspace.Door","properties":{"Parent":path}}),
+            ] {
+                assert!(ask(body.clone()).is_err(), "{body}");
+            }
+            if !path.is_null() {
+                assert!(ask(json!({"op":"set","path":"Workspace.Link","properties":{"Value":path}})).is_err(), "{path}");
+            }
+        }
+        for value in [json!({}), json!({"x":1,"y":2,"z":3}), json!({"Position":[1,2,3]})] {
+            assert!(ask(json!({"op":"set","path":"Workspace.Door","properties":{"CFrame":value}})).is_err(), "{value}");
+        }
+        for (path, properties) in [
+            ("game.Workspace.Door", json!({"CFrame":{"position":[1,2,3]}})),
+            ("Workspace.Link", json!({"Value":"Workspace.Door"})),
+            ("Workspace.Link", json!({"Value":null})),
+            ("Workspace.Door", json!({"Parent":"Workspace.gameplay"})),
+        ] {
+            let done = ask(json!({"op":"set","path":path,"properties":properties})).unwrap();
+            assert_eq!(done["local_ok"], true, "{done}");
+        }
+        // The name of a child of game that begins with these letters is not cut.
+        assert!(ask(json!({"op":"get","path":"gameplay"})).unwrap_err().contains("gameplay"));
+    }
+
+    #[test]
     fn observer_does_not_report_local_create_set_or_luau_as_server_success() {
         let mut model = live("delivery", vec![]);
         let end = Instant::now() + Duration::from_secs(55);
