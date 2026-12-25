@@ -116,4 +116,4 @@ class OperationChunksTest(unittest.TestCase):
         fixture.write_text(json.dumps(dict(operation=operation, chunks=chunks, baseline=baseline, source=source)))
         harness = Path(__file__).with_name('operation_chunks.luau')
         observer = Path(__file__).resolve().parents[1] / 'studioworkflow/observer.luau'
-        subprocess.run(['lune', 'run', str(harness), str(observer), str(fixture)], check=True, capture_output=True)
+        subprocess.run([shutil.which('lune'), 'run', str(harness), str(observer), str(fixture)], check=True, capture_output=True)
