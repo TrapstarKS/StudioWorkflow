@@ -72,6 +72,9 @@ def check_target(host, edit, called=""):
         if instance := isinstance(path, str) and instance_paths.script_file(path):
             refuse(f"{path} is a script file. An edit names the instance: {instance}. A folder beside the script can have "
                    "the same name, so check its class with get_instance first.")
+    for field in ("path", "parent"):
+        if valid_path(edit.get(field)) and not any(names_of(edit[field])):
+            refuse(f"{field} must name one instance, such as Workspace.Map.Door.")
     # An editor reads null, "" and "game" as the place itself and would move the instance out of every service.
     if moves and not (valid_path(properties["Parent"]) and any(names_of(properties["Parent"]))):
         refuse("properties.Parent must name one instance, such as Workspace.Map. delete_instance removes one.")

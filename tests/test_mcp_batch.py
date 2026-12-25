@@ -181,6 +181,19 @@ class ObserverEditTests(ObserverCase):
         self.assertEqual([result.get("path_changed") for result in answer["results"]], [None, True, None])
         self.assertIn("find those instances again", answer["note"])
 
+    def test_an_edit_of_the_place_itself_sends_nothing(self):
+        wave = {"Attributes": {"Wave": 5}}
+        for path in ("game", " game. ", "game.", [""]):
+            for tool, one, several in (
+                    ("set_properties", {"path": path, "properties": wave}, {"edits": [{"path": path}], "properties": wave}),
+                    ("create_instance", {"parent": path, "class": "Folder"}, {"edits": [{"parent": path, "class": "Folder"}]}),
+                    ("delete_instance", {"path": path, "confirm": True}, {"paths": [path], "confirm": True})):
+                for arguments in (one, several):
+                    with self.subTest(tool=tool, arguments=arguments), self.assertRaisesRegex(
+                            mcp.ToolError, "must name one instance.*Nothing was sent"):
+                        self.call(tool, **arguments)
+        self.assertEqual(self.asked, [])
+
     def test_an_edit_that_names_no_instance_sends_nothing(self):
         file = "ReplicatedStorage/Config.luau"  # a folder beside the script answers to its name too
         moves = [{"path": "Workspace.Kit", "properties": {"Parent": parent}} for parent in ("", "game", " game. ", None, file)]
@@ -525,6 +538,17 @@ class StudioBatchTests(RouteCase):
             answer = self.call("set_properties", edits=[{"path": "Workspace.Door", "properties": {"CFrame": value}}
                                                         for value in ({"x": 1, "y": 2, "z": 3}, {}, {"position": [1, 2, 3]})])
         self.assertEqual(statuses(answer), ["refused", "refused", "applied_in_studio"])
+
+    def test_the_script_does_not_change_the_place_itself(self):
+        wave = {"Attributes": {"Wave": 5}, "Tags": ["Boss"]}
+        with mock.patch.object(mcp_batch, "check_target"):
+            answer = self.call("set_properties", properties=wave, edits=[
+                {"path": path} for path in ("game", "game.", "game.game", "Workspace.Door")])
+            with self.assertRaisesRegex(mcp.ToolError, "path must name one instance.*Nothing was changed"):
+                self.call("set_properties", path="game", properties=wave)
+        self.assertEqual(statuses(answer), ["refused"] * 3 + ["applied_in_studio"])
+        # As in the observer, only the first game is the place.
+        self.assertIn('no child named "game"', answer["results"][2]["error"])
 
     def test_a_path_that_ends_with_a_space_is_not_its_sibling_without_it(self):
         self.TREE = {"Workspace": [{"name": "Map", "class": "Folder"}, {"name": "Map ", "class": "Part"}]}
