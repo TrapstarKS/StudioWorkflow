@@ -215,6 +215,63 @@ class ObserverQueue(BatchCase):
         self.assertEqual(self.sources[THIRD], "return 'last'\n")
         self.assertIs(self.ws.verify("main")["in_sync"], True)
 
+    def test_an_edit_undone_or_deleted_while_it_waits_in_the_queue_is_never_written(self):
+        for change, state in ((lambda file: bridge.atomic_write(file, self.sources[FIRST]), "synced"), (Path.unlink, "blocked")):
+            with self.subTest(state=state):
+                queued = self.queue(FIRST, THIRD)
+                change(self.ws.work_file("main", FIRST))  # no scan has seen it when the heartbeat comes
+                job, = self.take()
+                self.assertEqual((job["path"], self.take()), (THIRD, []))
+                self.assertEqual(self.row(queued[FIRST])["result"]["delivery"], "not_delivered")
+                self.settle(job)
+                self.ws.auto_sync()
+                self.assertEqual((self.take(), self.sources[FIRST]), ([], "return 1\n"))
+                self.assertEqual(self.sync(FIRST), state)
+                self.edit(THIRD, "return 3\n")
+                self.settle(*self.take())
+
+    def test_a_file_saved_again_in_the_queue_is_written_once(self):
+        self.save(SECOND, "return require(script.Parent.First).value\n")
+        self.queue(FIRST)
+        self.save(FIRST, "return { value = 'last' }\n")
+        self.assertEqual(self.take(), [])
+        self.ws.auto_sync()
+        written = []
+        while jobs := self.take():
+            written += [(job["path"], job["source"]) for job in jobs]
+            self.settle(*jobs)
+        self.assertEqual(written, [(FIRST, "return { value = 'last' }\n"), (SECOND, "return require(script.Parent.First).value\n")])
+
+    def test_a_queued_file_that_another_program_holds_open_waits(self):
+        queued, read = self.queue(FIRST, THIRD), bridge.read_text
+
+        def refuse(path):
+            if path == self.ws.work_file("main", FIRST):
+                raise PermissionError(13, "in use")
+            return read(path)
+
+        with patch.object(bridge, "read_text", refuse):
+            job, = self.take()
+            self.assertEqual((job["path"], self.take()), (THIRD, []))
+        self.assertEqual(self.states(queued[FIRST]), ["queued"])
+        self.assertEqual([job["id"] for job in self.take()], [queued[FIRST]])
+
+    def test_an_edit_sent_by_hand_leaves_as_it_was_sent(self):
+        self.ws.checkout("main", FIRST)
+        held = self.edit(FIRST, "return 'sent'\n")
+        self.save(FIRST, "return 'unfinished'\n")
+        job, = self.take()
+        self.assertEqual((job["id"], job["source"]), (held, "return 'sent'\n"))
+        self.settle(job)
+        self.ws.config["auto_sync"] = False
+        manual = self.edit(THIRD, "return 'sent'\n")
+        self.save(THIRD, "return 'unfinished'\n")
+        self.assertEqual([job["id"] for job in self.take()], [manual])
+
+    def sync(self, path):
+        with self.ws.connect() as connection:
+            return connection.execute("SELECT state FROM autosync WHERE place='main' AND path=?", (path,)).fetchone()["state"]
+
     def test_each_queued_write_calls_the_observer_and_nothing_else_does(self):
         self.take()
         self.assertIsNone(self.called())

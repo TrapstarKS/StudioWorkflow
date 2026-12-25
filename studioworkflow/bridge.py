@@ -1016,6 +1016,18 @@ class Workspace(LiveSync, bridge_files.FileSearch):
             return "The local file changed before this edit was sent"
         return None
 
+    def _file_moved_on(self, connection, row):
+        """Whether auto-sync follows this file and it no longer holds what was queued. The next scan sends what it
+        holds now. A held file, or one sent without auto-sync, leaves as it was sent."""
+        if not self.config.get("auto_sync", False) or connection.execute(
+                "SELECT 1 FROM leases WHERE place=? AND path=?", (row["place"], row["path"])).fetchone():
+            return False
+        try:
+            local = read_text(self.work_file(row["place"], row["path"]))
+        except ValueError:
+            return True
+        return local is None or digest(local) not in (row["source_hash"], row["local_base_hash"])
+
     def _requeue(self, connection, place, current):
         """Moves the work queued before this snapshot to its epoch, or ends it."""
         for row in connection.execute("SELECT * FROM operations WHERE place=? AND state='queued' ORDER BY created,rowid",
@@ -2396,6 +2408,13 @@ class Workspace(LiveSync, bridge_files.FileSearch):
                                         "message": "A required module was not applied"})
                 continue
             if states - {"applied"}:
+                continue
+            try:
+                moved_on = self._file_moved_on(connection, row)
+            except OSError:  # open elsewhere for a moment
+                continue
+            if moved_on:
+                close(row, "expired", {"delivery": "not_delivered", "error": "The local file changed before this edit was sent"})
                 continue
             if jobs and size + length > OPERATION_BATCH_BYTES:
                 break
