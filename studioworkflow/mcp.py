@@ -58,6 +58,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # fail fast; a busy one still completes the handshake.
 BRIDGE_CONNECT_SECONDS = 0.3
 BRIDGE_REPLY_SECONDS = 2
+LOCAL_POLL_SECONDS = 0.1  # a look at a local lock, process or state file, which costs 1 to 4 ms
 # Guards short swaps of state that calls share: a Game's Studio fields, the catalog's games and the console cursors.
 # Never held during a request, a subprocess or a wait.
 STATE_LOCK = threading.RLock()
@@ -157,7 +158,7 @@ class Game:
             with (self.state / "mcp-bridge.log").open("ab") as log:
                 spawn([sys.executable, "-m", "studioworkflow", "--root", str(self.root), "run"], log)
             deadline = time.monotonic() + 20
-            delays = backoff(0.5)
+            delays = backoff(LOCAL_POLL_SECONDS)
             while time.monotonic() < deadline:
                 if self.bridge_alive():
                     return True
@@ -1610,7 +1611,7 @@ def connect_locked(game, a):
     started = time.monotonic()
     # Time spent building comes out of the wait (down to 20 s) so the whole call fits the client timeout.
     deadline = min(started + max(min(timeout, 20.0), timeout - (started - began)), began + call_seconds(math.inf))
-    delays = backoff(1.0)
+    delays = backoff(2 * LOCAL_POLL_SECONDS)
     status = {}
     while time.monotonic() < deadline:
         status = game.observer_status(place)
@@ -1663,7 +1664,7 @@ def tool_disconnect(game, a):
     (game.state / f"tc-{place}.stop").write_text("stop", encoding="utf-8")
     started = time.monotonic()
     deadline = started + 30
-    delays = backoff(0.5)
+    delays = backoff(LOCAL_POLL_SECONDS)
     while time.monotonic() < deadline and process_matches(status):
         pause(delays, deadline)
     result = {"stopped": not process_matches(status), "waited_seconds": round(time.monotonic() - started, 1)}

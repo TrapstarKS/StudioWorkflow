@@ -481,7 +481,12 @@ class PollingTests(unittest.TestCase):
             self.game.bridge_alive = lambda: bool(spawned) and clock.elapsed() >= 0.3
             spawn.side_effect = lambda command, log: spawned.append(command)
             self.assertTrue(self.game.ensure_bridge())
-            self.assertEqual(clock.elapsed(), 0.3)
+            self.assertAlmostEqual(clock.elapsed(), 0.3)
+            spawned.clear()
+            began = clock.elapsed()
+            self.game.bridge_alive = lambda: bool(spawned) and clock.elapsed() - began >= 0.75
+            self.assertTrue(self.game.ensure_bridge())
+            self.assertLessEqual(clock.elapsed() - began, 0.85)
             self.game.bridge_alive = lambda: False
             with self.assertRaisesRegex(mcp.ToolError, "mcp-bridge.log"):
                 self.game.ensure_bridge()
@@ -524,7 +529,7 @@ class PollingTests(unittest.TestCase):
             live_after = 1.2
             result = mcp.tool_connect(self.game, {"place": "lobby"})
             self.assertTrue(result["connected"])
-            self.assertEqual(result["waited_seconds"], 1.5)  # polls at 0, 0.1, 0.3, 0.7, 1.5
+            self.assertEqual(result["waited_seconds"], 1.3)  # polls at 0, 0.1, 0.3, 0.5 and so on
             calls.clear()
             live_after = 99
             result = mcp.tool_connect(self.game, {"place": "lobby", "timeout": 5})
