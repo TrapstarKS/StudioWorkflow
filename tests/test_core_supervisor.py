@@ -808,6 +808,7 @@ class Daemon(Fixture):
     def test_daemon_loss_then_startup_failures_preserve_receipt_and_queue(self):
         ws = self.ws
         self.listeners.append(ws)
+        (self.package / "short-drain").touch()  # a helper that hangs without its daemon holds the bridge for 150 s
         register = supervisor._register
         request = dict(place_id=1, session="observer", mode="Edit", epoch=1, protocol_version=3)
         delivery = dict(request, request_id="once")
