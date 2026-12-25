@@ -214,9 +214,13 @@ def program(environment, name):
     return scripts(environment) / binaries.file_name(name)
 
 
-def sources(commit, crate):
-    """Changes with anything that can change the executables of a crate or the result of its tests."""
-    found = hashlib.sha256(git("rev-parse", *(f"{commit}:{path}" for path in (crate, *INPUTS[crate]))).encode())
+def sources(commit, crate, *others):
+    """Changes with anything in the crate, known or new, except the scripts of the other systems, and with `others`."""
+    scripts = {script.rpartition("/")[0] for script, *_ in CROSS.values()}
+    parts = [entry for entry in git("ls-tree", f"{commit}:{crate}").splitlines()
+             if f"{crate}/{entry.split(maxsplit=3)[3]}" not in scripts]
+    parts.append(git("rev-parse", *(f"{commit}:{path}" for path in others)))
+    found = hashlib.sha256("\n".join(parts).encode())
     for script in (__file__, edit_cycle.__file__):
         found.update(Path(script).read_bytes())
     found.update(os.environ.get("RUSTFLAGS", "").encode())
@@ -227,7 +231,7 @@ def sources(commit, crate):
 def rust(report, crate, source, target, env, names, jobs):
     """The tests and the release build of one crate, and the path of each executable."""
     built = {name: target / "release" / binaries.file_name(name) for name in names}
-    key = sources(report.data["commit"], crate)
+    key = sources(report.data["commit"], crate, *INPUTS[crate])
     found = report.crate(crate, key, target / "release")
     if "passed" in found:
         return built
@@ -257,7 +261,8 @@ def rust(report, crate, source, target, env, names, jobs):
 
 def cross(report, target, source, output, env):
     """The executables for another system, built and not run. The commit that pins them changes no crate: they stay."""
-    keys = "".join(sources(report.data["commit"], crate) for crate in (*CRATES, "tc"))
+    folder = CROSS[target][0].rpartition("/")[0]
+    keys = "".join(sources(report.data["commit"], crate, folder) for crate in (*CRATES, "tc"))
     key = hashlib.sha256(keys.encode()).hexdigest()
     found = report.crate(target, key, output)
     if found:
@@ -342,7 +347,8 @@ def main(argv=None):
     source, dist = WORK / "source", WORK / "dist"
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(("STUDIOWORKFLOW_", "SW_", "CARGO_TARGET_DIR"))}
-    env.update(RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1", SW_TEST_GPU="0")
+    # The scripts of the other systems have no option for the jobs.
+    env.update(CARGO_BUILD_JOBS=str(args.jobs), RAYON_NUM_THREADS="1", RUST_TEST_THREADS="1", SW_TEST_GPU="0")
     try:
         with report.step("clean copy"):
             clean_copy(commit, source)

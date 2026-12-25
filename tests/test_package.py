@@ -2,6 +2,7 @@
 
 import contextlib
 from contextlib import redirect_stdout
+import functools
 import io
 import json
 import os
@@ -115,22 +116,61 @@ class LocalCiTest(unittest.TestCase):
         self.assertEqual(list(second.data["python"]), ["3.14"])
         self.assertEqual(self.report("b" * 40).data["python"], {}, "another commit")
 
-    def test_the_sources_of_a_crate_include_what_its_tests_read(self):
-        asked = []
+    def test_only_what_can_change_a_build_changes_its_key(self):
+        others = {"linux-x64", "macos-arm64"}
+        everything = ["tools/main.rs", "core/main.rs", "tc/main.rs", "tc/linux/build.py", "tc/mac/build.py",
+                      "studioworkflow/prebuilt.py", "tests/fixtures/one.luau"]
+        changes = [(["studioworkflow/prebuilt.py", "tests/fixtures/one.luau"], {"core", "tc"}),
+                   (["tc/mac/build.py"], {"macos-arm64"}), (["tc/linux/asound.c"], {"linux-x64"}),
+                   (["tc/main.rs"], {"tc", *others}),
+                   (["tools/Cargo.lock", "core/build.rs"], {"tools", "core", *others})]
+        (self.root / "repo").mkdir()
+        self.git("init", "-q")
+        script = "".join(f"commit refs/heads/{name}\ncommitter t <t> 0 +0000\ndata 0\n{start}"
+                         + "".join(f"M 100644 inline {path}\ndata {len(name)}\n{name}\n" for path in paths)
+                         for name, start, paths in [("old", "", everything)] + [
+                             (f"new{number}", "from refs/heads/old\n", paths)
+                             for number, (paths, _) in enumerate(changes)])
+        subprocess.run(["git", "fast-import", "--quiet"], cwd=self.root / "repo", input=script.encode(), check=True)
 
-        def git(*arguments, **options):
-            asked.extend(arguments[1:])
-            return "ids"
+        def keys(commit):
+            found = {}
+            for name in ("tools", "core", "tc", *others):
+                report = mock.Mock(data={"commit": commit, "cross": {}})
+                report.crate.return_value = {"passed": 1, "commit": commit, "files": {}}
+                if name in others:
+                    self.quiet(local_ci.cross, report, name, self.root, self.root, {})
+                else:
+                    local_ci.rust(report, name, self.root, self.root, {}, [], 1)
+                found[name] = report.crate.call_args.args[1]
+            return found
 
-        with mock.patch.object(local_ci, "git", git), \
-                mock.patch.object(local_ci.subprocess, "run", return_value=mock.Mock(stdout=b"rustc")):
-            keys = {crate: local_ci.sources(COMMIT, crate) for crate in ("tools", "core", "tc")}
-        self.assertEqual(asked, [f"{COMMIT}:{path}" for path in ("tools", "core", "studioworkflow", "tc", "tests/fixtures")])
-        self.assertTrue(all(keys.values()))
+        rustc = mock.Mock(**{"run.return_value.stdout": b"rustc"})
+        self.enterContext(mock.patch.multiple(local_ci, git=functools.cache(self.git), subprocess=rustc))
+        before = keys("old")
+        for number, (paths, wanted) in enumerate(changes):
+            with self.subTest(paths=paths):
+                self.assertEqual({name for name, key in keys(f"new{number}").items() if key != before[name]}, wanted)
+
+    def test_a_crate_reads_outside_its_folder_only_what_its_key_covers(self):
         for crate, folders in local_ci.INPUTS.items():
-            text = "".join(path.read_text(encoding="utf-8") for path in (local_ci.ROOT / crate / "src").rglob("*.rs"))
-            for outside in re.findall(r'include_(?:str|bytes)!\("(?:\.\./)+([^"]+)"\)', text):
-                self.assertTrue(outside.startswith(folders), f"{crate} reads {outside}")
+            for path in (local_ci.ROOT / crate / "src").rglob("*.rs"):
+                text = path.read_text(encoding="utf-8")
+                for found in re.finditer(r'include(?:_str|_bytes)?!\("(?:\.\./)+([^"]+)"\)', text):
+                    self.assertTrue(found[1].startswith(folders), f"{path} reads {found[1]}")
+                    # INPUTS are not in the key of the builds for other systems, which run no test.
+                    self.assertRegex(text[:found.start()], r"(?m)^#\[cfg\(test\)\]\nmod ", f"{path} ships {found[1]}")
+
+    def test_the_job_count_reaches_the_builds_for_other_systems(self):
+        def git(*arguments, **options):
+            return '[project]\nversion = "9.8.7"' if arguments[0] == "show" else COMMIT
+
+        with mock.patch.multiple(local_ci, WORK=self.root, git=git, clean_copy=mock.DEFAULT,
+                                 rust=mock.Mock(return_value={}), unchanged=mock.Mock(return_value=True)), \
+                mock.patch.object(local_ci, "cross", side_effect=local_ci.Failed("far enough")) as cross, \
+                mock.patch.dict(os.environ, CARGO_BUILD_JOBS="12"), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.quiet(local_ci.main, ["--cross", "linux-x64", "-j", "3"]), 1)
+        self.assertEqual(cross.call_args.args[-1]["CARGO_BUILD_JOBS"], "3")
 
     def test_a_download_with_other_bytes_is_refused(self):
         answer = mock.MagicMock()
@@ -219,7 +259,7 @@ class LocalCiTest(unittest.TestCase):
 
         def run(commit, code="same"):
             report = local_ci.Report(root / "results", commit, "tree", "9.8.7", True)
-            with mock.patch.object(local_ci, "sources", side_effect=lambda _, crate: f"{crate} {code}"), \
+            with mock.patch.object(local_ci, "sources", side_effect=lambda _, crate, *others: f"{crate} {code}"), \
                     mock.patch.object(local_ci.subprocess, "run", side_effect=build) as cargo:
                 local_ci.cross(report, "linux-x64", root, output, {"RUSTC_WRAPPER": "sccache"})
             self.assertEqual(report.data["cross"], {"linux-x64": {"play_test": local_ci.digest(output / "play_test")}})
