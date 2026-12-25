@@ -114,6 +114,14 @@ class StudioCallTest(unittest.TestCase):
         self.assertEqual(error.details["code"], "studio_script_error")
         self.assertTrue(error.sent)
 
+    def test_a_call_that_never_ran_is_not_blamed_on_its_code(self):
+        game = self.game([[{"placeId": 7, "id": "s1"}]])
+        for said in ("Edit datamodel is not available in Play mode", "Invalid datamodel_type: edit"):
+            error = self.refusal(game, said)
+            self.assertEqual(str(error), f"Studio refused execute_luau: {said}")
+            self.assertEqual(error.details["code"], "studio_refused")
+            self.assertTrue(error.details["action"].startswith("Read back what it may have changed"))
+
     def test_a_refusal_is_bounded_and_keeps_no_credential(self):
         game = self.game([[{"placeId": 7, "id": "s1"}]])
         error = str(self.refusal(game, "first\nx-api-key: abc123\nlast\x00\n" + "y" * 5000))

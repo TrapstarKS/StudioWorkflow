@@ -2,7 +2,7 @@
 
 import re
 
-from .studio_session import _PRIVATE_FIELD
+from .studio_session import EDITS, _PRIVATE_FIELD
 
 
 LIMIT = 700  # characters of a refusal
@@ -32,12 +32,14 @@ def refusal(name, text):
     said = "" if name in ("save_place", "close_place") else reason(text)
     if not said:
         return f"Studio rejected the request. {_DIALOGS}", None
-    if name == "execute_luau":
+    if name == "execute_luau" and _ORIGIN.search(text):  # a call that Studio turned away before it ran has no frame
         return (f"The code failed in Studio: {said}\nWhat it did before the error stays done.",
                 {"code": "studio_script_error",
                  "action": "Read back what the code may have changed, correct it and send the corrected code once."})
+    first = "Read back what it may have changed before sending it again. " if name in EDITS else ""
     return (f"Studio refused {name}: {said}",
-            {"code": "studio_refused", "action": f"Correct the arguments. studio_tools(tool={name!r}) has the schema."})
+            {"code": "studio_refused",
+             "action": f"{first}Correct the arguments. studio_tools(tool={name!r}) has the schema."})
 
 
 def unidentified(row, error):
