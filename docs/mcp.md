@@ -37,7 +37,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 
 | Group | Tools |
 | --- | --- |
-| Session | `setup`, `update`, `status`, `studio` (open the right place, save, saved, close, wait) |
+| Session | `setup`, `update`, `status`, `studio` (open the right place, save, resolve_save, saved, close, wait) |
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
 | Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, get and export inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
@@ -161,7 +161,7 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 | `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
 | `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
-| `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. An absent flag alone cannot authorize closure. |
+| `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. For a Team Create save, [`resolve_save`](studio.md#save-through-team-create) settles it. An absent flag alone cannot authorize closure. |
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
 

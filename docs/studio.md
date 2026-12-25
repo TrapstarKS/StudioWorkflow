@@ -118,11 +118,21 @@ For the `via: "team-create"` response, inspect the current request's `state`, `r
 | `failed` | An explicit failure. Preserve already delivered edits and inspect the diagnostic. |
 | `unconfirmed` | A save may have taken effect. Keep the session intact and use only authorized reads. |
 
-The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`). Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
+The observer process remembers up to 4,096 distinct save request IDs in memory without eviction. Even a request refused as `save_busy` can use a slot. At capacity it blocks new saves (`request_limit`). Reconnecting in the same process preserves the IDs, last confirmed version and any uncertainty block (`prior_save_uncertain`), which a settled save lifts. Report the blocker and preserve the session. Never restart, reconnect or switch routes to bypass it.
 
 Treat a lost reply, timeout after dispatch, stale or mismatched result, or apparent success without a valid version as unconfirmed. The observer may not detect a reply lost in transit. Local IDs cannot prevent duplicate saves on the server. Never resend, even after a process change. An echo, observer reread, local export, accepted task or later version cannot confirm this request.
 
-**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match cannot clear it. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
+**Workspace protection.** If StudioWorkflow cannot link a result to the original Team Create request, `previous_save_unconfirmed` blocks new saves and managed close for that place in this workspace. The block has no automatic expiry. It survives process changes and a switch to Studio, even if the observer reports no uncertainty. A content match of selected files cannot clear it: only the check below does. Pending saves of unknown origin have the same protection. Identified StudioMCP requests follow the [Studio rules](#close-after-verification).
+
+**Settle an unconfirmed save.** `studioworkflow studio-resolve-save --place lobby` or MCP `studio` with `{"action":"resolve_save","place":"lobby"}` reads the newest saved version with the Studio account of this computer, the one that joins the place. It needs neither Studio nor an Open Cloud key. It never saves, publishes or closes. All scripts of that version are compared with the inventory of the place.
+
+| `state` | What was proven |
+| --- | --- |
+| `saved` | The version was made after the request and holds the same scripts, no more and no fewer. The block is gone and no other save is needed. |
+| `not_saved` | No version followed the request, or its scripts differ (`reason`, `paths`). The block is gone and one new save may be requested, with the usual approval. |
+| `blocked` | Nothing was proven and nothing changed. `too_soon` means that less than three minutes passed since the request. Inspect the `code`. |
+
+The answer covers scripts. Instance edits stay unverified (`instance_edits_verified: false`). `observer: "restart_required"` means that the running observer predates this check and refuses saves until it is disconnected and connected again.
 
 #### Save through an already open Studio
 

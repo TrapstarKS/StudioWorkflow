@@ -460,6 +460,14 @@ def parser():
     studio_save.add_argument("--notes", help="request a version history title through save_place")
     progress_option(studio_save)
     readiness_option(studio_save)
+    studio_resolve = commands.add_parser(
+        "studio-resolve-save", help="settle a Team Create save whose receipt was lost, by reading the saved version",
+        description=("Read the newest saved version with the Studio account that joins the place, and compare all of its "
+                     "scripts with the place. The save is settled as saved when that version was made after the request "
+                     "and holds them, and as not saved otherwise, which allows one new save. Without a complete read "
+                     "the block stays. Never saves, publishes or closes."))
+    studio_resolve.add_argument("--place", required=True)
+    progress_option(studio_resolve)
     studio_saved = commands.add_parser(
         "studio-saved", help="check save timing or inspect one version with --path and/or --targets",
         description=("Compare the latest saved version's timestamp with script edits sent by StudioWorkflow. "
@@ -849,6 +857,9 @@ def workspace_command(args, resources, read_only, waiting):
         from .studio import save_place
         return save_place(workspace, args.place, notes=args.notes, progress=progress_callback(args),
                           calls=getattr(args, "operation_calls", None))
+    if args.command == "studio-resolve-save":
+        from .studio import resolve_save
+        return resolve_save(workspace, args.place, progress=progress_callback(args))
     if args.command == "key-check":
         from .studio import key_check
         from .mcp_health import key_result
@@ -939,7 +950,7 @@ def main(argv=None):
                 # A Windows console code page cannot show every character, such as the claude CLI's check marks.
                 text = json.dumps(result, indent=2)
             print(text)
-        if args.command in ("change", "call", "studio-save") and isinstance(result, dict) and result.get("ok") is False:
+        if args.command in ("change", "call", "studio-save", "studio-resolve-save") and isinstance(result, dict) and result.get("ok") is False:
             return 1
         if args.command == "studio-save" and result.get("state") not in ("saved", "nothing_new"):
             return 1

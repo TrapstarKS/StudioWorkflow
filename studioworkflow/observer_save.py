@@ -2,6 +2,7 @@
 
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 import http.client
 import json
 import os
@@ -9,10 +10,11 @@ import re
 import socket
 import sqlite3
 import stat
+import subprocess
 import time
 import uuid
 
-from . import bridge, bridge_ports, edit_owner, installation, studio_lifecycle
+from . import binaries, bridge, bridge_ports, edit_owner, installation, studio_lifecycle
 from .config import MAX_PLACE_ID, read_config
 
 
@@ -20,7 +22,8 @@ VIA = "team-create"
 _TERMINAL = ("studio-open", "stopped", "handed-over-to-studio", "exited")
 _UPDATE = "Update StudioWorkflow and its studioworkflow-tc binary together. Coordinate a restart with the session owner."
 _INSPECT = "Inspect status, sync and history. No automatic retry, disconnect or switch to Studio."
-_UNKNOWN = "A save may have occurred. Do not resend or close. Inspect studio action=saved with paths or targets."
+_UNKNOWN = ("A save may have occurred. Do not resend or close. studio action=resolve_save reads the newest saved version "
+            "and settles it.")
 _ACTIONS = {
     "observer_update_required": _UPDATE,
     "unsupported_notes": "Team Create save does not accept notes.",
@@ -31,6 +34,8 @@ _MAX_REPLY = 8192
 _QUEUE_SECONDS = 1.5
 _FRESH_SECONDS = 5  # The observer and its heartbeat report every second.
 _RESPONSE_SECONDS = 45  # Observer operation and HTTP limits are 35 s and 41 s from TCP accept.
+_LANDED_SECONDS = 180  # The engine itself waits 120 s for Team Create to answer a save.
+_READ_SECONDS = 240
 
 
 def observer_port(status, bridge_port=None):
@@ -384,3 +389,118 @@ def try_save(ws, place, notes, progress, process_started, calls):
         if not attempted:
             return _answer(place, "blocked", "observer_unavailable")
     return _answer(place, "unconfirmed", "save_unconfirmed")
+
+
+def _read_saved(ws, place):
+    """The newest saved version, read by the observer binary with the Studio account that joins the place:
+    its number, its time on the clock of this computer and the hash of each script."""
+    command = [str(binaries.cargo_binary("studioworkflow-tc")), "--root", str(ws.root), "--place", place, "--read-saved"]
+    run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         timeout=_READ_SECONDS, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if not run.stdout.strip():
+        raise _Blocked("observer_update_required")  # An older binary does not know the option.
+    data = json.loads(run.stdout.decode("utf-8"), object_pairs_hook=_unique)
+    if run.returncode or "error" in data:
+        code = data.get("error")
+        raise _Blocked(code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,63}", code) else "saved_version_unreadable")
+    scripts, version = data["scripts"], data["version"]
+    if (data["place_id"] != ws.config["places"][place]["place_id"] or type(version) is not int or version <= 0
+            or not isinstance(scripts, dict)
+            or not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha) for sha in scripts.values())):
+        raise ValueError
+    from .studio import parse_time
+    # Roblox stamps the version with its own clock. Its Date header drops the fraction of the second and the local
+    # time is from before the question, so a version of just before the request never passes for a later one.
+    ahead = parsedate_to_datetime(data["server_time"]).timestamp() + 1 - data["local_time"]
+    return version, parse_time(data["created"]) - ahead, scripts
+
+
+def _inventory(ws, place):
+    with ws.connect() as db:
+        db.execute("BEGIN")
+        session = db.execute("SELECT complete FROM sessions WHERE place=?", (place,)).fetchone()
+        if not session or session["complete"] != 1 or db.execute(
+                "SELECT 1 FROM operations WHERE place=? AND state IN ('queued','delivered','uncertain') LIMIT 1",
+                (place,)).fetchone():
+            raise _Blocked("sync_pending")
+        return dict(db.execute("SELECT path,hash FROM scripts WHERE place=?", (place,)).fetchall())
+
+
+def _settle_observer(ws, place, process_started):
+    """The process that sent the save refuses another one until it is told."""
+    try:
+        found = bridge._observer_record(ws.state, place, ws.config["places"][place]["place_id"])
+    except FileNotFoundError:
+        found = None
+    record = found[2] if found else {}
+    port = observer_port(record, ws.config["port"])
+    if not port:
+        return "not_running"
+    try:
+        # The key goes only to the observer that owns the port.
+        if type(process_started(record, port)) not in (int, float):
+            return "restart_required"
+        expected = dict(place_id=record["place_id"], session=record["session"], epoch=record["epoch"],
+                        request_id=uuid.uuid4().hex)
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as connection:
+            connection.request("POST", "/", json.dumps({"op": "save_settled", **expected}).encode(),
+                               headers(bridge_ports.health_key(ws.state)))
+            reply = json.loads(connection.getresponse().read(_MAX_REPLY))
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        return "restart_required"
+    if reply.get("state") == "settled" and all(reply.get(key) == value for key, value in expected.items()):
+        return "settled"
+    return "busy" if reply.get("state") == "blocked" else "restart_required"
+
+
+def resolve(ws, place, progress, process_started):
+    """Settles a Team Create save without a receipt by reading the newest saved version. Never asks for a save."""
+    with studio_lifecycle.operation(ws, place, "resolve_save") as operation:
+        if not operation.data.get("unconfirmed_receipt"):
+            result = dict(place=place, state="nothing_to_resolve", ok=True, next="No save of this place waits for a receipt.")
+        else:
+            try:
+                result = _resolve(ws, place, operation, progress, process_started)
+            except _Blocked as error:
+                result = _unresolved(place, str(error))
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError, sqlite3.Error,
+                    subprocess.SubprocessError):
+                result = _unresolved(place, "saved_version_unreadable")
+        operation.finish(result)
+        return result
+
+
+def _unresolved(place, code):
+    return dict(place=place, state="blocked", ok=False, code=code, retryable=code in ("too_soon", "sync_pending", "observer_busy"),
+                next="Nothing changed: the save stays unconfirmed and blocks the next one. Correct the cause, then ask again.")
+
+
+def _resolve(ws, place, operation, progress, process_started):
+    if not studio_lifecycle.blocks_studio_save(operation.data):
+        raise _Blocked("studio_receipt")  # Studio reports its own saves. Its window and dialogs tell the outcome.
+    asked = operation.data.get("save_requested_at")
+    progress.update("reading_saved_version")
+    if asked is not None and time.time() - asked < _LANDED_SECONDS:
+        raise _Blocked("too_soon")
+    version, created, saved = _read_saved(ws, place)
+    current = _inventory(ws, place)
+    if not current or not saved:
+        raise _Blocked("inventory_empty")
+    different = sorted(path for path in current.keys() | saved.keys() if current.get(path) != saved.get(path))
+    since = asked is not None and created >= asked
+    observer = _settle_observer(ws, place, process_started)
+    if observer == "busy":
+        raise _Blocked("observer_busy")
+    operation.settle()
+    held = since and not different
+    result = dict(place=place, state="saved" if held else "not_saved", ok=True, version=version, scripts=len(saved),
+                  saved_seconds_ago=round(time.time() - created), receipt_confirmed=False, instance_edits_verified=False,
+                  observer=observer)
+    if held:
+        result["next"] = f"Version {version} was made after the request and holds every script of the place. No other save is needed."
+    else:
+        result.update(reason="scripts_differ" if different else "no_version_since_the_request", different=len(different),
+                      paths=different[:20], next="The place may be saved again, once, with studio action=save.")
+    if observer == "restart_required":
+        result["next"] += " The running observer still refuses to save: it needs disconnect and connect first."
+    return result

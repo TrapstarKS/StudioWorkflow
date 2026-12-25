@@ -293,6 +293,33 @@ fn timeout_quarantines_late_receipts_for_the_connection() {
 }
 
 #[test]
+fn a_settled_save_frees_the_connection_only_when_nothing_can_still_answer() {
+    let mut saves = Saves::default();
+    let rx = enqueue(&mut saves, 1);
+    saves.pending.as_mut().unwrap().attempt = Some(attempt());
+    let mut state = pending(Instant::now());
+    assert_eq!(saves.settle(&mut state), Outcome::Blocked("save_state_busy"));
+    saves.interrupt("timeout");
+    assert_eq!(rx.try_recv().unwrap().1["state"], "unconfirmed");
+    assert_eq!(saves.settle(&mut state), Outcome::Blocked("save_state_busy"));
+    assert_eq!(enqueue(&mut saves, 2).try_recv().unwrap().1["code"], "prior_save_uncertain");
+    // The late receipt sets the floor: the same version can never confirm the next save.
+    state = done(Some(43));
+    assert_eq!(saves.settle(&mut state), Outcome::Settled);
+    assert!(matches!(state, SaveState::Idle));
+    assert_eq!(saves.previous, Some(43));
+    assert!(enqueue(&mut saves, 3).try_recv().is_err());
+    for mut state in [SaveState::Idle, SaveState::Failed("opaque".into()), done(None)] {
+        let mut saves = Saves::default();
+        saves.uncertain = true;
+        saves.previous = Some(43);
+        assert_eq!(saves.settle(&mut state), Outcome::Settled);
+        assert!(can_start(&state, saves.previous));
+        assert_eq!(saves.previous, Some(43));
+    }
+}
+
+#[test]
 fn explicit_foreign_owner_or_play_never_completes_a_save() {
     let bound = json!({"place_id":20, "session":"tc12-s1", "epoch":0, "mode":"Edit"});
     assert!(same_owner(&bound, 20, "tc12-s1", 0));

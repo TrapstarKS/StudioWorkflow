@@ -52,10 +52,11 @@ SHORT = {
     "play": ("The game without Studio. action: run (default: file, or place with source=saved while Studio has it open; "
              "seconds, steps, mode), assets (prepares authorized assets and runs nothing). A long run returns run_id to "
              "read later.", "run", {"run": ("play_test", {}), "assets": ("seed_assets", {})}),
-    "studio": ("The open Studio. action: open, save, saved (checks a version: paths), close, wait, tools (what Studio "
-               "offers now), call (tool, arguments with a pinned studio_id). Opening, saving and closing each need the "
+    "studio": ("The open Studio. action: open, save, resolve_save (settles a save without receipt), saved "
+               "(checks a version: paths), close, wait, tools (what Studio offers now), call (tool, arguments with a "
+               "pinned studio_id). Opening, saving and closing each need the "
                "user's approval. Never stop someone's Play.", None, {
-                   **same("studio", "open", "save", "saved", "close", "wait"),
+                   **same("studio", "open", "save", "resolve_save", "saved", "close", "wait"),
                    "tools": ("studio_tools", {}), "call": ("studio_call", {})}),
     "place_file": ("Reads a .rbxl or .rbxm file offline. action: tree (default), find (name, class), get (path, "
                    "properties), export (out).", "tree", same("rbxl_query", "tree", "find", "get", "export")),

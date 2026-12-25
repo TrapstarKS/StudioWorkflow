@@ -1,0 +1,143 @@
+//! What the newest saved version of the place holds, or one of the last ten, read with the Studio account
+//! that joins Team Create. Reads only: one list of versions and one download, and nothing is kept on disk.
+
+use crate::paths;
+use kiu_core::{Doc, Variant};
+use kiu_net::account::Session;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+const MOST_BYTES: u64 = 512 * 1024 * 1024;
+type Answer<T> = Result<T, String>;
+
+/// Newest first: (number, creation time as Roblox writes it).
+fn versions(listing: &Value) -> Vec<(u64, String)> {
+    let mut found: Vec<(u64, String)> = listing["data"].as_array().into_iter().flatten()
+        .filter_map(|v| Some((v["assetVersionNumber"].as_u64().filter(|n| *n > 0)?, v["created"].as_str()?.to_owned())))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+}
+
+fn location(answer: &Value) -> Option<&str> {
+    let url = answer["locations"][0]["location"].as_str()?;
+    let host = url.strip_prefix("https://")?.split(['/', '?']).next()?;
+    (host.ends_with(".rbxcdn.com") || host.ends_with(".roblox.com")).then_some(url)
+}
+
+/// Each watched script by its path in `Files/`, named by the code that names it for the bridge.
+fn scripts(doc: &Doc) -> Answer<Map<String, Value>> {
+    let mut layout = paths::Layout::default();
+    layout.refresh(doc);
+    let mut found = Map::new();
+    for placed in &layout.scripts {
+        let source = match doc.get_prop(placed.r, "Source") {
+            Some(Variant::String(text)) => text,
+            _ => return Err("saved_source_unreadable".into()),
+        };
+        let digest: String = Sha256::digest(source.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        found.insert(placed.file(doc).0, json!(digest));
+    }
+    Ok(found)
+}
+
+fn bytes_of(url: &str) -> Answer<Vec<u8>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(150))).build().into();
+    let mut answer = agent.get(url).call().map_err(|_| "saved_download_failed")?;
+    answer.body_mut().with_config().limit(MOST_BYTES).read_to_vec().map_err(|_| "saved_download_failed".into())
+}
+
+/// The clock that stamps the versions. Asked without the account.
+fn server_time() -> Answer<String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20))).build().into();
+    let answer = agent.get("https://apis.roblox.com/").call().map_err(|_| "roblox_clock_unavailable")?;
+    answer.headers().get("date").and_then(|v| v.to_str().ok()).map(str::to_owned).ok_or("roblox_clock_unavailable".into())
+}
+
+/// How many instances each service holds.
+fn instances(doc: &Doc) -> Map<String, Value> {
+    let mut found = Map::new();
+    for &service in doc.children_of(doc.root()) {
+        let mut stack = vec![service];
+        let mut count = 0;
+        while let Some(r) = stack.pop() {
+            let children = doc.children_of(r);
+            count += children.len();
+            stack.extend(children);
+        }
+        found.insert(doc.name_of(service).to_string(), json!(count));
+    }
+    found
+}
+
+fn read(place: u64, wanted: Option<u64>) -> Answer<Value> {
+    let session = Session::from_studio().map_err(|_| "studio_account_unavailable")?;
+    let listing = session.get_json(&format!("https://develop.roblox.com/v1/assets/{place}/saved-versions?limit=10&sortOrder=Desc"))
+        .map_err(|_| "saved_versions_refused")?;
+    let local = crate::now();
+    let clock = server_time()?;
+    let versions = versions(&listing);
+    let (version, created) = versions.iter().find(|v| wanted.is_none_or(|n| n == v.0)).cloned()
+        .ok_or(if versions.is_empty() { "saved_versions_refused" } else { "saved_version_not_listed" })?;
+    let answer = session.get_json(&format!("https://assetdelivery.roblox.com/v2/assetId/{place}/version/{version}"))
+        .map_err(|_| "saved_version_refused")?;
+    let data = bytes_of(location(&answer).ok_or("saved_version_refused")?)?;
+    let doc = Doc::new(kiu_core::io::read_dom(&data).map_err(|_| "saved_place_unreadable")?);
+    Ok(json!({
+        "place_id": place, "version": version, "created": created, "server_time": clock, "local_time": local,
+        "versions": versions.iter().map(|(n, at)| json!({ "version": n, "created": at })).collect::<Vec<_>>(),
+        "instances": instances(&doc), "scripts": scripts(&doc)?,
+    }))
+}
+
+pub fn report(place: u64, version: Option<u64>) -> i32 {
+    let (body, code) = match read(place, version) {
+        Ok(body) => (body, 0),
+        Err(error) => (json!({ "place_id": place, "error": error }), 1),
+    };
+    println!("{body}");
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_come_newest_first_and_only_with_a_number_and_a_time() {
+        let listing = json!({"data": [
+            {"assetVersionNumber": 134, "created": "2026-12-25T00:52:00.1Z"},
+            {"assetVersionNumber": 135, "created": "2026-12-25T02:12:58Z", "isPublished": false},
+            {"assetVersionNumber": 0, "created": "2026-12-25T02:12:58Z"}, {"assetVersionNumber": 136}, {"created": "x"},
+        ]});
+        assert_eq!(versions(&listing).iter().map(|v| v.0).collect::<Vec<_>>(), [135, 134]);
+        assert!(versions(&json!({"errors": [{"code": 0}]})).is_empty());
+    }
+
+    #[test]
+    fn a_copy_comes_only_from_roblox() {
+        let at = |url: &str| json!({"locations": [{"location": url}]});
+        assert!(location(&at("https://c0.rbxcdn.com/abc?x=1")).is_some());
+        for bad in ["http://c0.rbxcdn.com/abc", "https://rbxcdn.com.example.com/a", "https://example.com/.rbxcdn.com", ""] {
+            assert!(location(&at(bad)).is_none(), "{bad}");
+        }
+        assert!(location(&json!({"errors": [{"message": "refused"}]})).is_none());
+    }
+
+    #[test]
+    fn scripts_are_named_as_the_bridge_names_them() {
+        use kiu_core::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+        dom.insert(service, InstanceBuilder::new("ModuleScript").with_name("Main")
+            .with_property("Source", Variant::String("return 1".into())));
+        let doc = Doc::new(dom);
+        let found = scripts(&doc).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(Value::Object(instances(&doc)), json!({"ReplicatedStorage": 1}));
+        assert_eq!(found["ReplicatedStorage/Main.luau"], "486d9affb60dbb0063b03d8e23a6ccf6364ce203dc3a9f56f20e750eb41ecade");
+    }
+}
