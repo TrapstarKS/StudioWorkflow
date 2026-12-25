@@ -230,7 +230,7 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 - For a new game, run `init` in a fresh folder. Do not copy another game's `studio-workflow.json` or `.studio-workflow/`: they identify one installation and hold private state. The catalog refuses the same installation under two names.
 - The catalog is a local `studio-workflows.json` with names, folders and installation identities. Adding an entry starts nothing, and `projects remove NAME` removes only the entry.
 - `run`, `stop` and `status` take project names or an explicit `--all`. Startup refuses shared folders, installation identities, ports or Place IDs before it launches anything.
-- `projects list` reads only the catalog and returns 50 entries by default (`--limit`, `--offset`). `projects status` reads compact state. For a live check use the game's own `doctor`.
+- `projects list` returns 50 entries of the catalog by default (`--limit`, `--offset`). `unregistered` adds up to eight other games found on this computer, each with the command that registers it: the ones whose bridge ran once, in the folders beside the catalog or started at login. It opens no index. The bridge keeps that memory in `.studioworkflow/workspaces.json` of your user folder. `projects status` reads compact state. For a live check use the game's own `doctor`.
 - Source commands still go to the game's folder: `studioworkflow --root /path/to/GameA search "Inventory" --place lobby`.
 - Login startup or a plain `run` for one game still works. Pick one owner for each game folder instead of also starting it through a group.
 - A big catalog does not need every game running. Each active bridge uses resources, and how many Studio windows fit depends on the machine.
