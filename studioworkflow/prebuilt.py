@@ -178,10 +178,31 @@ MACOS_ARM64_182 = Manifest("1.8.2", "macos-arm64",
                                "rbx_query": "98ddd4486ba2d254a4f06b6a21e6939d74a1a3ae38d3e81f6130855408b9949f",
                                "studioworkflow-tc": "b9f177303b417104b89613b2974ed3f2d251df7a5a5cf80980af90814773a0a9",
                            })
+WINDOWS_183 = Manifest("1.8.3", "windows-x64",
+                       "c8472b5d90541ba7a92cc329c02e30e4cc00d1209a28420f08717c3c24d3d1e1", {
+                           "luau_check.exe": "2b00c3db6d212696c657e17dafa1a4c46e4135738cf90cb8f7be9f7437fce35a",
+                           "play_test.exe": "52074573ec5eae6efd24c83f8a6a926dbdd67d33d7c6d2efced1a478d7d57c3c",
+                           "rbx_query.exe": "1334d7a8df1c730b8d7383624aa4ff0e3ac63f08d263f75117c1c221d3456b9f",
+                           "studioworkflow-tc.exe": "a487544ab2f8cb025f5f340fcd08655de3fa3669b0945d412bfc501a662a4034",
+                       })
+LINUX_183 = Manifest("1.8.3", "linux-x64",
+                     "8455dd57a2a6ec2485923d70c0012a394cbad3f7292bca27920ddc687014eb5f", {
+                         "luau_check": "c3f7e13f98c5e44d8e609f9b22ce9d65ea86c98c3c0d2837d1e4997f56069d76",
+                         "play_test": "24051fde4a8a717244103b5d90fd684ec02fa33edfa9a9dc4c34c42408bf0e94",
+                         "rbx_query": "454050116359053b3e1173671c52d8458f49b921f527efd50beda6cb0da2e942",
+                         "studioworkflow-tc": "9d7bc647d141b9417a44cc60819ea73bb96d9fa8902142e4587db2dc6c6e03df",
+                     })
+MACOS_ARM64_183 = Manifest("1.8.3", "macos-arm64",
+                           "f31209b76c3ee9346c34815e82f7725688f52b014ab21183d9cafdc4123e15a2", {
+                               "luau_check": "9e4199a9bea8ff9aaf4805af7ba7c1ac088a5b5a9c67de7d964b59e72851ccc9",
+                               "play_test": "f14d72690b19c40bc9da8916976c1c4e85e2c4a65bf3b75d794ca0568043a5ad",
+                               "rbx_query": "76acce23aec696278123742a4623c7c085db7d5b54c4e1f60e6f4f17f439f34f",
+                               "studioworkflow-tc": "ebd546a15bcfa34657265824803cc42654ff2f6675da0b30e3445a8f6d462e32",
+                           })
 # tests/package.py adds the manifests of a new version here after its final build. Until then its Windows setup stops.
 _WINDOWS = (WINDOWS_110, WINDOWS_120, WINDOWS_130, WINDOWS_140, WINDOWS_150, WINDOWS_160, WINDOWS_161,
-            WINDOWS_170, WINDOWS_171, WINDOWS_172, WINDOWS_180, WINDOWS_181, WINDOWS_182)
-_PORTABLE = (LINUX_181, MACOS_ARM64_181, LINUX_182, MACOS_ARM64_182)
+            WINDOWS_170, WINDOWS_171, WINDOWS_172, WINDOWS_180, WINDOWS_181, WINDOWS_182, WINDOWS_183)
+_PORTABLE = (LINUX_181, MACOS_ARM64_181, LINUX_182, MACOS_ARM64_182, LINUX_183, MACOS_ARM64_183)
 RELEASES = {(release.version, release.target): release for release in (*_WINDOWS, *_PORTABLE)}
 
 
