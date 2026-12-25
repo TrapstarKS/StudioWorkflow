@@ -94,11 +94,12 @@ INSTRUCTIONS = (
     "create=true and paths. studio/<place>/Source is a read-only mirror: never edit it. instances answers with the "
     "place in the observer, in Studio or closed: read source and age_seconds. Never repeat a write whose result is "
     "unknown: read the target first. Never stop a Play, save, close, connect or publish without the user's approval "
-    "of that kind of action and place. One already given for this work counts, except to publish. Pass confirm=true "
-    "only for it. A subagent delivers its own files, returns path and state, and never saves. Answers, hints and "
-    "guides can use older names (wait_synced, explorer, studio_call): help says which tool and action each one is. "
-    "The client prefixes these names. Do not register the server again. A StudioWorkflow command named in CLAUDE.md "
-    "or AGENTS.md comes first. On \"session expired\" use the CLI with --root GAME_FOLDER.")
+    "of that kind of action and place. One already given for this work counts, except to publish, take over, close "
+    "Studio, stop a Play, change live data or spend Robux. Pass confirm=true only for it. A subagent delivers its "
+    "own files, returns path and state, and does not save unless told to. Answers, hints and guides can use older "
+    "names (wait_synced, explorer, studio_call): help says which tool and action each one is. The client prefixes "
+    "these names. Do not register the server again. A StudioWorkflow command named in CLAUDE.md or AGENTS.md comes "
+    "first. On \"session expired\" use the CLI with --root GAME_FOLDER.")
 
 
 def short_list():
