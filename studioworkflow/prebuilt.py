@@ -6,7 +6,6 @@ import contextlib
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import zlib
 
 from . import __version__
@@ -513,6 +511,7 @@ def install(release, archive=None):
         staging.mkdir()
         with tempfile.TemporaryFile(dir=tmp) as data:
             if archive is None:
+                import urllib.request
                 from .packages import tls_context
                 deadline = time.monotonic() + DOWNLOAD_SECONDS
                 with urllib.request.urlopen(release.url, timeout=60, context=tls_context()) as source:
@@ -567,6 +566,7 @@ def configured_archive():
 
 def main(argv=None):
     import argparse
+    import http.client
     import zipfile
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", type=Path, help="local ZIP matching the selected manifest")

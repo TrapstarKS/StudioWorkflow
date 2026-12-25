@@ -5267,7 +5267,7 @@ TOOLS = {
                  "limit": {**N, "description": "max distinct lines (default 100, newest kept)"}}),
     "check_syntax": (tool_check_syntax, "Syntax check: compiles every script file in studio/<place>/Files like "
                      "loadstring(source) (nothing runs) and lists the files that do not compile, with line and message. "
-                     "Offline, no Studio needed. For one edited file prefer wait_synced with check_syntax=true.",
+                     "Offline, no Studio needed. At the end of a task prefer finish, which does this first.",
                      {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                  "description": "only these files (default: every file)"},
                       "limit": {**N, "description": "max errors listed (default 50)"}}),

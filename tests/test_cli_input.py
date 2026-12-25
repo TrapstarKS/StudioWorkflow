@@ -180,7 +180,7 @@ class LoadingTests(Case):
                              capture_output=True, text=True, timeout=60)
         loaded = set(run.stdout.split())
         self.assertIn("studioworkflow.syntax", loaded, run.stderr[-500:])
-        self.assertFalse(loaded & {"studioworkflow.bridge", "studioworkflow.mcp", "getpass"})
+        self.assertFalse(loaded & {"studioworkflow.bridge", "studioworkflow.mcp", "http.client", "getpass"})
 
 
 if __name__ == "__main__":
