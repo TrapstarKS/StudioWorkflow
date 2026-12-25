@@ -444,7 +444,7 @@ Assets that did not load and web calls refused because HTTP is off are counted i
 - **Display limits.** `output_dropped`, `problems.more`, `errors_more` and `warnings_more` alone do not fail Play. For a compact visual reply inspect the full report at `log`.
 - **Lost evidence.** Look for `log_incomplete` directly on a single run or inside each `runs[]` entry. Inspect `sequence_gap`, `signals_lost`, `kicks_incomplete` and `ungrouped`. Counts cover observed lines only. The marker survives a compact capture reply and disqualifies the run as a reference. Reduce noisy output or shorten the scenario before retrying.
 
-**What MCP leaves out.** A default report over 1,200 characters is shortened, and `omitted` names each shortened or removed field:
+**What MCP leaves out.** A default report over 1,200 characters is shortened, and `omitted` names each shortened or removed field (a zero `asset_retry_count` or `steps_skipped` just goes):
 
 - `steps` keeps the steps that failed, answered a value or carry a warning. `summary` counts them all.
 - A capture keeps its path, size, frame, `run` and what it lacks, with three sample IDs for each reason. The camera, the timings and a list equal to the one of an earlier frame go.

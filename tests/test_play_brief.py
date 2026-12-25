@@ -61,7 +61,13 @@ class Brief(unittest.TestCase):
         self.assertEqual(second["missing"], "as in frame 1")
         self.assertEqual(short["local_scripts"]["changed"][5:], ["+7 more"])
         self.assertLess(size(short), size(REPORT) / 2)
-        self.assertEqual(set(omitted), {"steps", "visual", "asset_retry_count", "asset_failures_truncated", "local_scripts"})
+        self.assertEqual(set(omitted), {"steps", "visual", "local_scripts"})
+
+    def test_a_count_of_nothing_and_another_order_are_no_omission(self):
+        report = {"ok": False, "summary": "x" * 1300, "steps_skipped": 0, "problems": {"total": 2, "groups": [
+            {"level": "warning", "message": "slow"}, {"level": "error", "message": "boom"}]}}
+        short, omitted = brief(report, self.told)
+        self.assertEqual((omitted, [group["message"] for group in short["problems"]["groups"]]), ([], ["boom", "slow"]))
 
     def test_what_the_session_heard_is_not_told_again_but_a_new_fact_is(self):
         brief(REPORT, self.told)
@@ -125,7 +131,7 @@ class Answer(unittest.TestCase):
             self.assertFalse(mcp.PLAYS)
 
     def test_an_answer_that_would_not_be_shorter_is_whole(self):
-        report = {"ok": True, "summary": "x" * 1300, "asset_retry_count": 0}
+        report = {"ok": True, "summary": "x" * 1300, "steps": [{"i": 1, "wait": 1, "ok": True}]}
         playtest.play_test.side_effect = lambda *_, **__: dict(report)
         self.assertEqual(self.play(file="p.rbxl"), report)
         self.assertFalse(mcp.PLAYS)

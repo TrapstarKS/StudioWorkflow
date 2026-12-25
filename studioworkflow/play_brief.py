@@ -94,9 +94,9 @@ def brief(report, told):
         if isinstance(items, list):
             out[key] = [item for item in items if not (isinstance(item, str) and once(item) and told((key, _skeleton(item))))]
 
-    for key, nothing in (("asset_retry_count", 0), ("asset_failures_truncated", False), ("steps_skipped", 0)):
-        if key in out and out[key] == nothing:
-            del out[key]
+    unsaid = {key for key in ("asset_retry_count", "asset_failures_truncated", "steps_skipped") if key in out and not out[key]}
+    for key in unsaid:
+        del out[key]
     if isinstance(out.get("steps"), list):
         out["steps"] = _steps(out["steps"])
     if isinstance(visual, dict):
@@ -128,6 +128,8 @@ def brief(report, told):
         groups = [group for group in problems["groups"] if not (
             isinstance(group, dict) and group.get("level") == "warning" and str(group.get("message")).startswith("[kiustudio]")
             and told(("warnings", _skeleton(group["message"]))))]
+        if len(groups) == len(problems["groups"]):
+            unsaid.add("problems")  # only in another order
         groups.sort(key=lambda group: not (isinstance(group, dict) and group.get("level") == "error"))
         out["problems"] = {**problems, "groups": groups}
     scripts = out.get("local_scripts")
@@ -136,4 +138,4 @@ def brief(report, told):
     for key in ("steps", "hints", "warnings", "assets_failed_no_id", "engine_gaps"):
         if key in out and not out[key] and report[key]:
             del out[key]
-    return out, [key for key in report if key not in out or out[key] != report[key]]
+    return out, [key for key in report if key not in unsaid and (key not in out or out[key] != report[key])]
