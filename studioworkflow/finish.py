@@ -10,11 +10,13 @@ import time
 
 from . import mcp_jobs, observer_save
 from .change import CLOUD_VERSION_PROOF
+from .mcp_bridge import WAIT_PATHS
 
 LISTED = 20
 SAVE_MARGIN = 5  # seconds that keep the verdict of a sync that did not end inside the call that asked for a save
 SAVED_PATHS = 32  # files that one read of a saved version compares
 IN_PLACE = ("in_sync", "applied")
+NOT_SENT = ("held", "blocked", "package")  # what the bridge says of a pending edit that waits for a decision
 EARLIER = "previous_save_unconfirmed"  # the code of a save that an older one without an answer holds back
 AGAIN = "The sync goes on by itself. Call finish again with the same paths."
 NEXT = {
@@ -24,6 +26,7 @@ NEXT = {
     "offline": "status says what is connected and what to call. Do not report the files as delivered.",
     "not_in_place": "Settle each file by its state, then call finish again. Do not report them as delivered.",
 }
+ON_ITS_WAY = "The bridge has not closed an earlier edit, which can still reach the place. Call finish again."
 CHANGED = "A file changed while it was being checked. Call finish again."
 NEVER_AGAIN = "Do not save again. "
 SETTLE = NEVER_AGAIN + "studio action=resolve_save settles it: it reads the saved versions and saves nothing."
@@ -91,23 +94,26 @@ def in_place(core, game, place, paths, deadline, offline_wait):
     phase("checking_files")
     base, whole = {"ok": False, "place": place}, not paths
     if whole:
-        listed = core.differing_files(game.cli("changes", "--place", place))
+        reply = game.cli("changes", "--place", place)
+        listed = core.differing_files(reply)
         if listed is None:
             raise core.ToolError(core.UNDATED_NOTE)
-        paths = sorted(listed)
+        # A blocked file is asked about by name: its text can equal the place's while the answer to a write is unknown.
+        blocked = ((reply.get("status") or {}).get(place) or {}).get("sync_issues") or []
+        paths = sorted({*listed, *(issue["path"] for issue in blocked if issue.get("path"))})
     files, watched = core.place_files(game, place), None if whole else paths
     before = stamps(core, files, watched)
     present = [] if whole else [path for path in paths if before[path]]
     syntax = compiled(core, game, place, present) if whole or present else {}
     if syntax.get("ok") is False:
         return {**base, "verdict": "syntax_error", "errors": syntax.get("errors"),
+                **({"error_count": syntax["error_count"]} if syntax.get("truncated") else {}),
                 "next": "Fix these lines and call finish again. A saved file is sent as it is, so the place can already "
                         "hold this text."}
     unchecked = {} if syntax.get("ok") else {"syntax": "not_checked", "syntax_note": syntax.get("error")} if syntax else {}
     if paths:
         phase("waiting_for_sync")
-        answer = core.tool_wait_synced(game, {"place": place, "paths": paths, "offline_wait": offline_wait,
-                                              "timeout": max(0.0, deadline - time.monotonic())})
+        answer = waited(core, game, place, paths, deadline, offline_wait)
         rows = answer["files"]
         # A write can be confirmed while a newer text of the same file still waits.
         left = [row if row["state"] not in IN_PLACE else {**row, "state": "pending"} for row in rows
@@ -116,16 +122,43 @@ def in_place(core, game, place, paths, deadline, offline_wait):
             return {**base, **unchecked, **undelivered(left, len(rows), answer)}
     if whole:
         phase("comparing_place")
+        status = quiet(core, game, place)  # before the comparison: a write that lands after it would go unseen
         compared = game.cli("verify", "--place", place, "--limit", LISTED)
     if before != stamps(core, files, watched):
         return {**base, "verdict": "pending", "next": CHANGED}
     if whole:
         if compared.get("in_sync") is not True or (compared.get("inventory") or {}).get("state") != "current":
-            return {**base, **unchecked, **different(compared)}
+            return {**base, **unchecked, **different(compared, core.mcp_bridge.in_play(status))}
+        if status.get("sync_pending"):  # every text is equal now, but a write that already left can still land
+            return {**base, **unchecked, "verdict": "pending", "next": ON_ITS_WAY}
     return {"ok": True, "verdict": "in_place", "place": place, "checked": compared["matching"] if whole else len(paths),
             **unchecked, "delivered": paths, "checked_files": ((files,), before, watched),
             "next": ("The place holds these files, but nothing compiled them: syntax_note says why." if unchecked else
                      "Nothing else to check: the place holds these files. No saved version was compared.")}
+
+
+def waited(core, game, place, paths, deadline, offline_wait):
+    """wait_synced in lists that the bridge answers itself: a longer one is read file by file from the index."""
+    answers = [core.tool_wait_synced(game, {"place": place, "paths": paths[start:start + WAIT_PATHS],
+                                            "offline_wait": offline_wait if not start else 0,
+                                            "timeout": max(0.0, deadline - time.monotonic())})
+               for start in range(0, len(paths), WAIT_PATHS)]
+    if len(answers) == 1:
+        return answers[0]
+    seen = [answer["inventory"] for answer in answers if answer.get("inventory")]
+    return {"files": [row for answer in answers for row in answer["files"]],
+            "inventory": next((one for one in seen if one.get("state") != "current"), None),
+            "note": " | ".join(dict.fromkeys(answer["note"] for answer in answers if answer.get("note"))) or None}
+
+
+def quiet(core, game, place):
+    """The status of the place once no write is on its way, or as it is after the time the bridge takes to close its rows."""
+    until = time.monotonic() + SYNC_SETTLES
+    while True:
+        status = game.cli("status", "--place", place).get(place) or {}
+        if not status.get("sync_pending") or status.get("state") != "ready" or time.monotonic() >= until or core.CALLS.gave_up():
+            return status
+        time.sleep(0.1)
 
 
 def compiled(core, game, place, paths):
@@ -137,9 +170,11 @@ def compiled(core, game, place, paths):
 
 def undelivered(rows, total, answer):
     unseen = (answer.get("inventory") or {}).get("state", "current") != "current"
+    # Only the first ones are listed, and one that needs a decision must not hide behind those on their way.
+    rows = sorted(rows, key=lambda row: row["state"] == "pending" and row.get("sync") not in NOT_SENT)
     states = {row["state"] for row in rows}
     playing = any(row.get("blocked_by") == "play" for row in rows)
-    waiting = states <= {"pending"} and not any(row.get("sync") in ("held", "blocked", "package") for row in rows)
+    waiting = states <= {"pending"} and not any(row.get("sync") in NOT_SENT for row in rows)
     kind = ("play" if playing else "pending" if waiting else "busy" if "busy" in states else
             "offline" if unseen or states & {"offline", "waiting_for_editor", "unknown"} else "not_in_place")
     kept = [{key: row[key] for key in ("path", "state", "sync", "detail", "operation", "result", "next") if row.get(key)}
@@ -152,13 +187,15 @@ def undelivered(rows, total, answer):
             "next": next((row["next"] for row in kept if "next" in row), NEXT[kind])}
 
 
-def different(compared):
+def different(compared, playing):
     counts = {key: compared[key] for key in ("differing_count", "local_only_count", "missing_local_count") if compared.get(key)}
     lists = {key: compared[key] for key in ("differing", "local_only", "missing_local") if compared.get(key)}
     observed = compared.get("state") == "ready" and (compared.get("inventory") or {}).get("state") == "current"
-    kind = {"play": "play", "refreshing": "pending"}.get(compared.get("state"), "not_in_place" if observed else "offline")
-    return {"verdict": "pending" if kind == "play" else kind, "in_place": compared.get("matching"), **counts, **lists,
-            "next": NEXT[kind]}
+    kind = "play" if playing or compared.get("state") == "play" else (
+        "pending" if compared.get("state") == "refreshing" else "not_in_place" if observed else "offline")
+    # What matched the last text seen says nothing of a place that nobody observes now.
+    return {"verdict": "pending" if kind == "play" else kind, **({"in_place": compared.get("matching")} if observed else {}),
+            **counts, **lists, "next": NEXT[kind]}
 
 
 def receipt_confirmed(receipt, place):
@@ -240,6 +277,7 @@ def saved_content(core, game, place, paths, version, confirmed):
     if missing or len(rows) != len(paths):
         return {"ok": False, "verdict": "saved_differs" if confirmed else "save_unknown", "version": version,
                 "saved_content": "differs", "files": missing[:LISTED],
+                **({"file_count": len(missing)} if len(missing) > LISTED else {}),
                 "next": NEVER_AGAIN + "This version is not shown to hold these files: check changes, then studio action=saved."}
     proof = {"ok": True, "version": version, "saved_content": "sha256", "saved_files": len(rows)}
     if not confirmed:

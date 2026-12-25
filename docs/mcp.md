@@ -551,7 +551,7 @@ After the last edit of a script task call `finish` once with every changed file 
 {"place":"lobby","paths":["ReplicatedStorage/Shop.luau","ServerScriptService/Main.server.luau"]}
 ```
 
-`ok` is true only when the place, and the saved version if you asked for one, are proven to hold the files. `next` says what to do otherwise, and `files` lists only the files that are left.
+`ok` is true only when the place, and the saved version if you asked for one, are proven to hold the files. `next` says what to do otherwise, and `files` lists only files that are left: 20 at most, those that need a decision first. `not_in_place`, `error_count` or `file_count` has the total.
 
 | `verdict` | Meaning |
 | --- | --- |
