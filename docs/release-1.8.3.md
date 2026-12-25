@@ -1,6 +1,17 @@
 # StudioWorkflow 1.8.3 for Windows, Linux and Mac
 
-A place whose observer died without a goodbye can be joined again, new script files can become scripts in one call, and a refusal says what is missing and what to do next. Everything in [1.8.2](release-1.8.2.md) still applies, including its known limits.
+A save whose receipt was lost can be settled without Studio, a place whose observer died without a goodbye can be joined again, new script files can become scripts in one call, and a refusal says what is missing and what to do next. Everything in [1.8.2](release-1.8.2.md) still applies, including its known limits.
+
+## A save without a receipt
+
+A Team Create save could answer `unconfirmed` although Roblox saved the version a second later. The observer wanted a heartbeat less than a second old, and a computer or a bridge that was busy could not give one in time. From then on every save of that place answered `previous_save_unconfirmed`, and only Studio could end it.
+
+- A late heartbeat, or the short answer of a busy bridge, now delays a save and never ends one that was sent.
+- `studio` with `action: "resolve_save"`, or `studioworkflow studio-resolve-save`, settles a save that lost its receipt. It reads the versions that Roblox really has, needs neither Studio nor an Open Cloud key, and saves nothing.
+- `saved` needs a version from after the request that holds every script. `not_saved` needs the newest version to be from before it. Anything else stays blocked, with the reason and the next step.
+- A place can be joined while such a save waits, since joining saves nothing.
+
+Known limits: only scripts are compared, never instance edits. A receipt can still be lost when a file is saved in the same moment, and `resolve_save` settles that too. A place with several scripts of one name in one folder may stay blocked. See [save through Team Create](studio.md#save-through-team-create).
 
 ## A place whose observer died
 
