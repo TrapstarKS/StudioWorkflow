@@ -11,7 +11,7 @@ include tests/fixtures/api_parity/compare.py tests/fixtures/api_parity/*.luau
 include tests/fixtures/replication/scenarios.py tests/fixtures/replication/*.luau
 
 # Files loaded by tests outside setuptools' default tests/test*.py pattern.
-include tests/measure_play.py tests/prepare_prebuilt.py tests/run.py tests/impact.py tests/edit_cycle.py tests/local_ci.py tests/package.py
+include tests/measure_play.py tests/prepare_prebuilt.py tests/run.py tests/impact.py tests/turn.py tests/edit_cycle.py tests/local_ci.py tests/package.py
 include tests/loopback.py tests/mac_check.py tests/mac_job.py tests/check_native.py tests/check_install.py
 include setup.sh setup.ps1
 include tests/observer_lifecycle.luau tests/operation_chunks.luau

@@ -120,6 +120,10 @@ Test each part as soon as it is written, with the smallest of these that covers 
 | A change to `tools/`, `core/` or `tc/` | `python tests/edit_cycle.py tools --rust-tests` (or `core`, `play`, `observer`, `tc`) |
 | A larger piece | `python tests/run.py` |
 
+`run.py`, `edit_cycle.py` and `local_ci.py` run below normal priority (`nice` 10 on macOS and Linux) with all that
+they start, so whoever uses the computer goes first. A priority you chose stays, and GitHub keeps its own. With
+sccache, `rustc` is a child of the sccache server and has the priority that server was started with.
+
 `tests/run.py` runs every Python test in six processes. Each has its own temporary folder, and settings of
 this machine (`STUDIOWORKFLOW_*`) stay out. It commits test databases without waiting for the disk, which no
 test can tell apart. On Python 3.12 or newer it also records in `build/` which functions each test entered and

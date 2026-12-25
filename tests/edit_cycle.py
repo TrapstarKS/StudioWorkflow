@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
+import turn
 from studioworkflow import binaries
 
 
@@ -272,4 +273,5 @@ def main(argv=None):
 if __name__ == "__main__":
     for output in (sys.stdout, sys.stderr):
         output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
+    turn.lower_priority()
     sys.exit(main())

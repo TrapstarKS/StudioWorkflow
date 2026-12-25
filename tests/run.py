@@ -30,6 +30,7 @@ TESTS = ROOT / "tests"
 sys.path[:0] = [str(TESTS), str(ROOT)]
 
 import impact
+import turn
 from studioworkflow import binaries
 
 WORKERS = 6
@@ -485,4 +486,6 @@ def summary(args, run, elapsed):
 if __name__ == "__main__":
     for output in (sys.stdout, sys.stderr):
         output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
+    if "--worker" not in sys.argv:  # its parent already did
+        turn.lower_priority()
     sys.exit(main())

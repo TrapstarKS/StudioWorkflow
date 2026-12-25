@@ -29,6 +29,7 @@ if __name__ == "__main__":
 sys.path.insert(0, str(ROOT / "tests"))
 
 import edit_cycle
+import turn
 from studioworkflow import binaries, prebuilt
 
 # A release executable keeps the path of its build folder in it. Name one outside your home folder for a release.
@@ -388,4 +389,5 @@ def main(argv=None):
 if __name__ == "__main__":
     for output in (sys.stdout, sys.stderr):
         output.reconfigure(errors="backslashreplace")  # a test may print what this console cannot
+    turn.lower_priority()
     sys.exit(main())
