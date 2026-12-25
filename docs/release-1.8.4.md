@@ -6,7 +6,11 @@ Large place files open in a fraction of a second, your own Luau can run over the
 
 Until now `set_properties` without `path` reached the place itself, and answered that the edit was sent. A field with a wrong name, such as `paths`, led there. `set_properties`, `create_instance` and `delete_instance` now refuse an edit without its target. The tools that change something, or that ask for `confirm`, refuse a field that they do not know. Nothing is sent in either case.
 
-`datastore` with `action: "set"` refuses a missing `value`. Before, a wrong field name could write an empty value.
+## A change through Open Cloud is sent once
+
+After a 5xx answer every request was repeated once. That included changes, such as `datastore` with `action: "increment"`, although the first one may have been made. Now only a read is repeated. When the result of a change is unknown, the answer says so and to read it back before you repeat the call.
+
+`datastore` refuses `set` without `value` and `increment` without `amount`. Before, a wrong field name could write an empty value or add 1.
 
 ## Large place files
 
