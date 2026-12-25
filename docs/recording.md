@@ -178,6 +178,18 @@ Use Play mode and prefer a single required video step. Multiple video steps must
 
 If the host or binary rejects the request, reports a budget limit or times out, keep the diagnostic and mark the recording incomplete. Try a shorter clip at the same cadence or reduce resolution. Do not disable safeguards or change the output rate to compensate.
 
+### What stays on disk
+
+A 720p frame takes about 1 MB, so a long clip leaves a gigabyte of PNGs beside an MP4 of a few megabytes. A day after a finished video, the next Play in the workspace deletes the frames between its first and its last one. This happens at most once an hour, whatever the number of agents, and the next report says so in `captures_removed`. Copy a frame out of the run's folder if you still need it.
+
+| Kept | Until |
+| --- | --- |
+| MP4, `report.json`, first and last frame of a finished video | You delete them |
+| The other frames of a finished video | 24 hours after the newest date of the run's folder, MP4 and report |
+| Ordinary PNGs, also in the same run, and the frames of a video that failed | You delete them, or [`play_test.capture_days`](setup.md#configuration) days if you set it |
+
+A finished video has `video.ok: true`, its MP4 and as many frames as requested. A run whose report lists no pictures, because it crashed, timed out or lost its report, keeps them all, also with `capture_days`: delete it by hand. A link, a file with another name and a frame changed after the MP4 was made stay too. `capture.compare` renews the date of the run it names. Against an ordinary picture that is gone it is `inconclusive` with `reference_unavailable`. A run with a video was never a baseline (`reference_metadata`).
+
 ### Check the result
 
 1. **Game time.** Open the complete report at `log`. Require `visual.sampling_complete: true` and matching `video_requested`, `video_frames` and `video_intervals` inside `visual`. In `visual.captures` check `video_index` from 1 through the requested count. For these single-step examples `simulation_tick` should increase by one and `game_time` by 1/60 second throughout, within timestamp precision. Check for late gaps or repeats even when the first and last frames look right.

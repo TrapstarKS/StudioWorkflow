@@ -169,13 +169,14 @@ Each Open Cloud tool needs its own scopes, listed in [agent tools](mcp.md#open-c
 | `auto_reconnect` | `true` | Allow [recovery after verified manual closure](studio.md#after-a-manual-close) where supported. Set to `false` to disable automatic rejoining. Apply configuration changes at a safe bridge restart. Managed close uses a separate opt-in. |
 | `play_test.max_project_plays` | `5` | Integer 1–16. [MCP active jobs](mcp.md#independent-plays) per workspace, including preparation and `seed_assets`. The server limit stays at 16. |
 | `play_test.play_wait_seconds` | `45` | Integer 0–600. Default wait per MCP Play or asset preparation call. A shorter wait returns a handle sooner. It leaves the simulation budget unchanged. |
+| `play_test.capture_days` | `0` | Integer 0–365. Days that ordinary PNGs stay in `.studio-workflow/captures`, counted from the last change or comparison of their run. `0` never deletes them. The middle frames of a finished video [go after a day](recording.md#what-stays-on-disk) with any value. |
 | `auto_sync` | `true` | `init --no-auto-sync` sends only on `apply`. |
 | `sync_debounce_seconds` | `1.5` | How long a file saved again and again has to stay quiet before it is sent. A single save goes after 0.3 seconds. A value above 1.5, such as `init --debounce 2`, applies to every save. |
 | `heartbeat_timeout_seconds` | `20` | A plugin silent for this long blocks writes. 5 to 300 seconds. |
 | `places` | From setup | Alias to Place ID, separate for each game folder. |
 | `minimum_observer_protocol` | `3` | Blocks writes from older plugins. Setup restores the supported version. |
 
-The two Play settings belong inside the existing `play_test` object, for example `"play_test":{"max_project_plays":2,"play_wait_seconds":5}`. Preserve other keys. Coordinate changes with active sessions and refresh the MCP connector after draining jobs.
+The Play settings belong inside the existing `play_test` object, for example `"play_test":{"max_project_plays":2,"play_wait_seconds":5}`. Preserve other keys. Coordinate changes with active sessions and refresh the MCP connector after draining jobs.
 
 For example, configure a place for manual sync with the CLI.
 
