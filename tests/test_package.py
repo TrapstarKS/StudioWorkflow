@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import types
 import unittest
 from unittest import mock
@@ -16,6 +18,7 @@ from unittest import mock
 import edit_cycle
 import local_ci
 import package
+import turn
 from studioworkflow import prebuilt
 
 COMMIT = "a" * 40
@@ -24,6 +27,7 @@ COMMIT = "a" * 40
 class LocalCiTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {turn.MARK: "1"}))  # the turn of this computer is not for these
 
     def git(self, *arguments):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments],
@@ -212,7 +216,8 @@ class LocalCiTest(unittest.TestCase):
         self.enterContext(redirect_stdout(io.StringIO()))
 
         def build(command, env, **_):
-            self.assertEqual(env, {"RUSTC_WRAPPER": "", "CARGO_TARGET_DIR": str(local_ci.WORK / "target" / "linux-x64")})
+            self.assertEqual(env, {"RUSTC_WRAPPER": "", "CARGO_TARGET_DIR": str(local_ci.WORK / "target" / "linux-x64"),
+                                   turn.MARK: "1"})
             output.mkdir()
             (output / "play_test").write_bytes(next(contents))
             return mock.Mock(returncode=0)
@@ -242,6 +247,82 @@ class LocalCiTest(unittest.TestCase):
         reasons = {"play_test is not built": 3, "requires explicit GPU capture": 2}
         self.assertEqual(local_ci.unproved(tests, {"play_test": "path"}, reasons), ["play_test is not built"])
         self.assertEqual(local_ci.unproved(tests, {}, reasons), [])
+
+    def test_another_run_can_enter_between_two_heavy_steps(self):
+        events = []
+
+        @contextlib.contextmanager
+        def hold():
+            events.append("take")
+            yield
+            events.append("free")
+
+        report = local_ci.Report(self.root, COMMIT, "tree", "9.8.7", True)
+        (self.root / "release").mkdir()
+        with mock.patch.object(turn, "hold", hold), mock.patch.object(local_ci, "sources", return_value="key" * 20), \
+                mock.patch.object(edit_cycle, "cargo_build", side_effect=lambda *_: events.append("build") or []), \
+                mock.patch.object(edit_cycle, "run_rust_tests",
+                                  side_effect=lambda *_: events.append("tests") or (3, 1)), \
+                redirect_stdout(io.StringIO()):
+            local_ci.rust(report, "tc", self.root, self.root, {}, [], 4)
+        self.assertEqual(events, ["take", "build", "free", "take", "build", "free", "take", "tests", "free"])
+
+    def main(self, *arguments):
+        """A run of its own folder and its own turn, without Git, Cargo, a download or a wheel."""
+        answers = {"rev-parse": COMMIT, "status": "", "show": 'project.version = "9.8.7"'}
+        for name, value in (("WORK", self.root / "work"), ("git", lambda name, *_: answers[name]),
+                            ("clean_copy", lambda *_: None), ("unchanged", lambda *_: True), ("rust", lambda *_: {}),
+                            ("sources", lambda *_: "key"), ("fetch", lambda *_: self.root),
+                            ("CROSS", {"linux-x64": ["build.py"]})):
+            self.enterContext(mock.patch.object(local_ci, name, value))
+        self.enterContext(mock.patch.object(turn, "folder", lambda: self.root))
+        for name in (turn.MARK, "CI"):
+            os.environ.pop(name, None)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            return local_ci.main(arguments), output.getvalue()
+
+    def test_a_whole_suite_inside_a_step_does_not_wait_for_that_step(self):
+        # This checkout has no lock to ask for, so a run.py that does not know about the turn fails instead of waiting.
+        tests = Path(local_ci.__file__).parent
+        for name, text in {
+                "source/studioworkflow/__init__.py": "", "source/studioworkflow/binaries.py": "OVERRIDES = {}\n",
+                "source/tests/test_one.py": """
+                    import unittest
+
+                    class One(unittest.TestCase):
+                        def test_one(self):
+                            pass
+                    """,
+                "source/build.py": """
+                    from pathlib import Path
+                    import subprocess
+                    import sys
+                    subprocess.run([sys.executable, "tests/run.py", "-j", "1"], check=True)
+                    Path(sys.argv[-1]).mkdir(parents=True)
+                    """,
+                "dist/one.whl": "", "dist/one.tar.gz": ""}.items():
+            path = self.root / "work" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(text), encoding="utf-8")
+        for name in ("run.py", "impact.py", "turn.py"):
+            shutil.copy(tests / name, self.root / "work/source/tests" / name)
+        code, output = self.main("--native", "--cross", "linux-x64")
+        self.assertEqual(code, 0, output)
+        log, = (self.root / "work/results").glob("*/*-linux-x64-build.log")
+        self.assertIn("Ran 1 tests", log.read_text(encoding="utf-8"))
+        self.assertNotIn(turn.MARK, os.environ)
+
+    def test_a_run_waits_for_its_turn_unless_told_not_to(self):
+        (self.root / "work/dist").mkdir(parents=True)
+        for name in ("one.whl", "one.tar.gz"):
+            (self.root / "work/dist" / name).touch()
+        with (self.root / "heavy.lock").open("a+b") as other, mock.patch.object(turn, "LIMIT", 0), \
+                mock.patch("sys.stderr", io.StringIO()) as said:
+            self.assertTrue(turn.locked(other))
+            self.assertEqual(self.main("--native")[0], 1)
+            self.assertIn("Stopped: Gave up", said.getvalue())
+            self.assertEqual(self.main("--native", "--now")[0], 0)
 
     def test_the_local_run_covers_what_github_runs_on_windows(self):
         workflow = local_ci.ROOT / ".github/workflows/test.yml"

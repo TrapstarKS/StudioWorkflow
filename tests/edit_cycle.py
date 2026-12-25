@@ -227,7 +227,7 @@ def cycle(scope, rust_tests, config=None):
     for crate in ("tools", "core", "tc"):
         names = [name for name in SCOPES[scope] if binaries.CRATES[name] == crate]
         if names:
-            with committed(ROOT / crate / "Cargo.lock"):
+            with turn.hold(), committed(ROOT / crate / "Cargo.lock"):
                 overrides.update(build(crate, names, env, rust_tests, config if crate == "tc" else None))
     suites = ["test_protocol_integration", *(suite for name in SCOPES[scope] for suite in SUITES[name])]
     env = dict(env, **overrides, PYTHONPATH=os.pathsep.join(map(str, (ROOT, ROOT / "tests"))))
@@ -241,6 +241,7 @@ def main(argv=None):
     parser.add_argument("--rust-tests", action="store_true", help="also test the selected Rust binaries")
     parser.add_argument("--engine-config", type=Path, help="Cargo configuration outside the checkout that builds tc/ "
                         "with a local engine and sets resolver.lockfile-path")
+    parser.add_argument("--now", action=turn.Now)
     args = parser.parse_args(argv)
     if args.scope == "python" and args.rust_tests:
         parser.error("--rust-tests requires a native scope")
@@ -264,7 +265,7 @@ def main(argv=None):
         print(f"Edit cycle failed ({error})", file=sys.stderr)
         return 1
     finally:
-        elapsed = monotonic() - start
+        elapsed = monotonic() - start - turn.waited
         budget = "exceeded 600s" if elapsed > 600 else "within 600s"
         print(f"Partial development run ({args.scope}) {status}, total {elapsed:.2f}s, {budget}. "
               "Never qualifies a release or performance baseline.", flush=True)

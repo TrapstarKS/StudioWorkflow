@@ -411,6 +411,7 @@ def main(argv=None):
     parser.add_argument("--stall", type=float, default=0, metavar="SECONDS",
                         help="the clocks jump this far at a random moment of each test, to find those that a busy "
                              "machine can fail")
+    parser.add_argument("--now", action="store_true", help=f"with every test, {turn.NOW}")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.worker:
@@ -421,7 +422,16 @@ def main(argv=None):
         return 0
     if args.names and args.changed:
         parser.error("choose --changed or names")
+    if args.now or args.names or args.changed or args.list:
+        return execute(args)
+    try:
+        with turn.hold():
+            return execute(args)
+    except TimeoutError as error:
+        raise SystemExit(str(error))
 
+
+def execute(args):
     began = monotonic()
     tree, memory = impact.Tree(), impact.Memory(args.memory)
     folder = Path(tempfile.mkdtemp(prefix="swt")).resolve()

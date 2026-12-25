@@ -1,6 +1,6 @@
 """Tests of the checkout-only development command. No real child processes."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -11,6 +11,8 @@ import tempfile
 import tomllib
 import unittest
 from unittest import mock
+
+import turn
 
 
 SCRIPT = Path(__file__).with_name("edit_cycle.py")
@@ -38,8 +40,9 @@ class EditCycleTest(unittest.TestCase):
         self.enterContext(mock.patch.object(edit, "ROOT", self.root))
         self.enterContext(mock.patch.dict(os.environ, {
             "STUDIOWORKFLOW_TC": "old", "STUDIOWORKFLOW_PLAY_TEST": "old",
-            "CARGO_TARGET_DIR": "shared target", "CARGO_BUILD_JOBS": "8", "SW_TEST_GPU": "1",
+            "CARGO_TARGET_DIR": "shared target", "CARGO_BUILD_JOBS": "8", "SW_TEST_GPU": "1", turn.MARK: "1",
         }, clear=True))
+        self.enterContext(mock.patch.object(turn, "waited", 0.0))
         self.cargo = self.enterContext(mock.patch.object(edit.binaries, "on_path", return_value=self.root / "cargo"))
         self.popen = self.enterContext(mock.patch.object(edit.subprocess, "Popen"))
         self.process = self.popen.return_value.__enter__.return_value
@@ -95,6 +98,37 @@ class EditCycleTest(unittest.TestCase):
         self.assertEqual(os.environ["STUDIOWORKFLOW_TC"], "old")
         self.assertIn("play_test fresh", self.output.getvalue())
         self.assertIn("studioworkflow-tc compiled", self.output.getvalue())
+
+    def test_the_build_and_its_rust_tests_take_a_turn_and_the_python_suites_do_not(self):
+        events = []
+
+        @contextmanager
+        def hold():
+            events.append("take")
+            yield
+            events.append("free")
+            turn.waited = 700.0
+
+        def note(event):
+            return lambda *arguments, **options: events.append(event) or mock.DEFAULT
+
+        self.process.stdout = [json.dumps(self.artifact("rbx_query"))]
+        self.popen.side_effect, self.rust.side_effect = note("cargo"), note("rust tests")
+        self.run_child.side_effect = note("python")
+        with mock.patch.object(turn, "hold", hold), mock.patch.object(edit, "monotonic", side_effect=[0, *[9] * 6, 710]):
+            self.assertEqual(edit.main(["query", "--rust-tests"]), 0)
+        self.assertEqual(events, ["take", "cargo", "rust tests", "free", "python"])
+        self.assertIn("total 10.00s, within 600s", self.output.getvalue(), "the wait is not part of the budget")
+
+    def test_now_does_not_wait_for_the_turn_of_another_command(self):
+        self.root.mkdir()
+        os.environ.pop(turn.MARK)
+        with (self.root / "heavy.lock").open("a+b") as other, mock.patch.object(turn, "LIMIT", 0), \
+                mock.patch.object(turn, "folder", lambda: self.root):
+            self.assertTrue(turn.locked(other))
+            for arguments, code in ((["query"], 1), (["query", "--now"], 0)):
+                self.process.stdout = [json.dumps(self.artifact("rbx_query"))]
+                self.assertEqual(edit.main(arguments), code)
 
     def test_core_runs_its_protocol_suite_on_the_binary_just_built(self):
         core = self.artifact("sw_core", False)

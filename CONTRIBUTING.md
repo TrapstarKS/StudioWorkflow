@@ -11,7 +11,7 @@ git clone https://github.com/TrapstarKS/StudioWorkflow.git
 cd StudioWorkflow
 ```
 
-Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. Keep one heavy command at a time on a computer, a build, the whole suite or a measurement. Each of them already uses six cores.
+Use Git and Python 3.11 or newer. Rust is needed only for `tools/`, `core/` and `tc/`, and [Lune](https://github.com/lune-org/lune) for the Luau plugin tests. One heavy command runs at a time on a computer, a build, the whole suite or a measurement, because each of them already uses six cores. `run.py`, `edit_cycle.py` and `local_ci.py` [take turns](#local-edit-cycle) by themselves. Start any other heavy command, also `measure_play.py`, as `python tests/turn.py -- COMMAND`.
 
 On macOS use a native Python interpreter.
 
@@ -121,6 +121,13 @@ Test each part as soon as it is written, with the smallest of these that covers 
 `run.py`, `edit_cycle.py` and `local_ci.py` run below normal priority (`nice` 10 on macOS and Linux) with all that
 they start, so whoever uses the computer goes first. A priority you chose stays, and GitHub keeps its own. With
 sccache, `rustc` is a child of the sccache server and has the priority that server was started with.
+
+They also take turns, in every checkout of this user: a whole `run.py`, the Cargo build with the Rust tests of
+`edit_cycle.py`, and each step of `local_ci.py`, so another run can enter between two steps. The one
+that waits says who has the turn, and gives up after 30 minutes. `--now` neither waits nor makes others wait. Named
+tests, `--changed` and `--list` never wait, and GitHub takes no turns. A turn ends with its process, also a killed
+one. A direct `cargo` command and other repositories take part only as `python tests/turn.py -- COMMAND`, which
+lowers the priority too, so compare only measurements that were started the same way.
 
 `tests/run.py` runs every Python test in six processes. Each has its own temporary folder, and settings of
 this machine (`STUDIOWORKFLOW_*`) stay out. It commits test databases without waiting for the disk, which no

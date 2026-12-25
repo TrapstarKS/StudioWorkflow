@@ -1,5 +1,6 @@
 """The parallel runner and its map of what each test depends on, in a small checkout of its own."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest import mock
 
 import impact
 import run
+import turn
 
 TESTS = Path(__file__).resolve().parent
 SOURCE = """\
@@ -87,10 +89,30 @@ class StallTest(unittest.TestCase):
         self.assertEqual([self.ahead(after) for after in (10, 0)], [0, 3], "no time left")
 
 
+class TurnTest(unittest.TestCase):
+    def test_only_a_run_of_every_test_takes_a_turn(self):
+        held = []
+
+        @contextmanager
+        def hold():
+            held.append(True)
+            yield
+            held.pop()
+
+        self.enterContext(mock.patch.object(turn, "hold", hold))
+        execute = self.enterContext(mock.patch.object(run, "execute", side_effect=lambda args: len(held)))
+        for arguments in ([], ["-j", "2", "--slowest", "3"], ["--repeat", "2"]):
+            self.assertEqual(run.main(arguments), 1, arguments)
+        for arguments in (["test_run"], ["--changed"], ["--changed", "--list"], ["--now"]):
+            self.assertEqual(run.main(arguments), 0, arguments)
+        self.assertEqual(execute.call_count, 7)
+
+
 class RunTest(unittest.TestCase):
     """Each step starts the real command, because its worker processes are what can go wrong."""
 
     def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {turn.MARK: "1"}))  # the turn of this computer is not for these
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "área"
         (self.root / "tests").mkdir(parents=True)
         for name in ("run.py", "impact.py", "turn.py"):
