@@ -6,8 +6,10 @@ import contextlib
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 
 from . import PACKAGE_ROOT, __version__, code_fingerprint, studio_session
@@ -71,6 +73,81 @@ def versions(health, warnings):
     code = (health or {}).get("code") or {}
     return {"loaded": __version__, "installed": version, "loaded_fingerprint": LOADED,
             "disk_fingerprint": disk, "bridge_fingerprint": code.get("fingerprint"), "restart_required": stale}
+
+
+def _release(version):
+    return tuple(map(int, version.split("."))) if re.fullmatch(r"[0-9]{1,5}(\.[0-9]{1,5}){2}", str(version)) else None
+
+
+def _newer(version):
+    there, here = _release(version), _release(__version__)
+    return bool(there and here and there > here)
+
+
+def _use(python):
+    """How to leave this server for a newer copy."""
+    from .diagnostics import command
+    return (f"Use that copy: run {command(None, 'claude-plugin', '--install', python=python)} if this server came with the "
+            f"plugin, or make {Path(python).as_posix()} -m studioworkflow.mcp the command of its connector. Then restart "
+            "this session.")
+
+
+def _update(game):
+    """The call and the command that bring the bridge and the plugin to this server's version."""
+    from .diagnostics import command
+    return f"update, or {command(game.root, 'update', python=sys.executable)}"
+
+
+def older_server(game):
+    """Why this server must not start the bridge of this workspace, and the way out, or None. An older bridge would run
+    over the files and the index of a newer one."""
+    from .installation import other_copy
+    version, python = other_copy(game) or (None, None)
+    if not _newer(version):
+        return None
+    return (f"This game is set up with StudioWorkflow {version} and this server is {__version__}, so it did not start "
+            "the sync bridge", _use(python))
+
+
+def newer_server(game):
+    """What to say after starting the bridge of a workspace that an older version set up, or None."""
+    from .installation import other_copy
+    version, _ = other_copy(game) or (None, None)
+    if version is None or version == __version__ or _newer(version):
+        return None
+    # Not which one the bridge runs: a login supervisor of the older copy restarts its own.
+    return (f"This game was set up with {version} and this server is {__version__}. When authorized and outside Play call "
+            f"{_update(game)}: it brings the bridge and the Studio plugin to this version.")
+
+
+def release_warnings(game, health):
+    """This server, the bridge, the Studio plugin and the copy that set the game up should be one version."""
+    from . import installation
+    code = (health or {}).get("code") or {}
+    version, python = installation.other_copy(game) or (None, None)
+    if _newer(code.get("version")) and code.get("python"):
+        version, python, what = code["version"], code["python"], "sync bridge runs"
+    else:
+        what = "game is set up with"
+    if _newer(version):
+        return [f"This MCP server is {__version__} and the {what} {version}. Do not call update from this session: it "
+                f"would take the game back to {__version__}. {_use(python)}"]
+    warnings = []
+    if health is not None and code.get("fingerprint") != code_fingerprint():
+        there = code.get("version")
+        same = "Same number, other code: ask the user which copy should stay. " if there == __version__ else ""
+        warnings.append(f"The sync bridge runs {there or 'other code'} ({code.get('module_directory', 'an older copy')}) and "
+                        f"this MCP server is {__version__}. {same}When authorized call {_update(game)}: it restarts the "
+                        "bridge on this copy")
+    try:
+        plugin = installation.plugin_state(game.root)
+    except (OSError, ValueError, KeyError):
+        plugin = {"installed": False}
+    if plugin["installed"] and not plugin["current"]:
+        warnings.append(f"The Studio plugin ({plugin.get('version') or 'unknown version'}) is not the one of this "
+                        f"StudioWorkflow ({__version__}). When authorized and outside Play call {_update(game)}. The updated "
+                        "plugin loads the next time the place opens in Studio.")
+    return warnings
 
 
 def supervisor(state):
@@ -279,7 +356,7 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
     elif not health:
         result["next"] = "Run doctor and check the bridge before editing."
     elif code.get("fingerprint") != LOADED:
-        result["next"] = "Check bridge and MCP versions with status before editing."
+        result["next"] = "This server and the sync bridge run different code. Do what warnings says before editing."
     lifecycle_advice = receipt_advice = None
     for place in places:
         info = status.get(place) or {}
@@ -305,20 +382,24 @@ def summary(game, places, health, latency, versions, heartbeat, warnings, tool_e
                            "After any pending operation, inspect Studio and use studio action=saved with paths "
                            "to verify script hashes only. Check instance edits separately.")
             receipt_advice = receipt_advice or row["next"]
-        row.update(edit_owner.read(game, place, observer=observer).public(
+        owner = edit_owner.read(game, place, observer=observer)
+        row.update(owner.public(
             bridge_ready=info.get("state") == "ready", port=observer_save.observer_port(observer, game.config.get("port"))))
+        refused = edit_owner.standing(game, place, owner, observer)
+        if refused:
+            row["edit_refusal"] = refused
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 row[field] = info[field]
         result["places"][place] = row
         if not record_problem and (lifecycle.get("active") or lifecycle.get("pending")):
             result.setdefault("next", "Wait for the Studio operation. Do not repeat it.")
+        elif refused and not record_problem and not lifecycle.get("unconfirmed_receipt"):
+            result.setdefault("next", f"{place}: {refused['reason']}. {refused['next']}")
         elif info.get("state") != "ready" or info.get("outbound_paused") or observer.get("bridge_error"):
-            result.setdefault("next", f"Check status place={place} before editing. Keep Play running.")
+            result.setdefault("next", f"Check status place={place} before editing.")
         elif info.get("sync_issues") or info.get("sync_pending"):
             result.setdefault("next", f"Inspect changes place={place} before editing.")
-        elif row["edit_state"] not in ("ready", "idle") and not record_problem and not lifecycle.get("unconfirmed_receipt"):
-            result.setdefault("next", edit_owner.WAIT)
     if warnings:
         result["warnings"] = warnings
     result.setdefault("next", lifecycle_advice or receipt_advice or "Read the target scripts before editing.")

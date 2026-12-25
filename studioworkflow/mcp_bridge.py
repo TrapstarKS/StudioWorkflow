@@ -209,6 +209,7 @@ def ensure(workspace):
     say: it runs, or it never ran in this workspace."""
     if not AUTO_START:
         return None
+    from . import mcp_health
     watch = _watch(workspace)
     with watch.lock:
         if time.monotonic() < watch.until:
@@ -217,12 +218,13 @@ def ensure(workspace):
                     if bridge_ports.bridge_locked(workspace):
                         watch.answer, watch.until = None, time.monotonic() + RUNNING_SECONDS
             return watch.answer
-        watch.answer = None
+        watch.answer = older = None
         try:
             if bridge_ports.bridge_locked(workspace) or not (workspace.state / "bridge.lock").is_file():
                 watch.until = time.monotonic() + RUNNING_SECONDS
                 return None
-            reason = held_back(workspace)
+            older = mcp_health.older_server(workspace)
+            reason = older[0] if older else held_back(workspace)
             state = "stopped"
             if reason is None:
                 state, reason = _start(workspace)
@@ -236,9 +238,11 @@ def ensure(workspace):
             return watch.answer
         if state == "running":
             watch.started, watch.until = now, now + RUNNING_SECONDS
-            return {"state": "restarted", "note": "The sync bridge had stopped and was started again. Nothing was resent."}
+            versions = mcp_health.newer_server(workspace)
+            return {"state": "restarted", "note": "The sync bridge had stopped and was started again. Nothing was resent.",
+                    **({"versions": versions} if versions else {})}
         watch.until = now + FAILED_SECONDS
         watch.answer = {"state": "stopped", "reason": reason,
                         "note": "The sync bridge is not running and was not started, so saved files stay local. "
-                                "connect starts it."}
+                                + (older[1] if older else "connect starts it.")}
         return watch.answer

@@ -21,6 +21,7 @@ if __name__ == "__main__":
 import atexit
 import collections
 import contextlib
+import copy
 import functools
 import http.client
 import importlib
@@ -71,7 +72,7 @@ class NotLive(ToolError):
     def __init__(self, detail):
         self.detail = detail
         super().__init__(f"The Team Create observer is not live for this place ({detail}). Use connect when authorized "
-                         "and the place is closed. While Studio has it open, leave Play running "
+                         "and the place is closed. While Studio has it open, leave that session alone "
                          "(take_over would disconnect the user's Studio). For separate work without connect use rbxl_query file=, "
                          'play_test file= or source="saved".')
 
@@ -135,20 +136,7 @@ class Game:
         return self.bridge_health() is not None
 
     def version_warnings(self, health):
-        from . import code_fingerprint
-        from .installation import plugin_state
-        warnings = []
-        code = (health or {}).get("code") or {}
-        if health is not None and code.get("fingerprint") != code_fingerprint():
-            warnings.append(f"The sync bridge runs other StudioWorkflow code ({code.get('module_directory', 'an older copy')}); "
-                            "call update to restart it on this version")
-        try:
-            plugin = plugin_state(self.root)
-        except (OSError, ValueError, KeyError):
-            plugin = {"installed": False}
-        if plugin["installed"] and not plugin["current"]:
-            warnings.append("The Studio plugin is older than this StudioWorkflow. Schedule an authorized update outside "
-                            "Play. The updated plugin loads the next time the place opens in Studio.")
+        warnings = mcp_health.release_warnings(self, health)
         if observer_binary_stale():
             warnings.append("studioworkflow-tc is older than its source (new tools answer 'unknown op'); connect rebuilds "
                             f"it when no observer runs, or {binaries.build_hint(REPOSITORY)}")
@@ -160,6 +148,10 @@ class Game:
         with gate:
             if self.bridge_alive():
                 return False
+            if older := mcp_health.older_server(self):
+                error = ToolError("{}. {}".format(*older))
+                error.details = {"code": "server_older", "action": older[1]}
+                raise error
             from .bridge_ports import bind_failure
             launched = time.time()
             with (self.state / "mcp-bridge.log").open("ab") as log:
@@ -224,18 +216,19 @@ class Game:
         writing = operation in ("set", "delete", "create", "undo", "redo", "run") and not offline_read(operation, fields)
         owner = edit_owner.read(self, place, observer=status)
         if writing and (not owner.ready or owner.source != edit_owner.OBSERVER or owner.read_only):
-            raise ToolError(edit_owner.WAIT)
+            raise edit_owner.refusal(owner, ToolError, note=mcp_route.NOT_SENT)
         if owner.source == edit_owner.PLUGIN:
             raise NotLive("Studio plugin session, no observer instance API")
         body = json.dumps({"op": operation, **{k: v for k, v in fields.items() if v is not None}}).encode()
         request = urllib.request.Request(f"http://127.0.0.1:{port}/", data=body, method="POST",
                                          headers=observer_save.headers(self.key()))
         if writing:
-            if CALLS.gave_up() or read_config(self.root) != self.config:
-                raise ToolError(edit_owner.WAIT)
-            latest = self.observer_status(place, write_target=status)
-            if edit_owner.read(self, place, observer=latest) != owner:
-                raise ToolError(edit_owner.WAIT)
+            if (cancelled := CALLS.gave_up()) or read_config(self.root) != self.config:
+                raise edit_owner.refusal(None, ToolError, code="cancelled" if cancelled else "workspace_changed",
+                                         note=mcp_route.NOT_SENT)
+            latest = edit_owner.read(self, place, observer=self.observer_status(place, write_target=status))
+            if latest != owner:
+                raise edit_owner.refusal(latest, ToolError, code="edit_owner_changed", note=mcp_route.NOT_SENT)
         started = time.monotonic()
         try:
             with loopback_opener().open(request, timeout=45) as response:
@@ -624,7 +617,7 @@ def call_tool(target, name, arguments):
         elif schema.get("type") == "number" and field in arguments and not is_number(arguments[field]):
             raise ToolError(f"{field} must be a number, not "
                             f"{json.dumps(arguments[field], ensure_ascii=False, default=str)[:80]}. Nothing was run.")
-    if isinstance(target, Unconfigured) and target.resolved is not None:
+    if isinstance(target, Unconfigured) and target.refresh() is not None:
         target = target.resolved
     if name == "setup":
         return function(target, arguments)
@@ -1330,8 +1323,10 @@ def tool_status(game, a):
     started = time.monotonic()
     health = game.bridge_health()
     latency = round((time.monotonic() - started) * 1000)
-    warnings = [] if a.get("mode") == "health" else list(game.version_warnings(health))
+    warnings = list(mcp_health.release_warnings(game, health) if a.get("mode") == "health"
+                    else game.version_warnings(health))
     versions = mcp_health.versions(health, warnings)
+    versions["bridge"] = ((health or {}).get("code") or {}).get("version")
     supervisor = mcp_health.supervisor(game.state) if isinstance(getattr(game, "state", None), Path) else {}
     if supervisor.get("state") == "stale":
         warnings.append(f"Supervisor heartbeat stopped {supervisor['age_seconds']} s ago. Check supervisor.log.")
@@ -1408,9 +1403,12 @@ def tool_status(game, a):
         for field in ("auto_reconnect", "waiting_edits", "waiting_edit_paths"):
             if info.get(field):
                 result["places"][place][field] = info[field]
-        if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
-                and owner.identity and not summary.get("offline_reads")):
-            advice = edit_owner.WAIT
+        refused = edit_owner.standing(game, place, owner, observer)
+        if refused:
+            result["places"][place]["edit_refusal"] = refused
+            if (observer["state"] == "unknown" or owner.state in ("recovering", "unverified", "offline", "refreshing")
+                    and owner.identity and not summary.get("offline_reads")):
+                advice = refused["next"]
         if advice:
             result["places"][place]["next"] = advice
         if outdated:
@@ -1432,8 +1430,15 @@ def observer_outdated(status):
     return None
 
 
-# Kept under the one-minute client timeout. The observer keeps joining after we stop waiting.
+# Clients drop a request after a minute and its answer is lost. What a call waits for goes on after it.
+CALL_SECONDS = 50
 CONNECT_SECONDS = 45
+STUDIO_DRAIN_SECONDS = 360  # a close can wait 300 s for the autosave
+
+
+def call_seconds(seconds):
+    """A call made outside the request loop, as the command line does, has no such client."""
+    return seconds if CALLS.current() is None else min(seconds, CALL_SECONDS)
 
 
 def observer_stamp(path):
@@ -1466,6 +1471,8 @@ def tool_connect(game, a):
         raise ToolError("take_over is not supported. Keep the existing Studio and Play sessions running.")
     with studio_operation(game, game.place(a.get("place")), "connect") as operation:
         result = connect_locked(game, a)
+        if result.get("bridge_started") and (note := mcp_health.newer_server(game)):
+            result["versions"] = note
         operation.finish({"state": "connected" if result.get("connected")
                           else "joining" if not result.get("rebuilding") else "rebuilding"})
         return result
@@ -1476,7 +1483,8 @@ def plugin_connection(game, place, started_bridge):
     current = edit_owner.read(game, place, observer=observer)
     if (not current.ready or current.source != edit_owner.PLUGIN or observer["state"] in LIVE_STATES
             or isinstance(game, Game) and read_config(game.root) != game.config):
-        raise ToolError(edit_owner.WAIT)
+        raise edit_owner.refusal(current, ToolError, code="workspace_changed" if current.source == edit_owner.PLUGIN
+                                 and current.ready else None)
     return {**current.public(), "connected": True, "already_running": True, "bridge_started": started_bridge,
             "observer": summarize_observer(observer),
             "note": "Studio already owns Edit. Use script sync or change. The plugin has no observer instance API."}
@@ -1489,11 +1497,12 @@ def open_guard(game, place):
         raise ToolError("Studio was not launched. A second session risks RCC-276. Keep the observer running.")
     if owner.ready and owner.source == edit_owner.PLUGIN:
         if isinstance(game, Game) and read_config(game.root) != game.config:
-            raise ToolError(edit_owner.WAIT)
+            raise edit_owner.refusal(owner, ToolError, code="workspace_changed")
         return owner
     ensure_observer_start(game, place, observer)
     if not owner.vacant or live_leases(game, place, exclude_self=True):
-        raise ToolError("Cannot verify exclusive access for Studio. " + edit_owner.WAIT)
+        raise edit_owner.refusal(owner, ToolError, code="observer_in_use",
+                                 note="Cannot verify exclusive access for Studio.")
     return owner
 
 
@@ -1502,13 +1511,14 @@ def connect_locked(game, a):
     timeout = a.get("timeout", CONNECT_SECONDS)
     if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
         raise ToolError("Choose a finite, nonnegative join timeout.")
+    timeout = call_seconds(timeout)
     status_path = game.state / f"tc-{place}.json"
     stamp = observer_stamp(status_path)
     current = game.observer_status(place)
     owner = edit_owner.read(game, place, observer=current, for_connect=True)
     if owner.source == edit_owner.PLUGIN and not owner.vacant:
         if current["state"] in LIVE_STATES:
-            raise ToolError(edit_owner.WAIT)
+            raise edit_owner.refusal(owner, ToolError)
         started_bridge = False if game.bridge_alive() is True else game.ensure_bridge()
         return plugin_connection(game, place, started_bridge)
     ensure_observer_start(game, place, current)
@@ -1527,7 +1537,8 @@ def connect_locked(game, a):
                   "observer": summarize_observer(current), "users": hold_lease(game, place),
                   "note": "Shared with every session that connected: do not disconnect it while others work"}
         if not result["connected"]:
-            result["note"] = edit_owner.WAIT
+            result["edit_refusal"] = owner.lacks("observer_joining" if owner.vacant else None)
+            result["note"] = "{reason}. {next}".format(**result["edit_refusal"])
         outdated = observer_outdated(current)
         if outdated:
             result["observer_outdated"] = outdated
@@ -1535,7 +1546,7 @@ def connect_locked(game, a):
     with edit_owner.PROBE:
         lifecycle = studio_lifecycle.status(game, place)
     if not owner.vacant or lifecycle.get("unconfirmed_receipt"):
-        raise ToolError(edit_owner.WAIT)
+        raise edit_owner.refusal(owner, ToolError, code="receipt_unconfirmed")
     began = time.monotonic()
     rebuild = {}
     if a.get("rebuild", True) and (REBUILD or observer_binary_stale()):
@@ -1558,7 +1569,7 @@ def connect_locked(game, a):
     if latest.ready and latest.source == edit_owner.PLUGIN:
         return plugin_connection(game, place, started_bridge)
     if latest != owner:
-        raise ToolError(edit_owner.WAIT)
+        raise edit_owner.refusal(latest, ToolError, code="edit_owner_changed")
     if observer_stamp(status_path) != stamp:
         raise ToolError("Observer status changed during startup. Check status before reconnecting.")
     if isinstance(game, Game) and read_config(game.root) != game.config:
@@ -1576,19 +1587,21 @@ def connect_locked(game, a):
         except studio._StudioUnsafe as error:
             raise ToolError(str(error)) from error
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
-            raise ToolError("Cannot verify Studio for this place. " + edit_owner.WAIT) from error
+            raise edit_owner.refusal(None, ToolError, code="studio_unverified") from error
         final = edit_owner.read(game, place, observer=current, for_connect=True)
         if final.ready and final.source == edit_owner.PLUGIN:
             return plugin_connection(game, place, started_bridge)
-        if (possible_studio or final != owner or CALLS.gave_up() or observer_stamp(status_path) != stamp
-                or read_config(game.root) != game.config):
-            raise ToolError(edit_owner.WAIT)
+        changed = ("studio_may_have_place" if possible_studio else "edit_owner_changed" if final != owner
+                   else "cancelled" if CALLS.gave_up() else "observer_changed" if observer_stamp(status_path) != stamp
+                   else "workspace_changed" if read_config(game.root) != game.config else None)
+        if changed:
+            raise edit_owner.refusal(final, ToolError, code=changed)
         ensure_observer_start(game, place, current)
     with (game.state / f"tc-{place}.log").open("ab") as log:
         process = spawn(command, log)
     started = time.monotonic()
     # Time spent building comes out of the wait (down to 20 s) so the whole call fits the client timeout.
-    deadline = started + max(min(timeout, 20.0), timeout - (started - began))
+    deadline = min(started + max(min(timeout, 20.0), timeout - (started - began)), began + call_seconds(math.inf))
     delays = backoff(1.0)
     status = {}
     while time.monotonic() < deadline:
@@ -1606,7 +1619,8 @@ def connect_locked(game, a):
         code = process.poll()
         if code is not None:
             log_file = f".studio-workflow/tc-{place}.log"
-            hint = {4: "Roblox Studio may have this place or another place in its universe open. " + edit_owner.WAIT,
+            hint = {4: "Roblox Studio may have this place or another place in its universe open. Next: "
+                       + edit_owner.REASONS["studio_may_have_place"][1],
                     5: "An open Studio could not be identified in time, so the observer did not join. Leave Studio "
                        "running and keep editing Files/; play_test with source=\"saved\" still works. Call connect again "
                        "after that Studio opens a place or closes. Do not retry in a loop.",
@@ -1686,6 +1700,17 @@ def tool_studio(game, a):
                     raise ToolError("Workspace changed before Studio operation. Check status.")
                 return tool_studio(fresh, {**a, "background": False})
         return mcp_jobs.start(game.root, place, action, task)
+    call = CALLS.current()
+    if action in ("open", "close") and call is not None and isinstance(game, Game):
+        if CALLS.gave_up():
+            raise ToolError("Studio request cancelled")
+        game.close()
+        own = copy.copy(game)  # after a hand-over other calls go on with `game`
+
+        def answered():
+            with CALLS.lent(call), contextlib.closing(own), studio_operation(own, place, action):
+                return studio_locked(own, a)
+        return mcp_jobs.answer(game.root, place, action, answered, CALL_SECONDS, CALLS)
     if action in ("open", "save", "close"):
         with studio_operation(game, place, action):
             return studio_locked(game, a)
@@ -1699,15 +1724,17 @@ def studio_locked(game, a):
         game._studio_listing = game._studio_tools = None
     if action == "open":
         original = open_guard(game, place)
-        game.ensure_bridge()
+        started = game.ensure_bridge()
         owner = open_guard(game, place)
         if owner.ready:
             opened = {"state": "already_open", "place": place, "place_id": game.place_id(place), **owner.public()}
         elif owner != original or CALLS.gave_up():
-            raise ToolError(edit_owner.WAIT)
+            raise edit_owner.refusal(owner, ToolError, code="edit_owner_changed" if owner != original else "cancelled")
         else:
             opened = game.cli("studio-open", "--place", place)
+        versions = mcp_health.newer_server(game) if started is True else None
         return {"observer": {"stopped": False, "note": "No disconnect requested."}, "studio": opened,
+                **({"versions": versions} if versions else {}),
                 "note": "Check status for a complete Edit inventory. Keep Play running "
                         "during edits and checks. Saving, closing and reconnecting each need separate user approval."}
     if action == "save":
@@ -1729,8 +1756,10 @@ def studio_locked(game, a):
             return {"studio": closed, "reconnected": False,
                     "note": "Observer reconnect skipped. Check the close result and Studio session before connecting."}
         try:
-            if not edit_owner.read(game, place).vacant:
-                raise ToolError("A new or unverified session is present. " + edit_owner.WAIT)
+            present = edit_owner.read(game, place)
+            if not present.vacant:
+                raise edit_owner.refusal(present, ToolError, code="studio_owns_edit",
+                                         note="A new or unverified session is present.")
             result = tool_connect(game, {"place": place})
             connected = (result.get("connected", result.get("already_running")) is True
                          and result.get("connection") != edit_owner.PLUGIN)
@@ -2112,6 +2141,8 @@ def offline_wait_seconds(a):
 
 def tool_wait_synced(game, a, *, owns_files=False):
     offline_wait_seconds(a)
+    asked = 60.0 if a.get("timeout") is None else float(a["timeout"])
+    a = {**a, "timeout": asked if owns_files else call_seconds(asked)}
     many = a.get("paths")
     if many is not None and not isinstance(many, list):
         raise ToolError("paths must be a list of file paths")
@@ -2136,7 +2167,10 @@ def tool_wait_synced(game, a, *, owns_files=False):
             syntax = game.cli(*arguments)
         except (ToolError, RuntimeError, ValueError, OSError) as error:  # optional, must not block the sync wait
             syntax = {"ok": None, "error": str(error)}
+    began = time.monotonic()
     results, waited, inventory = wait_synced(game, a, place, paths)
+    # The older way counts in tenths of a second, so its wait can end a little early.
+    cut = a["timeout"] < asked and time.monotonic() - began >= a["timeout"] - 1
     if many is None:
         result = results[0]
         if inventory is not None:
@@ -2169,6 +2203,9 @@ def tool_wait_synced(game, a, *, owns_files=False):
                         del item["note"]
     if waited is not None:
         result["waited_seconds"] = waited
+    if cut and any(item["state"] == "pending" and item.get("sync") not in ("held", "blocked", "package") for item in results):
+        result["continues"] = (f"One call waits at most {CALL_SECONDS} s. The sync goes on by itself: call wait_synced "
+                               "again with the same paths.")
     if syntax is not None:
         result["syntax"] = {key: syntax[key] for key in ("ok", "errors", "error") if key in syntax}
         if syntax.get("ok") is False:
@@ -2531,7 +2568,8 @@ def poll_synced(game, a, place, paths, grace):
                     inventory = {**inventory, "state": generation.state}
                     current = False
                     state = generation.state if generation.state in ("play", "refreshing") else "offline"
-                    sync = {"state": state, "reason": edit_owner.WAIT}
+                    lacks = generation.lacks()
+                    sync = {"state": state, "reason": f"{lacks['reason']} [{lacks['code']}]"}
         # Nothing is sent during Play, so make one pass instead of waiting out the timeout.
         playing = mcp_bridge.in_play(sync)
         offline = None
@@ -4325,6 +4363,19 @@ def require_no_observer(game, place_id):
         raise ToolError("Check the Team Create observer and its users. Disconnect it explicitly before continuing.")
 
 
+def refuse_while_closing(game, place):
+    """A close goes on after its call answered. An edit that reaches the window between its save and its end is lost."""
+    with edit_owner.PROBE:
+        operation = studio_lifecycle.status(game, place)
+    if operation["active"] and operation.get("operation") in ("close", "close_place"):
+        job = mcp_jobs.running(game.root, place)
+        step = f"studio action=wait job_id={job.id}" if job else "status mode=health until that close ends"
+        error = ToolError(f"Studio is closing this place, so an edit now could be lost with its window. {mcp_route.NOT_SENT} "
+                          f"Next: {step}")
+        error.details = {"code": "studio_busy", "action": step}
+        raise error
+
+
 def remember_studio_places(game, a, args, result):
     # Keep only the IDs from the last explicit page on this connection.
     templates = str(args.get("source", "")).lower() in ("template", "templates")
@@ -4448,7 +4499,7 @@ def tool_studio_call(game, a):
         raise ToolError(str(error)) from error
 
 
-def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
+def dispatch_studio(game, a, *, settle=1.5, edit_only=False, reads=False):
     if a.keys() - {"tool", "place", "arguments", "local_file", "template", "confirm"}:
         raise ToolError("Send Studio tool arguments inside arguments, including studio_id and datamodel_type.")
     name = a.get("tool")
@@ -4520,6 +4571,8 @@ def dispatch_studio(game, a, *, settle=1.5, edit_only=False):
             game._studio_listing = None
         elif name != "get_studio_state" and (local or name in studio_session.GUARDED or plugin_action
                                              or scoped and studio_session.MODEL_FIELDS & properties.keys()):
+            if name in studio_session.EDITS and not local and not reads:
+                refuse_while_closing(game, studio_alias(game, studio_place_id(row["placeId"])))
             studio_preflight(game, proxy, tools, name, arguments, row, local, selected, plugin_action,
                              edit_only=edit_only)
             checked = True
@@ -4565,8 +4618,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
         probe = studio_preflight(game, proxy, tools, name, arguments, row, local, selected, False)
         studio_session.validate(tools[name], arguments)
         require_studio(proxy, game)
-        if not local and edit_owner.studio_route(game, place) != owner:
-            raise ToolError(edit_owner.WAIT)
+        if not local and (latest := edit_owner.studio_route(game, place)) != owner:
+            raise edit_owner.refusal(latest, ToolError, code="edit_owner_changed")
         try:
             if name == "close_place":
                 return send_studio(game, proxy, name, arguments, operation=operation)
@@ -4578,8 +4631,8 @@ def studio_place_call(game, proxy, tools, name, arguments, row, local, selected)
                     operation.finish({"via": "studio-mcp", "state": state, "receipt_confirmed": False})
                     return {"status": result["status"], "receipt_confirmed": False}
                 verify_direct_save(game, proxy, row, probe, local, result)
-                if not local and edit_owner.studio_route(game, place) != owner:
-                    raise ValueError(edit_owner.WAIT)
+                if not local and (latest := edit_owner.studio_route(game, place)) != owner:
+                    raise edit_owner.refusal(latest, code="edit_owner_changed")
                 compact_json(result)  # A malformed reply must not clear the guard before MCP can render it.
                 operation.verify_record()
                 operation.finish({"via": "studio-mcp", "state": state})
@@ -4937,7 +4990,8 @@ TOOLS = {
                 "background: rebuilding=true in the answer means call connect again in about a minute.",
                 {**PLACE, "read_only": B,
                  "take_over": {**B, "description": "Compatibility field. Only false is accepted."},
-                 "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45)"},
+                 "timeout": {**N, "minimum": 0, "description": "seconds to wait for the join (default 45, at most "
+                             f"{CALL_SECONDS})"},
                  "rebuild": {**B, "description": "false joins with the stale binary instead of rebuilding it"}}),
     "disconnect": (tool_disconnect, "Release this session's use of the Team Create observer. The observer is shared: it "
                    "only stops when no other session that connected still uses it (force=true stops it for everyone; "
@@ -4973,8 +5027,9 @@ TOOLS = {
                "of a file: instance_edits_from_this_server names an instance edit that no saved version is shown "
                "to hold, and paths prove script files. close saves the same way first when it has to. Without a "
                "save tool it does not close a place with no script edit on record, and on Windows it can wait up "
-               "to 300 s for the autosave of a pending one. For open or close use background=true for progress. "
-               "Poll action=wait with the returned job_id and the same place. wait is 0 to 50 seconds.",
+               "to 300 s for the autosave of a pending one. An open or close that takes more than "
+               f"{CALL_SECONDS} s goes on and answers state=running with a job_id; background=true answers so at once. "
+               "Poll action=wait with that job_id and the same place. wait is 0 to 50 seconds.",
                {**PLACE, "action": {**S, "enum": ["open", "save", "saved", "close", "wait"]}, "notes": S,
                 "background": {**B, "description": "open/close in background, then action=wait with job_id"},
                 "job_id": S, "wait": {**N, "minimum": 0, "maximum": 50},
@@ -5057,7 +5112,8 @@ TOOLS = {
                     "(state, age_seconds) comes with every dated answer.",
                     {**PLACE, **FILE, "paths": {"type": "array", "items": S,
                                                 "description": "several saved files, waited together"},
-                     "timeout": {**N, "description": "seconds to wait for the confirmation (default 60)"},
+                     "timeout": {**N, "description": "seconds to wait for the confirmation (default and most per call: "
+                                 f"{CALL_SECONDS})"},
                      "offline_wait": {**N, "minimum": 0, "maximum": MAX_OFFLINE_WAIT_SECONDS, "default": 0,
                                       "description": "seconds an offline sync may last before the call answers offline, "
                                                      "within timeout (default 0: at once). Not used when the sync "
@@ -5447,8 +5503,9 @@ def handle(game, message):
     if method == "ping":
         return {}
     if method == "tools/list":
+        listed = game.resolved if isinstance(game, Unconfigured) else game
         return {"tools": mcp_tools.describe(TOOLS) if mcp_tools.short_list() else
-                describe(catalog=isinstance(game, Catalog))}
+                describe(catalog=isinstance(listed, Catalog))}
     if method == "tools/call":
         params = message.get("params", {})
         name, arguments = params.get("name"), params.get("arguments", {})
@@ -5519,28 +5576,50 @@ def workspace_memory_file() -> Path:
     return user_home() / ".studioworkflow" / "workspaces.json"
 
 
+def workspace_memory():
+    """{folder: game folder}, as setup linked them."""
+    try:
+        known = json.loads(workspace_memory_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
 def remembered_workspace(start: Path):
     """Lets a restarted server started from a non-game folder (a hub) find the game that setup bound to it."""
-    try:
-        folder = json.loads(workspace_memory_file().read_text(encoding="utf-8")).get(str(start))
-    except (OSError, ValueError, AttributeError):
-        return None
+    folder = workspace_memory().get(str(start))
     return Path(folder) if folder and (Path(folder) / "studio-workflow.json").is_file() else None
 
 
 def remember_workspace(start: Path, folder: Path):
-    memory = workspace_memory_file()
-    try:
-        known = json.loads(memory.read_text(encoding="utf-8"))
-        known = known if isinstance(known, dict) else {}
-    except (OSError, ValueError):
-        known = {}
+    memory, known = workspace_memory_file(), workspace_memory()
     known[str(start)] = str(folder)
     try:
         memory.parent.mkdir(parents=True, exist_ok=True)
         memory.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
     except OSError:
         pass  # setup still works for this session
+
+
+def no_workspace(start):
+    """The refusal in a folder that is no game: the games this computer knows, and the command that links one to it."""
+    from .diagnostics import command
+    from .projects import known_games
+    text = f"No studio-workflow.json in {start} or its parents."
+    games = known_games(start, workspace_memory().values())
+    if not games:
+        return ToolError(f"{text} Call the setup tool with the game's place_id to configure this folder (or open the agent "
+                         "in a configured game or projects catalog folder).")
+    links = [command(start, "projects", "add", game["name"], game["root"], python=sys.executable) for game in games]
+    step = links[0] if len(games) == 1 else "Ask which game is meant and run its command from the list. Then repeat the call."
+    error = ToolError("\n".join([
+        f"{text} Games found on this computer, each with the command that links this folder to it. Ask which one is meant, "
+        "run its command and repeat the call:",
+        *(f"- {game['name']} ({', '.join(game['places'])}): {link}" for game, link in zip(games, links)),
+        "A game that is not listed takes the same command with its own name and folder. For a new game call setup with its "
+        "place_id."]))
+    error.details = {"code": "workspace_missing", "action": step}
+    return error
 
 
 class Unconfigured:
@@ -5551,9 +5630,15 @@ class Unconfigured:
         folder = remembered_workspace(start)
         self.resolved = Game(folder) if folder else None
 
+    def refresh(self):
+        """The game or catalog this folder got since the server started, so that a link needs no restart."""
+        if self.resolved is None:
+            found = find_target(self.start)
+            self.resolved = found.resolved if isinstance(found, Unconfigured) else found
+        return self.resolved
+
     def __getattr__(self, name):
-        raise ToolError(f"No studio-workflow.json in {self.start} or its parents. Call the setup tool with the game's "
-                        "place_id to configure this folder (or open the agent in a configured game or projects catalog folder).")
+        raise no_workspace(self.start)
 
     def close(self):
         if self.resolved is not None:
@@ -5583,6 +5668,19 @@ class Calls:
 
     def _call(self):
         return getattr(self.local, "call", None)
+
+    def current(self):
+        """The request this thread answers, or None outside the request loop."""
+        return self._call()
+
+    @contextlib.contextmanager
+    def lent(self, call):
+        """Another thread works for this call: a cancellation reaches it for as long as the call is open."""
+        self.local.call = call
+        try:
+            yield
+        finally:
+            self.local.call = None
 
     def plan(self):
         """The mcp_lanes.Plan that this thread's call was admitted with, or None."""
@@ -5830,6 +5928,8 @@ def serve(root: Path | None):
     threading.Thread(target=warm_up, name="tool modules", daemon=True).start()
     try:
         answer_requests(game, inbox, send)
+        cancel_plays()  # nobody is left to read their reports
+        mcp_jobs.drain(STUDIO_DRAIN_SECONDS)
     finally:
         cancel_plays()
         rbxl.close_server()

@@ -235,6 +235,16 @@ studioworkflow --root /path/to/MyGames projects stop game-b
 - Login startup or a plain `run` for one game still works. Pick one owner for each game folder instead of also starting it through a group.
 - A big catalog does not need every game running. Each active bridge uses resources, and how many Studio windows fit depends on the machine.
 
+### Work from another folder
+
+An agent can be opened in a folder that is no game, such as the folder of a team or of a chat. Its tools then answer `workspace_missing` and list the games found on this computer, from the folders right inside that one, the catalogs beside known games, the folders that `setup` linked and the login launchers. Each game comes with its command:
+
+```sh
+studioworkflow --root FOLDER_OF_THE_AGENT projects add game-a /path/to/GameA
+```
+
+It only writes `studio-workflows.json` and its lock file in the folder of the agent. The game is not changed and nothing starts. The next call finds it, with no restart of the MCP server. A game that is not listed takes the same command. With more than one game linked, `place` is `project/alias`.
+
 ## Stage a separate installation
 
 Use this path to prepare 1.8.2 alongside a working 1.6.1. Keep the old interpreter, checkout and tool directory at their original paths. Work outside both checkouts and the game. Do not run setup, `init` or `update` to stage a wheel. Those commands can change the workspace and installed Studio plugin.
@@ -300,6 +310,18 @@ Substitute the configured folder. Skip the prebuilt command for an intentional p
 An `update` that changes the Studio plugin reaches a game only when its Studio is opened again. Until then the older plugin keeps syncing as before, without the faster delivery of saves.
 
 Refresh the Claude Code plugin separately with `studioworkflow claude-plugin --install` if installed. Refresh any [workspace-specific Play binary](mcp.md#workspace-specific-play-binary) and restart MCP. For builds from source and platform qualification, see [contributing](../CONTRIBUTING.md#release-checks).
+
+### One version everywhere
+
+A computer can hold several copies of StudioWorkflow: the one that set a game up, the one behind an MCP connector and the one a running bridge started from. `status` compares them in both modes, and each warning ends with the command to run.
+
+| What differs | What happens |
+| --- | --- |
+| The bridge or the Studio plugin is older than the MCP server | The warning gives `update` and its command line, with this server's Python. Run it when authorized and outside Play. |
+| The game was set up by an older copy and its bridge is stopped | The server starts the bridge, with its own version unless a login supervisor of that copy still runs. The answer carries `versions` with the same `update` step. |
+| The game was set up by a newer copy, or its bridge is newer | An older server never starts that bridge: the call fails with `server_older`. Do not call `update` from there, it would take the game back. Run `claude-plugin --install` with the newer copy's Python, or make that Python the connector's command, and restart the session. |
+
+The copy that set a game up is the `module_directory` of `.studio-workflow/installation.json`. A copy that is no longer on the disk is not compared.
 
 ### Login and bridge recovery
 

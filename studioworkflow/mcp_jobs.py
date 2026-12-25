@@ -22,7 +22,7 @@ class Job:
         self.finished = None
         self.done = threading.Event()
         self.phase = "starting"
-        self.result = None
+        self.result = self.error = None
 
     def update(self, event):
         phase = event.get("phase")
@@ -35,7 +35,12 @@ class Job:
             _LOCAL.progress = self.update
             self.result = task()
         except Exception as error:
-            self.result = {"ok": False, **issue(error, self.phase), "state": "unconfirmed"}
+            self.error = error
+            details = getattr(error, "details", None)
+            details = details if isinstance(details, dict) else {}
+            self.result = {"ok": False, **issue(error, self.phase, code=details.get("code")), "state": "unconfirmed"}
+            if details.get("action"):
+                self.result["action"] = details["action"]
         finally:
             _LOCAL.progress = None
             with _LOCK:
@@ -51,14 +56,24 @@ class Job:
             return {**out, "state": "running", "next": f"studio action=wait job_id={self.id}"}
 
 
-def start(root, place, action, task):
+def running(root, place):
+    """The job that still works on this place, or None."""
+    with _LOCK:
+        return next((job for job in _JOBS.values() if (job.root, job.place) == (root, place) and not job.done.is_set()), None)
+
+
+def _launch(root, place, action, task):
     with _LOCK:
         for key, job in list(_JOBS.items()):
             if job.finished is not None and time.monotonic() - job.finished > 1800:
                 del _JOBS[key]
         active = [job for job in _JOBS.values() if not job.done.is_set()]
-        if any((job.root, job.place) == (root, place) for job in active):
-            raise ValueError("Studio operation in progress. Check status mode=health before another request.")
+        for job in active:
+            if (job.root, job.place) == (root, place):
+                step = f"studio action=wait job_id={job.id}"
+                error = ValueError(f"Studio operation in progress ({job.action}: {job.phase}). Do not repeat it. Next: {step}")
+                error.details = {"code": "studio_busy", "action": step}
+                raise error
         if len(active) >= 4:
             raise ValueError("Too many Studio operations. Wait for a job to finish.")
         if len(_JOBS) >= 32:
@@ -71,7 +86,37 @@ def start(root, place, action, task):
         except RuntimeError:
             del _JOBS[job.id]
             raise
-    return job.snapshot()
+    return job
+
+
+def start(root, place, action, task):
+    return _launch(root, place, action, task).snapshot()
+
+
+def answer(root, place, action, task, seconds, calls):
+    """The task's own result or error when it ends within `seconds`. Otherwise its handle, and the task goes on."""
+    job = _launch(root, place, action, task)
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0 and not calls.gave_up():
+        if job.done.wait(min(0.25, remaining)):
+            break
+    seen = job.snapshot()
+    if seen["state"] == "running":
+        return {**seen, "note": f"{action} is still working after {seconds:g} s and goes on by itself. Do not repeat it."}
+    with _LOCK:
+        _JOBS.pop(job.id, None)
+    if job.error is not None:
+        raise job.error
+    return job.result
+
+
+def drain(seconds):
+    """Before the process ends: a close cut in the middle would leave its save unconfirmed."""
+    deadline = time.monotonic() + seconds
+    with _LOCK:
+        jobs = [job for job in _JOBS.values() if not job.done.is_set()]
+    for job in jobs:
+        job.done.wait(max(0, deadline - time.monotonic()))
 
 
 def wait(root, place, job_id, seconds, calls):

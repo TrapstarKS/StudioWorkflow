@@ -17,7 +17,7 @@ This writes a local marketplace (`~/.studio-workflow/claude-marketplace`) with t
 
 To set up a game from Claude Code, open its folder and run `/studioworkflow:setup`. MCP `setup` calls `init --agent none`. It installs a Studio plugin, writes the workspace configuration and can add places. It does not install native tools, a project skill or an MCP client. Provide `startup: true` only for requested login startup. `team_create_observer: "ready"` indicates binary discovery only. For a trial with a temporary plugin destination, use [isolated setup](setup.md#isolated-setup) instead.
 
-Opened in a [projects catalog](setup.md#several-games) folder, the server reaches every registered game. Use `project/alias` for `place`. Ordinary routing also accepts an unambiguous alias or project name. [Isolated Play](#route-isolated-play) has stricter rules. `status` without a place covers all projects. There `setup` registers a new game as a project. Outside a game folder or a catalog, the tools explain how to set one up.
+Opened in a [projects catalog](setup.md#several-games) folder, the server reaches every registered game. Use `project/alias` for `place`. Ordinary routing also accepts an unambiguous alias or project name. [Isolated Play](#route-isolated-play) has stricter rules. `status` without a place covers all projects. There `setup` registers a new game as a project. Outside a game folder or a catalog, the tools answer `workspace_missing` with the games found on this computer and [the command that links the folder](setup.md#work-from-another-folder) to one of them.
 
 ## Other MCP clients
 
@@ -158,9 +158,10 @@ Where supported use `status` with `{"mode":"health","place":"demo"}` on the conn
 
 | Field | What to check |
 | --- | --- |
-| `versions` | Compare `loaded`, `installed` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
+| `versions`, `warnings` | When this server, the bridge, the Studio plugin or the copy that set the game up differ, `warnings` names each version and the exact command that [brings them together](setup.md#one-version-everywhere). Compare `loaded`, `installed`, `bridge` and the loaded, disk and bridge fingerprints. On `restart_required: true`, collect reports and coordinate an approved restart of the intended connector. Older connectors can lack this field. |
 | `bridge`, `supervisor` | Check reachability, port, latency and the last supervisor heartbeat. A recent heartbeat alone cannot prove delivery. Use [bridge recovery](setup.md#login-and-bridge-recovery) if offline. |
 | `places[alias]` | Check the [Edit owner for this place](studio.md#work-alongside-the-owner) even with Studio running. Read `sync`, `plugin`, `observer`, `lifecycle` and any `auto_reconnect` state. Check `lifecycle.code` before waiting. With `lifecycle_invalid` or `lifecycle_unavailable`, `active` and `pending` do not establish that an operation is running. Preserve the session and record. Inspect Studio and the saved version read-only. Do not retry, delete the record, close Studio or reconnect. A missing or cached `studio` summary cannot authorize a write. |
+| `places[alias].edit_refusal` | Present while no editor can be used for this place. `code` and `reason` name the proof that is missing, such as `observer_process_running`, `pending_operation` or `play`. `next` is the one step that follows. `connect`, `change`, `studio` and the instance writes refuse with the same code and wording. With `observer_exited` the exit is proven, so `connect` goes on to its other checks. |
 | `places[alias].lifecycle.unconfirmed_receipt` | With a readable, valid record, true means a save receipt is missing. Preserve the session. This blocks `close` and `close_place` even with `script_edits: "saved"`. [Inspect the version](#save-or-inspect-a-cloud-version) by reading only. An absent flag alone cannot authorize closure. |
 | `studio_mcp`, `key` | Launcher discovery and key configuration only. Scopes can be absent or cached for up to five minutes. Check live permissions separately. |
 | `play` | Check `running`, `preparing`, `limit` and available pool counts. Idle guest processes may still hold an executable open. |
@@ -204,7 +205,7 @@ A saved copy misses every later edit. In it a class matches its exact name, exce
 
 - The editor is chosen before the edit leaves. After that it is never repeated and never sent to another one.
 - With no answer the call fails with code `delivery_unknown`. All, part or none of the edit may be there. Read the instance back first.
-- With the place in Play, in a handoff or closed, nothing is sent and the error says so. An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
+- With the place in Play, in a handoff or closed, nothing is sent. The error names the reason in brackets, as in [`edit_refusal`](#health-and-recovery). An instance edit is not kept for later, unlike [a script file](#waiting-for-a-save).
 - In Studio an edit is one undo step, checked before it is applied and read back after it. It is not saved until the place is. The `undo` tool only reaches the observer.
 - `live_luau` with `read_only: true` needs the observer's scratch copy, so Studio does not take it.
 
@@ -306,7 +307,7 @@ For [place and permission workflows](studio.md#start-page-and-place-changes), ch
 
 ### Monitor an approved Studio operation
 
-Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. The default is synchronous. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
+Check for `background`, `job_id` and action `wait` before using background jobs. Use `studio` with `{"place":"demo","action":"open","background":true}` only after approval to open and displace the shared observer. The same option works for `close` after separate save and close approval. Without `background` the call answers with the outcome when Studio takes less than 50 seconds. After that the work goes on and the answer is `state: "running"` with a `job_id`. Do not repeat the open or close: a second one is refused with `studio_busy` and the same `job_id`. So is an instance edit, or a `studio_call` edit, of a place that is closing: it could be lost with the window. The command line has no such limit and waits to the end. Keep the returned `job_id` and poll the same MCP process and workspace with the same place.
 
 ```json
 {"place":"demo","action":"wait","job_id":"JOB_ID","wait":0}
@@ -408,6 +409,7 @@ Keep each returned report or record the exact `run_id` for each outstanding job.
 For a nonempty batch `all_synced` requires every row to be `applied` or `in_sync`. Rows may resolve on different polls. A legacy caller without a workspace (`Files/` unavailable and no inventory date) can still receive bare `in_sync` or an empty success. Older operation replies can omit `observed`. Treat these as unverified. Check [each intended dependency](workflow.md#deliver-linked-edits) and [content in the exact cloud save](workflow.md#verify-a-saved-script) separately.
 
 - A bridge that lists `wait` in its `routes` holds the call and answers as soon as every file settles. With an older bridge the call polls from 0.1 s up to once a second, never faster than a poll takes. Both answer in the same words. `waited_seconds` is there when it really waited, and the call honours its timeout.
+- One MCP call of `wait_synced` or `connect` waits at most 50 seconds, whatever the timeout, because clients drop a request after a minute. The sync and the join go on by themselves. `continues` says that a longer `timeout` was cut: call `wait_synced` again with the same paths. The command line keeps the timeout it gets.
 - Offline or Play can return immediately. Treat missing paths, stale observations and results from earlier operations as unconfirmed. Inspect the [operation and evidence for each file](workflow.md#what-the-evidence-proves).
 - For pending files and a brief interruption, use `{"place":"demo","paths":["ReplicatedStorage/Inventory.luau"],"timeout":20,"offline_wait":5}` if the schema advertises `offline_wait`. It allows 0–120 seconds per offline gap (default 0), bounded by the overall timeout. Play can still end the wait early. Waiting never reconnects the observer or establishes persistence.
 - [Diagnose offline sync](workflow.md#recover-an-expired-heartbeat) before changing sessions. Read `next` at the top level of a workspace's `status` response for a stopped bridge, or `places[alias].next` for offline sync. These are suggestions. A `live` observer can have a stale heartbeat or a busy index. Allow the current transaction to finish and recheck status. A heartbeat gap alone never warrants a join. For a manual close, inspect [recovery](studio.md#after-a-manual-close) before any connection change.

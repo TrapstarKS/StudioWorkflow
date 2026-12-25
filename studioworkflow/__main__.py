@@ -772,10 +772,10 @@ def workspace_command(args, resources, read_only, waiting):
             try:
                 observer = game.observer_status(target)
             except mcp.ToolError:
-                raise ValueError(edit_owner.WAIT) from None
+                raise edit_owner.refusal(None, code="observer_record_invalid") from None
             owner = edit_owner.read(workspace, target, observer=observer)
             if not owner.ready or game.config != workspace.config:
-                raise ValueError(edit_owner.WAIT)
+                raise edit_owner.refusal(owner, code="workspace_changed")
             return {**ready, **owner.public(port=observer_save.observer_port(observer, game.config.get("port")))}
         if not read_only:
             resources.close()
@@ -896,7 +896,7 @@ def workspace_command(args, resources, read_only, waiting):
         if not owner.ready and not args.force and owner.state != "unverified":
             return workspace.defer_apply(args.place, args.path)
         if not owner.ready or owner.read_only:
-            raise ValueError(edit_owner.WAIT)
+            raise edit_owner.refusal(owner)
         result = workspace.queue_apply(args.place, args.path, force=args.force)
         if result["state"] in ("queued", "delivered", "applied") and result.get("id") is not None:
             try:

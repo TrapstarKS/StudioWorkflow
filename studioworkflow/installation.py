@@ -700,6 +700,33 @@ def _launcher_module(workspace, record, text):
     return None
 
 
+def package_version(module):
+    """The version in the copy of this package under `module`, read without importing it, or None."""
+    if module.drive.startswith("\\\\") or module.resolve() != module:
+        return None
+    init = module / "studioworkflow/__init__.py"
+    if not init.is_file() or init.resolve() != init:
+        return None
+    with init.open("rb") as stream:
+        version = re.search(rb"""(?m)^__version__ = ["']([0-9]{1,5}(?:\.[0-9]{1,5}){2})["']\r?$""", stream.read(8192))
+    return version[1].decode("ascii") if version else None
+
+
+def other_copy(workspace):
+    """(version, Python) of the StudioWorkflow that set this workspace up. None when it is this copy, or when it is not
+    there to be used. Only for a message: nothing here runs it."""
+    try:
+        record = _read_record(workspace)
+        _record_matches(record, workspace.root, workspace.config["installation_id"])
+        module, python = Path(record["module_directory"]), Path(record["python_executable"])
+        if not module.is_absolute() or module == PACKAGE_ROOT.parent or not python.is_absolute():
+            return None
+        version = package_version(module)
+        return (version, str(python)) if version and python.is_file() else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return None
+
+
 def startup_status(workspace):
     """Report the actual login target. Never start a process or load code from it."""
     from . import __version__
@@ -724,14 +751,7 @@ def startup_status(workspace):
         if module is None:
             return dict(result, warning="Cannot identify the login launcher. Check its ownership and Python path.")
         result["python_path"] = str(module)
-        if not module.drive.startswith("\\\\") and module.resolve() == module:
-            init = module / "studioworkflow/__init__.py"
-            if init.is_file() and init.resolve() == init:
-                with init.open("rb") as stream:
-                    version = re.search(rb"""(?m)^__version__ = ["']([0-9]{1,5}(?:\.[0-9]{1,5}){2})["']\r?$""",
-                                        stream.read(8192))
-                if version:
-                    result["version"] = version[1].decode("ascii")
+        result["version"] = package_version(module)
         if (path != Path(record["startup"]) or record.get("startup_platform") != sys.platform
                 or hashlib.sha256(text.encode()).hexdigest() != record.get("startup_sha256")):
             result["warning"] = "The login launcher differs from the installation record"

@@ -56,7 +56,8 @@ class ClaudePluginTests(unittest.TestCase):
     def test_outside_a_workspace_tools_explain_how_to_set_up(self):
         game = mcp.Unconfigured(Path("C:/elsewhere"))
         self.assertEqual(len(mcp.handle(game, {"method": "tools/list"})["tools"]), len(mcp.TOOLS))
-        reply = mcp.handle(game, {"method": "tools/call", "params": {"name": "status", "arguments": {}}})
+        with mock.patch("studioworkflow.projects.known_games", return_value=[]):
+            reply = mcp.handle(game, {"method": "tools/call", "params": {"name": "status", "arguments": {}}})
         self.assertTrue(reply["isError"])
         self.assertIn("studio-workflow.json", reply["content"][0]["text"])
 
