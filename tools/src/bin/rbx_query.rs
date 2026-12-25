@@ -240,41 +240,50 @@ fn path_of(tree: &dyn Tree, id: Option<Id>) -> String {
     names.join(".")
 }
 
-// names with dots match by joining segments; the first of same-named siblings wins and the bool
-// reports such ambiguity anywhere on the path
+/// A name can hold dots, so a path can be read in more than one way. The first reading that ends at an instance
+/// wins, with the shortest names and the earliest siblings tried first. The bool reports same-named siblings
+/// anywhere on the path, or a second reading.
 fn resolve(tree: &dyn Tree, path: &str) -> Result<(Option<Id>, bool), String> {
-    let path = path.trim();
-    let mut current = None;
-    let mut ambiguous = false;
-    if path.is_empty() {
-        return Ok((current, false));
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok((None, false));
     }
-    let segments: Vec<&str> = path.split('.').collect();
-    let mut index = 0;
-    while index < segments.len() {
-        let mut found = None;
-        for end in index + 1..=segments.len() {
-            let name = segments[index..end].join(".");
-            let mut matches = children_of(tree, current).iter().filter(|child| tree.name(**child) == name);
-            if let Some(first) = matches.next() {
-                found = Some((*first, matches.next().is_some(), end));
-                break;
+    // a name can also begin or end with a space
+    follow(tree, path).or_else(|error| if trimmed == path { Err(error) } else { follow(tree, trimmed) })
+}
+
+fn follow(tree: &dyn Tree, path: &str) -> Result<(Option<Id>, bool), String> {
+    let mut found = None;
+    let mut furthest = (None, path);
+    // an instance, what is left of the path below it, and whether it has a namesake
+    let mut open = vec![(None, Some(path), false)];
+    while let Some((id, rest, twins)) = open.pop() {
+        let Some(rest) = rest else {
+            if let Some((first, _)) = found {
+                return Ok((first, true));
             }
+            found = Some((id, twins));
+            continue;
+        };
+        if rest.len() < furthest.1.len() {
+            furthest = (id, rest);
         }
-        match found {
-            Some((child, duplicate, end)) => {
-                ambiguous |= duplicate;
-                current = Some(child);
-                index = end;
-            }
-            None => {
-                let parent = path_of(tree, current);
-                let parent = if parent.is_empty() { "the file root".to_string() } else { parent };
-                return Err(format!("no instance named {:?} under {parent}", segments[index]));
-            }
+        let mut next: Vec<(Id, usize)> = children_of(tree, id).iter().map(|child| (*child, tree.name(*child)))
+            .filter(|(_, name)| rest.strip_prefix(name).is_some_and(|after| after.is_empty() || after.starts_with('.')))
+            .map(|(child, name)| (child, name.len())).collect();
+        next.sort_by_key(|(_, length)| *length);
+        for (at, (child, length)) in next.iter().enumerate().rev() {
+            let same = |other: Option<&(Id, usize)>| other.is_some_and(|(_, other)| other == length);
+            let twins = twins || same(next.get(at + 1)) || at > 0 && same(next.get(at - 1));
+            open.push((Some(*child), rest.get(length + 1..), twins));
         }
     }
-    Ok((current, ambiguous))
+    found.ok_or_else(|| {
+        let (id, rest) = furthest;
+        let parent = path_of(tree, id);
+        let parent = if parent.is_empty() { "the file root".to_string() } else { parent };
+        format!("no instance named {:?} under {parent}", rest.split('.').next().unwrap_or(rest))
+    })
 }
 
 fn get_usize(request: &Value, key: &str, default: usize) -> usize {
@@ -799,6 +808,31 @@ mod tests {
         assert!(!ambiguous);
         assert_eq!(path_of(&dom, inner), "Workspace.Map.My.Dotted.Inner");
         assert!(resolve(&dom, "Workspace.Nope").unwrap_err().contains("Nope"));
+    }
+
+    #[test]
+    fn a_path_that_a_query_gave_leads_back_to_its_instance() {
+        let named = |name: &str| InstanceBuilder::new("Folder").with_name(name);
+        let dom = Dom::new(WeakDom::new(InstanceBuilder::new("DataModel").with_children([
+            named("Plane"), named("Plane.010").with_child(named("Bolt")), named("Plane.0"),
+            named("Crate"), named("Crate").with_child(named("Lid")),
+            named("Lamp").with_child(named("Off")), named("Lamp "),
+            named("Rock").with_child(named("2")), named("Rock.2"),
+        ])));
+        let read = |path: &str| resolve(&dom, path).map(|(id, ambiguous)| (id.unwrap(), ambiguous));
+        for id in 0..dom.len() as Id {
+            let path = path_of(&dom, Some(id));
+            let (found, ambiguous) = read(&path).unwrap();
+            assert!(found == id || ambiguous, "{path:?} led to {:?} with no warning", path_of(&dom, Some(found)));
+        }
+        assert_eq!(read("Plane.010.Bolt"), read(" Plane.010.Bolt "));
+        assert!(!read("Plane.010").unwrap().1);
+        assert!(read("Crate.Lid").unwrap().1);
+        // the shortest names are still the first choice
+        let (rock, ambiguous) = read("Rock.2").unwrap();
+        assert!(ambiguous && dom.parent(rock).is_some());
+        assert_eq!(read("Plane.010.Nut").unwrap_err(), "no instance named \"Nut\" under Plane.010");
+        assert_eq!(read("Nope.Nut").unwrap_err(), "no instance named \"Nope\" under the file root");
     }
 
     #[test]

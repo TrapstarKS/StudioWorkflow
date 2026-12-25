@@ -2,7 +2,7 @@
 use crate::tree::{Id, Tree};
 use mlua::chunk::Compiler;
 use mlua::{Error, LightUserData, Lua, LuaString, MultiValue, Table, Value, Vector, VmState};
-use rbx_dom_weak::types::{ContentType, PhysicalProperties, Variant, VariantType};
+use rbx_dom_weak::types::{BrickColor, ContentType, PhysicalProperties, Variant, VariantType};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
 use serde_json::{Map, json};
 use std::cell::{Cell, RefCell};
@@ -55,7 +55,8 @@ impl Options {
                 .ok_or("args must be a list of texts")?,
         };
         Ok(Self {
-            code,
+            // Luau refuses the mark that Windows PowerShell writes at the start of a UTF-8 file
+            code: code.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(code),
             args,
             limit: Duration::from_secs(crate::bounded(request, "timeout", SECONDS as usize, 1, MAX_SECONDS)? as u64),
             offset: crate::bounded(request, "offset", 0, 0, crate::MAX_OFFSET)?,
@@ -211,21 +212,6 @@ impl<'a> Script<'a> {
         let roots = self.tree.roots();
         roots.iter().find(|id| self.tree.class(**id).as_bytes() == name)
             .or_else(|| roots.iter().find(|id| self.tree.name(**id).as_bytes() == name)).copied()
-    }
-
-    // names with dots match by joining segments, as in the other actions
-    fn resolve(&self, path: &str) -> Result<Option<Id>, String> {
-        let segments: Vec<&str> = path.split('.').collect();
-        let (mut current, mut index) = (None, 0);
-        while index < segments.len() {
-            let next = (index + 1..=segments.len()).find_map(|end| {
-                let name = segments[index..end].join(".");
-                self.children(current).iter().find(|id| self.tree.name(**id) == name).map(|id| (*id, end))
-            });
-            let (id, end) = next.ok_or_else(|| format!("no instance named {:?} under {}", segments[index], self.path(current)))?;
-            (current, index) = (Some(id), end);
-        }
-        Ok(current)
     }
 
     fn property(&self, class: &'a str, key: &str) -> Rc<Property> {
@@ -479,7 +465,7 @@ impl<'a> Script<'a> {
                 match pair? {
                     (key, Value::LightUserData(value)) if key == "under" => under = id_of(value),
                     (key, Value::String(value)) if key == "under" => {
-                        under = self.resolve(&value.to_str()?).map_err(Error::runtime)?;
+                        under = crate::resolve(self.tree, &value.to_str()?).map_err(Error::runtime)?.0;
                     }
                     (key, Value::String(value)) if key == "name" => name = Some(value.to_str()?.to_lowercase()),
                     (key, Value::String(value)) if key == "class" => class = Some(value.as_bytes().to_vec()),
@@ -667,7 +653,12 @@ pub fn run(tree: &dyn Tree, options: &Options, file: &str) -> serde_json::Value 
                 result["returned"] = value;
             }
         }
-        Ok(None) => {}
+        // a pcall or a coroutine kept the exit from ending the script
+        Ok(None) => {
+            if let Some(code) = stopped.get().filter(|code| *code != 0.0) {
+                result["exit_code"] = json!(code as i64);
+            }
+        }
         Err(error) => match (message(&error), stopped.get()) {
             (said, Some(code)) if said.ends_with(EXIT) => {
                 if code != 0.0 {
@@ -750,6 +741,18 @@ fn execute(lua: &Lua, script: &Script, options: &Options, file: &str, output: &R
                 Some(value) => script.pack(lua, value, None, None)?,
                 None => plain(Value::Nil),
             }))
+        });
+        native!("brickColor", |lua, value: Value| {
+            let color = match &value {
+                Value::String(name) => BrickColor::from_name(&name.to_string_lossy()),
+                Value::Number(value) if value.fract() == 0.0 && (0.0..65536.0).contains(value) => BrickColor::from_number(*value as u16),
+                Value::Integer(number) => u16::try_from(*number).ok().and_then(BrickColor::from_number),
+                _ => None,
+            };
+            Ok(match color {
+                Some(color) => MultiValue::from_vec(script.pack(lua, &Variant::BrickColor(color), None, None)?.split_off(1)),
+                None => MultiValue::new(),
+            })
         });
         native!("attributes", |lua, at: LightUserData| {
             let rows = lua.create_table()?;
@@ -849,6 +852,7 @@ mod tests {
             .with_property("Material", Enum::from_u32(288))
             .with_property("Color", Color3::new(1.0, 0.5, 0.0))
             .with_property("Transparency", 0.3f32)
+            .with_property("Attributes", Attributes::new().with("Tint", Color3::new(1.0, 0.1, 0.0)))
             .with_property("MeshContent", Content::from_uri("rbxassetid://123"))
             // a quarter turn around Y
             .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::new(
@@ -926,7 +930,7 @@ mod tests {
         // Part.Size is a property, so the child of that name needs FindFirstChild; the file leaves Anchored to its default
         assert_eq!(value("return typeof(workspace.Hit.Size), workspace:FindFirstChild('Size').Name, workspace.Hit.Anchored"), json!(["Vector3", "Size", false]));
         assert_eq!(value("return workspace.Hit:Read('Bogus'), workspace.Sword:Read('Handle'), workspace.Sword.Handle:Read('MeshId'), workspace:Read('Name'), \
-            workspace.Sword.Handle:StoredProperties()[1]"), json!([null, null, "rbxassetid://123", "Workspace", "CFrame"]));
+            workspace.Sword.Handle:StoredProperties()[1]"), json!([null, null, "rbxassetid://123", "Workspace", "Attributes"]));
         // files do not store this reference
         assert_eq!(value("return workspace.Terrain.ClassName, workspace.CurrentCamera"), json!(["Terrain", null]));
         assert!(problem("\n\nreturn workspace.Hit.Bogus").starts_with("script:3: Bogus is not a valid member of Part \"Workspace.Hit\""));
@@ -1008,6 +1012,9 @@ mod tests {
         }
         assert!(problem("local all = {} while true do table.insert(all, string.rep('x', 1000) .. #all) end").contains("256 MB"));
         assert!(problem("return #string.rep('x', 1e9)").contains("rep was asked for more than 64 MB"));
+        assert!(problem("return #table.concat(table.create(1e6, string.rep('x', 900)))").contains("concat was asked for more than 64 MB"));
+        assert!(problem("task.spawn(coroutine.create(function() error('lost') end))").contains("lost"));
+        assert_eq!(value("return table.concat({1, 'a', 2}, '-', 2)"), json!("a-2"));
         assert!(problem("local t = {} t.t = t return t").contains("holds itself"));
         // a small table that is huge as JSON, which the VM does not see
         assert!(problem("local t = {} for _ = 1, 40 do t = {t, t} end return t").contains("return less"));
@@ -1023,6 +1030,24 @@ mod tests {
         let failed = ask("map.rbxl", json!({"code": "print('before') error('no')"}));
         assert_eq!((&failed["output"], &failed["error"]), (&json!("before\n"), &json!("script:1: no")));
         assert!(problem("local = 1").starts_with("script:1:"));
+    }
+
+    #[test]
+    fn a_value_that_the_script_builds_equals_the_one_from_the_file() {
+        for code in [
+            "Color3.new(1, 0.1, 0) == place:Query({name = 'Handle'})[1]:GetAttribute('Tint')",
+            "Color3.fromRGB(163, 162, 165).R == vector.create(163 / 255, 0, 0).x",
+            "Vector2.new(0.1, 0).X == vector.create(0.1, 0, 0).x and UDim.new(0.1, 5).Offset == 5",
+            "Font.new('a') == Font.new('a', Enum.FontWeight.Regular, Enum.FontStyle.Normal)",
+            "PhysicalProperties.new(1, 0.3, 0.5) == PhysicalProperties.new(1, 0.3, 0.5, 1, 1)",
+            "NumberSequence.new(1) == NumberSequence.new(1) and NumberSequence.new(1) ~= NumberSequence.new(2)",
+            "BrickColor.new('Bright red') == BrickColor.new(21) and BrickColor.new(21).Name == 'Bright red'",
+            "BrickColor.new('Bright red').Color == Color3.fromRGB(196, 40, 28)",
+        ] {
+            assert_eq!(value(&format!("return {code}")), true, "{code}");
+        }
+        assert!(problem("return BrickColor.new('Nope')").contains("no BrickColor Nope"));
+        assert!(problem("return PhysicalProperties.new(Enum.Material.Wood)").contains("not a material"));
     }
 
     #[test]
