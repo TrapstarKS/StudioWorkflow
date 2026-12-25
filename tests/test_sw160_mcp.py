@@ -2,6 +2,7 @@
 
 import io
 import json
+import queue
 import tempfile
 import threading
 import time
@@ -523,6 +524,109 @@ class BinaryUpdateTests(unittest.TestCase):
         self.native.assert_called_once_with(self.root)
         self.regular.assert_not_called()
         self.preview.assert_not_called()
+
+
+class Pipe:
+    """Lines from one thread to another, and the worker behind them when it is one."""
+
+    def __init__(self, closing=lambda: None):
+        self.lines, self.closing, self.received, self.gone = queue.Queue(), closing, [], threading.Event()
+        self.stdin = self.stdout = self
+
+    def readline(self, _limit=None):
+        return self.lines.get(timeout=10)
+
+    def write(self, data):
+        self.received.append(json.loads(data))
+        if "id" in self.received[-1]:
+            self.lines.put(json.dumps({"id": self.received[-1]["id"], "result": len(self.received)}))
+
+    def flush(self):
+        pass
+
+    def close(self):
+        if not self.gone.is_set():
+            self.closing()
+            self.gone.set()
+            self.lines.put("")
+
+    def wait(self, timeout=None):
+        pass
+
+
+class RestTests(unittest.TestCase):
+    LIST, PING = {"id": 1, "method": "tools/list"}, {"id": 2, "method": "ping"}
+    READY = {"method": "notifications/initialized"}
+    CALL = {**call("status"), "id": 3}
+
+    def setUp(self):
+        self.client, self.replies, self.workers, self.closing = Pipe(), queue.Queue(), [], lambda: None
+        self.enterContext(mock.patch.object(mcp_transport.subprocess, "Popen", side_effect=self.popen))
+        self.enterContext(mock.patch.object(mcp_transport, "REST_SECONDS", 0))
+        self.proxy = mcp_transport.Proxy(None, self.replies.put)
+
+    def popen(self, *_, **__):
+        self.workers.append(Pipe(lambda: self.closing()))
+        return self.workers[-1]
+
+    def run_proxy(self):
+        thread = threading.Thread(target=self.proxy.run, args=(self.client,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(self.client.lines.put, "")
+
+    def send(self, *messages):
+        for message in messages:
+            self.client.lines.put(json.dumps(message))
+
+    def answered(self):
+        return self.replies.get(timeout=10)["id"]
+
+    def test_a_worker_that_only_listed_tools_goes_and_the_first_call_starts_one(self):
+        self.run_proxy()
+        self.send(self.LIST)
+        self.assertEqual(self.answered(), 1)
+        self.assertTrue(self.workers[0].gone.wait(10))
+        self.send(self.READY, self.PING)
+        self.assertEqual(self.answered(), 2)
+        self.assertEqual(len(self.workers), 1, "neither needs a worker")
+        self.send(self.CALL)
+        self.assertEqual(self.answered(), 3)
+        self.assertEqual([worker.received for worker in self.workers], [[self.LIST], [self.CALL]])
+
+    def test_a_later_list_starts_a_worker_that_goes_too(self):
+        self.run_proxy()
+        for number in range(2):
+            self.send(self.LIST)
+            self.assertEqual(self.answered(), 1)
+            self.assertTrue(self.workers[number].gone.wait(10))
+
+    def test_messages_that_arrive_while_the_worker_goes_reach_the_next_one(self):
+        cancel = {"method": "notifications/cancelled", "params": {"requestId": 5}}
+        self.closing = lambda: self.send(self.CALL, cancel, {**self.CALL, "id": 5}, {**self.CALL, "id": 6})
+        self.run_proxy()
+        self.send(self.LIST)
+        self.assertEqual([self.answered() for _ in range(3)], [1, 3, 6])
+        self.closing = lambda: None
+        self.assertEqual([message["id"] for message in self.workers[1].received], [3, 6])
+        self.assertEqual(self.workers[0].received, [self.LIST])
+
+    def test_a_worker_with_a_call_or_a_pending_request_stays(self):
+        self.assertIsNone(self.proxy.rest())
+        self.proxy.request(self.LIST)
+        self.assertIsNone(self.proxy.rest(), "the answer is on its way")
+        self.proxy.forget(1)
+        self.assertEqual(self.proxy.rest(), 0)
+        with mock.patch.object(mcp_transport, "REST_SECONDS", 100):
+            self.assertGreater(self.proxy.rest(), 90)
+        self.proxy.request(self.CALL)
+        self.proxy.request({"method": "notifications/cancelled", "params": {"requestId": 3}})
+        self.assertFalse(self.proxy.pending)
+        self.assertIsNone(self.proxy.rest(), "a cancelled call may still hold a job")
+        self.proxy.lost(True)
+        self.proxy.request(self.LIST)
+        self.proxy.forget(1)
+        self.assertIsNone(self.proxy.rest())
 
 
 class TransportTests(unittest.TestCase):

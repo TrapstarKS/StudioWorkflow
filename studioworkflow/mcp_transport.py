@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 
 from . import mcp_tools
 from .mcp_tools import canonical
@@ -17,6 +18,7 @@ MAX_LINE = 8 * 1024 * 1024
 MAX_PENDING = 128
 MAX_CANCELLED = 2 * MAX_PENDING
 MAX_REPLAY_BYTES = 4 * 1024 * 1024
+REST_SECONDS = 120  # what a worker that only listed its tools stays, from its start
 
 
 class Cancellations(set):
@@ -106,7 +108,8 @@ class Proxy:
         if root is not None:
             self.command.extend(["--root", str(root)])
         self.write = write
-        self.worker = None
+        self.worker, self.born = None, 0.0
+        self.used = False  # never cleared: jobs, console cursors and unread reports live in a used worker
         self.cancelled = Cancellations()
         self.pending = {}
         self.events = queue.Queue(maxsize=8)
@@ -115,7 +118,14 @@ class Proxy:
     def start(self):
         self.worker = subprocess.Popen(self.command, env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.born = time.monotonic()
         threading.Thread(target=relay, args=(self.worker.stdout, self.events, self.worker), daemon=True).start()
+
+    def rest(self):
+        """Seconds until the worker may go. None while it must stay."""
+        if self.worker is None or self.used or self.pending:
+            return None
+        return max(0, self.born + REST_SECONDS - time.monotonic())
 
     def retire(self):
         child, self.worker = self.worker, None
@@ -172,6 +182,13 @@ class Proxy:
             if self.cancelled.overflow:
                 self.write(cancel_limit(identifier))
                 return
+        if self.worker is None:
+            # A client's pings must not bring back a worker, which would ignore any other notification.
+            if "id" not in msg:
+                return
+            if msg.get("method") == "ping":
+                self.write({"jsonrpc": "2.0", "id": identifier, "result": {}})
+                return
         if "id" in msg and (len(self.pending) >= MAX_PENDING or identifier in self.pending):
             self.write(error_reply(identifier, False, busy=True))
             return
@@ -181,6 +198,7 @@ class Proxy:
             copy = data if safe and self.retained + len(data) <= MAX_REPLAY_BYTES else b""
             self.pending[identifier] = (copy, safe)
             self.retained += len(copy)
+        self.used = self.used or msg.get("method") == "tools/call"
         try:
             if self.worker is None:
                 self.start()
@@ -194,7 +212,11 @@ class Proxy:
         reading = True
         try:
             while reading or self.worker is not None:
-                source, msg = self.events.get()
+                try:
+                    source, msg = self.events.get(timeout=self.rest())
+                except queue.Empty:
+                    self.retire()
+                    continue
                 if source is None:
                     if msg is None:
                         reading = False
