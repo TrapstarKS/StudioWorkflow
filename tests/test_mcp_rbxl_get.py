@@ -56,10 +56,10 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(bounds, {"offset": {"type": "integer", "minimum": 0, "maximum": 2_147_483_647},
                                   "max_chars": {"type": "integer", "minimum": 1, "maximum": 16_000}})
         self.assertEqual(fields["decode_attributes"]["type"], "boolean")
-        for name, said in (("offset", "(default 0)"), ("max_chars", "(default 2000)"),
-                           ("decode_attributes", "default false")):
+        for name, said, takes in (("offset", "(default 0)", "get, run"), ("max_chars", "(default 2000)", "get, run"),
+                                  ("decode_attributes", "default false", "get only")):
             with self.subTest(field=name):
-                self.assertIn("get only", fields[name]["description"])
+                self.assertIn(takes, fields[name]["description"])
                 self.assertIn(said, fields[name]["description"])
                 # A client that fills a default in would send it with tree or find, which refuse it.
                 self.assertNotIn("default", fields[name])

@@ -42,6 +42,7 @@ Clients prefix the tool names. The Claude Code plugin exposes `mcp__plugin_studi
 | Scripts | `search`, `read_script`, `read`, `place_diff`, `change`, `changes`, `apply`, `hold`, `wait_synced`, `verify_sync`, `history`, `pause_sync`, `checkpoint` |
 | Studio Output | `console`: Output from Edit and Play, only the new lines, repeats folded, a Play line once |
 | Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get and export inside a `.rbxl` or `.rbxm` file, with enums by name. A place of hundreds of thousands of instances [opens in under a second](#large-files) |
+| Offline | `check_syntax` compiles every file like `loadstring`. `rbxl_query` runs tree, find, [scan](#scan-a-whole-file), get, export and [your own Luau](#run-a-script-over-a-file) inside a `.rbxl` or `.rbxm` file, with enums by name, and keeps the file decoded between calls |
 | Roblox Studio's own MCP | `studio_tools` discovers the installed tools. `studio_call` invokes one by name. |
 | Open Cloud | `cloud_luau`, `game_passes`, `developer_products`, `datastore`, `publish_message`, `badges`, `bans`, `experience`, `packages` |
 | Instances, [whoever has the place](#instances-in-any-state) | `explorer`, `find_instances`, `get_instance`, `set_properties`, `create_instance`, `delete_instance`, `live_luau` |
@@ -154,7 +155,44 @@ studioworkflow rbxl --file sample.rbxl --action scan --class Sound --property So
 - When nothing matches, `note` gives the reason: no such class, no such property or no such text.
 - A text over 200 characters comes as `chars`, `hits` and up to five `excerpts` with their line. Read the rest with `get`.
 
-A scan never writes. Geometry, comparisons between properties and changes to a copy still need a script of your own.
+A scan never writes. For geometry, comparisons between properties or anything else that needs a loop, [run a script](#run-a-script-over-a-file).
+
+### Run a script over a file
+
+`run` executes a Luau script on a place or model file and returns what it printed and what it returned. The file is the one that `rbxl_query` already holds open, so the second question does not open it again. The script only reads.
+
+```json
+{"file":"sample.rbxl","action":"run","code":"return #place:Query{class=\"MeshPart\", under=\"Workspace.Map\"}"}
+{"file":"sample.rbxl","action":"run","script":"tools/doors.luau","args":["Door"],"timeout":40}
+```
+
+```sh
+studioworkflow rbxl --file sample.rbxl --run doors.luau --arg Door
+studioworkflow rbxl --file sample.rbxl --code 'for _, one in place:GetChildren() do print(one.Name) end'
+```
+
+`--run -` reads the script from standard input.
+
+| In the script | Meaning |
+| --- | --- |
+| `place`, `game`, `workspace` | The open file. In a model file `place:GetChildren()` has its top instances, whose `Parent` is `nil` |
+| Instances | `GetChildren`, `GetDescendants`, `FindFirstChild` (also recursive) and the other `FindFirst…`, `IsA`, `IsDescendantOf`, `GetFullName`, `GetAttribute(s)`, `GetTags`, `HasTag`, `GetPivot`, `GetService`, `Name`, `ClassName`, `Parent` and every property the file stores, by its old or its new name (`MeshId`, `MeshContent`). `Position`, `Orientation` and `ClockTime` are worked out from what is stored. Two values for one instance are equal and work as a table key |
+| `place:Query{class=, name=, tag=, under=}` | A list without a loop in Luau. `class` includes subclasses, `name` is part of the name in any case, `under` is a path or an instance. Any instance has it |
+| `one:Read("Text")` | The property, or `nil` when the class has none by that name. Over a whole place it takes a sixth of the time of a `pcall` that fails |
+| `one:StoredProperties()` | The names that the file stores for it |
+| Data types | `Vector3`, `Vector2`, `CFrame`, `Color3`, `UDim2`, `NumberRange`, `Enum` and the rest, with their usual operations |
+| `require` | `@lune/roblox`, `fs`, `process`, `serde` (JSON), `stdio` and `task`, so a script that calls `deserializePlace(fs.readFile(process.args[1]))` runs unchanged: it receives the open file. `args` are `process.args` from the second one on |
+
+| In the answer | Meaning |
+| --- | --- |
+| `output`, `output_chars`, `truncated`, `next_offset` | What the script printed, up to `max_chars` (16,000), and its whole size. For more, repeat with `offset` set to `next_offset`. The script runs again |
+| `returned` | What it returned, as JSON. An instance becomes its path and an enum its name. Several values become a list. Over `max_chars` it comes as the start of that JSON, as text, with its whole size in `returned_chars`, and `offset` does not page it |
+| `exit_code` | Only when the script called `process.exit` with a number other than 0 |
+| `seconds`, `instances` | Time in the script, without opening the file, and the size of the file |
+
+- A script stops after `timeout` seconds (20, up to 50) or at 256 MB of its own memory. A returned value also stops there, when it would take more than 256 MB as JSON. An error names its line, `script:3: …`, and is followed by what was printed before it.
+- `Destroy`, `Parent =`, `SetAttribute`, `Instance.new`, `serializePlace` and `writeFile` are errors: use `lune run` to change a copy. So are other files, the network, other processes and modules of your own. Pass data in `args`.
+- `GetDescendants` goes depth first, as in Roblox. Lune goes level by level, so the same list can come in another order.
 
 ### Read long text and attributes
 
