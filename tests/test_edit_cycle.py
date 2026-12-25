@@ -130,6 +130,19 @@ class EditCycleTest(unittest.TestCase):
         self.assertEqual(edit.main(["play"]), 0)
         self.assertNotIn("--tests", self.popen.call_args.args[0])
 
+    def test_a_colour_or_network_variable_does_not_reach_the_compiler_cache(self):
+        self.process.stdout = [json.dumps(self.artifact("sw_core"))]
+        self.assertEqual(edit.main(["core"]), 0)
+        plain = self.popen.call_args
+        self.assertNotIn("--config", plain.args[0])
+        self.process.stdout = [json.dumps(self.artifact("sw_core"))]
+        with mock.patch.dict(os.environ, {"CARGO_TERM_COLOR": "never", "CARGO_NET_GIT_FETCH_WITH_CLI": "true",
+                                          "CARGO_NET_OFFLINE": "", "CARGO_HTTP_TIMEOUT": "9"}):
+            self.assertEqual(edit.main(["core"]), 0)
+        call = self.popen.call_args
+        self.assertEqual(call.args[0], [*plain.args[0][:2], "--config", "net.git-fetch-with-cli=true", *plain.args[0][2:]])
+        self.assertEqual(call.kwargs["env"], {**plain.kwargs["env"], "CARGO_HTTP_TIMEOUT": "9"})
+
     def test_a_local_engine_applies_to_tc_only_and_never_touches_the_committed_lock(self):
         config = self.root.parent / "engine.toml"
 
