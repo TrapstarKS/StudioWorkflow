@@ -1,5 +1,5 @@
-"""The MCP server always has a read pending on its standard input. On Windows a program that inherits it stops there
-before its first line, and no timeout frees the call."""
+"""The MCP server always has a read pending on its standard input. On Windows a console program that inherits it stops
+there before its first line, and a timeout does not free the call if that program had started another."""
 
 import ast
 import json
@@ -67,17 +67,23 @@ class PendingRead(unittest.TestCase):
         self.assertEqual(self.answer("checkpoint", self.root), {"scripts": 1})
 
 
+# Launches with no stream redirected: programs of a Mac that read no input, and two of Windows that have no console, which
+# get no stream. DEVNULL as their input would hand them the output of the server.
+NO_STREAMS = ("['launchctl',", "['open',", "['wscript.exe',", "[executable, url]")
+LAUNCHES = tuple("subprocess." + name for name in ("run", "Popen", "call", "check_call", "check_output"))
+
+
 class EveryLaunch(unittest.TestCase):
-    def test_a_program_with_its_output_redirected_never_inherits_the_input(self):
-        """With no stream redirected, Windows hands over none of them."""
+    def test_no_program_inherits_the_input(self):
         shared = []
         for path in sorted((ROOT / "studioworkflow").glob("*.py")):
             for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                        and ast.unparse(call.func) in ("subprocess.run", "subprocess.Popen", "subprocess.check_output")):
+                if not isinstance(call, ast.Call) or ast.unparse(call.func) not in LAUNCHES:
                     continue
                 names = {keyword.arg for keyword in call.keywords}
-                if names & {"capture_output", "stdout", "stderr"} and not names & {"stdin", "input"}:
+                if names & {"stdin", "input", None}:  # None is **options, a dict made beside the call
+                    continue
+                if names & {"capture_output", "stdout", "stderr"} or not ast.unparse(call.args[0]).startswith(NO_STREAMS):
                     shared.append(f"{path.name}:{call.lineno}")
         self.assertEqual(shared, [])
 
