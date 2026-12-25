@@ -7,7 +7,7 @@ import re
 import unittest
 from unittest import mock
 
-from studioworkflow import mcp, mcp_batch, mcp_tools, mcp_transport, opencloud, packages, tool_texts
+from studioworkflow import finish, mcp, mcp_batch, mcp_tools, mcp_transport, opencloud, packages, tool_texts
 import test_mcp_batch
 import test_packages
 from test_skill_text import CORE, PAGES, ROOT, flat
@@ -218,6 +218,29 @@ class SharedObserverTests(test_mcp_batch.ObserverCase):
                            ("lost session", PAGES["recovery.md"].split("| `session_lost`")[1].split("\n")[0])):
             with self.subTest(text=name):
                 self.assertRegex(flat(text), r"(do not|never|must not be) (repeat|send it)|Never send it|must not be repeated")
+
+
+class SaveRuleTests(unittest.TestCase):
+    def test_done_for_a_save_is_what_finish_calls_a_confirmed_save(self):
+        """An agent without `finish` judges the answer of studio action=save by the sentence of the skill."""
+        rule = re.search(r"`state` is ((?:`\w+`(?: or )?)+) without (.+?)\. ", CORE.split("6. **Save.**")[1])
+        states = re.findall(r"\w+", rule[1].replace(" or ", " "))
+        spoils = {name: json.loads(value) for name, value in re.findall(r"`(\w+): (\w+)`", rule[2])}
+        base = {"place": "lobby", "state": "saved", "version": 12}
+        receipts = [
+            ({**base, "via": "studio-mcp"}, True), ({"place": "lobby", "state": "nothing_new", "via": "studio-mcp"}, True),
+            ({**base, "via": "studio-mcp", "proof": "cloud_version_after_script_edit", "receipt_confirmed": False}, False),
+            ({**base, "via": "file_menu", "previous_version": 11}, False),
+            ({**base, "via": "autosave", "save_status": {"script_edits": "saved"}}, False),
+            ({"place": "lobby", "state": "unconfirmed", "via": "studio-mcp"}, False),
+            ({**base, "via": "team-create", "ok": True, "receipt_confirmed": True, "retryable": False, "safe_to_close": False,
+              "instance_edits_verified": False}, True)]
+        game = mock.Mock(root="disposable")
+        for receipt, confirmed in receipts:
+            with self.subTest(via=receipt["via"], state=receipt["state"]):
+                answer = mcp.save_answer(game, "lobby", dict(receipt))
+                done = answer["state"] in states and all(answer.get(name) is not value for name, value in spoils.items())
+                self.assertEqual((done, finish.receipt_confirmed(answer, "lobby")), (confirmed, confirmed))
 
 
 if __name__ == "__main__":
