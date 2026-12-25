@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import HTTPException
 import io
 import json
 from pathlib import Path
@@ -439,7 +440,7 @@ class ProjectsTest(unittest.TestCase):
             try:
                 with client.open(request, timeout=0.3) as response:
                     return json.load(response).get("ok") is True
-            except (URLError, OSError, ValueError):
+            except (URLError, HTTPException, OSError, ValueError):  # it can stop in the middle of an answer
                 return False
 
         def still_serving(workspace):  # a service that stopped does not come back, and a busy computer answers late
