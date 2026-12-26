@@ -6051,7 +6051,8 @@ TOOLS = {
                                   '100 PNG captures, 1800 frames and 30 seconds of video. Captures require '
                                   'one player and no allow_http, profile or seeds. Private assets need asset_auth. '
                                   'Use replication with a disposable local file and steps. If running, poll with '
-                                  'run_id or add cancel=true. Check steps_ok, render_incomplete and errors. '
+                                  'run_id or add cancel=true. Check steps_ok, kicked, errors, assets_failed and '
+                                  'render_incomplete. A failed required step or a kick makes ok false. '
                                   'See help topic=play_test for actions, video, assets and reports.',
                   {**PLACE, "file": S, "replication": REPLICATION, "perf": PERF,
                    "validate_only": {**B, "description": "Offline structural check"},
